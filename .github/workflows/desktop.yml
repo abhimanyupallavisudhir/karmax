@@ -50,7 +50,7 @@ on:
         type: boolean
         default: false
       store_screens:
-        description: Shoot the Microsoft Store's File Explorer picture (1920×1080; artifact tavya-desktop-store-screens, and in the log)
+        description: Shoot the Microsoft Store's File Explorer picture (1366×768; artifact tavya-desktop-store-screens, and in the log)
         type: boolean
         default: false
   push:
@@ -462,7 +462,7 @@ jobs:
           ls "$LOCALAPPDATA/Programs/tavya"
           "$LOCALAPPDATA/Programs/tavya/resources/tavya-files.exe" status | tee "$RUNNER_TEMP/status.json"
           node -e "const s = require(process.argv[1]); if (!s.available) { console.error(s); process.exit(1) }" "$RUNNER_TEMP/status.json"
-      # What the Store submission declares (desktop/store/README.md § Capabilities): the MSIX's manifest, printed, and
+      # What the Store submission declares (desktop/store/microsoft-store.md § Capabilities): the MSIX's manifest, printed, and
       # checked to hold only runFullTrust and the extensions listed there, so a change can't add one unnoticed.
       - name: The MSIX declares only what the Store submission says
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -479,10 +479,9 @@ jobs:
           $extensions = ([regex]::Matches($manifest, 'Category="([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join ','
           $tasks = ([regex]::Matches($manifest, 'TaskId="([^"]+)" Enabled="(\w+)"') | ForEach-Object { "$($_.Groups[1].Value)=$($_.Groups[2].Value)" } | Sort-Object) -join ','
           Write-Output "capabilities: $capabilities`nextensions: $extensions`nstartup tasks: $tasks"
-          if ($capabilities -ne 'runFullTrust') { throw "capabilities are $capabilities, not runFullTrust alone (desktop/store/README.md § Capabilities)" }
-          if ($extensions -ne 'windows.protocol,windows.startupTask,windows.startupTask') { throw "extensions are $extensions (desktop/store/README.md § Capabilities)" }
-          if ($tasks -ne 'tavyaApp=false,tavyaFiles=true') { throw "startup tasks are $tasks" }
-          if ($manifest -notmatch 'MinVersion="10\.0\.19041\.0"') { throw 'MinVersion is not Windows 10 2004 (uap10:Parameters needs it)' }
+          if ($capabilities -ne 'runFullTrust') { throw "capabilities are $capabilities, not runFullTrust alone (desktop/store/microsoft-store.md § Capabilities)" }
+          if ($extensions -ne 'windows.protocol,windows.startupTask') { throw "extensions are $extensions (desktop/store/microsoft-store.md § Capabilities)" }
+          if ($tasks -ne 'tavyaFiles=true') { throw "startup tasks are $tasks" }
       # The Store build with the Store's identity (tavya.tavya), installed with a throwaway certificate of its subject (the
       # Store signs the real one), then the same end-to-end run inside it (Invoke-CommandInDesktopPackage), so
       # registration, downloads and pins are checked from the MSIX too.
@@ -570,10 +569,10 @@ jobs:
           TAVYA_FILES_EXE: ${{ github.workspace }}\desktop\sync\target\release\tavya-files.exe
         timeout-minutes: 15
         run: npx vitest run tests/files-explorer.test.ts
-      # On request (a manual run's `store_screens`, or "[store]" in the pull request's title): the Store's File Explorer picture (desktop/store/README.md §
-      # Screenshots), a demo project in Explorer at 1920×1080; the PNG is the artifact and, base64, in the log between
+      # On request (a manual run's `store_screens`, or "[store]" in the pull request's title): the Store's File Explorer picture (desktop/store/microsoft-store.md §
+      # Screenshots), a demo project in Explorer at 1366×768 (the Store's smallest, so its words stay legible); the PNG is the artifact and, base64, in the log between
       # markers. Never fails the run: a runner without a desktop to shoot only loses the picture.
-      - name: Screen at 1920×1080 (Store picture)
+      - name: Screen at 1366×768 (Store picture)
         id: screen
         if: ${{ !cancelled() && steps.server.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.store_screens) || contains(github.event.pull_request.title, '[store]')) }}
         continue-on-error: true
@@ -600,7 +599,7 @@ jobs:
             }
           }
           '@
-          Write-Output "ChangeDisplaySettings: $([TavyaDisplay]::Set(1920, 1080)) (0 = changed)"
+          Write-Output "ChangeDisplaySettings: $([TavyaDisplay]::Set(1366, 768)) (0 = changed)"
           Add-Type -AssemblyName System.Windows.Forms
           [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
       - name: The Store's File Explorer picture

@@ -2,8 +2,9 @@
 // A Mac uses the system's login items (SMAppService), Windows the Run key
 // (Electron's login item settings, started with --hidden) — except the Store's copy,
 // whose registry writes stay private to its package: it uses its manifest's startup
-// task (`tavyaApp`, started with --hidden; tavya-files.exe startup asks Windows,
-// so the state is read and changed asynchronously). Linux has no API for it,
+// task (`tavyaFiles`: at sign-in tavya-files.exe starts the app with --hidden when
+// Open at login is on; `tavya-files startup` sets it and asks Windows, so the
+// state is read and changed asynchronously). Linux has no API for it,
 // so the app writes an XDG autostart entry (~/.config/autostart), which GNOME,
 // KDE, Xfce and the rest read. Started at login, the app waits in the tray.
 'use strict';

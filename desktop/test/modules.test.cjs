@@ -153,7 +153,7 @@ test('launch at login on Windows is a login item that starts in the tray', () =>
 
 test('launch at login in the Store copy is its startup task, asked through tavya-files', async () => {
   const calls = [];
-  let state = { task: 'tavyaApp', state: 'disabled', enabled: false };
+  let state = { task: 'tavyaFiles', state: 'disabled', enabled: false };
   const app = { getLoginItemSettings: () => { throw new Error('a packaged app never reads its private Run key'); }, setLoginItemSettings: () => { throw new Error('nor writes it'); } };
   const login = createLaunchAtLogin(app, { platform: 'win32', windowsStore: true, argv: ['tavya.exe', '--hidden'], startup: async (args) => {
     calls.push(args);
@@ -170,7 +170,7 @@ test('launch at login in the Store copy is its startup task, asked through tavya
   assert.deepEqual(calls, [['--enable'], [], ['--disable']]);
   assert.equal(login.openedAtLogin(), true);
   // Turned off by the person in Settings: Windows refuses to turn it on again, and the app says so by staying off.
-  state = { task: 'tavyaApp', state: 'disabledByUser', enabled: false };
+  state = { task: 'tavyaFiles', state: 'disabledByUser', enabled: false };
   assert.equal(await login.set(true), false);
   // No helper, or Windows refused: the last known state stands.
   const broken = createLaunchAtLogin(app, { platform: 'win32', windowsStore: true, argv: [], startup: async () => ({ error: 'no task' }) });

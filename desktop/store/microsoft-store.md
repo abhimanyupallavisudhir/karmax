@@ -1,6 +1,6 @@
 # Microsoft Store submission: tavya (Windows)
 
-Everything Partner Center asks for the first submission of the MSIX (`tavya.tavya`, Store ID `9N2M2T8X46HM`, publisher `CN=5939345C-CF2A-419A-829D-A05F53AFA114`). **A submission needs the CEO's yes, each time.** Each pasted field is the fenced block under its heading; the number in a heading is Partner Center's limit in characters (`tests/store-listing.test.ts`). Screenshots: `screenshots/` (1920×1080). Logos: `logos/`. Reserved name expires unless a first submission is made by about **2027-03-18**.
+Everything Partner Center asks for the first submission of the MSIX (`tavya.tavya`, Store ID `9N2M2T8X46HM`, publisher `CN=5939345C-CF2A-419A-829D-A05F53AFA114`). **A submission needs the CEO's yes, each time.** Each pasted field is the fenced block under its heading; the number in a heading is Partner Center's limit in characters (`tests/store-listing.test.ts`). Screenshots: `screenshots/` (16:9, at least 1366×768). Logos: `logos/`. Reserved name expires unless a first submission is made by about **2027-03-18**.
 
 Rules for these words: what the Windows app does today, no other companies' trademarks in search terms, no prices.
 
@@ -99,7 +99,7 @@ In this order, with captions:
 | `screenshots/4-review.png` | Review what an agent did before it lands |
 | `screenshots/5-ask.png` | Ask from anywhere with Ctrl+Alt+Space |
 
-`1-file-explorer.png` is shot on Windows by `desktop.yml` (manual run, `store_screens`) from the invented demo organization; the others by `tests/store-screens.browser.test.ts` (the console as the Windows app shows it, 1920×1080).
+`1-file-explorer.png` (1366×768) is shot on Windows by `desktop.yml` (a manual run's `store_screens`, or "[store]" in a pull request's title; `tests/store-screens.windows.test.ts`) from the invented demo organization; the others by `tests/store-screens.browser.test.ts` (the console as the Windows app shows it, 1920×1080).
 
 ### Store logos
 
@@ -112,7 +112,7 @@ In this order, with captions:
 - **Website**: https://tavya.io
 - **Support contact info**: https://tavya.io/docs (and hello@tavya.io)
 - **Product declarations**: "This product allows users to make purchases, but does not use the Microsoft Store commerce system" — **tick it** (Plan & billing in the app uses tavya's own checkout, as on the website; Store Policy 10.8.1 allows a non-game app its own commerce when declared). "Depends on non-Microsoft drivers or NT services" — no. "Tested to meet accessibility guidelines" — no. Backups to OneDrive and install on alternate drives — default.
-- **System requirements**: Windows 10 version 2004 (build 19041) or later, x64 (Windows 11 on Arm runs it emulated); internet.
+- **System requirements**: Windows 10 version 1809 (build 17763) or later, x64 (Windows 11 on Arm runs it emulated); internet.
 
 ## Age rating (IARC questionnaire)
 
@@ -128,7 +128,7 @@ Category: **Productivity / utility app (not a game)**. Answers: no violence, fea
 
 ## Packages
 
-- `tavya-<version>-x64.appx` from the `tavya-desktop-msix` artifact of a Desktop run on the release commit (version 4 parts, last 0, as the Store requires: electron-builder writes `<version>.0`). Device family: Windows 10/11 Desktop, from `MinVersion 10.0.19041.0`.
+- `tavya-<version>-x64.appx` from the `tavya-desktop-msix` artifact of a Desktop run on the release commit (version 4 parts, last 0, as the Store requires: electron-builder writes `<version>.0`). Device family: Windows 10/11 Desktop, from `MinVersion 10.0.17763.0`.
 - Partner Center checks the package's identity against the reservation; CI already checks the family name `tavya.tavya_2jxewnp7h4kfp`.
 
 ## Capabilities and extensions
@@ -138,8 +138,7 @@ The MSIX declares exactly these (read from the built AppxManifest.xml; `desktop.
 | Declared | Why | Certification risk |
 | --- | --- | --- |
 | Capability `runFullTrust` (restricted) | Every desktop (Win32) app packaged as MSIX needs it; electron-builder always adds it. | Low: the standard for packaged desktop apps; Partner Center asks for the text below. |
-| `windows.startupTask` `tavyaFiles` (enabled) | Starts `tavya-files.exe` at sign-in so files in File Explorer open even before the app is opened. It exits at once when no project is in File Explorer. People can turn it off in Settings → Apps → Startup. | Low: listed in Settings → Apps → Startup and Task Manager, where people turn it off. |
-| `windows.startupTask` `tavyaApp` (disabled) | Open at login: off until the person turns it on in the app (a packaged app cannot use the Run key). Starts the app hidden in the tray. | None: off by default; on only when the person ticks it. |
+| `windows.startupTask` `tavyaFiles` (enabled; shown as "tavya") | Starts `tavya-files.exe` at sign-in so files in File Explorer open even before the app is opened; it exits at once when no project is in File Explorer. When the person turned on Open at login in the app (off by default), it also opens the app hidden in the tray: a packaged app cannot use the Run key. People can turn it off in Settings → Apps → Startup. | Low: listed in Settings → Apps → Startup and Task Manager, where people turn it off. |
 | `windows.protocol` `io.tavya.app` | Links into the app (`io.tavya.app://open?path=…`, `io.tavya.app://ask`) and the sign-in hand-back. | None. |
 
 Not declared, and not needed: `windows.cloudFiles` (sync roots are registered at run time with `StorageProviderSyncRootManager`, which a full-trust app may call; the CI self-test runs inside the installed MSIX), `internetClient` (full trust has it), any other restricted capability. No COM servers, services or drivers.
@@ -169,7 +168,7 @@ WHERE EACH FEATURE IS
 PURCHASES
 Plan & billing uses tavya's own checkout (not the Microsoft Store's), as declared. The demo account is on the free plan and needs nothing.
 
-runFullTrust: see the justification. The startup task tavyaFiles starts the File Explorer helper at sign-in and exits at once when no project is in File Explorer.
+runFullTrust: see the justification. The startup task ("tavya") starts the File Explorer helper at sign-in; it exits at once when no project is in File Explorer, and opens the app only if "Launch at login" is ticked.
 ```
 
 ## Before submitting (checklist)

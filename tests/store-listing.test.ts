@@ -111,15 +111,18 @@ describe('Microsoft Store submission (desktop/store/microsoft-store.md)', () => 
 
   it('lists only capabilities and extensions the package declares', () => {
     const manifest = fs.readFileSync(path.resolve('desktop/build/appx-extensions.xml'), 'utf8');
-    expect([...manifest.matchAll(/TaskId="(\w+)" Enabled="(\w+)"/g)].map((m) => `${m[1]}=${m[2]}`).sort()).toEqual(['tavyaApp=false', 'tavyaFiles=true']);
-    for (const declared of ['`runFullTrust`', '`tavyaFiles` (enabled)', '`tavyaApp` (disabled)', '`windows.protocol` `io.tavya.app`']) expect(text).toContain(declared);
+    expect([...manifest.matchAll(/TaskId="(\w+)" Enabled="(\w+)"/g)].map((m) => `${m[1]}=${m[2]}`).sort()).toEqual(['tavyaFiles=true']);
+    for (const declared of ['`runFullTrust`', '`tavyaFiles` (enabled', '`windows.protocol` `io.tavya.app`']) expect(text).toContain(declared);
   });
 
-  it('screenshots are Store-sized (1920×1080) and the logos their slots\' sizes', () => {
+  it('screenshots are Store-sized (16:9, at least 1366×768) and the logos their slots\' sizes', () => {
     const size = (file: string) => { const head = fs.readFileSync(file).subarray(16, 24); return [head.readUInt32BE(0), head.readUInt32BE(4)]; };
     const listed = [...text.matchAll(/`(screenshots\/[\w-]+\.png)`/g)].map((m) => m[1]!);
     expect(new Set(listed).size).toBeGreaterThanOrEqual(5);
-    for (const file of new Set(listed)) expect(size(path.join(DESKTOP, file)), file).toEqual([1920, 1080]);
+    for (const file of new Set(listed)) {
+      const [width, height] = size(path.join(DESKTOP, file));
+      expect(width >= 1366 && height >= 768 && Math.abs(width / height - 16 / 9) < 0.01, `${file}: ${width}×${height}`).toBe(true);
+    }
     expect(size(path.join(DESKTOP, 'logos/box-art-2160.png'))).toEqual([2160, 2160]);
     expect(size(path.join(DESKTOP, 'logos/poster-art-1440x2160.png'))).toEqual([1440, 2160]);
   });

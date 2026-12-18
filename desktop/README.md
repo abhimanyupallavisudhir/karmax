@@ -6,7 +6,7 @@ An [Electron](https://www.electronjs.org) shell (`io.tavya.app`) whose window lo
 - **Ask from anywhere**: ⌥⌘Space (Mac) / Ctrl+Alt+Space (Linux, Windows), changed in Profile. On Wayland it goes through the desktop's GlobalShortcuts portal; where there is none, bind a system shortcut to `xdg-open io.tavya.app://ask`.
 - **Links**: `io.tavya.app://open?path=/<console path>` and `io.tavya.app://ask`; on a signed Mac build with a provisioning profile, https links to the console too (universal links).
 - **Sign-in in the system browser** (client `tavya-desktop`, a one-shot loopback redirect on `127.0.0.1`), so Google, GitHub and passkeys work.
-- **Launch at login** (off until turned on; the Store copy can't use the Run key, so it turns on its manifest's startup task `tavyaApp` through `tavya-files startup`), **notifications** (the console's `Notification`s, shown natively), **updates** (Mac, AppImage and the Windows installer update themselves; a `.deb` shows the new version and links it; the Microsoft Store updates its own copy).
+- **Launch at login** (off until turned on; the Store copy can't use the Run key: its one startup task starts `tavya-files.exe` at sign-in, which then opens the app hidden when `tavya-files startup --enable` asked for it), **notifications** (the console's `Notification`s, shown natively), **updates** (Mac, AppImage and the Windows installer update themselves; a `.deb` shows the new version and links it; the Microsoft Store updates its own copy).
 
 The console finds the app through `window.Capacitor` (`getPlatform() === 'electron'`), the same bridge the phone apps use: `src/preload.cjs` exposes the plugins `src/main.cjs` registers (`TavyaSignIn`, `TavyaDesktop`, later `TavyaOfflineFiles` from `src/plugins/offline-files.cjs`), and main answers only the console's own origin.
 
@@ -33,7 +33,7 @@ Each project signs in with its own **Files-only personal token** (366 days, mint
 
 ## tavya in File Explorer (Windows)
 
-A project's Files in File Explorer's navigation pane (Windows 10 1809 and later; the Store's MSIX needs 2004, for its startup task's `--hidden`): placeholders whose files download only when opened, through Windows' Cloud Files API. Windows owns the placeholders, downloads, *Free up space* and *Always keep on this device* (that **is** Keep on this device on Windows); tavya supplies items, contents and changes. In the app, a project's view picker (Files) offers **Add to File Explorer**, then **Show in File Explorer** / **Remove from File Explorer** — the console's Finder code with the plugin's words. Wiki: `features/project-files` § Desktop sync (Windows).
+A project's Files in File Explorer's navigation pane (Windows 10 1809 and later): placeholders whose files download only when opened, through Windows' Cloud Files API. Windows owns the placeholders, downloads, *Free up space* and *Always keep on this device* (that **is** Keep on this device on Windows); tavya supplies items, contents and changes. In the app, a project's view picker (Files) offers **Add to File Explorer**, then **Show in File Explorer** / **Remove from File Explorer** — the console's Finder code with the plugin's words. Wiki: `features/project-files` § Desktop sync (Windows).
 
 | Piece | Where |
 | --- | --- |
