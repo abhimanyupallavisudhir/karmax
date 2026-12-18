@@ -66,14 +66,17 @@ const within = (path: string, folder: string) => folder === '' || path === folde
 /**
  * Where a Latest link's file is now (its Files path), or nothing: gone (the
  * link is ended), or not known now (answer as an unknown link). Other kinds,
- * and paths outside every repository and data, are where they are.
+ * and paths outside every repository and data, are where they are. Throws
+ * when the project's layout can't be read now (publicFileLink: 503).
  */
 export async function followLink(deps: FollowDeps, link: FileLink): Promise<string | undefined> {
   if (link.kind !== 'latest') return link.path;
   const { db } = deps;
   const startPath = link.followPath ?? link.path;
   const startAt = link.followAt ?? link.createdAt;
-  const located = await deps.locate(link.projectId, startPath).catch(() => undefined);
+  // A layout that can't be read now throws (the caller answers 503, try again): guessing "outside every place" here would
+  // serve whatever is at its old path, which may be another file (CEO's re-review of #1368, item 4).
+  const located = await deps.locate(link.projectId, startPath);
   // Outside every place (the project's root, a folder of repositories): there is no log to follow there.
   if (!located) return link.path;
   // Moves logged before their old path was hashed may not be found yet: nothing is served until they are.

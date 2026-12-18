@@ -174,9 +174,9 @@ describe.each(backends)('the owner\'s links become Latest ($name)', ({ postgres 
     expect(await fileLinkById(f.store.db, app.id)).toEqual(expect.objectContaining({ kind: 'snapshot', pins: app.pins }));
     expect(await fileLinkById(f.store.db, latest.id)).toEqual(expect.objectContaining({ kind: 'latest' }));
     expect(await fileLinkById(f.store.db, docs.id)).toEqual(expect.objectContaining({ kind: 'snapshot' }));
-    // The next boot finishes it.
+    // The next boot finishes it, looking only at what it couldn't read.
     failing = false;
-    expect(await f.convert(flaky)).toEqual({ converted: 1, convertedViaAgents: 0, missing: 0, latestThere: 1, unresolved: 0, unreadable: 0, others: 1 });
+    expect(await f.convert(flaky)).toEqual({ converted: 1, convertedViaAgents: 0, missing: 0, latestThere: 0, unresolved: 0, unreadable: 0, others: 0 });
     expect(await f.convert(flaky)).toBeUndefined();
     expect(await f.audits()).toHaveLength(2);
 
@@ -189,13 +189,39 @@ describe.each(backends)('the owner\'s links become Latest ($name)', ({ postgres 
     expect(await f.store.kvEntries('migration:file-links-owner-latest')).toEqual([]);
 
     // Composes with the release's own way down: converted links go back to the previous release as the snapshots they were.
-    expect(await f.convert()).toEqual({ converted: 2, convertedViaAgents: 0, missing: 0, latestThere: 1, unresolved: 0, unreadable: 0, others: 1 });
+    // (Up again, it decides again only the links its undo put back: app.ts and Bob's stay as they were decided.)
+    expect(await f.convert()).toEqual({ converted: 2, convertedViaAgents: 0, missing: 0, latestThere: 0, unresolved: 0, unreadable: 0, others: 0 });
     await revertFileShares(f.store.db, f.store);
     for (const link of [guide, app, docs, bobs]) expect(JSON.parse((await f.store.kvGet(`file-share:${link.id}`))!)).toEqual(expect.objectContaining({ id: link.id, pins: link.pins }));
     // And up again: the same links, converted again.
     await migrateFileShares(f.store.db, f.store);
-    expect(await f.convert()).toEqual({ converted: 2, convertedViaAgents: 0, missing: 0, latestThere: 1, unresolved: 0, unreadable: 0, others: 1 });
+    expect(await f.convert()).toEqual({ converted: 2, convertedViaAgents: 0, missing: 0, latestThere: 0, unresolved: 0, unreadable: 0, others: 0 });
     expect(await fileLinkById(f.store.db, guide.id)).toEqual(expect.objectContaining({ kind: 'latest' }));
+  }, 180_000);
+
+  it('retries on later boots only the links it could not read: one whose file was missing stays a snapshot when something arrives at its path (CEO\'s re-review, item 5)', async () => {
+    const f = await fixture();
+    const docs = await f.legacy('site/docs', LATEST_LINKS_OWNER);
+    const gone = await f.legacy('site/docs/guide.md', LATEST_LINKS_OWNER);
+    await migrateFileShares(f.store.db, f.store);
+    expect((await f.change([{ op: 'delete', path: 'site/docs/guide.md' }])).status).toBe(200);
+    let failing = true;
+    const real = filesPathCheck(f.store, f.files);
+    const flaky = async (link: Parameters<typeof real>[0]) => link.path === 'site/docs' && failing ? 'unknown' as const : real(link);
+    // First run: docs can't be read (the marker waits); guide.md isn't there: decided, it stays the snapshot it is.
+    expect(await f.convert(flaky)).toEqual(expect.objectContaining({ converted: 0, unreadable: 1, missing: 1 }));
+    // Then another file arrives at its path.
+    expect((await f.change([{ op: 'write', path: 'site/docs/guide.md', text: 'someone else\'s\n', expect: null }])).status).toBe(200);
+    failing = false;
+    expect(await f.convert(flaky)).toEqual(expect.objectContaining({ converted: 1, unreadable: 0, missing: 0 }));
+    expect(await fileLinkById(f.store.db, docs.id)).toEqual(expect.objectContaining({ kind: 'latest' }));
+    expect(await fileLinkById(f.store.db, gone.id)).toEqual(expect.objectContaining({ kind: 'snapshot', pins: gone.pins }));
+    expect(await f.convert(flaky)).toBeUndefined();
+    // A rollback and up again: still only what its undo put back.
+    await revertFileShares(f.store.db, f.store);
+    await migrateFileShares(f.store.db, f.store);
+    expect(await f.convert()).toEqual(expect.objectContaining({ converted: 1, missing: 0 }));
+    expect(await fileLinkById(f.store.db, gone.id)).toEqual(expect.objectContaining({ kind: 'snapshot', pins: gone.pins }));
   }, 180_000);
 
   it('converts only the links there at its first run: a version the owner shares after it stays a snapshot, on every later boot and after a rollback', async () => {

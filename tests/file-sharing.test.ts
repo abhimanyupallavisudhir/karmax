@@ -5,6 +5,7 @@ import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js'
 import { FILE_SHARE_REACH } from '../src/platform/authz/rules/file-shares.js';
 import { ProjectFileChanges, StorageQuotaError } from '../src/world/project-file-changes.js';
 import { projectScope } from '../src/platform/authorization.js';
+import { FilesActivity } from '../src/platform/files-activity.js';
 
 /**
  * Sharing files with people and by link through the API (wiki
@@ -676,6 +677,126 @@ describe('a share lasts only while its sharer can read what it shares (review 4a
     expect((await f.shared(latest, '/raw?path=guide.md')).status).toBe(200);
     expect((await f.shared(snapshot, '/raw')).status).toBe(200);
     expect((await f.raw(f.bob, 'site/docs/guide.md')).status).toBe(200);
+  }, 180_000);
+
+  /** Dana maintains the project and shares with her own token; `demote` leaves her `capabilities` there. */
+  async function withDana() {
+    const f = await fixture({ authorization: true });
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    await f.store.setOrganizationMembership(f.organizationId, 'dana', 'member');
+    const grant = (capabilities?: string[]) => f.authorization!.grant('system:test', { principalId: 'user:dana', scopeKey: projectScope(f.project.id),
+      profileId: 'maintainer', ...(capabilities ? { capabilities } : {}) });
+    await grant();
+    const token = (await f.tokens.mintPrincipal('user:dana', capsOf('maintainer') as string[], f.project.id, undefined, f.organizationId)).token;
+    const demote = async (capabilities?: string[]) => {
+      await f.authorization!.revoke('system:test', 'user:dana', projectScope(f.project.id));
+      if (capabilities) await grant(capabilities);
+    };
+    return { ...f, danaToken: token, demote, restore: () => grant() };
+  }
+  const READS = ['repository:read', 'project:read', 'project:settings:read'];
+
+  it('judges an agent\'s link by the person its task acts for, and opens nothing for a link with no recorded creator (CEO\'s re-review, item 3)', async () => {
+    const f = await withDana();
+    const task = (await f.store.createTask({ projectId: f.project.id, title: 'Dana\'s', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'dana' } })).id;
+    const latest = linkId((await f.link('site/docs', 'latest')).body.links.find((link: any) => link.kind === 'latest').url);
+    const snapshot = linkId((await f.link('site/README.md', 'snapshot')).body.links.find((link: any) => link.kind === 'snapshot').url);
+    // Made by her task's agent (as an agent's token records it), and one from before links recorded who made them.
+    await f.store.db.prepare('UPDATE file_links SET createdBy = ? WHERE id = ?').run(`task-agent:${task}:do`, latest);
+    await f.store.db.prepare('UPDATE file_links SET createdBy = NULL WHERE id = ?').run(snapshot);
+    const unknown = await f.shared('x'.repeat(43));
+    expect((await f.shared(latest, '/raw?path=guide.md')).text).toBe('## Guide\n');
+    expect(await f.shared(snapshot, '/raw')).toEqual(expect.objectContaining({ status: 404, body: unknown.body }));
+    expect((await f.call('GET', `/share/files/${snapshot}`, undefined)).status).toBe(404);
+    // The person the task acts for loses the project: the agent's link is as one that does not exist.
+    await f.demote();
+    expect(await f.shared(latest, '/raw?path=guide.md')).toEqual(expect.objectContaining({ status: 404, body: unknown.body }));
+    expect(await f.shared(latest)).toEqual(expect.objectContaining({ status: 404, body: unknown.body }));
+    expect((await f.call('GET', `/share/files/${latest}`, undefined)).status).toBe(404);
+    await f.restore();
+    expect((await f.shared(latest, '/raw?path=guide.md')).status).toBe(200);
+  }, 180_000);
+
+  it('lets an Upload-only link write only while its creator still writes the project\'s data, on every request (CEO\'s re-review, item 1)', async () => {
+    const f = await withDana();
+    const id = linkId((await f.link('site/data/raw/pages', 'upload', {}, f.danaToken)).body.links.find((link: any) => link.kind === 'upload').url);
+    const drop = (name: string) => f.call('POST', `/api/shared-files/${id}/uploads?name=${name}`, undefined, 'dropped\n', { 'content-type': 'application/octet-stream' });
+    const tus = { 'tus-resumable': '1.0.0' };
+    const create = () => fetch(`${f.server.url}/api/shared-files/${id}/uploads`, { method: 'POST',
+      headers: { ...tus, 'upload-length': '8', 'upload-metadata': `filename ${Buffer.from('big.bin').toString('base64')}` } });
+    const part = (location: string, at: number, bytes: string) => fetch(`${f.server.url}${location}`, { method: 'PATCH',
+      headers: { ...tus, 'content-type': 'application/offset+octet-stream', 'upload-offset': String(at) }, body: bytes });
+    const head = (location: string) => fetch(`${f.server.url}${location}`, { method: 'HEAD', headers: tus });
+    // While she may change data: drops land, an upload starts and takes its first part.
+    expect((await drop('one.txt')).status).toBe(200);
+    expect((await f.shared(id)).status).toBe(200);
+    const made = await create();
+    expect(made.status).toBe(201);
+    const location = made.headers.get('location')!;
+    expect((await part(location, 0, 'half')).status).toBe(204);
+    // She may still read everything, data too, but no longer change data: nothing more goes in, by any request, as through a link that does not exist.
+    await f.demote([...READS, 'merge-into:main']);
+    const gone = await f.shared('x'.repeat(43));
+    expect(await f.shared(id)).toEqual(expect.objectContaining({ status: 404, body: gone.body }));
+    expect((await drop('two.txt')).status).toBe(404);
+    expect((await create()).status).toBe(404);
+    expect((await head(location)).status).toBe(404);
+    expect((await part(location, 4, 'more')).status).toBe(404);
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/two.txt')).status).toBe(404);
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/big.bin')).status).toBe(404);
+    // She loses the project: the same.
+    await f.demote();
+    expect((await drop('three.txt')).status).toBe(404);
+    // Her access back: the upload goes on where it was (nothing was ended).
+    await f.restore();
+    expect((await head(location)).headers.get('upload-offset')).toBe('4');
+    expect((await part(location, 4, 'more')).status).toBe(204);
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/big.bin')).text).toBe('halfmore');
+    expect((await drop('four.txt')).status).toBe(200);
+  }, 180_000);
+
+  it('lets a Can edit share change a place only while its sharer could change it themselves', async () => {
+    const f = await withDana();
+    expect((await f.share('site/data/raw', ['user:bob'], 'write', {}, f.danaToken)).status).toBe(200);
+    expect((await f.share('site/docs', ['user:bob'], 'write', {}, f.danaToken)).status).toBe(200);
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/data/raw/pages/bob.txt', text: 'b\n', expect: null }])).status).toBe(200);
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/docs/bob.md', text: 'b\n', expect: null }])).status).toBe(200);
+    expect((await f.files(f.bob, 'site/data/raw')).body.writable).toBe(true);
+    // Dana keeps reading but may change neither data nor the branch: Bob reads both, changes neither.
+    await f.demote(READS);
+    expect((await f.files(f.bob, 'site/data/raw')).body.writable).toBe(false);
+    expect((await f.files(f.bob, 'site/docs')).body.writable).toBe(false);
+    expect((await f.raw(f.bob, 'site/docs/bob.md')).text).toBe('b\n');
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/data/raw/pages/bob2.txt', text: 'x', expect: null }])).status).toBe(403);
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/docs/bob2.md', text: 'x', expect: null }])).status).toBe(403);
+    // She may change the branch again, not data: only the repository's share edits.
+    await f.demote([...READS, 'merge-into:main']);
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/docs/bob2.md', text: 'x', expect: null }])).status).toBe(200);
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/data/raw/pages/bob2.txt', text: 'x', expect: null }])).status).toBe(403);
+    await f.restore();
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/data/raw/pages/bob2.txt', text: 'x', expect: null }])).status).toBe(200);
+  }, 180_000);
+
+  it('answers 503, try again, when a Latest link\'s file can\'t be followed now: never the file at its old path (CEO\'s re-review, item 4)', async () => {
+    const f = await withDana();
+    const latest = linkId((await f.link('site/docs', 'latest', {}, f.danaToken)).body.links.find((link: any) => link.kind === 'latest').url);
+    const snapshot = linkId((await f.link('site/README.md', 'snapshot', {}, f.danaToken)).body.links.find((link: any) => link.kind === 'snapshot').url);
+    expect((await f.shared(latest, '/raw?path=guide.md')).status).toBe(200);
+    const locate = vi.spyOn(FilesActivity.prototype, 'locate').mockRejectedValue(new Error('layout unreadable'));
+    const answer = await fetch(`${f.server.url}/api/shared-files/${latest}/raw?path=guide.md`);
+    expect([answer.status, answer.headers.get('retry-after'), await answer.text()]).toEqual([503, '5', expect.stringContaining('try again')]);
+    expect((await f.shared(latest)).status).toBe(503);
+    const page = await fetch(`${f.server.url}/share/files/${latest}`);
+    expect([page.status, await page.text()]).toEqual([503, expect.stringContaining('Try again in a moment')]);
+    // A snapshot doesn't follow anything: served as ever.
+    expect((await f.shared(snapshot, '/raw')).text).toContain('# Site');
+    // A link whose creator reads nothing says nothing more than one that does not exist.
+    await f.demote();
+    expect((await f.shared(latest)).status).toBe(404);
+    locate.mockRestore();
+    await f.restore();
+    expect((await f.shared(latest, '/raw?path=guide.md')).text).toBe('## Guide\n');
   }, 180_000);
 });
 

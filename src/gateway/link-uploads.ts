@@ -10,6 +10,7 @@ import { FileConflictError, StorageQuotaError } from '../world/project-file-chan
 import { UploadError, type ResumableUploads } from '../world/resumable-uploads.js';
 import { clientAddress } from './client-address.js';
 import { publicFileLink, type FileLink } from './file-sharing.js';
+import type { ShareCreators } from '../platform/file-share-creators.js';
 import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength } from './tus.js';
 
 export { LINK_UPLOAD_RESERVE_MS } from '../store/link-uploads.js';
@@ -82,6 +83,8 @@ export type DropSource = { file: string; size: number } | { stored: { attachment
 
 export interface LinkUploadDeps {
   store: Store;
+  /** Judges each request by the link's creator now: an Upload-only link writes with their authority (CEO's re-review of #1368, item 1). Absent: not judged (bare fixtures). */
+  creators?: ShareCreators;
   uploads: () => ResumableUploads;
   /** The data a file named `path` (in Files) goes into; throws when it can't (not data any more, resumable uploads off: 501). */
   target(link: FileLink, path: string): Promise<{ attachmentId: string }>;
@@ -132,7 +135,8 @@ export class LinkUploads {
   }
 
   private async link(id: string): Promise<FileLink> {
-    const link = await publicFileLink(this.deps.store, id);
+    // Its creator must still write the project's data, on every request (create, each part, HEAD, DELETE, one-request drops).
+    const link = await publicFileLink(this.deps.store, id, Date.now(), this.deps.creators ? { creators: this.deps.creators } : {});
     if (!link || link.kind !== 'upload') throw new Refusal(LINK_GONE, 404);
     return link;
   }

@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_pr
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hostResticBinary, runHostRestic } from '../src/world/restic.js';
+import { hostResticBinary, refuseUnlock, runHostRestic } from '../src/world/restic.js';
 import { DirectoryBackend, NativeRepository, RepositoryLocked, lockRepository } from '../src/world/restic-native/index.js';
 
 // Two app instances on one host (task #1371's deploy drain: the old app and
@@ -157,5 +157,12 @@ describe('the app', () => {
   it('never runs `restic unlock`: the one command that judges a lock by its hostname and pid', async () => {
     await expect(runHostRestic(['unlock'], {})).rejects.toThrow(/unlock/);
     await expect(runHostRestic(['unlock', '--remove-all'], {})).rejects.toThrow(/unlock/);
+    // A global flag's value before the command hides it from a first-positional check (CEO's re-review, item 6).
+    for (const args of [['--cache-dir', '/tmp/cache', 'unlock'], ['-r', 'rest:http://x/', 'unlock'], ['--no-cache', '-o', 'a=b', 'unlock', '--remove-all']]) {
+      expect(() => refuseUnlock(args), args.join(' ')).toThrow(/unlock/);
+      await expect(runHostRestic(args, {}), args.join(' ')).rejects.toThrow(/unlock/);
+    }
+    // Everything else the app runs goes on.
+    for (const args of [['backup', '--tag', 'tavya-upload', '.'], ['--cache-dir', '/tmp/cache', 'prune'], ['check', '--read-data']]) expect(() => refuseUnlock(args)).not.toThrow();
   });
 });

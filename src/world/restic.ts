@@ -35,8 +35,10 @@ export interface ResticRun { code: number; stdout: string; stderr: string }
  * another pid namespace) that shared its hostname. Dead holders' locks expire
  * on the repository server instead (resource-repository.ts STALE_LOCK_MS);
  * wiki planned/files-drive § Locks across app instances. */
-function refuseUnlock(args: string[]): void {
-  if (args.find((arg) => !arg.startsWith('-')) === 'unlock') throw new Error('restic unlock is never run by the app: dead locks expire on the repository server');
+export function refuseUnlock(args: readonly string[]): void {
+  // Any argument `unlock`, wherever it stands: a global flag's value before it (`--cache-dir x unlock`) hides which one is the
+  // command, and restic's flags change between versions, so nothing is parsed. Fail closed: no app call passes the word.
+  if (args.some((arg) => arg === 'unlock')) throw new Error('restic unlock is never run by the app: dead locks expire on the repository server');
 }
 
 /** Run restic on this host. `env` carries the repository and its credentials,

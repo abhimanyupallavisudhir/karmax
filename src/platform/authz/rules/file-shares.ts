@@ -105,10 +105,10 @@ export async function fileShareRoots(engine: AuthorizationEngine, principal: Pri
   // Each opens only while its sharer reads what it shares now (data only while they read data): review 4a.
   const creators = new ShareCreators({ store, ...(engine.authorization ? { authorization: engine.authorization } : {}) });
   const seen = new Map<string, Promise<CreatorReach>>();
-  const grants: GrantRoot[] = [];
+  const grants: Array<GrantRoot & { sharerHolds?: readonly string[] }> = [];
   for (const grant of held) {
     const reach = await creators.reach(grant.createdBy, projectId, seen);
-    if (reach.read) grants.push(reach.data ? grant : { ...grant, data: false });
+    if (reach.read) grants.push({ ...grant, ...(reach.data ? {} : { data: false }), ...(reach.held ? { sharerHolds: reach.held } : {}) });
   }
   if (!grants.length) return [];
   const reach = shareReach(principal.token);
@@ -125,7 +125,7 @@ export async function fileShareRoots(engine: AuthorizationEngine, principal: Pri
   const writes = grants.some((grant) => grant.access === 'write') && reachWrites(reach)
     && !(await engine.tokens.scopeRefusal(fenced, 'project:settings:write', { projectId }));
   return grants.map((grant) => ({ id: grant.id, segments: grant.path.split('/').filter(Boolean), kind: grant.kind,
-    access: grant.access === 'write' && writes ? 'write' : 'read', data: grant.data,
+    access: grant.access === 'write' && writes ? 'write' : 'read', data: grant.data, ...(grant.sharerHolds ? { sharerHolds: grant.sharerHolds } : {}),
     ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}) }));
 }
 
