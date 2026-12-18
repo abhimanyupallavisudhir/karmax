@@ -55,6 +55,7 @@ import type { AutoSizeMeta } from '../domain/auto-size.js';
 import { recordWorldUsage } from '../store/world-usage.js';
 import { capacityCause, ComputeRouter, type RouterConnections } from '../world/compute-router.js';
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
+import { forgetCeiling, noteCeiling } from '../world/account-room.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
 import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
@@ -308,6 +309,14 @@ function providerUnavailable(error: unknown): unknown {
 function waitsForRoom(error: unknown): boolean {
   const room = capacityCause(error);
   return Boolean(room) && room!.name !== 'ComputeCreditExhausted';
+}
+
+/** A refused wake that will move: its refusal, saying where to (the wait's
+ * one line, web/app.js machineWhy: "Hetzner at its CPU limit · moving to Google Cloud"). */
+function movingTo(error: unknown, provider: string): unknown {
+  const full = capacityCause(error) as ProviderCapacityFull | undefined;
+  if (!full) return error;
+  return new ProviderCapacityFull(`${full.message.trim()} Moving to ${providerLabel(provider)}.`, { cause: error, ...(full.limit ? { limit: full.limit } : {}) });
 }
 
 function capacityFailure(error: unknown): ApplicationFailure | undefined {
@@ -2340,7 +2349,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const world = await (worlds.withOperation ? worlds.withOperation(handle.id, () => open(woke)) : open(woke));
         // One pull request of a task's world (SPEC §11.1): the task's world,
         // narrowed to that pull request's worktree.
-        if (world) await wokeOrRan(handle, taskId);
+        if (world) await wokeOrRan(handle, taskId, Boolean(woke));
         if (world && isPullRequestView(handle)) return await restorePullRequest(pullRequestView(world, handle), world);
         // The task's own proposal, without checkouts that are pull requests of their own.
         const only = proposalCheckouts(handle);
@@ -2350,8 +2359,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // for its transition. Re-enter admission before opening the provider.
       }
     } catch (error) {
-      await wakeRefused(handle, taskId, error).catch(() => undefined);
-      throw worldUnreachable(handle, error);
+      const moving = await wakeRefused(handle, taskId, error).catch(() => undefined);
+      throw worldUnreachable(handle, moving ? movingTo(error, moving) : error);
     } finally { releaseAccess?.(); }
   }
 
@@ -2415,25 +2424,40 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   }
 
   /** A world opened: it no longer waits for room. */
-  async function wokeOrRan(handle: WorldHandle, taskId: string): Promise<void> {
+  async function wokeOrRan(handle: WorldHandle, taskId: string, woke = false): Promise<void> {
     await dequeue(store, taskId).catch(() => undefined);
+    // A machine started: an account ceiling it passes was too low.
+    if (woke && isRemote(handle.kind)) {
+      const current = ((await store.currentWorld(handle.id)) ?? handle) as WorldHandle;
+      const organizationId = current.meta?.funding === 'managed' ? MANAGED_COMPUTE
+        : (await store.getProject(String(current.meta?.projectId ?? (await store.getTask(taskId))?.projectId ?? '')))?.organizationId;
+      if (organizationId) await forgetCeiling(store, organizationId, current.kind).catch(() => undefined);
+    }
     if (await store.kvGet(wakeFullKey(handle.id))) await store.kvDelete(wakeFullKey(handle.id));
   }
 
   /** A parked world its account had no room to wake: the task waits its turn
    * for that account, and the lifecycle sweep moves it elsewhere once the
    * wait has lasted (WAKE_RELOCATE_AFTER_MS, runners.ts). */
-  async function wakeRefused(handle: WorldHandle, taskId: string, error: unknown): Promise<void> {
-    if (!isRemote(handle.kind) || !capacityCause(error)) return;
+  async function wakeRefused(handle: WorldHandle, taskId: string, error: unknown): Promise<string | undefined> {
+    if (!isRemote(handle.kind) || !capacityCause(error)) return undefined;
     const current = ((await store.currentWorld(handle.id)) ?? handle) as WorldHandle;
     const project = await store.getProject(String(current.meta?.projectId ?? (await store.getTask(taskId))?.projectId ?? ''));
     const organizationId = project?.organizationId;
     if (!organizationId) return;
     const computer = current.meta?.machine as { cpu?: number; diskGb?: number } | undefined;
-    await enqueue(store, { taskId, organizationId, account: accountKey(current.meta?.funding === 'managed' ? MANAGED_COMPUTE : organizationId, current.kind),
+    const scope = current.meta?.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
+    await enqueue(store, { taskId, organizationId, account: accountKey(scope, current.kind),
       ...(computer?.cpu !== undefined ? { cpu: computer.cpu } : {}), ...(computer?.diskGb !== undefined ? { diskGb: computer.diskGb } : {}) });
+    // The provider showed what its account really holds (a staging server shares it):
+    // until a machine passes it, no wake there is tried for nothing (pramana#231).
+    const limit = (capacityCause(error) as ProviderCapacityFull).limit;
+    if (limit) await noteCeiling(store, scope, current.kind, limit, { taskId, worldId: handle.id,
+      ...(computer?.cpu !== undefined ? { cpu: computer.cpu } : {}), ...(computer?.diskGb !== undefined ? { diskGb: computer.diskGb } : {}) }).catch(() => undefined);
     if ((await store.worldState(handle.id)) === 'parked' && !(await store.kvGet(wakeFullKey(handle.id))))
       await store.kvSet(wakeFullKey(handle.id), JSON.stringify({ since: Date.now(), generation: current.generation ?? 1 }));
+    // Where the lifecycle sweep will move it, within the minute, so its wait can say so.
+    return await deps.checkpoints?.whereElsewhere(current).catch(() => undefined);
   }
 
   /** A cloud world that cannot be woken or reached right now (a provider
@@ -2820,8 +2844,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       child = (await store.getTask(draft.id))!;
       (await record(args.parentTaskId, 'subtask.started', { childTaskId: child.id, title: args.title }));
     } else {
-      // Who set its max price: its parent's setter while it is the parent's.
-      const priceBy = childPriceBy(parent?.params, normalizeComputer(args.params?.computer),
+      // Who set its max price: the agent that created it with one (it never takes its parent's).
+      const priceBy = childPriceBy(normalizeComputer(args.params?.computer),
         { by: `task:${args.parentTaskId}`, label: `#${parent?.num ?? args.parentTaskId}'s agent`, at: Date.now() });
       child = (await store.createTask({
         projectId: args.projectId,

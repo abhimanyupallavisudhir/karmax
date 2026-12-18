@@ -1,7 +1,7 @@
 import type { AgentSpec, Avatar, Project, ProjectConfig, SubTaskParams } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { LOCAL_WORLD_KINDS, runsOnHost, applyComputer, machineShape, normalizeComputer, type ComputerSpec, type MachineShape,
-  MAX_PRICE_BY_PARAM, maxPriceSetter, type MaxPriceSetter } from '../domain/computer.js';
+  withoutMaxPrice, type MaxPriceSetter } from '../domain/computer.js';
 import type { DataDiskNeed } from '../domain/computer-limits.js';
 import { manifest } from '../contrib/manifests.js';
 import { isAgentProvider } from '../agent/provider-registry.js';
@@ -118,20 +118,20 @@ export function inheritedAgent(parentParams: Record<string, unknown> | undefined
 }
 
 /** The Computer a sub-task runs on: its parent's own, with what the child sets
- * over it. Undefined when neither sets anything. */
+ * over it — all but the parent's max price, which is a limit only on the task
+ * someone set it on (owner, 2026-12-18): a sub-task has one only when whoever
+ * creates it sets one. Undefined when neither sets anything. */
 export function childComputer(parentParams: Record<string, unknown> | undefined, own: unknown): ComputerSpec | undefined {
   let mine: ComputerSpec | undefined;
   try { mine = normalizeComputer(own); } catch { mine = undefined; }
-  const merged = { ...inheritedComputer(parentParams), ...mine };
+  const merged = { ...withoutMaxPrice(inheritedComputer(parentParams)), ...mine };
   return Object.keys(merged).length ? merged : undefined;
 }
 
-/** Who a sub-task's max price is by (`_maxPriceBy`): its parent's setter
- * while it is the parent's price, else `who`, who chose another. */
-export function childPriceBy(parentParams: Record<string, unknown> | undefined, computer: ComputerSpec | undefined,
-  who: MaxPriceSetter): MaxPriceSetter | undefined {
-  return maxPriceSetter({ price: inheritedComputer(parentParams)?.maxPriceMicrosPerHour,
-    setter: parentParams?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined }, computer?.maxPriceMicrosPerHour, who);
+/** Who a sub-task's max price is by (`_maxPriceBy`): whoever created it with
+ * one (`who`), since it never takes its parent's. */
+export function childPriceBy(computer: ComputerSpec | undefined, who: MaxPriceSetter): MaxPriceSetter | undefined {
+  return computer?.maxPriceMicrosPerHour != null ? who : undefined;
 }
 
 /**

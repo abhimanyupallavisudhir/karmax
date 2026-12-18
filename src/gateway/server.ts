@@ -12786,7 +12786,9 @@ export class Gateway {
           // first: a refused provider must not leave half the form saved.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
-            if (computer) (await saveOrganizationComputer(store, organizationId!, computer.value, options));
+            // A default max price removed or raised frees the tasks it held now (KarmaxApi.savingTaskDefaults).
+            const saveComputer = () => saveOrganizationComputer(store, organizationId!, computer!.value, options);
+            if (computer) (await (this.deps.api ? this.deps.api.savingTaskDefaults(organizationId!, undefined, saveComputer) : saveComputer()));
             if (method === 'PUT') (await store.setSettings(scopeKey, wf!, values));
             else (await store.patchSettings(scopeKey, wf!, values));
           } catch (error) { return this.badRequest(res, error); }
@@ -12864,7 +12866,8 @@ export class Gateway {
           // The Computer is the project's execution-policy override (§11); empty inherits the organization's.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
-            if (computer) (await saveProjectComputer(store, project, computer.value, options));
+            const saveComputer = () => saveProjectComputer(store, project, computer!.value, options);
+            if (computer) (await (this.deps.api ? this.deps.api.savingTaskDefaults(project.organizationId ?? 'org_personal', project.id, saveComputer) : saveComputer()));
             if (method === 'PUT') (await store.setSettings(projectId, wf, values));
             else (await store.patchSettings(projectId, wf, values));
           } catch (error) { return this.badRequest(res, error); }

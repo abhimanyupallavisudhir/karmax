@@ -9,7 +9,7 @@ import type { ProjectConfig } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { MANAGED_COMPUTE } from './connections.js';
 import { assertComputeCredit, ComputeCreditExhausted, listRate, ManagedComputeBusy, managedRoom } from './managed-compute.js';
-import { accountRoom } from './account-room.js';
+import { accountRoom, forgetCeiling, noteCeiling } from './account-room.js';
 import { accountKey, dequeue, enqueue } from './compute-queue.js';
 
 /**
@@ -443,6 +443,7 @@ export class ComputeRouter {
   async noteRoom(organizationId: string, candidate: ComputeCandidate): Promise<void> {
     const scope = candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
     if (await this.store.kvGet(fullKey(scope, candidate.provider))) await this.store.kvDelete(fullKey(scope, candidate.provider));
+    await forgetCeiling(this.store, scope, candidate.provider, this.now());
   }
 
   private async recentFull(scope: string, provider: string): Promise<string | undefined> {
@@ -497,10 +498,16 @@ export class ComputeRouter {
           // The provider refused: the task waits its turn for this account too.
           const needs = { ...route.needs, ...candidate.size };
           const diskGb = diskHolding(candidate.provider, needs.diskGb, needs.holdsData?.diskGb);
+          const scope = candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
           if (route.taskId) await enqueue(this.store, { taskId: route.taskId, organizationId,
-            account: accountKey(candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId, candidate.provider),
+            account: accountKey(scope, candidate.provider),
             ...(needs.cpu !== undefined ? { cpu: needs.cpu } : {}),
             ...(diskGb !== undefined ? { diskGb } : {}) }).catch(() => undefined);
+          // What the account really holds, machines tavya does not run counted.
+          const limit = (capacity as ProviderCapacityFull).limit;
+          if (limit) await noteCeiling(this.store, scope, candidate.provider, limit,
+            { ...(route.taskId ? { taskId: route.taskId } : {}), ...(needs.cpu !== undefined ? { cpu: needs.cpu } : {}),
+              ...(diskGb !== undefined ? { diskGb } : {}) }, this.now()).catch(() => undefined);
         }
       }
     }

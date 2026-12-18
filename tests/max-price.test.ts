@@ -1,17 +1,17 @@
-// A task's max price is only what someone set (owner, 2026-12-07; wiki
-// features/compute-routing § Max price): never the price a form showed. These
-// cover who set it, and the one-time clean-up of the prices that were only
-// the shown one (pramana #230: an armed fork whose shown $0.332/h could never
-// be met once its project's data grew to 204 GB).
+// A max price limits a task only when someone set it on purpose (owner,
+// 2026-12-18; wiki features/compute-routing § Max price): a person on the task
+// form, a Task default, or an agent's create_task/params. Never a price tavya
+// worked out, nor a copy onto a fork, attempt or sub-task (pramana #231: a
+// price the form had quoted, re-quoted on a resize and kept by a heuristic,
+// held a 250 GB task to $0.36/h for two weeks).
 import { describe, expect, it } from 'vitest';
-import { QUOTED_MAX_PRICE_SINCE, maxPriceSetter, pricesSeen, quotedMaxPrices, withoutMaxPrice, type MaxPriceRow } from '../src/domain/computer.js';
-import { childPriceBy } from '../src/platform/agent-params.js';
+import { isMaxPriceSetter, maxPriceSetter, ownMaxPrice, unsetMaxPrices, withoutMaxPrice } from '../src/domain/computer.js';
+import { childComputer, childPriceBy } from '../src/platform/agent-params.js';
 import { storeBackends } from './helpers/store-backends.js';
 
-const since = QUOTED_MAX_PRICE_SINCE;
 const person = { kind: 'user', userId: 'u1' };
-const agent = { kind: 'task-agent', taskId: 'parent', role: 'do' };
 const who = { by: 'user:u2', label: 'Bea', at: 5 };
+const agent = { by: 'task:task_parent', label: 'Task #12', at: 6 };
 
 describe('who set a max price', () => {
   it('keeps the setter while the price is unchanged, names the editor of a new one, and has none without a price', () => {
@@ -24,69 +24,39 @@ describe('who set a max price', () => {
     expect(maxPriceSetter({ price: 100_000 }, 100_000, who)).toBeUndefined();
   });
 
-  it('gives a sub-task its parent\'s setter for the parent\'s price, else the one who chose another', () => {
-    const parent = { computer: { cpu: 4, maxPriceMicrosPerHour: 100_000 }, _maxPriceBy: { by: 'user:u1', label: 'Ann', at: 1 } };
-    expect(childPriceBy(parent, { cpu: 4, maxPriceMicrosPerHour: 100_000 }, who)).toEqual(parent._maxPriceBy);
-    expect(childPriceBy(parent, { cpu: 4, maxPriceMicrosPerHour: 50_000 }, who)).toEqual(who);
-    expect(childPriceBy(parent, { cpu: 4 }, who)).toBeUndefined();
-  });
-});
-
-describe('which stored max prices were only the shown price', () => {
-  const row = (id: string, over: Partial<MaxPriceRow> = {}, price: number | null = 332_000): MaxPriceRow => ({
-    id, createdAt: since + 1000, createdBy: person,
-    params: { prompt: 'x', ...(price != null ? { computer: { maxPriceMicrosPerHour: price } } : {}) }, ...over });
-
-  it('clears a console person\'s task since the quote shipped, like the armed fork pramana #230', () => {
-    // #230: a fork of #137 made in the form, armed on a dependency; its own Computer only the shown price.
-    const fork = row('230', { createdAt: Date.UTC(2026, 11, 4, 23, 11), params: { prompt: 'x', computer: { maxPriceMicrosPerHour: 332_000 },
-      triggers: [{ kind: 'dependency', tasks: ['task_x'] }], triggerState: 'armed', 'agent:do': { resumeFrom: { taskId: 'task_137', role: 'do' } } } });
-    const own = row('own', {}, 0);
-    const sized = row('sized', { params: { computer: { cpu: 8, diskGb: 70, maxPriceMicrosPerHour: 332_000 } } });
-    expect(quotedMaxPrices([fork, own, sized])).toEqual(new Map([['230', 332_000], ['own', 0], ['sized', 332_000]]));
+  it('counts a person or an agent, and nothing else, as a setter', () => {
+    expect(isMaxPriceSetter(who)).toBe(true);
+    expect(isMaxPriceSetter(agent)).toBe(true);
+    for (const value of [undefined, null, {}, { by: '' }, { by: 'auto' }, { by: 'user:' }, 'user:u1'])
+      expect(isMaxPriceSetter(value)).toBe(false);
   });
 
-  it('leaves every price the quote could not have set', () => {
+  it('enforces a task\'s own price only with its setter', () => {
+    expect(ownMaxPrice({ computer: { maxPriceMicrosPerHour: 200_000 }, _maxPriceBy: who })).toBe(200_000);
+    expect(ownMaxPrice({ computer: { maxPriceMicrosPerHour: 200_000 }, _maxPriceBy: agent })).toBe(200_000);
+    // #231 as it was: the price the form had quoted, no setter.
+    expect(ownMaxPrice({ computer: { cpu: 8, diskGb: 250, maxPriceMicrosPerHour: 357_000 } })).toBeUndefined();
+    expect(ownMaxPrice({ computer: { cpu: 8 }, _maxPriceBy: who })).toBeUndefined();
+    expect(ownMaxPrice({ computer: { maxPriceMicrosPerHour: 'cheap' }, _maxPriceBy: who })).toBeUndefined();
+  });
+
+  it('gives a sub-task no price of its parent\'s; one its creator sets is the creator\'s', () => {
+    const parent = { computer: { cpu: 4, diskGb: 80, maxPriceMicrosPerHour: 100_000 }, _maxPriceBy: { by: 'user:u1', label: 'Ann', at: 1 } };
+    expect(childComputer(parent, undefined)).toEqual({ cpu: 4, diskGb: 80 });
+    expect(childComputer(parent, { maxPriceMicrosPerHour: 50_000 })).toEqual({ cpu: 4, diskGb: 80, maxPriceMicrosPerHour: 50_000 });
+    expect(childPriceBy({ cpu: 4, maxPriceMicrosPerHour: 50_000 }, agent)).toEqual(agent);
+    expect(childPriceBy({ cpu: 4 }, agent)).toBeUndefined();
+  });
+
+  it('finds every stored price nobody set', () => {
     const rows = [
-      row('before', { createdAt: since - 1 }),
-      row('cli', { createdVia: { kind: 'cli', grantId: 'g', name: 'laptop' } }),
-      row('agent', { createdBy: agent }),
-      row('recorded', { params: { computer: { maxPriceMicrosPerHour: 332_000 }, _maxPriceBy: who } }),
-      row('none', {}, null),
+      { id: 'quoted', params: { computer: { cpu: 8, maxPriceMicrosPerHour: 357_000 } } },
+      { id: 'typed', params: { computer: { maxPriceMicrosPerHour: 1_000_000_000 }, _maxPriceBy: who } },
+      { id: 'agent', params: { computer: { maxPriceMicrosPerHour: 300_000 }, _maxPriceBy: agent } },
+      { id: 'zero', params: { computer: { maxPriceMicrosPerHour: 0 } } },
+      { id: 'none', params: { computer: { cpu: 2 } } },
     ];
-    expect(quotedMaxPrices(rows)).toEqual(new Map());
-  });
-
-  it('clears the copies its sub-tasks took of a cleared price, to any depth, and nothing else', () => {
-    const rows = [
-      row('p'),
-      row('child', { parentTaskId: 'p', createdBy: agent }),
-      row('grandchild', { parentTaskId: 'child', createdBy: agent }),
-      row('chose', { parentTaskId: 'p', createdBy: agent }, 500_000),
-      row('kept-parent', { createdBy: agent }),
-      row('child-of-kept', { parentTaskId: 'kept-parent', createdBy: agent }),
-    ];
-    expect([...quotedMaxPrices(rows).keys()].sort()).toEqual(['child', 'grandchild', 'p']);
-  });
-
-  it('leaves a price changed since creation — #1297\'s Allow or Run on, an edit — that its events show', () => {
-    // #230 stopped at $0.332/h, then its owner pressed "Allow $0.352/h": the price is theirs.
-    const allowed = row('allowed', {}, 352_000);
-    const unchanged = row('unchanged');
-    const seen: Record<string, number[]> = {
-      allowed: pricesSeen("This task's max price, $0.332/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h."),
-      unchanged: pricesSeen('Every computer this task can use at up to $0.332/h is full (Hetzner (tavya\'s): $0.352/h, above $0.332/h).'),
-    };
-    const child = row('child', { parentTaskId: 'allowed', createdBy: agent }, 352_000);
-    expect(quotedMaxPrices([allowed, unchanged, child], since, (id) => seen[id] ?? [])).toEqual(new Map([['unchanged', 332_000]]));
-  });
-
-  it('reads the max price a task\'s recorded text names, and nothing else', () => {
-    expect(pricesSeen("This task's max price, $0.332/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h "
-      + "(…). Run on Google Cloud (tavya's) at $0.536/h to start now, or allow $0.352/h to wait for Hetzner (tavya's).")).toEqual([332_000]);
-    expect(pricesSeen('Its max price ($0.1/h) is below every computer that can take it.')).toEqual([100_000]);
-    expect(pricesSeen('Every computer this task can use at up to $0.085/h is full (AWS: $0.19/h, above $0.085/h).')).toEqual([85_000, 85_000]);
-    expect(pricesSeen('Waiting for a machine: cheapest that fits at $0.2/h')).toEqual([]);
+    expect(unsetMaxPrices(rows)).toEqual(new Map([['quoted', 357_000], ['zero', 0]]));
   });
 
   it('drops the price and only the price from a Computer', () => {
@@ -95,45 +65,77 @@ describe('which stored max prices were only the shown price', () => {
   });
 });
 
+describe.each(storeBackends)('the max price a task runs under ($name)', ({ open }) => {
+  it('is its own when someone set it, else its Task default read now; never a price it started with', async () => {
+    const { saveProjectComputer } = await import('../src/platform/computer-settings.js');
+    const store = await open();
+    const p = await store.createProject(`Live price ${Math.random()}`, {});
+    await store.setOrganizationMembership(p.organizationId ?? 'org_personal', 'u1', 'member');
+    const make = (title: string, params: Record<string, unknown>) => store.createTask({
+      projectId: p.id, title, workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: title, ...params }, createdBy: person as never } as never);
+    const price = async (id: string) => (await store.effectiveTaskConfig(p.id, id)).maxPriceMicrosPerHour;
+
+    const typed = await make('typed', { computer: { cpu: 8, maxPriceMicrosPerHour: 200_000 }, _maxPriceBy: who });
+    const quoted = await make('quoted', { computer: { cpu: 8, diskGb: 250, maxPriceMicrosPerHour: 357_000 } });
+    expect(await price(typed.id)).toBe(200_000);
+    expect(await price(quoted.id)).toBeUndefined();
+    expect((await store.effectiveTaskConfig(p.id, quoted.id)).resources).toMatchObject({ cpu: 8 });
+
+    // A price in the settings it started with is not a limit; its size still is.
+    await store.claimTaskStart(quoted.id, { computer: { cpu: 8, diskGb: 250, maxPriceMicrosPerHour: 357_000 } }, 'run' as never);
+    expect(await price(quoted.id)).toBeUndefined();
+
+    // A Task default is read as it is now, also by a task already running.
+    await saveProjectComputer(store, (await store.getProject(p.id))!, { maxPriceMicrosPerHour: 100_000 }, { hosted: false });
+    expect(await price(quoted.id)).toBe(100_000);
+    expect(await price(typed.id)).toBe(200_000);
+    await saveProjectComputer(store, (await store.getProject(p.id))!, {}, { hosted: false });
+    expect(await price(quoted.id)).toBeUndefined();
+
+    // Removing its own takes effect at once: the next read has none (pramana #231's case).
+    await store.patchTaskParams(typed.id, { computer: { cpu: 8 }, _maxPriceBy: null });
+    expect(await price(typed.id)).toBeUndefined();
+    await store.close();
+  });
+});
+
 describe.each(storeBackends)('the one-time clean-up ($name)', ({ open }) => {
-  it('clears quoted max prices, keeps the rest, and records each in the audit log', async () => {
+  it('clears every price nobody set, after a dry run that changes nothing, and records each in the audit log', async () => {
     const store = await open({ hosted: true });
     const p = await store.createProject(`Max price ${Math.random()}`, { worldProvider: 'any' });
     await store.setOrganizationMembership(p.organizationId ?? 'org_personal', 'u1', 'member');
-    const make = (title: string, params: Record<string, unknown>, extra: Record<string, unknown> = {}) => store.createTask({
-      projectId: p.id, title, workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: title, ...params }, createdBy: person as never, ...extra } as never);
-    const older = await make('older', { computer: { maxPriceMicrosPerHour: 90_000 } });
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    const from = Date.now();
-    const fork = await make('fork', { computer: { maxPriceMicrosPerHour: 332_000 }, triggers: [{ kind: 'dependency', tasks: [older.id] }] });
-    const sized = await make('sized', { computer: { cpu: 8, maxPriceMicrosPerHour: 332_000 } });
-    const child = await make('child', { computer: { cpu: 8, maxPriceMicrosPerHour: 332_000 } }, { parentTaskId: sized.id, createdBy: { kind: 'task-agent', taskId: sized.id, role: 'do' } });
-    const typedLater = await make('recorded', { computer: { maxPriceMicrosPerHour: 200_000 }, _maxPriceBy: who });
-    // Stopped at the shown $0.332/h, then raised with "Allow $0.352/h" (#1297): kept.
-    const allowed = await make('allowed', { computer: { maxPriceMicrosPerHour: 352_000 } });
-    await store.appendEvent({ taskId: allowed.id, type: 'view.updated', ts: Date.now(), payload: { error:
-      "This task's max price, $0.332/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h." } });
-    // Waited at its own, unchanged price: cleared.
-    await store.appendEvent({ taskId: fork.id, type: 'world.routed', ts: Date.now(), payload: { reason:
-      'Every computer this task can use at up to $0.332/h is full', rejected: [{ provider: 'hetzner', reason: '$0.352/h, above $0.332/h' }] } });
-    const viaCli = await make('cli', { computer: { maxPriceMicrosPerHour: 100_000 } }, { createdVia: { kind: 'cli', grantId: 'g', name: 'laptop' } });
-
-    const cleared = await store.clearQuotedMaxPrices(from);
-    expect(Object.fromEntries(cleared)).toEqual({ [child.id]: 332_000, [fork.id]: 332_000, [sized.id]: 332_000 });
+    const make = (title: string, params: Record<string, unknown>) => store.createTask({
+      projectId: p.id, title, workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: title, ...params }, createdBy: person as never } as never);
+    const quoted = await make('quoted', { computer: { cpu: 8, maxPriceMicrosPerHour: 357_000 }, triggers: [{ kind: 'dependency', tasks: ['task_x'] }] });
+    const bare = await make('bare', { computer: { maxPriceMicrosPerHour: 332_000 } });
+    const typed = await make('typed', { computer: { maxPriceMicrosPerHour: 200_000 }, _maxPriceBy: who });
+    const byAgent = await make('agent', { computer: { maxPriceMicrosPerHour: 300_000 }, _maxPriceBy: agent });
+    const plain = await make('plain', { computer: { cpu: 2 } });
+    const organizationId = (await store.getProject(p.id))!.organizationId ?? 'org_personal';
     const params = async (id: string) => (await store.getTask(id))!.params;
-    expect((await params(fork.id)).computer ?? undefined).toBeUndefined();
-    expect((await params(fork.id)).triggers).toEqual([{ kind: 'dependency', tasks: [older.id] }]);
-    expect((await params(sized.id)).computer).toEqual({ cpu: 8 });
-    expect((await params(child.id)).computer).toEqual({ cpu: 8 });
-    expect((await params(older.id)).computer).toEqual({ maxPriceMicrosPerHour: 90_000 });
-    expect((await params(typedLater.id)).computer).toEqual({ maxPriceMicrosPerHour: 200_000 });
-    expect((await params(viaCli.id)).computer).toEqual({ maxPriceMicrosPerHour: 100_000 });
-    expect((await params(allowed.id)).computer).toEqual({ maxPriceMicrosPerHour: 352_000 });
-    const audit = await store.auditRecentByActionPrefix('task.max-price.cleared');
-    expect(audit.map((entry) => (typeof entry.detail === "string" ? JSON.parse(entry.detail) : entry.detail)).sort((a, b) => a.taskId.localeCompare(b.taskId)))
-      .toEqual([fork.id, sized.id, child.id].sort().map((taskId) => ({ taskId, maxPriceMicrosPerHour: 332_000 })));
+
+    const dry = await store.clearUnsetMaxPrices({ dryRun: true });
+    expect(Object.fromEntries([...dry].filter(([id]) => [quoted.id, bare.id, typed.id, byAgent.id, plain.id].includes(id))))
+      .toEqual({ [quoted.id]: { price: 357_000, organizationId }, [bare.id]: { price: 332_000, organizationId } });
+    expect((await params(quoted.id)).computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: 357_000 });
+
+    const cleared = await store.clearUnsetMaxPrices();
+    expect([...cleared.keys()].sort()).toEqual([...dry.keys()].sort());
+    expect((await params(quoted.id)).computer).toEqual({ cpu: 8 });
+    expect((await params(quoted.id)).triggers).toEqual([{ kind: 'dependency', tasks: ['task_x'] }]);
+    expect((await params(bare.id)).computer ?? undefined).toBeUndefined();
+    expect((await params(typed.id)).computer).toEqual({ maxPriceMicrosPerHour: 200_000 });
+    expect((await params(byAgent.id)).computer).toEqual({ maxPriceMicrosPerHour: 300_000 });
+    expect((await params(plain.id)).computer).toEqual({ cpu: 2 });
+    const audit = (await store.auditRecentByActionPrefix('task.max-price.cleared'))
+      .map((entry) => (typeof entry.detail === 'string' ? JSON.parse(entry.detail) : entry.detail))
+      .filter((detail) => [quoted.id, bare.id].includes(detail.taskId));
+    expect(audit.sort((a, b) => a.taskId.localeCompare(b.taskId))).toEqual([
+      { taskId: quoted.id, maxPriceMicrosPerHour: 357_000, reason: 'nobody set it' },
+      { taskId: bare.id, maxPriceMicrosPerHour: 332_000, reason: 'nobody set it' },
+    ].sort((a, b) => a.taskId.localeCompare(b.taskId)));
     // Again: nothing left to clear.
-    expect((await store.clearQuotedMaxPrices(from)).size).toBe(0);
+    expect((await store.clearUnsetMaxPrices()).size).toBe(0);
     await store.close();
   });
 });
