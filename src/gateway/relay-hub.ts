@@ -404,7 +404,11 @@ export class RelayHub {
   async confirmOnline(owner: string): Promise<boolean> {
     const conn = this.relay(owner, pickComputer(this.computers(owner))?.id);
     if (!conn) return false;
-    await this.queue(() => this.returned(conn, true));
+    // The queue logs and swallows its work's failures (presence work must not stop the
+    // hub); the press is told of its own, so a step left open never answers 200.
+    let failure: unknown;
+    await this.queue(() => this.returned(conn, true).catch((error) => { failure = error ?? new Error('settling failed'); throw error; }));
+    if (failure) throw failure;
     return true;
   }
 

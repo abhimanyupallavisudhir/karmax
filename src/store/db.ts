@@ -312,7 +312,8 @@ const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.res
  * when the relay comes online. Raised as `relay.approval-requested`, it is no
  * approval (nobody can grant it), so it lists as `needs-you` of its own, beside
  * any approval rather than in its place (pramana#292). As SQL, over events `e`. */
-const TURN_ON_ASK = "(e.type='relay.approval-requested' AND json_extract(e.payload, '$.want')='online')";
+// COALESCE: an approval's event has no `want`, and `NOT (… AND NULL)` is NULL, which would leave it out.
+const TURN_ON_ASK = "(e.type='relay.approval-requested' AND COALESCE(json_extract(e.payload, '$.want'), '')='online')";
 const isTurnOnAsk = (ev: { type: string; payload: Record<string, unknown> }) => ev.type === 'relay.approval-requested' && ev.payload.want === 'online';
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
   'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed', 'environment.approval-dismissed'];
@@ -7878,20 +7879,30 @@ export class Store {
   }
 
   /**
-   * List again the requests still pending whose rows an older build deleted: a
+   * List again the requests still open whose rows an older build deleted: a
    * newer ask on the task (an agent's question) replaced its approval row, and the
    * request stayed open in nobody's For me (pramana#292's browser cards). Quietly,
    * as raiseHold does: listed, unread, nobody notified again. Idempotent: a person
    * with the task's approval row is left alone. Returns how many rows it listed.
+   *
+   * Open is the request's own record saying so (`taskRequests`, the Status card's
+   * source, state `open`: the same rule as task-needs' `openRequests`), never the
+   * events alone: a request can close without its closing event (an organization
+   * card's spend, #1566; an app connection on a failed task). The events only find
+   * candidates and whom each asked. Done, cancelled and failed tasks are left out.
    */
   async restoreRequestRows(): Promise<number> {
     const asks = (await this.db.prepare(`SELECT e.seq, e.taskId, e.type, e.payload, e.ts FROM events e JOIN tasks t ON t.id=e.taskId
       WHERE e.type IN (${APPROVAL_ASKS}) AND NOT ${TURN_ON_ASK}
-        AND COALESCE(json_extract(t.lastView, '$.status'), '') NOT IN ('done', 'cancelled')
+        AND COALESCE(json_extract(t.lastView, '$.status'), '') NOT IN ('done', 'cancelled', 'failed')
         AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId
           AND r.type IN (${APPROVAL_SILENCERS}) AND r.seq > e.seq
           AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
       ORDER BY e.seq`).all()) as Array<{ seq: number | string; taskId: string; type: string; payload: string; ts: number | string }>;
+    if (!asks.length) return 0;
+    // Imported here: the request services read the store (a cycle at module load).
+    const { taskRequests } = await import('../platform/task-asks.js');
+    const open = new Map<string, Set<string>>();
     let restored = 0;
     for (const ask of asks) {
       const task = (await this.getTaskShallow(String(ask.taskId)));
@@ -7899,9 +7910,14 @@ export class Store {
       if (!task || !project?.organizationId) continue;
       let payload: Record<string, unknown>;
       try { payload = JSON.parse(String(ask.payload)) as Record<string, unknown>; } catch { continue; }
-      if (!(await this.requestRecordOpen(String(ask.type), payload))) continue;
-      for (const userId of new Set((await this.approvalRecipients(task, project.organizationId, { type: String(ask.type), payload })))) {
-        if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND kind='approval-requested'").get(userId, task.id))) continue;
+      const missing: string[] = [];
+      for (const userId of new Set((await this.approvalRecipients(task, project.organizationId, { type: String(ask.type), payload }))))
+        if (!(await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND kind='approval-requested'").get(userId, task.id))) missing.push(userId);
+      if (!missing.length) continue;
+      if (!open.has(task.id)) open.set(task.id, new Set((await taskRequests(this, project.organizationId, task.id).catch(() => []))
+        .filter((request) => request.state === 'open').map((request) => request.id)));
+      if (!open.get(task.id)!.has(String(payload.requestId ?? ''))) continue;
+      for (const userId of missing) {
         restored += Number((await this.db.prepare(`INSERT OR IGNORE INTO inbox
           (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
           VALUES (?, ?, ?, ?, ?, 'approval-requested', ?, 1, 1, ?)`).run(newId('inbox'), project.organizationId, userId,
@@ -7909,18 +7925,6 @@ export class Store {
       }
     }
     return restored;
-  }
-
-  /**
-   * Whether a request is still open by its own record, where the event pair
-   * can miss its end: a spend decided, settled, cancelled or expired without a
-   * `spend.approval-resolved` (an organization card's approval, #1566). Other
-   * kinds: their resolving events are the record.
-   */
-  private async requestRecordOpen(type: string, payload: Record<string, unknown>): Promise<boolean> {
-    if (type !== 'spend.approval-requested') return true;
-    const row = (await this.db.prepare('SELECT status FROM payment_spend_requests WHERE id=?').get(String(payload.requestId ?? ''))) as { status?: string } | undefined;
-    return !!row && ['pending_approval', 'needs_funding'].includes(String(row.status));
   }
 
   /**

@@ -299,6 +299,8 @@ describe.each(storeBackends)('attention asks ($name)', ({ open }) => {
     const project = await store.createProject('App', {}, organization.id);
     const task = await store.createTask({ projectId: project.id, title: 'Fix', workflow: 'software-dev',
       workflowVersion: '1.0.0', params: { prompt: 'p' }, createdBy: { kind: 'user', userId: 'owner' } });
+    // The request's own record (as VaultItems keeps it): open, so boot may list it again below.
+    await store.kvSet(`vault:requests:${organization.id}`, JSON.stringify([{ id: 'vreq_1', taskId: task.id, mode: 'use', name: 'GitHub', status: 'pending', createdAt: 1_000 }]));
     await store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: 1_000,
       payload: { requestId: 'vreq_1', status: 'approval-needed', mode: 'use', kind: 'access', itemId: 'vi_1' } });
     expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['approval-requested']);
@@ -323,5 +325,10 @@ describe.each(storeBackends)('attention asks ($name)', ({ open }) => {
     expect((await store.attentionAsks('owner', organization.id)).get(task.id)).toBeUndefined();
     await store.pruneStaleInbox();
     expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['approval-requested']);
+    // Closed by its record without a closing event, it is no ask: the Review itself is listed.
+    await store.kvSet(`vault:requests:${organization.id}`, JSON.stringify([{ id: 'vreq_1', taskId: task.id, mode: 'use', name: 'GitHub', status: 'approved', createdAt: 1_000 }]));
+    await (store as any).deleteInbox("taskId=? AND kind='approval-requested'", [task.id]);
+    await store.pruneStaleInbox();
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['review-requested']);
   });
 });

@@ -255,6 +255,15 @@ describe('browsing relays through the gateway', () => {
     // The same right as ticking any Status item: someone who may not edit the task is refused.
     const outsider = (await tokens.mintPrincipal('user:jane', ['task:read', 'project:read'] as any, shop.id, undefined, org)).token;
     expect([403, 404]).toContain((await call(outsider, 'PATCH', `/api/tasks/${own.id}/status/${id}`, { done: true })).status);
+    // …and only its owner may say they turned it on: not a teammate who may edit the task, not the task's own agent.
+    const caps = await authorization.capabilities('user:abhi', shop.id, org);
+    expect(caps).toContain('task:conversation:message');
+    const teammate = (await tokens.mintPrincipal('user:jane', caps, shop.id, undefined, org)).token;
+    for (const refused of [teammate, token]) {
+      const answer = await call(refused, 'PATCH', `/api/tasks/${own.id}/status/${id}`, { done: true });
+      expect(answer.status).toBe(403);
+      expect(answer.body.error).toBe('Only the person whose computer it is can say they turned it on.');
+    }
     expect(signals.filter((s) => s.id === own.id && s.name === 'followUp')).toEqual([]);
     expect(JSON.parse((await store.kvGet(`relay:request:${id}`))!)).toMatchObject({ status: 'pending' });
   });
@@ -269,6 +278,7 @@ describe('browsing relays through the gateway', () => {
     const id = (await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Blocked.' })).body.requestId;
     const abhi = await person('abhi');
     const tick = () => call(abhi, 'PATCH', `/api/tasks/${own.id}/status/${id}`, { done: true });
+    const tick2 = (step: string) => call(abhi, 'PATCH', `/api/tasks/${own.id}/status/${step}`, { done: true });
     const wakes = () => signals.filter((s) => s.id === own.id && s.name === 'followUp');
     // The relay starts; the person presses "I did it" over and over while it arrives.
     relayOf('abhi', abhi, sitePort);
@@ -299,6 +309,25 @@ describe('browsing relays through the gateway', () => {
     await (gateway as any).relayHub.settle();
     expect(JSON.parse((await store.kvGet(`relay:request:${late}`))!)).toMatchObject({ status: 'allowed' });
     expect(wakes()).toHaveLength(2);
+
+    // Online, but settling fails: the press is told so, never 200 with its step still open.
+    const hub = (gateway as any).relayHub;
+    const failing = (await (await import('../src/platform/relays.js')).openRelayRequest(store, { taskId: own.id, projectId: own.projectId,
+      organizationId: org, owner: 'abhi', requester: 'abhi', want: 'online' })).request.id;
+    const returned = hub.returned;
+    hub.returned = async () => { throw new Error('store unavailable'); };
+    try {
+      await expect(hub.confirmOnline('abhi')).rejects.toThrow('store unavailable');
+      expect((await tick2(failing)).status).toBe(500);
+      // …nor when its relay is online and nothing settled the step.
+      hub.returned = async () => new Set<string>();
+      const unsettled = await tick2(failing);
+      expect(unsettled.status).toBe(409);
+      expect(unsettled.body.error).toBe('Online as Abhimanyu, but this step did not tick. Try again in a moment.');
+    } finally { hub.returned = returned; }
+    expect(JSON.parse((await store.kvGet(`relay:request:${failing}`))!)).toMatchObject({ status: 'pending' });
+    expect(wakes()).toHaveLength(2);
+    expect((await tick2(failing)).status).toBe(200);
   }, 30_000);
 
   it('what the relay tells an agent: mid-turn at once, waiting on it now, otherwise on its next turn without waking it', async () => {

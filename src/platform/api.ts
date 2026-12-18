@@ -6091,7 +6091,7 @@ export class KarmaxApi {
     opts: { confirmOnline?: (owner: string) => Promise<boolean> } = {}): Promise<TodoItemView> {
     const { task, caller } = await this.todoTask(token, taskId, true);
     const turnOn = await this.turnOnStep(task.id, itemId);
-    if (turnOn) return this.tickTurnOnStep(token, task, turnOn, patch, opts.confirmOnline);
+    if (turnOn) return this.tickTurnOnStep(token, task, caller, turnOn, patch, opts.confirmOnline);
     const linked = await this.todoInputTask(token, task, patch);
     const result = await this.withTodoAttachments(task, caller, itemId, linked,
       (attached) => this.todos.update(taskId, task.projectId, caller, itemId, attached as TodoInput & Record<string, unknown>));
@@ -6122,8 +6122,11 @@ export class KarmaxApi {
    * one line naming the account the relay must be signed in as — a person with
    * two accounts turns on the other one's (pramana#292).
    */
-  private async tickTurnOnStep(token: string, task: TaskRecord, request: RelayRequest, patch: Record<string, unknown>,
+  private async tickTurnOnStep(token: string, task: TaskRecord, caller: TodoCaller, request: RelayRequest, patch: Record<string, unknown>,
     confirmOnline: ((owner: string) => Promise<boolean>) | undefined): Promise<TodoItemView> {
+    // Its owner's step, as its card's "I did it" is theirs alone (`decider: owner`): not a teammate's,
+    // and not an agent's, whatever it may say in the conversation.
+    if (caller.userId !== request.owner) throw new CapabilityError('Only the person whose computer it is can say they turned it on.');
     if (patch.done !== true || Object.keys(patch).some((key) => key !== 'done'))
       throw new ValidationError('This step ticks itself once that computer is online: “I did it” ({done: true}) asks tavya to check now.');
     const item = async () => {
@@ -6132,8 +6135,12 @@ export class KarmaxApi {
       return found;
     };
     if (request.status !== 'pending') return item();
-    if (confirmOnline && await confirmOnline(request.owner)) return item();
     const name = (await this.deps.store.userDisplayName(request.owner)) ?? 'its owner';
+    if (confirmOnline && await confirmOnline(request.owner)) {
+      // Online is not yet done: answer 200 only once the step is ticked (settled, by this press or another).
+      if ((await relayRequest(this.deps.store, request.id))?.status !== 'pending') return item();
+      throw new ConflictError(`Online as ${name}, but this step did not tick. Try again in a moment.`);
+    }
     throw new ConflictError(`Not online yet as ${name}: turn on browsing in the tavya app, or run \`tavya relay\`, signed in as that account.`);
   }
 
