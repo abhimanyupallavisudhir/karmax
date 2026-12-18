@@ -70,8 +70,8 @@ function constant(name) {
       };
     });
     await page.addScriptTag({ content: [
-      constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'const alertsHere = new Set();', 'function syncDocumentTitle() {}', 'function resyncPushNotifications() {}',
-      ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'inboxUnreadCount', 'taskHasUnreadAsk', 'unreadRow', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
+      constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'const alertsHere = new Set();', 'function syncDocumentTitle() {}', 'function syncAppBadge() {}', 'function syncRailNav() {}', 'function resyncPushNotifications() {}',
+      ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'forMeCount', 'taskHasUnreadAsk', 'unreadRow', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
         'isInboxNotice', 'inboxNotices', 'inboxNoticesHtml', 'inboxNoticeRows', 'inboxNoticeHtml', 'withInboxNotices', 'rowUrgencyHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
         'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowAskHtml', 'rowAskDecisionsHtml', 'rowStatusSteps', 'statusUnseenChip', 'accountWaitReason', 'stoppedHold', 'taskStatus', 'statusTone', 'statusHtml', 'viewStatusHtml', 'archiveTitle', 'archiveButtonHtml', 'taskRow'].map(fn),
       ...['ARCHIVE_ICON', 'UNARCHIVE_ICON'].map((name) => src.match(new RegExp(`const ${name} = [^\\n]*`))[0]),
@@ -152,7 +152,8 @@ function constant(name) {
     if (dir) await page.screenshot({ path: path.join(dir, 'notices-mobile.png'), fullPage: true });
     await page.setViewportSize({ width: 320, height: 700 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no overflow on small phones');
-    // The real loader: one badge over every organization, whichever page is open.
+    // The real loader: one badge over every organization, whichever page is open:
+    // For me's tasks everywhere (the server's count) and every notice.
     await page.addScriptTag({ content: ['loadInbox', 'inboxState', 'inboxArrivals', 'spaceOut', 'scheduleHomeRefresh'].map(fn).join('\n') + '\nconst automatic = (_name, run) => run(); let homeRefreshTimer = null; const HOME_REFRESH_MS = 10; function refreshForMeCounts() {} function readAsksOnScreen() {} async function checkMissedAlert() {} function refreshListQuietly() {}' });
     await page.evaluate(() => {
       document.body.insertAdjacentHTML('afterbegin', '<a id="bell"><span id="bell-badge"></span></a>');
@@ -163,12 +164,13 @@ function constant(name) {
       window.bgRenderMain = () => {};
       window.api = async url => {
         const organizationId = new URL(url, location.origin).searchParams.get('organizationId');
-        return [{ id: organizationId, organizationId, kind: 'escalated', actionable: true, urgency: 'high', unread: true, createdAt: Date.now(), taskId: organizationId }];
+        return [{ id: organizationId, organizationId, kind: 'escalated', actionable: true, urgency: 'high', unread: true, createdAt: Date.now() }];
       };
+      S.forMeCounts = { total: 3, counts: {}, organizations: { personal: 1, team: 2 } };
     });
     for (const org of ['personal', 'team', null]) {
       await page.evaluate(async org => { S.organizationId = org; await loadInbox(); }, org);
-      assert.equal(await page.locator('#bell-badge').textContent(), '2');
+      assert.equal(await page.locator('#bell-badge').textContent(), '5');
     }
     console.log('Inbox browser checks passed (notices as task rows, slugs, unread edge, themes, mobile, badge).');
   } finally { await browser.close(); }

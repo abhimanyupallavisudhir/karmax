@@ -20,10 +20,10 @@ test('RQ-11: a hidden tab holds the reads live messages ask for, and reads each 
   const reads = [];
   for (const name of ['task', 'counts', 'task', 'home', 'task']) ctx.automatic(name, () => reads.push(name));
   ctx.automatic('inbox', () => reads.push('inbox'));
-  assert.deepEqual(reads, ['inbox'], 'only the inbox is read out of sight: the title count, the notification');
+  assert.deepEqual(reads, ['counts', 'inbox'], 'only the inbox and For me\'s count are read out of sight: the title count, the notification');
   document.hidden = false;
   ctx.releaseHeldReads();
-  assert.deepEqual(reads, ['inbox', 'task', 'counts', 'home'], 'each held read once, the latest of its kind');
+  assert.deepEqual(reads, ['counts', 'inbox', 'task', 'home'], 'each held read once, the latest of its kind');
   ctx.releaseHeldReads();
   assert.equal(reads.length, 4);
   ctx.automatic('task', () => reads.push('task'));

@@ -247,7 +247,7 @@ export const STORE_TASKS: readonly StoreTask[] = [
     // it in the CEO project from any of the organization's projects).
     id: JUDGE_TEMPLATE_ID,
     name: JUDGE_TITLE,
-    summary: 'An Authorizer with the full authority of a project, or of the whole organization, approves agents’ requests for permissions, credentials and app accounts, so they need not wait for a person.',
+    summary: 'The Approver: an Authorizer with the full authority of a project, or of the whole organization, approves agents’ requests for access, vault items and app accounts, so they need not wait for a person.',
     task: { title: JUDGE_TITLE, prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
       params: { avatar: JUDGE_AVATAR, judge: ALL_DUTIES } },
   },

@@ -226,6 +226,9 @@ describe('who may decide a permission request (task #1093: routing decides who i
       const [shown] = await f.api.listPermissionRequests(admin, { organizationId: f.organization.id, taskId: f.child.id });
       expect(shown).toMatchObject({ mayApprove: true, mayDeny: true });
       expect(shown!.waitingOn).toBeUndefined();
+      // Its card says who decides, the reader first, and why (CC-2).
+      expect((shown as any).decider.who).toMatch(/^you, .+ or /);
+      expect((shown as any).decider.why).toMatch(/^Anyone who holds this access where it is asked can grant it\./);
       // …and the gateway does not refuse it.
       const approved = await resolve(f, admin, id, 'approve');
       expect(approved).toMatchObject({ status: 'granted', resolution: { action: 'approve', by: 'user:admin' } });

@@ -533,3 +533,10 @@ the process's RSS and Node's ArrayBuffer bytes every 25 ms; once with the proces
 - [10x256mib-no-budget.json](restic-native-write-memory-2026-12-17/10x256mib-no-budget.json) — the same without it: peak RSS 2,163 MiB, ArrayBuffers 894 MiB, 1,374 MiB counted, 56 MiB/s.
 - [20x128mib-budget.json](restic-native-write-memory-2026-12-17/20x128mib-budget.json) — 20 × 128 MiB with the budget: peak RSS 1,231 MiB, ArrayBuffers 400 MiB, 54 MiB/s.
 - [20x128mib-no-budget.json](restic-native-write-memory-2026-12-17/20x128mib-no-budget.json) — the same without it: peak RSS 2,393 MiB, ArrayBuffers 1,565 MiB, 54 MiB/s.
+
+## Sharing after review (task #1556)
+
+Wiki `features/project-files` § Sharing. Local Postgres 15 and SQLite:
+
+- [file-link-follow-2026-12-17.json](file-link-follow-2026-12-17.json) — Latest links following their file at 3.01 M log rows: nothing new p50 1.04 / p95 1.37 ms (PG), 0.20 / 0.34 ms (SQLite); first serve after an edit, rename or delete 1.6 / 2.3 ms (PG); backfill of old moves 8.3 s (PG), 6.4 s (SQLite).
+- [file-share-creators-2026-12-17.json](file-share-creators-2026-12-17.json) — the sharer's access read on every serve, 40k grants: link serve p50 1.29 → 1.90 ms, p95 1.84 → 2.56 ms (PG); 0.21 → 0.43 ms (SQLite).

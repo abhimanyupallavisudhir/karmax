@@ -112,7 +112,7 @@ it('restores a backup over lost state, and the console carries the restored task
   }));
   await step('open Passwords & payments', () => page.goto(`${app!.url}/personal/settings#settings-payments`));
   await step('the restored vault item is listed', async () => {
-    await page.locator('#vault-manage-open').getByText('1 item').waitFor();
+    await page.locator('#vault-manage-open .vault-manage-count', { hasText: /^1$/ }).waitFor();
     await page.locator('#vault-manage-open').click();
     await page.getByText('Restorable login').first().waitFor();
   });

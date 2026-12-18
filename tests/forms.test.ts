@@ -52,7 +52,7 @@ describe('task forms, drafts, settings, agent resume (end-to-end)', () => {
     expect(mergeOnly.params.find((f: any) => f.type === 'agent')).toMatchObject({ name: 'agent:do', role: 'do', label: 'Agent' });
     expect(mergeOnly.params.some((f: any) => f.name === 'agent:merge')).toBe(false);
     // each workflow serves its own lifecycle stages (drives the pipeline UI)
-    expect(sd.stages.map((s: any) => s.key)).toEqual(['setup', 'do', 'pr', 'review', 'merge', 'done']);
+    expect(sd.stages.map((s: any) => s.key)).toEqual(['do', 'review', 'merge', 'done']);
     // Hidden workflows still need schemas to edit existing drafts. Visibility in
     // the new-task picker is independent of this endpoint.
     const justDo = schema.find((s: any) => s.name === 'just-do');

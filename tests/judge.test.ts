@@ -75,9 +75,9 @@ describe('the Authorizer from the Task store', () => {
   it('installs in a plain project: it approves requests, never touches the Responder or Review route, and a second install opens it', async () => {
     const f = await fixture();
     const offered = await entry(f);
-    expect(offered).toMatchObject({ name: 'Approve agent requests on your behalf (risky)', repeatable: false, installed: [], scope: 'project',
-      can: 'Everything a Project maintainer can do in this project, with every vault credential',
-      task: { title: 'Approve agent requests on your behalf (risky)', authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+    expect(offered).toMatchObject({ name: 'Approver: decides agents’ requests on your behalf (risky)', repeatable: false, installed: [], scope: 'project',
+      can: 'Everything a Project maintainer can do in this project, with every vault item',
+      task: { title: 'Approver: decides agents’ requests on your behalf (risky)', authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
         params: { avatar: { callableBy: ['@project'], roles: ['confirm'] }, judge: { approves: true } } } });
     const defaults = { responder: { kind: 'human', audience: ['@maintainers'] }, otherAttempts: 'keep' };
     await f.store.setSettings(f.project.id, '__common__', defaults);
@@ -178,7 +178,7 @@ describe('the Authorizer from the Task store', () => {
   it('on the organization’s CEO project it is the organization’s: Super-administrator across the organization', async () => {
     const f = await fixture();
     const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
-    expect(await entry(f, ceo.id)).toMatchObject({ installed: [], scope: 'organization', can: 'Everything a Super-administrator can do in this organization, with every vault credential',
+    expect(await entry(f, ceo.id)).toMatchObject({ installed: [], scope: 'organization', can: 'Everything a Super-administrator can do in this organization, with every vault item',
       task: { title: JUDGE_TITLE, authorization: { level: 'superadmin', scope: 'organization' } } });
     await expect(f.api.runStoreTask(await f.tokenFor('lead', ceo.id), ceo.id, JUDGE_TEMPLATE_ID)).rejects.toThrow();
     const avatar = await f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID);

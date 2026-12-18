@@ -71,7 +71,7 @@ describe('the Authorizer in the Task store', () => {
   };
   const judgeOf = async (projectId: string) => (await store.listTasks(projectId)).find((task) => task.params?.template === 'avatar');
 
-  const TITLE = 'Approve agent requests on your behalf (risky)';
+  const TITLE = 'Approver: decides agents’ requests on your behalf (risky)';
   const segment = (page: Page, scope: string) => page.locator(`.tf-where-scope [data-scope="${scope}"]`);
 
   it('is titled for what it does, says where under it, and installs in one click after the Authorizer notice', async () => {
@@ -191,7 +191,7 @@ describe('the Authorizer in the Task store', () => {
     await form.locator('#tf-project').click();
     expect(await form.locator('.project-pick-opt').allTextContents()).toEqual(['Factory', 'Plant']);
     await page.keyboard.press('Escape');
-    expect(await form.locator('.tf-judge-can').textContent()).toBe('Everything a Project maintainer can do in this project, with every vault credential');
+    expect(await form.locator('.tf-judge-can').textContent()).toBe('Everything a Project maintainer can do in this project, with every vault item');
     if (shots) { await page.waitForTimeout(600); await form.locator('.tf-head').screenshot({ path: path.join(shots, 'store-form-head-project.png') }); }
 
     // What you switched comes along; the words are the organization's.
@@ -201,7 +201,7 @@ describe('the Authorizer in the Task store', () => {
     const moved = page.locator('#tf-page:not([aria-busy])');
     await moved.locator('.tf-where-scope [data-scope="organization"][aria-checked="true"]').waitFor();
     expect(await moved.locator('#tf-project').count()).toBe(0);
-    expect(await moved.locator('.tf-judge-can').textContent()).toBe('Everything a Super-administrator can do in this organization, with every vault credential');
+    expect(await moved.locator('.tf-judge-can').textContent()).toBe('Everything a Super-administrator can do in this organization, with every vault item');
     expect(await moved.locator('.tf-judge-duties label', { hasText: 'Approves requests' }).locator('input').isChecked()).toBe(false);
     expect(await moved.locator('textarea[data-field="prompt"]').inputValue()).toMatch(/people of this organization/);
     if (shots) { await page.waitForTimeout(600); await moved.locator('.tf-head').screenshot({ path: path.join(shots, 'store-form-head-organization.png') }); }
@@ -271,7 +271,7 @@ describe('the Authorizer in the Task store', () => {
     expect(await own.locator('#tf-queue').textContent()).toMatch(/^Save/);
     expect(await own.locator('#tf-save-avatar').count()).toBe(0);
     // (This gateway has no authorization service, so no level is stored: only its vault shows.)
-    expect(await own.locator('.tf-judge-can').textContent()).toMatch(/with every vault credential$/);
+    expect(await own.locator('.tf-judge-can').textContent()).toMatch(/with every vault item$/);
     // Saving writes the task, then leaves its form like Back. Wait for that before opening
     // the form again: a reload made before it lands is overtaken by it, onto the project page.
     const formUrl = page.url();

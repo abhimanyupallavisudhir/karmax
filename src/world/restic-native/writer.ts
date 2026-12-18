@@ -18,10 +18,17 @@ import { writeBudget } from './write-budget.js';
  * (one blob type per pack, each blob encrypted on its own and, in format 2,
  * zstd-compressed first; the header encrypted at the end; at most PACK_BYTES),
  * then one index file lists them. Append-only: it never replaces or deletes a
- * file, only adds them (and removes its own lock, lock.ts).
+ * file, only adds them (and removes its own lock, lock.ts) — except, after a
+ * failure, the packs it stored itself that no index lists yet ({@link abandon}).
  *
  * Run it holding the repository's lock (lock.ts): a pack uploaded but not yet
  * in an index is exactly what a concurrent prune deletes.
+ *
+ * Nothing waits for ever (wiki planned/files-drive § Native writer failures):
+ * a source that sends nothing for STALL_MS, or a file the storage has not
+ * stored STALL_MS after it was sent, fails the write (RepositoryWriteStalled),
+ * so a hung upload gives its share of the write budget back, and the
+ * repository's lock with the write.
  */
 
 /** restic's default pack size: a pack is closed before it would pass it. */
@@ -34,6 +41,23 @@ const UPLOADS = 5;
 /** Plaintext bytes of one file being sealed at once (each worker's share in its queue). */
 const SEALING = 64 * 1024 * 1024;
 const zstdCompress = promisify(zlib.zstdCompress);
+/** How long a write waits for its source's next bytes, or for the storage to
+ * store one file (a 16 MiB pack: at least ~140 KiB/s), before it fails:
+ * `KARMAX_RESTIC_NATIVE_STALL_MS`, default 2 minutes. */
+const STALL_MS = 2 * 60_000;
+export function stallMs(): number {
+  const configured = Number(process.env.KARMAX_RESTIC_NATIVE_STALL_MS);
+  return Number.isFinite(configured) && configured > 0 ? configured : STALL_MS;
+}
+
+/** A write stopped waiting: its source sent nothing (`source`), or the storage did not store a file (`storage`), for STALL_MS. */
+export class RepositoryWriteStalled extends Error {
+  constructor(readonly side: 'source' | 'storage') {
+    super(side === 'source' ? 'the upload stopped sending: nothing was saved, send it again'
+      : 'the storage stopped answering: nothing was saved, try again');
+    this.name = 'RepositoryWriteStalled';
+  }
+}
 
 /** What a write added, as restic's snapshot summary counts it. */
 export interface WriterStats { dataBlobs: number; treeBlobs: number; dataAdded: number; dataAddedPacked: number; packs: number }
@@ -54,6 +78,8 @@ export class RepositoryWriter {
   /** The last blob added to a pack: the next waits for it. */
   private packing: Promise<void> = Promise.resolve();
   private readonly compressed: boolean;
+  /** Whether it has sent anything to be stored (a pack, an index, a snapshot): a failed write then asks for a prune. */
+  private sent = false;
 
   /** `held` throws once the lock the writer works under is lost (lock.ts `check`): nothing more is stored then. */
   constructor(readonly repository: NativeRepository, private readonly options: { quota: boolean; held?: () => void }) {
@@ -80,7 +106,7 @@ export class RepositoryWriter {
     const chunking: Array<Promise<Array<{ id: string; data: Buffer }>>> = [];
     const take = async (chunks: Array<{ id: string; data: Buffer }>) => { for (const chunk of chunks) content.push(await this.saveData(chunk.id, chunk.data)); };
     try {
-      for await (const piece of source) {
+      for await (const piece of withinStall(source)) {
         this.check();
         size += piece.length;
         if (!session) {
@@ -196,8 +222,47 @@ export class RepositoryWriter {
     if (kind !== 'locks') this.check();
     const data = unpackedFile(this.repository, value);
     const name = sha256(data);
-    await this.repository.backend.write!(kind, name, data, { quota: this.options.quota && kind !== 'locks' });
+    await this.store(kind, name, data, this.options.quota && kind !== 'locks');
     return name;
+  }
+
+  /** Whether this writer sent anything to be stored: after a failure, what
+   * it sent is in no snapshot, and only a prune removes what {@link abandon}
+   * cannot (an index, a snapshot, a pack whose store answered too late). */
+  get stored(): boolean { return this.sent; }
+
+  /**
+   * After a failure, still under the lock: stop, let what is under way end
+   * (each step bounded by STALL_MS), and remove the packs this writer stored
+   * that no index lists. Nothing else can name their blobs — another writer,
+   * and restic, find blobs only through indexes — so they go at once, and
+   * the quota stops counting them (usage drops by their size as their rows
+   * go). One it cannot remove is left for the prune {@link stored} asks for.
+   */
+  async abandon(reason: unknown): Promise<void> {
+    this.failed ??= reason;
+    while (this.sealing.size) await Promise.allSettled(this.sealing);
+    await this.packing;
+    while (this.uploads.size) await Promise.allSettled(this.uploads);
+    const remove = this.repository.backend.remove;
+    for (const pack of this.finished.splice(0)) {
+      await remove?.call(this.repository.backend, 'data', pack.id).catch((error: unknown) =>
+        console.warn(`native restic writer: a pack of a failed write is left for the prune: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  /** Store one file, given up once the storage has not stored it STALL_MS
+   * after it was sent (its request aborted, so its bytes are let go). */
+  private store(kind: WritableKind, name: string, data: Buffer, quota: boolean): Promise<void> {
+    if (kind !== 'locks') this.sent = true;
+    const abort = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const stalled = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => { const error = new RepositoryWriteStalled('storage'); abort.abort(error); reject(error); }, stallMs());
+    });
+    const work = this.repository.backend.write!(kind, name, data, { quota, signal: abort.signal });
+    work.catch(() => undefined);
+    return Promise.race([work, stalled]).finally(() => clearTimeout(timer));
   }
 
   /** Finish a pack: header (type, length, uncompressed length, id per blob)
@@ -227,7 +292,7 @@ export class RepositoryWriter {
     const data = Buffer.concat([...pack.parts, sealed, length]);
     pack.parts = [];
     const name = sha256(data);
-    const upload = this.repository.backend.write!('data', name, data, { quota: this.options.quota })
+    const upload = this.store('data', name, data, this.options.quota)
       .then(() => {
         this.stats.packs++;
         this.finished.push({ id: name, blobs: pack.blobs.map((blob) => ({ id: blob.id, type: blob.type, offset: blob.offset, length: blob.length,
@@ -240,6 +305,32 @@ export class RepositoryWriter {
   private check(): void {
     if (this.failed) throw this.failed;
     this.options.held?.();
+  }
+}
+
+/** `source`'s pieces, failing (RepositoryWriteStalled) once its next takes
+ * STALL_MS. The source is then let go: destroyed if it can be (a request
+ * body: its connection closes), else asked to return. */
+async function* withinStall(source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+  const iterator: AsyncIterator<Uint8Array> | Iterator<Uint8Array> = Symbol.asyncIterator in source
+    ? (source as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]() : (source as Iterable<Uint8Array>)[Symbol.iterator]();
+  let finished = false;
+  try {
+    for (;;) {
+      let timer: NodeJS.Timeout | undefined;
+      const next = await Promise.race([Promise.resolve(iterator.next()), new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const error = new RepositoryWriteStalled('source');
+          (source as { destroy?: (error: Error) => void }).destroy?.(error);
+          reject(error);
+        }, stallMs());
+      })]).finally(() => clearTimeout(timer));
+      if (next.done) { finished = true; return; }
+      yield next.value;
+    }
+  } finally {
+    // Not awaited: a source stuck in its next answers its return only after it.
+    if (!finished) void Promise.resolve(iterator.return?.()).catch(() => undefined);
   }
 }
 

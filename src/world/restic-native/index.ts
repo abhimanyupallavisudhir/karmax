@@ -16,10 +16,10 @@ export { WriteBudget, writeBudget } from './write-budget.js';
 export { diffTrees, factsOf, type DiffRoot, type NodeFacts, type TreeChange } from './tree-diff.js';
 export { contentIdentity, contentIdentityOf } from './identity.js';
 export { Chunker, MAX_CHUNK, MIN_CHUNK } from './chunker.js';
-export { PACK_BYTES, RepositoryWriter, type WriterStats } from './writer.js';
+export { PACK_BYTES, RepositoryWriter, RepositoryWriteStalled, stallMs, type WriterStats } from './writer.js';
 export { acquire as lockRepository, RepositoryLocked, RepositoryLockLost, withLock, type HeldLock, type LockOptions } from './lock.js';
 export { EditRefused, TreeEditor, parseTree, treeJson, type EditChange, type TreeEdit } from './tree-edit.js';
-export { writeVersion, type BatchResult, type FileEdit, type VersionBase, type VersionPart, type WriteOptions, type WrittenVersion } from './version.js';
+export { abandoned, writeVersion, type BatchResult, type FileEdit, type VersionBase, type VersionPart, type WriteOptions, type WrittenVersion } from './version.js';
 
 /** Whether reads and Files' writes go through the native reader and writer
  * (default) or the restic binary and a whole restore (`KARMAX_RESTIC_NATIVE=0`,

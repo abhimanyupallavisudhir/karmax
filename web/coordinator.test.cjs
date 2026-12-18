@@ -38,7 +38,7 @@ test('the row sits at the very bottom of the form, right after Authorizer', () =
 test('a checkbox, and when ticked its interval pre-filled with 24 hours', () => {
   const { coordinatorSectionHtml } = context();
   const off = coordinatorSectionHtml(undefined);
-  assert.match(off, /<input type="checkbox" class="toggle" id="tf-coordinator" > Permanent co-ordinator<\/label><button class="info-dot" title="A task that never finishes: it runs its project or organization like a CEO[^"]* It lands its own changes/);
+  assert.match(off, /<input type="checkbox" class="toggle" id="tf-coordinator" > Runs as CEO<\/label><button class="info-dot" title="A task that never finishes: it runs its project or organization[^"]* It lands its own changes/);
   assert.match(off, /class="tf-coordinator-wake" hidden/);
   assert.match(off, /id="tf-coordinator-hours"[^>]*step="any"[^>]*value="24"/, 'decimals accepted, 24 by default');
   const on = coordinatorSectionHtml({ wakeHours: 1.5 });
@@ -46,7 +46,7 @@ test('a checkbox, and when ticked its interval pre-filled with 24 hours', () => 
   assert.match(on, /class="tf-coordinator-wake" >/);
   assert.match(on, /value="1.5"/);
   // No paragraph beside it: what it does is its tooltip.
-  assert.doesNotMatch(on.replace(/title="[^"]*"/g, ''), /CEO|critical/);
+  assert.doesNotMatch(on.replace(/title="[^"]*"/g, ''), /never finishes|critical|<p\b/);
 });
 
 test('reading the row: nothing unticked; the hours, decimals and commas included; 24 when blank', () => {

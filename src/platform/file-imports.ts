@@ -17,7 +17,8 @@ import {
   ProviderAuthError, ProviderError, ProviderLimited, ProviderNotFound, RateLimiter, sourceProvider,
   type ProviderEndpoints, type SourceEntry, type SourceFolder, type SourceProvider,
 } from '../integrations/file-import-providers.js';
-import { EditRefused, RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded } from '../world/restic-native/index.js';
+import { EditRefused, RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded, RepositoryWriteStalled } from '../world/restic-native/index.js';
+import { NativeWriteUnavailable } from '../world/native-write.js';
 import type { FileEdit } from '../world/restic-native/version.js';
 import { UploadError, type ResumableUploads } from '../world/resumable-uploads.js';
 import { listFileUploads, type FileUploadRow } from '../store/file-uploads.js';
@@ -120,9 +121,10 @@ export const IMPORT_LIMITS = {
   leaseMs: 120_000,
   /** How often an idle server looks for imports due. */
   pollMs: 5_000,
-  /** A paused import looks again after this long: quota; sign-in. */
+  /** A paused import looks again after this long: quota; sign-in; native writes off on this server (KARMAX_RESTIC_NATIVE=0). */
   quotaRecheckMs: 10 * 60_000,
   reconnectRecheckMs: 5 * 60_000,
+  offRecheckMs: 5 * 60_000,
   /** The starter's right to write there, and the account, judged again this often while it runs. */
   recheckMs: 4 * 60_000,
   /** A run lets go of its import after this long (it goes to the back of the queue), so a big one never holds a server's slot for hours. */
@@ -741,7 +743,11 @@ export class FileImports {
 
   private storageError(error: unknown): unknown {
     if (error instanceof RepositoryLocked) return new Paused('limited', 'Waiting: the data is being cleaned up.', 60_000);
-    if (error instanceof RepositoryLockLost) return new Error('the storage stopped answering');
+    if (error instanceof RepositoryLockLost || error instanceof RepositoryWriteStalled) return new Error('the storage stopped answering');
+    // The escape hatch (KARMAX_RESTIC_NATIVE=0): an import writes only natively, so it waits, and goes on by itself once it is unset.
+    const native = error instanceof UploadError ? error.cause : error;
+    if (native instanceof NativeWriteUnavailable && native.why === 'off')
+      return new Paused('unavailable', 'Waiting: imports are off on this server for now; it goes on by itself.', this.limits.offRecheckMs);
     return error;
   }
 

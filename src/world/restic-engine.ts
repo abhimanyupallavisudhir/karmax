@@ -17,8 +17,9 @@ import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamH
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
 import { ResourceKeptChangingError } from './resource-conflict.js';
-import { NativeRepository, RepositoryPool, RepositoryWriter, StoreBackend, diffTrees, factsOf, lockRepository, nativeReads, treeCache as nativeTrees, treeJson, writeVersion,
+import { NativeRepository, abandoned, RepositoryPool, RepositoryWriter, StoreBackend, diffTrees, factsOf, lockRepository, nativeReads, treeCache as nativeTrees, treeJson, writeVersion,
   type FileEdit, type TreeChange, type TreeNode, type WrittenVersion } from './restic-native/index.js';
+import { NativeWriteUnavailable } from './native-write.js';
 import type { Readable } from 'node:stream';
 import type { EdgeHold, ResourceEdge } from './resource-edge.js';
 import type { SnapshotVerification } from './resources.js';
@@ -788,7 +789,11 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     return this.opened.get(name, async () => NativeRepository.open(
       new StoreBackend({ store: this.deps.store, repository: name, objects,
         write: async (kind, file, data, options) => storeRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
-        unlock: async (file) => { await this.deps.store.deleteRepositoryFile(name, 'locks', file); } }),
+        unlock: async (file) => { await this.deps.store.deleteRepositoryFile(name, 'locks', file); },
+        // As the repository server removes a file: its row (and with it, its count in the usage totals), then its object.
+        remove: async (kind, file) => {
+          if (await this.deps.store.deleteRepositoryFile(name, kind, file)) await (await objects()).delete(repositoryObjectKey(name, kind, file));
+        } }),
       await repositoryPassword(this.deps.broker, attachment), { keyHint: await this.fastKey(repository) }));
   }
 
@@ -804,13 +809,21 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    */
   async writeFiles(repository: Repository, base: (StoredRef & { files?: number; bytes?: number }) | undefined, batches: FileEdit[][],
     options: { partOf?: (node: { name: string; type: string }) => string; quota: boolean }): Promise<WrittenVersion> {
+    // The escape hatch: no caller writes natively with it, whatever path it came by (a change falls back to restic).
+    if (!nativeReads()) throw new NativeWriteUnavailable(repository.attachment.name, 'off');
     await this.ensureRepository(repository);
     return this.saving(repository, `native:${crypto.randomUUID()}`, {}, async () => {
       const native = await this.native(repository);
       return writeVersion(native, base && { ...(base.snapshot ? { snapshot: base.snapshot } : {}), ...(base.parts ? { parts: base.parts } : {}),
         ...(base.files !== undefined ? { files: base.files } : {}), ...(base.bytes !== undefined ? { bytes: base.bytes } : {}) },
-      batches, { quota: options.quota, ...(options.partOf ? { partOf: options.partOf } : {}), lock: { waitMs: NATIVE_LOCK_WAIT_MS } });
+      batches, { quota: options.quota, ...(options.partOf ? { partOf: options.partOf } : {}), lock: { waitMs: NATIVE_LOCK_WAIT_MS },
+        schedulePrune: () => this.schedulePrune(repository) });
     });
+  }
+
+  /** The next upkeep prunes `repository`: something a write sent is in no snapshot. */
+  private async schedulePrune(repository: Repository): Promise<void> {
+    await this.deps.store.kvSet(`restic-prune:${repository.name}`, String(Date.now()));
   }
 
   /**
@@ -834,11 +847,12 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   async storeUploadPart(repository: Repository, upload: { id: string; tail?: string; parts: string[] }, source: AsyncIterable<Uint8Array>,
     final: (size: number) => boolean, options: { quota: boolean }): Promise<{ content: string[]; size: number; tail?: string; tailSize: number;
       tree?: string; anchor: string; added: number }> {
+    if (!nativeReads()) throw new NativeWriteUnavailable(repository.attachment.name, 'off');
     await this.ensureRepository(repository);
     const native = await this.native(repository);
     const lock = await lockRepository(native, { waitMs: NATIVE_LOCK_WAIT_MS }, () => native.refreshIndex({ fresh: true }));
+    const writer = new RepositoryWriter(native, { quota: options.quota, held: () => lock.check() });
     try {
-      const writer = new RepositoryWriter(native, { quota: options.quota, held: () => lock.check() });
       const carried = upload.tail ? await native.blob(upload.tail, 'data') : undefined;
       const stream = (async function* () { if (carried?.length) yield carried; yield* source; })();
       const saved = await writer.saveFile(stream, { final });
@@ -858,6 +872,10 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       lock.check();
       return { content: saved.content, size: saved.size, ...(rest ? { tail: rest } : {}), tailSize: saved.tail?.length ?? 0,
         ...(tree ? { tree } : {}), anchor, added: writer.stats.dataAddedPacked };
+    } catch (error) {
+      // A client that went away or stopped sending, the quota, the storage: what the part stored goes, and a prune takes the rest.
+      await abandoned(writer, error, () => this.schedulePrune(repository));
+      throw error;
     } finally { await lock.release(); }
   }
 

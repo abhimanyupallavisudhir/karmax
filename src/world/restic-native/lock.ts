@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import os from 'node:os';
 import { decrypt } from './crypto.js';
 import { RepositoryFileMissing } from './backend.js';
@@ -26,6 +27,10 @@ import { sha256 } from './crypto.js';
  *   a prune may soon count the lock as stale, so nothing more may be written
  *   that names what the lock protected. restic cancels its own work at the
  *   same point (its `refreshabilityTimeout`).
+ *
+ * A lock names this process's own instance as its host ({@link lockHostname}),
+ * never the host's bare name — wiki planned/files-drive § Locks across app
+ * instances.
  */
 
 /** restic's own constants. */
@@ -39,6 +44,17 @@ export const ABORT_MS = STALE_MS - REFRESH_MS * 3 / 2;
 export class RepositoryLockLost extends Error {
   constructor() { super('the repository lock could not be kept (the storage stopped answering): nothing was saved, try again'); this.name = 'RepositoryLockLost'; }
 }
+
+/** This process, as its lock files name their host: the host's name and an
+ * id of its own. restic 0.19.1 calls a lock stale when it names restic's own
+ * hostname and a pid it cannot signal (only in `restic unlock`, which then
+ * deletes it); two app instances on one host (a deploy drain's old and new
+ * containers, each its own pid namespace) may share the hostname, and the
+ * other's pid always looks dead, or is someone else's (restic sends it SIGHUP
+ * to find out). A name no restic process has is never matched, so a native
+ * lock is judged by its time alone (STALE_MS), as this writer judges others. */
+const INSTANCE = crypto.randomBytes(6).toString('hex');
+export function lockHostname(): string { return `${os.hostname()}~tavya-${INSTANCE}`; }
 
 /** What a lock file holds (restic's `Lock`). */
 interface LockFile { time: string; exclusive: boolean; hostname: string; username: string; pid: number; uid: number; gid: number }
@@ -157,7 +173,7 @@ function hold(repository: NativeRepository, first: string, written: number, excl
 
 async function write(repository: NativeRepository, exclusive: boolean, now: () => number): Promise<string> {
   const info = os.userInfo();
-  const lock: LockFile = { time: new Date(now()).toISOString(), exclusive, hostname: os.hostname(), username: info.username,
+  const lock: LockFile = { time: new Date(now()).toISOString(), exclusive, hostname: lockHostname(), username: info.username,
     pid: process.pid, uid: Math.max(0, info.uid), gid: Math.max(0, info.gid) };
   const data = unpackedFile(repository, lock);
   const name = sha256(data);

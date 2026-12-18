@@ -27,7 +27,7 @@ const ctx = vm.createContext({
 });
 vm.runInContext([src.match(/const PARKED_WAITS = [^\n]*/)[0],
   src.match(/const ACCEPTED_ACTION_LABELS = [^\n]*/)[0],
-  ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'waitingText', 'stageLabel', 'statusTone',
+  ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone',
     'statusHtml', 'waitTitle', 'viewStatusHtml', 'plainError', 'storageFull', 'toolsDidNotStart', 'stuckProviderStop', 'plainTaskError',
     'offersAccountRecheck', 'taskActionLabel', 'taskActionTip', 'taskActions', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml'].map(fn)].join('\n'), ctx);
 const label = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
@@ -45,10 +45,10 @@ test('one label and tone for each state, from one place', () => {
   assert.deepEqual(s({ stage: 'do', status: 'active' }), { label: 'Working', tone: 'working' }, 'running');
   assert.deepEqual(s(stopped(NO_PROGRESS)), { label: 'Stopped', tone: 'failed' }, 'a stopped turn is not Working');
   assert.deepEqual(s(stopped('Agent 1 stopped: x', { participant: 'agent-1' })), { label: 'Stopped', tone: 'failed' }, 'a called-in agent stopped');
-  assert.deepEqual(s({ stage: 'do', status: 'blocked', waitingFor: { kind: 'human' } }), { label: 'Needs input', tone: 'human' }, 'another hold says what it waits on');
-  assert.deepEqual(s({ stage: 'do', status: 'waiting', waitingFor: { kind: 'human' } }), { label: 'Needs input', tone: 'human' }, 'waiting on a person');
+  assert.deepEqual(s({ stage: 'do', status: 'blocked', waitingFor: { kind: 'human' } }), { label: 'Needs you: an answer', tone: 'human' }, 'another hold says what it waits on');
+  assert.deepEqual(s({ stage: 'do', status: 'waiting', waitingFor: { kind: 'human' } }), { label: 'Needs you: an answer', tone: 'human' }, 'waiting on a person');
   assert.deepEqual(s({ stage: 'review', status: 'waiting', waitingFor: { kind: 'confirm' } }), { label: 'Review', tone: 'human' }, 'Review');
-  assert.deepEqual(s({ stage: 'escalated', status: 'blocked' }), { label: 'Escalated', tone: 'human' }, 'escalated unchanged');
+  assert.deepEqual(s({ stage: 'escalated', status: 'blocked' }), { label: 'Needs you', tone: 'human' }, 'an escalation needs you');
   // A co-ordinator's error retries by itself: not a stop.
   assert.equal(s({ stage: 'do', status: 'blocked', waitingFor: { kind: 'human', reason: 'error', until: Date.UTC(2026, 11, 17, 9) } }).tone, 'human');
   // The list, header and attempts all read it through viewStatusHtml/taskStatus.

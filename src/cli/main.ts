@@ -61,7 +61,7 @@ Tasks
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
   task confirm|cancel|retry [<task>]     Confirm its Review (it lands), cancel it, or retry a failed step
   task rename [<task>] [<title>]         Rename it, at any stage (no title: named by its prompt again)
-  task retire [<task>]                   Stop a permanent co-ordinator (a CEO) for good; it has no cancel
+  task retire [<task>]                   Stop a CEO for good; it has no cancel
   task files [<task>] [path]             A task's files, read-only, from its latest state (live, else as
   task cat [<task>] <path>               last saved, else its branch); never wakes it [--attempt <n>]
   task grep [<task>] <pattern> [path]    … [--offset <line> --limit <lines>] for cat
@@ -79,7 +79,7 @@ Tasks
   task status order [<task>] <id>…       Put these first, in this order
   task status dismiss [<task>] <id>      Ignore a request, put a question or step aside, put an item away
   bookmark [<task>]                      Its bookmarked messages (shared; also under Artifacts in Files)
-  bookmark show|add|rm [<task>] <message-id> [--role <agent>]   Read one in full, bookmark a message, or remove one
+  bookmark show|add|rm [<task>] <message-id> [--agent <name>]  Read one in full, bookmark a message, or remove one
   emit <type> [-d <json>|@file|@-]       Record a project event; tasks waiting on it start runs
                                          (--key collapses repeats, --subject links what it is about)
   attach [<task>]                        A terminal in the task's cloud world
@@ -89,16 +89,17 @@ Tasks
   preview [<task>] [--port <n>]          Open a port of the task's world in the browser
   fork [<task>] [--at <message id>]      A new task whose agent remembers this one's conversation, whole or
                                          up to a message (its ids: api GET /api/tasks/<id>/conversation);
-                                         at your own message, sends it again. --prompt <text> | --draft, --role,
+                                         at your own message, sends it again. --prompt <text> | --draft, --agent,
                                          --attempt: a new attempt of that task instead of a new task
-  resume [<task>] [--fork]               Continue the task's agent conversation here (Claude Code, Codex)
+  resume [<task>] [--copy]               Continue the task's agent conversation here (Claude Code, Codex);
+                                         --copy continues a copy, leaving the original session as it is
 
 Account
   projects [--organization <org>]        Projects you can open
   open [<org>/<project>[#<task>]]        Open the workspace's project or task in the browser
   login [--url <server>] | logout | whoami
   logout --everywhere [--yes]            End every session and sign-in of yours, and stop the tasks acting for you
-  token create|list|revoke               Tokens for CI and scripts (--level, --project, --expires <days>)
+  token create|list|revoke               Tokens for CI and scripts (--role, --project, --expires <days>)
 ${PERSONAL_HELP.trimEnd()}
 ${RELAY_HELP.trimEnd()}
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
@@ -116,7 +117,7 @@ const OPTIONS = {
   file: { type: 'string' }, value: { type: 'string' }, level: { type: 'string' }, project: { type: 'string', multiple: true },
   organization: { type: 'string' }, expires: { type: 'string' }, prompt: { type: 'string' }, 'prompt-file': { type: 'string' },
   workflow: { type: 'string' }, draft: { type: 'boolean' }, attempt: { type: 'boolean' }, all: { type: 'boolean' }, follow: { type: 'boolean', short: 'f' },
-  role: { type: 'string' }, ticket: { type: 'string' }, token: { type: 'string' }, fork: { type: 'boolean' }, print: { type: 'boolean' },
+  role: { type: 'string' }, agent: { type: 'string' }, copy: { type: 'boolean' }, ticket: { type: 'string' }, token: { type: 'string' }, fork: { type: 'boolean' }, print: { type: 'boolean' },
   data: { type: 'string', short: 'd', multiple: true }, list: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, port: { type: 'string' },
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
   skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
@@ -162,6 +163,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   catch (error) { out.progress.abort(); throw error; }
 }
 
+/** Which of a task's agents a command means: `--agent`, or `--role` (its former name). */
+export function agentFlag(flags: Record<string, any>): string | undefined {
+  return flags.agent ?? flags.role;
+}
+
 async function dispatch(command: string, args: string[], flags: Record<string, any>, out: Output, context: { server: string;
   workspace: Workspace | undefined; plainApi: () => Api; api: () => Promise<Api>; passthrough: string[] }): Promise<number> {
   const { server, workspace, plainApi, api, passthrough } = context;
@@ -172,7 +178,8 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
       else await logout(server, out);
       return 0;
     case 'whoami': await whoami(await api(), out); return 0;
-    case 'token': case 'tokens': await token(await api(), args, out, flags); return 0;
+    // `--role` names a role here (`--level`, its former name, still works).
+    case 'token': case 'tokens': await token(await api(), args, out, { ...flags, level: flags.role ?? flags.level }); return 0;
     case 'personal': case 'mine': await personal(await api(), args, out, flags); return 0;
     // Installing signs the service in on its own: the person's sign-in is not needed for it.
     case 'relay': return relay(flags.install || flags.uninstall ? plainApi() : await api(), args, out, flags);
@@ -236,7 +243,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
     }
     case 'fork': {
       const client = await api();
-      await fork(client, (await resolveTask(client, args[0], workspace)).taskId, out, { role: flags.role, at: flags.at,
+      await fork(client, (await resolveTask(client, args[0], workspace)).taskId, out, { role: agentFlag(flags), at: flags.at,
         draft: Boolean(flags.draft), attempt: Boolean(flags.attempt), prompt: flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8') : flags.prompt });
       return 0;
     }
@@ -260,7 +267,8 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
       const client = await api();
       const target = await resolveTask(client, args[0], workspace);
       return resume(client, target, workspace?.manifest.task?.id === target.taskId ? workspace.workdir : process.cwd(), out,
-        { ...(flags.role ? { role: flags.role } : {}), fork: Boolean(flags.fork), print: Boolean(flags.print) });
+        // `--fork` is `--copy`'s former name: it makes no task, so it is no fork (glossary).
+        { ...(agentFlag(flags) ? { role: agentFlag(flags) } : {}), fork: Boolean(flags.copy || flags.fork), print: Boolean(flags.print) });
     }
     case 'api': return apiCommand(await api(), args, flags, out);
     case 'glossary': return glossary(server, args, out);

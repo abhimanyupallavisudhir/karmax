@@ -206,16 +206,23 @@ describe('prompt assembly derives from the declared role (not a hardcoded map)',
 describe('workflow-owned lifecycle stages (SPEC §5 — the pipeline the UI renders)', () => {
   const keys = (wf: string) => (manifest(wf)!.stages ?? []).map((s) => s.key);
   it('software-dev declares cancellable Landing; the actual ref update is the point of no return', () => {
-    expect(keys('software-dev')).toEqual(['setup', 'do', 'pr', 'review', 'merge', 'done']);
+    // Four stages a person reads (Working → Review → Landing → Done); setup and the PR are Working.
+    // The disabled Resolve agent leaves no trace in the schema (the console still folds old `resolve` views).
+    expect(keys('software-dev')).toEqual(['do', 'review', 'merge', 'done']);
+    expect(manifest('software-dev')!.stages!.find((s) => s.key === 'do')).toMatchObject({ label: 'Working', aliases: ['setup', 'pr'] });
     expect(manifest('software-dev')!.stages!.find((s) => s.key === 'merge')).toMatchObject({ label: 'Landing' });
     expect(manifest('software-dev')!.stages!.find((s) => s.key === 'merge')!.ponr).toBeUndefined();
-    expect(manifest('software-dev')!.stages!.some((s) => s.key === 'resolve' || s.aliases?.includes('resolve'))).toBe(false);
+    expect(manifest('software-dev')!.stages!.some((s) => s.key === 'resolve')).toBe(false);
     expect(manifest('software-dev')!.params.some((f) => f.role === 'resolve')).toBe(false);
   });
   it('just-do has no merge machinery; script-exec runs (no Do agent label); merge-only has no Do', () => {
-    expect(keys('just-do')).toEqual(['setup', 'do', 'review', 'done']); // no pr/merge
-    expect(manifest('script-exec')!.stages!.find((s) => s.key === 'do')!.label).toBe('Run');
-    expect(keys('merge-only')).toEqual(['setup', 'review', 'merge', 'done']); // no do
+    expect(keys('just-do')).toEqual(['do', 'review', 'done']); // no pr/merge
+    expect(manifest('just-do')!.stages!.find((s) => s.key === 'do')!.aliases).toEqual(['setup']);
+    expect(keys('script-exec')).toEqual(['do', 'review', 'done']);
+    expect(manifest('script-exec')!.stages!.find((s) => s.key === 'do')).toMatchObject({ label: 'Run', aliases: ['setup'] });
+    expect(keys('merge-only')).toEqual(['review', 'merge', 'done']); // no do
+    expect(manifest('merge-only')!.stages!.find((s) => s.key === 'review')!.aliases).toEqual(['setup']);
+    expect(manifest('merge-only')!.stages!.find((s) => s.key === 'merge')!.label).toBe('Landing');
   });
 });
 

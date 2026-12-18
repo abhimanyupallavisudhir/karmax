@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { WorldRegistry } from '../src/world/registry.js';
-import { CHEAP_MOVE_BYTES, STUCK_WAKE_NOTICE, WorldLifecycleManager } from '../src/world/runners.js';
+import { CHEAP_MOVE_BYTES, RETURN_AFTER_MS, STUCK_WAKE_NOTICE, WorldLifecycleManager } from '../src/world/runners.js';
 import { accountKey, dequeue, enqueue, ordered, RESERVE_AFTER_MS, WAITER_STALE_MS, WAKE_RELOCATE_AFTER_MS, waiters, wakeFullKey, withStandings, type Waiter } from '../src/world/compute-queue.js';
 import { orderKey, runNowKey, treeKey } from '../src/scheduling/state.js';
 import { accountRoom, accountUse } from '../src/world/account-room.js';
@@ -326,3 +326,64 @@ describe('a parked world that cannot wake where its disk is', () => {
     });
   });
 });
+
+// CEO #11 of DharmaArtha (2026-12-12): Agent37 was full for an afternoon, so
+// its world went to Google Cloud, and parked and woke there at 3.6× the price
+// for days after. A parked world moves back once a computer at most half its
+// price has room (checkpoint.ts cheaperElsewhere decides that).
+describe('a parked world on a dearer computer than its task needs', () => {
+  const cheaper = { provider: 'agent37', priceMicrosPerHour: 17_534, currentMicrosPerHour: 62_940 };
+  async function parked(f: Awaited<ReturnType<typeof fixture>>, manifest: Record<string, unknown> = {}) {
+    const handle = await f.world(f.acme, 'gcp', 'parked', 20);
+    await f.store.saveWorldCheckpoint({ id: `checkpoint-${handle.id}`, worldId: handle.id, generation: 1, projectId: f.projects[f.acme]!.id,
+      runnerPoolId: 'local', environmentDigest: 'test', repos: [], createdAt: Date.now(), ...manifest } as any);
+    return handle;
+  }
+  function lifecycle(f: Awaited<ReturnType<typeof fixture>>, elsewhere: (handle: WorldHandle) => Promise<unknown>) {
+    const worlds = new WorldRegistry();
+    const destroy = vi.fn(async () => {});
+    worlds.register({ kind: 'gcp', parkable: true, destroy, probe: async () => undefined } as any);
+    const cheaperElsewhere = vi.fn(elsewhere);
+    const manager = new WorldLifecycleManager(f.store, worlds, { checkpoint: vi.fn(), addNotice: vi.fn(async () => {}), cheaperElsewhere } as any);
+    const retry = vi.fn(async () => true);
+    manager.retry = retry;
+    return { manager, destroy, cheaperElsewhere, retry };
+  }
+
+  it('is hibernated so its next wake restores it on the cheaper one, without waking its task', async () => {
+    const f = await fixture();
+    const world = await parked(f);
+    const { manager, destroy, retry } = lifecycle(f, async () => cheaper);
+    expect(await manager.returnToCheaperComputers(Date.now() + RETURN_AFTER_MS + 1)).toBe(1);
+    expect(await f.store.worldState(world.id)).toBe('hibernated');
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(retry).not.toHaveBeenCalled();
+    expect((await f.store.eventsSince(world.id, 0)).find((event) => event.type === 'world.hibernated')?.payload)
+      .toMatchObject({ reason: 'cheaper-elsewhere', cheaper });
+  });
+
+  it('not while parked only briefly, waiting to wake for room, costly to move, or with nothing cheaper by half', async () => {
+    const f = await fixture();
+    const brief = await parked(f);
+    const stuck = await parked(f);
+    await f.store.kvSet(wakeFullKey(stuck.id), JSON.stringify({ since: Date.now(), generation: 1 }));
+    const costly = await parked(f, { ignored: { entries: [{ path: 'build', bytes: CHEAP_MOVE_BYTES + 1, likelySecret: false }], truncated: false } });
+    const unknown = await parked(f, { ignoredUnknown: true });
+    const now = Date.now();
+    // Parked a minute ago: a short pause's next turn is not made to wait for a restore.
+    const soon = lifecycle(f, async () => cheaper);
+    expect(await soon.manager.returnToCheaperComputers(now + 60_000)).toBe(0);
+    const later = lifecycle(f, async () => cheaper);
+    expect(await later.manager.returnToCheaperComputers(now + RETURN_AFTER_MS + 1)).toBe(1);
+    expect(await f.store.worldState(brief.id)).toBe('hibernated');
+    for (const handle of [stuck, costly, unknown]) expect(await f.store.worldState(handle.id)).toBe('parked');
+    // Only the cheap one was even priced.
+    expect(later.cheaperElsewhere.mock.calls.map(([handle]) => handle.id)).toEqual([brief.id]);
+
+    const g = await fixture();
+    const nothing = await parked(g);
+    expect(await lifecycle(g, async () => undefined).manager.returnToCheaperComputers(now + RETURN_AFTER_MS + 1)).toBe(0);
+    expect(await g.store.worldState(nothing.id)).toBe('parked');
+  });
+});
+

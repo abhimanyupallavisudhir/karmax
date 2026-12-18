@@ -445,9 +445,11 @@ async function checkQuota(store: Pick<Store, 'storageLocationUsageForQuota'>, st
 /** Store an admitted file: its object (a lock's bytes stay in its row), then
  * its row, settling the pending write the store's put recorded
  * (DeferredDeleteObjectStore) in the same transaction. */
-export async function storeAdmittedFile(store: Store, objects: ObjectStore, file: RepositoryFilePlace, body: Buffer): Promise<void> {
+export async function storeAdmittedFile(store: Store, objects: ObjectStore, file: RepositoryFilePlace, body: Buffer, signal?: AbortSignal): Promise<void> {
   const key = repositoryObjectKey(file.repository, file.kind, file.name);
-  if (file.kind !== 'locks') await objects.put(key, body);
+  signal?.throwIfAborted();
+  if (file.kind !== 'locks') await objects.put(key, body, undefined, signal ? { signal } : undefined);
+  signal?.throwIfAborted();
   await recordStoredFile(store, { ...file, bytes: body.length, ...(file.kind === 'locks' ? { content: body.toString('base64') } : {}) }, key);
 }
 
@@ -461,9 +463,12 @@ async function recordStoredFile(store: Store, file: Parameters<Store['recordRepo
   });
 }
 
-/** A file added as the repository server adds one: admitted, then stored. */
-export async function storeRepositoryFile(store: Store, objects: ObjectStore, file: RepositoryFilePlace, body: Buffer, options: { quota: boolean }): Promise<void> {
-  if (await admitRepositoryFile(store, file, body.length, options) === 'new') await storeAdmittedFile(store, objects, file, body);
+/** A file added as the repository server adds one: admitted, then stored.
+ * `signal` aborting gives it up (its upload is cancelled; a file stored
+ * without its row is the pending write's to delete, ObjectReconciler). */
+export async function storeRepositoryFile(store: Store, objects: ObjectStore, file: RepositoryFilePlace, body: Buffer,
+  options: { quota: boolean; signal?: AbortSignal }): Promise<void> {
+  if (await admitRepositoryFile(store, file, body.length, options) === 'new') await storeAdmittedFile(store, objects, file, body, options.signal);
 }
 
 function httpError(error: unknown): unknown {

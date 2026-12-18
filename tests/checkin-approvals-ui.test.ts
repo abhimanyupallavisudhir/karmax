@@ -18,10 +18,12 @@ function setup() {
   const KarmaxMarkdown = { renderMarkdown: String, parseForm: (source: string) => ({ form: JSON.parse(source) }), renderForm: () => '<form class="ask-form"></form>' };
   const context = vm.createContext({ S, KarmaxMarkdown, siteName: () => 'tavya', esc: String, credentialRequestTaskLink: () => '',
     authorizationSummary: () => 'Developer', policyTip: () => '', sortVaultItems: (v: any) => v });
-  for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'turnDelivered', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedFromWords', 'authorizerRouteHtml', 'requestedCredentialIds', 'authorizationAskHtml', 'authorizationApproveLabel', 'authorizationApproveTip', 'authorizationRequestRows', 'repositoryAccessRequestRows', 'connectionAccountNames', 'connectionRows', 'subTaskAskLine', 'ignoredChip', 'ignoreRequestButton', 'elicitationPolicyTip', 'elicitationRouteChip', 'elicitationRows', 'conversationApprovalRequests', 'resourceReviewNeedsAction']) {
+  for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'deciderLineHtml', 'waitingUnlessDecider', 'requestedFromHtml', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'turnDelivered', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedFromWords', 'authorizerRouteHtml', 'requestedCredentialIds', 'authorizationAskHtml', 'authorizationApproveLabel', 'authorizationApproveTip', 'authorizationRequestRows', 'repositoryAccessRequestRows', 'connectionAccountNames', 'connectionRows', 'subTaskAskLine', 'ignoredChip', 'ignoreRequestButton', 'elicitationPolicyTip', 'elicitationRouteChip', 'elicitationRows', 'conversationApprovalRequests', 'resourceReviewNeedsAction']) {
     vm.runInContext(fn(name), context);
   }
-  for (const name of ['ELICITATION_POLICY_CHOICES', 'ELICITATION_PERSON_ONLY']) vm.runInContext(constant(name), context);
+  // The approver's budget pill beside "Decided by" (approvalPrincipal, approvalPillSlot), as on the page.
+  vm.runInContext(app.slice(app.indexOf('const APPROVAL_PRINCIPAL ='), app.indexOf('function approvalOrg(', app.indexOf('const APPROVAL_PRINCIPAL ='))), context);
+  for (const name of ['ELICITATION_POLICY_CHOICES', 'ELICITATION_PERSON_ONLY', 'CONNECTION_DECIDER_WHY', 'SPEND_DECIDER_WHY']) vm.runInContext(constant(name), context);
   return context;
 }
 describe('check-in pending decisions', () => {
@@ -44,9 +46,9 @@ describe('check-in pending decisions', () => {
     c.S.elicitations[0].status = 'accepted';
     expect(c.conversationApprovalRequests()).toBe('');
   });
-  it('leaves ignored requests to Approval requests and keeps reconnects visible', () => {
+  it('leaves ignored requests to Requests and keeps reconnects visible', () => {
     const c = setup();
-    // Ignoring one takes it out of the conversation; it is still decided from the rail's Approval requests.
+    // Ignoring one takes it out of the conversation; it is still decided from the rail's Requests.
     const dismissed = { by: 'user', at: 1 };
     c.S.approvalRequests = [{ id: 'vault', itemId: 'item', status: 'pending', dismissed }];
     c.S.permissionRequests = [{ id: 'permission', status: 'pending', dismissed, capabilities: [], audience: [] }];
