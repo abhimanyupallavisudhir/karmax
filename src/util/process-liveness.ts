@@ -198,11 +198,14 @@ export function ownerAlive(record: ProcessOwner, home?: string): boolean {
 
 /** Does a process of another pid namespace use this data home (an app
  * draining beside this one)? From the last probes, refreshed in the
- * background; an anchor never probed counts as live. */
+ * background; an anchor never probed counts as live. An anchor directory that
+ * cannot be read: live, as in `ownerAlive` (unsure is busy, so no caller runs
+ * work a draining app may still be doing); one never made: no other process. */
 export function foreignProcessesLive(home?: string): boolean {
   const ns = pidNamespace();
   let names: string[];
-  try { names = fs.readdirSync(liveDir(home)); } catch { return false; }
+  try { names = fs.readdirSync(liveDir(home)); }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
   return names.some((name) => ANCHOR.test(name) && !name.startsWith(`${ns}-`) && anchorLive(name, home));
 }
 
