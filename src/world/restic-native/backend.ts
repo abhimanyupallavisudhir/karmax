@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { phase } from '../../util/phases.js';
 import type { Store } from '../../store/db.js';
 import type { ObjectStore } from '../../store/objects.js';
 import { objectMissing as missing, repositoryObjectKey } from '../resource-repository.js';
@@ -58,20 +59,22 @@ export class StoreBackend implements RepositoryBackend {
     unlock?: (name: string) => Promise<void>;
     /** How a file is removed as the repository server removes one (its row, then its object). */
     remove?: (kind: 'data', name: string) => Promise<void> }) {
-    if (deps.write) this.write = (kind, name, data, options) => deps.write!(kind, name, data,
-      { quota: options?.quota ?? false, ...(options?.signal ? { signal: options.signal } : {}) });
-    if (deps.unlock) this.unlock = (name) => deps.unlock!(name);
+    if (deps.write) this.write = (kind, name, data, options) => phase(`repo.put.${kind}`, () => deps.write!(kind, name, data,
+      { quota: options?.quota ?? false, ...(options?.signal ? { signal: options.signal } : {}) }));
+    if (deps.unlock) this.unlock = (name) => phase('repo.unlock', () => deps.unlock!(name));
     if (deps.remove) this.remove = (kind, name) => deps.remove!(kind, name);
   }
   readonly write?: RepositoryBackend['write'];
   readonly unlock?: RepositoryBackend['unlock'];
   readonly remove?: RepositoryBackend['remove'];
 
-  async list(kind: Exclude<FileKind, 'config'>): Promise<string[]> {
-    return (await this.deps.store.listRepositoryFiles(this.deps.repository, kind)).map((file) => file.name);
+  list(kind: Exclude<FileKind, 'config'>): Promise<string[]> {
+    return phase(`repo.list.${kind}`, async () => (await this.deps.store.listRepositoryFiles(this.deps.repository, kind)).map((file) => file.name));
   }
 
-  async read(kind: FileKind, name: string): Promise<Buffer> {
+  read(kind: FileKind, name: string): Promise<Buffer> { return phase(`repo.get.${kind}`, () => this.readFile(kind, name)); }
+
+  private async readFile(kind: FileKind, name: string): Promise<Buffer> {
     const file = await this.deps.store.repositoryFile(this.deps.repository, kind, kind === 'config' ? 'config' : name);
     if (!file) throw new RepositoryFileMissing(kind);
     if (file.content !== undefined) return Buffer.from(file.content, 'base64');
@@ -98,7 +101,7 @@ export class StoreBackend implements RepositoryBackend {
         return bytes;
       } catch (error) { throw missing(error) ? new RepositoryFileMissing(kind) : error; }
     };
-    return abortable(read(), signal);
+    return phase(`repo.range.${kind}`, () => abortable(read(), signal));
   }
 }
 

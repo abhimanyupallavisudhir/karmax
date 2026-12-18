@@ -1,3 +1,4 @@
+import { phase } from '../util/phases.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -811,14 +812,14 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     options: { partOf?: (node: { name: string; type: string }) => string; quota: boolean }): Promise<WrittenVersion> {
     // The escape hatch: no caller writes natively with it, whatever path it came by (a change falls back to restic).
     if (!nativeReads()) throw new NativeWriteUnavailable(repository.attachment.name, 'off');
-    await this.ensureRepository(repository);
-    return this.saving(repository, `native:${crypto.randomUUID()}`, {}, async () => {
-      const native = await this.native(repository);
+    await phase('restic.ensure-repository', () => this.ensureRepository(repository));
+    return phase('restic.save-lease+write', () => this.saving(repository, `native:${crypto.randomUUID()}`, {}, async () => {
+      const native = await phase('restic.open', () => this.native(repository));
       return writeVersion(native, base && { ...(base.snapshot ? { snapshot: base.snapshot } : {}), ...(base.parts ? { parts: base.parts } : {}),
         ...(base.files !== undefined ? { files: base.files } : {}), ...(base.bytes !== undefined ? { bytes: base.bytes } : {}) },
       batches, { quota: options.quota, ...(options.partOf ? { partOf: options.partOf } : {}), lock: { waitMs: NATIVE_LOCK_WAIT_MS },
         schedulePrune: () => this.schedulePrune(repository) });
-    });
+    }));
   }
 
   /** The next upkeep prunes `repository`: something a write sent is in no snapshot. */
@@ -1453,19 +1454,20 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * and saves to other repositories do not wait. */
   private async saving<T>(repository: Repository, owner: string, options: Pick<ResticRunOptions, 'checkContinue'>, run: () => Promise<T>): Promise<T> {
     const key = `restic-save:${repository.name}`;
-    let held: string | undefined;
-    for (;;) {
-      const current = await this.deps.store.kvGet(key);
-      let holder: { owner?: string; at?: number } = {};
-      try { holder = JSON.parse(current ?? '{}'); } catch { /* unreadable: stale */ }
-      if (current === undefined || holder.owner === owner || !(Date.now() - Number(holder.at ?? 0) < SAVE_STALE_MS)) {
-        const mine = JSON.stringify({ owner, at: Date.now() });
-        if (await this.deps.store.kvCompareAndSet(key, current, mine)) { held = mine; break; }
-        continue;
+    let held = await phase('lease.take', async () => {
+      for (;;) {
+        const current = await this.deps.store.kvGet(key);
+        let holder: { owner?: string; at?: number } = {};
+        try { holder = JSON.parse(current ?? '{}'); } catch { /* unreadable: stale */ }
+        if (current === undefined || holder.owner === owner || !(Date.now() - Number(holder.at ?? 0) < SAVE_STALE_MS)) {
+          const mine = JSON.stringify({ owner, at: Date.now() });
+          if (await this.deps.store.kvCompareAndSet(key, current, mine)) return mine;
+          continue;
+        }
+        await options.checkContinue?.();
+        await new Promise((resolve) => setTimeout(resolve, SAVE_POLL_MS));
       }
-      await options.checkContinue?.();
-      await new Promise((resolve) => setTimeout(resolve, SAVE_POLL_MS));
-    }
+    });
     // Renewals run one after another, and the release after the last of them.
     let renewing = Promise.resolve();
     const renew = setInterval(() => {
@@ -1477,7 +1479,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     try { return await run(); } finally {
       clearInterval(renew);
       await renewing;
-      await this.deps.store.kvCompareAndSet(key, held, undefined).catch(() => false);
+      await phase('lease.release', () => this.deps.store.kvCompareAndSet(key, held, undefined).catch(() => false));
     }
   }
 

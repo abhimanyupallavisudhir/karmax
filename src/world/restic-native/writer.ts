@@ -1,3 +1,4 @@
+import { phase } from '../../util/phases.js';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import type { IndexFile } from './blob-index.js';
@@ -205,13 +206,15 @@ export class RepositoryWriter {
     while (this.sealing.size) await Promise.all(this.sealing);
     await this.packing;
     this.check();
-    await this.close('data');
-    await this.close('tree');
-    while (this.uploads.size) await Promise.race(this.uploads).catch(() => undefined);
+    await phase('flush.packs', async () => {
+      await this.close('data');
+      await this.close('tree');
+      while (this.uploads.size) await Promise.race(this.uploads).catch(() => undefined);
+    });
     this.check();
     if (!this.finished.length) return undefined;
     const index: IndexFile = { packs: this.finished.splice(0) };
-    const name = await this.saveUnpacked('index', index);
+    const name = await phase('flush.index', () => this.saveUnpacked('index', index));
     this.repository.learn(name, index);
     for (const pack of index.packs) for (const blob of pack.blobs) this.pending.delete(`${blob.type}:${blob.id}`);
     return name;

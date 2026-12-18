@@ -1,3 +1,4 @@
+import { phase } from '../../util/phases.js';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { decrypt } from './crypto.js';
@@ -107,21 +108,21 @@ export async function acquire<T>(repository: NativeRepository, options: LockOpti
   if (!repository.backend.unlock) throw new Error('this repository cannot be locked here');
   let delay = 1_000;
   for (;;) {
-    if (await conflicting(repository, exclusive, undefined, now)) {
+    if (await phase('lock.check', () => conflicting(repository, exclusive, undefined, now))) {
       if (now() + delay > deadline) throw new RepositoryLocked();
       await sleep(delay); delay = Math.min(delay * 2, 60_000);
       continue;
     }
     const written = now();
-    const name = await write(repository, exclusive, () => written);
+    const name = await phase('lock.write', () => write(repository, exclusive, () => written));
     const settled = settling?.().then((value) => ({ value }), (error: unknown) => ({ error }));
-    await sleep(LOCK_SETTLE_MS);
-    const conflict = await conflicting(repository, exclusive, name, now).catch(async (error) => {
+    await phase('lock.settle', () => sleep(LOCK_SETTLE_MS));
+    const conflict = await phase('lock.recheck', () => conflicting(repository, exclusive, name, now)).catch(async (error) => {
       await settled;
       await repository.backend.unlock!(name).catch(() => undefined);
       throw error;
     });
-    const read = await settled;
+    const read = await phase('lock.settled-reads', async () => settled);
     if (conflict) {
       await repository.backend.unlock(name);
       if (now() + delay > deadline) throw new RepositoryLocked();
