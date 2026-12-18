@@ -14,6 +14,8 @@ import { afterEach, expect, it } from 'vitest';
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 const operator = fs.readFileSync(new URL('../deploy/karmax', import.meta.url), 'utf8');
+// The liveness rules this release's image ships (deploy/Dockerfile), pinned to LIVENESS_PROTOCOL by tests/process-anchor.test.ts.
+const shipped = /^LABEL io\.tavya\.liveness="(\d+)"$/m.exec(fs.readFileSync(new URL('../deploy/Dockerfile', import.meta.url), 'utf8'))?.[1] ?? '';
 const git = (cwd: string, ...args: string[]) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).stdout.trim();
 
 interface Installation {
@@ -74,8 +76,8 @@ docker() {
     "inspect -f {{index .Config.Labels \\"com.docker.compose.config-hash\\"}} old") echo running ;;
     "inspect -f {{index .Config.Labels \\"org.opencontainers.image.revision\\"}} old") echo ${revision} ;;
     "inspect -f {{.Image}} old") echo sha256:running ;;
-    "inspect -f {{index .Config.Labels \\"io.tavya.liveness\\"}} old") echo ${install.oldLiveness ?? '1'} ;;
-    "inspect -f {{index .Config.Labels \\"io.tavya.liveness\\"}} karmax-app") echo ${install.newLiveness ?? '1'} ;;
+    "inspect -f {{index .Config.Labels \\"io.tavya.liveness\\"}} old") echo ${install.oldLiveness ?? shipped} ;;
+    "inspect -f {{index .Config.Labels \\"io.tavya.liveness\\"}} karmax-app") echo ${install.newLiveness ?? shipped} ;;
     "image inspect -f {{.Id}} karmax-app") echo sha256:${wanted === 'image' ? 'built' : 'running'} ;;
     "inspect -f {{.State.Running}} earlier") echo ${install.earlier === 'running' ? 'true' : 'false'} ;;
     "inspect -f {{.Name}} old") [ -n "$renamed" ] && echo /karmax-app-draining || echo /karmax-app-1 ;;
@@ -239,7 +241,10 @@ it('does not drain into an app whose release this checkout does not know (its da
 // orphans (and the other its own). No drain unless both follow the same rules.
 it('drains only between releases that judge each other\'s processes alike', () => {
   // An image with no label (a release from before PR 1/2) is a mismatch, even beside another without one.
-  for (const [oldLiveness, newLiveness] of [['', '1'], ['1', ''], ['', ''], ['1', '2']] as const) {
+  // The value this release ships. The PR 2/2 description names it (io.tavya.liveness="1"): change both together.
+  expect(shipped).toBe('1');
+  const next = String(Number(shipped) + 1);
+  for (const [oldLiveness, newLiveness] of [['', shipped], [shipped, ''], ['', ''], [shipped, next]] as const) {
     const result = run(up, { minutes: '30', wanted: 'image', oldLiveness, newLiveness });
     expect(result.drainer).toBe('');
     expect(result.calls).not.toContain('docker exec -u 0 old');
@@ -248,7 +253,8 @@ it('drains only between releases that judge each other\'s processes alike', () =
     expect(result.calls).not.toContain('--scale app=2');
     expect(result.stdout).toContain(`liveness rules ${oldLiveness || 'none'} -> ${newLiveness || 'none'}`);
   }
-  expect(run(up, { minutes: '30', wanted: 'image' }).drainer).toBe('old');
+  // The same shipped label on both sides drains.
+  expect(run(up, { minutes: '30', wanted: 'image', oldLiveness: shipped, newLiveness: shipped }).drainer).toBe('old');
 });
 
 it('replaces the app only through up_stack, apart from the stops that must not drain', () => {
