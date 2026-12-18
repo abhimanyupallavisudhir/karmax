@@ -168,6 +168,27 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     assert.ok(sent.text.split('\n')[1].length <= 2 + 161, 'a line or two of the body, never all of it');
     assert.equal(await card.locator('.status-reply-box').count(), 0, 'the box closes');
     assert.match(await sentLine.innerText(), /Sent\s*Show/);
+    // Replying follows the item, so the server now reads it as seen, which
+    // folds an item under "1 seen": while Sent shows, it keeps its place,
+    // crossed out as seen.
+    const qdb = todos.items.find((entry) => entry.id === 'q-db');
+    Object.assign(qdb, { unseen: false, updated: false, seenAt: Date.now() });
+    await refresh();
+    await page.waitForFunction(() => document.querySelector('#task-status [data-todo-id="q-db"]')?.classList.contains('done'));
+    assert.equal(await card.locator('[data-status-fold="seen:answers"]').count(), 0, 'not folded while Sent shows');
+    assert.ok(await sentLine.isVisible(), 'Sent stays in sight');
+    await shot('reply-2b-desktop-sent-seen.png', card);
+    // Once it ends, the item folds like any seen item.
+    const sentState = await page.evaluate(() => window.replyTest.S.statusReplySent);
+    await page.evaluate(() => { window.replyTest.S.statusReplySent = null; });
+    await refresh();
+    await card.locator('[data-status-fold="seen:answers"]').waitFor();
+    assert.equal(await card.locator('.status-reply-sent').count(), 0);
+    // Back as it was, for what follows.
+    Object.assign(qdb, { unseen: true, seenAt: undefined });
+    await page.evaluate((sent) => { window.replyTest.S.statusReplySent = sent; }, sentState);
+    await refresh();
+    await sentLine.waitFor();
     assert.equal(await page.evaluate(() => localStorage.getItem('tavya.draft.u1:t1/status:q-db')), null, 'its draft is gone');
     assert.equal(await page.locator('.followup-input').inputValue(), '', 'the main box is untouched');
     await shot('reply-2-desktop-sent.png', card);
@@ -254,6 +275,15 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     await pane.locator('[data-todo-id="form:m1:0"] .status-reply-sent').waitFor();
     assert.equal(signals.at(-1).text, '> Re: Status · you · form:m1:0 — Which region?\n\neu-west');
     assert.ok(await activeIs('#status-tab [data-status-reply="form:m1:0"]'), 'sent: the keyboard goes back to Reply');
+    // The reply answered it: done, which folds a question under "1 done" — not while Sent shows.
+    const region = todos.items.find((entry) => entry.id === 'form:m1:0');
+    region.done = true;
+    await refresh();
+    await pane.locator('[data-todo-id="form:m1:0"] .todo-kind', { hasText: '✓' }).waitFor();
+    assert.equal(await pane.locator('[data-status-fold="seen:you"]').count(), 0, 'not folded while Sent shows');
+    assert.ok(await pane.locator('[data-todo-id="form:m1:0"] .status-reply-sent').isVisible());
+    region.done = false;
+    await refresh();
     await page.locator('[data-tasktab="checkin"]').click();
     await pane.waitFor({ state: 'detached' });
 
