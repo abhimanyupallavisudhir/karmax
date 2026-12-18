@@ -5110,6 +5110,11 @@ html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: ligh
 .payment-save { justify-self: start; }
 .payment-error { color: var(--ink-3); font-size: var(--fs-12); }
 .payment-error:empty { display: none; }
+.mcp-chip.excluded { border-color: var(--warn); }
+.payment-excluded { display: grid; gap: 4px; font-size: var(--fs-12); color: var(--ink-2); }
+/* Seen without opening the Authorization row that holds the cards (the box moves between renders). */
+details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summary::after { content: ' ⚠'; color: var(--warn); }
+.payment-excluded-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .payment-empty { display: block; padding: 10px; color: var(--ink-3); }
 .payment-card-form { max-width: 440px; display: flex; flex-direction: column; gap: 12px; margin: 16px 0; }
 .payment-card-form .form-row { margin: 0; min-width: 0; }
@@ -5409,6 +5414,9 @@ html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: ligh
 /* The main agent's cards and budget save with its authorization. */
 .agent-authority .payment-save { display: none; }
 .agent-authority .aa-resources > .task-payments > .payment-spent { white-space: nowrap; }
+/* A chosen card that cannot pay: its own line under Vault · Cards · Budget. */
+.agent-authority .aa-resources:has(.payment-excluded:not([hidden])) { flex-wrap: wrap; }
+.agent-authority .aa-resources .payment-excluded { flex: 1 0 100%; order: 10; }
 
 /* Task defaults (organization and project): the task form's shape. */
 .task-defaults { display: grid; gap: 0; }

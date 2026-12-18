@@ -4788,8 +4788,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const paymentCards = ((await paymentService?.cards(paymentCtx)) ?? []).map((card) => ({ ...card, owner: paymentOwners.get(card.id) }));
       // This agent's own cards and budget: the task's, narrowed by its authority.
       const paymentPolicy = (await paymentService?.participantPolicy(args.task.projectId, args.taskId, paymentParticipant));
+      const paymentExcluded = ((await paymentService?.excludedCards(paymentCtx)) ?? []).map(({ card, blocked }) => ({ label: card.label, why: blocked.reason }));
       const paymentContext = paymentPromptContext(paymentCards, paymentPolicy,
-        paymentCards.length && paymentPolicy ? paymentPolicy.spent : 0, paymentPolicy?.own ? 'Your budget' : 'Task budget');
+        paymentCards.length && paymentPolicy ? paymentPolicy.spent : 0, paymentPolicy?.own ? 'Your budget' : 'Task budget', paymentExcluded);
       // The machine as recorded now (the workflow's copy of the handle predates a
       // size learned later), and the one the task's Computer asks for.
       let promptWorld = args.worldHandle;
