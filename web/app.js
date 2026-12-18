@@ -22075,13 +22075,18 @@ function todoView(v) {
 // One section's items, as the card shows them: `live` (open, or new to the
 // reader), `seen` (folded under "N seen"; for Needs you: done, put aside),
 // and `archived` (seen two weeks ago, or put away: the card's Archive).
-function statusParts(items, section) {
+// `held`, the item the person just replied to, stays live while its "Sent"
+// shows (statusReplyHeld): replying marks it seen (they follow it) and may
+// answer a question, and folding it then took the confirmation out from
+// under them before they saw it.
+function statusParts(items, section, held = null) {
   const mine = items.filter((item) => itemSection(item) === section);
-  if (section === 'you') return { live: mine.filter((item) => !todoClosed(item)), seen: mine.filter(todoClosed), archived: [] };
+  const isHeld = (item) => held != null && item.id === held;
+  if (section === 'you') return { live: mine.filter((item) => isHeld(item) || !todoClosed(item)), seen: mine.filter((item) => !isHeld(item) && todoClosed(item)), archived: [] };
   return {
-    live: mine.filter((item) => !item.archived && !statusSeen(item)),
-    seen: mine.filter((item) => !item.archived && statusSeen(item)),
-    archived: mine.filter((item) => item.archived),
+    live: mine.filter((item) => isHeld(item) || (!item.archived && !statusSeen(item))),
+    seen: mine.filter((item) => !isHeld(item) && !item.archived && statusSeen(item)),
+    archived: mine.filter((item) => !isHeld(item) && item.archived),
   };
 }
 
@@ -22234,11 +22239,12 @@ function statusSection(v) {
   const now = statusNow(v);
   if (!items.length && !allDone && !(now.own && now.text)) return '';
   const unseen = items.filter((item) => item.unseen).length;
-  const archived = items.filter((item) => item.archived);
+  const held = statusReplyHeld(v);
+  const archived = items.filter((item) => item.archived && item.id !== held);
   const reply = statusReplyState(v);
   const row = (item) => todoItemHtml(item, reply, v);
   const sections = STATUS_SECTIONS.map(([key, label]) => {
-    const { live, seen } = statusParts(items, key);
+    const { live, seen } = statusParts(items, key, held);
     if (!live.length && !seen.length) return '';
     const fold = `seen:${key}`;
     const open = statusFoldOpen(v, fold);
@@ -22301,7 +22307,8 @@ function statusBackLink(v, messageId) {
 // draws the quote as a link to the item (statusQuoteHtml). One box is open at
 // a time (S.statusReply); its text is a message draft (messageDraft), kept if
 // it is closed; once sent the item says "Sent · Show" for a moment
-// (S.statusReplySent). Replies live in the conversation only, never under the
+// (S.statusReplySent), and keeps its place meanwhile, even once the reply
+// marked it seen or answered it (statusReplyHeld). Replies live in the conversation only, never under the
 // item. (wiki features/task-status § Reply)
 const STATUS_QUOTE_EXCERPT_MAX = 160;
 const STATUS_REPLY_SENT_MS = 8000;
@@ -22395,6 +22402,10 @@ function statusReplyHtml(v, item, where) {
   if (sent?.taskId !== v.taskId || sent.itemId !== item.id) return '';
   return `<div class="status-reply-sent" role="status"><span>${sent.queued ? 'Queued' : 'Sent'}</span>${sent.messageId
     ? `<button type="button" class="status-reply-show" data-status-reply-show="${esc(sent.messageId)}" title="Show it in the conversation">Show</button>` : ''}</div>`;
+}
+// The item whose "Sent" shows on this task: it keeps its place until the mark ends (statusParts).
+function statusReplyHeld(v) {
+  return S.statusReplySent?.taskId === v.taskId ? S.statusReplySent.itemId : null;
 }
 // What the card's and the tab's keys hold of replying, so either repaints when it changes.
 function statusReplyKey(v) {
@@ -22969,9 +22980,10 @@ function statusTabItemHtml(v, item, state) {
 // a half-filled form, the caret) and replaces only what changed.
 function statusTabRows(v, state) {
   const { items } = todoView(v);
+  const held = statusReplyHeld(v);
   const rows = [];
   for (const [key, label] of STATUS_SECTIONS) {
-    const { live, seen } = statusParts(items, key);
+    const { live, seen } = statusParts(items, key, held);
     if (!live.length && !seen.length) continue;
     const seeAll = key !== 'you' && live.some((item) => item.unseen && statusSeeable(item));
     const count = key === 'you' ? live.filter((item) => item.mayDecide !== false).length : live.filter((item) => item.unseen).length;
@@ -22995,7 +23007,7 @@ function statusTabRows(v, state) {
       if (open) rows.push(...seen.map((item) => statusTabItemHtml(v, item, state)));
     }
   }
-  const archived = items.filter((item) => item.archived);
+  const archived = items.filter((item) => item.archived && item.id !== held);
   if (archived.length) {
     const open = state.folds.has('archive');
     rows.push(`<li class="todo-ov-fold" data-key="${esc(`fold:archive:${archived.length}:${open}`)}" role="presentation"><button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${open}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button></li>`);
