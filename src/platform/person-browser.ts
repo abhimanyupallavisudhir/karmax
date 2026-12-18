@@ -440,8 +440,8 @@ export class PersonBrowser {
   /**
    * A spend the browser's person approved themselves (not their Authorizer, not automatically)
    * for this task, on this registrable site, asked within 2 hours and not used by a click yet,
-   * whose amount the page's total does not pass by more than 10% (in its currency): used
-   * now, once. Its id, else undefined.
+   * when the page shows a total that does not pass its amount by more than 10% (in its
+   * currency; no total shown asks): used now, once. Its id, else undefined.
    */
   private async coveringSpend(context: Context, site: string, totals: PageTotal[]): Promise<string | undefined> {
     const { store } = this.deps;
@@ -585,8 +585,13 @@ const DOLLARS = ['usd', 'cad', 'aud', 'nzd', 'sgd', 'hkd', 'mxn'];
 const SYMBOLS: Record<string, string[]> = { '$': DOLLARS, 'us$': ['usd'], 'ca$': ['cad'], 'au$': ['aud'], 'nz$': ['nzd'], 's$': ['sgd'], 'hk$': ['hkd'], 'mx$': ['mxn'], 'r$': ['brl'],
   '€': ['eur'], '£': ['gbp'], '₹': ['inr'], '¥': ['jpy', 'cny'] };
 const NO_MINOR_UNITS = ['jpy', 'krw'];
-/** The page's totals are all in the spend's currency and none passes its amount by more than 10%; no total shown fits. */
+/**
+ * The page shows a total, and every total it shows is in the spend's currency and passes its
+ * amount by at most 10%. No total read (a page that hides it, a label the extension misses) is
+ * an unknown amount: it does not fit, so the card asks.
+ */
 export function totalsFit(totals: PageTotal[], spend: { amount: number; currency: string }): boolean {
+  if (!totals.length) return false;
   const currency = spend.currency.toLowerCase();
   for (const total of totals) {
     const written = String(total.currency ?? '').trim().toLowerCase();

@@ -971,7 +971,13 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
       within.setTotals([{ currency: 'USD', value: 30.5 }]);
       expect(await within.f.run(within.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'done' });
     });
-    it('not when the person did not decide it themselves, nor for an older extension that cannot read the total', async () => {
+    it('not when the page shows no total it can read: an unknown amount asks', async () => {
+      const hidden = await withSpend();
+      hidden.setTotals([]);
+      expect(await hidden.f.run(hidden.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+      expect((await hidden.f.card(hidden.own.id)).request.message).toBe('Click **“Place your order in USD”** on **amazon.com** in your browser? It buys or pays.');
+    });
+        it('not when the person did not decide it themselves, nor for an older extension that cannot read the total', async () => {
       const authorizer = await withSpend({ resolvedBy: 'avatar:avatar_1' });
       expect(await authorizer.f.run(authorizer.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
       const old = await withSpend();
@@ -988,7 +994,10 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
       expect(page('Free shipping on orders over $25')).toEqual([]);
     });
     it('reads totals in the spend’s currency', () => {
-      expect(totalsFit([], { amount: 2787, currency: 'usd' })).toBe(true);
+      // No total read is an unknown amount: it never fits.
+      expect(totalsFit([], { amount: 2787, currency: 'usd' })).toBe(false);
+      // Several totals: every one must fit.
+      expect(totalsFit([{ currency: '$', value: 27.87 }, { currency: '€', value: 25 }], { amount: 2787, currency: 'usd' })).toBe(false);
       expect(totalsFit([{ currency: '$', value: 30.65 }], { amount: 2787, currency: 'usd' })).toBe(true);
       expect(totalsFit([{ currency: 'US$', value: 30.67 }], { amount: 2787, currency: 'usd' })).toBe(false);
       expect(totalsFit([{ currency: '£', value: 1 }], { amount: 2787, currency: 'usd' })).toBe(false);
