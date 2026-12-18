@@ -116,7 +116,7 @@ describe('Microsoft Store submission (desktop/store/microsoft-store.md)', () => 
   });
 
   it('screenshots are Store-sized (16:9, at least 1366×768) and the logos their slots\' sizes', () => {
-    const size = (file: string) => { const head = fs.readFileSync(file).subarray(16, 24); return [head.readUInt32BE(0), head.readUInt32BE(4)]; };
+    const size = (file: string): [number, number] => { const head = fs.readFileSync(file).subarray(16, 24); return [head.readUInt32BE(0), head.readUInt32BE(4)]; };
     const listed = [...text.matchAll(/`(screenshots\/[\w-]+\.png)`/g)].map((m) => m[1]!);
     expect(new Set(listed).size).toBeGreaterThanOrEqual(5);
     for (const file of new Set(listed)) {

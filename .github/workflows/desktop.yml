@@ -535,8 +535,8 @@ jobs:
             if (-not (Test-Path $answer)) { throw "startup $change answered nothing" }
             Get-Content $answer
             $state = Get-Content $answer -Raw | ConvertFrom-Json
-            if ($state.error) { throw "startup $change: $($state.error)" }
-            if ($state.enabled -ne ($change -eq '--enable')) { throw "startup $change left the task $($state.state)" }
+            if ($state.error) { throw "startup ${change}: $($state.error)" }
+            if ($state.enabled -ne ($change -eq '--enable')) { throw "startup ${change} left the task $($state.state)" }
           }
           Remove-AppxPackage -Package $package.PackageFullName
       # The provider against a real tavya on this Windows: the gateway from this repository's own code (restic's Windows
