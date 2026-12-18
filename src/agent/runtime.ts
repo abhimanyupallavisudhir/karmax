@@ -10,25 +10,9 @@ import { boundedStepId } from '../domain/agent-steps.js';
 import { jobStatuses } from '../world/jobs.js';
 import { worldRepos } from '../world/types.js';
 import { BRAND } from '../domain/brand.js';
-import { formatMinorUnits } from '../util/currency.js';
 import { assertRunnableProvider } from './provider-registry.js';
 import { AgentMadeNoProgress, noProgressGuard, type NoProgressState } from './no-progress.js';
 
-/** An amount in minor units of `currency`, as the approver reads it: 1250 JPY, 12.500 KWD. */
-const money = (minor: number | undefined, currency = 'usd') => `${formatMinorUnits(minor ?? 0, currency)} ${currency.toUpperCase()}`;
-
-/** The Review note for a spend that was not granted (SPEC §7.6). */
-export function spendReviewSummary(outcome: { status: string; reason?: string; shortfall?: number; currency?: string; cardId?: string },
-  args: { amount: number; merchant?: string; why?: string }): string {
-  const at = args.merchant ? ` at ${args.merchant}` : '';
-  if (outcome.status === 'needs_funding' && !outcome.cardId)
-    return `Choose a card for this task to pay ${money(args.amount, outcome.currency)}${at}. ${args.why ?? ''}`;
-  return outcome.status === 'needs_funding'
-    ? `Funding needed: add ${money(outcome.shortfall ?? args.amount, outcome.currency)} to the card to pay ${money(args.amount, outcome.currency)}${at}. ${args.why ?? ''}`
-    : outcome.status === 'needs_approval'
-      ? `Approval needed to spend ${money(args.amount, outcome.currency)}${at} (${outcome.reason}). ${args.why ?? ''}`
-      : `Spend denied: ${outcome.reason}.`;
-}
 
 /** What a turn's tools recorded for the workflow to act on after the turn, plus
  * how many workflow messages reached the agent mid-turn. Saved as each happens,
@@ -476,38 +460,9 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       if (!deps.budget || !deps.spendCtx) return { status: 'denied', reason: 'payments not configured' };
       const asked = await deps.budget.request(deps.spendCtx, args);
       const outcome = (await deps.onSpend?.(args, asked)) ?? asked;
-      // Surface a pending spend so a person can fund or approve it, published
-      // like create_review_info: at once, not when the turn ends (#960).
-      if (outcome.status !== 'granted') {
-        const note = spendReviewSummary(outcome, args);
-        const actions: ReviewAction[] = outcome.requestId && (outcome.status === 'needs_approval' || outcome.status === 'needs_funding')
-          ? [
-              { kind: 'payment', label: outcome.status === 'needs_funding' ? 'Retry after funding' : 'Approve spend',
-                requestId: outcome.requestId, operation: 'approve' },
-              // A person's card: its owner may let this task's person pay with it from now on.
-              ...(outcome.ownerUserId && outcome.status === 'needs_approval'
-                ? [{ kind: 'payment' as const, label: 'Always allow', requestId: outcome.requestId, operation: 'always' as const }] : []),
-              { kind: 'payment', label: 'Deny spend', requestId: outcome.requestId, operation: 'deny' },
-              // Its request goes with it, so it goes once the request is resolved.
-              ...(outcome.fundingUrl
-                ? [{ kind: 'open' as const, label: 'Fund in Stripe', target: outcome.fundingUrl, requestId: outcome.requestId }]
-                : []),
-            ]
-          : [];
-        const supplied: ReviewInfo = { summary: note, ...(actions.length ? { actions } : {}) };
-        const publication = reviewPublication.then(async () => {
-          const shown = await currentActions().catch(() => undefined);
-          // Not knowing what Review shows, it would replace it: leave it, as for a failed save.
-          if (!shown) return;
-          const nextReviewInfo = { ...reviewInfo, summary: note, actions: [...shown, ...actions] };
-          // The spend's own record is already saved: failing to show it must not fail the tool.
-          await Promise.resolve(deps.onReviewInfo?.(nextReviewInfo, supplied)).catch(() => {});
-          reviewInfo = nextReviewInfo;
-          await journal();
-        });
-        reviewPublication = publication.catch(() => {});
-        await publication;
-      }
+      // A spend waiting on a person is its Status card's Needs-you item, with
+      // its Approve/Deny (src/platform/task-asks.ts): nothing goes into the
+      // review info, which only the agent writes (#1592).
       return outcome;
     },
     async platformRequest(method, path, body) {

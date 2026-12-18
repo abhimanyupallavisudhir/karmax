@@ -49,6 +49,7 @@ const events = [
         const thread = document.querySelector('#ck-thread');
         const agent = [...thread.querySelectorAll(':scope > .thread > .msg.agent')].find((el) => el.querySelector('.md-table'));
         const user = thread.querySelector('.msg.user');
+        // #1592: no Input requested card repeats the agent's question.
         const ask = thread.querySelector('.msg.input-request');
         const folded = thread.querySelector('.fold-body .msg.agent');
         const paragraph = agent.querySelector('.md-p');
@@ -62,7 +63,7 @@ const events = [
           agentBox: { bg: a.backgroundColor, border: a.borderTopWidth, padding: a.paddingLeft },
           userBg: u.backgroundColor, userInk: u.color, threadBg: css(thread).backgroundColor, ink: css(document.body).color,
           userRight: Math.round(user.getBoundingClientRect().right), agentRight: Math.round(agent.getBoundingClientRect().right),
-          askBorder: px(css(ask).borderTopWidth) + px(css(ask).borderLeftWidth), askBg: css(ask).backgroundColor,
+          ask: !!ask,
           foldedSize: px(css(folded.querySelector('.msg-text')).fontSize),
           composerSize: px(css(document.querySelector('.ck-compose .followup-input')).fontSize),
         };
@@ -77,7 +78,7 @@ const events = [
       assert.equal(r.userInk, r.ink, `${scheme}: a person's turn is ordinary ink, not reversed text`);
       assert.notEqual(r.userBg, r.threadBg, `${scheme}: a person's turn is tinted`);
       assert.equal(r.userRight, r.agentRight, `${scheme}: both sides share one reading column`);
-      assert.ok(r.askBorder > 0 && r.askBg !== 'rgba(0, 0, 0, 0)', `${scheme}: an input request stays a card`);
+      assert.equal(r.ask, false, `${scheme}: the question is the agent's message, not a second card`);
       assert.ok(r.foldedSize < r.size, `${scheme}: folded work reads a step down (${r.foldedSize}px)`);
       assert.equal(r.composerSize, r.size, `${scheme}: one types at the size one reads`);
       assert.deepEqual(errors, []);

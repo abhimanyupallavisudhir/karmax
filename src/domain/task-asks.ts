@@ -430,6 +430,8 @@ export interface RequestRecord {
   actions?: TodoAction[];
   /** The Authorizer called in to decide it (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
+  /** A step its person takes, not a decision (turning their computer's relay on): it reads as a step. */
+  step?: true;
 }
 
 /** A request as a "You" item: open while it waits, done once decided; withdrawn or ignored ones are closed (not listed). */

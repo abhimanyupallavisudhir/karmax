@@ -22,7 +22,7 @@ const ctx = vm.createContext({ esc: (v) => String(v ?? '').replace(/&/g, '&amp;'
   // The fixes a wait links (tests/setup-fix-ui.test.ts); none here.
   setupFixHtml: () => '', setupFixes: () => [], fixesHtml: () => '', addLoginFix: () => ({}) });
 vm.runInContext([src.match(/const PARKED_WAITS = [^\n]*/)[0],
-  ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone', 'statusHtml', 'waitTitle', 'viewStatusHtml', 'stageIndicator', 'conversationWaitNotice'].map(fn)].join('\n'), ctx);
+  ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'taskLabel', 'viewStatusHtml', 'stageIndicator', 'stagePickerHtml', 'conversationWaitNotice'].map(fn)].join('\n'), ctx);
 const label = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
 
 test('the colour says who has the ball', () => {
@@ -61,11 +61,16 @@ test('a status is a glyph and its label, never a chip', () => {
 });
 
 test('a pending approval is said once', () => {
+  const needs = { kinds: ['permission'], open: 1, urgency: 1 };
   // A plain hold on a person that is really an approval reads as one.
-  assert.deepEqual(label(ctx.viewStatusHtml({ stage: 'do', status: 'waiting', waitingFor: { kind: 'human' }, approvalRequests: 1 })), ['Needs you: approval']);
+  assert.deepEqual(label(ctx.viewStatusHtml({ stage: 'do', status: 'waiting', waitingFor: { kind: 'human' }, needs })), ['Needs you: approval']);
   // Otherwise it is a second ask beside what the task is doing.
-  assert.deepEqual(label(ctx.viewStatusHtml({ stage: 'do', status: 'active', approvalRequests: 1 })), ['Working', 'Needs you: approval']);
+  assert.deepEqual(label(ctx.viewStatusHtml({ stage: 'do', status: 'active', needs })), ['Working', 'Needs you: approval']);
   assert.deepEqual(label(ctx.viewStatusHtml({ stage: 'do', status: 'active' })), ['Working']);
+  // The old count (from approval events) says nothing: only open request records do (#1566).
+  assert.deepEqual(label(ctx.viewStatusHtml({ stage: 'do', status: 'active', approvalRequests: 1 })), ['Working']);
+  // A Status card step reads as a step, never an approval.
+  assert.deepEqual(label(ctx.viewStatusHtml({ stage: 'do', status: 'active', needs: { kinds: ['step'], open: 0, urgency: 1 } })), ['Working', 'Needs you: a step']);
 });
 
 test('no task status is drawn as a pill any more', () => {

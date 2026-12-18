@@ -275,7 +275,7 @@ describe('every kind of decision in the catalogue reaches the to-do list', () =>
       await seedEveryKind(f, kind);
       const read = async (user: string) => (await f.api.listTodos(await f.tokenFor(user), f.task.id)).items.find((item) => item.kind === kind);
       const decider = await read('user:owner');
-      answers[kind] = { owner: decider?.actions?.map((action) => `${action.label} ${action.route.method} ${action.route.path.replace(f.task.id, ':task')} ${JSON.stringify(action.route.body ?? {})}`),
+      answers[kind] = { owner: decider?.actions?.map((action) => `${action.label} ${action.route?.method} ${action.route?.path.replace(f.task.id, ':task')} ${JSON.stringify(action.route?.body ?? {})}`),
         dev: (await read('user:dev'))?.actions };
     }
     expect(answers).toEqual({

@@ -10096,19 +10096,6 @@ const ATTENTION_REASONS = {
   assigned: ['Assigned', 'Assigned to you'],
   mentioned: ['Mentioned', 'You were mentioned'],
 };
-// A hold on a person says what it is waiting for (waitingFor.reason).
-const HOLD_REASONS = {
-  error: ['Failed', 'Stopped on an error — needs you'],
-  authorization: ['Needs you: access', 'Needs an authorization you can grant'],
-  merge: ['Needs you: merging', 'Waiting for you to merge'],
-  ci: ['CI failed', 'CI failed and needs you'],
-};
-// A turn waiting for a model login only a person can add or sign in again
-// (src/domain/account-wait.ts): what it needs, and where to give it.
-function loginHold(w) {
-  if (w?.kind !== 'account' || accountWaitReason(w) !== 'login') return undefined;
-  return [waitingText(w), 'Add or sign in to a login in Settings → Agents'];
-}
 // What a task's pull request asks (SPEC §11.1): the task itself is not waiting on it.
 const PULL_REQUEST_REASONS = {
   'approval-requested': ['PR approval', 'waits for your approval'],
@@ -10134,16 +10121,21 @@ function rowOwnAsk(t) {
   const kinds = S.searchResult?.mine?.[t.id] || [];
   return Object.keys(ATTENTION_REASONS).find((kind) => kinds.includes(kind));
 }
+// Why a row is in a `for:` list when its own status does not say it: its
+// pull request's ask, an assignment or a mention. What the task itself asks
+// (an approval, an answer, a step, its Review) is its status (taskLabel),
+// as on its page: never a second word for it from the inbox.
 function attentionChip(t) {
   const ask = rowAsk(t);
   if (!ask) return '';
   const { kind, pullRequest } = ask;
+  if (!pullRequest && !['assigned', 'mentioned'].includes(kind)) return '';
   const [label, title] = pullRequest
     ? [PULL_REQUEST_REASONS[kind][0], `The pull request for "${pullRequest}" ${PULL_REQUEST_REASONS[kind][1]}`]
-    : (kind === 'escalated' && (HOLD_REASONS[t.lastView?.waitingFor?.reason] || loginHold(t.lastView?.waitingFor))) || ATTENTION_REASONS[kind];
-  return statusHtml(label, 'human', { title, className: `attention ${kind}` }) + rowUrgencyHtml(t);
+    : ATTENTION_REASONS[kind];
+  return statusHtml(label, 'human', { title, className: `attention ${kind}` }) + (pullRequest ? rowUrgencyHtml(t) : '');
 }
-// A row that asks loudly (high, critical) says so, as a notice does; quieter ones say nothing.
+// A pull request's ask that is loud (high, critical) says so, as a notice does; quieter ones say nothing.
 function rowUrgencyHtml(t) {
   const urgency = S.searchResult?.urgency?.[t.id];
   return urgency && urgencyRank(urgency) >= urgencyRank('high') ? urgencyChip(urgency) : '';
@@ -10437,12 +10429,12 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     const why = attentionChip(t);
     return `
     <div class="task-row${unreadRow(t)}" data-armed="${t.id}">
-      ${statusHtml('', why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'waiting', { className: 'task-lead' })}
+      ${statusHtml('', why || needsLabel(S.searchResult?.needs?.[t.id]) ? 'human' : 'waiting', { className: 'task-lead' })}
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</div>
         <div class="task-sub">${where}</div>
       </div>
-      <div class="task-state" title="${esc(`${trigger} · ${conceptText('armed')}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
+      <div class="task-state" title="${esc(`${trigger} · ${conceptText('armed')}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}${needsOnlyHtml(S.searchResult?.needs?.[t.id])}<span class="task-state-more">${esc(trigger)}</span></div>
       <div class="task-right">${S.publicView ? '' : `
         <button class="btn sm" data-runnow="${t.id}">Run now</button>
         ${archiveButtonHtml(t.id, false, true)}
@@ -10460,11 +10452,12 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     const avatar = restingAvatar(t);
     const why = attentionChip(t);
     // "Needs approval" says whose move it is; "Waiting for approval" would repeat it.
-    const state = awaiting ? (rowAsk(t)?.kind === 'approval-requested' ? '' : awaitingApprovalStatus())
-      : avatar ? `${avatarChip()}${approvalPillSlot(`avatar:${t.id}`)}` : statusHtml('Draft', 'draft');
+    const needs = needsOnlyHtml(S.searchResult?.needs?.[t.id]);
+    const state = awaiting ? needs || awaitingApprovalStatus()
+      : avatar ? `${avatarChip()}${approvalPillSlot(`avatar:${t.id}`)}${needs}` : statusHtml('Draft', 'draft') + needs;
     return `
     <div class="task-row${archived ? ' archived' : ''}${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
-      ${statusHtml('', awaiting || why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'draft', { className: 'task-lead' })}
+      ${statusHtml('', awaiting || why || needs ? 'human' : 'draft', { className: 'task-lead' })}
       <div class="task-main">
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${archived ? ' <span class="chip">archived</span>' : ''}</div>
         <div class="task-sub">${where}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
@@ -10481,18 +10474,17 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     </div>`;
   }
   const v = t.lastView || {};
-  const { tone } = taskStatus(v);
-  // In a for: list the reason says what the task waits for; a stage status
-  // that waits on a person ("Needs you: …") would only repeat it. Not when the
-  // ask is its pull request's: the task itself may be waiting on something else.
+  // Its status says what it waits for, as its page's header does (taskLabel);
+  // a reason chip only says why it is in a for: list beyond that.
+  const needs = v.needs || S.searchResult?.needs?.[t.id];
+  const label = taskLabel(v, needs);
   const why = attentionChip(t);
-  const ownAsk = !!why && !rowAsk(t)?.pullRequest;
   // Any task can be archived/un-archived — archiving only hides it from the list,
   // it never affects a running task's execution.
   const archiveBtn = S.publicView ? '' : archiveButtonHtml(t.id, archived);
   // The lead is the most pressing of the row's statuses: an ask of a person
-  // (its reason, or a pending approval) over what the task itself is doing.
-  const lead = why || (v.approvalRequests && !v.state?.draft) ? 'human' : tone;
+  // over what the task itself is doing.
+  const lead = why || label.human ? 'human' : label.parts[0].tone;
   return `
     <div class="task-row ${archived ? 'archived' : ''}${unreadRow(t)}" data-id="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
       ${statusHtml('', lead, { className: 'task-lead' })}
@@ -10500,7 +10492,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${archived ? ' <span class="chip">archived</span>' : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}${statusUnseenChip(t)}</div>
         <div class="task-sub">${where}${customBranch(v, t.id) ? `<span class="branch">${esc(v.branch)}</span>` : ''}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
-      <div class="task-state">${why}${ownAsk && tone === 'human' ? '' : why ? statusHtml(taskStatus(v).label, tone) : viewStatusHtml(v)}</div>
+      <div class="task-state">${why}${viewStatusHtml(v, needs)}</div>
       <div class="task-right">${pipeline(v)}${rowWhen(t)}${archiveBtn}</div>
       ${rowAskHtml(t)}
     </div>`;
@@ -10550,6 +10542,12 @@ function rowQuickQuestion(t) {
   const field = form.fields[0];
   const before = String(text).slice(0, blocks.at(-1).index).trim().split('\n').filter(Boolean).at(-1) || '';
   return { field, question: field.label || before.replace(/[*_`#>]/g, '').trim() };
+}
+// One answer on a Status ask: a call through its request's route, or a page it
+// opens elsewhere (`href`: Stripe's, to fund a card). `attrs` name the call for its handler.
+function askActionHtml(action, attrs) {
+  if (action.href) return `<a class="btn sm${action.primary ? ' primary' : ''}" href="${esc(safeHref(action.href))}" target="_blank" rel="noopener"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)} ↗</a>`;
+  return `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" ${attrs}${action.disabled ? ' disabled' : ''}${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`;
 }
 // What a row asks of the reader: its decisions or quick answers, then each
 // Needs-you step of its Status card, ticked in place (wiki features/task-status § For me).
@@ -10619,7 +10617,7 @@ function rowAskDecisionsHtml(t) {
     ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
       && (item.actions?.length || item.kind === 'elicitation')).map((item) => {
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
-      const answers = (item.actions || []).map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-ask-act="${index}"${action.disabled ? ' disabled' : ''}${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('');
+      const answers = (item.actions || []).map((action, index) => askActionHtml(action, `data-ask-act="${index}"`)).join('');
       return `<div class="row-decision" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}</span>
         <span class="row-ask-actions">${answers || '<span class="task-sub">Open to answer</span>'}</span></div>`;
     }),
@@ -11004,24 +11002,72 @@ function waitTitle(v) {
   return v?.status === 'waiting' && w?.kind === 'retry' && w.summary === 'Waiting for a machine' && typeof w.detail === 'string' ? w.detail.trim() : '';
 }
 
-/** A task view's status, with its pending approval folded in: one fact, said once. */
-function viewStatusHtml(view) {
+// ── One label ────────────────────────────────────────────────────────────────
+// What a task's status says, alike on every list row, sub-task row and its
+// page's header (wiki features/task-status § One label): its state
+// (taskStatus) with what it needs from people folded in. `needs` is the
+// requests' own records summed up (task_needs: the open request kinds and the
+// loudest urgency; TaskView.needs, a list's needs), never inbox rows, so a
+// decided request leaves every place at once (#1566 said "Needs approval ·
+// Critical" in the list for a spend already approved, while its page said
+// "Waiting").
+/** What a task needs from people, in words: an open request, else a Status step, else nothing. */
+function needsLabel(needs) {
+  return needs?.open ? 'Needs you: approval' : needs?.kinds?.includes('step') ? 'Needs you: a step' : '';
+}
+/** The parts of a task's status: [{ label, tone, title }], each said once, and the urgency to show (high or louder). */
+function taskLabel(view, needs = view?.needs) {
   const v = view || {};
-  const { label, tone } = taskStatus(v);
-  if (!v.approvalRequests) return statusHtml(label, tone, { title: waitTitle(v) });
-  // A generic hold on a person that is really an approval says so; otherwise
-  // the approval is a second ask beside what the task is doing.
-  if (tone === 'human' && /^Needs you: an answer\b/.test(label)) return statusHtml(label.replace(/^Needs you: an answer/, 'Needs you: approval'), 'human');
-  return statusHtml(label, tone) + statusHtml('Needs you: approval', 'human');
+  const w = v.waitingFor;
+  const status = taskStatus(v);
+  const first = { label: status.label, tone: status.tone, title: waitTitle(v) };
+  // A hold on a person that says no more than its kind (waitingFor.reason): its few words.
+  const hold = v.status === 'waiting' && w?.kind === 'human' && !String(w.summary || '').trim() && {
+    error: ['Failed', 'Stopped on an error — needs you'],
+    authorization: ['Needs you: access', 'Needs an authorization you can grant'],
+    merge: ['Needs you: merging', 'Waiting for you to merge'],
+    ci: ['CI failed', 'CI failed and needs you'],
+  }[w.reason];
+  if (hold) [first.label, first.title] = hold;
+  // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
+  else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = 'Add or sign in to a login in Settings → Agents';
+  const parts = [first];
+  const ask = needsLabel(needs);
+  // A generic hold on a person that is really this ask says so; otherwise the
+  // ask is a second status beside what the task is doing.
+  if (ask && first.tone === 'human' && /^Needs you: an answer\b/.test(first.label)) parts[0] = { label: first.label.replace(/^Needs you: an answer/, ask), tone: 'human' };
+  else if (ask && first.label !== ask) parts.push({ label: ask, tone: 'human' });
+  // The loudest of its requests and of the question it waits on (0 low … 3 critical).
+  const levels = ['low', 'normal', 'high', 'critical'];
+  const rank = Math.max(Number.isFinite(needs?.urgency) ? needs.urgency : -1,
+    first.tone === 'human' && w?.kind === 'human' ? levels.indexOf(w.urgency) : -1);
+  return { parts, human: parts.some((part) => part.tone === 'human'), urgency: rank >= 2 ? levels[rank] : '' };
+}
+/** A task's status as HTML: what every list row, sub-task row and its page's header show. */
+function viewStatusHtml(view, needs = view?.needs) {
+  const label = taskLabel(view, needs);
+  return label.parts.map((part) => statusHtml(part.label, part.tone, part.title ? { title: part.title } : undefined)).join('')
+    + (label.urgency ? urgencyChip(label.urgency) : '');
+}
+/** What a row that has not started (a draft, a task armed for its trigger) needs from people, beside its own state. */
+function needsOnlyHtml(needs) {
+  const ask = needsLabel(needs);
+  return ask ? statusHtml(ask, 'human') + (needs.urgency >= 2 ? urgencyChip(['low', 'normal', 'high', 'critical'][needs.urgency]) : '') : '';
 }
 
 // The stage indicator is also the lifecycle control. The server supplies the
 // exact moves for this attempt, so siblings may legitimately have different
 // menus (e.g. the Jayadratha winner vs a superseded/cancelled attempt).
+// It says what the task's list row says (taskLabel): its first part is the picker.
 function stageIndicator(v, taskId, compact = false) {
   const moves = v.stageTransitions || [];
-  const { label, tone } = taskStatus(v);
-  if (!moves.length) return statusHtml(label, tone, { title: waitTitle(v) });
+  if (!moves.length) return viewStatusHtml(v);
+  const status = taskLabel(v);
+  const label = status.parts[0].label;
+  const rest = status.parts.slice(1).map((part) => statusHtml(part.label, part.tone)).join('') + (status.urgency ? urgencyChip(status.urgency) : '');
+  return `${stagePickerHtml(moves, v, taskId, label, compact)}${rest}`;
+}
+function stagePickerHtml(moves, v, taskId, label, compact) {
   return `<label class="stage-picker${compact ? ' compact' : ''}" title="Move this attempt to another stage">
     <span class="sr-only">Move ${esc(label)} stage</span>
     <select data-stage-move="${esc(taskId)}" aria-label="Move attempt from ${esc(label)}">
@@ -14350,6 +14396,30 @@ function defaultTaskTab(v) {
   return v?.state?.draft ? 'parameters' : 'checkin';
 }
 
+// What the task waits on that the conversation does not ask: a request
+// raised after the agent's last message (a spend from a tool call, a
+// permission request), or a hold whose words are only its wait's (an error,
+// an escalation said nowhere else). Reading the conversation would never
+// find it; its Needs-you item is its one place, so opening the task shows it (#1592).
+function silentAsk(v) {
+  if (!v || v.state?.draft) return undefined;
+  const said = Math.max(0, ...(v.messages || []).filter((message) => message.role !== 'user').map((message) => Number(message.ts) || 0));
+  const request = (item) => item.requestId && (Number(item.createdAt) || 0) >= said;
+  const held = (item) => item.wait && !item.requestId;
+  return sortedTodos(v.todos?.items || []).find((item) => itemSection(item) === 'you' && !todoClosed(item)
+    && item.mayDecide !== false && !item.messageId && (request(item) || held(item)));
+}
+// Bring it into view: its item in the Status tab (on a phone, where the rail
+// is folded away), else in the rail's Status card, marked for a moment.
+function revealSilentAsk(v, itemId) {
+  if (S.taskTab === 'status') { openStatusTab(v, itemId); return; }
+  const row = document.querySelector(`#task-status .todo-item[data-todo-id="${CSS.escape(itemId)}"]`);
+  if (!row) return;
+  row.scrollIntoView({ block: 'nearest' });
+  row.classList.add('status-reveal');
+  row.addEventListener('animationend', () => row.classList.remove('status-reveal'), { once: true });
+}
+
 // Task navigation owns the main cell immediately. The compact view normally
 // arrives quickly, but under host load the old list/task used to remain visible
 // with no acknowledgement that the click had landed.
@@ -15324,8 +15394,11 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     // The auto tab is resolved ONCE, now that the view is in hand — in the Confirm/
     // Review gate that's Check-in (the conversation that led here is the thing to
     // read); later refreshes never switch tabs under the user.
-    if (!S.taskTab) S.taskTab = defaultTaskTab(S.view);
+    // A request no agent message asks shows itself on open (revealSilentAsk).
+    const silent = !S.taskTab ? silentAsk(S.view) : undefined;
+    if (!S.taskTab) S.taskTab = silent && !taskRailOpen() ? 'status' : defaultTaskTab(S.view);
     renderTaskPage();
+    if (silent) revealSilentAsk(S.view, silent.id);
     if (showsTaskApprovals(S.view)) ensureTaskApprovals(taskId);
 
     const [events, widgets, sessions, attempts, explanationSettings, explanationEvents, connections] = await details;
@@ -16166,7 +16239,6 @@ function renderTaskPage() {
           <div class="tp-topline">
             ${taskBreadcrumb(v)}
             <span class="tp-status">
-              ${v.approvalRequests ? statusHtml('Needs you: approval', 'human') : ''}
               <span class="tp-stage">${pipeline(v)}${stageIndicator(v, v.taskId)}</span>
               ${pullRequestMenu(v)}
             </span>
@@ -16446,11 +16518,16 @@ function paintApprovalHistory(v) {
 // Keep decisions in the conversation only while they still need attention.
 // An ignored one leaves it: still undecided (the agent waits on it), it is
 // decided from the rail's Requests.
-function conversationApprovalRequests() {
+// The requests whose full form (a scope to edit, a credential to choose, an
+// account to sign in) only this card has; their Status items open it. An ask
+// its Status item already answers in one click (a browser card's Allow/Deny)
+// is not repeated here: one actionable place per ask (#1592).
+function conversationApprovalRequests(v = S.view) {
   const pending = (requests) => (requests || []).filter((request) => request.status === 'pending' && !request.dismissed);
   const connections = (S.connections || []).filter((connection) => !connection.dismissed
     && (['requested', 'connecting', 'expired'].includes(connection.status) || connection.disconnectPending));
-  const rows = elicitationRows((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed))
+  const answered = new Set((v?.todos?.items || []).filter((item) => item.kind === 'elicitation' && item.actions?.length).map((item) => item.requestId));
+  const rows = elicitationRows((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed && !answered.has(card.id)))
     + connectionRows(connections, true)
     + permissionRequestRows(pending(S.permissionRequests), { inTask: true })
     + authorizationRequestRows(pending(S.authorizationRequests))
@@ -17766,11 +17843,11 @@ function subTaskState(rec) {
   if (v.state?.draft) return { label: v.state.queued ? 'Queued' : 'Draft', tone: v.state.queued ? 'waiting' : 'draft',
     complete: false, approval: false, draft: !v.state.queued };
   const { label, tone } = taskStatus(v);
-  return { label, tone, complete: done, approval: !!v.approvalRequests };
+  return { label, tone, complete: done, view: v };
 }
 
 function subTaskStateHtml(state, className) {
-  return `<span class="${className}">${statusHtml(state.label, state.tone)}${state.approval ? statusHtml('Needs you: approval', 'human') : ''}</span>`;
+  return `<span class="${className}">${state.view ? viewStatusHtml(state.view) : statusHtml(state.label, state.tone)}</span>`;
 }
 
 function subTasksSection(v) {
@@ -18274,30 +18351,61 @@ function checkinTab(v) {
   </div>`;
 }
 
-// The review closes the conversation: what to verify, its click-to-verify
-// actions, the preview, and (in Review) the resources the confirmation would
-// save. `resourcesShown` — an input request above already carries them.
-function conversationReviewInfo(v, resourcesShown = false) {
+// The review closes the conversation in Review: what to verify, its
+// click-to-verify actions, the preview, and the resources the confirmation
+// would save. Outside Review it shows nothing: what the task needs from a
+// person is on its Status card (Needs you), and the review info itself in the
+// Status tab's Review section (statusFootHtml). A spend's old buttons in it
+// (kind payment, written before #1592) are never drawn: its Needs-you item
+// decides it.
+function conversationReviewInfo(v) {
+  if (v.stage !== 'review') return '';
   const info = v.reviewInfo || {};
-  // A summary that only counts changed files (src/domain/changed-files.ts
-  // isGitDerivedReviewSummary): the rail's "Changed files" shows that count.
-  const COUNT_ONLY_SUMMARY = /^\d+ file\(s\) (?:changed\.(?: Showing \d+; inspect the checkouts for the full list\.)?|in the task workspace\.(?: Showing \d+; inspect the workspace for the full list\.)?)$/;
-  // One count on the page: the rail's, not a second copy here.
-  const caption = info.caption || (COUNT_ONLY_SUMMARY.test(String(info.summary || '').trim()) ? '' : info.summary);
-  const atReview = v.stage === 'review';
-  const resources = atReview && !resourcesShown && !S.publicView;
-  if (!caption && !info.actions?.length && !info.links?.length && !info.html && !atReview) return '';
+  const caption = reviewInfoCaption(info);
   const stalled = info.completion === 'stalled'
     ? '<div class="review-warn">⚠ The agent stopped without signalling completion — verify before confirming.</div>' : '';
   return `<div class="msg agent review-info" data-conversation-key="review-info">
-    <div class="review-info-line"><span class="role">${atReview ? 'Review' : 'Summary'}</span>${caption ? `<span class="review-info-caption">${esc(caption)}</span>` : ''}</div>
+    <div class="review-info-line"><span class="role">Review</span>${caption ? `<span class="review-info-caption">${esc(caption)}</span>` : ''}</div>
     ${stalled}
-    ${info.actions?.length || info.links?.length ? `<div class="review-actions" id="review-actions">${(info.actions || []).some(isReviewTile)
-      ? `<div class="review-gallery">${(info.actions || []).map((action, index) => isReviewTile(action) ? reviewTile(action, index) : '').join('')}</div>` : ''}${
-      (info.actions || []).map((action, index) => isReviewTile(action) ? '' : reviewActionBtn(action, index, v)).join('')}${(info.links || []).map((link) => `<a class="btn sm" href="${esc(safeHref(taskLinkHref(link.url, taskLinkWriter(v))))}" target="_blank" rel="noopener">${esc(link.label)} ↗</a>`).join('')}</div><pre class="raw hidden" id="review-action-out"></pre>` : ''}
-    ${info.html ? `<iframe id="review-info-frame" data-live-key="${esc(v.taskId)}:${contentKey(info.html)}" sandbox="allow-scripts" src="/api/tasks/${encodeURIComponent(v.taskId)}/review-info.html" title="Artifacts"></iframe>` : ''}
-    ${resources ? resourceReviewPlaceholder() : ''}${atReview && !S.publicView ? '<div id="review-resource-inventory"></div>' : ''}
+    ${reviewInfoActionsHtml(v, info, 'review-actions', 'review-action-out')}
+    ${reviewInfoFrameHtml(v, info, 'review-info-frame')}
+    ${!S.publicView ? `${resourceReviewPlaceholder()}<div id="review-resource-inventory"></div>` : ''}
   </div>`;
+}
+
+// What the review info says: the agent's caption, else its summary. Not a
+// summary that only counts changed files (src/domain/changed-files.ts
+// isGitDerivedReviewSummary; the rail's "Changed files" shows that count), nor
+// a spend's note written into it before #1592 (its Needs-you item says it,
+// and that note was never cleared once the spend was decided: #1566).
+function reviewInfoCaption(info) {
+  if (info?.caption) return info.caption;
+  const summary = String(info?.summary || '').trim();
+  const COUNT_ONLY_SUMMARY = /^\d+ file\(s\) (?:changed\.(?: Showing \d+; inspect the checkouts for the full list\.)?|in the task workspace\.(?: Showing \d+; inspect the workspace for the full list\.)?)$/;
+  const SPEND_NOTE = /^(?:Approval needed to spend |Funding needed: add |Choose a card for this task to pay |Spend denied: )/;
+  return COUNT_ONLY_SUMMARY.test(summary) || SPEND_NOTE.test(summary) ? '' : summary;
+}
+
+// What a reviewer clicks to verify, shared by the conversation's Review card
+// and the Status tab's Review section: open actions with a picture as tiles,
+// the rest as buttons, then links. A spend's buttons (kind payment) are left
+// out: its Needs-you item is the one place it is decided. Indexes stay those
+// of info.actions, which the click handler reads.
+function reviewInfoActionsHtml(v, info, id, outId) {
+  const actions = info.actions || [];
+  const shown = actions.map((action, index) => [action, index]).filter(([action]) => action.kind !== 'payment');
+  if (!shown.length && !info.links?.length) return '';
+  const tiles = shown.filter(([action]) => isReviewTile(action));
+  const idAttr = (value) => value ? ` id="${value}"` : '';
+  return `<div class="review-actions"${idAttr(id)}>${tiles.length ? `<div class="review-gallery">${tiles.map(([action, index]) => reviewTile(action, index)).join('')}</div>` : ''}${
+    shown.map(([action, index]) => isReviewTile(action) ? '' : reviewActionBtn(action, index, v)).join('')}${
+    (info.links || []).map((link) => `<a class="btn sm" href="${esc(safeHref(taskLinkHref(link.url, taskLinkWriter(v))))}" target="_blank" rel="noopener">${esc(link.label)} ↗</a>`).join('')}</div><pre class="raw hidden review-action-out"${idAttr(outId)}></pre>`;
+}
+
+// The agent's own HTML artifacts (create_review_info's html), sandboxed. `id`:
+// the conversation's, so a repaint keeps it (data-live-key) and never reloads it.
+function reviewInfoFrameHtml(v, info, id) {
+  return info.html ? `<iframe class="review-info-frame"${id ? ` id="${id}"` : ''} data-live-key="${esc(v.taskId)}:${contentKey(info.html)}" sandbox="allow-scripts" src="/api/tasks/${encodeURIComponent(v.taskId)}/review-info.html" title="Artifacts"></iframe>` : '';
 }
 
 // ── Automation tips ──────────────────────────────────────────────────────────
@@ -18874,24 +18982,18 @@ function conversationPane(v, t) {
   // the main agent's while it lands, any agent's once it is done.
   const continues = followUp?.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
   const canFollowUp = followUp && (!followUp.roles?.length || followUp.roles.includes(t.role));
-  const requestedInput = canFollowUp ? conversationInputRequest(v, entries) : '';
-  if (requestedInput && !entries.some((entry) => entry.type === 'input-request' && entry.request.text === requestedInput)) {
-    entries.push({ type: 'input-request', request: { text: requestedInput, ts: v.updatedAt },
-      sourceKey: `input-request:${v.updatedAt}`, conversationRole: t.role });
-  }
-  const resourceRequestIndex = v.stage === 'review' && requestedInput
-    ? entries.findLastIndex((entry) => entry.type === 'input-request' && entry.request.text === requestedInput) : -1;
+  // What the task waits on from people is said once: in the agent's message (with its form) and on the
+  // Status card's Needs-you item (wiki features/task-status § One place). No card repeats it here.
   // Every form nobody has answered yet stays live while the person may reply.
   const forms = canFollowUp && followUp.enabled ? messageFormStates(entries) : new Map();
   const row = (entry, attrs = '') => renderConversationEntry(
-    entry === entries[resourceRequestIndex] ? { ...entry, resourceReview: true }
-      : forms.has(entry) ? { ...entry, formLive: true, forms: forms.get(entry) } : entry, v)
+    forms.has(entry) ? { ...entry, formLive: true, forms: forms.get(entry) } : entry, v)
     .replace(' ', ` data-conversation-key="${esc(conversationEntryKey(entry))}"${attrs} `);
   const working = t.shared ? workingAgents(v).length > 0 : v.agentTurn?.role === t.role;
   const outline = conversationOutline(entries, { live: working, asking: !!humanWaitDetail(v) });
   // Opening the task lands on the latest thing said to people (renderTaskPage).
   const last = outline.findLast((item) => !item.fold);
-  const land = !working && last && (last.reply || last.entry.type === 'input-request') ? last : null;
+  const land = !working && last && last.reply ? last : null;
   // The question it answers: the person's message before it, past any work.
   const before = land && outline.slice(0, outline.indexOf(land)).findLast((item) => !item.fold);
   const question = before?.entry.type === 'message' && messageOrigin(before.entry.message) === 'person' ? before : null;
@@ -18920,7 +19022,7 @@ function conversationPane(v, t) {
   // the whole height. Read back, Reply here opens the box where you are, and
   // ↓ Latest goes back down (wireConversationEnd).
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}${t.role === 'do' || t.shared ? autoTipSlotHtml(v) : ''}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-fab ck-reply" hidden title="Reply here" aria-label="Reply here">${ICON.compose}</button><button type="button" class="ck-fab ck-latest" hidden title="Jump to latest" aria-label="Jump to latest">${ICON.arrowDown}</button></div></div>
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests(v)}${conversationPullRequestAsks(v)}${conversationReviewInfo(v)}${t.role === 'do' || t.shared ? autoTipSlotHtml(v) : ''}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-fab ck-reply" hidden title="Reply here" aria-label="Reply here">${ICON.compose}</button><button type="button" class="ck-fab ck-latest" hidden title="Jump to latest" aria-label="Jump to latest">${ICON.arrowDown}</button></div></div>
     ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
@@ -21438,27 +21540,6 @@ function conversationTextKey(value) {
   return String(value ?? '').replace(/\r\n?/g, '\n').trim();
 }
 
-// A normal Do turn uses its final reply as waitingFor.detail so responders
-// retain the full request. That reply is already the last
-// agent message in the conversation, however, so appending the detail again as
-// an "Input requested" message only repeats the same content. Preserve the
-// message when a targeted hold carries a genuinely separate question.
-function conversationInputRequest(v, entries) {
-  const detail = humanWaitDetail(v);
-  if (!detail) return '';
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const entry = entries[index];
-    const agentText = entry.type === 'message' && entry.message?.role === 'agent'
-      ? entry.message.text
-      : entry.type === 'activity' && entry.activity?.kind === 'message'
-        ? entry.activity.title
-        : '';
-    if (!agentText) continue;
-    return conversationTextKey(agentText) === conversationTextKey(detail) ? '' : detail;
-  }
-  return detail;
-}
-
 // A CLI command to FORK this agent's session into the user's terminal — a branched
 // copy that's safe to open even while the agent is running (it never mutates the live
 // session). Claude: --resume … --fork-session; Codex: `codex fork <id>` (SPEC §10.5, #3).
@@ -22992,6 +23073,16 @@ function statusPickerHtml(item, state) {
   </div>`;
 }
 
+// An item's details: a failure reads as the task page says it (what to fix, Report, the exact text under Details);
+// anything else is the asker's markdown.
+function statusItemBodyHtml(v, item) {
+  return item.kind === 'attention' ? `<div class="status-error">${taskErrorHtml(item.body, v.projectId, v.taskId)}</div>` : todoMarkdownHtml(item.body);
+}
+// Whether an item is the question the task waits on from people now, which Escalate… passes on.
+function statusEscalatable(v, item) {
+  return !!item.wait && todoIsDerived(item) && !todoClosed(item) && (item.kind === 'question' || item.kind === 'attention')
+    && v?.status === 'waiting' && ['human', 'parent'].includes(v.waitingFor?.kind);
+}
 // One item of the Status tab; its key changes only with what it shows.
 function statusTabItemHtml(v, item, state) {
   const expanded = state.expanded.has(item.id);
@@ -23022,9 +23113,12 @@ function statusTabItemHtml(v, item, state) {
       ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
         // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).
         ? `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" disabled title="${esc(action.tip || '')}">${esc(action.label)}</button>${action.tip ? policyTip(action.tip) : ''}`
-        : `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
+        : askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
+    // The question (or failure) the task waits on now can be passed to someone who can answer it (it was the Input requested card's).
+    const escalate = statusEscalatable(v, item) && !readOnly
+      ? `<button type="button" class="btn sm ghost" data-status-escalate title="${esc(`Pass this to someone who can answer. ${conceptText('escalation')}`)}">Escalate…</button>` : '';
     const own = item.mine && !derived
       ? `<button type="button" class="btn sm ghost" data-todo-edit="${esc(item.id)}">Edit</button><button type="button" class="btn sm ghost danger" data-todo-delete="${esc(item.id)}">Delete</button>` : '';
     const seen = statusSeeable(item) && !readOnly ? (item.unseen || item.updated
@@ -23038,12 +23132,12 @@ function statusTabItemHtml(v, item, state) {
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
     detail = `<div class="todo-detail">
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
-      ${item.body ? todoMarkdownHtml(item.body) : ''}${statusAttachmentsHtml(v, item)}
+      ${item.body ? statusItemBodyHtml(v, item) : ''}${statusAttachmentsHtml(v, item)}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
-      <div class="todo-detail-foot">${picker}${act}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
+      <div class="todo-detail-foot">${picker}${act}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);
@@ -23110,13 +23204,15 @@ function statusFootHtml(v) {
   const { targets, allDone } = todoView(v);
   const info = v.reviewInfo || {};
   const atReview = v.stage === 'review' && !['done', 'cancelled', 'failed'].includes(v.status);
-  const actions = (info.actions || []);
-  const review = info.caption || actions.length || info.links?.length
-    ? `<div class="status-foot-review">
-      ${info.caption ? `<div class="status-foot-caption">${esc(info.caption)}</div>` : ''}
-      ${actions.length || info.links?.length ? `<div class="review-actions status-review-actions">${actions.map((action, index) => reviewActionBtn(action, index, v)).join('')}${
-        (info.links || []).map((link) => `<a class="btn sm" href="${esc(safeHref(taskLinkHref(link.url, taskLinkWriter(v))))}" target="_blank" rel="noopener">${esc(link.label)} ↗</a>`).join('')}</div>
-        <pre class="raw hidden status-review-out"></pre>` : ''}
+  // The caption, actions (picture tiles first) and the agent's Artifacts:
+  // the one place review info shows outside Review, finished tasks included.
+  const actionsHtml = reviewInfoActionsHtml(v, info).replace('class="review-actions"', 'class="review-actions status-review-actions"');
+  const frame = reviewInfoFrameHtml(v, info);
+  const caption = reviewInfoCaption(info);
+  const review = caption || actionsHtml || frame
+    ? `<div class="status-foot-review review-info">
+      ${caption ? `<div class="status-foot-caption">${esc(caption)}</div>` : ''}
+      ${actionsHtml}${frame}
     </div>` : '';
   const prs = !allDone && targets.length ? `<ul class="todo-prs">${targets.map((target) => `<li class="todo-pr"><span class="todo-pr-name">${esc(target.label)}</span>${target.prs
     .map((pr) => pr?.url ? `<a href="${esc(safeHref(pr.url))}" target="_blank" rel="noopener" class="todo-pr-link">#${esc(pr.number)}</a>` : '').join(' ')}<span class="chip ${target.blocked ? 'blocked' : 'waiting'}" title="${esc(target.blocked || target.waiting || '')}">${target.blocked ? 'Blocked' : 'In review'}</span></li>`).join('')}</ul>` : '';
@@ -23162,7 +23258,7 @@ function paintStatusTab() {
     foot.innerHTML = footHtml;
     foot.hidden = !footHtml;
     const actions = foot.querySelector('.status-review-actions');
-    if (actions) wireReviewActions(v, actions, foot.querySelector('.status-review-out'));
+    if (actions) { wireReviewActions(v, actions, foot.querySelector('.review-action-out')); loadReviewThumbnails(v, actions); }
     const resources = foot.querySelector('[data-status-resources]');
     if (resources) wireResourceReview(v, false, resources);
   }
@@ -23287,6 +23383,7 @@ function wireStatusTab(host) {
     } else if (button.dataset.todoToggle) toggle(button.dataset.todoToggle);
     else if (button.dataset.todoDismiss) await dismissTodo(v(), statusTabItem(button.dataset.todoDismiss));
     else if (button.dataset.todoAction !== undefined) await answerTodo(v(), statusTabItem(button.dataset.todoOf), Number(button.dataset.todoAction), button);
+    else if (button.hasAttribute('data-status-escalate')) openEscalateDialog(v());
     else if (button.dataset.todoEdit) {
       const item = statusTabItem(button.dataset.todoEdit);
       st.edit = { id: item.id, title: item.title, body: item.body || '' };

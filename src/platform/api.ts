@@ -67,7 +67,7 @@ import { templateContent, templateName, templateParams, templateAuthorization } 
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
-import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef } from '../domain/types.js';
+import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
@@ -207,6 +207,7 @@ import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, statusTask, statusWaitsOn, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
+import { TaskNeedsWatch } from './task-needs.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
@@ -856,8 +857,13 @@ export class KarmaxApi {
     if (!decision.allow) throw new CapabilityError(await this.authz.refusal(reader, decision));
   }
 
+  /** What each task waits on from people, from its requests' records (wiki features/task-status § One label). */
+  readonly taskNeeds: TaskNeedsWatch;
+
   constructor(private deps: KarmaxApiDeps) {
+    this.taskNeeds = new TaskNeedsWatch(deps.store);
     deps.bus?.onAny((event) => {
+      this.taskNeeds.note(event);
       void this.routeCollaborationEvent(event).catch(() => {
         // Settlement is durable and startup reconciliation retries notification.
       });
@@ -5568,7 +5574,7 @@ export class KarmaxApi {
       const path = await this.todoTaskPath(linked);
       const label = await taskRefLabel(this.deps.store, linked, await this.deps.store.taskProjectIdAsync(cardTaskId));
       return { ...(linked.num != null ? { num: linked.num } : {}), ...(path ? { path } : {}), label };
-    });
+    }, (taskId) => this.taskNeeds.refresh(taskId));
   }
 
   /**
@@ -5813,7 +5819,9 @@ export class KarmaxApi {
             ...(funding ? { tip: 'Once the card is funded' } : {}) },
           ...(!funding && card?.scope === 'user' ? [{ label: 'Always', route: { method: 'POST' as const, path: `${route}/approve`, body: { always: true } },
             tip: 'This task’s person may pay with this card from now on, without asking' }] : []),
-          { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } }] : undefined;
+          { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } },
+          // Waiting on money: where to add it (it was the Summary card's "Fund in Stripe").
+          ...(funding ? await this.budgets().fundingUrl({ ...raw.request, organizationId }).then((href) => href ? [{ label: 'Fund in Stripe', href }] : [], () => []) : [])] : undefined;
         return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}),
           ...(actions ? { actions } : {}) };
       }
@@ -8921,8 +8929,29 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const route: AuthorizerRoute = auto ? { field, asked: [`user:${auto}`] } : asked.length ? { field, asked } : { field, asked: [], fallback: true };
     await store.kvSet(`spend-authorizer-route:${request.id}`, JSON.stringify(route));
     if (auto) return { audience: [], authorizerRoute: route, auto };
-    if (!asked.length) return undefined;
+    // None it names can approve it: everyone who can is asked (the field's fallback). Until #1592 nobody was:
+    // 10 of 11 over-budget spends in 30 days waited on an agent Authorizer that could not approve them, told to no one.
+    if (!asked.length) return { audience: await this.announceSpend(request, card, route, await this.spendDeciders(request, card)), authorizerRoute: route };
     return { audience: await this.announceSpend(request, card, route, users.map((id) => `user:${id}`), avatars), authorizerRoute: route };
+  }
+
+  /**
+   * Everyone who may approve a spend on an organization's or project's card
+   * (`payment:write` where the card is), the task's person first: who a spend
+   * asks when its task names no Authorizer that can (wiki features/task-authorizer § Fallback).
+   */
+  async spendDeciders(request: { taskId: string; organizationId?: string }, card: { scope: string; scopeId?: string }): Promise<string[]> {
+    const store = this.deps.store;
+    const authorization = this.deps.authorization;
+    const task = await store.getTask(request.taskId);
+    if (!task || !authorization) return [];
+    const organizationId = (await store.getProject(task.projectId))?.organizationId ?? request.organizationId ?? 'org_personal';
+    const projectId = card.scope === 'project' && card.scopeId ? card.scopeId : task.projectId;
+    const person = await store.taskPersonUserId(task.id);
+    const members = [...new Set([...(person ? [person] : []), ...(await store.listOrganizationMemberships(organizationId)).map((member) => member.userId)])];
+    const able = await __asyncCollections.filter(members, async (userId) =>
+      allows(await authorization.capabilities(`user:${userId}`, projectId, organizationId), 'payment:write'));
+    return able.map((userId) => `user:${userId}`);
   }
 
   /** Ask for a spend: the people's inbox, and each Authorizer called to decide it. */
@@ -11747,6 +11776,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }
     const result = evaluateQuery(tasks, q, { ...ctx, tags });
     if (stepsForCaller) result.statusSteps = stepsForCaller;
+    // What each row's task waits on from people, as its page's header says it (one small indexed read).
+    const needs = await this.deps.store.taskNeedsIn({ projectIds: projects.map((project) => project.id) }).catch(() => new Map<string, TaskNeeds>());
+    if (needs.size) {
+      const listed = new Set(result.tasks.map((task) => task.id));
+      const shown = Object.fromEntries([...needs].filter(([taskId]) => listed.has(taskId)));
+      if (Object.keys(shown).length) result.needs = shown;
+    }
     if (ctx.userId) {
       const unseen = await this.deps.store.statusUnseenCounts(ctx.userId, projects.map((project) => project.id)).catch(() => new Map<string, number>());
       if (unseen.size) result.statusUnseen = Object.fromEntries(unseen);

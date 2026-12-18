@@ -435,17 +435,12 @@ function fixture() {
     await shows('checkin');
     extra = {};
 
-    // The waiting card in the conversation has the same ✕ (Not now) while it asks.
+    // #1592: no "Input requested" card repeats the wait in the conversation:
+    // its Status item (with its Not now, above) is its one place.
     todos = fixture();
     await page.evaluate(() => window.todoTest.refreshTask());
-    const waitCard = page.locator('.msg.input-request');
-    await waitCard.waitFor();
-    const cardX = waitCard.locator('[data-wait-dismiss="question:wait"]');
-    assert.match(await cardX.getAttribute('title'), /^Not now: /);
-    requests.length = 0;
-    await cardX.click();
-    await page.waitForFunction(() => !document.querySelector('[data-wait-dismiss="question:wait"]'));
-    assert.deepEqual(requests[0], { method: 'POST', path: '/api/tasks/t1/status/question%3Await/dismiss', body: {} });
+    await page.locator('#ck-thread').waitFor();
+    assert.equal(await page.locator('.msg.input-request').count(), 0);
     // The agent's message that holds the open form has its own ✕.
     assert.equal(await page.locator('.msg.agent [data-wait-dismiss="form:m2:0"]').count(), 1);
     assert.deepEqual(errors, []);

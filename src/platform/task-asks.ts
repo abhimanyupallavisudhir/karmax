@@ -14,6 +14,7 @@ import { avatarDecision } from './avatar-decisions.js';
 import { relayRequests, type RelayRequest } from './relays.js';
 import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
 import { RELAY_TURN_ON_HOW, relayOnlineTitle } from '../domain/browsing-relay.js';
+import { formatMinorUnits, minorUnitDigits } from '../util/currency.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -130,11 +131,10 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     // A spend within its policy asked nobody: only one a person decided was an ask.
     const person = request.resolvedBy && !String(request.resolvedBy).startsWith('system');
     if (!asked && !person) continue;
-    const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
     // A person's card: whose it is, in the ask (wiki features/personal-items § Cards).
     const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
     const title = card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
-      : request.status === 'needs_funding' ? `Fund the card for ${amount}` : `Approve ${amount}`;
+      : spendAskTitle(request);
     await push({ kind: 'spend', id: request.id, title,
       ...(request.why ? { why: request.why } : {}),
       state: asked ? 'open' : request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
@@ -150,7 +150,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const title = online ? relayOnlineTitle({ ...(ownerName ? { name: ownerName } : {}), yours: request.owner === request.requester })
       : await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
     const why = online ? [request.why, RELAY_TURN_ON_HOW].filter(Boolean).join('\n\n') : request.why;
-    await push({ kind: 'relay', id: request.id, title, ...(why ? { why } : {}),
+    await push({ kind: 'relay', id: request.id, title, ...(why ? { why } : {}), ...(online ? { step: true as const } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'relay', request });
   }
@@ -188,8 +188,19 @@ const hostOf = (url: string) => { try { return new URL(url).host; } catch { retu
 /** Spend requests a person still has to approve or fund. */
 const SPEND_ASKING = new Set(['pending_approval', 'needs_funding']);
 
+/** A spend's Needs-you title, each amount in its own currency (1250 JPY is ¥1,250, never $12.50). */
+export function spendAskTitle(request: Pick<SpendRequestRow, 'amount' | 'currency' | 'merchant' | 'status' | 'cardId'>): string {
+  const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
+  if (request.status !== 'needs_funding') return `Approve ${amount}`;
+  return request.cardId ? `Fund the card for ${amount}` : `Choose a card for ${amount}`;
+}
+
+/** `amount` in minor units of `currency`, with that currency's digits (src/util/currency.ts). */
 function money(amount: number, currency: string): string {
-  try { return new Intl.NumberFormat('en', { style: 'currency', currency }).format(amount / 100); } catch { return `${amount / 100} ${currency}`; }
+  const digits = minorUnitDigits(currency);
+  try {
+    return new Intl.NumberFormat('en', { style: 'currency', currency, minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount / 10 ** digits);
+  } catch { return `${formatMinorUnits(amount, currency)} ${currency.toUpperCase()}`; }
 }
 
 /** What a permission request asks for, in a few words. */

@@ -308,7 +308,7 @@ ok(ordered.join(',') === 'm0,a1,u1,a2', 'sequence-numbered replies sort after th
 // and sessions without a native CLI/config home.
 eval(extractFn('avatarDecisionHtml'));
 global.approvalPillSlot = () => '';
-for (const fn of ['reviewActionBtn', 'isReviewTile', 'reviewTileKind', 'reviewTile']) eval(extractFn(fn));
+for (const fn of ['reviewActionBtn', 'isReviewTile', 'reviewTileKind', 'reviewTile', 'reviewInfoActionsHtml', 'reviewInfoFrameHtml']) eval(extractFn(fn));
 eval(extractFn('conversationReviewInfo'));
 eval(extractFn('conversationError'));
 globalThis.autoTipSlotHtml = () => ''; // automation-tips.browser.test.ts covers the tip itself
@@ -425,53 +425,49 @@ const reviewView = { ...forkView, reviewInfo: {
   links: [{ label: 'Unsafe link', url: 'javascript:alert(1)' }],
   html: '<iframe>large preview</iframe>',
 } };
+global.resourceReviewPlaceholder = () => '<div id="review-resources"></div>';
+// #1592: outside Review there is no "Summary" card: review info is in the Status
+// tab's Review section, and what the task needs from people is on its card.
+ok(!conversationPane(reviewView, { role: 'do', messages: [{ id: 'final', role: 'agent', text: 'Final response', ts: 1 }] }).includes('review-info'),
+  'no Summary card outside Review');
 for (const role of ['do', 'merge', 'confirm', 'resolve']) {
-  const html = conversationPane(reviewView, { role, messages: [{ id: 'final', role: 'agent', text: 'Final response', ts: 1 }] });
-  ok(html.indexOf('>Summary<') > html.indexOf('Final response'), `${role} review info follows the conversation`);
+  const html = conversationPane({ ...reviewView, stage: 'review' }, { role, messages: [{ id: 'final', role: 'agent', text: 'Final response', ts: 1 }] });
+  ok(html.indexOf('>Review<') > html.indexOf('Final response'), `${role} review info follows the conversation`);
   ok(html.includes('Check &lt;layout&gt;'), 'review caption is escaped');
   ok(html.includes('data-idx="1" data-kind="run"'), 'review actions preserve API indices');
-  ok(html.includes('class="raw hidden" id="review-action-out"'), 'command output takes no space until run');
+  ok(html.includes('class="raw hidden review-action-out" id="review-action-out"'), 'command output takes no space until run');
   ok(html.includes('href="#"'), 'unsafe legacy link is neutralized');
-  ok(html.includes('id="review-info-frame"') && html.includes('sandbox="allow-scripts"') && !html.includes('<iframe>large preview'), 'the preview shows in place, sandboxed, from its own URL');
+  ok(html.includes('class="review-info-frame" id="review-info-frame"') && html.includes('sandbox="allow-scripts"') && !html.includes('<iframe>large preview'), 'the preview shows in place, sandboxed, from its own URL');
   ok((html.match(/id="review-actions"/g) || []).length === 1, 'review actions have a single wiring target');
 }
 // The review closes the conversation, so it carries what the Overview tab used to.
-global.resourceReviewPlaceholder = () => '<div id="review-resources"></div>';
 const atReview = conversationReviewInfo({ taskId: 't', stage: 'review', reviewInfo: { completion: 'stalled' } });
 ok(atReview.includes('>Review<') && atReview.includes('id="review-resources"') && atReview.includes('id="review-resource-inventory"'), 'in Review the resources to save close the conversation');
 ok(atReview.includes('without signalling completion'), 'an agent that stopped without signalling completion is flagged');
-ok(!conversationReviewInfo({ taskId: 't', stage: 'review', reviewInfo: { caption: 'x' } }, true).includes('review-resources'), 'an input request already carrying the resources is not repeated');
-// A spend is asked once: decided, it shows its outcome instead of buttons (#960).
-const spend = (resolved) => conversationReviewInfo({ taskId: 't', reviewInfo: { summary: 'Approval needed to spend $10.00', actions: [
+// A spend's old buttons in review info (written before #1592) are never drawn:
+// its Status card's Needs-you item is the one place it is decided.
+const spend = conversationReviewInfo({ taskId: 't', stage: 'review', reviewInfo: { summary: 'Approval needed to spend $10.00', actions: [
   { kind: 'open', label: 'Report', target: 'r.md' },
-  { kind: 'payment', label: 'Approve spend', requestId: 'sr', operation: 'approve', ...(resolved ? { resolved } : {}) },
-  { kind: 'payment', label: 'Deny spend', requestId: 'sr', operation: 'deny', ...(resolved ? { resolved } : {}) },
-  { kind: 'open', label: 'Fund in Stripe', target: 'https://stripe.example/fund', requestId: 'sr', ...(resolved ? { resolved } : {}) }] } });
-ok(spend().includes('data-idx="1" data-kind="payment"') && spend().includes('Deny spend') && spend().includes('Fund in Stripe'), 'a waiting spend offers approve, deny and funding');
-ok(!spend('approved').includes('data-kind="payment"') && !spend('approved').includes('Fund in Stripe') && spend('approved').includes('Spend approved'), 'an approved spend shows its outcome, no buttons');
-ok(spend('denied').includes('Spend denied') && !spend('denied').includes('Spend approved'), 'a denied spend says so');
-ok(spend('approved').includes('data-idx="0"'), 'other review actions keep their indices');
+  { kind: 'payment', label: 'Approve spend', requestId: 'sr', operation: 'approve' },
+  { kind: 'payment', label: 'Deny spend', requestId: 'sr', operation: 'deny' },
+  { kind: 'run', label: 'Serve', command: 'npm start' }] } });
+ok(!spend.includes('data-kind="payment"') && !spend.includes('Approve spend'), 'no spend buttons in review info');
+ok(spend.includes('data-idx="0"') && spend.includes('data-idx="3" data-kind="run"'), 'other review actions keep their indices');
 ok(conversationError({ error: 'boom <x>' }).includes('boom &lt;x&gt;') && conversationError({}) === '', 'a recorded failure shows once, escaped, in the conversation');
 
 
 // Input prompts use the same model picker, pending/error UI, and durable annotations.
 eval(extractFn('humanWaitDetail'));
-eval(extractFn('conversationInputRequest'));
 S.taskEvents = [];
 const requestView = { taskId: 'task-1', status: 'waiting', updatedAt: 1710000010000,
   waitingFor: { kind: 'human', detail: 'Choose a deployment target.' },
   actions: [{ name: 'followUp', enabled: true, roles: ['do'] }] };
 const requestTranscript = { role: 'do', messages: [] };
 const requestKey = `input-request:${requestView.updatedAt}`;
+// #1592: the current wait is no "Input requested" card repeating the agent's
+// message: its message (with its form) and its Status item are its places.
 let requestHtml = conversationPane(requestView, requestTranscript);
-ok(requestHtml.includes(`data-source-key="${requestKey}"`) && requestHtml.includes('Explain this with gemini-3.6-flash'),
-  'input requests offer the existing explanation controls');
-S.explanationPending[requestKey] = true;
-ok(conversationPane(requestView, requestTranscript).includes('disabled>Explaining…'), 'input request shows pending explanation');
-delete S.explanationPending[requestKey];
-S.explanationErrors[requestKey] = { message: 'Try again' };
-ok(conversationPane(requestView, requestTranscript).includes('Try again'), 'input request displays explanation errors');
-delete S.explanationErrors[requestKey];
+ok(!requestHtml.includes('input-request') && !requestHtml.includes('Input requested'), 'no Input requested card for the current wait');
 S.taskEvents = [{ seq: 30, ts: 1710000011000, type: 'conversation.explanation', payload: {
   role: 'do', sourceKey: requestKey, sourceRequest: { text: requestView.waitingFor.detail, ts: requestView.updatedAt },
   text: 'Pick where the update should go.', model: 'google/gemini-3.6-flash',
@@ -507,10 +503,6 @@ const annotation = { seq: 40, ts: 1710000011000, type: 'conversation.explanation
   sourceRequest: { text: revisionView.waitingFor.detail, ts: 17 },
   text: 'First explanation',
 } };
-S.taskEvents = [];
-const beforeExplanation = conversationPane(revisionView, revisionTranscript);
-ok(beforeExplanation.indexOf('Earlier question') < beforeExplanation.indexOf('Choose a deployment target.'),
-  'unexplained revision-stamped request follows prior messages');
 S.taskEvents = [annotation];
 const afterExplanation = conversationPane(revisionView, revisionTranscript);
 ok(afterExplanation.indexOf('Earlier question') < afterExplanation.indexOf('Choose a deployment target.'),

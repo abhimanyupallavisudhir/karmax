@@ -75,13 +75,14 @@ vm.runInContext(
     extractConst('accountRechecks'),
     extractFunction('humanWaitDetail'),
     extractFunction('conversationTextKey'),
-    extractFunction('conversationInputRequest'),
     extractConst('PARKED_WAITS'),
     extractFunction('stoppedHold'),
     extractFunction('taskStatus'),
     extractFunction('stageLabel'),
     extractFunction('statusTone'),
     extractFunction('statusHtml'),
+    extractFunction('needsLabel'),
+    extractFunction('taskLabel'),
     extractFunction('viewStatusHtml'),
     extractFunction('needsYou'),
     extractFunction('landingResolve'),
@@ -105,10 +106,6 @@ const workStatusKey = context.workStatusKey as (status: string, untilReset?: boo
 const WORK_STATUS = vm.runInContext('WORK_STATUS', context) as Record<string, [string, string]>;
 const conversationWaitNotice = context.conversationWaitNotice as (view: Record<string, any>) => string;
 const humanWaitDetail = context.humanWaitDetail as (view: Record<string, any>) => string;
-const conversationInputRequest = context.conversationInputRequest as (
-  view: Record<string, any>,
-  entries: Array<Record<string, any>>,
-) => string;
 const runSubRow = context.runSubRow as (run: Record<string, any>) => string;
 const runPageRow = context.runPageRow as (run: Record<string, any>) => string;
 const conversationPresence = context.conversationPresence as (
@@ -395,30 +392,11 @@ describe('waiting labels in task summaries', () => {
     })).toBe('');
   });
 
-  it('does not repeat the visible final agent reply as an input request', () => {
-    const view = {
-      status: 'waiting',
-      waitingFor: {
-        kind: 'human',
-        detail: 'The tests pass.\r\nPlease choose a release window.',
-      },
-    };
-    expect(conversationInputRequest(view, [
-      { type: 'message', message: { role: 'user', text: 'Check the release.' } },
-      { type: 'activity', activity: { kind: 'message', title: 'The tests pass.\nPlease choose a release window.' } },
-      { type: 'activity', activity: { kind: 'turn', title: 'Agent finished working' } },
-    ])).toBe('');
-  });
-
-  it('keeps a separate targeted question in the conversation', () => {
-    const view = {
-      status: 'waiting',
-      waitingFor: { kind: 'human', detail: 'Choose the release window.' },
-    };
-    expect(conversationInputRequest(view, [
-      { type: 'message', message: { role: 'agent', text: 'The release build is ready.' } },
-    ])).toBe('Choose the release window.');
-    expect(conversationInputRequest(view, [])).toBe('Choose the release window.');
+  // #1592: a wait is never a second "Input requested" card: its agent's
+  // message (with its form) and its Status item are its places
+  // (tests/task-todos-asks.test.ts lists a wait said nowhere else).
+  it('draws no Input requested card for the wait', () => {
+    expect(app).not.toMatch(/function conversationInputRequest\(/);
   });
 
   it('keeps ordinary and legacy merge-stage labels intact', () => {

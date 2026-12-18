@@ -131,7 +131,9 @@ const sameAttachments = (a: StatusAttachment[] | undefined, b: StatusAttachment[
 export type TodoTaskLinker = (taskId: string, cardTaskId: string) => Promise<{ num?: number; path?: string; label?: string } | undefined>;
 
 export class TaskTodos {
-  constructor(private readonly store: TodoStore, private readonly now: () => number = Date.now, private readonly linkTask?: TodoTaskLinker) {}
+  constructor(private readonly store: TodoStore, private readonly now: () => number = Date.now, private readonly linkTask?: TodoTaskLinker,
+    /** Told after each write: a step opened or closed changes what the task needs (src/platform/task-needs.ts). */
+    private readonly onWrite?: (taskId: string) => unknown) {}
 
   /** A name for an actor: the person's, "Agent", or "Task #N". */
   async label(actor: TodoActor | undefined): Promise<string | undefined> {
@@ -618,6 +620,7 @@ export class TaskTodos {
   }
 
   private async audit(caller: TodoCaller, projectId: string, action: string, taskId: string, item: TodoItem): Promise<void> {
+    await Promise.resolve(this.onWrite?.(taskId)).catch(() => undefined);
     await this.store.appendAudit({ principalId: caller.principal, action, scopeKey: `project:${projectId}`,
       detail: { taskId, itemId: item.id, title: item.title, ...(item.body ? { body: item.body } : {}), section: item.section, owner: item.owner,
         ...(item.status ? { status: item.status } : {}), ...(item.note ? { note: item.note } : {}), ...(item.task ? { task: item.task } : {}),

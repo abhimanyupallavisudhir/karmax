@@ -60,6 +60,7 @@ import {
   AgentProfile,
   TaskView,
   AttentionAsk,
+  TaskNeeds,
   ChildTaskSummary,
   ForkTaskSummary,
   ReviewInfo,
@@ -1653,6 +1654,15 @@ export class Store {
         taskId TEXT NOT NULL, userId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL, putAway INTEGER NOT NULL DEFAULT 0, follow INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (taskId, userId, itemId)
       );
+      -- What a task waits on from people, from the requests' own records (src/platform/task-needs.ts):
+      -- one row per task with an open request or Needs-you step, rewritten when one opens or closes.
+      -- Every list row and the task header read it, so they say the same thing.
+      CREATE TABLE IF NOT EXISTS task_needs (
+        taskId TEXT PRIMARY KEY, projectId TEXT NOT NULL, organizationId TEXT NOT NULL,
+        kinds TEXT NOT NULL, open INTEGER NOT NULL, urgency INTEGER NOT NULL, updatedAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_needs_org ON task_needs(organizationId);
+      CREATE INDEX IF NOT EXISTS idx_task_needs_project ON task_needs(projectId);
       -- Bookmarked messages of a task's conversation (wiki features/bookmarks),
       -- shared with whoever reads the task; \`text\` is the message as it was pinned.
       CREATE TABLE IF NOT EXISTS task_bookmarks (
@@ -2909,6 +2919,7 @@ export class Store {
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_needs', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES, ...DAV_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
@@ -4036,6 +4047,7 @@ export class Store {
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_needs', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
       for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES, ...DAV_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
@@ -6499,6 +6511,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_status_seen WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM task_needs WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_subscribers WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_follows WHERE taskId = ?').run(taskId));
@@ -8415,6 +8428,83 @@ export class Store {
    * since: the rule of seenState in src/domain/todos.ts), for
    * the tasks of these projects that have any. One read for a whole list.
    */
+  /** A task's needs (task_needs; src/platform/task-needs.ts): set, or cleared with none. Returns whether it changed. */
+  async setTaskNeeds(taskId: string, scope: { projectId: string; organizationId: string }, needs: TaskNeeds | undefined): Promise<boolean> {
+    const before = (await this.taskNeedsFor([taskId])).get(taskId);
+    const same = !!before === !!needs && (!needs || (before!.kinds.join(',') === needs.kinds.join(',') && before!.open === needs.open
+      && before!.urgency === needs.urgency));
+    if (same) return false;
+    if (!needs) (await this.db.prepare('DELETE FROM task_needs WHERE taskId=?').run(taskId));
+    else (await this.db.prepare(`INSERT INTO task_needs (taskId, projectId, organizationId, kinds, open, urgency, updatedAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(taskId) DO UPDATE SET projectId=excluded.projectId, organizationId=excluded.organizationId,
+      kinds=excluded.kinds, open=excluded.open, urgency=excluded.urgency, updatedAt=excluded.updatedAt`)
+      .run(taskId, scope.projectId, scope.organizationId, JSON.stringify(needs.kinds), needs.open, needs.urgency, Date.now()));
+    return true;
+  }
+
+  private static taskNeedsRow(row: { kinds: unknown; open: unknown; urgency: unknown }): TaskNeeds {
+    let kinds: string[] = [];
+    try { const parsed = JSON.parse(String(row.kinds)); if (Array.isArray(parsed)) kinds = parsed.map(String); } catch { /* unreadable: none */ }
+    return { kinds, open: Number(row.open), urgency: Number(row.urgency) };
+  }
+
+  /** The needs of these tasks (one indexed read per 500). */
+  async taskNeedsFor(taskIds: readonly string[]): Promise<Map<string, TaskNeeds>> {
+    const out = new Map<string, TaskNeeds>();
+    const ids = [...new Set(taskIds)];
+    for (let i = 0; i < ids.length; i += 500) {
+      const chunk = ids.slice(i, i + 500);
+      const rows = (await this.db.prepare(`SELECT taskId, kinds, open, urgency FROM task_needs WHERE taskId IN (${chunk.map(() => '?').join(', ')})`)
+        .all(...chunk)) as Array<{ taskId: string; kinds: unknown; open: unknown; urgency: unknown }>;
+      for (const row of rows) out.set(String(row.taskId), Store.taskNeedsRow(row));
+    }
+    return out;
+  }
+
+  /** Every task of an organization (or of these projects) that needs someone: the table holds only those, so this is small. */
+  async taskNeedsIn(scope: { organizationId: string } | { projectIds: readonly string[] }): Promise<Map<string, TaskNeeds>> {
+    const out = new Map<string, TaskNeeds>();
+    const rows = 'organizationId' in scope
+      ? (await this.db.prepare('SELECT taskId, kinds, open, urgency FROM task_needs WHERE organizationId=?').all(scope.organizationId))
+      : scope.projectIds.length ? (await this.db.prepare(`SELECT taskId, kinds, open, urgency FROM task_needs WHERE projectId IN (${scope.projectIds.map(() => '?').join(', ')})`)
+        .all(...scope.projectIds)) : [];
+    for (const row of rows as Array<{ taskId: string; kinds: unknown; open: unknown; urgency: unknown }>) out.set(String(row.taskId), Store.taskNeedsRow(row));
+    return out;
+  }
+
+  /** How loudly each of a task's requests was asked (its latest ask event's `urgency`, else the kind's default). */
+  async requestUrgencies(taskId: string): Promise<Map<string, number>> {
+    const rows = (await this.db.prepare(`SELECT payload FROM events WHERE taskId=? AND type IN (${APPROVAL_ASKS}) ORDER BY seq`).all(taskId)) as Array<{ payload: string }>;
+    const out = new Map<string, number>();
+    for (const row of rows) {
+      let payload: Record<string, unknown>;
+      try { payload = JSON.parse(String(row.payload)) as Record<string, unknown>; } catch { continue; }
+      if (typeof payload.requestId !== 'string') continue;
+      out.set(payload.requestId, urgencyRank(normalizeUrgency(payload.urgency, DEFAULT_URGENCY['approval-requested'])));
+    }
+    return out;
+  }
+
+  /** The tasks to read again at boot: each with needs, or an approval row, or an approval ask in its events since `since`. */
+  async taskNeedsCandidates(since: number): Promise<string[]> {
+    const rows = (await this.db.prepare(`SELECT taskId FROM task_needs
+      UNION SELECT taskId FROM inbox WHERE kind='approval-requested' AND subject IS NULL
+      UNION SELECT DISTINCT taskId FROM events WHERE ts >= ? AND type IN (${APPROVAL_ASKS}, 'spend.requested')`).all(since)) as Array<{ taskId: string }>;
+    return rows.map((row) => String(row.taskId));
+  }
+
+  /**
+   * Drop a task's approval rows once it has no open request that asks anyone
+   * (task_needs `open`, read from the requests' records): the one rule For me
+   * and the bell follow, whatever events were or were not recorded (#1566: an
+   * organization card's approval recorded none). Returns how many it dropped.
+   */
+  async dischargeClosedRequestRows(taskId: string): Promise<number> {
+    const needs = (await this.taskNeedsFor([taskId])).get(taskId);
+    if (needs && needs.open > 0) return 0;
+    return this.deleteInbox("taskId=? AND kind='approval-requested' AND subject IS NULL", [taskId]);
+  }
+
   async statusUnseenCounts(userId: string, projectIds: readonly string[]): Promise<Map<string, number>> {
     if (!projectIds.length) return new Map();
     const rows = (await this.db.prepare(`SELECT td.taskId AS taskId, COUNT(*) AS n FROM task_todos td
@@ -8425,6 +8515,13 @@ export class Store {
         AND ((s.at IS NULL AND td.seenAllAt IS NULL) OR (s.follow = 1 AND s.at < COALESCE(td.changedAt, td.updatedAt)))
       GROUP BY td.taskId`).all(userId, ...projectIds)) as Array<{ taskId: string; n: number | string }>;
     return new Map(rows.map((row) => [String(row.taskId), Number(row.n)]));
+  }
+
+  /** How many open Needs-you steps (list items, not asks) a task's Status card has. */
+  async openStatusStepCount(taskId: string): Promise<number> {
+    const row = (await this.db.prepare(`SELECT COUNT(*) AS n FROM task_todos td WHERE td.taskId=? AND td.deletedAt IS NULL AND td.section = 'you' AND td.done = 0
+      AND (td.status IS NULL OR td.status <> 'dropped')`).get(taskId)) as { n: number | string } | undefined;
+    return Number(row?.n ?? 0);
   }
 
   /** Open Needs-you steps (list items, not asks) of the tasks of these projects: For me lists them. */

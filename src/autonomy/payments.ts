@@ -1004,6 +1004,14 @@ export class BudgetService {
     return this.rails instanceof PaymentRegistry ? this.rails.forCard(card) : this.rails;
   }
 
+  /** Where to add money for a spend waiting on funding (Stripe's top-up page), as request_spend answered it: an organization's or project's card only. */
+  async fundingUrl(request: { status: string; cardId?: string | null; organizationId: string }): Promise<string | undefined> {
+    if (request.status !== 'needs_funding' || !request.cardId) return undefined;
+    const card = (await this.store.getCard(request.cardId)) as Card | undefined;
+    if (!card || card.scope === 'user') return undefined;
+    return (await this.provider(card).balance(request.organizationId).catch(() => undefined))?.fundingUrl;
+  }
+
   async policy(projectId: string, taskId?: string): Promise<PaymentPolicy> {
     const policy = await resolvePaymentPolicy(this.store, projectId, taskId);
     if (taskId) for (const ancestorId of (await this.store.paymentBudgetFamily(taskId)).ancestorIds) {

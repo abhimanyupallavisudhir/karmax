@@ -80,7 +80,7 @@ import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference } from '../platform/task-ref.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -816,7 +816,7 @@ function capabilityForRequest(method: string, p: string, url?: URL): string | un
 
 type DownloadableProvider = 'claude' | 'codex';
 /** Pending decisions per task: those that still notify, and all of them. */
-type ApprovalCounts = Map<string, { notify: number; pending: number }>;
+type ApprovalCounts = Map<string, TaskNeeds>;
 /** Opens the calling task's page on one of `domains`, origin-verified. */
 type TaskPageOpener = (domains: string[]) => Promise<{ session: import('../autonomy/cdp.js').CdpSession; origin: string }>;
 
@@ -1438,6 +1438,9 @@ export class Gateway {
     this.reviewActions = new ReviewActionRunner(deps.worlds, deps.store, deps.runners, deps.worldAccess, deps.resources,
       (taskId) => this.taskSecrets(taskId));
     this.fanout = (await DurableEventFanout.create(deps.store, deps.bus));
+    // A task's needs are written just after the event that changed them (src/platform/task-needs.ts):
+    // pages that read it on the event read it again, so the list and the header never keep the old one.
+    deps.api?.taskNeeds.onChange((taskId, scope) => this.changes.publish({ area: 'task', organizationId: scope.organizationId, projectId: scope.projectId, taskId }));
     // A task landing or a branch moving changes its project's files (change-notices.ts):
     // one listener for the whole gateway, whichever process recorded the event.
     this.fanout.on((event, projectId) => {
@@ -1898,33 +1901,9 @@ export class Gateway {
    * Task list projections must never hydrate every task's transcript again.
    * `notify` leaves out decisions dismissed from the inbox; `pending` keeps them,
    * because a dismissed decision still blocks its agent. */
+  /** What each task of an organization waits on from people: its task_needs rows (src/platform/task-needs.ts), read from the requests' records. */
   private async approvalCounts(organizationId: string): Promise<ApprovalCounts> {
-    const counts: ApprovalCounts = new Map();
-    const add = (taskId: string | undefined, dismissed = false) => {
-      if (!taskId) return;
-      const count = counts.get(taskId) ?? { notify: 0, pending: 0 };
-      count.pending += 1;
-      if (!dismissed) count.notify += 1;
-      counts.set(taskId, count);
-    };
-    for (const request of (await new VaultItems(this.deps.store, this.deps.broker, undefined, organizationId)
-      .requests({ status: 'pending' }))) add(request.taskId, !!request.dismissed);
-    for (const request of (await new PermissionRequests(this.deps.store, organizationId).requests({ status: 'pending' })))
-      add(request.taskId, !!request.dismissed);
-    for (const request of (await new AuthorizationRequests(this.deps.store, organizationId).requests({ status: 'pending' })))
-      if (request.target.kind === 'task') add(request.target.taskId, !!request.dismissed);
-    for (const connection of (await this.connections()?.all()) ?? [])
-      if (['requested', 'connecting'].includes(connection.status)) add(connection.taskId, !!connection.dismissed);
-    if (this.deps.githubApp) for (const request of (await new RepositoryAccessRequests({ store: this.deps.store, githubApp: this.deps.githubApp })
-      .requests(organizationId, { status: 'pending' }))) add(request.taskId, !!request.dismissed);
-    // MCP servers' open questions (wiki features/mcp-elicitation).
-    for (const { value } of (await this.deps.store.kvEntries(ELICITATION_PREFIX))) {
-      try {
-        const r = JSON.parse(value) as McpElicitation;
-        if (r.organizationId === organizationId && r.status === 'open') add(r.taskId, !!r.dismissed);
-      } catch { /* unreadable: skipped */ }
-    }
-    return counts;
+    return this.deps.store.taskNeedsIn({ organizationId });
   }
 
   /** A list row says what it waits for now — a machine, or why a model login is not given yet — as the task's page does (KarmaxApi.withLiveWait). */
@@ -1935,25 +1914,24 @@ export class Gateway {
   private async withApprovalRequests(view: TaskView | undefined, taskId: string,
     counts?: ApprovalCounts): Promise<TaskView | undefined> {
     if (!view) return view;
-    if (!counts) {
-      const organizationId = (await this.deps.store.taskAttribution(taskId))?.organizationId;
-      counts = organizationId ? (await this.approvalCounts(organizationId)) : new Map();
-    }
+    // One task's page: its own needs and its sub-tasks' and forks', by id.
+    counts ??= await this.deps.store.taskNeedsFor([taskId, ...[...(view.subTaskSummaries ?? []), ...(view.forkSummaries ?? []),
+      ...(view.forkSourceSummaries ?? [])].map((summary) => summary.id)]);
     // A task that is done or cancelled waits on nobody (settleTaskRequests):
     // whatever it asked for is no longer an approval anyone owes it.
     const asking = (status?: string) => !SETTLES_REQUESTS.has(status ?? '');
     const count = asking(view.status) ? counts.get(taskId) : undefined;
     // Sub-task and fork lineage panels flag a task's approval exactly as its list row does.
     const flag = <T extends ChildTaskSummary>(summary: T): T => {
-      const approvalRequests = asking(summary.lastView?.status) ? counts.get(summary.id)?.notify : undefined;
-      return approvalRequests && summary.lastView ? { ...summary, lastView: { ...summary.lastView, approvalRequests } } : summary;
+      const needs = asking(summary.lastView?.status) ? counts.get(summary.id) : undefined;
+      return needs && summary.lastView ? { ...summary, lastView: { ...summary.lastView, needs, ...(needs.open ? { approvalRequests: needs.open } : {}) } } : summary;
     };
     const subTaskSummaries = view.subTaskSummaries?.map(flag);
     const forkSummaries = view.forkSummaries?.map(flag);
     const forkSourceSummaries = view.forkSourceSummaries?.map(flag);
     return { ...view, ...(subTaskSummaries ? { subTaskSummaries } : {}), ...(forkSummaries ? { forkSummaries } : {}),
       ...(forkSourceSummaries ? { forkSourceSummaries } : {}),
-      approvalRequests: count?.notify || undefined, pendingDecisions: count?.pending || undefined };
+      approvalRequests: count?.open || undefined, pendingDecisions: count?.open || undefined, needs: count };
   }
 
   private async credentialRequestView(request: CredentialAccessRequest, organizationId: string, readerUserId?: string): Promise<CredentialAccessRequest> {
@@ -14367,8 +14345,10 @@ export class Gateway {
       resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
         : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);
     }
-    if (owner) (await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
-      payload: { requestId: request.id, status: result.status, by: principal, ownerUserId: owner } }));
+    // Every card's decision is recorded, an organization's or a project's too: its ask leaves For me with it
+    // (#1566 recorded none, and its row stayed "Needs you: approval" after the owner approved).
+    (await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
+      payload: { requestId: request.id, status: result.status, by: principal, ...(owner ? { ownerUserId: owner } : {}) } }));
     // Its buttons are settled now (withSpendResolutions): every open page re-reads.
     await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
     return { status: 200, body: { result, resumed } };
@@ -14465,6 +14445,11 @@ export class Gateway {
       if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
       await store.kvSet(key, String(Date.now()));
       const routed = await this.deps.api!.routeSpendByAuthorizer(request, card);
+      // A task without an Authorizer field: everyone who may approve it is asked, never no one.
+      if (!routed) {
+        const audience = await this.deps.api!.announceSpend(request, card, undefined, await this.deps.api!.spendDeciders(request, card));
+        return { status: 200, body: { routed: audience.length > 0, audience } };
+      }
       // "Approve all I hold" within an approval budget someone set (wiki features/approval-budgets):
       // approved at once as its person; refused, it is announced and waits for them.
       if (routed?.auto) {
