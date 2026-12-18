@@ -36033,7 +36033,7 @@ function stripeIssueHtml(scope) {
 // Spend, card and payment states, said in words.
 const PAYMENT_STATUS_LABELS = { pending_approval: 'Awaiting approval', needs_funding: 'Needs funds', authorized: 'Authorized',
   consumed: 'Spent', granted: 'Approved', denied: 'Denied', canceled: 'Canceled', cancelled: 'Canceled', inactive: 'Inactive',
-  active: 'Active', succeeded: 'Paid', failed: 'Failed', pending: 'Pending', expired: 'Expired', refunded: 'Refunded' };
+  active: 'Active', succeeded: 'Paid', failed: 'Failed', pending: 'Pending', expired: 'Expired', refunded: 'Refunded', reversed: 'Not charged' };
 const PAYMENT_PROVIDER_LABELS = { stripe: 'Stripe Issuing', 'vault-card': 'Saved card', mock: 'Test funds' };
 // A card's Raise limit and Revoke, shown only where the server says its route lets the reader (fail-closed).
 // Raising a limit only mirrors one set with the bank, so only a saved card has it.
@@ -36790,8 +36790,17 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
       box.querySelector('.pay-requests').innerHTML = pending.length ? pending.map(spendRequestRow).join('')
         : '<div class="setting-muted">No pending requests</div>';
       box.querySelector('.pay-transactions').innerHTML = transactions.length ? `<details class="settings-disclosure compact"><summary><b>Payment activity</b><span>${transactions.length}</span></summary>${transactions.slice(0, 50).map((t) =>
-        `<div class="queue-item"><div style="flex:1"><b>${esc(money(t.amount, t.currency))}</b> ${t.merchant ? `at ${esc(t.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(t.status))}</span><div class="task-sub">${esc(PAYMENT_PROVIDER_LABELS[t.provider] || t.provider)} · ${new Date(t.createdAt).toLocaleString()}</div></div></div>`).join('')}</details>`
+        `<div class="queue-item"><div style="flex:1"><b>${esc(money(t.amount, t.currency))}</b> ${t.merchant ? `at ${esc(t.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(t.status))}</span><div class="task-sub">${esc(PAYMENT_PROVIDER_LABELS[t.provider] || t.provider)} · ${new Date(t.createdAt).toLocaleString()}</div></div>${t.mayRelease ? `<button class="btn sm" type="button" data-payrelease="${esc(t.spendRequestId)}" title="The merchant never took it (declined, 3-D Secure failed): stop counting it as spent">Not charged</button>` : ''}</div>`).join('')}</details>`
         : '<div class="setting-muted">No payments yet</div>';
+      box.querySelectorAll('[data-payrelease]').forEach((b) => b.addEventListener('click', async () => {
+        const reason = await promptText('Why was it not charged?', '3-D Secure failed');
+        if (!reason?.trim()) return;
+        try {
+          await api(`/api/payments/requests/${encodeURIComponent(b.dataset.payrelease)}/release?organizationId=${encodeURIComponent(organizationId)}`, { method: 'POST', body: JSON.stringify({ reason }) });
+          toast('Released');
+          renderLedger();
+        } catch (e) { toast(e.message, true); }
+      }));
       box.querySelectorAll('[data-payapprove],[data-paydeny]').forEach((b) => b.addEventListener('click', async () => {
         const id = b.dataset.payapprove || b.dataset.paydeny;
         const op = b.dataset.payapprove ? 'approve' : 'deny';
@@ -47152,7 +47161,7 @@ function taskPaymentsHtml(id, liveKey) {
       <select class="payment-currency" aria-label="Budget currency" title="Only payments in this currency count toward the budget; others ask for approval." hidden disabled><option value="usd">USD</option></select>
       <input id="${id}-budget" class="payment-budget" type="number" min="0" step="0.01" placeholder="Unlimited" disabled>
       ${live ? '<span class="payment-spent" role="status" title="Includes payments reserved for checkout">Loading spent…</span>' : ''}</div>
-    ${live ? '<button class="btn sm payment-save" type="button" disabled>Save payments</button>' : ''}
+    ${live ? '<div class="payment-excluded" role="status" hidden></div><button class="btn sm payment-save" type="button" disabled>Save payments</button>' : ''}
     <span class="payment-error" role="status"></span>
   </div>`;
 }
@@ -47208,13 +47217,35 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
       box.refreshSpent = () => api(`/api/tasks/${encodeURIComponent(taskId)}/payments`)
         .then(({ spent, currency }) => { box.querySelector('.payment-spent').textContent = `${money(spent, currency)} spent`; }).catch(() => {});
     }
+    // Chosen cards that still cannot pay: a task this one spends under limits its cards (or its authority does).
+    let excluded = live?.excluded || [];
+    const excludedBox = box.querySelector('.payment-excluded');
+    function paintExcluded() {
+      if (!excludedBox) return;
+      const shown = excluded.filter(e => selected.has(e.cardId));
+      excludedBox.hidden = !shown.length;
+      excludedBox.innerHTML = shown.map(e => `<div class="payment-excluded-row" title="${esc(e.reason)}">⚠ <b>${esc(e.label)}</b> can’t pay${e.by ? `: <a href="${esc(taskUrl(e.by.id, { num: e.by.num, projectId: e.by.projectId }))}">#${esc(String(e.by.num ?? e.by.id))}</a> limits cards` : ''}${e.kind === 'ancestor-cards' ? ` <button class="btn xs" type="button" data-allow-in="${esc(e.by.id)}" data-allow-card="${esc(e.cardId)}">Allow there</button>` : ''}</div>`).join('');
+      excludedBox.querySelectorAll('[data-allow-in]').forEach(button => button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const target = `/api/tasks/${encodeURIComponent(button.dataset.allowIn)}/payments`;
+          const above = await api(target);
+          await api(target, { method: 'PUT', body: JSON.stringify({ cardIds: [...new Set([...(above.cardIds || []), button.dataset.allowCard])], budget: above.budget, currency: above.currency }) });
+          excluded = (await api(`/api/tasks/${encodeURIComponent(taskId)}/payments`)).excluded || [];
+          paint();
+          toast('Card allowed');
+        } catch (e) { button.disabled = false; toast(e.message, true); }
+      });
+    }
     function expand(open) { menu.hidden = !open; input.setAttribute('aria-expanded', String(open)); active = -1; input.removeAttribute('aria-activedescendant'); }
     function paint() {
       box.dataset.policy = JSON.stringify({ cardIds: [...selected] });
       box.querySelector('.mcp-chips').innerHTML = [...selected].map(id => {
         const name = cards.find(c => c.id === id)?.label || 'Unavailable card';
-        return `<span class="mcp-chip"><span>${esc(name)}</span><button type="button" data-remove="${esc(id)}" aria-label="Remove ${esc(name)}">×</button></span>`;
+        const out = excluded.find(e => e.cardId === id);
+        return `<span class="mcp-chip${out ? ' excluded' : ''}"${out ? ` title="${esc(out.reason)}"` : ''}><span>${out ? '⚠ ' : ''}${esc(name)}</span><button type="button" data-remove="${esc(id)}" aria-label="Remove ${esc(name)}">×</button></span>`;
       }).join('');
+      paintExcluded();
       box.querySelectorAll('[data-remove]').forEach(button => button.onclick = () => { selected.delete(button.dataset.remove); change(); input.focus(); });
       const filtered = cards.filter(c => c.label.toLowerCase().includes(input.value.toLowerCase()));
       options.innerHTML = filtered.map((c, i) => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${i}" aria-selected="${selected.has(c.id)}" data-card="${esc(c.id)}"><span>${esc(c.label)}${c.last4 ? `<small>•••• ${esc(c.last4)}</small>` : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button></div>`).join('') || '<span class="payment-empty">No matching cards</span>';
@@ -47268,6 +47299,8 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
           const result = await api(`/api/tasks/${encodeURIComponent(taskId)}/payments`, { method: 'PUT', body: JSON.stringify(policy) });
           delete S.paymentEdits?.[taskId];
           box.querySelector('.payment-spent').textContent = `${money(result.spent, result.currency)} spent`;
+          excluded = result.excluded || [];
+          paint();
           // The box already shows what was saved; don't repaint it for that.
           const rec = taskRecord(taskId);
           if (rec) rec.params = { ...rec.params, paymentPolicy: policy };
