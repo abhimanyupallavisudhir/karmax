@@ -153,7 +153,7 @@ import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLen
 import type { FileUploadRow } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { nativeReads } from '../world/restic-native/index.js';
-import { FILE_LINKS_OFF, createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
+import { FILE_LINKS_OFF, LinkUnavailable, createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
 import { ShareCreators } from '../platform/file-share-creators.js';
 import { followLink, type FollowDeps } from '../platform/file-link-follow.js';
 import { deleteFileLink, fileLinksAt, DEFAULT_FILE_LINK_KIND, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
@@ -2807,13 +2807,15 @@ export class Gateway {
     const sharedFilesPage = p.match(/^\/share\/files\/([A-Za-z0-9_-]+)(?:\/.*)?$/);
     if (sharedFilesPage) {
       // A project file's link, or a task's Review attachment's (wiki features/share-review-info): one page.
+      let unavailable = false;
       const share = req.method === 'GET' ? await publicFileLink(this.deps.store, sharedFilesPage[1]!, Date.now(), this.publicLinkChecks())
-        ?? await this.sharedAttachmentPage(sharedFilesPage[1]!) : undefined;
+        .catch((error) => { if (error instanceof LinkUnavailable) { unavailable = true; return undefined; } throw error; })
+        ?? (unavailable ? undefined : await this.sharedAttachmentPage(sharedFilesPage[1]!)) : undefined;
       const signedIn = !!(await this.identitySession(req).catch(() => null));
-      res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
+      res.writeHead(share ? 200 : unavailable ? 503 : 404, { 'content-type': 'text/html; charset=utf-8', ...(unavailable ? { 'retry-after': '5' } : {}),
         'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
         'content-security-policy': SHARED_FILES_CONTENT_SECURITY_POLICY });
-      return void res.end(publicFilesHtml(share, { siteName: await this.siteName, signedIn,
+      return void res.end(publicFilesHtml(share, { siteName: await this.siteName, signedIn, unavailable,
         skin: skinOf(await this.deps.store.getSettings('global', 'appearance')) }));
     }
     const sharedFiles = p.match(/^\/api\/shared-files\/([A-Za-z0-9_-]+)(\/raw)?$/);
@@ -15686,6 +15688,13 @@ export class Gateway {
     return [...(layout.checkouts.some(inside) ? ['repository' as const] : []), ...(data && layout.mounts.some(inside) ? ['data' as const] : [])];
   }
 
+  /** Whether a Can edit share's sharer could still change `place` themselves — what making it asked of them (`merge-into:<branch>`,
+   * `project:settings:write`), read with their access on this request (fileShareRoots): a share passes on only what its sharer holds now. */
+  private static sharerChanges(root: ShareRoot, place: PlaceInfo): boolean {
+    if (!root.sharerHolds) return true;
+    return allows(root.sharerHolds as Capability[], (place.kind === 'repository' ? `merge-into:${place.branch}` : 'project:settings:write') as Capability);
+  }
+
   /** Whether two places are the same repository or data. */
   private static samePlaceInfo(a: PlaceInfo | undefined, b: PlaceInfo | undefined): boolean {
     return !!a && !!b && a.kind === b.kind && a.place === b.place;
@@ -15697,7 +15706,7 @@ export class Gateway {
     if (!place) return false;
     for (const root of coveringRoots(roots, segments)) {
       if (root.access !== 'write' || !(root.kind === 'folder' ? segments.length > root.segments.length : content && segments.length === root.segments.length)) continue;
-      if (Gateway.samePlaceInfo(await this.shareEditPlace(projectId, root.segments), place)) return true;
+      if (Gateway.sharerChanges(root, place) && Gateway.samePlaceInfo(await this.shareEditPlace(projectId, root.segments), place)) return true;
     }
     return false;
   }
@@ -15706,7 +15715,7 @@ export class Gateway {
   private async shareChangesInside(projectId: string, roots: readonly ShareRoot[], segments: string[], place: PlaceInfo | undefined): Promise<boolean> {
     if (!place) return false;
     for (const root of coveringRoots(roots, segments))
-      if (root.access === 'write' && root.kind === 'folder' && Gateway.samePlaceInfo(await this.shareEditPlace(projectId, root.segments), place)) return true;
+      if (root.access === 'write' && root.kind === 'folder' && Gateway.sharerChanges(root, place) && Gateway.samePlaceInfo(await this.shareEditPlace(projectId, root.segments), place)) return true;
     return false;
   }
 
@@ -16211,7 +16220,13 @@ export class Gateway {
    * shared. Paths and sources are given relative to it too, so nothing outside
    * the shared path is named. An upload-only link says only what it is. */
   private async serveSharedFiles(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, raw: boolean): Promise<void> {
-    const share = await publicFileLink(this.deps.store, id, Date.now(), this.publicLinkChecks());
+    let share: FileLink | undefined;
+    try { share = await publicFileLink(this.deps.store, id, Date.now(), this.publicLinkChecks()); }
+    catch (error) {
+      if (!(error instanceof LinkUnavailable)) throw error;
+      res.setHeader('retry-after', '5');
+      return this.json(res, 503, { error: error.message });
+    }
     if (!share) {
       const attachment = await publicReviewShare(this.deps.store, id);
       if (attachment?.kind === 'file') return this.serveSharedAttachment(req, res, url, attachment, raw);
@@ -16265,6 +16280,7 @@ export class Gateway {
     const view = { kind: 'default' } as const;
     return this.linkUploadsService ??= new LinkUploads({
       store: this.deps.store,
+      creators: this.shareCreators(),
       uploads: () => this.resumableUploads(),
       target: async (link, where) => {
         try { return await this.fileChanges(() => linkActor(link)).uploadTarget(link.projectId, view, where, {}, { data: true, mayKeep: async () => true }); }

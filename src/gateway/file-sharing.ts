@@ -45,12 +45,23 @@ export async function createFileLinkFor(store: Store, input: { projectId: string
     createdAt: Date.now() });
 }
 
+/** A Latest link that can't be followed to its file now: answer 503, try again (never the file at its old path). */
+export class LinkUnavailable extends Error {
+  constructor() { super('This link can’t be opened right now: try again in a moment.'); this.name = 'LinkUnavailable'; }
+}
+
 /**
  * A link anyone may use now, or nothing (unknown, revoked, expired, sharing
- * turned off, project gone, or — for a Latest or Snapshot link, given
- * `creators` — its creator can no longer read the project: review 4a,
- * src/platform/file-share-creators.ts). A creator who reads Git but no longer
- * data gets the link with `data` off, so the data inside is as nothing.
+ * turned off, project gone, or — given `creators` — its creator no longer
+ * holds what it passes on: review 4a, src/platform/file-share-creators.ts). A
+ * Latest or Snapshot link needs its creator to read the project; one who reads
+ * Git but no longer data gets the link with `data` off, so the data inside is
+ * as nothing. An Upload-only link needs its creator to still write the
+ * project's data (`project:settings:write`, what making it asked): the guest
+ * writes with their authority, on every request of an upload (CEO's re-review
+ * of #1368, item 1). A Latest link whose file can't be followed now throws
+ * `LinkUnavailable` (a 503 to try again: never a possibly wrong file), unless
+ * its creator reads nothing, when it is nothing as before.
  */
 export async function publicFileLink(store: Store, id: string, now = Date.now(), options: { creators?: ShareCreators;
   /** Where a Latest link's file is now, or nothing (gone, or not known now): src/platform/file-link-follow.ts. */
@@ -61,11 +72,18 @@ export async function publicFileLink(store: Store, id: string, now = Date.now(),
   try { if (!(await sharingPolicy(store, found.projectId)).effective) return; } catch { return; }
   let link = found;
   if (options.follow && link.kind === 'latest') {
-    const path = await options.follow(link);
+    let path: string | undefined;
+    try { path = await options.follow(link); }
+    catch {
+      // Not known now. Only a link its creator still opens says so (try again); any other is as one that doesn't exist.
+      if (options.creators && !(await options.creators.reach(link.createdBy, link.projectId)).read) return;
+      throw new LinkUnavailable();
+    }
     if (path === undefined) return;
     link = { ...link, path };
   }
-  if (!options.creators || link.kind === 'upload') return link;
+  if (!options.creators) return link;
+  if (link.kind === 'upload') return (await options.creators.reach(link.createdBy, link.projectId)).write ? link : undefined;
   const reach = await options.creators.opens(link.createdBy, link.projectId, link.path);
   if (!reach.read) return;
   return reach.data ? link : { ...link, data: false };
@@ -75,7 +93,7 @@ const escape = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp
 
 /** The public page's shell; web/shared-files.js draws the snapshot into it. */
 export function publicFilesHtml(share: Pick<FileLink, 'id' | 'path' | 'kind' | 'nodeKind' | 'createdAt'> | undefined,
-  options: { siteName?: string; signedIn?: boolean; skin?: string } = {}): string {
+  options: { siteName?: string; signedIn?: boolean; skin?: string; unavailable?: boolean } = {}): string {
   const name = escape(options.siteName ?? DEFAULT_SITE_NAME);
   const name0 = share ? share.path.split('/').filter(Boolean).pop() || 'Files' : '';
   const title = share ? escape(share.kind === 'upload' ? `Upload to ${name0}` : name0) : 'Link unavailable';
@@ -98,7 +116,7 @@ export function publicFilesHtml(share: Pick<FileLink, 'id' | 'path' | 'kind' | '
     <div id="shared-files" data-share="${escape(share.id)}" data-kind="${escape(share.nodeKind)}" data-link="${escape(share.kind)}" data-root="${escape(name0)}"
       data-created="${new Date(share.createdAt).toISOString()}"></div>` : `
     <section class="shared-unavailable"><div class="shared-eyebrow">Shared files</div>
-      <h1>Link unavailable</h1><p>This link may have expired, been revoked, or sharing turned off.</p>
+      <h1>Link unavailable</h1><p>${options.unavailable ? 'This link can’t be opened right now. Try again in a moment.' : 'This link may have expired, been revoked, or sharing turned off.'}</p>
       <a class="btn" href="/">Go to homepage</a>
     </section>`}
   </main>

@@ -10,7 +10,12 @@ import { runAudienceAsync, taskPerson } from '../store/task-audience.js';
  * whoever made them, so each is judged anew, on every serve, by what that
  * creator holds in the project now: nothing readable → the link answers as one
  * that does not exist and the share opens nothing; Git but not data (lost
- * `project:settings:read`) → the data inside is left out. Nothing is ended, so
+ * `project:settings:read`) → the data inside is left out. What a share or link
+ * lets others change is judged the same way (CEO's re-review of #1368, item 1):
+ * an Upload-only link takes files only while its creator writes the project's
+ * data (`write`), and a Can edit share changes a place only while its sharer
+ * could change it themselves (`held`: `merge-into:<branch>`,
+ * `project:settings:write`; Gateway.sharerChanges). Nothing is ended, so
  * restoring their access opens it again.
  *
  * Who the creator is: a person (`user:<id>`), or for an agent
@@ -26,11 +31,13 @@ import { runAudienceAsync, taskPerson } from '../store/task-audience.js';
  * changes). Measured in benchmarks/file-share-creators.ts.
  */
 
-/** What a creator still reads in the project: anything (Git), and its data. */
-export interface CreatorReach { read: boolean; data: boolean }
+/** What a creator still holds in the project: anything readable (Git), its data, and writing its data (what an Upload-only link and a Can edit share of data pass on). */
+export interface CreatorReach { read: boolean; data: boolean; write: boolean;
+  /** Everything they hold in the project now (absent: no authorization service to judge with, so anything): what a Can edit share passes on is checked against it per place. */
+  held?: readonly string[] }
 
-const ALL: CreatorReach = { read: true, data: true };
-const NOTHING: CreatorReach = { read: false, data: false };
+const ALL: CreatorReach = { read: true, data: true, write: true };
+const NOTHING: CreatorReach = { read: false, data: false, write: false };
 
 /** The person each agent creator acts for, once looked up (a task's person never changes). Bounded. */
 const persons = new Map<string, string | null>();
@@ -86,6 +93,7 @@ export class ShareCreators {
     if (!person) return NOTHING;
     const held = await authorization.capabilitiesAsync(`user:${person}`, projectId).catch(() => []);
     const read = allows(held, 'repository:read');
-    return { read, data: read && allows(held, 'project:settings:read') };
+    const data = read && allows(held, 'project:settings:read');
+    return { read, data, write: data && allows(held, 'project:settings:write'), held };
   }
 }

@@ -19,6 +19,8 @@ export interface ShareRoot {
   access: 'read' | 'write';
   data: boolean;
   expiresAt?: number;
+  /** What its sharer holds in the project now (absent: not judged). A Can edit share changes a place only while they could change it themselves: `merge-into:<branch>` / `project:settings:write`. */
+  sharerHolds?: readonly string[];
 }
 
 const startsWith = (path: readonly string[], prefix: readonly string[]) => prefix.length <= path.length && prefix.every((part, i) => path[i] === part);

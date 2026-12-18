@@ -588,6 +588,16 @@ export const LINKS_TO_LATEST_MARKER = 'migration:file-links-owner-latest';
  * one made since. Outside the marker's prefix on purpose.
  */
 export const LINKS_TO_LATEST_FIRST_RUN = 'migration:file-links-owner-set';
+/**
+ * The ids still to decide (a JSON array): the first run's set at first, then
+ * after each run only the links it couldn't read. A link it found missing, or
+ * kept a snapshot for any other reason, is decided and never looked at again,
+ * so something arriving at its path later never makes it Latest (CEO's
+ * re-review of #1368, item 5). The undo adds back the links it puts back, so
+ * going up again converts those. Absent with the first run's set present: a
+ * run of a release before this key, which retried the whole set.
+ */
+export const LINKS_TO_LATEST_UNDECIDED = 'migration:file-links-owner-undecided';
 /** Its undo records, one per link it changed: `<prefix><link id>` → the row as it was (`LinkBeforeLatest`). */
 const LINKS_TO_LATEST_UNDO = 'migration:file-links-owner-latest:undo:';
 
@@ -625,6 +635,7 @@ export async function convertLinkToLatest(db: SqlDatabase, kv: Kv, id: string): 
  */
 export async function revertLinksToLatest(db: SqlDatabase, kv: Kv): Promise<number> {
   let restored = 0;
+  const back = new Set<string>();
   for (const entry of await kv.kvEntries(LINKS_TO_LATEST_UNDO)) {
     if (!entry.key.startsWith(LINKS_TO_LATEST_UNDO)) continue;
     const before = JSON.parse(entry.value) as LinkBeforeLatest;
@@ -639,6 +650,13 @@ export async function revertLinksToLatest(db: SqlDatabase, kv: Kv): Promise<numb
       if (!taken) restored++;
     });
     await kv.kvDelete(entry.key);
+    back.add(before.id);
+  }
+  // Going up again decides again the links put back (and any still undecided), never those decided to stay snapshots.
+  if (back.size) {
+    const undecided = await kv.kvGet(LINKS_TO_LATEST_UNDECIDED);
+    for (const id of undecided ? JSON.parse(undecided) as string[] : []) back.add(id);
+    await kv.kvSet(LINKS_TO_LATEST_UNDECIDED, JSON.stringify([...back]));
   }
   await kv.kvDelete(LINKS_TO_LATEST_MARKER);
   return restored;

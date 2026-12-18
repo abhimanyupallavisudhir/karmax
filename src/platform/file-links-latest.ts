@@ -1,7 +1,7 @@
 import type { Store } from '../store/db.js';
 import type { SqlDatabase } from '../store/sql.js';
 import { runAudienceAsync, taskPerson } from '../store/task-audience.js';
-import { convertLinkToLatest, fileLinkAt, fileLinksTableExists, legacyFileLinks, LINKS_TO_LATEST_FIRST_RUN, LINKS_TO_LATEST_MARKER } from '../store/file-shares.js';
+import { convertLinkToLatest, fileLinkAt, fileLinksTableExists, legacyFileLinks, LINKS_TO_LATEST_FIRST_RUN, LINKS_TO_LATEST_MARKER, LINKS_TO_LATEST_UNDECIDED } from '../store/file-shares.js';
 import { FileNotFoundError, type ProjectFiles } from '../world/project-files.js';
 
 /**
@@ -24,8 +24,10 @@ import { FileNotFoundError, type ProjectFiles } from '../world/project-files.js'
  * makes it run to the end once. It converts only the links there at its first
  * run (their ids, recorded then: `LINKS_TO_LATEST_FIRST_RUN`). A path it could
  * not read (GitHub not answering) is left for the next boot, and the marker
- * with it; that boot retries only links of the recorded set, so a snapshot
- * someone shares after the first run (Share this version) stays one. Each change is
+ * with it; that boot retries only the links it couldn't read
+ * (`LINKS_TO_LATEST_UNDECIDED`), so a snapshot someone shares after the first
+ * run (Share this version) stays one, and so does a link whose file was
+ * missing even if something arrives at its path later. Each change is
  * audited (`files.share.convert-latest`), and undone by `revertLinksToLatest`,
  * which `revertFileShares` runs first.
  */
@@ -136,7 +138,11 @@ export async function convertOwnerLinksToLatest(deps: {
   const recorded = await store.kvGet(LINKS_TO_LATEST_FIRST_RUN);
   const first = new Set<string>(recorded ? JSON.parse(recorded) as string[] : live.map((link) => link.id));
   if (!recorded) await store.kvSet(LINKS_TO_LATEST_FIRST_RUN, JSON.stringify([...first]));
-  const links = live.filter((link) => first.has(link.id));
+  // Of those, only the ones not decided yet: a later run retries what it couldn't read, never a link it found missing.
+  const undecidedKept = await store.kvGet(LINKS_TO_LATEST_UNDECIDED);
+  const undecided = undecidedKept ? new Set<string>(JSON.parse(undecidedKept) as string[]) : first;
+  const links = live.filter((link) => first.has(link.id) && undecided.has(link.id));
+  const unread: string[] = [];
   const counts: LinksToLatestCounts = { converted: 0, convertedViaAgents: 0, missing: 0, latestThere: 0, unresolved: 0, unreadable: 0, others: 0 };
   for (const link of links) {
     const createdBy = link.createdBy ?? undefined;
@@ -158,6 +164,7 @@ export async function convertOwnerLinksToLatest(deps: {
     }
     if (state === 'unknown') {
       counts.unreadable++;
+      unread.push(link.id);
       log(`file links: couldn't read ${where}; its link stays a snapshot until the next boot`);
       continue;
     }
@@ -175,6 +182,7 @@ export async function convertOwnerLinksToLatest(deps: {
   log(`file links: the owner's links to Latest — converted ${counts.converted} of their own and ${counts.convertedViaAgents} of their tasks' agents; `
     + `kept as snapshots: path gone ${counts.missing}, a Latest link there ${counts.latestThere}, task not found ${counts.unresolved}, unreadable ${counts.unreadable}; `
     + `other people's, left as snapshots ${counts.others}`);
+  await store.kvSet(LINKS_TO_LATEST_UNDECIDED, JSON.stringify(unread));
   if (!counts.unreadable) await store.kvSet(LINKS_TO_LATEST_MARKER, JSON.stringify({ at: now(), ...counts }));
   return counts;
 }
