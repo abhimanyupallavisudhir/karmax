@@ -40,7 +40,7 @@ async function api(method: string, route: string, body?: unknown): Promise<{ sta
 }
 
 const text = (size: number, seed: number) => `${'line of notes '.repeat(Math.ceil(size / 14))}${seed}\n`.slice(-size);
-type Sample = { ms: number; size: number; steps: Record<string, PhaseTotal> };
+type Sample = { ms: number; size: number; at: number; steps: Record<string, PhaseTotal> };
 const samples: Record<'first' | 'edit' | 'new', Sample[]> = { first: [], edit: [], new: [] };
 
 
@@ -55,7 +55,7 @@ async function project(name: string): Promise<string> {
 async function save(projectId: string, change: Record<string, unknown>, size: number, into: Sample[]): Promise<void> {
   const result = await api('POST', `/api/projects/${projectId}/files/changes`, { changes: [change] });
   if (result.status !== 200) throw new Error(`a save answered ${result.status}: ${JSON.stringify(result.json)}`);
-  into.push({ ms: result.ms, size, steps: result.timing });
+  into.push({ ms: result.ms, size, at: Date.now(), steps: result.timing });
   await new Promise((resolve) => setTimeout(resolve, gap));
 }
 
@@ -92,7 +92,11 @@ function summarize(list: Sample[]) {
   }).sort((a, b) => (b[1] as { p50: number }).p50 - (a[1] as { p50: number }).p50));
   return { n: list.length, client: row(list.map((sample) => sample.ms)), steps };
 }
-const report = { label: values.label, at: new Date().toISOString(), url: base, project: id, first: summarize(samples.first), edit: summarize(samples.edit), new: summarize(samples.new) };
+// Each save as it was answered (client ms, size, when, each step's ms), to tell a steady tail from a burst.
+const raw = (list: Sample[]) => list.map((sample) => ({ at: new Date(sample.at).toISOString(), size: sample.size, ms: round(sample.ms),
+  steps: Object.fromEntries(Object.entries(sample.steps).map(([name, total]) => [name, round(total.ms)])), queries: sample.steps.db?.count ?? 0 }));
+const report = { label: values.label, at: new Date().toISOString(), url: base, project: id, first: summarize(samples.first), edit: summarize(samples.edit), new: summarize(samples.new),
+  samples: { first: raw(samples.first), edit: raw(samples.edit), new: raw(samples.new) } };
 const out = values.out ?? path.join(import.meta.dirname, '..', 'benchmarks', 'results', `files-save-${values.label}.json`);
 fs.writeFileSync(out, `${JSON.stringify(report, null, 2)}\n`);
 for (const scenario of ['first', 'edit', 'new'] as const) {

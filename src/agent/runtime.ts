@@ -80,7 +80,7 @@ export interface RunTurnDeps {
   /** Budget service + scope for request_spend (SPEC §7.6); omitted = payments off. */
   budget?: {
     request(ctx: { projectId: string; taskId: string; organizationId?: string; capabilities?: string[] }, args: { amount: number; merchant?: string; why?: string; cardId?: string }): Promise<{
-      status: 'granted' | 'needs_approval' | 'needs_funding' | 'denied' | 'voided';
+      status: 'granted' | 'needs_approval' | 'needs_funding' | 'denied' | 'released';
       reason?: string;
       transactionId?: string;
       shortfall?: number;

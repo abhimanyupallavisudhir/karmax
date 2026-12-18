@@ -118,7 +118,7 @@ describe('list_payments (GET /api/cards with a task’s token)', () => {
     const company = listed.body.find((card: any) => card.label === 'Company');
     expect(company).toMatchObject({ owner: { kind: 'organization' }, merchantLock: ['hetzner.com'], ask: expect.stringMatching(/isn’t chosen for this task/) });
     // What it may only ask for says nothing more: no limit, balance or spend.
-    expect(Object.keys(company).sort()).toEqual(['ask', 'currency', 'id', 'label', 'merchantLock', 'note', 'owner', 'requestable']);
+    expect(Object.keys(company).sort()).toEqual(['ask', 'currency', 'id', 'label', 'merchantLock', 'note', 'owner', 'requestable', 'usable', 'why']);
     expect(JSON.stringify(listed.body)).not.toContain('Abhi private');
     // A person without payment:read is refused, as before.
     expect((await call(await person('jane', shop.id), 'GET', '/api/cards')).status).toBe(403);
@@ -197,11 +197,13 @@ describe('a card a task may only ask for, through the gateway', () => {
 });
 
 describe('a payment that didn’t go through', () => {
-  it('its agent reports it (nothing released); whoever decides payments on the card voids it from its Status item; never the task itself', async () => {
+  it('its agent reports a filled payment (nothing released); whoever may release it does, from its Status item; never the task itself', async () => {
     const card = await orgCard('Company');
     const janes = await plainTask('jane', [card.id]);
     const paid = await spend(janes.id, 16_500);
     expect(paid.status).toBe('granted');
+    // Typed into the checkout: only the bank knows now.
+    await store.kvSet(`payment-fill:${paid.requestId}`, '1');
     const other = await plainTask('jane', [card.id], 'Other');
     expect((await call(await agent(other.id, 'jane'), 'POST', `/api/payments/requests/${paid.requestId}/failed`, { reason: '3DS failed' })).status).toBe(403);
     // Another organization's request: not found, as for any of its routes.
@@ -211,33 +213,61 @@ describe('a payment that didn’t go through', () => {
     const foreign = (await tokens.mint({ taskId: theirs.id, profileId: 'do', role: 'do', principal: 'user:jane', projectId: there.id,
       organizationId: elsewhere, ceiling: ['task:read'], grantorCaps: ['task:read'] })).token;
     expect((await call(foreign, 'POST', `/api/payments/requests/${paid.requestId}/failed`, { reason: 'x' })).status).toBe(404);
+    expect((await call(foreign, 'POST', `/api/payments/requests/${paid.requestId}/release`, { reason: 'x' })).status).toBe(404);
 
     const reported = await call(await agent(janes.id, 'jane'), 'POST', `/api/payments/requests/${paid.requestId}/failed`, { reason: '3-D Secure failed' });
     expect(reported.status, JSON.stringify(reported.body)).toBe(200);
     expect(reported.body).toMatchObject({ status: 'granted', reported: true });
     expect(await store.paymentSpent(janes.id)).toBe(16_500);
-    // Its deciders are asked; its Status item offers Void and "It went through" to them, the agent's words beside.
+    // Its deciders are asked; its Status item offers Not charged and Charged to them, the agent's words beside.
     const asked = (await store.eventsSince(janes.id, 0)).filter((event) => event.type === 'spend.approval-requested');
     expect(asked.map((event) => event.payload)).toEqual([expect.objectContaining({ requestId: paid.requestId, audience: ['user:owner'], fillReport: '3-D Secure failed' })]);
     const item = (await call(await person('owner'), 'GET', `/api/tasks/${janes.id}/todos`)).body.items.find((entry: any) => entry.kind === 'spend');
-    expect(item).toMatchObject({ done: false, mayDecide: true, title: 'It didn’t go through: void $165.00 with “Company”?' });
+    expect(item).toMatchObject({ done: false, mayDecide: true, title: 'Never charged: release $165.00 with “Company”?' });
     expect(item.body).toContain('The agent reports: “3-D Secure failed”');
-    expect(item.actions.map((action: any) => action.label)).toEqual(['Void', 'It went through']);
-    expect(item.actions[0]).toMatchObject({ reason: expect.stringContaining('3-D Secure failed') });
-    // The task itself, and Jane without payment:write, may not void it.
-    expect((await call(await agent(janes.id, 'jane'), 'POST', `/api/payments/requests/${paid.requestId}/void`, { reason: 'x' })).body.error)
-      .toMatch(/can’t void its own payment/);
-    expect((await call(await person('jane', shop.id), 'POST', `/api/payments/requests/${paid.requestId}/void`, { reason: 'x' })).status).toBe(403);
-    const voided = await call(await person('owner'), 'POST', `/api/payments/requests/${paid.requestId}/void`, { reason: 'no charge on the statement' });
-    expect(voided.status, JSON.stringify(voided.body)).toBe(200);
-    expect(await store.getPaymentSpendRequest(paid.requestId!)).toMatchObject({ status: 'voided', reason: 'voided: no charge on the statement', resolvedBy: 'user:owner' });
+    expect(item.actions.map((action: any) => action.label)).toEqual(['Not charged', 'Charged']);
+    expect(item.actions[0]).toMatchObject({ route: { method: 'POST', path: `/api/payments/requests/${paid.requestId}/release` }, reason: expect.stringContaining('3-D Secure failed') });
+    expect(item.actions[1]).toMatchObject({ route: { method: 'DELETE', path: `/api/payments/requests/${paid.requestId}/failed` } });
+    // The task itself (filled: only the bank knows), and Jane without payment:write, may not release it.
+    expect((await call(await agent(janes.id, 'jane'), 'POST', `/api/payments/requests/${paid.requestId}/release`, { reason: 'x' })).body.error)
+      .toMatch(/only the bank knows/);
+    expect((await call(await agent(janes.id, 'jane'), 'DELETE', `/api/payments/requests/${paid.requestId}/failed`)).status).toBe(403);
+    expect((await call(await person('jane', shop.id), 'POST', `/api/payments/requests/${paid.requestId}/release`, { reason: 'x' })).status).toBe(403);
+    const released = await call(await person('owner'), 'POST', `/api/payments/requests/${paid.requestId}/release`, { reason: 'not on the statement' });
+    expect(released.status, JSON.stringify(released.body)).toBe(200);
+    expect(await store.getPaymentSpendRequest(paid.requestId!)).toMatchObject({ status: 'reversed', reason: 'Not charged: not on the statement', resolvedBy: 'user:owner' });
     expect(await store.paymentSpent(janes.id)).toBe(0);
     expect((await store.getCard(card.id)).available).toBe(100_000);
     expect((await store.eventsSince(janes.id, 0)).filter((event) => event.type === 'spend.approval-resolved').map((event) => event.payload))
-      .toEqual([expect.objectContaining({ requestId: paid.requestId, status: 'voided' })]);
+      .toEqual([expect.objectContaining({ requestId: paid.requestId, status: 'released' })]);
+
+    // "Charged": the report closes, nothing is released.
+    const kept = await spend(janes.id, 2_000);
+    await store.kvSet(`payment-fill:${kept.requestId}`, '1');
+    expect((await call(await agent(janes.id, 'jane'), 'POST', `/api/payments/requests/${kept.requestId}/failed`, { reason: 'declined' })).body).toMatchObject({ reported: true });
+    expect((await call(await person('owner'), 'DELETE', `/api/payments/requests/${kept.requestId}/failed`)).status).toBe(200);
+    expect(await store.paymentSpent(janes.id)).toBe(2_000);
+    // Granted within its budget, nobody decided it: once its report closes it asks nobody.
+    expect((await call(await person('owner'), 'GET', `/api/tasks/${janes.id}/todos`)).body.items.some((entry: any) => entry.id === `spend:${kept.requestId}`)).toBe(false);
+    expect((await store.eventsSince(janes.id, 0)).filter((event) => event.type === 'spend.approval-resolved').map((event) => event.payload.status)).toEqual(['released', 'kept']);
   });
 
-  it('a settled payment its decider approved offers them Void on its Status item, on their own card too', async () => {
+  it('a task holding payment:write still can’t release its own filled payment, nor one of a task below it', async () => {
+    const card = await orgCard('Company');
+    const parent = await plainTask('owner', [card.id], 'Parent');
+    const child = await store.createTask({ projectId: shop.id, title: 'Child', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: '', paymentPolicy: { cardIds: [card.id], budget: 100_000, currency: 'usd' }, _authorization: { capabilities: ['use-card:*'] } },
+      createdBy: { kind: 'task-agent', taskId: parent.id, role: 'do' } as any });
+    const paid = await spend(child.id, 1_500);
+    await store.kvSet(`payment-fill:${paid.requestId}`, '1');
+    // Both agents act for the owner, who holds payment:write.
+    expect((await call(await agent(child.id, 'owner'), 'POST', `/api/payments/requests/${paid.requestId}/release`, { reason: 'x' })).body.error).toMatch(/only the bank knows/);
+    expect((await call(await agent(parent.id, 'owner'), 'POST', `/api/payments/requests/${paid.requestId}/release`, { reason: 'x' })).body.error)
+      .toMatch(/can’t release a payment of a task below it/);
+    expect((await store.getPaymentSpendRequest(paid.requestId!)).status).toBe('settled');
+  });
+
+  it('a settled payment shows its owner Not charged on its Status item, on their own card too', async () => {
     const card = await register('abhi', 'Visa', { cap: 50_000 });
     const janes = await task('jane');
     const asked = await spend(janes.id, 16_500, 'Visa');
@@ -245,12 +275,12 @@ describe('a payment that didn’t go through', () => {
     const item = async (token: string) => (await call(token, 'GET', `/api/tasks/${janes.id}/todos`)).body.items.find((entry: any) => entry.kind === 'spend');
     const mine = await item(await person('abhi', shop.id));
     expect(mine).toMatchObject({ done: true });
-    expect(mine.actions.map((action: any) => action.label)).toEqual(['Void']);
-    expect(mine.actions[0]).toMatchObject({ route: { method: 'POST', path: `/api/payments/requests/${asked.requestId}/void` }, reason: expect.any(String) });
+    expect(mine.actions.map((action: any) => action.label)).toEqual(['Not charged']);
+    expect(mine.actions[0]).toMatchObject({ route: { method: 'POST', path: `/api/payments/requests/${asked.requestId}/release` }, reason: expect.any(String) });
     // Nobody else's: not Olga's (payment:write), not the asking task's.
     expect((await item(await person('owner'))).actions).toBeUndefined();
-    const voided = await call(await person('abhi'), 'POST', mine.actions[0].route.path, { reason: '3-D Secure cancelled; no charge' });
-    expect(voided.status, JSON.stringify(voided.body)).toBe(200);
+    const released = await call(await person('abhi'), 'POST', mine.actions[0].route.path, { reason: '3-D Secure cancelled; no charge' });
+    expect(released.status, JSON.stringify(released.body)).toBe(200);
     expect((await new PersonalCards(store, registry).list('abhi'))[0]).toMatchObject({ id: card.id, spent: 0 });
   });
 

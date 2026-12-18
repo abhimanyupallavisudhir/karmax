@@ -131,6 +131,36 @@ it('stops a task whose max price is below every computer that fits with one shor
   await ui.close();
 });
 
+// pramana #231 (2026-12-18): "Waiting for a machine" with a tooltip and an
+// "Open hetzner.com" button. The line says why; its buttons each end the wait in one click.
+it('says in its line why a task waits for a machine, and offers only one-click fixes, Remove max price among them', async () => {
+  const ui = await consolePage({ api: ({ path }) => path === '/api/tasks/t1/computer-price' ? { maxPriceMicrosPerHour: null, applied: ['computer'], retried: true, retryAvailable: true } : undefined });
+  const detail = "Every computer this task can use at up to $0.357/h is full (Hetzner (tavya's): Hetzner refused a 8-CPU, 16 GB server: "
+    + "tavya's Hetzner account has no 8 CPUs free. tavya waits until there is room, or runs the task elsewhere). "
+    + "Waiting for one to free up, or run on Google Cloud (tavya's) at $0.547/h.";
+  const waiting = (params: object) => `S.tasks = [{ id: 't1', params: ${JSON.stringify(params)} }];
+    document.getElementById('main').innerHTML = conversationWaitNotice({ taskId: 't1', projectId: 'p1', status: 'waiting',
+      waitingFor: { kind: 'retry', summary: 'Waiting for a machine', detail: ${JSON.stringify(detail)}, ahead: 1 } });`;
+  await ui.run(`installComputerPriceFix(); ${waiting({ computer: { cpu: 8, maxPriceMicrosPerHour: 357_000 }, _maxPriceBy: { by: 'user:u1', label: 'Ann' } })}`);
+  const line = ui.page.locator('#main .wait-notice');
+  expect(await line.innerText()).toMatch(/^Waiting for a machine · Hetzner at its CPU limit; others above max \$0\.357\/h · 1 ahead\s*Run on Google Cloud at \$0\.547\/h\s*Remove max price$/);
+  expect(await line.getAttribute('title')).toBe(detail);
+  expect(await line.locator('a').count()).toBe(0);
+  await ui.page.getByRole('button', { name: 'Remove max price' }).click();
+  await expect.poll(() => ui.calls.find((call) => call.path === '/api/tasks/t1/computer-price')?.body).toEqual({ maxPriceMicrosPerHour: null });
+  await expect.poll(() => ui.page.locator('.toast span').first().textContent()).toBe('No max price: trying now');
+  // Its price is a Task default's: removing the task's own would change nothing, so it is not offered.
+  await ui.run(waiting({ computer: { cpu: 8 } }));
+  expect(await line.locator('button').evaluateAll((buttons) => buttons.map((button) => button.textContent))).toEqual(['Run on Google Cloud at $0.547/h']);
+  // tavya's own account full, nothing to choose: the line says which limit, and offers nothing.
+  await ui.run(`document.getElementById('main').innerHTML = conversationWaitNotice({ taskId: 't1', projectId: 'p1', status: 'waiting',
+    waitingFor: { kind: 'retry', summary: 'Waiting for a machine', detail: "tavya's Hetzner Cloud computers are using 9 of their 16 CPUs (Hetzner Cloud's own limit, which counts machines tavya does not run); waiting for room." } });`);
+  expect(await line.innerText()).toBe('Waiting for a machine · Hetzner Cloud: 9 of 16 CPUs in use (its own limit)');
+  expect(await line.locator('a, button').count()).toBe(0);
+  expect(ui.errors).toEqual([]);
+  await ui.close();
+});
+
 it('says what the price button did: trying now, or saved and press Retry (pramana #230)', async () => {
   // pramana #230's card, in the release-before-last's words: stopped on "No machine for a day".
   const said = "No machine for a day: Every computer this task can use at up to $0.332/h is full (Hetzner (tavya's): $0.352/h, above $0.332/h). "

@@ -428,7 +428,7 @@ export interface RequestRecord {
   dismissRoute?: TodoRoute;
   /** Its answers, when the reader may give them on the item itself. */
   actions?: TodoAction[];
-  /** What the reader may still do once it is decided (a settled payment's Void, wiki features/payments § Failed fills). */
+  /** What the reader may still do once it is decided (a settled payment's Not charged, wiki features/payments § Payments that didn't go through). */
   afterActions?: TodoAction[];
   /** The Authorizer called in to decide it (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;

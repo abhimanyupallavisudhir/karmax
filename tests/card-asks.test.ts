@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
-import { BudgetService, MockPaymentProvider, PaymentRegistry, VaultCardProvider, paymentPromptContext, FAILED_FILL_WINDOW_MS, MAX_OPEN_FILL_REPORTS } from '../src/autonomy/payments.js';
+import { BudgetService, MockPaymentProvider, PaymentRegistry, VaultCardProvider, paymentPromptContext, FAILED_FILL_WINDOW_MS, MAX_OPEN_FILL_REPORTS, fillReportOf } from '../src/autonomy/payments.js';
 import { PersonalCards } from '../src/autonomy/personal-cards.js';
 import { agentCardRulesRefusal, cardRulesBlock, merchantAllowed, normalizeCardNote, normalizeMerchantLock } from '../src/domain/card-rules.js';
 import { storeBackends } from './helpers/store-backends.js';
@@ -197,7 +197,7 @@ describe.each(storeBackends)('asking for a card ($name)', ({ open }) => {
     expect(await f.budget.request(f.ctx(child.id), { amount: 100, why: 'unnamed' })).toMatchObject({ status: 'granted', cardId: shared.id });
     const named = await f.budget.request(f.ctx(child.id), { amount: 200, why: 'named', cardName: 'Extra' });
     expect(named).toMatchObject({ status: 'needs_approval', cardAsk: true, cardId: extra.id,
-      reason: expect.stringContaining(`task #${creator.num}’s card selection leaves it out`) });
+      reason: expect.stringContaining(`task #${creator.num} ("${creator.title}"), which this task spends under, allows only “Shared”`) });
     expect(await f.budget.approve(named.requestId!, 'user:owner', false, { grant: 'task' })).toMatchObject({ status: 'granted', cardId: extra.id });
   });
 
@@ -249,13 +249,19 @@ describe.each(storeBackends)('asking for a card ($name)', ({ open }) => {
     expect(cleared.merchantLock ?? []).toEqual([]);
   });
 
-  it('an agent’s report that a payment didn’t go through releases nothing; its decider’s void does', async () => {
+  it('an agent’s report of a payment whose card it filled releases nothing; whoever may release it does', async () => {
     const f = await fixture();
     const card = await f.orgCard('Company');
     const work = await f.task('jane', [card.id], 20_000);
     const ctx = f.ctx(work.id);
-    const paid = await f.budget.request(ctx, { amount: 16_500, why: 'formation', merchant: 'shop.example.com' });
-    expect(paid).toMatchObject({ status: 'granted' });
+    const pay = async (amount: number, why: string) => {
+      const paid = await f.budget.request(ctx, { amount, why, merchant: 'shop.example.com' });
+      expect(paid).toMatchObject({ status: 'granted' });
+      // Typed into the checkout: from here only the bank knows whether it was charged.
+      await f.budget.claimFill(ctx, paid.requestId!);
+      return paid;
+    };
+    const paid = await pay(16_500, 'formation');
     const reporter = { taskId: work.id, by: `task-agent:${work.id}:do` };
     // Another task's agent, or a reason left out: refused.
     const stranger = await f.task('jane', [card.id]);
@@ -272,77 +278,89 @@ describe.each(storeBackends)('asking for a card ($name)', ({ open }) => {
       .toEqual([expect.objectContaining({ requestId: paid.requestId, reason: '3-D Secure failed' })]);
     // Once per payment; at most MAX_OPEN_FILL_REPORTS waiting at once.
     expect(await f.budget.reportFailedPayment(paid.requestId!, reporter, 'again')).toMatchObject({ reported: true, reason: expect.stringMatching(/already reported/) });
-    const second = await f.budget.request(ctx, { amount: 1_000, why: 'b', merchant: 'shop.example.com' });
-    const third = await f.budget.request(ctx, { amount: 1_100, why: 'c', merchant: 'shop.example.com' });
+    const second = await pay(1_000, 'b');
+    const third = await pay(1_100, 'c');
     expect(await f.budget.reportFailedPayment(second.requestId!, reporter, 'declined')).toMatchObject({ reported: true });
     expect(MAX_OPEN_FILL_REPORTS).toBe(2);
     expect(await f.budget.reportFailedPayment(third.requestId!, reporter, 'declined'))
       .toMatchObject({ status: 'denied', reason: expect.stringMatching(/already wait reported as failed/) });
-    // Its decider confirms: released — the budget, the card's limit and what the card has left.
-    expect(await f.budget.voidPayment(paid.requestId!, 'user:owner', '')).toMatchObject({ status: 'voided' });
-    expect(await f.store.getPaymentSpendRequest(paid.requestId!)).toMatchObject({ status: 'voided', resolvedBy: 'user:owner',
-      reason: 'voided: confirmed the agent’s report: 3-D Secure failed' });
+    // Whoever may release it does, after the statement: the budget, the card's limit and what the card has left.
+    expect(await f.budget.release(paid.requestId!, { by: 'user:owner', reason: 'not on the statement' })).toMatchObject({ status: 'reversed' });
+    expect(await f.store.getPaymentSpendRequest(paid.requestId!)).toMatchObject({ status: 'reversed', resolvedBy: 'user:owner', reason: 'Not charged: not on the statement' });
+    expect(await fillReportOf(f.store, paid.requestId!)).toBeUndefined();
     expect(await f.store.paymentSpent(work.id)).toBe(1_000 + 1_100);
     expect(await f.store.cardPaymentSpent(card.id, true)).toBe(2_100);
     expect((await f.mock.getCard(card.id))!.available).toBe(100_000 - 2_100);
-    expect((await f.store.eventsSince(work.id, 0)).filter((event) => event.type === 'spend.voided').map((event) => event.payload))
+    expect((await f.store.eventsSince(work.id, 0)).filter((event) => event.type === 'spend.released').map((event) => event.payload))
       .toEqual([expect.objectContaining({ requestId: paid.requestId, reported: true })]);
-    // Voiding again changes nothing; "it went through" closes a report and releases nothing.
-    expect(await f.budget.voidPayment(paid.requestId!, 'user:owner', 'again')).toMatchObject({ status: 'voided' });
+    // Releasing again changes nothing; "it was charged" closes a report and releases nothing.
+    expect(await f.budget.release(paid.requestId!, { by: 'user:owner', reason: 'again' })).toMatchObject({ status: 'reversed' });
     expect((await f.mock.getCard(card.id))!.available).toBe(100_000 - 2_100);
+    expect((await f.store.eventsSince(work.id, 0)).filter((event) => event.type === 'spend.released')).toHaveLength(1);
     expect(await f.budget.keepReportedPayment(second.requestId!, 'user:owner')).toMatchObject({ status: 'granted' });
     expect(await f.store.paymentSpent(work.id)).toBe(2_100);
     expect(await f.budget.reportFailedPayment(third.requestId!, reporter, 'declined')).toMatchObject({ reported: true });
 
-    // Too late for the agent: its decider still voids it.
+    // Too late for the agent: whoever may release it still does.
     await (f.store as any).db.prepare('UPDATE payment_spend_requests SET createdAt=? WHERE id=?').run(Date.now() - FAILED_FILL_WINDOW_MS - 60_000, second.requestId);
     expect(await f.budget.keepReportedPayment(second.requestId!, 'user:owner')).toMatchObject({ status: 'denied' });
     expect(await f.budget.reportFailedPayment(second.requestId!, reporter, 'declined')).toMatchObject({ status: 'denied', reason: expect.stringMatching(/too late/) });
-    expect(await f.budget.voidPayment(second.requestId!, 'user:owner', 'bank statement shows no charge')).toMatchObject({ status: 'voided' });
-    expect(await f.store.getPaymentSpendRequest(second.requestId!)).toMatchObject({ reason: 'voided: bank statement shows no charge' });
-
-    // Nothing live to release: a denied request stays denied; a reason is needed without a report.
-    expect(await f.budget.voidPayment(third.requestId!, 'user:owner', '')).toMatchObject({ status: 'voided' });
-    const denied = await f.budget.request(ctx, { amount: 999_999, why: 'too much' });
-    if (denied.requestId) expect(await f.budget.voidPayment(denied.requestId, 'user:owner', 'x')).toMatchObject({ status: 'denied' });
-    const plain = await f.budget.request(ctx, { amount: 100, why: 'd', merchant: 'shop.example.com' });
-    expect(await f.budget.voidPayment(plain.requestId!, 'user:owner', ' ')).toMatchObject({ status: 'denied', reason: expect.stringMatching(/say what happened/) });
+    expect(await f.budget.release(second.requestId!, { by: 'user:owner', reason: 'bank statement shows no charge' })).toMatchObject({ status: 'reversed' });
+    // A reason is needed; and only a granted payment is released.
+    await expect(f.budget.release(third.requestId!, { by: 'user:owner', reason: ' ' })).rejects.toThrow(/Say why/);
+    const waiting = await f.budget.request(ctx, { amount: 50_000, why: 'too much', merchant: 'shop.example.com' });
+    await expect(f.budget.release(waiting.requestId!, { by: 'user:owner', reason: 'x' })).rejects.toThrow(/never granted/);
   });
 
-  it('voiding gives back only what the rail deducted: nothing for a payment still being authorized', async () => {
+  it('an agent’s report of a payment whose card it never filled releases it at once: nothing can have been charged', async () => {
+    const f = await fixture();
+    const card = await f.orgCard('Company');
+    const work = await f.task('jane', [card.id], 20_000);
+    const paid = await f.budget.request(f.ctx(work.id), { amount: 16_500, why: 'formation', merchant: 'shop.example.com' });
+    const released = await f.budget.reportFailedPayment(paid.requestId!, { taskId: work.id, by: `task-agent:${work.id}:do` }, 'abandoned the checkout');
+    expect(released).toMatchObject({ status: 'released', reason: expect.stringMatching(/never filled/) });
+    expect(await f.store.getPaymentSpendRequest(paid.requestId!)).toMatchObject({ status: 'reversed' });
+    expect(await f.store.paymentSpent(work.id)).toBe(0);
+    expect((await f.mock.getCard(card.id))!.available).toBe(100_000);
+  });
+
+  it('release gives back only what a granted payment took: never one still being authorized, never twice', async () => {
     const f = await fixture();
     const card = await f.orgCard('Company');
     const work = await f.task('jane', [card.id]);
     const inFlight = await f.store.createPaymentSpendRequest({ organizationId: f.org, projectId: f.project.id, taskId: work.id, cardId: card.id,
       amount: 7_000, currency: 'usd', merchant: 'shop.example.com', why: 'x', status: 'authorizing' });
-    expect(await f.budget.voidPayment(inFlight.id, 'user:owner', 'cancelled at checkout')).toMatchObject({ status: 'voided' });
+    await expect(f.budget.release(inFlight.id, { by: 'user:owner', reason: 'cancelled at checkout' })).rejects.toThrow(/never granted/);
     // The rail never took it, so nothing comes back: the card can't authorize past its real limit.
     expect((await f.mock.getCard(card.id))!.available).toBe(100_000);
-    expect((await f.store.auditRecentByActionPrefix('payment.voided')).map((entry: any) => (typeof entry.detail === 'string' ? JSON.parse(entry.detail) : entry.detail).restored))
-      .toEqual([0]);
+    // Two releases at once (two deciders' clicks): the second finds it released, inside its own transaction.
+    const paid = await f.budget.request(f.ctx(work.id), { amount: 500, why: 'y', merchant: 'shop.example.com' });
+    await Promise.all([f.budget.release(paid.requestId!, { by: 'user:owner', reason: 'a' }), f.budget.release(paid.requestId!, { by: 'user:owner', reason: 'b' })]);
+    expect((await f.mock.getCard(card.id))!.available).toBe(100_000);
+    expect((await f.store.auditRecentByActionPrefix('payment.released'))).toHaveLength(1);
   });
 
-  it('a charge the card’s issuer recorded is the issuer’s to refund, not tavya’s to void', async () => {
+  it('a charge its card’s issuer reports is the issuer’s to refund; a fill landing during the agent’s release keeps it', async () => {
     const f = await fixture();
     const card = await f.orgCard('Company');
     const work = await f.task('jane', [card.id]);
-    const paid = await f.budget.request(f.ctx(work.id), { amount: 500, why: 'x', merchant: 'shop.example.com' });
-    await f.store.updatePaymentSpendRequest(paid.requestId!, { status: 'settled' });
-    Object.defineProperty(f.mock, 'authorizationMode', { value: 'webhook' });
-    expect(await f.budget.voidPayment(paid.requestId!, 'user:owner', 'refund'))
-      .toMatchObject({ status: 'denied', reason: expect.stringMatching(/issuer/) });
-    // The issuer's notice landing while a void is on its way: judged inside the void's own transaction.
-    const reserved = await f.store.createPaymentSpendRequest({ organizationId: f.org, projectId: f.project.id, taskId: work.id, cardId: card.id,
-      amount: 600, currency: 'usd', merchant: 'shop.example.com', why: 'y', status: 'authorized' });
+    const ctx = f.ctx(work.id);
+    const paid = await f.budget.request(ctx, { amount: 500, why: 'x', merchant: 'shop.example.com' });
+    Object.defineProperty(f.mock, 'authorizationMode', { value: 'webhook', configurable: true });
+    await expect(f.budget.release(paid.requestId!, { by: 'user:owner', reason: 'refund' })).rejects.toThrow(/reports declines and refunds itself/);
+    expect(await f.budget.reportFailedPayment(paid.requestId!, { taskId: work.id, by: 'x' }, 'declined'))
+      .toMatchObject({ status: 'denied', reason: expect.stringMatching(/issuer reports declines/) });
+    Object.defineProperty(f.mock, 'authorizationMode', { value: 'immediate', configurable: true });
+    // The card typed into the checkout while the agent's own release is on its way: judged inside the release's transaction.
     const transaction = f.store.paymentTransaction.bind(f.store);
     let raced = false;
     (f.store as any).paymentTransaction = async (fn: () => unknown) => {
-      if (!raced) { raced = true; await f.store.updatePaymentSpendRequest(reserved.id, { status: 'consumed' }); }
+      if (!raced) { raced = true; await f.store.kvSet(`payment-fill:${paid.requestId}`, '1'); }
       return transaction(fn as any);
     };
-    expect(await f.budget.voidPayment(reserved.id, 'user:owner', 'no charge'))
-      .toMatchObject({ status: 'denied', reason: expect.stringMatching(/issuer recorded this charge/) });
-    expect((await f.store.getPaymentSpendRequest(reserved.id)).status).toBe('consumed');
+    await expect(f.budget.release(paid.requestId!, { by: `task-agent:${work.id}:do`, reason: 'abandoned', byRequester: true })).rejects.toThrow(/only the bank knows/);
+    expect((await f.store.getPaymentSpendRequest(paid.requestId!)).status).toBe('settled');
+    expect((await f.mock.getCard(card.id))!.available).toBe(100_000 - 500);
   });
 
   it('a sub-task spending under its parent’s card selection names that parent when a card is left out', async () => {

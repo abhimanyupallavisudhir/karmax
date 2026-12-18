@@ -775,18 +775,21 @@ export class WorldLifecycleManager {
 
   /**
    * A parked world its account had no room to wake (its disk's host, zone or
-   * location full) for WAKE_RELOCATE_AFTER_MS is hibernated: its park
+   * location full, or the account at its limit) is hibernated: its park
    * checkpoint is kept and its machine and disk freed, so its task restores it
    * where it can run now — on "Any", any provider with room; on a named
    * provider, a new machine there (wiki features/managed-compute § Queue).
    * Its agent is told what did not carry over, and its task tries again at
    * once (`retry`) rather than at its next scheduled try, minutes later.
    *
-   * A move costs what a new machine must fetch or rebuild: the Git-ignored
-   * files its park checkpoint lists and the project data it restores. Where
-   * that is at most CHEAP_MOVE_BYTES and another account has room now (Any
-   * only), the world moves at the first sweep after the refusal instead of
-   * waiting out the 15 minutes for room where its disk is.
+   * It moves at the first sweep after the refusal when another account fits
+   * it and has room now, whatever the move costs (owner, 2026-12-18: a
+   * refused wake moves at once — pramana #231 waited 15 minutes for Hetzner
+   * to free CPUs it never freed, with Google Cloud free all along). The cost
+   * is what a new machine fetches or rebuilds: its Git-ignored files and the
+   * project data it restores. Without room elsewhere it waits
+   * WAKE_RELOCATE_AFTER_MS for room where its disk is, then moves anyway, so
+   * it restores wherever room comes first.
    */
   async relocateStuckWakes(now = Date.now()): Promise<number> {
     let moved = 0;
@@ -796,9 +799,10 @@ export class WorldLifecycleManager {
       let since = 0; let generation = 0;
       try { ({ since, generation } = JSON.parse(raw) as { since: number; generation: number }); } catch { /* malformed: drop it */ }
       if (generation !== (candidate.handle.generation ?? 1)) { await this.store.kvDelete(wakeFullKey(candidate.handle.id)); continue; }
-      const cheap = now - since < WAKE_RELOCATE_AFTER_MS ? await this.cheapMove(candidate.handle) : undefined;
-      if (now - since < WAKE_RELOCATE_AFTER_MS && cheap === undefined) continue;
-      const reason = cheap === undefined ? 'no-room' : 'no-room-cheap-move';
+      const waited = now - since >= WAKE_RELOCATE_AFTER_MS;
+      const elsewhere = !waited && await this.checkpoints.roomElsewhere?.(candidate.handle as WorldHandle).catch(() => false);
+      if (!waited && !elsewhere) continue;
+      const reason = elsewhere ? 'room-elsewhere' : 'no-room';
       const done = await this.hibernate(candidate, { reason, onFailure: (error) =>
         this.recordLifecycle(candidate.handle, 'world.hibernate_failed', { error: error instanceof Error ? error.message : String(error), reason }),
       }).catch(() => false);
@@ -842,15 +846,6 @@ export class WorldLifecycleManager {
       if (done) moved++;
     }
     return moved;
-  }
-
-  /** The bytes a move of this parked world would fetch or rebuild, when that
-   * is at most CHEAP_MOVE_BYTES and its task can run elsewhere now; else
-   * undefined. */
-  private async cheapMove(handle: WorldHandleRef): Promise<number | undefined> {
-    const bytes = await this.movedBytes(handle);
-    if (bytes === undefined) return undefined;
-    return await this.checkpoints.roomElsewhere?.(handle as WorldHandle) ? bytes : undefined;
   }
 
   /** The bytes a move of this parked world would fetch or rebuild (its
@@ -1228,14 +1223,15 @@ export const COMPUTE_HIBERNATED_NOTICE = 'While this task waited, the organizati
   + 'track, and the same uncommitted changes. Git-ignored files (installed dependencies, build output, caches) and running processes '
   + 'did not carry over: reinstall or restart what you need.';
 
-/** Told to the agent whose parked computer could not wake where its disk was (relocateStuckWakes). */
-/** A stuck parked world whose move would fetch or rebuild at most this much
- * (its Git-ignored files and project data) moves at once (relocateStuckWakes). */
+/** A parked world whose move to a cheaper computer would fetch or rebuild at
+ * most this much (its Git-ignored files and project data) moves there
+ * (returnToCheaperComputers). A refused wake moves whatever it costs (relocateStuckWakes). */
 export const CHEAP_MOVE_BYTES = 1024 ** 3;
 
 /** How long a world stays parked before it moves to a cheaper computer (returnToCheaperComputers). */
 export const RETURN_AFTER_MS = 30 * 60_000;
 
+/** Told to the agent whose parked computer could not wake where its disk was (relocateStuckWakes). */
 export const STUCK_WAKE_NOTICE = 'This task\'s parked computer could not start again where its disk was (no room there), so it was restored from '
   + 'its last checkpoint on a new machine. You have the same files your repositories track, the same uncommitted changes and the same '
   + 'project data. Git-ignored files (installed dependencies, build output, caches) and running processes did not carry over: '

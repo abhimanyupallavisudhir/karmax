@@ -273,10 +273,11 @@ describe('what a person does about a task that cannot start', () => {
     expect((await notice({ kind: 'account', provider: 'openrouter', reason: 'quota' }))?.[2]).toBe('/org/settings?add=openrouter#account-add');
     // Planning is a moment away: nothing to do.
     expect(await notice({ kind: 'account', provider: 'claude', reason: 'planning' })).toBeNull();
-    // A wait for one of tavya's machines: one's own account starts it now.
-    expect((await notice({ kind: 'retry', summary: 'Waiting for a machine', until: Date.now() + 60_000,
-      detail: 'Every computer this task can use is full (tavya\'s E2B: All 20 of tavya\'s E2B computers are in use). Waiting for one to free up.' }))?.slice(1, 3))
-      .toEqual(['Use your own account', '/org/settings#settings-computers']);
+    // A wait for one of tavya's machines says why in its line, and offers no place to go:
+    // only a fix one click makes (a price), and there is none here (owner, 2026-12-18).
+    expect(await notice({ kind: 'retry', summary: 'Waiting for a machine', until: Date.now() + 60_000,
+      detail: 'Every computer this task can use is full (E2B (tavya\'s): All 20 of tavya\'s E2B computers are in use). Waiting for one to free up.' })).toBeNull();
+    expect(await ui.page.locator('#main .wait-notice').innerText()).toMatch(/^Waiting for a machine · E2B full, trying at /);
 
     const fixes = (text: string) => ui.run<any[]>(`setupFixes(${JSON.stringify(text)}, 'p', 't')`);
     // A task stopped by a subscription's limit, and the waits' own words.
@@ -315,9 +316,14 @@ describe('what a person does about a task that cannot start', () => {
     expect(await fixes('Free allows 1 organization user, but this organization has 2. Remove 1 member in Settings → People & authorization, or restore Team in Plan & billing, to start another agent run.'))
       .toEqual([{ label: 'Change plan', href: '/org/settings#settings-plan' }, { label: 'Members', href: '/org/settings#settings-people' }]);
     expect(await fixes('This Fly.io organization is on its free trial, which stops every machine after 5 minutes. Add a payment method at https://fly.io/dashboard/acme/billing.'))
-      .toEqual([{ label: 'Open fly.io', href: 'https://fly.io/dashboard/acme/billing', external: true }]);
+      .toEqual([{ label: 'Add a payment method', href: 'https://fly.io/dashboard/acme/billing', external: true }]);
     expect(await fixes('Custom network rules require Daytona Tier 3 or higher. Upgrade Daytona at https://app.daytona.io/dashboard, or choose Full internet for this task\'s Computer in Parameters.'))
-      .toEqual([{ label: 'Parameters', href: '/org/web/tasks/7/parameters' }, { label: 'Open daytona.io', href: 'https://app.daytona.io/dashboard', external: true }]);
+      .toEqual([{ label: 'Parameters', href: '/org/web/tasks/7/parameters' }, { label: 'Upgrade plan', href: 'https://app.daytona.io/dashboard', external: true }]);
+    // A provider's page the message gives without saying what to do there is no button (pramana#231: "Open hetzner.com").
+    expect(await fixes('Hetzner refused a server; see https://www.hetzner.com/cloud for details.')).toEqual([]);
+    expect(await fixes('Hetzner refused a 8-CPU, 16 GB server: the Hetzner account\'s limit on shared CPUs, counted across all its projects, is full; '
+      + 'this project\'s other servers use 12 (3 servers). tavya waits until enough are free; to start sooner, stop another task, or ask Hetzner to raise the limit '
+      + '(Hetzner Console → Limits: https://console.hetzner.com/limits).')).toEqual([{ label: 'Ask Hetzner to raise it', href: 'https://console.hetzner.com/limits', external: true }]);
     // An operator's places, for an operator only.
     expect(await fixes('Gemini is not offered on this installation: an operator turns it on in Installation → Managed compute')).toEqual([]);
     await ui.run(`S.installationAccess = true`);
