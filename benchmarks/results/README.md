@@ -253,19 +253,6 @@ bookmarks and the activity log.
 grants read 0.28 ms (0.10 ms); a stranger refused 1.6 ms (0.34 ms); a Shared with me page 0.57–0.62 ms (0.22 ms), every
 read an index scan; a rename through Files in a project with ≈500 live grants 53 ms (77 ms). Wiki `features/project-files` § Sharing.
 
-## Sharing review: a share's creator checked, Latest links following their file (file-share-creators-*, file-link-follow-*)
-
-`benchmarks/file-share-creators.ts` (task #1556, the CEO's review of #1368, item 4a): what judging a share by its creator's
-access now adds to every serve, with 40,000 grants of 20,000 people over 2,000 organizations, on PostgreSQL and SQLite
-([file-share-creators-2026-12-17.json](file-share-creators-2026-12-17.json), medians of 500 runs): the creator's read 0.72 ms
-on PostgreSQL (0.19 ms SQLite); a public link served 1.29 → 1.90 ms (0.21 → 0.43 ms); a share-holder's share roots 1.13 →
-1.89 ms (0.19 → 0.39 ms). `benchmarks/file-link-follow.ts` (item 4b): `followLink` per serve over 3,010,000 `file_activity`
-rows (1.6 M of them one project's data, as pramana's; 5,000 renames, 5,000 deletes)
-([file-link-follow-2026-12-17.json](file-link-follow-2026-12-17.json)): nothing new since the link's cursor 1.04 ms p50 /
-1.37 ms p95 on PostgreSQL (0.20 / 0.34 ms SQLite), the first serve after an edit, a rename or a delete 1.6 / 2.3 ms
-(0.27 / 0.43 ms), each lookup an index scan (`idx_file_activity_file`, the partial `idx_file_activity_from`); the backfill of
-old moves' hashes 8.3 s on PostgreSQL (6.4 s SQLite). Wiki `features/project-files` § Sharing.
-
 ## Upload links: rate limits and resumable uploads (link-uploads-*)
 
 `benchmarks/link-uploads.ts` (task #1447, Files C3b: upload-only links take resumable uploads): `file_link_uploads` holding
