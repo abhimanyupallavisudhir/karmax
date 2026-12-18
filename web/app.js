@@ -36099,8 +36099,8 @@ async function hydratePersonalRelay(card) {
       <span class="setting-actions"><button class="btn sm primary" type="button" data-relay-allow>Allow</button><button class="btn sm" type="button" data-relay-allow="always" title="${esc(`${q.requester || 'Their'} tasks use it from now on, without asking`)}">Always</button><button class="btn sm ghost" type="button" data-relay-deny>Decline</button></span></div>`).join('')}
     ${view.log?.length ? `<details class="relay-log"><summary>Log · ${view.log.length} ${view.log.length === 1 ? 'site' : 'sites'}</summary>
       <table class="relay-log-table"><thead><tr><th>Site</th><th>Task</th><th>Data</th><th>Last</th></tr></thead><tbody>${relayLogRows(view.log)}</tbody></table></details>` : ''}
-    ${view.history?.length ? `<details class="relay-log"><summary>History</summary>
-      <table class="relay-log-table"><thead><tr><th>When</th><th>Computer</th><th>What</th></tr></thead><tbody>${relayHistoryRows(view.history)}</tbody></table></details>` : ''}`;
+    ${view.history?.length ? `<details class="relay-history"><summary>History</summary>
+      <table class="relay-history-table"><thead><tr><th>When</th><th>Computer</th><th>What</th></tr></thead><tbody>${relayHistoryRows(view.history)}</tbody></table></details>` : ''}`;
   const refresh = () => hydratePersonalRelay(card);
   const save = async (sharing, control) => {
     if (control) control.disabled = true;
