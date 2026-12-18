@@ -617,6 +617,9 @@ async function main() {
   // dogfooding boot's sweep SIGKILLed prod's in-flight agents, including the
   // very agent that booted it).
   const { reapOrphans } = await import('./agent/custody.js');
+  const { probeForeignAnchors } = await import('./util/process-liveness.js');
+  // Another container's records are judged by its anchors: probe them first.
+  await probeForeignAnchors();
   const orphans = reapOrphans();
   if (orphans.reaped) console.log(`  • Reaped ${orphans.reaped} orphaned agent process tree(s) from a prior run`);
   if (orphans.skipped) console.log(`  • Left ${orphans.skipped} agent(s) owned by another live ${BRAND} instance untouched`);
@@ -634,10 +637,10 @@ async function main() {
   // A concurrently running dogfooding instance can die after this app has
   // already booted. Sweep periodically so its detached agent/tool descendants
   // do not wait until the next host restart to be reaped.
-  const orphanSweep = setInterval(() => {
+  const orphanSweep = setInterval(() => void probeForeignAnchors().then(() => {
     const swept = reapOrphans();
     if (swept.reaped) console.log(`  • Reaped ${swept.reaped} newly orphaned agent process tree(s)`);
-  }, 10_000);
+  }), 10_000);
   orphanSweep.unref();
 
   // Retention: expired scoped tokens and aged-out GitHub webhook delivery ids grow

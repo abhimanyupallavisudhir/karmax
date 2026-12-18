@@ -126,18 +126,22 @@ export function registerAgent(rec: AgentRecord): void {
   try {
     fs.mkdirSync(agentsDir(), { recursive: true });
     const pidStart = rec.pidStart ?? processStart(rec.pid);
-    const ownerStart = rec.ownerStart ?? processStart(rec.owner);
-    // The agent is this process's child, so it shares this process's namespace.
-    const ownerNs = rec.ownerNs ?? (rec.owner === process.pid ? thisProcessOwner().ownerNs : undefined);
-    fs.writeFileSync(
-      fileFor(rec.pid),
-      JSON.stringify({
-        ...rec,
-        ...(pidStart ? { pidStart } : {}),
-        ...(ownerStart ? { ownerStart } : {}),
-        ...(ownerNs ? { ownerNs } : {}),
-      }),
-    );
+    // The agent is this process's child, so it shares this process's namespace,
+    // which names the record: only once this process holds its anchor
+    // (thisProcessOwner throws otherwise, and the turn never started).
+    const own = rec.owner === process.pid ? thisProcessOwner() : undefined;
+    const ownerStart = rec.ownerStart ?? own?.ownerStart ?? processStart(rec.owner);
+    const ownerNs = rec.ownerNs ?? own?.ownerNs;
+    const file = fileFor(rec.pid);
+    // Whole or not at all: a reaper in another container never reads half a record.
+    const tmp = path.join(agentsDir(), `.${path.basename(file)}.${crypto.randomUUID()}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify({
+      ...rec,
+      ...(pidStart ? { pidStart } : {}),
+      ...(ownerStart ? { ownerStart } : {}),
+      ...(ownerNs ? { ownerNs } : {}),
+    }));
+    fs.renameSync(tmp, file);
   } catch {
     /* custody is best-effort; never fail a turn over a pidfile */
   }
@@ -397,6 +401,7 @@ export function reapOrphans(): { reaped: number; cleared: number; skipped: numbe
   } catch {
     return { reaped: 0, cleared: 0, skipped: 0 }; // no dir yet → nothing to reap
   }
+  const ns = pidNamespace();
   for (const name of entries) {
     if (!name.endsWith('.json')) continue;
     const file = path.join(agentsDir(), name);
@@ -406,15 +411,29 @@ export function reapOrphans(): { reaped: number; cleared: number; skipped: numbe
     } catch {
       /* corrupt/partial pidfile — just clear it below */
     }
+    // The name says whose it is: `<pid>@<namespace>.json`. Another namespace's
+    // record is judged by that namespace's anchor, whatever its content says,
+    // and never signalled from here: its pids name nothing in this one.
+    const namedNs = parseRecordName(name)?.ns;
+    if (namedNs && namedNs !== ns) {
+      // Unreadable: never ours to judge (records are written whole, so this is
+      // not a write in progress; it is left for its own namespace).
+      if (!rec) { skipped++; continue; }
+      if (processOwnerAlive({ owner: rec.owner, ...(rec.ownerStart ? { ownerStart: rec.ownerStart } : {}), ownerNs: namedNs })) {
+        skipped++;
+        continue;
+      }
+      // Its owner is gone, and its processes with it (its container ended): only the record is left.
+      try { fs.rmSync(file, { force: true }); cleared++; } catch { /* ignore */ }
+      continue;
+    }
     if (rec && ownerAlive(rec)) {
       // Not an orphan: the instance that spawned it is still running its turn.
       skipped++;
       continue;
     }
-    const namedNs = parseRecordName(name)?.ns;
-    if ((rec && foreignOwner(rec)) || (namedNs && namedNs !== pidNamespace())) {
-      // Another namespace's owner is gone, and its processes with it (its
-      // container ended): only the record is left. Its pids name nothing here.
+    if (rec && foreignOwner(rec)) {
+      // A name without the namespace its content names: never signalled from here either.
       try { fs.rmSync(file, { force: true }); cleared++; } catch { /* ignore */ }
       continue;
     }
