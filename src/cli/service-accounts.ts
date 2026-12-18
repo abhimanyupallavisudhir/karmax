@@ -1,5 +1,5 @@
 /**
- * The installed relay service's own sign-ins (wiki planned/cli-multi-account
+ * The installed relay service's own sign-ins (wiki features/cli-multi-account
  * § Relay): one per account it serves, in its own directory (a file only its
  * owner reads, never the keychain, which is locked while nobody is logged in),
  * each revocable on its own. They are minted without a browser by OAuth token
@@ -10,7 +10,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import process from 'node:process';
 import { CLI_CLIENT_ID, tokenCredential } from './api.js';
 import { configDir, Credentials, type AccountUser, type StoredCredential } from './config.js';
 import { CLI_USER_AGENT } from '../domain/cli-version.js';

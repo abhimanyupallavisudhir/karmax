@@ -11,7 +11,7 @@ interface DeviceCode { device_code: string; user_code: string; verification_uri:
 
 /**
  * Sign in with the device flow (RFC 8628): works over SSH and without a browser
- * here. Each sign-in ADDS an account (wiki planned/cli-multi-account): the
+ * here. Each sign-in ADDS an account (wiki features/cli-multi-account): the
  * browser that confirms decides which, and its page says who it is and offers
  * another account. The account becomes active. `account` re-signs-in an account
  * this computer knows (its sign-in ended): the server refuses another one.
@@ -176,7 +176,7 @@ export async function accounts(out: Output, flags: { names?: boolean; server?: s
   }));
   const rows: string[][] = [];
   const json: unknown[] = [];
-  for (const server of [...new Set(all.map((account) => account.server))]) {
+  for (const server of new Set(all.map((account) => account.server))) {
     const here = all.filter((account) => account.server === server);
     rows.push([server, '', '', '']);
     for (const account of here) {

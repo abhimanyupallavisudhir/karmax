@@ -33,7 +33,7 @@ interface State {
   secretFiles: Record<string, string>;
   /** Git reaches GitHub through `tavya git-credential` (clone --git-via-tavya). */
   gitViaTavya?: boolean;
-  /** The account (user id) it was cloned as: its commands act as that account (wiki planned/cli-multi-account). */
+  /** The account (user id) it was cloned as: its commands act as that account (wiki features/cli-multi-account). */
   account?: string;
   /** Where a repository is checked out, relative to the root, when not at its
    * world folder (`import` adopts folders as they are; `.` = the root itself). */

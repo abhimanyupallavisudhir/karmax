@@ -57,7 +57,7 @@ export { serviceConfigDir };
  * without it the service follows the person's `tavya login` and `logout`.
  */
 export async function install(server: string, out: Output, flags: Record<string, any>, store = new Credentials(), host: ServiceHost = realServiceHost(),
-  mint: (accounts: Account[], dir: string) => Promise<Account[]> = (accounts, dir) => mintServiceSignIns(server, store, accounts, dir, out, flags),
+  mint: (accounts: Account[], dir: string) => Promise<Account[]> = (accounts, dir) => mintServiceSignIns(server, store, accounts, dir),
   script = process.argv[1] ? fs.realpathSync(process.argv[1]) : ''): Promise<number> {
   if (!script) throw new CliError('cannot tell where this tavya is installed', EXIT.failed);
   if (!servicePaths(host.platform, host)) throw new CliError('`tavya relay --install` runs on Linux (systemd) and macOS (launchd). On Windows, run `tavya relay` from Task Scheduler at logon.', EXIT.failed);
@@ -88,15 +88,11 @@ export async function install(server: string, out: Output, flags: Record<string,
   }
 }
 
-/** The service's own sign-in for each account: by token exchange; a server too old for that signs one account in with the browser, as before. */
-async function mintServiceSignIns(server: string, store: Credentials, accounts: Account[], dir: string, out: Output, flags: Record<string, any>): Promise<Account[]> {
+/** The service's own sign-in for each account, by token exchange: never a browser sign-in (a server too old for it is said so). */
+async function mintServiceSignIns(server: string, store: Credentials, accounts: Account[], dir: string): Promise<Account[]> {
   const service = serviceCredentials(dir);
-  if (!(await exchangeSupported(server))) {
-    const active = accounts.find((account) => account.active) ?? accounts[0]!;
-    process.stderr.write(`${server} cannot give the service sign-ins of its own without a browser (it needs a newer tavya); sign it in for ${accountName(active, accounts)}:\n`);
-    return [await login(server, quiet(out), { name: `relay service on ${os.hostname()}`, browser: flags.browser !== false, credentials: service,
-      account: active.id })];
-  }
+  if (!(await exchangeSupported(server)))
+    throw new CliError(`${server} cannot give the relay service sign-ins of its own (it needs a newer tavya). Until it is updated, run \`tavya relay\` in a terminal.`, EXIT.failed);
   const served: Account[] = [];
   for (const account of accounts) {
     const known = service.get(server, account.id);

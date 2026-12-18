@@ -33,7 +33,7 @@ export const BROWSER_CLIENT_ID = 'tavya-browser';
 /** The first-party apps whose code buys a console session, never bearer tokens. */
 export const APP_CLIENT_IDS: readonly string[] = [APP_CLIENT_ID, DESKTOP_CLIENT_ID];
 export const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
-/** RFC 8693: the CLI trades a person's own CLI sign-in for an independent one its relay service keeps (wiki planned/cli-multi-account). */
+/** RFC 8693: the CLI trades a person's own CLI sign-in for an independent one its relay service keeps (wiki features/cli-multi-account). */
 export const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
 export const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
 /** Service sign-ins one person may mint an hour. */
@@ -420,7 +420,7 @@ export class OAuthServer {
   /**
    * RFC 8693 token exchange, for one purpose only: `tavya relay --install`
    * gives the relay service its own sign-in per account without a browser
-   * (wiki planned/cli-multi-account § Relay). The subject must be the access
+   * (wiki features/cli-multi-account § Relay). The subject must be the access
    * token of a person's own CLI device sign-in: never a task's or agent's
    * token, a personal API token, a Files-only or another app's grant, or a
    * sign-in that was itself exchanged (no chains). The new sign-in has exactly

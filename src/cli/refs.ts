@@ -7,7 +7,7 @@ export interface Organization { id: string; name: string; slug?: string; previou
 export interface Target { project: Project; organization?: Organization; taskId?: string; taskNumber?: number;
   /** Set when the task is one attempt of several, as `?attempt=` in its address says. */
   taskAttempt?: number; server?: string;
-  /** The person (user id) the task acts for, when the server says (wiki planned/cli-multi-account). */
+  /** The person (user id) the task acts for, when the server says (wiki features/cli-multi-account). */
   actsFor?: string }
 
 /** The same slug the console puts in URLs (web/app.js `slugify`). */
@@ -52,7 +52,7 @@ export function parseRef(ref: string): ParsedRef {
 /**
  * What a reference names, and — when the person has several accounts on the
  * server and named none — which account it is resolved as (wiki
- * planned/cli-multi-account § Picking the account). Only reads are made
+ * features/cli-multi-account § Picking the account). Only reads are made
  * here, before the command does anything, so a command never runs, or runs
  * again, as an account the person did not mean:
  * - the task's own person, when that is a signed-in account;
@@ -164,11 +164,12 @@ async function pickAccount(api: Api, ref: string, fallbackProjectId?: string): P
 
 /** A refusal (403 and the like) as the account that got it, and how to use another. */
 function named(error: unknown, account: Account, candidates: Account[], everyone: Account[]): unknown {
-  if (!(error instanceof CliError)) return error;
+  // The API names the account in its own refusals already.
+  if (!(error instanceof CliError) || error instanceof HttpError) return error;
   const others = candidates.filter((other) => other.id !== account.id);
   if (!others.length) return error;
   const message = `${error.message.replace(/[.;]+$/, '')} (as ${accountName(account, everyone)}; another account: ${others.map((other) => `--account ${selectorFor(other, everyone)}`).join(' or ')})`;
-  return error instanceof HttpError ? new HttpError(error.status, message, error.body) : new CliError(message, error.code);
+  return new CliError(message, error.code);
 }
 
 async function resolveOnce(api: Api, ref: string, fallbackProjectId?: string): Promise<Target> {

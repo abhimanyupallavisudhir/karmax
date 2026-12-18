@@ -187,7 +187,7 @@ export class OAuthRoutes {
           name: params.get('name') ?? undefined, scope: params.get('scope') ?? undefined,
           resource: this.resource(params, issuer), loginHint: params.get('login_hint') ?? undefined }, `${issuer}/device`), NO_STORE);
       } else if (p === '/oauth/token' && params.get('grant_type') === TOKEN_EXCHANGE_GRANT) {
-        // A relay service's own sign-in (wiki planned/cli-multi-account): audited as the person's.
+        // A relay service's own sign-in (wiki features/cli-multi-account): audited as the person's.
         const client = await this.deps.oauth.client(params.get('client_id') ?? undefined);
         if (!client) throw new OAuthError('invalid_client', 'Unknown or missing client_id', 401, false);
         const { response, grant, parent } = await this.deps.oauth.exchange(params, client);

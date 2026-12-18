@@ -303,7 +303,9 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
         if (!args[0]) throw new CliError('usage: tavya attach <task-id> --ticket <ticket>', EXIT.usage);
         return attach(server, args[0], { ticket: flags.ticket });
       }
-      const taskId = (await resolveTask(client, args[0], workspace)).taskId;
+      // A task id needs no lookup, unless which of several accounts can see it must be found first.
+      const direct = args[0] && /^task[_-]/.test(args[0]) && !(client.switchable && credentials.signedIn(server).length > 1);
+      const taskId = direct ? args[0]! : (await resolveTask(client, args[0], workspace)).taskId;
       return attach(server, taskId, { token: await client.token() });
     }
     case 'fork': {

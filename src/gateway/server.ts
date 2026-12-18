@@ -8562,7 +8562,7 @@ export class Gateway {
         if (attempt !== null && !/^[1-9]\d{0,8}$/.test(attempt)) return this.json(res, 400, { error: 'attempt must be a positive number' });
         const rec = await store.taskPointerByNumAsync(byNumMatch[1]!, Number(byNumMatch[2]!), attempt === null ? undefined : Number(attempt));
         if (!rec) return this.json(res, 404, { error: 'no such task' });
-        // `actsFor`: whose account the task acts for (the CLI picks that signed-in account, wiki planned/cli-multi-account).
+        // `actsFor`: whose account the task acts for (the CLI picks that signed-in account, wiki features/cli-multi-account).
         return this.json(res, 200, { ...rec, ...(await this.actsFor(rec.id)) });
       }
       // A task's readable address, from its id.

@@ -32,7 +32,7 @@ export function resolveServer(flag?: string, credentials = new Credentials()): s
 export type Announce = (account: Account, why?: string) => void;
 
 /**
- * The API as one account (wiki planned/cli-multi-account). A token from the
+ * The API as one account (wiki features/cli-multi-account). A token from the
  * environment (`TAVYA_TOKEN`, `KARMAX_TOKEN`) is that token's account and
  * nothing else. Otherwise the account is the one asked for, else the server's
  * active one; `switchTo` may change it only before anything was written (the
@@ -181,14 +181,30 @@ export class Api {
       return this.request(method, path, body, { ...options, retried: true });
     }
     if (options.raw) {
-      if (!response.ok) throw await httpError(response);
+      if (!response.ok) throw this.named(await httpError(response));
       return response as T;
     }
     const text = await response.text();
     let parsed: unknown = undefined;
     try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
-    if (!response.ok) throw errorFrom(response.status, parsed, response.headers);
+    if (!response.ok) throw this.named(errorFrom(response.status, parsed, response.headers));
     return parsed as T;
+  }
+
+  /**
+   * A refusal says which account was refused when several are signed in here,
+   * and how to act as another: it is never tried again as another account by
+   * itself (an account sees the thing but may not do this; another might, and
+   * that is the person's call).
+   */
+  private named(error: HttpError): HttpError {
+    const account = this.account;
+    if (error.status !== 403 || !account) return error;
+    const all = this.credentials.accounts(this.server);
+    const others = all.filter((other) => other.id !== account.id && !other.signedOut);
+    if (!others.length) return error;
+    return new HttpError(error.status, `${error.message.replace(/[.;]+$/, '')} (as ${accountName(account, all)}; another account: ${others
+      .map((other) => `--account ${selectorFor(other, all)}`).join(' or ')})`, error.body);
   }
 
   async fetch(method: string, path: string, body?: unknown): Promise<Response> {

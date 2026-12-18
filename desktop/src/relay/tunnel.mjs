@@ -429,7 +429,7 @@ export function normalizeCaps(raw = {}) {
 
 /**
  * What a computer allows across every account it relays for (wiki
- * planned/cli-multi-account § Relay): one connection cap, one rate and one
+ * features/cli-multi-account § Relay): one connection cap, one rate and one
  * daily data limit, because the accounts share the uplink and the IP's
  * reputation. A relay made without one has its own.
  * @param {Partial<typeof DEFAULT_CAPS>} [rawCaps] @param {() => number} [now]

@@ -129,7 +129,7 @@ async function holding<T>(lock: string, fn: () => Promise<T> | T): Promise<T> {
 }
 
 /**
- * Sign-ins: several accounts per server (wiki planned/cli-multi-account), in
+ * Sign-ins: several accounts per server (wiki features/cli-multi-account), in
  * `accounts.json`, tokens in the OS keychain under server + user id where one
  * is usable (macOS Keychain, libsecret's `secret-tool`), else in that file,
  * which only its owner can read. `TAVYA_NO_KEYCHAIN=1` forces the file.
@@ -409,7 +409,7 @@ export class Credentials {
       const entry = legacy.hosts?.[server];
       if (!entry) return;
       // Who it was stays, so an older CLI still shows it; its token does not.
-      legacy.hosts[server] = { ...(entry.user ? { user: entry.user } : {}) };
+      legacy.hosts[server] = entry.user ? { user: entry.user } : {};
       const temporary = `${this.legacyFile}.${process.pid}.tmp`;
       fs.writeFileSync(temporary, `${JSON.stringify(legacy, null, 2)}\n`, { mode: 0o600 });
       fs.renameSync(temporary, this.legacyFile);
