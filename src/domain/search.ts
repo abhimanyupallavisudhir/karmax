@@ -722,9 +722,19 @@ export interface EvalResult {
    *  new to them (wiki features/task-status § Unseen), for tasks with any. */
   statusUnseen?: Record<string, number>;
   /** For the signed-in person: task id → the open Needs-you steps of its Status
-   *  card that wait on them (For me lists each one, ticked in place). */
-  statusSteps?: Record<string, Array<{ id: string; title: string }>>;
+   *  card that wait on them (For me lists each one, ticked in place). A step
+   *  that ticks itself (turning on their computer's browsing relay) has no Done:
+   *  its `how` instead, and `ignore`, the call that puts it aside. */
+  statusSteps?: Record<string, StatusStep[]>;
   total: number;
+}
+
+/** A Needs-you step as a For me row lists it (SearchResult.statusSteps). */
+export interface StatusStep {
+  id: string;
+  title: string;
+  how?: string;
+  ignore?: { method: 'POST'; path: string; body: Record<string, unknown> };
 }
 
 const DEFAULT_SORT: SortClause[] = [{ field: 'updated', dir: 'desc' }];

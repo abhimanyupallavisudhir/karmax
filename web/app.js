@@ -10539,10 +10539,15 @@ function rowAskHtml(t) { return rowAskDecisionsHtml(t) + rowStatusSteps(t); }
 function rowStatusSteps(t) {
   const steps = S.searchResult?.statusSteps?.[t.id] || [];
   if (!steps.length) return '';
+  // A step that ticks itself (turning on your computer's browsing relay, pramana#292): its how on hover, and only Ignore.
   return `<div class="row-ask row-steps" data-row-steps="${esc(t.id)}">${steps.map((step) => `<div class="row-decision" data-row-step="${esc(step.id)}">
-      <span class="row-ask-q" title="A step for you on its Status card">${esc(step.title)}</span>
-      <span class="row-ask-actions"><button type="button" class="btn sm" data-row-step-done title="Tick it off: the agent hears">Done</button></span></div>`).join('')}</div>`;
+      <span class="row-ask-q" title="${esc(step.how ? plainStepHow(step.how) : 'A step for you on its Status card')}">${esc(step.title)}</span>
+      <span class="row-ask-actions">${step.ignore
+        ? '<button type="button" class="btn sm" data-row-step-ignore title="Put it aside: the agent carries on without it">Ignore</button>'
+        : '<button type="button" class="btn sm" data-row-step-done title="Tick it off: the agent hears">Done</button>'}</span></div>`).join('')}</div>`;
 }
+/** A step's how as a tooltip: its words, without markdown. */
+function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/\s+/g, ' ').trim(); }
 function rowAskDecisionsHtml(t) {
   const kind = rowOwnAsk(t);
   if (kind === 'escalated') {
@@ -10740,17 +10745,22 @@ function wireRowAsks(root = $('#main')) {
       } finally { finishActionFeedback(feedback, ok); }
     }));
   });
-  // A Needs-you step ticked from the list: the same tick as on the task's card.
+  // A Needs-you step ticked from the list: the same tick as on the task's card;
+  // one that ticks itself is put aside with its own call (its Ignore on the card).
   root.querySelectorAll('[data-row-steps]:not([data-wired])').forEach((box) => {
     box.dataset.wired = '1';
-    box.querySelectorAll('[data-row-step-done]').forEach((button) => button.addEventListener('click', async () => {
+    box.querySelectorAll('[data-row-step-done], [data-row-step-ignore]').forEach((button) => button.addEventListener('click', async () => {
       const step = button.closest('[data-row-step]');
       const taskId = box.dataset.rowSteps;
+      const ignoring = button.hasAttribute('data-row-step-ignore');
+      const ignore = ignoring ? (S.searchResult?.statusSteps?.[taskId] || []).find((candidate) => candidate.id === step.dataset.rowStep)?.ignore : undefined;
+      if (ignoring && !ignore?.path) return;
       button.disabled = true;
       const feedback = beginActionFeedback(button);
       let ok = false;
       try {
-        await api(`/api/tasks/${encodeURIComponent(taskId)}/status/${encodeURIComponent(step.dataset.rowStep)}`, { method: 'PATCH', body: JSON.stringify({ done: true }) });
+        if (ignore) await api(ignore.path, { method: ignore.method || 'POST', body: JSON.stringify(ignore.body ?? {}) });
+        else await api(`/api/tasks/${encodeURIComponent(taskId)}/status/${encodeURIComponent(step.dataset.rowStep)}`, { method: 'PATCH', body: JSON.stringify({ done: true }) });
         ok = true;
         const steps = S.searchResult?.statusSteps?.[taskId];
         if (steps) S.searchResult.statusSteps[taskId] = steps.filter((candidate) => candidate.id !== step.dataset.rowStep);

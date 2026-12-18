@@ -306,6 +306,13 @@ const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.appr
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
   'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
   'spend.approval-resolved', 'relay.approval-resolved', 'environment.approval-resolved'];
+/** A relay request to turn a person's computer on (`want: online`, wiki
+ * features/browsing-relay § Asking for it): a step they take, which ticks itself
+ * when the relay comes online. Raised as `relay.approval-requested`, it is no
+ * approval (nobody can grant it), so it lists as `needs-you` of its own, beside
+ * any approval rather than in its place (pramana#292). As SQL, over events `e`. */
+const TURN_ON_ASK = "(e.type='relay.approval-requested' AND json_extract(e.payload, '$.want')='online')";
+const isTurnOnAsk = (ev: { type: string; payload: Record<string, unknown> }) => ev.type === 'relay.approval-requested' && ev.payload.want === 'online';
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
   'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed', 'environment.approval-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
@@ -6645,9 +6652,9 @@ export class Store {
   async inboxAsks(items: readonly InboxItem[]): Promise<Map<string, string>> {
     const out = new Map<string, string>();
     for (const item of items) {
-      if (item.subject || !['approval-requested', 'escalated', 'mentioned'].includes(item.kind)) continue;
+      if (item.subject || !['approval-requested', 'needs-you', 'escalated', 'mentioned'].includes(item.kind)) continue;
       const event = (await this.eventBySeq(item.taskId, item.eventSeq));
-      if (item.kind === 'approval-requested') {
+      if (item.kind === 'approval-requested' || item.kind === 'needs-you') {
         // Plain, as every ask a device shows: a card's question is markdown ("Let agents use **google.com**…").
         const ask = event?.payload?.ask;
         const line = typeof ask === 'string' ? askFirstLine(scrubSecrets(ask)) : '';
@@ -7417,11 +7424,31 @@ export class Store {
    * is raised again, so an earlier Ignore no longer silences it. */
   private async hasPendingApprovals(taskId: string): Promise<boolean> {
     return Boolean((await this.db.prepare(`SELECT 1 FROM events e
-      WHERE e.taskId=? AND e.type IN (${APPROVAL_ASKS})
+      WHERE e.taskId=? AND e.type IN (${APPROVAL_ASKS}) AND NOT ${TURN_ON_ASK}
         AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId
           AND r.type IN (${APPROVAL_SILENCERS}) AND r.seq > e.seq
           AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
       LIMIT 1`).get(taskId)));
+  }
+
+  /** The people a task still asks to turn their computer's relay on: its turn-on asks neither ticked nor put aside. */
+  private async openTurnOnOwners(taskId: string): Promise<Array<{ userId: string; seq: number }>> {
+    const rows = (await this.db.prepare(`SELECT json_extract(e.payload, '$.ownerUserId') userId, MAX(e.seq) seq FROM events e
+      WHERE e.taskId=? AND ${TURN_ON_ASK}
+        AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId
+          AND r.type IN (${APPROVAL_SILENCERS}) AND r.seq > e.seq
+          AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
+      GROUP BY json_extract(e.payload, '$.ownerUserId')`).all(taskId)) as Array<{ userId?: unknown; seq?: unknown }>;
+    return rows.filter((row) => typeof row.userId === 'string' && row.userId).map((row) => ({ userId: String(row.userId), seq: Number(row.seq) }));
+  }
+
+  /** Drop the turn-on steps of a task whose relay asks are ticked or put aside (pramana#292). */
+  private async dischargeTurnOnSteps(taskId: string): Promise<number> {
+    const open = new Set((await this.openTurnOnOwners(taskId)).map((row) => row.userId));
+    const rows = (await this.db.prepare("SELECT id, userId FROM inbox WHERE taskId=? AND kind='needs-you' AND subject IS NULL").all(taskId)) as Array<{ id: string; userId: string }>;
+    let dropped = 0;
+    for (const row of rows) if (!open.has(String(row.userId))) dropped += (await this.deleteInbox('id=?', [String(row.id)]));
+    return dropped;
   }
 
   /**
@@ -7558,6 +7585,7 @@ export class Store {
 
     // ── Discharge: drop what the task no longer needs from anybody ───────────
     if (APPROVAL_DECISION_TYPES.includes(ev.type) || APPROVAL_DISMISSAL_TYPES.includes(ev.type)) {
+      if (ev.type.startsWith('relay.')) (await this.dischargeTurnOnSteps(task.id));
       if (!(await this.hasPendingApprovals(task.id))) {
         (await this.deleteInbox("taskId=? AND kind='approval-requested'", [task.id]));
         // Ignoring a request silences the request, not the task: if the task is
@@ -7654,7 +7682,8 @@ export class Store {
     } else if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested') {
       // A payment on a person's card, or browsing through a person's computer,
       // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).
-      kind = 'approval-requested'; actionable = true;
+      // Turning that computer on is their step, not an approval (TURN_ON_ASK).
+      kind = isTurnOnAsk(ev) ? 'needs-you' : 'approval-requested'; actionable = true;
       users = Array.isArray(ev.payload.audience) ? (await this.humanAudience(task.id, ev.payload.audience.map(String))) : [];
     } else if (ev.type === 'permission.approval-requested' || ev.type === 'authorization.approval-requested'
       || ev.type === 'repository-access.approval-requested' || ev.type === 'mcp.elicitation-requested') {
@@ -7710,7 +7739,7 @@ export class Store {
       : ev.payload.urgency === undefined ? undefined : normalizeUrgency(ev.payload.urgency);
     // Which ask a ring is about (ringTime): its words, or the key its asker gave (a reworded copy keeps the one it replaces).
     // A request (a card, an app, a payment…) is its own ask: a second card on a task rings a minute after the first, not five.
-    const request = kind === 'approval-requested' && typeof ev.payload.requestId === 'string' && ev.payload.requestId ? ev.payload.requestId : undefined;
+    const request = (kind === 'approval-requested' || kind === 'needs-you') && typeof ev.payload.requestId === 'string' && ev.payload.requestId ? ev.payload.requestId : undefined;
     const ringAsk = ev.type === 'task.escalated' ? (typeof ev.payload.ask === 'string' && ev.payload.ask ? ev.payload.ask : askRingKey(ev.payload.detail))
       : ev.type === 'task.mentioned' ? askRingKey(ev.payload.text)
       : request ? `request:${request}`
@@ -7766,7 +7795,11 @@ export class Store {
         }
         // An ask supersedes a reply that asked nothing.
         if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned' AND actionable=0", [userId, task.id]));
-      } else if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND (actionable=1 OR kind='mentioned')", [userId, task.id]));
+      } else if (actionable && kind !== 'needs-you') {
+        // A step the person takes stands beside what else the task asks of them,
+        // neither replacing nor replaced: approving the rest must not hide it (pramana#292).
+        (await this.deleteInbox("userId=? AND taskId=? AND (actionable=1 OR kind='mentioned') AND kind<>'needs-you'", [userId, task.id]));
+      }
       const item: InboxItem = { id: newId('inbox'), organizationId: project.organizationId, userId, eventSeq,
         taskId: task.id, kind, urgency: requested ?? DEFAULT_URGENCY[kind], unread: true, actionable, createdAt: ev.ts };
       const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
@@ -7811,16 +7844,45 @@ export class Store {
     for (const row of unheld) if (!accountWaitNeedsPerson({ kind: row.waiting, detail: row.detail, earliestResetAt: row.resetAt })
       && !(await this.personAsksOpen(String(row.taskId))))
       dropped += (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [String(row.taskId)]));
+    (await this.moveTurnOnAsksToSteps());
     if ((await this.db.prepare("SELECT 1 FROM inbox WHERE kind='approval-requested' LIMIT 1").get())) {
       dropped += (await this.deleteInbox(`subject IS NULL AND kind='approval-requested' AND taskId NOT IN (
         SELECT e.taskId FROM events e
-        WHERE e.type IN (${APPROVAL_ASKS})
+        WHERE e.type IN (${APPROVAL_ASKS}) AND NOT ${TURN_ON_ASK}
           AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId
             AND r.type IN (${APPROVAL_SILENCERS}) AND r.seq > e.seq
             AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId')))`, []));
     }
+    for (const row of (await this.db.prepare("SELECT DISTINCT taskId FROM inbox WHERE kind='needs-you' AND subject IS NULL").all()) as Array<{ taskId: string }>)
+      dropped += (await this.dischargeTurnOnSteps(String(row.taskId)));
     (await this.backfillEscalations());
     return dropped;
+  }
+
+  /**
+   * A turn-on ask an older build filed as an approval (pramana#292) becomes its
+   * owner's step: the approval row itself when nothing else on the task awaits
+   * approval, else a step beside it. It keeps the row's age and read state, and
+   * nobody is notified again. Idempotent: an owner with a step is left alone.
+   */
+  private async moveTurnOnAsksToSteps(): Promise<void> {
+    const tasks = (await this.db.prepare(`SELECT DISTINCT i.taskId FROM inbox i WHERE i.kind='approval-requested' AND i.subject IS NULL
+      AND EXISTS (SELECT 1 FROM events e WHERE e.taskId=i.taskId AND ${TURN_ON_ASK})`).all()) as Array<{ taskId: string }>;
+    for (const { taskId } of tasks) {
+      const approvals = (await this.hasPendingApprovals(String(taskId)));
+      for (const owner of (await this.openTurnOnOwners(String(taskId)))) {
+        if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND kind='needs-you'").get(owner.userId, taskId))) continue;
+        const row = (await this.db.prepare(`SELECT id, organizationId, urgency, unread, createdAt, readAt FROM inbox
+          WHERE userId=? AND taskId=? AND kind='approval-requested' AND subject IS NULL`).get(owner.userId, taskId)) as
+          { id: string; organizationId: string; urgency: number | string; unread: number | string; createdAt: number | string; readAt?: number | string | null } | undefined;
+        if (!row) continue;
+        if (!approvals) (await this.db.prepare("UPDATE inbox SET kind='needs-you', eventSeq=? WHERE id=?").run(owner.seq, row.id));
+        else (await this.db.prepare(`INSERT OR IGNORE INTO inbox
+          (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, readAt)
+          VALUES (?, ?, ?, ?, ?, 'needs-you', ?, ?, 1, ?, ?)`).run(newId('inbox'), row.organizationId, owner.userId, owner.seq, taskId,
+            Number(row.urgency), Number(row.unread), Number(row.createdAt), row.readAt == null ? null : Number(row.readAt)));
+      }
+    }
   }
 
   /** The opening counterpart of the discharge above: a task parked on a person
@@ -7832,7 +7894,7 @@ export class Store {
         OR json_extract(lastView, '$.waitingFor.kind') IN ('human', 'account'))
       AND COALESCE(json_extract(lastView, '$.status'), '') NOT IN ('done', 'failed', 'cancelled')
       AND COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') <> 'parent'
-      AND id NOT IN (SELECT taskId FROM inbox WHERE actionable=1 AND kind<>'mentioned')`).all()) as Array<{ id: string }>;
+      AND id NOT IN (SELECT taskId FROM inbox WHERE actionable=1 AND kind NOT IN ('mentioned', 'needs-you'))`).all()) as Array<{ id: string }>;
     for (const row of rows) {
       const latest = (await this.db.prepare('SELECT MAX(seq) seq FROM events WHERE taskId=?').get(String(row.id))) as { seq?: number | string | null } | undefined;
       (await this.raiseHold(String(row.id), Number(latest?.seq ?? 0)));
@@ -7868,7 +7930,7 @@ export class Store {
     const createdAt = at ?? (Number(state.updatedAt) || Date.now());
     const audience = loginWait ? (await this.humanAudience(taskId, [...LOGIN_WAIT_AUDIENCE])) : (await this.escalationAudience(task));
     for (const userId of new Set(audience)) {
-      if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'").get(userId, taskId))) continue;
+      if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind NOT IN ('mentioned', 'needs-you')").get(userId, taskId))) continue;
       (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned'", [userId, taskId]));
       (await this.db.prepare(`INSERT OR IGNORE INTO inbox
         (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
