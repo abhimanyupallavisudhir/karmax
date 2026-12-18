@@ -106,7 +106,8 @@ function start() {
     // web/app.js and the server's logs know the app by this suffix (as the phone apps).
     app.userAgentFallback = `${app.userAgentFallback} tavya-app`;
     const settings = new Settings(app.getPath('userData'));
-    const launchAtLogin = createLaunchAtLogin(app);
+    // The Store's copy asks Windows for its startup task through tavya-files.exe (src/autostart.cjs).
+    const launchAtLogin = createLaunchAtLogin(app, { startup: (args) => helperAt(helperPath())?.run(['startup', ...args]) ?? Promise.resolve(null) });
     const deviceToken = new DeviceToken({ dir: app.getPath('userData'), safeStorage, origin: ORIGIN });
     if (LINUX && process.env.APPIMAGE && app.isPackaged) {
       try { integrateAppImage({ appImage: process.env.APPIMAGE, iconSource: path.join(ASSETS, 'icon.png') }); }
@@ -321,8 +322,8 @@ function start() {
           refreshMenus();
           return status;
         },
-        getLaunchAtLogin: async () => ({ enabled: launchAtLogin.get() }),
-        setLaunchAtLogin: async ({ enabled }) => { const now = launchAtLogin.set(!!enabled); refreshMenus(); return { enabled: now }; },
+        getLaunchAtLogin: async () => ({ enabled: await launchAtLogin.refresh() }),
+        setLaunchAtLogin: async ({ enabled }) => { const now = await launchAtLogin.set(!!enabled); refreshMenus(); return { enabled: now }; },
         getUpdateStatus: async () => updates.status(),
         checkForUpdates: async () => updates.check(),
         installUpdate: async () => { quitting = true; if (!updates.install()) quitting = false; },
@@ -355,7 +356,7 @@ function start() {
         { type: 'separator' },
         ...relayTrayItems(relay.view(), (enabled) => { void relay.set({ enabled }).catch((error) => log('relay', error.message)); }),
         { type: 'separator' },
-        { label: 'Launch at login', type: 'checkbox', checked: launchAtLogin.get(), click: (item) => { launchAtLogin.set(item.checked); refreshMenus(); } },
+        { label: 'Launch at login', type: 'checkbox', checked: launchAtLogin.get(), click: (item) => { void Promise.resolve(launchAtLogin.set(item.checked)).finally(refreshMenus); } },
         ...(update ? [update] : []),
         { type: 'separator' },
         { label: 'Quit tavya', accelerator: MAC ? 'Command+Q' : 'Control+Q', registerAccelerator: false, click: () => { quitting = true; app.quit(); } },
@@ -405,6 +406,8 @@ function start() {
     relay.resume();
     if (!MAC) tray.on('click', () => showWindow());
     refreshMenus();
+    // The Store's copy learns its startup task's state from Windows (the menu shows it once known).
+    void launchAtLogin.refresh().then(refreshMenus, () => {});
     // Started by a link (or a Mac open-url before ready): open that page; Ask waits for the console to listen.
     const initial = startTarget || pendingOpen?.target;
     pendingOpen = initial?.ask ? { target: { ...initial, path: null }, at: Date.now() } : null;

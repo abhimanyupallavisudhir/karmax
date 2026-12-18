@@ -8,7 +8,8 @@
 // each rendered (so the pictures can't silently rot). With it, every size:
 //   KARMAX_SHOTS=mobile/store/screenshots npx vitest run tests/store-screens.browser.test.ts
 // writes <dir>/{ios,android,desktop}/…, the feature graphic and contact-sheet.jpg,
-// and web/media/download/desktop-{light,dark}.webp (the /download page's picture).
+// web/media/download/desktop-{light,dark}.webp (the /download page's picture) and
+// desktop/store/screenshots/ (the Microsoft Store's pictures of the Windows app).
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -129,17 +130,20 @@ function fakeApp(platform: string) {
   w.Capacitor = { isNativePlatform: () => true, getPlatform: () => platform, isPluginAvailable: (name: string) => name in Plugins, Plugins };
 }
 
-/** The desktop app's bridge (desktop/src/preload.cjs), enough for the console's desktop branches. */
-function fakeDesktop() {
+/** The desktop app's bridge (desktop/src/preload.cjs), enough for the console's desktop branches; on Windows with its
+ * File Explorer plugin (desktop/src/plugins/explorer.cjs), no project in File Explorer yet. */
+function fakeDesktop(os: 'mac' | 'windows' | null) {
   const w = globalThis as any;
   const noop = async () => undefined;
   const listener = async () => ({ remove: noop });
-  const Plugins = {
-    TavyaDesktop: { show: noop, setBadge: noop, getHotkey: async () => ({ accelerator: 'Alt+Command+Space', registered: true }), setHotkey: noop,
-      getLaunchAtLogin: async () => ({ enabled: true }), setLaunchAtLogin: noop, getUpdateStatus: async () => ({ state: 'none', current: '1.0.0' }),
+  const Plugins: Record<string, unknown> = {
+    TavyaDesktop: { show: noop, setBadge: noop, getHotkey: async () => ({ accelerator: os === 'windows' ? 'Control+Alt+Space' : 'Alt+Command+Space', registered: true }),
+      setHotkey: noop, getLaunchAtLogin: async () => ({ enabled: true }), setLaunchAtLogin: noop, getUpdateStatus: async () => ({ state: 'none', current: '1.0.0' }),
       checkForUpdates: noop, installUpdate: noop, addListener: listener },
     TavyaSignIn: { open: noop, saveDeviceToken: noop, clearDeviceToken: noop, addListener: listener },
   };
+  if (os === 'windows') Plugins.TavyaExplorer = { status: async () => ({ available: true, place: 'File Explorer', domains: [] }), add: noop, remove: noop,
+    show: noop, signal: noop, removeAll: async () => ({ kept: [] }), reveal: noop, addListener: listener };
   w.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'electron', isPluginAvailable: (name: string) => name in Plugins, Plugins };
 }
 
@@ -308,6 +312,22 @@ const DESKTOP_SCENES: Record<string, (page: Page) => Promise<void>> = {
   },
 };
 
+/** The Windows app's Store scenes (after File Explorer's own picture, 1): For me, Files, Review, Ask. */
+const WINDOWS_SCENES: Record<string, (page: Page) => Promise<void>> = {
+  'for-me': DESKTOP_SCENES['for-me']!,
+  files: async (page) => {
+    await page.goto(`${g.url}/${DEMO.slug}/research/files/research`);
+    await page.locator('#files-body .files-row', { hasText: 'interviews' }).waitFor();
+    // The view picker offers File Explorer (checked, not shot: its menu would hide the files).
+    await page.locator('#files-view').click();
+    await page.locator('#files-view-menu .files-view-option', { hasText: 'Add to File Explorer' }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('#files-view-menu').waitFor({ state: 'detached' });
+  },
+  review: DESKTOP_SCENES.review!,
+  ask: DESKTOP_SCENES.ask!,
+};
+const WINDOWS_OUT = path.resolve('desktop/store/screenshots');
 
 /** Google Play's feature graphic (1024×500): the mark, the name, the line, and the app. */
 async function featureGraphic(page: Page, phone: Buffer, out: string) {
@@ -386,7 +406,7 @@ it('shoots every store scene from the demo organization', async () => {
     // The desktop app (the download page's picture, light and dark).
     const desktop: string[] = [];
     for (const dark of [false, true]) {
-      const { context, page, errors } = await demoContext({ width: 1200, height: 750, scale: 2, mobile: false, dark, init: [fakeDesktop, null] });
+      const { context, page, errors } = await demoContext({ width: 1200, height: 750, scale: 2, mobile: false, dark, init: [fakeDesktop, 'mac'] });
       try {
         for (const [index, [scene, go]] of Object.entries(DESKTOP_SCENES).entries()) {
           if (dark && scene !== 'for-me') continue;
@@ -404,8 +424,30 @@ it('shoots every store scene from the demo organization', async () => {
         expect(errors).toEqual([]);
       } finally { await context.close(); }
     }
+    // The Windows app for the Microsoft Store (desktop/store/screenshots, 1920×1080; File Explorer's own picture is
+    // tests/store-screens.windows.test.ts's): the same console at 1280×720 CSS pixels, painted at 150%.
+    const windows: string[] = [];
+    {
+      const { context, page, errors } = await demoContext({ width: 1280, height: 720, scale: 1.5, mobile: false, init: [fakeDesktop, 'windows'] });
+      try {
+        for (const [index, [scene, go]] of Object.entries(WINDOWS_SCENES).entries()) {
+          await go(page);
+          await settle(page);
+          const screen = await page.screenshot();
+          expect(screen.length, `windows ${scene}`).toBeGreaterThan(10_000);
+          if (!OUT) continue;
+          const out = path.join(WINDOWS_OUT, `${index + 2}-${scene}.png`);
+          fs.mkdirSync(path.dirname(out), { recursive: true });
+          fs.writeFileSync(out, screen);
+          expect(pngSize(out), `windows ${scene} is the Store's size`).toEqual({ width: 1920, height: 1080 });
+          windows.push(out);
+        }
+        expect(errors).toEqual([]);
+      } finally { await context.close(); }
+    }
     if (!OUT) return;
     made.push({ label: 'Desktop app (Mac, Linux) · 2400×1500', files: desktop });
+    made.push({ label: 'Windows app, Microsoft Store · 1920×1080', files: windows });
     const graphic = path.join(OUT, 'android', 'feature-graphic.png');
     await featureGraphic(composer, androidHome!, graphic);
     made.push({ label: 'Google Play feature graphic · 1024×500', files: [graphic] });

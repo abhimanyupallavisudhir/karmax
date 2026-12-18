@@ -6,6 +6,7 @@
 //!   tavya-files remove --project P             → {removed, revoked, kept?}: its token is revoked at tavya
 //!   tavya-files uninstall                      every project out of File Explorer (the installer's uninstall)
 //!   tavya-files status | signal | reload | quit | folder --project P | state <path> | registered
+//!   tavya-files startup [--enable|--disable]  the Store copy's Open at login (its manifest's startup task tavyaApp)
 //!   tavya-files bench [--files N] [--rows N] [--big-gib N] [--folder DIR]   the layer at size over an in-memory tavya
 //!   tavya-files selftest [--folder DIR] [--report FILE]  a sync root end to end over an in-memory tavya (CI: unpackaged and in the MSIX)
 
@@ -38,6 +39,8 @@ fn command(args: &[String]) -> Result<Value, String> {
         "folder" => service::folder(&need("--project")?),
         "state" => Ok(service::state(args.get(1).map(String::as_str).unwrap_or(""))),
         "registered" => Ok(service::registered()),
+        "startup" => tavya_cloud_files::win::startup::startup(if args.iter().any(|a| a == "--enable") { Some(true) }
+            else if args.iter().any(|a| a == "--disable") { Some(false) } else { None }),
         "fsop" => Ok(tavya_cloud_files::win::selftest::fsop(&args[1..])),
         "bench" => {
             let base = flag(args, "--folder").map(std::path::PathBuf::from).unwrap_or_else(tavya_cloud_files::win::selftest::default_base);

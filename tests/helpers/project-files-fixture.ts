@@ -67,7 +67,11 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   /** The authorization service a server runs with (who holds what now: grants, memberships), as `authorization` (none by default). */
   authorization?: boolean;
   /** More development repositories, each with a README (with two or more, the project's top level may hold data of its own). */
-  repositories?: string[] } = {}) {
+  repositories?: string[];
+  /** Where the data is mounted (default `data/raw`, inside the one repository; `.` = the project's top level, with two or more repositories). */
+  dataPath?: string;
+  /** The data's files (default: a small text file, a CSV and a 300 KB binary). */
+  corpus?: Array<{ path: string; data: Buffer }> } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-project-files-'));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   // `git@github.com:acme/x.git` is the bare repository under `remotes/`.
@@ -131,9 +135,9 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   }
   // Data mounted inside the repository, at site/data/raw (no data/ in Git).
   const data = await store.createResourceAttachment({ organizationId: project.organizationId!, projectId: project.id,
-    name: 'raw_data', driver: 'volume@1', target: { kind: 'path', path: 'data/raw' }, access: 'write', isolation: 'fork',
-    source: {}, credentialHandles: [], publish: 'review' });
-  const corpus = [
+    name: 'raw_data', driver: 'volume@1', target: { kind: 'path', path: extra.dataPath ?? 'data/raw' }, access: 'write', isolation: 'fork',
+    source: extra.dataPath === '.' ? { topLevel: true } : {}, credentialHandles: [], publish: 'review' });
+  const corpus = extra.corpus ?? [
     { path: 'pages/a.txt', data: Buffer.from('alpha\n') },
     { path: 'pages/b.csv', data: Buffer.from('x,y\n1,2\n') },
     { path: 'big.bin', data: crypto.randomBytes(300_000) },

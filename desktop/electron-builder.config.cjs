@@ -130,7 +130,8 @@ module.exports = {
     publisherDisplayName: STORE_IDENTITY.publisherDisplayName,
     backgroundColor: '#181220',
     languages: ['en-US'],
-    minVersion: '10.0.17763.0',
+    // Windows 10 2004 and later: the app's startup task passes --hidden (uap10:Parameters, build/appx-extensions.xml).
+    minVersion: '10.0.19041.0',
     customExtensionsPath: 'build/appx-extensions.xml',
     artifactName: 'tavya-${version}-${arch}.${ext}',
   },

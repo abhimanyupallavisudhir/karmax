@@ -144,11 +144,38 @@ test('launch at login on Windows is a login item that starts in the tray', () =>
   let open = false;
   const app = { getLoginItemSettings: (o) => { calls.push(['get', o]); return { openAtLogin: open }; },
     setLoginItemSettings: (o) => { calls.push(['set', o]); open = o.openAtLogin; } };
-  const login = createLaunchAtLogin(app, { platform: 'win32' });
+  const login = createLaunchAtLogin(app, { platform: 'win32', windowsStore: false });
   assert.equal(login.get(), false);
   assert.equal(login.set(true), true);
   assert.deepEqual(calls.find((c) => c[0] === 'set')[1], { openAtLogin: true, args: ['--hidden'] });
   assert.equal(login.set(false), false);
+});
+
+test('launch at login in the Store copy is its startup task, asked through tavya-files', async () => {
+  const calls = [];
+  let state = { task: 'tavyaApp', state: 'disabled', enabled: false };
+  const app = { getLoginItemSettings: () => { throw new Error('a packaged app never reads its private Run key'); }, setLoginItemSettings: () => { throw new Error('nor writes it'); } };
+  const login = createLaunchAtLogin(app, { platform: 'win32', windowsStore: true, argv: ['tavya.exe', '--hidden'], startup: async (args) => {
+    calls.push(args);
+    // Windows enables it only if the person did not turn it off in Settings.
+    if (args[0] === '--enable' && state.state !== 'disabledByUser') state = { ...state, state: 'enabled', enabled: true };
+    if (args[0] === '--disable') state = { ...state, state: 'disabled', enabled: false };
+    return state;
+  } });
+  assert.equal(login.get(), false);
+  assert.equal(await login.set(true), true);
+  assert.equal(login.get(), true);
+  assert.equal(await login.refresh(), true);
+  assert.equal(await login.set(false), false);
+  assert.deepEqual(calls, [['--enable'], [], ['--disable']]);
+  assert.equal(login.openedAtLogin(), true);
+  // Turned off by the person in Settings: Windows refuses to turn it on again, and the app says so by staying off.
+  state = { task: 'tavyaApp', state: 'disabledByUser', enabled: false };
+  assert.equal(await login.set(true), false);
+  // No helper, or Windows refused: the last known state stands.
+  const broken = createLaunchAtLogin(app, { platform: 'win32', windowsStore: true, argv: [], startup: async () => ({ error: 'no task' }) });
+  assert.equal(await broken.set(true), false);
+  assert.equal(broken.openedAtLogin(), false);
 });
 
 test('launch at login on Linux is an XDG autostart entry that starts in the tray', () => {

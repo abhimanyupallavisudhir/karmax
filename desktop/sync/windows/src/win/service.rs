@@ -160,6 +160,9 @@ pub fn log(line: &str) {
 pub fn run() -> i32 {
     let _single = unsafe { CreateMutexW(None, true, &HSTRING::from(object("run"))) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return 0; }
+    // Started at sign-in by the startup task: with no project in File Explorer there is nothing to serve, so nothing
+    // stays running (the app starts the provider again when a project is added).
+    if Roots::load(&home()).roots.is_empty() { log("no project in File Explorer: not running"); return 0; }
     let (Ok(signal), Ok(reload), Ok(quit)) = (event("signal"), event("reload"), event("quit")) else { log("events: not made"); return 1 };
     log("provider started");
     // A provider that died left its marks: only what this one connects is connected.

@@ -1,4 +1,5 @@
-// The store texts in mobile/store/ (wiki features/phone-apps § Publishing): every field
+// The store texts in mobile/store/ (wiki features/phone-apps § Publishing) and the Microsoft
+// Store's in desktop/store/microsoft-store.md (wiki planned/files-drive): every field
 // that is pasted into a store is a fenced block under a heading that ends in its limit,
 // "(80)", and must fit it as the stores count (Unicode characters). Also the rules the
 // listing states for itself: keywords as Apple wants them, no prices or buying (App
@@ -10,8 +11,8 @@ import { describe, expect, it } from 'vitest';
 const STORE = path.resolve('mobile/store');
 
 /** Each heading that ends in "(limit)" and the fenced block under it. */
-function fields(file: string): Array<{ heading: string; limit: number; text: string }> {
-  const lines = fs.readFileSync(path.join(STORE, file), 'utf8').split('\n');
+function fields(file: string, dir = STORE): Array<{ heading: string; limit: number; text: string }> {
+  const lines = fs.readFileSync(path.join(dir, file), 'utf8').split('\n');
   const out: Array<{ heading: string; limit: number; text: string }> = [];
   for (let index = 0; index < lines.length; index++) {
     const heading = /^#+ (.*)\((\d+)\)\s*$/.exec(lines[index]!);
@@ -68,5 +69,58 @@ describe('store screenshots', () => {
       for (const name of files) expect(size(path.join(dir, name)), `${slot}/${name}`).toEqual(expected);
     }
     expect(size(path.join(STORE, 'screenshots/android/feature-graphic.png'))).toEqual([1024, 500]);
+  });
+});
+
+describe('Microsoft Store submission (desktop/store/microsoft-store.md)', () => {
+  const DESKTOP = path.resolve('desktop/store');
+  const text = fs.readFileSync(path.join(DESKTOP, 'microsoft-store.md'), 'utf8');
+  /** The fenced block under the heading that starts with `title`. */
+  const block = (title: string) => {
+    const lines = text.split('\n');
+    const at = lines.findIndex((line) => /^#+ /.test(line) && line.replace(/^#+ /, '').startsWith(title));
+    const open = lines.findIndex((line, index) => index > at && line.startsWith('```'));
+    const close = lines.findIndex((line, index) => index > open && line.startsWith('```'));
+    expect(at, title).toBeGreaterThan(0);
+    return lines.slice(open + 1, close);
+  };
+
+  it('every pasted field fits Partner Center\'s limit', () => {
+    const found = fields('microsoft-store.md', DESKTOP);
+    expect(found.map((field) => field.heading)).toEqual(expect.arrayContaining(['Description', 'Short description', 'What\'s new in this version',
+      'Notes for certification']));
+    for (const field of found) {
+      expect(field.text.trim().length, field.heading).toBeGreaterThan(0);
+      expect(length(field.text), `${field.heading}: ${length(field.text)} of ${field.limit}`).toBeLessThanOrEqual(field.limit);
+    }
+  });
+
+  it('search terms and features as Partner Center takes them, selling nothing', () => {
+    const terms = block('Search terms');
+    expect(terms.length).toBeLessThanOrEqual(7);
+    for (const term of terms) expect(length(term), term).toBeLessThanOrEqual(30);
+    expect(terms.join(' ').split(/\s+/).length).toBeLessThanOrEqual(21);
+    for (const brand of ['tavya', 'claude', 'codex', 'openai', 'microsoft', 'windows', 'onedrive', 'github', 'chatgpt']) expect(terms.join(' ').toLowerCase()).not.toContain(brand);
+    const features = block('Product features');
+    expect(features.length).toBeLessThanOrEqual(20);
+    for (const feature of features) expect(length(feature), feature).toBeLessThanOrEqual(200);
+    expect(text).not.toMatch(/[$€£]\s?\d|\bper month\b/i);
+    // The demo account's credentials are pasted at submission time, never kept here.
+    expect(block('Notes for certification').join('\n')).toContain('<PASSWORD>');
+  });
+
+  it('lists only capabilities and extensions the package declares', () => {
+    const manifest = fs.readFileSync(path.resolve('desktop/build/appx-extensions.xml'), 'utf8');
+    expect([...manifest.matchAll(/TaskId="(\w+)" Enabled="(\w+)"/g)].map((m) => `${m[1]}=${m[2]}`).sort()).toEqual(['tavyaApp=false', 'tavyaFiles=true']);
+    for (const declared of ['`runFullTrust`', '`tavyaFiles` (enabled)', '`tavyaApp` (disabled)', '`windows.protocol` `io.tavya.app`']) expect(text).toContain(declared);
+  });
+
+  it('screenshots are Store-sized (1920×1080) and the logos their slots\' sizes', () => {
+    const size = (file: string) => { const head = fs.readFileSync(file).subarray(16, 24); return [head.readUInt32BE(0), head.readUInt32BE(4)]; };
+    const listed = [...text.matchAll(/`(screenshots\/[\w-]+\.png)`/g)].map((m) => m[1]!);
+    expect(new Set(listed).size).toBeGreaterThanOrEqual(5);
+    for (const file of new Set(listed)) expect(size(path.join(DESKTOP, file)), file).toEqual([1920, 1080]);
+    expect(size(path.join(DESKTOP, 'logos/box-art-2160.png'))).toEqual([2160, 2160]);
+    expect(size(path.join(DESKTOP, 'logos/poster-art-1440x2160.png'))).toEqual([1440, 2160]);
   });
 });

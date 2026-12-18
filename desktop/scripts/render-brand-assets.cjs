@@ -9,6 +9,7 @@
 //   src/assets/trayTemplate*.png  the Mac menu-bar icon (a template: black + alpha; macOS tints it)
 //   build/icon.ico            Windows: the app's and the installer's icon (16–256 px, PNG entries)
 //   build/appx/*.png          Windows: the MSIX's tiles and Store logo (the mark on the tile's colour)
+//   store/logos/*.png         the Microsoft Store listing's logos: 1:1 box art (2160 px) and 2:3 poster art (1440×2160)
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -81,6 +82,8 @@ async function appxTile(width, height, markPx) {
     ['Wide310x150Logo', 310, 150, 120], ['SmallTile', 71, 71, 60], ['LargeTile', 310, 310, 240]]) {
     fs.writeFileSync(out('build', 'appx', `${name}.png`), await appxTile(w, h, mark));
   }
+  fs.writeFileSync(out('store', 'logos', 'box-art-2160.png'), await appxTile(2160, 2160, 1440));
+  fs.writeFileSync(out('store', 'logos', 'poster-art-1440x2160.png'), await appxTile(1440, 2160, 960));
   const inset = await tile(824);
   await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
     .composite([{ input: inset, left: 100, top: 100 }]).png().toFile(out('build', 'icon-mac.png'));
