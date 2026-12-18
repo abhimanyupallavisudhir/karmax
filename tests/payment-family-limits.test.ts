@@ -125,6 +125,10 @@ describe('a card a task chose that a task it spends under excludes', () => {
     const excluded = (await budget().excludedCards({ projectId: shop.id, taskId: child.id })).map(({ card, blocked }) => ({ label: card.label, why: blocked.reason }));
     expect(paymentPromptContext([{ label: 'abhimanyu', id: 'x' }], { cardIds: ['x'], budget: null, currency: 'usd' }, 0, 'Task budget', excluded))
       .toContain('Chosen for this task but not usable: “abhimanyu-8390” (task #');
+    // How to release a payment never charged: in the payment context, not request_spend's description,
+    // which would push tools past Antigravity's tool budget (tests/acp-agent.test.ts).
+    expect(paymentPromptContext([{ label: 'abhimanyu', id: 'x' }], { cardIds: ['x'], budget: null, currency: 'usd' }, 0))
+      .toContain('/api/payments/requests/<request_id>/release');
   });
 
   it('is shown on the task’s payments (the task form) with the task that excludes it', async () => {

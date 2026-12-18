@@ -1983,7 +1983,11 @@ export function paymentPromptContext(cards: Array<{ label: string; id: string; c
     + `request_spend amounts are in the card currency's smallest unit (${scales}). `
     + 'Use request_spend with card_name to choose a card. Follow the user’s restrictions on each card. Over-budget payments require approval.'
     + (cards.some((card) => card.owner?.kind === 'person' && !card.owner.you) ? ' Every payment with another person’s card asks that person first.' : '')
-    + (excluded.length ? ` Chosen for this task but not usable: ${excluded.map(({ label, why }) => `“${label}” (${why})`).join('; ')}.` : '');
+    + (excluded.length ? ` Chosen for this task but not usable: ${excluded.map(({ label, why }) => `“${label}” (${why})`).join('; ')}: tell the person who chose it.` : '')
+    // Here, not in request_spend's description: a harness with a tool budget (Antigravity) drops tools past it.
+    + ' A granted payment the merchant did not charge (declined, 3-D Secure failed, abandoned) counts as spent until released: '
+    + 'POST /api/payments/requests/<request_id>/release {"reason": "…"} with platform_request, yours to do only while its card was never filled; '
+    + 'after a fill, ask a person who manages this task’s payments to release it.';
 }
 
 /** Would this request keep the task inside a budget it can be counted against? */

@@ -50,7 +50,7 @@ it('says which task limits a chosen card, lets it be allowed there, and releases
       const warning = page.locator('#tp-payments .payment-excluded-row');
       // Flagged on the collapsed Authorization row, shown when it opens.
       const row = page.locator('details.agent-authority', { has: page.locator('#tp-payments') });
-      const flag = () => row.locator(':scope > summary .aa-summary').evaluate((el) => getComputedStyle(el, '::after').content);
+      const flag = () => row.locator(':scope > summary .aa-summary').evaluate((el) => el.ownerDocument.defaultView!.getComputedStyle(el, '::after').content);
       await expect.poll(flag).toContain('⚠');
       await row.locator(':scope > summary').click();
       await warning.waitFor();
@@ -59,7 +59,7 @@ it('says which task limits a chosen card, lets it be allowed there, and releases
       expect(await page.locator('#tp-payments .mcp-chip.excluded').innerText()).toContain('abhimanyu-8390');
       await shoot(page, 'excluded-card', 'details.agent-authority[open]');
       await warning.locator('button', { hasText: 'Allow there' }).click();
-      await expect.poll(async () => (await g.store.getTask(parent.id))?.params?.paymentPolicy?.cardIds).toEqual([first.id, added.id]);
+      await expect.poll(async () => ((await g.store.getTask(parent.id))?.params?.paymentPolicy as { cardIds?: string[] } | undefined)?.cardIds).toEqual([first.id, added.id]);
       await expect.poll(() => page.locator('#tp-payments .payment-excluded-row').count()).toBe(0);
       expect(await page.locator('#tp-payments .mcp-chip.excluded').count()).toBe(0);
       expect(await flag()).not.toContain('⚠');
