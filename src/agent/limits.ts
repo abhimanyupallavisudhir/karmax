@@ -327,9 +327,14 @@ export class NetworkEdgeBlock extends ProviderOutage {
  * project's shared-CPU limit). Like an outage, only time fixes it, as other
  * machines stop, so setup waits it out before asking a person. */
 export class ProviderCapacityFull extends ProviderOutage {
-  constructor(message: string, options?: { cause?: unknown }) {
+  /** Which of the account's limits refused, when the provider said: tavya
+   * then learns how much of it the account really has (account-room.ts
+   * noteCeiling), machines it does not run included. */
+  readonly limit?: 'cpu' | 'machines' | 'disk';
+  constructor(message: string, options?: { cause?: unknown; limit?: 'cpu' | 'machines' | 'disk' }) {
     super(message, options);
     this.name = 'ProviderCapacityFull';
+    if (options?.limit) this.limit = options.limit;
   }
 }
 

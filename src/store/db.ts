@@ -21,7 +21,7 @@ import { forkSourceId, isDerivedTaskTitle, taskNaming } from '../domain/task-tit
 import { STORE_TASKS } from '../domain/task-store.js';
 import { parseTaskStart, startComputer, startParamsKey, type TaskStart } from '../domain/task-start.js';
 import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
-  QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
+  ownMaxPrice, unsetMaxPrices, withoutMaxPrice } from '../domain/computer.js';
 /** The local world kinds as an SQL list (`NOT IN (…)`): constants, never input. */
 const LOCAL_KINDS_SQL = LOCAL_WORLD_KINDS.map((kind) => `'${kind}'`).join(',');
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
@@ -1870,9 +1870,9 @@ export class Store {
     }
     // A task's searchable history (wiki features/history-search): derived, indexed on demand.
     for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
-    if (!(await this.kvGet('migration:quoted-max-prices'))) {
-      await this.clearQuotedMaxPrices();
-      await this.kvSet('migration:quoted-max-prices', '1');
+    if (!(await this.kvGet('migration:unset-max-prices'))) {
+      await this.clearUnsetMaxPrices();
+      await this.kvSet('migration:unset-max-prices', '1');
     }
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
@@ -2779,7 +2779,13 @@ export class Store {
    * started on (its start record, domain/task-start.ts) and then its own
    * Computer (`params.computer`) layered on — so a Task defaults change after
    * it started never moves or resizes it. Every world creation, restore and
-   * lifecycle decision for the task reads this. */
+   * lifecycle decision for the task reads this.
+   *
+   * Its max price is the exception, read live (owner, 2026-12-18: never
+   * enforce a max price nobody entered): the task's own when someone set it
+   * there (`ownMaxPrice`), else its Task defaults' as they are now. The start
+   * record's copy is never a limit, so removing or raising either takes
+   * effect at the next route, restore or move. */
   async effectiveTaskConfig(project: Project | string, taskId: string, options: { asStarted?: boolean } = {}): Promise<ProjectConfig> {
     const config = (await this.effectiveProjectConfig(project));
     const params = (await this.getTask(taskId))?.params;
@@ -2790,7 +2796,10 @@ export class Store {
     let started: ComputerSpec | undefined;
     try { started = options.asStarted === false ? undefined : normalizeComputer(startComputer(await this.taskStart(taskId))); }
     catch { started = undefined; }
-    return applyComputer(applyComputer(config, started), computer);
+    const effective = applyComputer(applyComputer(config, withoutMaxPrice(started)), withoutMaxPrice(computer));
+    const price = ownMaxPrice(params) ?? config.maxPriceMicrosPerHour;
+    const { maxPriceMicrosPerHour: _layered, ...rest } = effective;
+    return price != null ? { ...rest, maxPriceMicrosPerHour: price } : rest;
   }
 
   /** The settings a task's first run started with (domain/task-start.ts). */
@@ -5839,6 +5848,20 @@ export class Store {
     return rows.map(rowToTask);
   }
 
+  /** A project's open tasks that may be waiting or stopped for a machine, with
+   * their params and a light view (no conversation): those a changed Task-default
+   * max price may free (KarmaxApi.setExecutionPolicy). */
+  async tasksMaybeWaitingForMachine(projectId: string): Promise<TaskRecord[]> {
+    const rows = await this.db.prepare(`SELECT id, num, projectId, listId, title, workflow,
+      executionWorkflow, workflowVersion, params, createdAt, ord, parentTaskId,
+      createdBy, assignee, delegate, confirmationPolicy, intentId, attemptNumber, notes,
+      CASE WHEN lastView IS NULL THEN NULL ELSE json_remove(lastView, '$.messages', '$.transcripts', '$.reviewInfo') END AS lastView
+      FROM tasks WHERE projectId=?
+      AND COALESCE(json_extract(lastView, '$.status'), '') IN ('waiting', 'blocked')
+      ORDER BY ord, createdAt`).all(projectId);
+    return rows.map((row) => rowToTask(row));
+  }
+
   /** Tasks currently armed on a trigger (stored-not-started), across all projects.
    *  The durable source of truth the dispatcher re-arms from on boot (SPEC §3.3).
    *
@@ -6200,37 +6223,32 @@ export class Store {
   /** Atomically replace only the supplied top-level fields. Use after awaits:
    * a whole-record write can restore a superseded execution or authorization. */
   /**
-   * Clear the max prices that were only the price a form showed
-   * (`quotedMaxPrices`; owner, 2026-12-07), once at boot. Each one cleared is
-   * in the audit log (`task.max-price.cleared`, with the price) to restore
-   * it from. Returns what it cleared.
+   * Clear every task's own max price that nobody is recorded as setting
+   * (`unsetMaxPrices`; owner, 2026-12-18), once at boot: it is no limit
+   * (`ownMaxPrice`), and left in its Computer it would read as one. Each one
+   * cleared is in the audit log (`task.max-price.cleared`, with the price) to
+   * restore it from. `dryRun` only counts them. Returns them, with each one's
+   * organization.
    */
-  async clearQuotedMaxPrices(since = QUOTED_MAX_PRICE_SINCE): Promise<Map<string, number>> {
-    const rows = (await this.db.prepare(`SELECT id, projectId, createdAt, params, parentTaskId, createdBy, createdVia FROM tasks
-      WHERE createdAt >= ? AND params LIKE ?`).all(since, '%maxPriceMicrosPerHour%')) as Array<{ id: string; projectId: string;
-        createdAt: number; params: string; parentTaskId: string | null; createdBy: string | null; createdVia: string | null }>;
-    const parsed = rows.map((row) => ({ id: row.id, projectId: row.projectId, createdAt: Number(row.createdAt), params: JSON.parse(row.params) as Record<string, unknown>,
-      ...(row.parentTaskId ? { parentTaskId: row.parentTaskId } : {}), createdBy: parseJsonOptional<PrincipalRef>(row.createdBy),
-      ...(row.createdVia ? { createdVia: row.createdVia } : {}) }));
-    // What each candidate's events say its max price was: one ever another was changed on purpose.
-    const seen = new Map<string, number[]>();
-    for (const id of quotedMaxPrices(parsed, since).keys()) {
-      const events = (await this.db.prepare(`SELECT payload FROM events WHERE taskId = ?
-        AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ?)`).all(id, '%above $%', '%up to $%', '%max price%')) as Array<{ payload: string }>;
-      seen.set(id, events.flatMap((event) => pricesSeen(String(event.payload))));
-    }
-    const quoted = quotedMaxPrices(parsed, since, (id) => seen.get(id) ?? []);
+  async clearUnsetMaxPrices(options: { dryRun?: boolean } = {}): Promise<Map<string, { price: number; organizationId: string }>> {
+    const rows = (await this.db.prepare(`SELECT t.id, t.projectId, t.params, p.organizationId FROM tasks t
+      LEFT JOIN projects p ON p.id = t.projectId WHERE t.params LIKE ?`).all('%maxPriceMicrosPerHour%')) as Array<{ id: string; projectId: string;
+        params: string; organizationId: string | null }>;
+    const parsed = rows.flatMap((row) => { try { return [{ ...row, params: JSON.parse(row.params) as Record<string, unknown> }]; } catch { return []; } });
+    const unset = unsetMaxPrices(parsed);
+    const cleared = new Map<string, { price: number; organizationId: string }>();
     for (const row of parsed) {
-      const price = quoted.get(row.id);
+      const price = unset.get(row.id);
       if (price == null) continue;
+      cleared.set(row.id, { price, organizationId: row.organizationId ?? 'org_personal' });
+      if (options.dryRun) continue;
       (await this.patchTaskParams(row.id, { computer: withoutMaxPrice(row.params.computer) ?? null }));
       (await this.appendAudit({ principalId: 'system:migration', action: 'task.max-price.cleared', scopeKey: `project:${row.projectId}`,
-        detail: { taskId: row.id, maxPriceMicrosPerHour: price } }));
+        detail: { taskId: row.id, maxPriceMicrosPerHour: price, reason: 'nobody set it' } }));
     }
     // One line for the operator, on stderr: commands that open the store print JSON on stdout.
-    if (seen.size) console.warn(`[store] max prices: cleared ${quoted.size} that were only the price shown at creation `
-      + `(audit task.max-price.cleared); kept ${seen.size - quoted.size} changed since`);
-    return quoted;
+    if (cleared.size && !options.dryRun) console.warn(`[store] max prices: cleared ${cleared.size} that nobody set (audit task.max-price.cleared)`);
+    return cleared;
   }
 
   async patchTaskParams(taskId: string, patch: Record<string, unknown>) {
@@ -12247,21 +12265,21 @@ export class Store {
 
   /** The machines running on the installation's `provider` account, each
    * with its organization and CPUs (null: the provider's default size). */
-  async runningManagedLeases(provider: string): Promise<Array<{ organizationId: string; cpu: number | null; worldId: string }>> {
+  async runningManagedLeases(provider: string): Promise<Array<{ organizationId: string; cpu: number | null; worldId: string; taskId: string }>> {
     return this.runningLeases(provider, null);
   }
 
   /** The machines running on one provider account: the installation's
    * managed one (`organizationId` null, every organization's) or an
    * organization's own. */
-  async runningLeases(provider: string, organizationId: string | null): Promise<Array<{ organizationId: string; cpu: number | null; worldId: string }>> {
+  async runningLeases(provider: string, organizationId: string | null): Promise<Array<{ organizationId: string; cpu: number | null; worldId: string; taskId: string }>> {
     const rows = organizationId === null
-      ? await this.db.prepare(`SELECT l.organizationId organizationId, l.cpu cpu, l.worldId worldId FROM world_leases l JOIN runner_pools p ON p.id=l.runnerPoolId
+      ? await this.db.prepare(`SELECT l.organizationId organizationId, l.cpu cpu, l.worldId worldId, l.taskId taskId FROM world_leases l JOIN runner_pools p ON p.id=l.runnerPoolId
           WHERE l.state='active' AND p.mode='managed' AND p.provider=? AND p.id=p.organizationId || ':tavya-' || p.provider`).all(provider)
-      : await this.db.prepare(`SELECT l.organizationId organizationId, l.cpu cpu, l.worldId worldId FROM world_leases l JOIN runner_pools p ON p.id=l.runnerPoolId
+      : await this.db.prepare(`SELECT l.organizationId organizationId, l.cpu cpu, l.worldId worldId, l.taskId taskId FROM world_leases l JOIN runner_pools p ON p.id=l.runnerPoolId
           WHERE l.state='active' AND p.provider=? AND p.organizationId=? AND p.id<>p.organizationId || ':tavya-' || p.provider`).all(provider, organizationId);
     return (rows as Array<Record<string, unknown>>).map((row) => ({ organizationId: String(row.organizationId ?? row.organizationid),
-      cpu: row.cpu == null ? null : Number(row.cpu), worldId: String(row.worldId ?? row.worldid) }));
+      cpu: row.cpu == null ? null : Number(row.cpu), worldId: String(row.worldId ?? row.worldid), taskId: String(row.taskId ?? row.taskid) }));
   }
 
   /** The task of each machine one organization holds now, on any provider (the compute queue's per-tree share). */
