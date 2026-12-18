@@ -125,15 +125,30 @@ function holderWords(pid) {
   return job ? `your job ${job} (${command}, pid ${pid})` : `process ${pid} (${command})`;
 }
 
-/** The live process holding `profile`'s Chrome lock on this machine (Chrome
- * writes `<host>-<pid>` as SingletonLock's target), if any. */
+/**
+ * Whether `pid` is a process running on `profile` now. The lock and the owner
+ * record outlive the boot that wrote them: a VM world keeps its disk across a
+ * park and boots afresh on every wake, handing out the same pids, so a pid they
+ * name may be any process now (the agent itself, SIGTERMed 1–2 s into its turn:
+ * exit 143, DharmaArtha's VM worlds, 2026-12-16). Only one started on the
+ * profile is a browser of it.
+ */
+function onProfile(pid, profile) {
+  return Number.isSafeInteger(pid) && pid > 0 && alive(pid) && cmdline(pid).includes(`--user-data-dir=${profile}`);
+}
+
+/** The process holding `profile`'s Chrome lock on this machine (Chrome
+ * writes `<host>-<pid>` as SingletonLock's target), if any still runs on it. */
 function profileLockHolder(profile) {
   const target = readSafely(() => fs.readlinkSync(path.join(profile, 'SingletonLock')));
   const match = /^(.*)-(\d+)$/.exec(target ?? '');
   if (!match || match[1] !== os.hostname()) return undefined;
   const pid = Number(match[2]);
-  return alive(pid) ? pid : undefined;
+  return onProfile(pid, profile) ? pid : undefined;
 }
+
+/** The browser the owner record names, while it still runs on the profile and serves the port. */
+const recordedBrowser = (owner, profile) => KEEP_ALIVE && owner?.port === PORT && !!profile && onProfile(owner?.pid, profile);
 
 /** A process holding the world profile that is this launcher's to replace: the
  * browser its record names, or (no record) a browser on the profile that no
@@ -153,7 +168,7 @@ function ownBrowser(pid, owner, profile) {
 async function blocker(profile, owner) {
   // Anything listening keeps Chrome from binding, a browser or not.
   if (portListeners(PORT).length || await cdpUp(PORT)) {
-    const recorded = KEEP_ALIVE && owner?.port === PORT && Number.isSafeInteger(owner?.pid) && alive(owner.pid);
+    const recorded = recordedBrowser(owner, profile);
     const stale = KEEP_ALIVE && profile ? profileBrowsers(PORT, profile) : [];
     if (!recorded && !stale.length) {
       const holders = portListeners(PORT);
@@ -586,7 +601,7 @@ async function main() {
   const blocked = await blocker(profile, owner);
   if (blocked) throw Object.assign(new Error(blocked.message), { blocked });
   if (await cdpUp(PORT)) {
-    const recorded = KEEP_ALIVE && owner?.port === PORT && Number.isSafeInteger(owner?.pid) && alive(owner.pid);
+    const recorded = recordedBrowser(owner, profile);
     // A browser opened before relays (or with another proxy port) is replaced once, keeping its profile:
     // its proxy setting is fixed at launch.
     const proxied = !RELAY_PROXY || owner?.relay === RELAY_PORT;
