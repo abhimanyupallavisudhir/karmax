@@ -1,4 +1,4 @@
-import { slug } from '../cli/refs.js';
+import { slug } from '../cli/ref-syntax.js';
 
 /**
  * Where the console shows a task, a project or an organization (web/app.js
