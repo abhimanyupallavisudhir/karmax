@@ -21,10 +21,12 @@ export interface AutonomyWiring {
 
 /** A task's own Autonomy field: its value, else its start record's, else (not started) Task defaults now; `same` when none says. */
 export async function taskAutonomyField(store: Pick<Store, 'taskMetadata' | 'taskStart'>, taskId: string, defaultFor?: (taskId: string) => Promise<unknown>):
-  Promise<{ value?: TaskAutonomy; creator?: string } | undefined> {
+  Promise<{ value?: TaskAutonomy; above?: string[] } | undefined> {
   const task = await store.taskMetadata(taskId);
   if (!task) return undefined;
-  const creator = task.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : task.parentTaskId;
+  // The task that created it and the task it is a sub-task of (often the same): each limits it.
+  const above = [...new Set([task.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : undefined, task.parentTaskId])]
+    .filter((id): id is string => !!id && id !== taskId);
   const own = task.params?.[TASK_AUTONOMY_FIELD];
   let value: TaskAutonomy | undefined = isTaskAutonomy(own) ? own : undefined;
   if (!value) {
@@ -32,7 +34,7 @@ export async function taskAutonomyField(store: Pick<Store, 'taskMetadata' | 'tas
     if (start && isTaskAutonomy(start.values[TASK_AUTONOMY_FIELD])) value = start.values[TASK_AUTONOMY_FIELD] as TaskAutonomy;
     else if (!start && defaultFor) { const now = await defaultFor(taskId).catch(() => undefined); if (isTaskAutonomy(now)) value = now; }
   }
-  return { ...(value ? { value } : {}), ...(creator && creator !== taskId ? { creator } : {}) };
+  return { ...(value ? { value } : {}), ...(above.length ? { above } : {}) };
 }
 
 export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Autonomy {

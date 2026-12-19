@@ -167,6 +167,30 @@ describe('decide() on the browser surface', () => {
       .toMatchObject({ verdict: 'ask', cause: 'budget' });
   });
 
+  it('the chain follows the creating task and the parent task both; past its depth it asks', async () => {
+    const store = await Store.create(':memory:');
+    try {
+      const autonomy = createAutonomy(store);
+      await autonomy.deps.tables.change(ada, (t) => ({ ...t, preset: 'full', cells: {} }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+      const project = await store.createProject('P');
+      await store.setOrganizationMembership(project.organizationId ?? 'org_personal', 'ada', 'member');
+      const make = (title: string, params: Record<string, unknown>, extra: Record<string, unknown> = {}) => store.createTask({ projectId: project.id, title,
+        workflow: 'just-do', workflowVersion: '1', createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', ...params }, ...extra } as never);
+      const careful = await make('Careful parent', { autonomy: 'careful' });
+      const balancedCreator = await make('Balanced creator', { autonomy: 'balanced' });
+      // Created by one task (Balanced), a sub-task of another (Careful): the stricter of both.
+      const both = await make('Both', { autonomy: 'full' }, { parentTaskId: careful.id, createdBy: { kind: 'task-agent', taskId: balancedCreator.id, userId: 'ada' } });
+      expect(await autonomy.effectiveTable('ada', both.id)).toEqual(PRESETS.careful);
+      // A sub-task a person created under a Careful parent: the parent counts too.
+      const underParent = await make('Under parent', {}, { parentTaskId: careful.id });
+      expect(await autonomy.effectiveTable('ada', underParent.id)).toEqual(PRESETS.careful);
+      // A chain deeper than it reads: every row asks (never silently dropped).
+      let parent = (await make('Root', { autonomy: 'full' })).id;
+      for (let n = 0; n < 20; n++) parent = (await make(`Level ${n}`, {}, { parentTaskId: parent })).id;
+      expect(await autonomy.effectiveTable('ada', parent)).toEqual(Object.fromEntries(ROWS.map((row) => [row, 'ask'])));
+    } finally { await store.close(); }
+  });
+
   it('Money is never an Authorizer’s, even through an exception for every row', () => {
     const everything = normalizeSettings({ ...settingsOf('careful'), exceptions: [{ id: 'x', rows: '*', place: { kind: 'site', key: 'shop.example' }, cell: 'authorizer', at: 0, by: 'user:ada', via: 'profile' }] }, ada);
     expect(everything.exceptions[0]!.rows).toEqual(ROWS.filter((row) => row !== 'money'));

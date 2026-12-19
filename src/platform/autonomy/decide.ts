@@ -22,7 +22,7 @@
  * `judge` is pure; `Autonomy.decide` loads what it needs (≤ 3 cached rows).
  */
 import {
-  cellAt, looserCell, nextPreset, presetPreview, PRESET_LABELS, ROW_LABELS, strictestTable, strictness, tableOf, taskTable,
+  cellAt, looserCell, nextPreset, presetPreview, PRESET_LABELS, ROW_LABELS, ROWS, strictestTable, strictness, tableOf, taskTable,
   type ActionKind, type AutonomySettings, type Cell, type Place, type Preset, type Row, type Table, type TaskAutonomy,
 } from '../../domain/autonomy.js';
 import type { AutonomyTables } from './tables.js';
@@ -166,7 +166,7 @@ export interface TaskInfo { id: string; params?: Record<string, unknown>; create
 export interface AutonomyDeps {
   tables: AutonomyTables;
   /** A task's own Autonomy field (own value, its start record's, else Task defaults now) and the task that created it. */
-  taskField(taskId: string): Promise<{ value?: TaskAutonomy; creator?: string } | undefined>;
+  taskField(taskId: string): Promise<{ value?: TaskAutonomy; above?: string[] } | undefined>;
   /** The person's chosen Authorizer in an organization, if live. */
   authorizer(userId: string, organizationId: string): Promise<string | undefined>;
   /** What is left of a task's budget for one of its agents (none set: undefined, and Money's Do asks). */
@@ -181,6 +181,7 @@ export interface MoneyLedger {
 }
 const CHAIN_MS = 2_000;
 const CHAIN_DEPTH = 12;
+const ALL_ASK = Object.fromEntries(ROWS.map((row) => [row, 'ask'])) as Table;
 
 export class Autonomy {
   private chains = new Map<string, { at: number; table?: Table }>();
@@ -195,14 +196,19 @@ export class Autonomy {
   async taskChain(taskId: string): Promise<Table | undefined> {
     const cached = this.chains.get(taskId);
     if (cached && Date.now() - cached.at < CHAIN_MS) return cached.table;
+    // Every task above it: the one that created it and the one it is a sub-task of, theirs in turn, and so on.
     const tables: Array<Table | undefined> = [];
-    const seen = new Set<string>();
-    let id: string | undefined = taskId;
-    for (let depth = 0; id && depth < CHAIN_DEPTH && !seen.has(id); depth++) {
-      seen.add(id);
-      const field = await this.deps.taskField(id);
-      tables.push(taskTable(field?.value));
-      id = field?.creator;
+    const seen = new Set<string>([taskId]);
+    let level = [taskId];
+    for (let depth = 0; level.length; depth++) {
+      // Deeper than it reads (or a fan too wide): every row asks — a limit it cannot see is never dropped.
+      if (depth >= CHAIN_DEPTH || seen.size > CHAIN_DEPTH * 4) { tables.push(ALL_ASK); break; }
+      const next: string[] = [];
+      for (const field of await Promise.all(level.map((id) => this.deps.taskField(id)))) {
+        tables.push(taskTable(field?.value));
+        for (const above of field?.above ?? []) if (!seen.has(above)) { seen.add(above); next.push(above); }
+      }
+      level = next;
     }
     const present = tables.filter((t): t is Table => !!t);
     const table = present.length ? strictestTable(...present) : undefined;
