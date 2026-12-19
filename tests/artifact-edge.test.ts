@@ -358,8 +358,10 @@ describe('deploying the artifact edge', () => {
     const url = `https://${ARTIFACT_EDGE_SCRIPT}.tavya.workers.dev`;
     const run = deployEdge('KARMAX_DOMAIN=tavya.io\n', url);
     expect(run).toMatchObject({ status: 0, env: `KARMAX_DOMAIN=tavya.io\nKARMAX_ARTIFACT_EDGE_URL=${url}\n` });
+    // The app alone restarts, through the drain (up_stack --app): it looks for a
+    // drainer and the live app (none here, so nothing drains), and hands off once ready.
     expect(run.calls).toEqual(['run --rm --no-deps -T -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID app npm run --silent deploy-artifact-edge',
-      'up -d --no-build app', 'ready']);
+      'ps -q app', 'ps -q app', 'up -d --no-build app', 'ready', 'ps -q app']);
     expect(deployEdge(`KARMAX_ARTIFACT_EDGE_URL=${url}\n`, url).calls).toHaveLength(1);
     expect(deployEdge('KARMAX_DOMAIN=tavya.io\n', url, '')).toMatchObject({ status: 1, env: 'KARMAX_DOMAIN=tavya.io\n', calls: [] });
     expect(deployEdge('KARMAX_DOMAIN=tavya.io\n', 'deploy-artifact-edge: no bucket')).toMatchObject({ status: 1, env: 'KARMAX_DOMAIN=tavya.io\n' });

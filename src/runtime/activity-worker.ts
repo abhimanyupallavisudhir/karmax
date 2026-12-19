@@ -22,6 +22,10 @@ import { watchProcessStalls } from './stall-watch.js';
 import { assertDataEpoch } from '../config/data-epoch.js';
 import type { ExternalWorkflowRef } from '../packages/bundle.js';
 
+/** Database connections a draining worker keeps: it only finishes running
+ * activities, so it leaves the rest of PostgreSQL's connections to the new release. */
+export const DRAINING_POOL_SIZE = 4;
+
 /** Attach to the primary's already-initialized installation. The parent passes
  * its hydrated environment, resolved Temporal address and bound gateway URL;
  * the child never starts Temporal, migrates SQLite, or imports operator secrets.
@@ -44,6 +48,8 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
   let githubCalls: { stop(): Promise<void> } | undefined;
   let stallWatch: { stop(): Promise<void> } | undefined;
   let closed = false;
+  let ownership = true;
+  const releaseOwnership = () => { if (ownership) { ownership = false; release(); } };
   const close = async () => {
     if (closed) return;
     closed = true;
@@ -55,7 +61,7 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
       const results = await Promise.allSettled([closeClient?.(), store?.close()]);
       const failed = results.find(result => result.status === 'rejected');
       if (failed?.status === 'rejected') throw failed.reason;
-    } finally { release(); }
+    } finally { releaseOwnership(); }
   };
   try {
     // Hosted like the primary's: without it every hosted limit an activity
@@ -110,7 +116,17 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
       async start(packages) { validatePackages(packages); await worker.start(packages); },
       async refresh(packages) { validatePackages(packages); await worker.refresh(packages); },
       async stop() { await worker.stop(); },
-    }, close };
+      drain: () => worker.drain(),
+      endDrain: () => worker.endDrain(),
+      idle: () => worker.idle(),
+      inFlight: () => worker.inFlight(),
+    }, close, drained() {
+      // Polling has stopped: the new release's worker may take this home's
+      // worker lock (src/util/instance.ts). Two releases' pools share the
+      // database while this one finishes (wiki planned/deploy-drain).
+      releaseOwnership();
+      store?.limitConnections(DRAINING_POOL_SIZE);
+    } };
   } catch (error) {
     await close();
     throw error;

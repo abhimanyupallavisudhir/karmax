@@ -213,7 +213,8 @@ import { newId } from '../util/id.js';
 import { DurableEventFanout, MAX_RESUME_EVENTS, type FanoutAudience, type FanoutSubscription } from './fanout.js';
 import { APPLE_APP_SITE_ASSOCIATION_PATH, ASSET_LINKS_PATH, appLinkSettings, appStores, appleAppSiteAssociation, assetLinks, parseAppLinkSettings,
   saveAppLinkSettings } from '../platform/app-links.js';
-import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type NumberedNotice } from './change-notices.js';
+import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type ChangeNotice, type NumberedNotice } from './change-notices.js';
+import { ChangeNoticeRelay } from './notice-relay.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
 import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader, previewShareOrigin,
@@ -273,6 +274,16 @@ import { CHECKOUT_DISCLOSURES, assertPaidLaunchReady, assertPolicyAcceptance,
 export interface GatewayDeps {
   /** Primary startup/recovery and worker liveness, independent of DB health. */
   runtimeReady?: () => boolean;
+  /** Carry change notices between this installation's gateways through the
+   * database (`ChangeNoticeRelay`): on by default on PostgreSQL, where two apps
+   * can serve one installation (wiki planned/deploy-drain). */
+  shareChangeNotices?: boolean;
+  /** Another app of this installation runs beside this one: a deploy drain,
+   * with this one draining or booting beside the drainer (wiki
+   * planned/deploy-drain). Only then do change notices travel between them,
+   * and does the edge wait for this app to be ready before sending it requests.
+   * Default: never (one app). */
+  besideAnotherApp?: () => boolean;
   /** The separate activity process's Store transaction timings, if any. */
   workerStoreMetrics?: () => import('../store/transaction-metrics.js').StoreMetricsSnapshot | undefined;
   /** The worker's memory for /api/metrics (RT-35): its child's last report,
@@ -1188,6 +1199,11 @@ export class Gateway {
   private knownTimeZones = new Map<string, string>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
   private closing = false;
+  /** Handed off to a new release beside this one (wiki planned/deploy-drain):
+   * the edge sends it nothing new, its browsers move over, and it serves only
+   * its own draining turns (and a straggling request). */
+  private handedOff = false;
+  private socketServers: WebSocketServer[] = [];
   /** Browsing relays and the task computers they serve (wiki features/browsing-relay). */
   relayHub?: RelayHub;
   private terminalStarts = new Set<Promise<void>>();
@@ -1223,6 +1239,13 @@ export class Gateway {
   private identityTokens = new Map<string, { apiToken: string; fingerprint: string; expiresAt: number; userId: string }>();
   private fanout!: DurableEventFanout;
   private changes = new ChangeNotices();
+  private noticeRelay?: ChangeNoticeRelay;
+  /** Publish a notice on this gateway's sockets and, unless it is derived from a
+   * durable event every gateway hears itself, on the other gateways'. */
+  private publishChange(notice: ChangeNotice, share = true): void {
+    this.changes.publish(notice);
+    if (share) this.noticeRelay?.share(notice);
+  }
   /** Remotes verified during this gateway process. Persisted links are retried
    * once after every restart so interrupted first pushes self-heal. */
   private wikiWork = new Set<Promise<void>>();
@@ -1457,7 +1480,7 @@ export class Gateway {
     // A task landing or a branch moving changes its project's files (change-notices.ts):
     // one listener for the whole gateway, whichever process recorded the event.
     this.fanout.on((event, projectId) => {
-      if (projectId && filesChangedByEvent(event)) return this.filesChanged([projectId]);
+      if (projectId && filesChangedByEvent(event)) return this.filesChanged([projectId], undefined, false);
     });
     // Device OAuth finishes in the provider CLI after `/accounts/connect` has
     // returned. Refreshing only in that request races the eventual auth.json and
@@ -1515,11 +1538,11 @@ export class Gateway {
 
   /** Tell the projects' readers their files changed (`area: 'files'`; wiki
    * features/live-updates): the apps' offline copies re-check their pins. */
-  private async filesChanged(projectIds: Iterable<string>, client?: unknown): Promise<void> {
+  private async filesChanged(projectIds: Iterable<string>, client?: unknown, share = true): Promise<void> {
     for (const projectId of new Set(projectIds)) {
       const organizationId = await this.deps.store.projectOrganizationAsync(projectId).catch(() => undefined);
       const tab = clientId(client);
-      if (organizationId) this.changes.publish({ area: 'files', organizationId, projectId, ...(tab ? { client: tab } : {}) });
+      if (organizationId) this.publishChange({ area: 'files', organizationId, projectId, ...(tab ? { client: tab } : {}) }, share);
     }
   }
 
@@ -2292,7 +2315,24 @@ export class Gateway {
     return record ? record.principal : undefined;
   }
 
+  /**
+   * A new release now serves this installation (wiki planned/deploy-drain):
+   * the edge stops sending requests here (`/api/health/serving` answers 503),
+   * no new socket is accepted, and every open one closes, so browsers,
+   * extensions and relays reconnect — through the edge, to the new release.
+   * Requests keep being answered: this app's own draining turns call it.
+   */
+  handOff(): void {
+    if (this.handedOff) return;
+    this.handedOff = true;
+    for (const wss of this.socketServers) for (const ws of wss.clients) ws.close(1012, 'tavya was updated; reconnect');
+  }
+
   async listen(preferredPort = DEFAULT_GATEWAY_PORT): Promise<{ url: string; internalUrl: string; port: number; close: () => Promise<void> }> {
+    if (this.deps.shareChangeNotices ?? this.deps.store.db.dialect === 'postgres') {
+      this.noticeRelay = new ChangeNoticeRelay(this.deps.store, this.changes, { active: () => this.deps.besideAnotherApp?.() ?? false });
+      await this.noticeRelay.start();
+    }
     const port = await findFreePortFrom(preferredPort);
     const bindHost = process.env.KARMAX_HOST?.trim() || '127.0.0.1';
     this.operationalMetrics = new GatewayMetrics(this.deps.memory);
@@ -2339,9 +2379,10 @@ export class Gateway {
         settled: (request) => relayApi.relayAskSettled(request) } } : {}) });
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
+    this.socketServers = [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser];
     server.on('upgrade', (req, socket, head) => {
       const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size + wssBrowser.clients.size;
-      if (this.closing || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
+      if (this.closing || this.handedOff || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
         socket.destroy(); return;
       }
       pendingUpgrades++;
@@ -2479,6 +2520,7 @@ export class Gateway {
           this.gitPassAutoSyncTimer = undefined;
           try { await this.reviewActions.stopAll(); } finally {
           this.fanout.close();
+          await this.noticeRelay?.stop().catch(() => undefined);
           this.operationalMetrics?.close();
           // `WebSocketServer.close()` does not terminate existing upgraded
           // sockets, and `http.Server.close()` waits for them forever. A stale
@@ -2767,7 +2809,7 @@ export class Gateway {
     // the reviewer's authenticated application cookies.
     if (onPreviewOrigin && this.requestIsShareHost(req)) return this.serveSharePage(req, res, url);
     if (onPreviewOrigin) return this.serveLeasedPreview(req, res, url);
-    if (p.startsWith('/api/') && p !== '/api/health/live' && this.deps.runtimeReady?.() === false)
+    if (p.startsWith('/api/') && p !== '/api/health/live' && p !== '/api/health/serving' && this.deps.runtimeReady?.() === false)
       return this.json(res, 503, { ok: false, error: 'runtime is not ready', ts: Date.now() });
     if (previewOrigin && !onPreviewOrigin && p.startsWith('/preview/')) {
       const leaseId = p.match(/^\/preview\/([^/]+)/)?.[1];
@@ -3478,6 +3520,16 @@ export class Gateway {
     const revision = releaseRevision();
     const revisionField = revision ? { revision } : {};
     if (p === '/api/health/live' && method === 'GET') return this.json(res, 200, { ok: true, ...revisionField, ts: Date.now() });
+    // Whether the edge should send this app new requests (deploy/Caddyfile's
+    // health check): not handed off to a new release beside it, and, while
+    // another app runs beside this one (a drain), ready. One app alone always
+    // says yes, so the edge treats it as before the drain existed: while it
+    // boots or its worker fails, /api/* answers 503 and every page still
+    // serves. Reads no database, so a database blip never empties the edge.
+    if (p === '/api/health/serving' && method === 'GET') {
+      const serving = !this.handedOff && (this.deps.runtimeReady?.() !== false || !(this.deps.besideAnotherApp?.() ?? false));
+      return this.json(res, serving ? 200 : 503, { ok: serving, ...(this.handedOff ? { handedOff: true } : {}), ...revisionField, ts: Date.now() });
+    }
     if (p === '/api/health/ready' && method === 'GET') {
       try {
         await withTimeout(this.deps.store.checkDatabaseAsync(), 2_000);
@@ -3579,10 +3631,10 @@ export class Gateway {
         const notice = changeNoticeFor({ method, path: p, status: res.statusCode, capability: required,
           scope: await writtenScope(requestedScope, authRecord, store),
           userId: callerIdentity.humanSubject?.userId, client: req.headers[CONSOLE_CLIENT_HEADER] });
-        if (notice) this.changes.publish(notice);
+        if (notice) this.publishChange(notice);
         // A read or answer of one's ask is news to one's linked accounts' pages too (#1596: their alert goes).
         if (notice?.personal && notice.area === 'inbox')
-          for (const linked of await store.linkedAccounts(notice.personal)) this.changes.publish({ area: 'inbox', personal: linked });
+          for (const linked of await store.linkedAccounts(notice.personal)) this.publishChange({ area: 'inbox', personal: linked });
         if (filesChangedByRequest({ method, path: p, status: res.statusCode })) {
           const scope = await writtenScope(requestedScope, authRecord, store);
           if (scope.projectId) await this.filesChanged([scope.projectId], req.headers[CONSOLE_CLIENT_HEADER]);
@@ -5877,7 +5929,7 @@ export class Gateway {
         if (!(await store.hasOrganizationMembershipAsync(organizationId, subject.userId))) return this.json(res, 404, { error: 'organization not found' });
         const ask = await store.createTestAsk(subject.userId, organizationId, urgency as import('../domain/types.js').Urgency);
         // Every page of theirs reads its inbox again, this one too (no `client`): the arrival is the real one.
-        this.changes.publish({ area: 'inbox', personal: subject.userId, organizationId });
+        this.publishChange({ area: 'inbox', personal: subject.userId, organizationId });
         return this.json(res, 200, { ask, endsAt: ask.createdAt + TEST_ASK_MS });
       }
       // What a test (or any ask of theirs) did: each surface's receipts and what each push service answered.
@@ -5915,13 +5967,13 @@ export class Gateway {
           const to = await this.deps.identity?.userByEmail(email);
           if (to?.id === subject.userId) return this.json(res, 400, { error: 'That is this account.' });
           await store.requestAccountLink(subject.userId, email, to?.id);
-          if (to) this.changes.publish({ area: 'user', personal: to.id });
+          if (to) this.publishChange({ area: 'user', personal: to.id });
           // The same answer whether or not the account exists: nothing to learn here.
           return this.json(res, 200, { requested: email.toLowerCase() });
         }
         if (other && accept && method === 'POST') {
           if (!(await store.acceptAccountLink(subject.userId, other))) return this.json(res, 404, { error: 'That request has ended. Ask again from the other account.' });
-          this.changes.publish({ area: 'user', personal: other });
+          this.publishChange({ area: 'user', personal: other });
           return this.json(res, 200, { linked: other });
         }
         if (other && !accept && method === 'DELETE') {
@@ -5931,8 +5983,8 @@ export class Gateway {
             await store.cancelAccountLinkRequest(subject.userId, email, (await this.deps.identity?.userByEmail(email))?.id);
           } else {
             await store.unlinkAccount(subject.userId, other);
-            this.changes.publish({ area: 'user', personal: other });
-            this.changes.publish({ area: 'inbox', personal: other });
+            this.publishChange({ area: 'user', personal: other });
+            this.publishChange({ area: 'inbox', personal: other });
           }
           return this.json(res, 200, { ok: true });
         }
@@ -17077,7 +17129,7 @@ export class Gateway {
 
   /** Pages of these people read their inbox again (a linked account's ask came or went: #1596). */
   inboxChanged(userIds: readonly string[]): void {
-    for (const userId of new Set(userIds)) this.changes.publish({ area: 'inbox', personal: userId });
+    for (const userId of new Set(userIds)) this.publishChange({ area: 'inbox', personal: userId });
   }
 
   /** A person's linked accounts' open high and critical asks, as their alerts show them (#1596). */

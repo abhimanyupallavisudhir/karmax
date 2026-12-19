@@ -602,6 +602,7 @@ export const PLATFORM_API_CATALOG = {
     'POST /api/attachments (JSON dataUrl or image bytes)', 'POST /api/files (raw prompt file bytes)',
     'GET /api/attachments/:attachmentId',
     'POST /api/logout', 'GET /api/health/live', 'GET /api/health/ready',
+    'GET /api/health/serving (for the edge\'s health check: 200 while this app should get requests; 503 once a deploy has handed off to a new release, or while it is not ready beside another app during a deploy drain; reads no database)',
     'GET /api/platform (this catalog)', 'WS /ws (authorized event stream)',
   ],
 } as const;
