@@ -658,25 +658,80 @@ export type FeedCursor = { modified: number; entry: string } | 'done';
  * named in `cursors`; `cursors` holds the extractors elsewhere (one whose
  * queue was full stayed where it was while the others went on, or one went
  * through every file first). `done` once every extractor is through.
+ *
+ * `cursors` is stamped with the row it was written with (`"@"`: modified,
+ * entry, done, fed, read, updatedAt). A release that predates the column
+ * (during a deploy's drain, or after a rollback) moves, restarts or ends the
+ * feed without touching it; the stamp then no longer matches, and
+ * {@link feedPlaces} reads each extractor's place so that none skips a file.
  */
-export interface DeriveFeed { projectId: string; signature: string; modified: number; entry: string; cursors?: Record<string, FeedCursor>;
-  done: boolean; fed: number; read: number; updatedAt: number }
-const feedOf = (row: Row): DeriveFeed => ({ projectId: String(row.projectId), signature: String(row.signature), modified: Number(row.modified), entry: String(row.entry),
-  ...(text(row.cursors) ? { cursors: cursorsOf(text(row.cursors)!) } : {}),
-  done: !!Number(row.done), fed: Number(row.fed), read: Number(row.read), updatedAt: Number(row.updatedAt) });
-function cursorsOf(json: string): Record<string, FeedCursor> | undefined {
+export interface DeriveFeed { projectId: string; signature: string; modified: number; entry: string; done: boolean; fed: number; read: number; updatedAt: number;
+  cursors?: Record<string, FeedCursor>;
+  /** How `cursors` stands: written with this very row, written before another release changed the row, or unreadable. */
+  cursorsState?: 'current' | 'stale' | 'unreadable';
+  /** Stale: the shared place when `cursors` was written (where every extractor not named in it was then). */
+  cursorsBase?: FeedCursor }
+type FeedRow = Pick<DeriveFeed, 'modified' | 'entry' | 'done' | 'fed' | 'read' | 'updatedAt'>;
+const stampOf = (row: FeedRow) => [row.modified, row.entry, row.done ? 1 : 0, row.fed, row.read, row.updatedAt];
+const feedOf = (row: Row): DeriveFeed => {
+  const feed: DeriveFeed = { projectId: String(row.projectId), signature: String(row.signature), modified: Number(row.modified), entry: String(row.entry),
+    done: !!Number(row.done), fed: Number(row.fed), read: Number(row.read), updatedAt: Number(row.updatedAt) };
+  const json = text(row.cursors);
+  if (!json) return feed;
+  const parsed = cursorsOf(json);
+  const stamp = parsed?.stamp;
+  if (!parsed || !Array.isArray(stamp) || typeof stamp[0] !== 'number' || typeof stamp[1] !== 'string') return { ...feed, cursorsState: 'unreadable' };
+  if (JSON.stringify(stamp) === JSON.stringify(stampOf(feed))) return { ...feed, cursors: parsed.cursors, cursorsState: 'current' };
+  return { ...feed, cursors: parsed.cursors, cursorsState: 'stale', cursorsBase: stamp[2] === 1 ? 'done' : { modified: stamp[0], entry: stamp[1] } };
+};
+function cursorsOf(json: string): { cursors: Record<string, FeedCursor>; stamp: unknown } | undefined {
   try {
-    const parsed = JSON.parse(json) as Record<string, unknown>;
+    const parsed = JSON.parse(json) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
     const cursors: Record<string, FeedCursor> = {};
-    for (const [name, value] of Object.entries(parsed ?? {})) {
+    for (const [name, value] of Object.entries(parsed)) {
+      if (name === '@') continue;
       if (value === 'done') cursors[name] = 'done';
       else if (Array.isArray(value) && typeof value[0] === 'number' && typeof value[1] === 'string') cursors[name] = { modified: value[0], entry: value[1] };
+      else return undefined;
     }
-    return cursors;
+    return { cursors, stamp: (parsed as Record<string, unknown>)['@'] };
   } catch { return undefined; }
 }
-const cursorsJson = (cursors: Record<string, FeedCursor> | undefined) => cursors && Object.keys(cursors).length
-  ? JSON.stringify(Object.fromEntries(Object.entries(cursors).map(([name, cursor]) => [name, cursor === 'done' ? 'done' : [cursor.modified, cursor.entry]]))) : null;
+const cursorsJson = (cursors: Record<string, FeedCursor> | undefined, row: FeedRow) => cursors && Object.keys(cursors).length
+  ? JSON.stringify({ '@': stampOf(row), ...Object.fromEntries(Object.entries(cursors).map(([name, cursor]) => [name, cursor === 'done' ? 'done' : [cursor.modified, cursor.entry]])) })
+  : null;
+
+/** Whether place `a` comes before place `b` in the name index's order (asked of the database: its collation orders the entries). */
+async function placeBefore(db: SqlDatabase, a: { modified: number; entry: string }, b: { modified: number; entry: string }): Promise<boolean> {
+  const row = await db.prepare('SELECT CASE WHEN (CAST(? AS BIGINT), CAST(? AS TEXT)) < (CAST(? AS BIGINT), CAST(? AS TEXT)) THEN 1 ELSE 0 END AS before')
+    .get(a.modified, a.entry, b.modified, b.entry) as Row | undefined;
+  return Number(row?.before) === 1;
+}
+
+/**
+ * Each extractor's place in a feed. Current `cursors`: its own, else the
+ * shared one. Stale (another release wrote the row since, knowing only the
+ * shared place): the earlier of its own (else the shared place `cursors` was
+ * written with) and the shared one now, `done` counting
+ * as the end — what the other release restarted or moved on, it fed for
+ * every extractor, and what this one had not reached, it still reads.
+ * Unreadable: every extractor from the start (what was queued or made
+ * already is not queued again).
+ */
+export async function feedPlaces(db: SqlDatabase, feed: DeriveFeed, extractors: readonly string[]): Promise<Map<string, FeedCursor>> {
+  const shared: FeedCursor = feed.done ? 'done' : { modified: feed.modified, entry: feed.entry };
+  const places = new Map<string, FeedCursor>();
+  for (const name of extractors) {
+    if (feed.cursorsState === 'unreadable') { places.set(name, { modified: -1, entry: '' }); continue; }
+    if (feed.cursorsState !== 'stale') { places.set(name, feed.cursors?.[name] ?? shared); continue; }
+    const own = feed.cursors?.[name] ?? feed.cursorsBase!;
+    if (own === 'done') places.set(name, shared);
+    else if (shared === 'done') places.set(name, own);
+    else places.set(name, (await placeBefore(db, own, shared)) ? own : shared);
+  }
+  return places;
+}
 
 /** Every project the index holds gets a feed for the extractors of `signature`; a feed made for others starts again. Returns how many are to do. */
 export async function noteFeeds(db: SqlDatabase, signature: string, now = Date.now()): Promise<number> {
@@ -695,12 +750,18 @@ export async function restartFeed(db: SqlDatabase, projectId: string, signature:
     updatedAt = excluded.updatedAt`).run(projectId, signature, now);
 }
 
-/** Feeds still to do, least recently moved first; `after` the last of a previous page (a held feed is left as it is, so the next page goes past it). */
+/**
+ * Feeds still to do, least recently moved first; `after` the last of a
+ * previous page (a held feed is left as it is, so the next page goes past it).
+ * A feed this release ends has no `cursors`: one done with `cursors` was
+ * ended by a release that knew only the shared place, and an extractor it
+ * left behind still has files to read.
+ */
 export async function feedsToRun(db: SqlDatabase, limit = 20, after?: Pick<DeriveFeed, 'updatedAt' | 'projectId'>): Promise<DeriveFeed[]> {
   const rows = after
-    ? await db.prepare('SELECT * FROM file_text_feeds WHERE done = 0 AND (updatedAt, projectId) > (?, ?) ORDER BY updatedAt, projectId LIMIT ?')
+    ? await db.prepare('SELECT * FROM file_text_feeds WHERE (done = 0 OR cursors IS NOT NULL) AND (updatedAt, projectId) > (?, ?) ORDER BY updatedAt, projectId LIMIT ?')
       .all(after.updatedAt, after.projectId, limit) as Row[]
-    : await db.prepare('SELECT * FROM file_text_feeds WHERE done = 0 ORDER BY updatedAt, projectId LIMIT ?').all(limit) as Row[];
+    : await db.prepare('SELECT * FROM file_text_feeds WHERE done = 0 OR cursors IS NOT NULL ORDER BY updatedAt, projectId LIMIT ?').all(limit) as Row[];
   return rows.map(feedOf);
 }
 
@@ -709,10 +770,20 @@ export async function deriveFeed(db: SqlDatabase, projectId: string): Promise<De
   return row ? feedOf(row) : undefined;
 }
 
-export async function updateFeed(db: SqlDatabase, projectId: string,
-  fields: Pick<DeriveFeed, 'modified' | 'entry' | 'done' | 'fed' | 'read' | 'updatedAt'> & Pick<DeriveFeed, 'cursors'>): Promise<void> {
-  await db.prepare('UPDATE file_text_feeds SET modified = ?, entry = ?, cursors = ?, done = ?, fed = ?, read = ?, updatedAt = ? WHERE projectId = ?')
-    .run(fields.modified, fields.entry, cursorsJson(fields.cursors), fields.done ? 1 : 0, fields.fed, fields.read, fields.updatedAt, projectId);
+/**
+ * A feed's new places, written only if its row is still as `read` (nothing
+ * restarted it, and no other release or server moved it, while the step
+ * ran); false when it was not, and the step's places are dropped (what it
+ * queued stays queued, and is not queued twice).
+ */
+export async function updateFeed(db: SqlDatabase, projectId: string, fields: FeedRow & Pick<DeriveFeed, 'cursors'>, read?: DeriveFeed): Promise<boolean> {
+  const set = 'UPDATE file_text_feeds SET modified = ?, entry = ?, cursors = ?, done = ?, fed = ?, read = ?, updatedAt = ? WHERE projectId = ?';
+  const values = [fields.modified, fields.entry, cursorsJson(fields.cursors, fields), fields.done ? 1 : 0, fields.fed, fields.read, fields.updatedAt, projectId];
+  const result = read
+    ? await db.prepare(`${set} AND modified = ? AND entry = ? AND done = ? AND fed = ? AND read = ? AND updatedAt = ?`)
+      .run(...values, read.modified, read.entry, read.done ? 1 : 0, read.fed, read.read, read.updatedAt)
+    : await db.prepare(set).run(...values);
+  return Number(result.changes ?? 0) > 0;
 }
 
 /** A project's files after a feed's cursor, by (modified, id): one range of the recency index, each with its place and folder. */

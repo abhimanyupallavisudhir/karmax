@@ -11,7 +11,7 @@ import { changesFromDiff } from '../domain/file-activity.js';
 import { OUTSIDE_SHARE, type ShareRoot } from '../domain/file-shares.js';
 import {
   Folders, applyChanges, clearPlace, countPlace, deleteOrganizationTexts, feedCandidates, feedsToRun, indexedPlace, indexedPlaces, lockPlace, noteFeeds,
-  notePlace, onIndexWork, placesToIndex, putFolderListing, restartFeed, searchIndex, sharedTrigrams, sweepGone, updateFeed, updatePlace, type DeriveFeed, type FeedCursor,
+  notePlace, onIndexWork, placesToIndex, putFolderListing, restartFeed, searchIndex, sharedTrigrams, sweepGone, updateFeed, updatePlace, feedPlaces, type DeriveFeed, type FeedCursor,
   type IndexEntry, type IndexHit, type IndexedPlace, type SearchArea, type SearchCursor,
 } from '../store/file-search.js';
 import { backfillRoom, enqueueDerivations, textsLock, type DeriveSighting } from '../store/derivatives.js';
@@ -334,6 +334,8 @@ const FEED_RETRY_MS = 2_000;
 const FEED_RETRY_MAX_MS = 60_000;
 /** Feeds read at a time while looking for one with an extractor that has room. */
 const FEED_PAGE = 50;
+/** How long a held feed trusts its project's organization as last read (a project moved to another organization is counted against its new one after this). */
+const FEED_ORGANIZATION_MS = 10 * 60_000;
 /** Whether some text extractor wants a file (by its name and size). */
 const extractable = (name: string, size: number | undefined) => EXTRACTORS.some((extractor) => extractor.accepts({ name, ...(size !== undefined ? { size } : {}) }));
 const nameOfPath = (path: string) => path.slice(path.lastIndexOf('/') + 1);
@@ -396,6 +398,10 @@ export class FilesIndexer {
   /** The earliest hold among the feeds this run passed over: when to look again. */
   private feedHeldUntil: number | undefined;
   private feedRetry: ReturnType<typeof setTimeout> | undefined;
+  /** Each feed's organization, as last read: a held feed is passed over without a query for FEED_ORGANIZATION_MS (one served reads it again). */
+  private readonly feedOrganizations = new Map<string, { organizationId: string; at: number }>();
+  /** Feeds whose places could not be read, told once. */
+  private readonly feedWarned = new Set<string>();
   /** Folders and files written this second, for the rate (KARMAX_FILE_INDEX_RATE). */
   private bucket = { at: 0, used: 0 };
 
@@ -762,10 +768,13 @@ export class FilesIndexer {
       const page = await feedsToRun(db, FEED_PAGE, after);
       for (const feed of page) {
         if (this.halted) return false;
-        const organizationId = (await this.deps.store.getProject(feed.projectId))?.organizationId;
-        if (!organizationId) { await updateFeed(db, feed.projectId, { ...feed, done: true, updatedAt: this.now() }); return true; }
-        const places = new Map<string, FeedCursor>(EXTRACTORS.map((extractor) => [extractor.name,
-          feed.cursors?.[extractor.name] ?? { modified: feed.modified, entry: feed.entry }]));
+        const organizationId = await this.feedOrganization(feed.projectId);
+        if (!organizationId) { await updateFeed(db, feed.projectId, { ...feed, cursors: undefined, done: true, updatedAt: this.now() }); return true; }
+        if (feed.cursorsState === 'unreadable' && !this.feedWarned.has(feed.projectId)) {
+          this.feedWarned.add(feed.projectId);
+          console.warn(`[file search] feed of ${feed.projectId}: its extractors' places cannot be read; each starts again from the first file (what was queued or made already is not queued again)`);
+        }
+        const places = await feedPlaces(db, feed, EXTRACTORS.map((extractor) => extractor.name));
         const waiting = EXTRACTORS.filter((extractor) => places.get(extractor.name) !== 'done');
         const room = await this.feedRoom(organizationId, waiting.map((extractor) => extractor.name));
         // Extractors at one place read the index together, each up to its own room.
@@ -783,6 +792,9 @@ export class FilesIndexer {
           this.feedHeldUntil = Math.min(this.feedHeldUntil ?? Number.POSITIVE_INFINITY, until);
           continue;
         }
+        // Served: its organization as it is now (a project can move to another; the cache only lets a held feed be passed over cheaply).
+        this.feedOrganizations.delete(feed.projectId);
+        if ((await this.feedOrganization(feed.projectId)) !== organizationId) return true;
         let read = 0, fed = 0;
         for (const group of groups.values()) {
           const step = await this.feedFrom(feed.projectId, organizationId, group.from, group.extractors, room);
@@ -790,13 +802,26 @@ export class FilesIndexer {
           fed += step.fed;
           for (const [name, place] of step.places) places.set(name, place);
         }
-        await updateFeed(db, feed.projectId, { ...packPlaces(feed, places), fed: feed.fed + fed, read: feed.read + read, updatedAt: this.now() });
+        // Written only if nothing restarted or moved the feed meanwhile (contents turned on again, another release): else the next step reads it as it is now.
+        await updateFeed(db, feed.projectId, { ...packPlaces(feed, places), fed: feed.fed + fed, read: feed.read + read, updatedAt: this.now() }, feed);
         await this.pace(read);
         return true;
       }
       if (page.length < FEED_PAGE) return false;
       after = page.at(-1);
     }
+  }
+
+  private async feedOrganization(projectId: string): Promise<string | undefined> {
+    const known = this.feedOrganizations.get(projectId);
+    if (known && this.now() - known.at < FEED_ORGANIZATION_MS) return known.organizationId;
+    this.feedOrganizations.delete(projectId);
+    const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? undefined;
+    if (organizationId) {
+      if (this.feedOrganizations.size >= 10_000) this.feedOrganizations.delete(this.feedOrganizations.keys().next().value!);
+      this.feedOrganizations.set(projectId, { organizationId, at: this.now() });
+    }
+    return organizationId;
   }
 
   /** Each extractor's room in the organization's queue; one held (found full a moment ago) is not counted again before its hold ends. */

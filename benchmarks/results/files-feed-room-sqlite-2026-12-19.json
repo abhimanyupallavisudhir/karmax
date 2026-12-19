@@ -1,5 +1,5 @@
 {
-  "at": "2026-12-19T02:28:57.744Z",
+  "at": "2026-12-19T03:39:53.145Z",
   "database": "SQLite",
   "host": {
     "cpus": 8,
@@ -41,16 +41,16 @@
   },
   "roomCheck": {
     "before": {
-      "p50Ms": 1.948,
-      "p95Ms": 2.586
+      "p50Ms": 1.931,
+      "p95Ms": 2.029
     },
     "afterAllFour": {
-      "p50Ms": 0.331,
-      "p95Ms": 0.477
+      "p50Ms": 0.304,
+      "p95Ms": 0.346
     },
     "afterOcrHeld": {
-      "p50Ms": 0.223,
-      "p95Ms": 0.287
+      "p50Ms": 0.225,
+      "p95Ms": 0.263
     }
   },
   "touches": {
@@ -58,52 +58,74 @@
       {
         "feedWrites": 76,
         "roomCounts": 87,
-        "feedReads": 135
+        "feedReads": 135,
+        "projectReads": 150
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60,
+        "projectReads": 75
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60,
+        "projectReads": 0
       }
     ],
     "feeds": 75,
