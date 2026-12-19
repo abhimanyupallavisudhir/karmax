@@ -437,7 +437,12 @@ async function main() {
   const delivery = new DeliveryDispatcher(store, deliveryAdapters, async (id) => {
     const user = await identity.userById(id);
     return user ? { id: user.id, name: user.name, email: user.email } : undefined;
-  }, undefined, () => pushDelivery.sweepClears());
+  }, undefined, async () => {
+    // Profile tests end by themselves (#1596); their notifications close with the sweep below.
+    const ended = await store.expireTestAsks();
+    if (ended.length) gateway.inboxChanged(ended);
+    return pushDelivery.sweepClears();
+  });
   // Hosted-plan billing is deliberately a different provider and ledger from
   // the agent card registry above. Self-hosted installs construct the service so
   // status calls can report "unmetered", but it never contacts Stripe there.
@@ -591,6 +596,8 @@ async function main() {
     ],
     remoteAccess,
   }));
+  // A linked account's urgent ask reaches this person's open pages at once (#1596).
+  store.linkedAsksChanged = (userIds) => gateway.inboxChanged(userIds);
   const preferred = process.env.KARMAX_PORT ? Number(process.env.KARMAX_PORT) : undefined;
   const { url, internalUrl, port, close: closeGateway } = await gateway.listen(preferred);
   gatewayPort = port;

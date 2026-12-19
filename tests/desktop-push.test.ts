@@ -35,10 +35,12 @@ async function waitFor(check: () => boolean, ms = 3000) {
   while (Date.now() < until) { if (check() && ms > 200) return; await new Promise((r) => setTimeout(r, 25)); }
 }
 
-function adapter() {
+function adapter(now?: number) {
   return new PushDeliveryAdapter({ store: f.g.store, keys: async () => vapid, siteName: async () => 'tavya', desktop: sockets,
-    fetcher: (async () => new Response(null, { status: 201 })) as unknown as typeof fetch });
+    fetcher: (async () => new Response(null, { status: 201 })) as unknown as typeof fetch, ...(now ? { now: () => now } : {}) });
 }
+/** Midday in the time zone a test below gives the person (Asia/Kolkata): outside quiet hours whenever the suite runs. */
+const KOLKATA_NOON = Date.UTC(2026, 11, 18, 6, 30);
 const inbox = (id: string, urgency: InboxItem['urgency'] = 'high'): InboxItem => ({ id, organizationId: f.organization.id, userId: f.user.id,
   eventSeq: 1, taskId: 'task_x', kind: 'review-requested', urgency, unread: true, actionable: true, createdAt: Date.now() });
 
@@ -65,7 +67,7 @@ describe('desktop push devices', () => {
     await adapter().deliver({ inbox: inbox('inbox_reach'), task: { id: 'task_x', num: 7, title: 'Fix the login' }, queuedAt: Date.now() - 10 * 60_000 });
     await waitFor(() => app.received.some((m) => m.type === 'push'));
     expect(app.received.find((m) => m.type === 'push')).toEqual({ type: 'push', deviceId: device.id, title: 'Review #7',
-      body: 'Fix the login', url: '/inbox', tag: 'tavya:task_x', urgency: 'high', id: expect.any(String) });
+      body: 'Fix the login', url: '/inbox', tag: 'tavya:task_x', urgency: 'high', id: expect.any(String), ask: 'inbox_reach' });
     expect(tab.received.some((m) => m.type === 'push')).toBe(false);
     const listed = (await f.call('GET', '/api/user/push-subscriptions', { cookie: f.cookie })).body as any[];
     expect(listed.find((entry) => entry.id === device.id).lastPushedAt).toBeGreaterThan(0);
@@ -97,7 +99,7 @@ describe('desktop push devices', () => {
 
   it('is skipped, not retried, while no connection announced it', async () => {
     await f.call('POST', '/api/user/push-subscriptions', { cookie: f.cookie }, { kind: 'desktop', key: 'desk-key-absent-00000000' });
-    await expect(adapter().deliver({ inbox: inbox('inbox_absent'), queuedAt: Date.now() - 10 * 60_000 })).resolves.toBeUndefined();
+    await expect(adapter(KOLKATA_NOON).deliver({ inbox: inbox('inbox_absent'), queuedAt: KOLKATA_NOON - 10 * 60_000 })).resolves.toBeUndefined();
   });
 
   // The console announces its device in the socket's onopen, before the gateway

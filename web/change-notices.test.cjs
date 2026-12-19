@@ -20,7 +20,7 @@ function page(state = {}) {
     loadProjects: async () => { calls.push(['projects']); }, loadOrganizations: async () => {}, renderRail: note('rail'),
     isTaskListTab: () => ['tasks', 'home', 'inbox'].includes(ctx.S.tab), refreshForMeCounts: () => {}, scheduleTaskPageRender: note('task page'), loadOrg: async () => { calls.push(['tags+views']); return true; },
     loadOrgViews: async () => { calls.push(['org views']); }, bgRenderMain: note('render'),
-    taskRecord: (id) => (state.records || {})[id],
+    taskRecord: (id) => (state.records || {})[id], readAccountLinks: note('account links'),
     setTimeout: (run) => { timers.push(run); return timers.length; },
   });
   vm.runInContext(`let structureReload = null;\n${['applyChangeNotice', 'readPreferences', 'changeTouchesOpenTask', 'scheduleStructureReload', 'isCrossProjectList'].map(fn).join('\n')}`, ctx);
@@ -54,7 +54,8 @@ test('an ask the inbox holds follows a write to its task; my own read state foll
   assert.deepEqual(holding.notice({ projectId: 'p', taskId: 't' }), ['inbox o', 'list']);
   assert.deepEqual(holding.notice({ projectId: 'p', taskId: 'x' }), ['list']);
   assert.deepEqual(page({ tab: 'settings' }).notice({ area: 'inbox', own: true }), ['inbox o'], 'read on my phone: the bell here follows');
-  assert.deepEqual(page({ tab: 'settings' }).notice({ area: 'user', own: true }), ['/api/user/preferences'], 'a preference that follows me to every device');
+  assert.deepEqual(page({ tab: 'settings' }).notice({ area: 'user', own: true }), ['/api/user/preferences', 'account links'],
+    'a preference that follows me to every device, and the accounts linked with mine (#1596: a link made elsewhere alerts here at once)');
   const made = page({ tab: 'settings' });
   assert.deepEqual(made.notice({ area: 'organization', own: true, organizationId: undefined }), []);
   assert.equal(made.timers.length, 1, 'an organization I made elsewhere: the sidebar reads again');
@@ -157,7 +158,7 @@ test('the inbox changing re-reads the list on screen, and reads what arrived abo
     scheduleHomeRefresh: () => calls.push('bell page'), refreshListQuietly: () => calls.push('list'),
     checkMissedAlert: async () => {},
     readAsksOnScreen: () => { calls.push('read on screen'); if (ctx.S.selected) for (const item of ctx.S.inbox) if (item.taskId === ctx.S.selected) item.unread = false; } });
-  vm.runInContext(`${fn('loadInbox')}\n${fn('inboxState')}`, ctx);
+  vm.runInContext(`${fn('loadInbox')}\n${fn('inboxState')}\n${fn('linkedInboxItem')}`, ctx);
   await ctx.loadInbox();
   assert.deepEqual(calls, ['read on screen', 'announce '], 'the first load is the list’s own first read');
   calls.length = 0;

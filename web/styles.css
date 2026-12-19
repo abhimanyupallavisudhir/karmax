@@ -6966,3 +6966,8 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .shot-brand { display: flex; flex: none; align-items: center; gap: 7px; margin-left: auto; color: var(--ink); }
 .shot-brand img { width: 20px; height: 20px; border-radius: 6px; }
 .shot-brand span { font-size: 15px; font-weight: 680; letter-spacing: -0.035em; font-variation-settings: "opsz" 32; }
+
+/* A linked account's ask opened in the other account's window (#1596). */
+.other-account { max-width:560px; margin:32px auto; }
+.other-account-link { display:flex; gap:8px; margin-top:12px; }
+.other-account-link input { flex:1; min-width:0; }

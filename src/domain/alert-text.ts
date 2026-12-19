@@ -197,6 +197,11 @@ function noticeText(subject: Record<string, unknown>, organization: string): Ale
     case 'storage': return { title: subject.stage === 'deleted' ? 'Stored data was removed' : 'Free up storage', body: organization };
     case 'compute': return { title: subject.trial ? 'Choose a plan' : 'Add credits', body: organization };
     case 'billing': return { title: 'Update the payment method', body: organization };
+    // Profile → Notifications → Test (#1596): a real ask of the person to themself, through the real path.
+    case 'test': {
+      const level = ['low', 'normal', 'high', 'critical'].includes(String(subject.urgency)) ? String(subject.urgency) : 'critical';
+      return { title: `Test ${level} notification`, body: 'Alerts reach this device' };
+    }
     case 'service-limit': {
       const service = scrubTaskTitle(subject.serviceName) || 'A service';
       const over = Number(subject.used) >= Number(subject.limit) && Number(subject.limit) > 0;

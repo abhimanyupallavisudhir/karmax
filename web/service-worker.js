@@ -72,8 +72,10 @@ self.addEventListener('fetch', (event) => {
 });
 
 // Web Push (wiki features/push-and-voice): the server sends {title, body, url,
-// tag, urgency, renotify, id}, encrypted for this browser. The tag is the
-// task's (`tavya:<task id>`), the same as the console's own popup for it, so a
+// tag, urgency, renotify, id, ask}, encrypted for this browser. The tag is the
+// task's (`tavya:<task id>`), the same as the console's own popup for it, which
+// the console shows through this worker's registration (#1596: a page's
+// `new Notification` is a separate notification whatever its tag), so a
 // task shows one notification, replaced by its next. `renotify` is the
 // server's call (louder than the last, or critical); a replacement otherwise
 // stays silent. {close: tag} takes a notification away once nothing about its
@@ -92,17 +94,39 @@ self.addEventListener('push', (event) => {
       await resync();
       return;
     }
+    const ask = typeof message.ask === 'string' ? message.ask : undefined;
     await self.registration.showNotification(message.title || 'tavya', {
       body: message.body || '',
       tag: message.tag || undefined,
-      data: { url: sameOrigin(message.url), id: typeof message.id === 'string' ? message.id : undefined },
+      data: { url: sameOrigin(message.url), id: typeof message.id === 'string' ? message.id : undefined, ask, surface: 'push', shownAt: Date.now() },
       icon: '/brand/icon-192.png',
       requireInteraction: message.urgency === 'critical',
       renotify: !!message.tag && message.renotify === true,
     });
+    if (ask) await receipt({ inboxId: ask, surface: 'push', outcome: 'shown', ...await pageState() });
     await resync(message.tag);
   })());
 });
+
+// Alert receipts (#1596, src/domain/alert-receipts.ts): each notification this
+// browser showed for an ask — a push, or a page's own popup (shown through this
+// worker so the two share one tag and replace each other) — and how it ended.
+// On Linux, Chrome reports any close by the desktop as the person's, so how long
+// it stood is what tells them apart.
+function receipt(entry) {
+  return fetch('/api/inbox/receipts', { method: 'POST', credentials: 'same-origin', keepalive: true,
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify({ receipts: [entry] }) }).catch(() => {});
+}
+async function pageState() {
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true }).catch(() => []);
+  return { visible: windows.some((client) => client.visibilityState === 'visible'), focused: windows.some((client) => client.focused) };
+}
+function ended(notification, outcome) {
+  const data = notification.data || {};
+  if (typeof data.ask !== 'string') return Promise.resolve();
+  return receipt({ inboxId: data.ask, surface: data.surface === 'popup' ? 'popup' : 'push', outcome,
+    ...(outcome === 'closed' && Number.isFinite(data.shownAt) ? { closeMs: Math.max(0, Date.now() - data.shownAt) } : {}) });
+}
 
 async function closeTag(tag) {
   for (const notification of await self.registration.getNotifications({ tag })) notification.close();
@@ -133,7 +157,7 @@ function report(notification, kind) {
     headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, event: kind }) }).catch(() => {});
 }
 
-self.addEventListener('notificationclose', (event) => event.waitUntil(report(event.notification, 'dismissed')));
+self.addEventListener('notificationclose', (event) => event.waitUntil(Promise.all([report(event.notification, 'dismissed'), ended(event.notification, 'closed')])));
 
 // Opens only this console's own pages, whatever a payload says.
 function sameOrigin(url) {
@@ -148,7 +172,7 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const url = sameOrigin(event.notification.data?.url);
   event.waitUntil((async () => {
-    await report(event.notification, 'opened');
+    await Promise.all([report(event.notification, 'opened'), ended(event.notification, 'opened')]);
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const open = windows.find((client) => new URL(client.url).origin === self.location.origin);
     if (open) {

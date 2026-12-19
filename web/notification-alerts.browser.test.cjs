@@ -31,7 +31,10 @@ const code = [
   statement('const URGENCY_LEVELS = '), statement('const NOTIFY_DEFAULTS = '), statement('const systemNotifications = '), statement('const alertsHere = '), statement('const liveInboxItem = '), statement('let pushTagsUnread = '),
   ...['urgencyRank', 'isInboxNotice', 'forMeCount', 'inboxRowLabel', 'notifyPrefs', 'inboxArrivals',
     'announceInbox', 'inboxTitle', 'showVisualNotification', 'showSystemNotification', 'syncNotificationAlerts', 'updateBell',
-    'markInboxItemReadLocally', 'markInboxItemRead', 'isNewTabClick', 'loadInbox', 'inboxState', 'resyncPushNotifications'].map(fn),
+    'markInboxItemReadLocally', 'markInboxItemRead', 'isNewTabClick', 'loadInbox', 'linkedInboxItem', 'inboxState', 'resyncPushNotifications',
+    'pageAlertState', 'closeWorkerPopups'].map(fn), statement('const workerPopups = '),
+  // Receipts go nowhere here; no desktop or phone app; an ask opens nowhere in particular.
+  'function alertReceipts() {}', 'function desktopShell() { return false; }', 'function nativeApp() { return false; }', 'function inboxItemRoute() { return null; }',
   'function refreshForMeCounts() {}', 'function syncDocumentTitle() {}', 'function syncAppBadge() {}', 'function syncRailNav() {}', 'function readAsksOnScreen() {}', 'async function checkMissedAlert() {}', 'function refreshListQuietly() {}',
 ].join('\n');
 
