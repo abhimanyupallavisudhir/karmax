@@ -10,7 +10,7 @@
 #
 # Like earlyoom, this polls MemAvailable (or, in a container such as a
 # Daytona sandbox, the cgroup's own limit) and, below 5% of RAM (64–256 MB), sends
-# SIGKILL to the process with the highest kernel oom_score. Unlike earlyoom it
+# SIGKILL to the process using the most memory. Unlike earlyoom it
 # needs no package or root, and it never kills the agent (claude/codex/opencode) or any
 # of its ancestors. The victim's stderr gets a one-line explanation first, so
 # the agent sees why its command died.
@@ -118,7 +118,12 @@ protected_pids() {
   done
 }
 
-# Sets $victim to the killable process with the highest oom_score, or ''.
+# Sets $victim to the killable process using the most memory (its resident
+# set), or ''. Not the one with the highest oom_score: that adds each
+# process's oom_score_adj, and Chrome raises its renderers' to 300 and more,
+# so the guard killed 20 MB renderers one after another while a 5 GB job
+# thrashed the machine until it stopped answering (pramana#231, 2026-12-19).
+# A process the kernel exempts (oom_score 0, oom_score_adj -1000) is never chosen.
 choose_victim() {
   protected_pids
   victim='' best=0
@@ -126,10 +131,14 @@ choose_victim() {
     pid=${dir##*/}
     case $protected in *" $pid "*) continue ;; esac
     read -r score < "$dir/oom_score" 2>/dev/null || continue
-    [ "$score" -gt "$best" ] || continue
+    [ "$score" -gt 0 ] 2>/dev/null || continue
+    adj=0
+    { read -r adj < "$dir/oom_score_adj"; } 2>/dev/null || adj=0
+    [ "$adj" = -1000 ] && continue
     read_status "$pid" 2>/dev/null || continue
     [ "$owner" = "$ME" ] || continue
-    victim=$pid best=$score
+    [ "$rss_kb" -gt "$best" ] 2>/dev/null || continue
+    victim=$pid best=$rss_kb
   done
 }
 

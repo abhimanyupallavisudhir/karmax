@@ -8,7 +8,7 @@ import pg from 'pg';
 import { afterEach, describe, expect, it } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { FILE_SHARE_REACH } from '../src/platform/authz/rules/file-shares.js';
-import { Derivations } from '../src/platform/derivations.js';
+import { Derivations, PDF_FIRST_MS } from '../src/platform/derivations.js';
 import type { FilesActivity } from '../src/platform/files-activity.js';
 import { Converters } from '../src/world/derive/converters.js';
 import type { ProjectFiles } from '../src/world/project-files.js';
@@ -357,10 +357,12 @@ describe.skipIf(!extractTools).each(backends)('text for search ($name)', ({ post
     expect(byPath['site/data/raw/scans/receipt.pdf']).toMatchObject({ match: 'content', recognized: true });
     expect(byPath['site/data/raw/papers/report.pdf'].recognized).toBeUndefined();
     expect((await search('4711')).body.results.map((result: any) => result.path)).toEqual(['site/data/raw/scans/receipt.pdf']);
-    // What each made: the PDF's layer (1 page) and no OCR of it; the scan OCR'd.
-    const records = await f.store.db.prepare("SELECT deriver, meta FROM derived_files WHERE deriver IN ('pdf', 'ocr', 'office') ORDER BY deriver, meta").all() as Array<{ deriver: string; meta: string }>;
-    expect(records.map((record) => [record.deriver, JSON.parse(record.meta)])).toEqual(expect.arrayContaining([
-      ['ocr', expect.objectContaining({ pages: 1, ocrPages: 0 })], ['ocr', expect.objectContaining({ pages: 1, ocrPages: 1 })], ['office', expect.objectContaining({ chars: expect.any(Number) })]]));
+    // What each made: the typed PDF's layer has text on its page, so OCR never read it (its job dropped, no record); the scan's has none, and was OCR'd.
+    const records = (await f.store.db.prepare("SELECT deriver, meta FROM derived_files WHERE deriver IN ('pdf', 'ocr', 'office')").all() as Array<{ deriver: string; meta: string }>)
+      .map((record) => [record.deriver, JSON.parse(record.meta)] as const);
+    expect(records.filter(([deriver]) => deriver === 'ocr').map(([, meta]) => meta)).toEqual([expect.objectContaining({ pages: 1, ocrPages: 1 })]);
+    expect(records.filter(([deriver]) => deriver === 'pdf').map(([, meta]) => meta.textless).sort()).toEqual([0, 1]);
+    expect(records.filter(([deriver]) => deriver === 'office')).toEqual([['office', expect.objectContaining({ chars: expect.any(Number) })]]);
     // Bob holds a share of papers/ only: the scan's words are not his to find, nor the repository's.
     expect((await f.call('POST', f.route('/file-shares/people'), f.maintainer, { path: 'site/data/raw/papers', people: ['user:bob'], access: 'read' })).status).toBe(200);
     expect((await search('zebra', bob)).body.results.map((result: any) => result.path).sort()).toEqual(['site/data/raw/papers/letter.docx', 'site/data/raw/papers/report.pdf']);
@@ -393,7 +395,7 @@ describe.each(backends)('an outdated deriver ($name)', ({ postgres }) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derive-outdated-'));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const socket = path.join(dir, 'host.sock');
-    // The deriver as C4 built it: thumbnails only. Then one that knows the ops but not yet the tools' flags, then today's.
+    // The deriver as C4 built it: thumbnails only. Then one that knows the ops but not yet the tools' flags (nor pages with text), then today's.
     let generation: 'c4' | 'protocol' | 'current' = 'c4';
     const asked: string[] = [];
     const server = net.createServer((connection) => {
@@ -406,7 +408,7 @@ describe.each(backends)('an outdated deriver ($name)', ({ postgres }) => {
         const request = JSON.parse(line.slice(0, line.indexOf('\n')));
         const answer = (header: unknown, body?: Buffer) => { connection.write(`${JSON.stringify(header)}\n`); if (body) connection.write(body); connection.end(); };
         if (request.op === 'ping') {
-          answer({ ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true, ...(generation === 'c4' ? {} : { text: true, ocr: true }) } }, outputs: [] });
+          answer({ ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true, ...(generation === 'c4' ? {} : { text: true, ocr: true }), ...(generation === 'current' ? { textPages: true } : {}) } }, outputs: [] });
           return;
         }
         asked.push(request.op);
@@ -463,13 +465,13 @@ describe.each(backends)('OCR and the slots ($name)', ({ postgres }) => {
         connection.removeAllListeners('data');
         const request = JSON.parse(line.slice(0, line.indexOf('\n')));
         const answer = (header: unknown, body?: Buffer) => { connection.write(`${JSON.stringify(header)}\n`); if (body) connection.write(body); connection.end(); };
-        if (request.op === 'ping') { answer({ ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true, text: true, ocr: true } }, outputs: [] }); return; }
+        if (request.op === 'ping') { answer({ ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true, text: true, textPages: true, ocr: true } }, outputs: [] }); return; }
         if (request.op === 'ocr') {
           reading++; mostAtOnce = Math.max(mostAtOnce, reading);
           waiting.push(() => { reading--; answer({ ok: true, meta: { pages: 1, ocrPages: 1 }, outputs: [] }); });
           return;
         }
-        if (request.op === 'pdf-text') { answer({ ok: true, meta: { pages: 1 }, outputs: [] }); return; }
+        if (request.op === 'pdf-text') { answer({ ok: true, meta: { pages: 1, textless: 1 }, outputs: [] }); return; }
         answer({ ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: WEBP.length }] }, WEBP);
       });
     });
@@ -496,5 +498,82 @@ describe.each(backends)('OCR and the slots ($name)', ({ postgres }) => {
     }
     expect(mostAtOnce).toBe(1);
     await f.derivations.stop();
+  }, 120_000);
+});
+
+/**
+ * OCR skips what a PDF's text layer already holds (ocrmypdf's --skip-text):
+ * the PDF extractor counts, per file, the pages without text; a PDF with text
+ * on every page is never opened by OCR — its job, queued with the write, waits
+ * for that count and is then dropped — while a mixed PDF and a scan are OCR'd
+ * (the host OCRs only their pages without text).
+ */
+describe.each(backends)('OCR after the text layer ($name)', ({ postgres }) => {
+  it('drops the OCR job of a PDF with text on every page once its layer is read, waiting for that read, and OCRs the mixed PDF and the scan', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derive-skip-text-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const socket = path.join(dir, 'host.sock');
+    // Pages, and pages without text, of each PDF's layer (as pdftotext counts them).
+    const layers: Record<string, { pages: number; textless: number }> = { 'typed.pdf': { pages: 2, textless: 0 }, 'mixed.pdf': { pages: 3, textless: 1 }, 'scan.pdf': { pages: 1, textless: 1 } };
+    const asked: Array<[string, string]> = [];
+    const server = net.createServer((connection) => {
+      let line = '';
+      connection.on('error', () => {});
+      connection.on('data', (chunk) => {
+        line += chunk.toString();
+        if (!line.includes('\n')) return;
+        connection.removeAllListeners('data');
+        const request = JSON.parse(line.slice(0, line.indexOf('\n')));
+        const answer = (header: unknown, body?: Buffer) => { connection.write(`${JSON.stringify(header)}\n`); if (body) connection.write(body); connection.end(); };
+        if (request.op === 'ping') { answer({ ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true, text: true, textPages: true, ocr: true } }, outputs: [] }); return; }
+        asked.push([request.op, String(request.name)]);
+        const layer = layers[String(request.name)]!;
+        if (request.op === 'pdf-text') {
+          const text = Buffer.from(`layer of ${request.name}`);
+          answer({ ok: true, meta: { ...layer, chars: text.length }, outputs: [{ variant: 'text', bytes: text.length }] }, text);
+          return;
+        }
+        if (request.op === 'ocr') {
+          const text = Buffer.from(`recognized in ${request.name}`);
+          answer({ ok: true, meta: { pages: layer.pages, ocrPages: layer.textless }, outputs: [{ variant: 'text', bytes: text.length }] }, text);
+          return;
+        }
+        answer({ ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: WEBP.length }] }, WEBP);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const f = await fixture(postgres, { socket, extract: true });
+    await f.write({ 'site/data/raw/papers/typed.pdf': Buffer.from('%PDF-1.4 typed'), 'site/data/raw/papers/mixed.pdf': Buffer.from('%PDF-1.4 mixed'),
+      'site/data/raw/scans/scan.pdf': Buffer.from('%PDF-1.4 scan') });
+    const queued = async (deriver: string) => ((await f.store.db.prepare('SELECT name FROM derive_jobs WHERE deriver = ? ORDER BY name').all(deriver)) as Array<{ name: string }>)
+      .map((job) => job.name);
+    // Queued with the write, each PDF for both: OCR cannot know yet what the layer holds.
+    expect(await queued('pdf')).toEqual(['mixed.pdf', 'scan.pdf', 'typed.pdf']);
+    expect(await queued('ocr')).toEqual(['mixed.pdf', 'scan.pdf', 'typed.pdf']);
+    // OCR comes up before the layers are read (its own slot can): it waits for them, opening nothing, counting nothing.
+    const now = Date.now();
+    await f.store.db.prepare("UPDATE derive_jobs SET runAfter = ? WHERE deriver = 'pdf'").run(now + 30_000);
+    await f.drain();
+    expect(asked.filter(([op]) => op === 'ocr' || op === 'pdf-text')).toEqual([]);
+    const ocrJobs = (await f.store.db.prepare("SELECT state, attempts, refusals, runAfter FROM derive_jobs WHERE deriver = 'ocr'").all()) as Array<Record<string, unknown>>;
+    expect(ocrJobs.map((job) => [job.state, Number(job.attempts), Number(job.refusals)])).toEqual([['queued', 0, 0], ['queued', 0, 0], ['queued', 0, 0]]);
+    expect(ocrJobs.every((job) => Number(job.runAfter) >= now + PDF_FIRST_MS)).toBe(true);
+    // The layers are read: the typed PDF has text on both pages, so its OCR job goes; the others' stay.
+    f.advance(31_000);
+    await f.drain();
+    expect(asked.filter(([op]) => op === 'pdf-text').map(([, name]) => name).sort()).toEqual(['mixed.pdf', 'scan.pdf', 'typed.pdf']);
+    expect(await queued('ocr')).toEqual(['mixed.pdf', 'scan.pdf']);
+    // OCR then reads the mixed PDF and the scan, never the typed one.
+    f.advance(PDF_FIRST_MS);
+    await f.drain();
+    expect(asked.filter(([op]) => op === 'ocr').map(([, name]) => name).sort()).toEqual(['mixed.pdf', 'scan.pdf']);
+    expect(await queued('ocr')).toEqual([]);
+    const records = (await f.store.db.prepare("SELECT deriver, meta FROM derived_files WHERE deriver IN ('pdf', 'ocr')").all()) as Array<{ deriver: string; meta: string }>;
+    expect(records.filter((record) => record.deriver === 'ocr').map((record) => JSON.parse(record.meta).ocrPages).sort()).toEqual([1, 1]);
+    expect(records.filter((record) => record.deriver === 'pdf').map((record) => JSON.parse(record.meta).textless).sort()).toEqual([0, 1, 1]);
+    // Found by its layer's words; the scan by what OCR read.
+    expect((await f.store.db.prepare("SELECT extractor FROM file_texts WHERE text LIKE '%typed.pdf'").all()).map((row: any) => row.extractor)).toEqual(['pdf']);
+    expect((await f.store.db.prepare("SELECT extractor FROM file_texts WHERE text = 'recognized in scan.pdf'").all()).map((row: any) => row.extractor)).toEqual(['ocr']);
   }, 120_000);
 });
