@@ -605,6 +605,9 @@ async function recountQueues(db: SqlDatabase): Promise<void> {
  */
 export async function migrateTextQueue(db: SqlDatabase): Promise<void> {
   await db.exec(DERIVE_FEEDS_TABLE);
+  // Each extractor's own place in a feed, where it is not the feed's (one held back by its full queue; an older release ignores it).
+  const feedColumns = await db.prepare('PRAGMA table_info(file_text_feeds)').all() as Array<{ name: string }>;
+  if (!feedColumns.some((column) => column.name.toLowerCase() === 'cursors')) await db.exec('ALTER TABLE file_text_feeds ADD COLUMN cursors TEXT');
   if (!(await tableExists(db, 'file_text_jobs'))) return;
   await db.transaction(async () => {
     for (let after = ['', ''];;) {
@@ -648,13 +651,36 @@ export async function revertTextQueue(db: SqlDatabase, extractors: readonly stri
   });
 }
 
-export interface DeriveFeed { projectId: string; signature: string; modified: number; entry: string; done: boolean; fed: number; read: number; updatedAt: number }
+/** Where one extractor is in a feed: after this (modified, entry), or through every file (`'done'`). */
+export type FeedCursor = { modified: number; entry: string } | 'done';
+/**
+ * A project's feed. `modified`/`entry` is the place of every extractor not
+ * named in `cursors`; `cursors` holds the extractors elsewhere (one whose
+ * queue was full stayed where it was while the others went on, or one went
+ * through every file first). `done` once every extractor is through.
+ */
+export interface DeriveFeed { projectId: string; signature: string; modified: number; entry: string; cursors?: Record<string, FeedCursor>;
+  done: boolean; fed: number; read: number; updatedAt: number }
 const feedOf = (row: Row): DeriveFeed => ({ projectId: String(row.projectId), signature: String(row.signature), modified: Number(row.modified), entry: String(row.entry),
+  ...(text(row.cursors) ? { cursors: cursorsOf(text(row.cursors)!) } : {}),
   done: !!Number(row.done), fed: Number(row.fed), read: Number(row.read), updatedAt: Number(row.updatedAt) });
+function cursorsOf(json: string): Record<string, FeedCursor> | undefined {
+  try {
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+    const cursors: Record<string, FeedCursor> = {};
+    for (const [name, value] of Object.entries(parsed ?? {})) {
+      if (value === 'done') cursors[name] = 'done';
+      else if (Array.isArray(value) && typeof value[0] === 'number' && typeof value[1] === 'string') cursors[name] = { modified: value[0], entry: value[1] };
+    }
+    return cursors;
+  } catch { return undefined; }
+}
+const cursorsJson = (cursors: Record<string, FeedCursor> | undefined) => cursors && Object.keys(cursors).length
+  ? JSON.stringify(Object.fromEntries(Object.entries(cursors).map(([name, cursor]) => [name, cursor === 'done' ? 'done' : [cursor.modified, cursor.entry]]))) : null;
 
 /** Every project the index holds gets a feed for the extractors of `signature`; a feed made for others starts again. Returns how many are to do. */
 export async function noteFeeds(db: SqlDatabase, signature: string, now = Date.now()): Promise<number> {
-  await db.prepare(`UPDATE file_text_feeds SET signature = ?, modified = -1, entry = '', done = 0, fed = 0, read = 0, updatedAt = ? WHERE signature <> ?`)
+  await db.prepare(`UPDATE file_text_feeds SET signature = ?, modified = -1, entry = '', cursors = NULL, done = 0, fed = 0, read = 0, updatedAt = ? WHERE signature <> ?`)
     .run(signature, now, signature);
   await db.prepare(`INSERT INTO file_text_feeds (projectId, signature, modified, entry, done, fed, read, updatedAt)
     SELECT DISTINCT projectId, ?, -1, '', 0, 0, 0, CAST(? AS BIGINT) FROM file_index_places p WHERE NOT EXISTS (SELECT 1 FROM file_text_feeds f WHERE f.projectId = p.projectId)`)
@@ -665,12 +691,17 @@ export async function noteFeeds(db: SqlDatabase, signature: string, now = Date.n
 /** A project's feed from the start (its contents were just turned on). */
 export async function restartFeed(db: SqlDatabase, projectId: string, signature: string, now = Date.now()): Promise<void> {
   await db.prepare(`INSERT INTO file_text_feeds (projectId, signature, modified, entry, done, fed, read, updatedAt) VALUES (?, ?, -1, '', 0, 0, 0, ?)
-    ON CONFLICT (projectId) DO UPDATE SET signature = excluded.signature, modified = -1, entry = '', done = 0, fed = 0, read = 0, updatedAt = excluded.updatedAt`)
-    .run(projectId, signature, now);
+    ON CONFLICT (projectId) DO UPDATE SET signature = excluded.signature, modified = -1, entry = '', cursors = NULL, done = 0, fed = 0, read = 0,
+    updatedAt = excluded.updatedAt`).run(projectId, signature, now);
 }
 
-export async function feedsToRun(db: SqlDatabase, limit = 20): Promise<DeriveFeed[]> {
-  return (await db.prepare('SELECT * FROM file_text_feeds WHERE done = 0 ORDER BY updatedAt, projectId LIMIT ?').all(limit) as Row[]).map(feedOf);
+/** Feeds still to do, least recently moved first; `after` the last of a previous page (a held feed is left as it is, so the next page goes past it). */
+export async function feedsToRun(db: SqlDatabase, limit = 20, after?: Pick<DeriveFeed, 'updatedAt' | 'projectId'>): Promise<DeriveFeed[]> {
+  const rows = after
+    ? await db.prepare('SELECT * FROM file_text_feeds WHERE done = 0 AND (updatedAt, projectId) > (?, ?) ORDER BY updatedAt, projectId LIMIT ?')
+      .all(after.updatedAt, after.projectId, limit) as Row[]
+    : await db.prepare('SELECT * FROM file_text_feeds WHERE done = 0 ORDER BY updatedAt, projectId LIMIT ?').all(limit) as Row[];
+  return rows.map(feedOf);
 }
 
 export async function deriveFeed(db: SqlDatabase, projectId: string): Promise<DeriveFeed | undefined> {
@@ -678,9 +709,10 @@ export async function deriveFeed(db: SqlDatabase, projectId: string): Promise<De
   return row ? feedOf(row) : undefined;
 }
 
-export async function updateFeed(db: SqlDatabase, projectId: string, fields: Pick<DeriveFeed, 'modified' | 'entry' | 'done' | 'fed' | 'read' | 'updatedAt'>): Promise<void> {
-  await db.prepare('UPDATE file_text_feeds SET modified = ?, entry = ?, done = ?, fed = ?, read = ?, updatedAt = ? WHERE projectId = ?')
-    .run(fields.modified, fields.entry, fields.done ? 1 : 0, fields.fed, fields.read, fields.updatedAt, projectId);
+export async function updateFeed(db: SqlDatabase, projectId: string,
+  fields: Pick<DeriveFeed, 'modified' | 'entry' | 'done' | 'fed' | 'read' | 'updatedAt'> & Pick<DeriveFeed, 'cursors'>): Promise<void> {
+  await db.prepare('UPDATE file_text_feeds SET modified = ?, entry = ?, cursors = ?, done = ?, fed = ?, read = ?, updatedAt = ? WHERE projectId = ?')
+    .run(fields.modified, fields.entry, cursorsJson(fields.cursors), fields.done ? 1 : 0, fields.fed, fields.read, fields.updatedAt, projectId);
 }
 
 /** A project's files after a feed's cursor, by (modified, id): one range of the recency index, each with its place and folder. */

@@ -1,0 +1,122 @@
+{
+  "at": "2026-12-19T02:29:31.091Z",
+  "database": "PostgreSQL",
+  "host": {
+    "cpus": 8,
+    "model": "Intel(R) Xeon(R) Processor @ 2.60GHz"
+  },
+  "runs": 2000,
+  "queue": {
+    "A": {
+      "counts": {
+        "text": 34,
+        "pdf": 3389,
+        "office": 1485,
+        "ocr": 18718
+      },
+      "projects": 29
+    },
+    "B": {
+      "counts": {
+        "pdf": 95,
+        "office": 39,
+        "ocr": 10985
+      },
+      "projects": 31
+    },
+    "C": {
+      "counts": {
+        "pdf": 16,
+        "office": 22,
+        "ocr": 7787
+      },
+      "projects": 15
+    },
+    "D": {
+      "counts": {
+        "ocr": 326
+      },
+      "projects": 0
+    }
+  },
+  "roomCheck": {
+    "before": {
+      "p50Ms": 4.473,
+      "p95Ms": 7.073
+    },
+    "afterAllFour": {
+      "p50Ms": 0.895,
+      "p95Ms": 1.131
+    },
+    "afterOcrHeld": {
+      "p50Ms": 0.77,
+      "p95Ms": 1.054
+    }
+  },
+  "touches": {
+    "perMinute": [
+      {
+        "feedWrites": 76,
+        "roomCounts": 87,
+        "feedReads": 135
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60
+      },
+      {
+        "feedWrites": 0,
+        "roomCounts": 3,
+        "feedReads": 60
+      }
+    ],
+    "feeds": 75,
+    "done": 0,
+    "heldBy": [
+      [
+        "pdf+office+ocr",
+        29
+      ],
+      [
+        "ocr",
+        46
+      ]
+    ]
+  }
+}

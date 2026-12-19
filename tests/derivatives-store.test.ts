@@ -3,7 +3,7 @@ import type { Store } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
 import {
-  BACKFILL_QUEUED_MAX, DERIVE_DOWN, DERIVE_TABLES, claimDeriveJob, completeDeriveJob, deriveJobs, deriveQueueStats, derivedObjectKeys, derivedRecords,
+  BACKFILL_QUEUED_MAX, DERIVE_DOWN, DERIVE_TABLES, backfillRoom, claimDeriveJob, completeDeriveJob, deriveJobs, deriveQueueStats, derivedObjectKeys, derivedRecords,
   claimMoreDeriveJobs, deferDeriveJob, enqueueDerivations, failDeriveJob, refsOfHolder, releaseDerivedRefs, renewDeriveClaim, renewDeriveClaims,
 } from '../src/store/derivatives.js';
 import {
@@ -205,6 +205,23 @@ describe.each(storeBackends)('derivation queue ($name)', ({ name, open }) => {
     expect(await enqueueDerivations(store.db, organizationId, pdfs, { priority: DERIVE_PRIORITY.backfill, queuedMax: 20, registry: [PDF_TEXT_DERIVER] })).toBe(20);
     expect(await enqueueDerivations(store.db, organizationId, pdfs, { priority: DERIVE_PRIORITY.backfill, queuedMax: 20, registry: [MEDIA_DERIVER] })).toBe(20);
     expect(await deriveQueueStats(store.db, organizationId, 'media')).toMatchObject({ backfill: 20 });
+    await store.close();
+  });
+
+  it('counts each extractor\'s room for backfill on its own, and no further than the room: a backlog of any size reads as full', async () => {
+    const store = await open();
+    const { project, organizationId } = await withData(store);
+    const scans = Array.from({ length: 40 }, (_, n) => sighting(project.id, n + 1, `scan${n + 1}.png`));
+    const docs = Array.from({ length: 4 }, (_, n) => sighting(project.id, 100 + n, `doc${n}.pdf`));
+    await enqueueDerivations(store.db, organizationId, scans, { priority: DERIVE_PRIORITY.backfill, registry: [OCR_DERIVER] });
+    await enqueueDerivations(store.db, organizationId, docs, { priority: DERIVE_PRIORITY.backfill, registry: [PDF_TEXT_DERIVER] });
+    // Written jobs take no backfill room, nor do another organization's.
+    await enqueueDerivations(store.db, organizationId, [sighting(project.id, 200, 'note.md')], { priority: DERIVE_PRIORITY.write, registry: [TEXT_DERIVER] });
+    await enqueueDerivations(store.db, 'org_other', docs, { priority: DERIVE_PRIORITY.backfill, registry: [OFFICE_TEXT_DERIVER, PDF_TEXT_DERIVER] });
+    const names = EXTRACTORS.map((extractor) => extractor.name);
+    expect(Object.fromEntries(await backfillRoom(store.db, organizationId, names, 10))).toEqual({ text: 10, pdf: 6, office: 10, ocr: 0 });
+    expect(Object.fromEntries(await backfillRoom(store.db, organizationId, ['ocr'], 50))).toEqual({ ocr: 10 });
+    expect((await backfillRoom(store.db, organizationId, [], 10)).size).toBe(0);
     await store.close();
   });
 
