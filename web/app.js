@@ -30318,12 +30318,15 @@ function rememberFilesFocus(event) {
 }
 
 // Up a folder (Backspace, ←, Esc from a file): the folder you left keeps the focus.
+// Up from the place the address names (S.filesPath, set as a link is followed),
+// not the one the page still shows while that place's reads are on their way:
+// from there it skipped a level (site/docs → the project's root).
 function filesUpTarget() {
   const page = $('#files-page');
   if (!page) return null;
   if (page.dataset.view === 'offline') return offlineState().pin ? 'offline' : null;
   if (page.dataset.view === 'trash') return null;
-  return filesUpRoute(page.dataset.project, page.dataset.path);
+  return filesUpRoute(filesProjectId(), S.filesPath || '');
 }
 // Where Up goes, as a place (a registry command's href: a tapped Shift opens it in a new tab).
 function filesUpHref() {
