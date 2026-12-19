@@ -20,7 +20,7 @@ import {
 } from '../domain/autonomy.js';
 import { LooseningRefused, type ChangeRecord } from '../platform/autonomy/tables.js';
 import type { Autonomy } from '../platform/autonomy/decide.js';
-import type { McpElicitations } from '../platform/mcp-elicitations.js';
+import { ElicitationError, type McpElicitations } from '../platform/mcp-elicitations.js';
 import { ValidationError } from '../platform/errors.js';
 
 export function autonomyRouteCapability(p: string): 'none' | undefined {
@@ -142,9 +142,22 @@ export class AutonomyRoutes {
         if (record.status !== 'open') return json(res, 409, { error: 'This card was already answered' }), true;
         if (!record.autonomy || !record.autonomy.shortcuts.some((s) => s.kind === kind)) return json(res, 400, { error: 'This card does not offer that' }), true;
         const authorizerChosen = !!(await this.deps.autonomy.authorizerOf(userId, record.organizationId));
-        const { after } = await this.tables.change(scope, (draft) => applyShortcut(draft, record.autonomy as CardSubject, kind, { authorizerChosen, by, at: Date.now() }),
-          { by, via: 'card', mayLoosen: true, force: true });
-        const answered = await elicitations!.answer(b.task, b.card, userId, 'accept');
+        // The table as this click saw it; then the card is claimed (its answer is atomic: of several clicks, one wins), and only
+        // the winner changes the table, from that version — so a double click changes it once, never one step per click.
+        const seen = await this.tables.get(scope);
+        // Refused before the card is touched if it cannot apply (Money beyond the budget…).
+        applyShortcut(structuredClone(seen), record.autonomy as CardSubject, kind, { authorizerChosen, by, at: Date.now() });
+        let answered;
+        try { answered = await elicitations!.answer(b.task, b.card, userId, 'accept'); }
+        catch (error) { if (error instanceof ElicitationError) return json(res, error.status, { error: error.message }), true; throw error; }
+        let after;
+        try {
+          ({ after } = await this.tables.change(scope, (draft) => applyShortcut(draft, record.autonomy as CardSubject, kind, { authorizerChosen, by, at: Date.now() }),
+            { by, via: 'card', mayLoosen: true, force: true, expectVersion: seen.version }));
+        } catch (error) {
+          if (!(error instanceof ValidationError)) throw error;
+          return json(res, 409, { error: 'Allowed once. Your Autonomy changed meanwhile, so “Always…” was not applied: choose it again.', card: answered }), true;
+        }
         return json(res, 200, { done: true, undo: after.version, card: answered, autonomy: await this.view(userId, record.organizationId) }), true;
       }
       return json(res, 404, { error: 'not found' }), true;

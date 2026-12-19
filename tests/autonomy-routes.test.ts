@@ -193,6 +193,25 @@ describe('a card’s “Always ▾”', () => {
   const shortcuts = [{ kind: 'here', label: 'Always allow this on shop.example' }, { kind: 'kind', label: 'Act: always allow' },
     { kind: 'preset', label: 'Switch to Full', preview: '…' }];
 
+  it('a double click applies once: the card is claimed first, and the table changes from the version it was read at', async () => {
+    const me = { cookie: f.cookie };
+    const { task } = await delegatedAgent(f.user.id);
+    const subject = { row: 'act', kind: 'send', place: { kind: 'site', key: 'shop.example' }, what: 'Send',
+      shortcuts: [{ kind: 'preset', label: 'Switch to Balanced', preview: '…' }, { kind: 'kind', label: 'Act: one step looser' }] };
+    for (const [id, kind, check] of [['el_race_1', 'preset', (v: any) => expect(v.preset).toBe('balanced')],
+      ['el_race_2', 'kind', (v: any) => expect(v.table.act).toBe('do')]] as const) {
+      await f.call('PATCH', '/api/user/autonomy', me, { preset: 'careful', cells: {}, exceptions: [] });
+      await card(task.id, id, subject);
+      const before = (await f.call('GET', '/api/user/autonomy')).body;
+      const clicks = await Promise.all([1, 2, 3].map(() => f.call('POST', '/api/autonomy/shortcut', me, { card: id, task: task.id, kind })));
+      expect(clicks.map((r) => r.status).sort()).toEqual([200, 409, 409]);
+      const after = (await f.call('GET', '/api/user/autonomy')).body;
+      // One step, not three: one version.
+      expect(after.version).toBe(before.version + 1);
+      check(after);
+    }
+  });
+
   it('each changes the table, answers the card, and is undone by one call; the person’s alone, never on an Authorizer’s card', async () => {
     const me = { cookie: f.cookie };
     await f.call('PATCH', '/api/user/autonomy', me, { preset: 'balanced', cells: { act: 'ask' }, exceptions: [] });
