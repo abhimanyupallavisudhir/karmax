@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { describeStall, EventLoopStall, stallThresholdMs, watchStalls, type StallReport, type StallWatch } from '../src/runtime/stall-watch.js';
+import { describeStall, EventLoopStall, stallThresholdMs, SUMMARIZE, watchStalls, type StallReport, type StallWatch } from '../src/runtime/stall-watch.js';
 import { errorFingerprint } from '../src/platform/error-reports.js';
 
 let watch: StallWatch | undefined;
@@ -33,11 +33,14 @@ it('names the code that held the event loop, while it held it', async () => {
   const stall = await nextStall(reports);
   expect(stall.blockedMs).toBeGreaterThanOrEqual(1_000);
   expect(stall.blockedMs).toBeLessThan(2_500);
-  expect(stall.samples).toBeGreaterThan(100);
-  expect(stall.top[0]!.frame).toMatch(/^(hold|freeze)TheLoopForATest \(.*tests\/stall-watch\.test\.ts:\d+\)$/);
-  expect(stall.top[0]!.share).toBeGreaterThan(0.5);
-  expect(stall.stack[0]).toBe(stall.top[0]!.frame);
-  expect(describeStall(stall)).toMatch(/^event loop stood still 1\.\d s: \d+% (hold|freeze)TheLoopForATest \(/);
+  // How many samples a stall gets is the CPU its thread got: a loaded CI
+  // runner gave this one 18 (CI #4846), an idle machine ~1000. What is
+  // asserted is what it names, from however many there were.
+  expect(stall.samples).toBeGreaterThan(0);
+  const culprit = /^(hold|freeze)TheLoopForATest \(.*tests\/stall-watch\.test\.ts:\d+\)$/;
+  expect(stall.stack[0]).toMatch(culprit);
+  expect(stall.top.find(({ frame }) => frame === stall.stack[0])!.share).toBeGreaterThan(0.5);
+  expect(describeStall(stall)).toMatch(/^event loop stood still 1\.\d s: .*\d+% (hold|freeze)TheLoopForATest \(/);
   // A loop that keeps running is never reported.
   for (let i = 0; i < 10; i++) { holdTheLoopForATest(50); await new Promise((resolve) => setTimeout(resolve, 20)); }
   await new Promise((resolve) => setTimeout(resolve, 300));
@@ -54,6 +57,38 @@ it('reports a stall as a bug of its culprit', () => {
   expect(key(one)).toBe(key(again));
   expect(key(one)).not.toBe(key(other));
   expect(describeStall({ blockedMs: 3_000, samples: 0, top: [], stack: [] })).toMatch(/no JavaScript ran during it/);
+});
+
+// tavya-error 19910cc126ca6285: a 15 s stall whose most sampled node was
+// (garbage collector) (39%) was reported with "stack: (garbage collector)", so
+// it named no code and became a bug apart from its culprit's, 51418bff3c9e7555
+// (addPack ← addIndexFile ← repository.ts, the same stall with less GC).
+it('names the code behind a stall even when garbage collection took most of it', () => {
+  const summarize = new Function(`${SUMMARIZE}; return summarize;`)() as (profile: unknown) => Omit<StallReport, 'blockedMs'>;
+  const src = (file: string) => `file:///app/src/world/restic-native/${file}`;
+  const node = (id: number, functionName: string, url: string, children: number[] = []) =>
+    ({ id, callFrame: { functionName, url, lineNumber: 0 }, children });
+  const nodes = [
+    node(1, '(root)', '', [2, 3, 4, 5]),
+    node(2, '(garbage collector)', ''), node(3, '(program)', ''), node(4, '(idle)', ''),
+    node(5, 'processTicksAndRejections', 'node:internal/process/task_queues', [6]),
+    node(6, '', src('repository.ts'), [7]),
+    node(7, 'addIndexFile', src('blob-index.ts'), [8]),
+    node(8, 'addPack', src('blob-index.ts'), [9, 10]),
+    node(9, 'reserve', src('blob-index.ts')),
+    node(10, 'hexWrite', ''),
+  ];
+  const samples = (id: number, n: number) => Array<number>(n).fill(id);
+  const profile = { nodes, samples: [...samples(2, 39), ...samples(8, 28), ...samples(9, 14), ...samples(10, 5), ...samples(3, 14), ...samples(4, 50)] };
+  const stall = { blockedMs: 14_973, ...summarize(profile) };
+  expect(stall.samples).toBe(100); // idle is not the loop standing still
+  expect(stall.top[0]).toEqual({ frame: '(garbage collector)', share: 0.39 });
+  expect(stall.stack).toEqual(['addPack (src/world/restic-native/blob-index.ts:1)', 'addIndexFile (src/world/restic-native/blob-index.ts:1)',
+    '(anonymous) (src/world/restic-native/repository.ts:1)', 'processTicksAndRejections (node:internal/process/task_queues:1)']);
+  const key = (error: Error) => errorFingerprint('stall', error.name, error.message, error.stack);
+  expect(key(new EventLoopStall(stall, 'gateway'))).toBe('51418bff3c9e7555');
+  // Only when nothing but V8's own work was sampled is that the culprit.
+  expect(summarize({ nodes, samples: [...samples(2, 9), ...samples(3, 1)] }).stack).toEqual(['(garbage collector)']);
 });
 
 it('is on at a second by default, and off at 0', () => {
