@@ -203,8 +203,11 @@ describe('push subscriptions through the gateway', () => {
     // Carol has no device (Bob has one from above).
     await store.setOrganizationMembership(org.id, 'carol', 'member');
     tokenFor.carol = await personToken('carol', org.id);
-    expect(routeCapability('GET', '/api/inbox/unalerted')).toBe('inbox:read');
-    expect(routeCapability('DELETE', '/api/inbox/unalerted')).toBe('inbox:write');
+    // Self-service (#1596): it reads and dismisses only the caller's own note, so it needs no inbox grant.
+    // As inbox:read it was refused to the console of everyone but an installation admin (asked without
+    // an organization, the grant is checked installation-wide): 47 refusals in a week, 3 people.
+    expect(routeCapability('GET', '/api/inbox/unalerted')).toBe('none');
+    expect(routeCapability('DELETE', '/api/inbox/unalerted')).toBe('none');
     expect(await call('carol', 'GET', route)).toEqual({ status: 200, body: { missed: null } });
     expect((await call('bob', 'GET', route)).body).toEqual({ missed: null });
     const project = await store.createProject('Alerts', {}, org.id);
@@ -217,6 +220,16 @@ describe('push subscriptions through the gateway', () => {
       task: { id: task.id, title: 'Verify the phone' } });
     // Without an organization: whichever of theirs has one.
     expect((await call('carol', 'GET', '/api/inbox/unalerted')).body.missed).toMatchObject({ taskId: task.id, organizationId: org.id });
+    // …also for a session that holds no inbox grant at all, as a member's console asks it at boot.
+    const bare = await tokens.mintPrincipal('user:carol', ['task:read'] as any, undefined, undefined, org.id);
+    const delegation = (await tokens.delegateHuman(bare.token, { taskId: 't-carol-bare', organizationId: org.id }))!;
+    tokenFor.carolBare = (await tokens.mint({ taskId: 't-carol-bare', principal: 'task:t-carol-bare', profileId: 'member', organizationId: org.id,
+      delegationId: delegation.id, ceiling: ['task:read'] as any, grantorCaps: ['task:read'] as any })).token;
+    expect(await call('carolBare', 'GET', '/api/inbox/unalerted')).toMatchObject({ status: 200, body: { missed: { taskId: task.id } } });
+    // An organization not hers is not found, read or dismissed.
+    const elsewhere = await store.createOrganization({ name: 'Elsewhere', ownerUserId: 'dave' });
+    expect((await call('carol', 'GET', `/api/inbox/unalerted?organizationId=${elsewhere.id}`)).status).toBe(404);
+    expect((await call('carol', 'DELETE', `/api/inbox/unalerted?organizationId=${elsewhere.id}`)).status).toBe(404);
     expect((await call('carol', 'DELETE', '/api/inbox/unalerted')).status).toBe(400);
     // Only theirs, and only a person's.
     expect((await call('alice', 'GET', route)).body).toEqual({ missed: null });

@@ -32,7 +32,7 @@ const requests: string[] = [];
 const PAGES: Record<string, string> = {
   'shop.test/': `<!doctype html><title>Shop</title><h1>Shop</h1><p>secret-page-text-7Q</p>
     <button onclick="document.title='Added'">Add to cart</button>
-    <form action="/order" method="post"><button>Place order</button></form>
+    <form action="/order" method="post"><input type="hidden" name="method" value="card"><input type="hidden" name="action" value="buy"><button>Place order</button></form>
     <a href="http://blocked.test:PORT/">Partner</a> <a href="http://mybank.test:PORT/">My bank</a>
     <button onclick="setTimeout(() => { location.href = 'http://mycreditunion.test:PORT/'; }, 2500)">Sign in later</button> <a href="/invoice.bin" download>Invoice</a> <a href="/terms" target="_blank">Terms</a>
     <label>Note <input id="note" aria-label="Note"></label>`,
@@ -405,6 +405,27 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(requests.filter((r) => r.includes('mine.test') && !r.includes('favicon'))).toEqual(['GET mine.test/']);
 
   await consoleShot('profile-browser', '/profile');
+
+  // Profile → Browser: “Actions on ordinary sites” beside Other sites, and “No Authorizer chosen” one click from choosing one.
+  await api('PATCH', '/api/user/browser', { answeredBy: 'authorizer' });
+  {
+    const page = await context.newPage();
+    await page.goto(`${url}/profile`);
+    const box = page.locator('[data-personal="browser"]');
+    const actions = box.getByLabel('Actions on ordinary sites');
+    await actions.waitFor();
+    expect(await actions.inputValue()).toBe('allow');
+    expect(await actions.locator('option').allInnerTexts()).toEqual(['Don’t ask', 'Ask first']);
+    await actions.selectOption('ask');
+    await expect.poll(async () => (await api('GET', '/api/user/browser')).ordinaryActions).toBe('ask');
+    if (SHOTS) { await box.scrollIntoViewIfNeeded(); await box.screenshot({ path: path.join(SHOTS, 'profile-browser-actions.png') }); }
+    await box.getByRole('button', { name: 'No Authorizer chosen' }).click();
+    const mine = page.locator('[data-personal="avatars"]');
+    await expect.poll(async () => mine.evaluate((section) => { const r = section.getBoundingClientRect(); return r.top >= 0 && r.bottom <= (globalThis as unknown as { innerHeight: number }).innerHeight; })).toBe(true);
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'profile-my-authorizer.png') });
+    await page.close();
+  }
+  await api('PATCH', '/api/user/browser', { answeredBy: 'me', ordinaryActions: 'allow' });
 
   // The log: which task did what where, never what the page said.
   const log = (await api('GET', '/api/user/browser')).log;

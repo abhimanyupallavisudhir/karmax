@@ -102,7 +102,7 @@ it('completes a healthy epoch transition', () => {
 it('reports which role the app connects as after a healthy update, never failing on it', () => {
   const healthy = update(undefined, '2\n', true);
   expect(healthy.status).toBe(0);
-  expect(healthy.operations).toMatch(/up -d --remove-orphans\n(?:.*\n)*exec -T postgresql psql/);
+  expect(healthy.operations).toMatch(/up -d --no-build --remove-orphans\n(?:.*\n)*exec -T postgresql psql/);
   const unreadable = update(undefined, '2\n', true, 'role');
   expect(unreadable.status).toBe(0);
   expect(unreadable.stderr).toContain('could not ask PostgreSQL');

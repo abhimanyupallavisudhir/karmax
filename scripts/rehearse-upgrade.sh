@@ -3,6 +3,8 @@
 #
 #   scripts/rehearse-upgrade.sh [--from REV] [--to REV] [--work DIR] [--keep]
 #                               [--no-runner] [--before-update CMD]
+#                               [--drain MINUTES [--drain-turn SECONDS]]
+#                               [--by update|up]
 #
 # FROM (default origin/master, the deployed revision) is installed from a
 # scratch clone with its own `deploy/karmax up`, seeded with production-shaped
@@ -15,6 +17,20 @@
 # first). Everything is verified through TO's API; then the pre-update
 # backup is restored onto a fresh TO stack and verified again. Timings are
 # printed; any failure exits non-zero.
+#
+# With --drain, an agent turn runs through the update (it answers after
+# --drain-turn seconds, default 150), with KARMAX_DEPLOY_DRAIN_MINUTES set to
+# MINUTES (0: the switch off, as before the drain; wiki planned/deploy-drain).
+# The rehearsal then checks that the turn finished where it started (or, with
+# 0, that the update ended it and it resumed), and reports what the edge
+# answered meanwhile (a request loop through Caddy), the peak memory of the
+# stack's containers and the peak of PostgreSQL connections.
+#
+# --by up replaces the app without a release, as an operator's edit does
+# (2026-12-18: KARMAX_DERIVER=on and `karmax up` restarted 5 turns): step d
+# edits .turnkey.env and runs FROM's own `deploy/karmax up` instead of the
+# update. Use it with --from and --to the same revision, the one under test
+# (FROM's script is the one that runs).
 #
 # Nothing reaches production or spends credit: the stack is its own Compose
 # project, agents are the mock, worlds come from a local E2B stand-in
@@ -32,6 +48,9 @@ WORK=''
 KEEP=0
 RUNNER=1
 BEFORE_UPDATE=''
+DRAIN=''
+DRAIN_TURN=150
+BY=update
 # Reserved (RFC 2606): it never resolves, and Caddy treats it as a public name
 # whose certificate it manages from storage, as tavya.io's. Caddy never gets a
 # certificate for a .localhost name here: the Caddyfile's on-demand catch-all
@@ -60,6 +79,9 @@ while [ "$#" -gt 0 ]; do
     --keep) KEEP=1; shift ;;
     --no-runner) RUNNER=0; shift ;;
     --before-update) BEFORE_UPDATE=$2; shift 2 ;;
+    --drain) DRAIN=$2; shift 2 ;;
+    --drain-turn) DRAIN_TURN=$2; shift 2 ;;
+    --by) BY=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; echo "rehearse: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -70,7 +92,7 @@ say() { printf '\n== %s\n' "$*"; }
 
 FROM_SHA=$(git -C "$SOURCE_REPO" rev-parse --verify "$FROM^{commit}") || die "unknown --from revision: $FROM"
 TO_SHA=$(git -C "$SOURCE_REPO" rev-parse --verify "$TO^{commit}") || die "unknown --to revision: $TO"
-[ "$FROM_SHA" != "$TO_SHA" ] || die "--from and --to are the same commit ($FROM_SHA)"
+[ "$FROM_SHA" != "$TO_SHA" ] || [ "$BY" = up ] || die "--from and --to are the same commit ($FROM_SHA)"
 WORK=${WORK:-${TMPDIR:-/tmp}/karmax-rehearsal-$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$WORK/logs"
 WORK=$(CDPATH='' cd -- "$WORK" && pwd)
@@ -138,7 +160,13 @@ seed_edge_certificate() {
 }
 
 by_project() { docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" "$@"; }
-app_container() { by_project --filter status=running --filter label=com.docker.compose.service=app | head -n 1; }
+# The live app: during a deploy drain the old one runs beside it, set aside by name.
+app_container() {
+  local id
+  for id in $(by_project --filter status=running --filter label=com.docker.compose.service=app); do
+    case "$(docker inspect -f '{{.Name}}' "$id")" in */*-app-draining) ;; *) echo "$id"; return ;; esac
+  done
+}
 app_url() {
   local id address
   id=$(app_container); [ -n "$id" ] || { echo 'rehearse: no running app container' >&2; return 1; }
@@ -169,7 +197,7 @@ client() {
   docker run --rm --network "${COMPOSE_PROJECT_NAME}_default" --user "$(id -u):$(id -g)" \
     -v "$REHEARSAL:/rehearsal:ro" -v "$WORK:/work" "$NODE_IMAGE" \
     node --experimental-strip-types --no-warnings /rehearsal/client.ts "$@" \
-    --app http://app:4505 --origin "https://$DOMAIN" --state /work/state.json
+    --app "$(app_url)" --origin "https://$DOMAIN" --state /work/state.json
 }
 
 # The public edge, probed from this host as a visitor would reach it
@@ -243,6 +271,7 @@ watch_app() {
 WATCHER=''
 cleanup() {
   [ -z "$WATCHER" ] || kill "$WATCHER" 2>/dev/null || true
+  [ -z "${MONITORS:-}" ] || kill $MONITORS 2>/dev/null || true
   docker logs "$FAKE_E2B" > "$LOGS/fake-e2b.log" 2>&1 || true
   jobs -p | xargs -r kill 2>/dev/null || true
   if [ "$KEEP" -eq 0 ]; then wipe_project; wipe_sandboxes; fi
@@ -381,11 +410,49 @@ if [ -n "$BEFORE_UPDATE" ]; then
   export REHEARSAL_TO_SHA=$DEPLOY_SHA
   step '   Before the update (--before-update)' before-update.log sh -c "$BEFORE_UPDATE" || true
 fi
+# The deploy drain's measurements (--drain): a turn running through the
+# update, a request loop through the edge, and the stack's memory and
+# PostgreSQL connections, sampled until the update and the drain are over.
+MONITORS=''
+edge_loop() {
+  while :; do
+    printf '%s %s\n' "$(date +%s)" "$(curl -sk --max-time 10 --resolve "$DOMAIN:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$DOMAIN/api/health/live" || echo 000)"
+    sleep 0.2
+  done
+}
+sample_stack() {
+  local memory connections
+  while :; do
+    memory=$(docker stats --no-stream --format '{{.MemUsage}}' $(by_project --filter status=running) 2>/dev/null | awk '{
+      value = $1; unit = $1; sub(/[A-Za-z]+$/, "", value); sub(/^[0-9.]+/, "", unit)
+      total += value * (unit == "GiB" ? 1024 : unit == "MiB" ? 1 : unit == "KiB" ? 1 / 1024 : 0) } END { printf "%d", total }')
+    connections=$(docker exec "$(by_project --filter label=com.docker.compose.service=postgresql | head -n 1)" \
+      psql -U temporal -d postgres -Atc 'SELECT count(*) FROM pg_stat_activity' 2>/dev/null || echo '?')
+    printf '%s %s %s\n' "$(date +%s)" "${memory:-?}" "$connections"
+    sleep 2
+  done
+}
+if [ -n "$DRAIN" ]; then
+  sed -i '/^KARMAX_DEPLOY_DRAIN_MINUTES=/d' deploy/.turnkey.env
+  printf 'KARMAX_DEPLOY_DRAIN_MINUTES=%s\n' "$DRAIN" >> deploy/.turnkey.env
+  step "   A turn runs through the update (drain ${DRAIN} min)" drain-start.log client drain-start --seconds "$DRAIN_TURN" || abort
+  edge_loop > "$LOGS/edge-loop.txt" 2>/dev/null & MONITORS="$MONITORS $!"
+  sample_stack > "$LOGS/stack-samples.txt" 2>/dev/null & MONITORS="$MONITORS $!"
+fi
 previous_app=$(app_container)
 watch_app & WATCHER=$!
 update_started=$(date +%s)
 updated=0
-if step "d. Update to TO (TO's deploy/karmax update ${DEPLOY_SHA:0:12})" update.log deploy_like_production; then
+# --by up: a setting the app's Compose service reads changes, and `up` applies it.
+replace_by_up() {
+  sed -i '/^KARMAX_AUTHZ_SHADOW=/d' deploy/.turnkey.env
+  printf 'KARMAX_AUTHZ_SHADOW=1\n' >> deploy/.turnkey.env
+  ./deploy/karmax up || return 1
+  [ "$(app_container)" != "$previous_app" ] || { echo 'rehearse: `up` did not replace the app'; return 1; }
+}
+if [ "$BY" = up ]; then
+  if step "d. Replace the app: .turnkey.env edited, then FROM's deploy/karmax up" update.log replace_by_up; then updated=1; fi
+elif step "d. Update to TO (TO's deploy/karmax update ${DEPLOY_SHA:0:12})" update.log deploy_like_production; then
   deployed=$(git -C "$WORK/install" rev-parse HEAD)
   if [ "$deployed" = "$DEPLOY_SHA" ]; then updated=1
   else record FAIL "the install is at $deployed after the update, not $DEPLOY_SHA"; fi
@@ -410,6 +477,29 @@ current_app=$(app_container)
 if [ "$updated" -eq 1 ] && [ -n "$current_app" ] && [ "$current_app" != "$previous_app" ]; then
   boot=$(awk -v id="$current_app" '$1 == id { print $3 - $2 }' "$LOGS/boots.txt" 2>/dev/null | tail -n 1)
   [ -z "$boot" ] || timing '   First boot of TO (app start to ready)' "$boot"
+fi
+
+# ---------------------------------------------------------------- d'. the turn the update found running
+drain_report() {
+  local expect=finished update_ended=$1 answered
+  [ "$DRAIN" != 0 ] || expect=resumed
+  client drain-check --expect "$expect" | tee "$LOGS/drain-check.json" || return 1
+  answered=$(sed -n 's/.*"answeredAt":\([0-9]*\).*/\1/p' "$LOGS/drain-check.json" | tail -n 1)
+  [ -z "$answered" ] || echo "The turn answered $(( answered / 1000 - update_ended ))s after the update returned."
+  node -e 'const r = JSON.parse(process.argv[1]); for (const x of r.resumed)
+    console.log(`Resumed as attempt ${x.attempt} (cause ${x.cause ?? "unrecorded"}) ${Math.round(x.at / 1000) - Number(process.argv[2])}s after the update returned.`)' \
+    "$(grep "^{" "$LOGS/drain-check.json" | tail -n 1)" "$update_ended" 2>/dev/null || true
+  kill $MONITORS 2>/dev/null || true
+  awk -v from="$update_started" '$1 >= from { total++; if ($2 !~ /^2/) { bad++; codes[$2]++ } } END {
+    printf "Edge during the update and drain: %d requests, %d not 2xx", total, bad
+    for (code in codes) printf " (%s: %d)", code, codes[code]; print "" }' "$LOGS/edge-loop.txt"
+  awk '$2 != "?" && $2 > memory { memory = $2 } $3 != "?" && $3 > connections { connections = $3 } END {
+    printf "Peak memory of the stack: %d MiB; peak PostgreSQL connections: %d\n", memory, connections }' "$LOGS/stack-samples.txt"
+}
+if [ -n "$DRAIN" ] && [ "$updated" -eq 1 ]; then
+  update_ended=$(date +%s)
+  timing '   The update itself (it waits for no turn)' $(( update_ended - update_started ))
+  step "   The running turn $([ "$DRAIN" != 0 ] && echo 'finished where it started' || echo 'was ended and resumed')" drain-report.log drain_report "$update_ended" || true
 fi
 
 # ---------------------------------------------------------------- e. verify TO

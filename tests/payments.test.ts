@@ -273,7 +273,7 @@ describe('BudgetService over the mock rail', () => {
     await provider.fund(card.id, 100000);
     const r = await budget.request({ projectId, taskId: 't4' , capabilities: ['use-card:*'] }, { amount: 100, cardId: card.id });
     expect(r.status).toBe('denied');
-    expect(r.reason).toContain('not available');
+    expect(r.reason).toContain('not one this task may use or ask for');
     expect((await provider.getCard(card.id))!.available).toBe(100000);
   });
 
@@ -550,7 +550,10 @@ describe('payment reservations under concurrency', () => {
     (await store.setSettings(project.id, 'payments', { budget: 5000, cardIds: [card.id] }));
     const task = (await store.createTask({ projectId: project.id, title: 'None', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: '', _authorization: { capabilities: ['use-card:*'] }, paymentPolicy: { budget: 0, cardIds: [] } } } as any));
     const service = new BudgetService(store, provider), ctx = { projectId: project.id, taskId: task.id , capabilities: ['use-card:*'] };
-    expect((await service.request(ctx, { amount: 100, cardName: 'Expenses' })).status).toBe('denied');
+    // Named but not chosen for the task: it asks whoever decides the card (wiki features/payments § Asking for a card).
+    const asked = await service.request(ctx, { amount: 100, cardName: 'Expenses' });
+    expect(asked).toMatchObject({ status: 'needs_approval', cardAsk: true });
+    expect((await service.deny(asked.requestId!, 'user')).status).toBe('denied');
     (await store.updateTaskParams(task.id, { ...task.params, paymentPolicy: { budget: 0, cardIds: [card.id] } } as any));
     const pending = await service.request(ctx, { amount: 100, cardName: 'Expenses' });
     expect(pending.status).toBe('needs_approval');

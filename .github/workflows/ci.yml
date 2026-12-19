@@ -362,7 +362,8 @@ jobs:
             --resolve karmax.localhost:80:127.0.0.1 http://karmax.localhost/api/health/ready)
           echo "edge: $redirect"
           [ "$redirect" = '308 https://karmax.localhost/api/health/ready' ]
-          docker compose exec -T caddy wget -qO- http://127.0.0.1:4505/api/health/ready
+          # Through the edge's loopback site: the app's own port is one of 4505-4506 (deploy/Caddyfile).
+          docker compose exec -T caddy wget -qO- http://127.0.0.1:4504/api/health/ready
 
       - name: Keep the app off the PostgreSQL superuser
         if: steps.scope.outputs.artifacts == 'true'
@@ -461,7 +462,8 @@ jobs:
           signs_in() { docker compose exec -T -e PGPASSWORD="$1" pg-backup psql -h postgresql -U temporal -d postgres -Atc 'SELECT 1'; }
           signs_in "$new"
           if signs_in "$old" 2>/dev/null; then echo 'PostgreSQL still accepts the old password' >&2; exit 1; fi
-          docker compose exec -T caddy wget -qO- http://127.0.0.1:4505/api/health/ready
+          # Through the edge's loopback site: the app's own port is one of 4505-4506 (deploy/Caddyfile).
+          docker compose exec -T caddy wget -qO- http://127.0.0.1:4504/api/health/ready
 
       - name: Load native runtime modules in the image
         if: steps.scope.outputs.artifacts == 'true'

@@ -17,6 +17,8 @@ import { inResolutionOrder, normalizeSharing, possessive, resolutionTier, sharin
 import { ownerOnlyText, personalAvatar } from '../platform/personal-owner.js';
 import { CapabilityError, ValidationError } from '../platform/errors.js';
 import { approvalPool, type ApprovalShortfall, type PoolState } from './approval-budgets.js';
+import { merchantAllowed } from '../domain/card-rules.js';
+import { MAX_OPEN_FILL_REPORTS, fillReportKey, fillReportOf, type FillReport } from '../domain/fill-reports.js';
 
 /**
  * Payments (SPEC §7.6). Cards are project/global RESOURCES; an agent never owns a
@@ -40,7 +42,12 @@ export interface Card {
   label: string;
   cap: number; // hard ceiling enforced at authorization (cents)
   available: number; // funds available to spend (cents)
-  merchantLock?: string[]; // allowed merchants (empty/undefined = any)
+  merchantLock?: string[]; // allowed merchants (empty/undefined = any); a host covers its subdomains (merchantAllowed)
+  /** Its owner's note to agents and approvers ("only for compute"): advice, never enforced (wiki features/payments § Card notes). */
+  note?: string;
+  /** The person who wrote `note` (`user:<id>`) and when: only a person writes one. */
+  noteBy?: string;
+  noteAt?: number;
   externalId?: string;
   currency?: string;
   status?: string;
@@ -56,6 +63,9 @@ export interface CardSpec {
   label: string;
   cap: number;
   merchantLock?: string[];
+  note?: string;
+  /** With `note`: the person writing it (`user:<id>`). */
+  noteBy?: string;
   organizationId?: string;
   currency?: string;
   cardholderId?: string;
@@ -233,7 +243,7 @@ export class MockPaymentProvider implements PaymentProvider {
   readonly authorizationMode = 'immediate';
   constructor(private store: Store) {}
 
-  async provisionCard(spec: { scope: 'project' | 'organization' | 'global'; scopeId?: string; label: string; cap: number; merchantLock?: string[] }): Promise<Card> {
+  async provisionCard(spec: { scope: 'project' | 'organization' | 'global'; scopeId?: string; label: string; cap: number; merchantLock?: string[]; note?: string; noteBy?: string }): Promise<Card> {
     if (!Number.isSafeInteger(spec.cap) || spec.cap <= 0) throw new Error('card cap must be a positive number of cents');
     const card: Card = {
       id: newId('card'),
@@ -244,6 +254,7 @@ export class MockPaymentProvider implements PaymentProvider {
       cap: spec.cap,
       available: 0,
       merchantLock: spec.merchantLock,
+      ...(spec.note ? { note: spec.note, ...(spec.noteBy ? { noteBy: spec.noteBy } : {}) } : {}),
       createdAt: Date.now(),
     };
     (await this.store.createCard(card));
@@ -267,7 +278,7 @@ export class MockPaymentProvider implements PaymentProvider {
     const c = (await this.store.getCard(cardId));
     if (!c) return { ok: false, reason: 'no such card' };
     if (!Number.isSafeInteger(amount) || amount <= 0) return { ok: false, reason: 'amount must be a positive number of cents' };
-    if (c.merchantLock?.length && (!merchant || !c.merchantLock.includes(merchant))) return { ok: false, reason: 'merchant not allowed' };
+    if (!merchantAllowed(c.merchantLock, merchant)) return { ok: false, reason: 'merchant not allowed' };
     if ((await this.store.cardPaymentSpent(cardId, true)) + amount > c.cap) return { ok: false, reason: 'exceeds card cap' };
     if (amount > c.available) return { ok: false, reason: 'insufficient funds' };
     (await this.store.updateCard(cardId, { available: c.available - amount }));
@@ -346,7 +357,7 @@ export class VaultCardProvider implements PaymentProvider {
     const details = this.validate(spec.details);
     const card: Card = {
       id: newId('card'), provider: this.name, scope: spec.scope, scopeId: spec.scopeId,
-      label: spec.label, cap: spec.cap, available: spec.cap, merchantLock: spec.merchantLock,
+      label: spec.label, cap: spec.cap, available: spec.cap, merchantLock: spec.merchantLock, ...(spec.note ? { note: spec.note, ...(spec.noteBy ? { noteBy: spec.noteBy } : {}) } : {}),
       currency: (spec.currency ?? 'usd').toLowerCase(), status: 'active',
       last4: details.number.slice(-4), createdAt: Date.now(),
       ...(spec.scope === 'user' ? { sharing: normalizeSharing(spec.sharing) } : {}),
@@ -384,8 +395,7 @@ export class VaultCardProvider implements PaymentProvider {
     if (!card) return { ok: false, reason: 'no such card' };
     if (card.status === 'canceled') return { ok: false, reason: 'card is not active' };
     if (!Number.isSafeInteger(amount) || amount <= 0) return { ok: false, reason: 'amount must be a positive number of cents' };
-    if (card.merchantLock?.length && (!merchant || !card.merchantLock.includes(merchant)))
-      return { ok: false, reason: 'merchant not allowed' };
+    if (!merchantAllowed(card.merchantLock, merchant)) return { ok: false, reason: 'merchant not allowed' };
     if (amount > card.available) return { ok: false, reason: 'exceeds the declared remaining limit' };
     (await this.store.updateCard(cardId, { available: card.available - amount }));
     return { ok: true, transactionId: newId('txn') };
@@ -665,7 +675,7 @@ export class StripeIssuingProvider implements PaymentProvider {
     }, `karmax-card-${id}`);
     const card: Card = {
       id, provider: this.name, scope: spec.scope, scopeId: spec.scopeId, label: spec.label,
-      cap: spec.cap, available: balance.available, merchantLock: spec.merchantLock,
+      cap: spec.cap, available: balance.available, merchantLock: spec.merchantLock, ...(spec.note ? { note: spec.note, ...(spec.noteBy ? { noteBy: spec.noteBy } : {}) } : {}),
       externalId: remote.id, currency, status: 'inactive', cardholderId: spec.cardholderId,
       last4: remote.last4, createdAt: Date.now(),
     };
@@ -930,7 +940,8 @@ export class PaymentRegistry {
 
 // ── the four-outcome decision (pure; SPEC §7.6 + the converged design) ────────
 
-export type SpendStatus = 'granted' | 'needs_approval' | 'needs_funding' | 'denied';
+/** `released`: a granted payment the merchant never charged, released (`reversed`; wiki features/payments § Payments that didn't go through). */
+export type SpendStatus = 'granted' | 'needs_approval' | 'needs_funding' | 'denied' | 'released';
 export interface SpendDecision {
   status: SpendStatus;
   reason?: string;
@@ -962,10 +973,10 @@ export interface SpendInputs {
  */
 export function evaluateSpend(i: SpendInputs): SpendDecision {
   if (i.amount <= 0) return { status: 'denied', reason: 'amount must be positive' };
-  if (i.merchantLock?.length && (!i.merchant || !i.merchantLock.includes(i.merchant))) {
+  if (!merchantAllowed(i.merchantLock, i.merchant)) {
     return { status: 'denied', reason: i.merchant
-      ? `merchant "${i.merchant}" not allowed on this card`
-      : 'merchant is required for a merchant-locked card' };
+      ? `merchant "${i.merchant}" not allowed on this card: it pays only ${i.merchantLock!.join(', ')}`
+      : `merchant is required for a card that pays only ${i.merchantLock!.join(', ')}` };
   }
   if (i.amount > i.hardCap) return { status: 'denied', reason: 'exceeds the card hard cap' };
   if (i.allowance !== undefined && i.spent + i.amount > i.allowance) {
@@ -1023,7 +1034,19 @@ export interface SpendResult extends SpendDecision {
   fundingUrl?: string;
   /** The approver's approval budget could not cover this approval (wiki features/approval-budgets): it still waits. */
   approvalShort?: ApprovalShortfall;
+  /** It asks for a card the task may not use yet: whoever decides that card answers (once, for this task, always). */
+  cardAsk?: true;
+  /** `report_payment_failed`: recorded, waiting on whoever decides payments on the card to release it. */
+  reported?: true;
 }
+
+/** How far a decision on a card ask lets the task use the card: this payment, this task, or always. */
+export type CardGrantScope = 'once' | 'task' | 'always';
+const CARD_GRANT_SCOPES: readonly CardGrantScope[] = ['once', 'task', 'always'];
+export const isCardGrantScope = (value: unknown): value is CardGrantScope => CARD_GRANT_SCOPES.includes(value as CardGrantScope);
+/** How long after its approval an agent may still report that its payment didn't go through. */
+export const FAILED_FILL_WINDOW_MS = 24 * 60 * 60_000;
+export { MAX_OPEN_FILL_REPORTS, fillReportKey, fillReportOf, type FillReport } from '../domain/fill-reports.js';
 
 export class BudgetService {
   constructor(
@@ -1140,8 +1163,13 @@ export class BudgetService {
   }
 
   /** Whether `cardId` is one the task still reaches (its person's own, a member's shown one, or the organization's it may use). */
-  private async reaches(ctx: SpendCtx, cardId: string): Promise<boolean> {
-    return (await this.reachable(ctx)).some(({ card }) => card.id === cardId);
+  private async reaches(ctx: SpendCtx, cardId: string, requestId?: string): Promise<boolean> {
+    return (await this.reachable(ctx, requestId)).some(({ card }) => card.id === cardId);
+  }
+
+  /** Whether a task may still fill `requestId`'s card: usable, or granted to that payment alone. */
+  async reachesFor(ctx: SpendCtx, cardId: string, requestId: string): Promise<boolean> {
+    return this.reaches(ctx, cardId, requestId);
   }
 
   /** The organization a spend belongs to. */
@@ -1185,8 +1213,21 @@ export class BudgetService {
     return card?.scope === 'user' && card.scopeId ? { ...result, ownerUserId: card.scopeId } : result;
   }
 
-  private async reachable(ctx: SpendCtx): Promise<Array<{ card: Card; tier: ResolutionTier }>> {
-    return (await this.verdicts(ctx)).flatMap(({ card, tier }) => tier === undefined ? [] : [{ card, tier }]);
+  private async reachable(ctx: SpendCtx, requestId?: string): Promise<Array<{ card: Card; tier: ResolutionTier }>> {
+    return (await this.verdicts(ctx, requestId)).flatMap(({ card, tier }) => tier === undefined ? [] : [{ card, tier }]);
+  }
+
+  /**
+   * Cards granted to a task by whoever decides them (a card ask answered "for
+   * this task" or "always"), and with `requestId`, the one granted to that
+   * payment alone ("once"). A grant is a decision about that card, so it holds
+   * past the task's selection, its ancestors' and its `use-card`; an agent's own
+   * narrower list (set by whoever edits the task) still applies.
+   */
+  async cardGrants(taskId: string, requestId?: string): Promise<string[]> {
+    const parse = (raw: string | undefined | null): string[] => { try { const v = JSON.parse(raw ?? '[]'); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
+    const once = requestId ? await this.store.kvGet(`card-grant:${requestId}`) : undefined;
+    return [...parse(await this.store.kvGet(`card-grants:${taskId}`)), ...(once ? [once] : [])];
   }
 
   /**
@@ -1195,10 +1236,13 @@ export class BudgetService {
    * whose choice that is. A card passes every layer that narrows it: the
    * task's own cards, its agent's, those of every task it spends under (its
    * budget family's ancestors: a parent, the task whose agent created it, the
-   * Authorizer it forks), and the authority of each of them (`use-card:`).
-   * The one place reach is decided, so a refusal says what actually refused.
+   * Authorizer it forks), and the authority of each of them (`use-card:`) —
+   * unless whoever decides the card granted it (`cardGrants`; with
+   * `requestId`, that payment's own "once" too), which lifts every layer but
+   * the agent's own list. The one place reach is decided, so a refusal says
+   * what actually refused, and a blocked card is the one a task may ask for.
    */
-  private async verdicts(ctx: SpendCtx): Promise<CardVerdict[]> {
+  private async verdicts(ctx: SpendCtx, requestId?: string): Promise<CardVerdict[]> {
     const organizationId = await this.organizationOf(ctx);
     const visible = (await this.store.listCards(ctx.projectId, ctx.organizationId))
       .filter((card) => card.status !== 'canceled' && card.status !== 'inactive') as Card[];
@@ -1206,8 +1250,7 @@ export class BudgetService {
     const params = task?.params;
     const agent = participantAuthorization(params, ctx.participant);
     const storedCaps = (agent ?? params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
-    const permissions = new PermissionRequests(this.store,
-      ctx.organizationId ?? (await this.store.getProject(ctx.projectId))?.organizationId ?? 'org_personal');
+    const permissions = new PermissionRequests(this.store, organizationId);
     const approved = await permissions.extensionCaps(ctx.taskId);
     const liveCaps = storedCaps || approved.length ? [...(storedCaps ?? []), ...approved] : undefined;
     const own = ctx.capabilities && liveCaps ? attenuate(ctx.capabilities, liveCaps) : ctx.capabilities ?? liveCaps ?? [];
@@ -1228,29 +1271,36 @@ export class BudgetService {
     const taskCards = ownCards.filter((id) => above.every(({ cardIds }) => cardIds.includes(id)));
     const agentCards = agent?.paymentPolicy?.cardIds;
     const person = await this.store.taskPersonUserId(ctx.taskId);
+    const grants = new Set(await this.cardGrants(ctx.taskId, requestId));
     const named = (card: Card) => `“${card.label}”`;
     const ref = (t: { num?: number | null; id: string; title: string }) => `task #${t.num ?? t.id} (${JSON.stringify(t.title)})`;
     const labels = (ids: string[]) => ids.map((id) => visible.find((card) => card.id === id)).filter((card): card is Card => !!card).map(named);
+    const agentBlock = (card: Card): CardBlock | undefined => agentCards && !agentCards.includes(card.id)
+      ? { kind: 'agent', reason: `${named(card)} is not one of the ${participantLabel(ctx.participant ?? MAIN_AGENT, taskAgentKeys(task))}'s own cards` } : undefined;
     // What keeps a card out once it is the task's (or, for a person's card, shown to its person).
     const beyondTask = (card: Card): CardBlock | undefined => {
-      if (agentCards && !agentCards.includes(card.id))
-        return { kind: 'agent', reason: `${named(card)} is not one of the ${participantLabel(ctx.participant ?? MAIN_AGENT, taskAgentKeys(task))}'s own cards` };
+      const agentBlocks = agentBlock(card);
+      if (agentBlocks) return agentBlocks;
       if (!allows(own, `use-card:${card.id}`)) return { kind: 'authority', reason: `this task's authority does not include paying with ${named(card)}` };
       for (const layer of above) if (!allows(layer.scoped, `use-card:${card.id}`))
         return { kind: 'ancestor-authority', by: layer.task, reason: `${ref(layer.task)}, which this task spends under, may not pay with ${named(card)}` };
       return undefined;
     };
+    // A card granted to this task (or this payment) passes every layer but its agent's own list.
+    const judged = (card: Card, blocked: CardBlock | undefined, tier: () => ResolutionTier): CardVerdict => {
+      if (blocked && grants.has(card.id) && !agentBlock(card)) blocked = undefined;
+      return blocked ? { card, blocked } : { card, tier: tier() };
+    };
     const verdicts: CardVerdict[] = visible.map((card) => {
-      if (!ownCards.includes(card.id)) return { card, blocked: { kind: 'task', reason: `${named(card)} is not one of this task's cards` } };
+      const tier = () => resolutionTier({ ownerProjectId: card.scope === 'project' ? card.scopeId : undefined }, { chosen: false, personUserId: person });
+      if (!ownCards.includes(card.id)) return judged(card, { kind: 'task', reason: `${named(card)} is not one of this task's cards` }, tier);
       const limiting = card.scope === 'user' ? undefined : above.find(({ cardIds }) => !cardIds.includes(card.id));
       if (limiting) {
         const allowed = labels(limiting.cardIds);
-        return { card, blocked: { kind: 'ancestor-cards', by: limiting.task,
-          reason: `${ref(limiting.task)}, which this task spends under, allows ${allowed.length ? `only ${allowed.join(', ')}` : 'no cards'}: add ${named(card)} to its cards too` } };
+        return judged(card, { kind: 'ancestor-cards', by: limiting.task,
+          reason: `${ref(limiting.task)}, which this task spends under, allows ${allowed.length ? `only ${allowed.join(', ')}` : 'no cards'}: add ${named(card)} to its cards too` }, tier);
       }
-      const blocked = beyondTask(card);
-      return blocked ? { card, blocked }
-        : { card, tier: resolutionTier({ ownerProjectId: card.scope === 'project' ? card.scopeId : undefined }, { chosen: false, personUserId: person }) };
+      return judged(card, beyondTask(card), tier);
     });
     // People's own cards: of members of this organization, now, shown to this
     // task's person. A task's (or project's) card selection is a choice among
@@ -1259,9 +1309,8 @@ export class BudgetService {
     const members = (await this.store.listOrganizationMemberships(organizationId)).map((member) => member.userId);
     for (const card of (await this.store.listPersonalCards(members)) as Card[]) {
       if (!sharingShows(normalizeSharing(card.sharing), card.scopeId!, person)) continue;
-      const blocked = beyondTask(card);
-      verdicts.push(blocked ? { card, blocked }
-        : { card, tier: resolutionTier({ ownerUserId: card.scopeId }, { chosen: taskCards.includes(card.id), personUserId: person }) });
+      verdicts.push(judged(card, beyondTask(card),
+        () => resolutionTier({ ownerUserId: card.scopeId }, { chosen: taskCards.includes(card.id) || grants.has(card.id), personUserId: person })));
     }
     return verdicts;
   }
@@ -1282,6 +1331,173 @@ export class BudgetService {
     return found.length === 1 ? found[0]!.blocked?.reason : undefined;
   }
 
+  /**
+   * The cards a task may ASK for but not use yet (wiki features/payments §
+   * Asking for a card): its person's own, the project's and the organization's
+   * outside its selection (or its ancestors'), and other members' cards they
+   * show their organization. Never another person's private card, nor one its
+   * agent's own list leaves out. Each says why it isn't usable yet.
+   */
+  async requestable(ctx: SpendCtx): Promise<Array<{ card: Card; tier: ResolutionTier; why: string }>> {
+    const task = await this.store.getTask(ctx.taskId);
+    const agentCards = participantAuthorization(task?.params, ctx.participant)?.paymentPolicy?.cardIds;
+    const person = await this.store.taskPersonUserId(ctx.taskId);
+    // Whose selection this task's is: its own, or — a sub-task with none of its own — the task it inherits it from.
+    const from = await this.selectionOwner(ctx.taskId);
+    const why = (blocked: CardBlock): string => {
+      if (blocked.kind === 'task')
+        return from && from.id !== ctx.taskId ? `task #${from.num ?? from.id}’s card selection, which this sub-task inherits, leaves it out`
+          : from && !from.own ? 'it isn’t one of this project’s default cards' : 'it isn’t chosen for this task';
+      return blocked.reason;
+    };
+    // Every card it can't use, except one its agent's own list leaves out (set by whoever edits the task: nothing to ask).
+    return (await this.verdicts(ctx)).flatMap(({ card, blocked }) => !blocked || blocked.kind === 'agent' || (agentCards && !agentCards.includes(card.id)) ? []
+      : [{ card, why: why(blocked), tier: resolutionTier(card.scope === 'user' ? { ownerUserId: card.scopeId } : { ownerProjectId: card.scope === 'project' ? card.scopeId : undefined },
+        { chosen: false, personUserId: person }) }]);
+  }
+
+  /** The task whose own card selection `taskId` spends under: itself, or the ancestor a sub-task without a policy of its own inherits it from (resolvePaymentPolicy). */
+  private async selectionOwner(taskId: string): Promise<{ id: string; num?: number; own: boolean } | undefined> {
+    const seen = new Set<string>();
+    let task = await this.store.getTask(taskId);
+    while (task && !seen.has(task.id)) {
+      seen.add(task.id);
+      const own = !!task.params?.paymentPolicy;
+      if (own || !delegatedFromParent(task)) return { id: task.id, own, ...(task.num != null ? { num: task.num } : {}) };
+      task = await this.store.getTask(task.parentTaskId);
+    }
+    return undefined;
+  }
+
+  /** Every card a task may ask for, whose each is (`list_payments`' requestable ones), in the order tavya would pick them. */
+  async describeRequestable(ctx: SpendCtx): Promise<Array<{ card: Card; owner: OwnerView; why: string }>> {
+    const person = await this.store.taskPersonUserId(ctx.taskId);
+    const ask = (await this.requestable(ctx)).map((entry, index) => ({ ...entry, index })).sort((a, b) => a.tier - b.tier || a.index - b.index);
+    const out: Array<{ card: Card; owner: OwnerView; why: string }> = [];
+    for (const { card, why } of ask) out.push({ card, why, owner: await cardOwnerView(this.store, card, person) });
+    return out;
+  }
+
+  /**
+   * The card `args` names (`card_name` — its name, else its last four digits —
+   * or `card_id`), among those the task uses and those it may ask for. Never
+   * another card in its place: a name that fits none, or several equally, is
+   * refused with how to name one.
+   */
+  private async namedCard(ctx: SpendCtx, args: SpendArgs): Promise<{ card: Card; ask?: string } | { denied: string }> {
+    const all = [...(await this.reachable(ctx)).map((entry) => ({ ...entry, ask: undefined as string | undefined })),
+      ...(await this.requestable(ctx)).map(({ card, tier, why }) => ({ card, tier, ask: why }))];
+    const listHint = 'list_payments lists the cards this task may use and those it may ask for (requestable: true)';
+    if (args.cardName) {
+      const name = args.cardName.trim().toLowerCase();
+      let matches = all.filter(({ card }) => card.label.trim().toLowerCase() === name);
+      const digits = /(?:^|\D)(\d{4})$/.exec(name)?.[1];
+      if (!matches.length && digits) matches = all.filter(({ card }) => card.last4 === digits);
+      if (!matches.length) {
+        // A card it can't even ask for (its agent's own list leaves it out) says so.
+        const refused = await this.refusal(ctx, { cardName: args.cardName });
+        return { denied: refused ? `It can’t pay with “${args.cardName.trim()}”: ${refused}.` : `No card named “${args.cardName.trim()}” is one this task may use or ask for: ${listHint}.` };
+      }
+      // One it uses before one it would ask for; then the order tavya picks (the task's person's own before the organization's).
+      const usable = matches.filter((match) => !match.ask);
+      const pool = usable.length ? usable : matches;
+      const first = Math.min(...pool.map(({ tier }) => tier));
+      const best = pool.filter(({ tier }) => tier === first);
+      if (best.length !== 1) return { denied: `“${args.cardName.trim()}” names several cards: name one by card_id (${listHint}).` };
+      if (args.cardId && args.cardId !== best[0]!.card.id) return { denied: 'card_name and card_id name different cards' };
+      return { card: best[0]!.card, ...(best[0]!.ask ? { ask: best[0]!.ask } : {}) };
+    }
+    const hit = all.find(({ card }) => card.id === args.cardId);
+    if (!hit) {
+      const refused = await this.refusal(ctx, { cardId: args.cardId });
+      return { denied: refused ? `It can’t pay with that card: ${refused}.` : `The card ${args.cardId} is not one this task may use or ask for: ${listHint}.` };
+    }
+    return { card: hit.card, ...(hit.ask ? { ask: hit.ask } : {}) };
+  }
+
+  /** Whether a waiting request asks for a card its task may not use yet, and why not. */
+  async cardAskOf(requestId: string): Promise<{ why: string } | undefined> {
+    const raw = await this.store.kvGet(`spend-card-ask:${requestId}`);
+    if (!raw) return undefined;
+    try { return JSON.parse(raw) as { why: string }; } catch { return { why: '' }; }
+  }
+
+  /** Whether `request`'s card is still within reach of its task: usable (its own grant counted), or, while it waits, still one the task may ask for. */
+  async requestReachable(ctx: SpendCtx, request: { id: string; cardId?: string | null; status?: string }): Promise<boolean> {
+    if (!request.cardId) return false;
+    if (await this.reaches(ctx, request.cardId, request.id)) return true;
+    return ['pending_approval', 'needs_funding'].includes(String(request.status)) && !!(await this.cardAskOf(request.id))
+      && (await this.requestable(ctx)).some(({ card }) => card.id === request.cardId);
+  }
+
+  /**
+   * Who decides a card, in words for an agent ("Abhimanyu", "whoever may
+   * approve payments here"): a person's card its owner (or their Authorizer),
+   * an organization's or project's card whoever holds payment:write there.
+   */
+  private async deciderText(card: Card): Promise<string> {
+    if (card.scope === 'user' && card.scopeId) return (await this.store.userDisplayName(card.scopeId)) ?? 'its owner';
+    return 'whoever may approve payments here';
+  }
+
+  /** A spend on a card the task may only ask for: waits on whoever decides that card. */
+  private async askForCard(ctx: SpendCtx, args: SpendArgs, card: Card, why: string): Promise<SpendResult> {
+    const organizationId = await this.organizationOf(ctx);
+    const provider = this.provider(card);
+    const refreshed = await provider.getCard(card.id) ?? card;
+    // What the card itself refuses, it refuses now: asking can't get past its merchants or its cap.
+    if (!merchantAllowed(refreshed.merchantLock, args.merchant))
+      return { status: 'denied', cardId: card.id, reason: args.merchant
+        ? `merchant "${args.merchant}" not allowed on “${card.label}”: it pays only ${refreshed.merchantLock!.join(', ')}`
+        : `merchant is required for “${card.label}”, which pays only ${refreshed.merchantLock!.join(', ')}` };
+    const left = await this.remainingCap(provider, refreshed);
+    if (args.amount > left)
+      return { status: 'denied', cardId: card.id, reason: card.scope === 'user' ? await capReason(this.store, refreshed, left) : 'exceeds the card hard cap' };
+    const reason = `“${card.label}” isn’t one of this task’s cards yet (${why}): ${await this.deciderText(card)} decides whether it may pay with it — this payment, for this task, or always`;
+    const created = await this.store.paymentTransaction(async () => {
+      const duplicate = await this.existing(ctx, args);
+      if (duplicate) return duplicate;
+      const request = await this.store.createPaymentSpendRequest({ organizationId, projectId: ctx.projectId,
+        taskId: ctx.taskId, cardId: card.id, amount: args.amount, currency: card.currency,
+        merchant: args.merchant, why: args.why, status: 'pending_approval', reason, participant: ctx.participant });
+      await this.store.kvSet(`spend-card-ask:${request.id}`, JSON.stringify({ why, at: Date.now() }));
+      return request;
+    });
+    return { ...(await this.withOwner(this.result(created))), cardAsk: true };
+  }
+
+  /**
+   * Record a decision letting a task use a card it asked for: `once` (this
+   * payment), `task` (this task, past its selection and its ancestors'), or
+   * `always` — a person's card: the asking task's person from now on (the
+   * caller adds them to its sharing); an organization's or project's card: also
+   * a default card of the project, wherever its default selection is kept.
+   */
+  private async grantCard(request: { id: string; taskId: string; projectId: string; organizationId: string }, card: Card,
+    scope: CardGrantScope, by: string): Promise<void> {
+    // Read and written under the payment lock: two approvals at once never lose each other's grant.
+    await this.store.paymentTransaction(async () => {
+      await this.store.kvSet(`card-grant:${request.id}`, card.id);
+      if (scope !== 'once') {
+        const granted = new Set(await this.cardGrants(request.taskId));
+        granted.add(card.id);
+        await this.store.kvSet(`card-grants:${request.taskId}`, JSON.stringify([...granted]));
+      }
+      if (scope === 'always' && card.scope !== 'user') {
+        const project = ((await this.store.getSettings(request.projectId, 'payments')) ?? {}) as { cardIds?: string[] };
+        const orgKey = `organization:${request.organizationId}`;
+        const org = ((await this.store.getSettings(orgKey, 'payments')) ?? {}) as { cardIds?: string[] };
+        // Whichever layer sets this project's default cards gains it; with none set, every card already is one.
+        if (Array.isArray(project.cardIds)) {
+          if (!project.cardIds.includes(card.id)) await this.store.setSettings(request.projectId, 'payments', { ...project, cardIds: [...project.cardIds, card.id] });
+        } else if (Array.isArray(org.cardIds) && !org.cardIds.includes(card.id))
+          await this.store.setSettings(orgKey, 'payments', { ...org, cardIds: [...org.cardIds, card.id] });
+      }
+    });
+    await this.store.appendAudit({ principalId: by, action: 'payment.card.granted', scopeKey: `project:${request.projectId}`,
+      detail: { requestId: request.id, taskId: request.taskId, cardId: card.id, scope } });
+  }
+
   async claimFill(ctx: SpendCtx, requestId: string): Promise<{ request: any; domain: string }> {
     return this.store.paymentTransaction(async () => {
       const request = await this.store.getPaymentSpendRequest(requestId);
@@ -1292,7 +1508,7 @@ export class BudgetService {
         || request.expiresAt <= Date.now()
         || (request.participant ?? MAIN_AGENT) !== (ctx.participant ?? MAIN_AGENT))
         throw new Error('payment request is not an active reservation for this task');
-      if (!(await this.reaches(ctx, request.cardId)))
+      if (!(await this.reaches(ctx, request.cardId, request.id)))
         throw new Error('card is no longer selected for this task');
       let domain = '';
       try {
@@ -1324,7 +1540,7 @@ export class BudgetService {
   private result(request: any): SpendResult {
     const status: SpendStatus = ['pending_approval', 'authorizing'].includes(request.status) ? 'needs_approval'
       : ['authorized', 'consumed', 'settled'].includes(request.status) ? 'granted'
-        : request.status === 'needs_funding' ? 'needs_funding' : 'denied';
+        : request.status === 'needs_funding' ? 'needs_funding' : request.status === 'reversed' ? 'released' : 'denied';
     return { status, reason: request.reason ?? undefined, shortfall: request.shortfall ?? undefined,
       cardId: request.cardId ?? undefined, requestId: request.id, ...(request.currency ? { currency: String(request.currency).toLowerCase() } : {}),
       transactionId: request.providerAuthorizationId ?? undefined };
@@ -1340,23 +1556,24 @@ export class BudgetService {
     // (it is shown to whoever decides, and an agent chooses it).
     if (args.merchant !== undefined && !checkoutMerchant(args.merchant))
       return { status: 'denied', reason: 'merchant must be the checkout’s domain (e.g. shop.example.com) or its https URL' };
-    if (args.cardName) {
-      // A name shared by cards of different owners means the first in the
-      // order tavya picks (the task's person's own before the organization's).
-      const matches = (await this.reachable(ctx)).filter(({ card }) => card.label.trim().toLowerCase() === args.cardName!.trim().toLowerCase());
-      const first = Math.min(...matches.map(({ tier }) => tier));
-      const best = matches.filter(({ tier }) => tier === first);
-      if (best.length !== 1 || (args.cardId && args.cardId !== best[0]!.card.id))
-        return { status: 'denied', reason: (!matches.length && await this.refusal(ctx, { cardName: args.cardName }))
-          || 'Card name must identify one permitted card' };
-      args = { ...args, cardId: best[0]!.card.id };
+    // A named card pays, or is asked for; never another card in its place (#1566).
+    let ask: string | undefined;
+    let namedCard: Card | undefined;
+    if (args.cardName || args.cardId) {
+      const named = await this.namedCard(ctx, args);
+      if ('denied' in named) return { status: 'denied', reason: named.denied };
+      args = { ...args, cardId: named.card.id };
+      ask = named.ask;
+      namedCard = named.card;
     }
     const duplicate = (await this.existing(ctx, args));
     if (duplicate) {
-      if (duplicate.cardId && !(await this.reaches(ctx, duplicate.cardId)))
+      if (duplicate.cardId && !(await this.requestReachable(ctx, duplicate)))
         return { status: 'denied', reason: 'card is no longer selected for this task', requestId: duplicate.id };
-      return this.withOwner(this.result(duplicate));
+      const asks = duplicate.cardId && (await this.cardAskOf(duplicate.id)) ? { cardAsk: true as const } : {};
+      return { ...(await this.withOwner(this.result(duplicate))), ...asks };
     }
+    if (ask && namedCard) return this.askForCard(ctx, args, namedCard, ask);
     const organizationId = await this.organizationOf(ctx);
     const visibleCards = (await this.cards(ctx, args.cardId));
     const card = args.cardId
@@ -1474,21 +1691,32 @@ export class BudgetService {
     const provider = card ? this.provider(card) : undefined;
     if (!card || !provider || provider.authorizationMode !== 'immediate' || !provider.restore)
       throw new ValidationError('Its card’s provider reports declines and refunds itself.');
-    if (opts.byRequester && Number(await this.store.kvGet(`payment-fill:${request.id}`) ?? 0) > 0)
-      throw new CapabilityError(`Its card was typed into ${request.merchant ?? 'the checkout'}, so only the bank knows whether it was charged: `
-        + 'ask a person who manages this task’s payments to release it (Settings → Payments → Payment activity → Not charged).');
+    const typed = () => new CapabilityError(`Its card was typed into ${request.merchant ?? 'the checkout'}, so only the bank knows whether it was charged: `
+      + 'report it (report_payment_failed) and whoever decides payments on the card releases it once the statement shows no charge.');
+    const filled = async () => Number(await this.store.kvGet(`payment-fill:${request.id}`) ?? 0) > 0;
+    if (opts.byRequester && await filled()) throw typed();
+    const report = await fillReportOf(this.store, request.id);
+    let changed = false;
     const released = await this.store.paymentTransaction(async () => {
+      // Decided on the row as it is now: a release that lost a race to another (or to a fill) changes nothing.
       const current = await this.store.getPaymentSpendRequest(request.id);
       if (current.status !== 'settled') return current;
+      if (opts.byRequester && await filled()) throw typed();
+      changed = true;
       await provider.restore!(card.id, current.amount);
+      await this.store.kvDelete(fillReportKey(current.id));
+      await this.store.appendAudit({ principalId: opts.by, action: 'payment.released', scopeKey: `project:${current.projectId}`,
+        detail: { requestId: current.id, taskId: current.taskId, cardId: current.cardId, amount: current.amount, currency: current.currency,
+          reason, byRequester: !!opts.byRequester, ...(report ? { report } : {}) } });
       if (current.providerAuthorizationId) await this.store.upsertPaymentTransaction({ organizationId: current.organizationId,
         projectId: current.projectId, taskId: current.taskId, cardId: current.cardId, spendRequestId: current.id,
         provider: provider.name, providerId: current.providerAuthorizationId, kind: 'transaction', status: 'reversed',
         amount: current.amount, currency: current.currency, merchant: current.merchant });
       return this.store.updatePaymentSpendRequest(current.id, { status: 'reversed', reason: `Not charged: ${reason}`, resolvedBy: opts.by });
     });
-    await this.store.appendEvent({ taskId: request.taskId, type: 'spend.released', ts: Date.now(),
-      payload: { requestId: request.id, amount: request.amount, currency: request.currency, reason, by: opts.by } });
+    if (changed) await this.store.appendEvent({ taskId: request.taskId, type: 'spend.released', ts: Date.now(),
+      payload: { requestId: request.id, amount: request.amount, currency: request.currency, reason, by: opts.by, reported: !!report,
+        ...(request.resolvedBy ? { approvedBy: request.resolvedBy } : {}) } });
     return released;
   }
 
@@ -1501,6 +1729,8 @@ export class BudgetService {
       const policy = (await this.policy(ctx.projectId, ctx.taskId));
       if (!withinBudget(policy, request, await this.spent(ctx.taskId, policy.currency))) break;
       const requester = { ...ctx, participant: request.participant ?? undefined };
+      // A card ask waits on whoever decides that card, never on the budget: it holds nothing up.
+      if (request.cardId && (await this.cardAskOf(request.id)) && !(await this.reaches(requester, request.cardId, request.id))) continue;
       // Waiting on a person's say, not on the budget: it holds nothing up.
       const card = request.cardId ? (await this.store.getCard(request.cardId)) as Card | undefined : undefined;
       if (card && !((await this.personalTerms(ctx, card))?.allowed ?? true)) continue;
@@ -1547,11 +1777,11 @@ export class BudgetService {
    * and its ask leaves the owner's inbox (`spend.approval-resolved`).
    * Nothing for a card still in reach, or a request already decided.
    */
-  async retireUnreachable(request: { id: string; taskId: string; projectId: string; organizationId: string; participant?: string | null },
+  async retireUnreachable(request: { id: string; taskId: string; projectId: string; organizationId: string; participant?: string | null; status?: string },
     card: Card): Promise<SpendResult | undefined> {
     if (card.scope !== 'user' || !card.scopeId) return undefined;
     const ctx = { projectId: request.projectId, taskId: request.taskId, organizationId: request.organizationId, participant: request.participant ?? undefined };
-    if (await this.reaches(ctx, card.id)) return undefined;
+    if (await this.requestReachable(ctx, { ...request, cardId: card.id, status: request.status ?? 'pending_approval' })) return undefined;
     const name = (await this.store.userDisplayName(card.scopeId)) ?? 'Its owner';
     const reason = (await this.store.hasOrganizationMembershipAsync(request.organizationId, card.scopeId))
       ? `${possessive(name)} “${card.label}” is no longer available to this task` : `${name} is no longer in this organization`;
@@ -1574,7 +1804,9 @@ export class BudgetService {
     /** Whose approval budget it draws on, when not `resolvedBy` (an Authorizer's fork decides as `avatar:<id>`). */
     approver?: string;
     /** "Approve all I hold": only within a budget someone set, and never past it, Owners too. */
-    automatic?: boolean } = {}): Promise<SpendResult> {
+    automatic?: boolean;
+    /** A card ask: how far the approval lets the task use the card (default this payment only). */
+    grant?: CardGrantScope } = {}): Promise<SpendResult> {
     const request = (await this.store.getPaymentSpendRequest(requestId));
     if (!request) return { status: 'denied', reason: 'spend request not found' };
     if (!['pending_approval', 'needs_funding'].includes(request.status)) return this.result(request);
@@ -1615,9 +1847,17 @@ export class BudgetService {
     // longer shares it): what waits on it is over, and leaves their inbox.
     const gone = card ? await this.retireUnreachable(request, card) : undefined;
     if (gone) return gone;
-    if (card && !(await this.reaches({ projectId: request.projectId, taskId: request.taskId, organizationId: request.organizationId,
-      participant: request.participant ?? undefined }, card.id)))
-      return { status: 'denied', reason: 'card is no longer selected for this task', requestId };
+    const asker = { projectId: request.projectId, taskId: request.taskId, organizationId: request.organizationId,
+      participant: request.participant ?? undefined };
+    // A card the task asked for (wiki features/payments § Asking for a card): approving it is the
+    // decision to let it use the card, which only whoever decides the card makes — never the budget.
+    let granting = false;
+    if (card && !(await this.reaches(asker, card.id, request.id))) {
+      if (!(await this.cardAskOf(request.id)) || !(await this.requestable(asker)).some((entry) => entry.card.id === card.id))
+        return { status: 'denied', reason: 'card is no longer selected for this task', requestId };
+      if (onlyWithinBudget || resolvedBy.startsWith('system:')) return this.result(request);
+      granting = true;
+    }
     if (!card) return this.result(await refuse('card no longer exists'));
     const personal = await this.personalTerms(request, card);
     if (personal) {
@@ -1627,6 +1867,8 @@ export class BudgetService {
       if (!(onlyWithinBudget && resolvedBy === 'system:task-budget') && !(await this.personalDecides(card, resolvedBy, request.organizationId)))
         throw new CapabilityError(await ownerOnlyText(this.store, personal.owner, card.label, 'payments on'));
     }
+    if (granting) await this.grantCard(request, card, opts.grant ?? 'once', resolvedBy);
+    const always = opts.always || (granting && opts.grant === 'always');
     if (!request.cardId) (await this.store.setPaymentSpendRequestCard(request.id, card.id, cardCurrency(card)));
     const provider = this.provider(card);
     const refreshed = await provider.getCard(card.id) ?? card;
@@ -1643,7 +1885,7 @@ export class BudgetService {
       if (onlyWithinBudget && !withinBudget(policy, current, await this.spent(request.taskId, policy.currency))) return current;
       const requester = { projectId: request.projectId, taskId: request.taskId, participant: request.participant ?? undefined };
       if (onlyWithinBudget && (await this.ownBudgetDecision(requester, request.amount, cardCurrency(request)))) return current;
-      if (!(await this.reaches(requester, card.id))) return current;
+      if (!(await this.reaches(requester, card.id, request.id))) return current;
       if (refreshed.status === 'canceled' || refreshed.status === 'inactive')
         return (await this.store.updatePaymentSpendRequest(request.id,
           { status: 'denied', reason: 'card is not active', resolvedBy }));
@@ -1675,7 +1917,7 @@ export class BudgetService {
     }));
     if (short) return this.withOwner({ ...this.result(claimed), status: 'needs_approval', shortfall: short.shortfall, approvalShort: short });
     const outcome = wonClaim ? await this.authorizeImmediate(provider, claimed, resolvedBy) : this.result(claimed);
-    if (personal && opts.always && outcome.status === 'granted') {
+    if (personal && always && outcome.status === 'granted') {
       const person = await this.store.taskPersonUserId(request.taskId);
       // Read again where it is written: what its owner changed meanwhile stays;
       // only this person's entry (their own task: ownTasks) changes.
@@ -1929,6 +2171,75 @@ export class BudgetService {
     }));
   }
 
+  /**
+   * The asking agent reports that a payment it was granted didn't go through
+   * (`report_payment_failed`; wiki features/payments § Payments that didn't
+   * go through). While its card was never filled nothing can have been
+   * charged, so it is released at once (`release`, byRequester). Once filled,
+   * only the bank knows: the report is only recorded and shown to whoever
+   * decides payments on the card, and nothing is released until they release
+   * it (they can read the statement; tavya can't), so pay → report → pay again
+   * never recycles a budget. Its own payments only, once each, within
+   * FAILED_FILL_WINDOW_MS of the approval, and at most MAX_OPEN_FILL_REPORTS
+   * waiting at once per task.
+   */
+  async reportFailedPayment(requestId: string, reporter: { taskId: string; participant?: string; by: string }, reason: string): Promise<SpendResult> {
+    const text = String(reason ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    if (!text) return { status: 'denied', reason: 'say what happened (e.g. “3-D Secure failed”)' };
+    const request = await this.store.getPaymentSpendRequest(requestId);
+    if (!request || request.taskId !== reporter.taskId || (request.participant ?? MAIN_AGENT) !== (reporter.participant ?? MAIN_AGENT))
+      return { status: 'denied', reason: 'only the agent that asked for a payment reports it failed' };
+    if (request.status === 'reversed') return this.withOwner(this.result(request));
+    const card = request.cardId ? (await this.store.getCard(request.cardId)) as Card | undefined : undefined;
+    let provider: PaymentProvider | undefined;
+    try { provider = card ? this.provider(card) : undefined; } catch { provider = undefined; }
+    if (request.status !== 'settled' || provider?.authorizationMode !== 'immediate' || !provider.restore)
+      return { ...this.result(request), status: 'denied', reason: request.status === 'settled' || ['authorized', 'consumed'].includes(request.status)
+        ? 'its card’s issuer reports declines and refunds itself: nothing to report' : `nothing to report: the payment is ${request.status}` };
+    // Its card never typed into a checkout: nothing can have been charged, so it is released now (as POST …/release would).
+    if (!(Number(await this.store.kvGet(`payment-fill:${request.id}`) ?? 0) > 0)) {
+      try {
+        const released = await this.release(requestId, { by: reporter.by, reason: text, byRequester: true });
+        if (released.status === 'reversed') return { ...(await this.withOwner(this.result(released))), reason: `released: its card was never filled, so nothing was charged` };
+      } catch (error) {
+        // Filled meanwhile: reported below like any other.
+        if (!(error instanceof CapabilityError)) return { ...this.result(request), status: 'denied', reason: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    if (await fillReportOf(this.store, requestId)) return { ...this.result(request), reported: true, reason: 'already reported: waiting for whoever decides payments on the card' };
+    if (Date.now() - Number(request.approvedAt ?? request.createdAt) > FAILED_FILL_WINDOW_MS)
+      return { ...this.result(request), status: 'denied', reason: 'too late to report it: ask whoever decides payments on the card to release it' };
+    const report: FillReport = { reason: text, at: Date.now(), by: reporter.by };
+    const recorded = await this.store.paymentTransaction(async () => {
+      let open = 0;
+      for (const other of await this.store.listPaymentSpendRequests({ taskId: request.taskId }))
+        if (other.id !== requestId && other.status === 'settled' && await fillReportOf(this.store, other.id)) open++;
+      if (open >= MAX_OPEN_FILL_REPORTS) return false;
+      await this.store.kvSet(fillReportKey(requestId), JSON.stringify(report));
+      await this.store.appendAudit({ principalId: reporter.by, action: 'payment.fill.reported', scopeKey: `project:${request.projectId}`,
+        detail: { requestId, taskId: request.taskId, cardId: request.cardId, amount: request.amount, currency: request.currency, reason: text } });
+      return true;
+    });
+    if (!recorded) return { ...this.result(request), status: 'denied',
+      reason: `${MAX_OPEN_FILL_REPORTS} of this task’s payments already wait reported as failed: wait for whoever decides payments on the card to answer them` };
+    await this.store.appendEvent({ taskId: request.taskId, type: 'spend.fill-reported', ts: Date.now(),
+      payload: { requestId, reason: text, amount: request.amount, currency: request.currency, by: reporter.by } });
+    return { ...(await this.withOwner(this.result(request))), reported: true,
+      reason: `reported: “${text}”. Its card was filled, so only the bank knows: whoever decides payments on the card releases it once the statement shows no charge; until then it still counts.` };
+  }
+
+  /** Whoever decides payments on the card says a reported payment did go through: the report is closed, nothing released. */
+  async keepReportedPayment(requestId: string, by: string): Promise<SpendResult> {
+    const request = await this.store.getPaymentSpendRequest(requestId);
+    if (!request) return { status: 'denied', reason: 'spend request not found' };
+    const report = await fillReportOf(this.store, requestId);
+    if (!report) return { ...this.result(request), status: 'denied', reason: 'nothing reported on this payment' };
+    await this.store.kvDelete(fillReportKey(requestId));
+    await this.store.appendAudit({ principalId: by, action: 'payment.fill.report-closed', scopeKey: `project:${request.projectId}`,
+      detail: { requestId, taskId: request.taskId, report } });
+    return this.withOwner(this.result(request));
+  }
+
   /** Back-compatible test/helper entry point. */
   async settleApproved(ctx: SpendCtx, args: SpendArgs): Promise<SpendResult> {
     const existing = (await this.store.listPaymentSpendRequests({ taskId: ctx.taskId }))
@@ -1986,26 +2297,34 @@ async function capReason(store: Pick<Store, 'userDisplayName'>, card: Card, left
  * cents, a 1,000 JPY budget was "10.00" and the agent's amounts came out 100x
  * too large.
  */
-export function paymentPromptContext(cards: Array<{ label: string; id: string; currency?: string | null; owner?: OwnerView }>,
+export function paymentPromptContext(cards: Array<{ label: string; id: string; currency?: string | null; owner?: OwnerView; note?: string; merchantLock?: string[] }>,
   policy: PaymentPolicy | undefined, spent: number, budgetLabel = 'Task budget',
+  requestable: Array<{ label: string; id: string; currency?: string | null; owner?: OwnerView; note?: string; last4?: string; merchantLock?: string[]; why?: string }> = [],
   excluded: Array<{ label: string; why: string }> = []): string {
   // Whose each card is: "you" (the person this task acts for), a person's name, a project's, or the organization's.
   const whose = (owner?: OwnerView) => !owner ? {} : { owner: owner.you ? 'you' : owner.kind === 'organization' ? 'organization' : `${owner.kind === 'project' ? 'project ' : ''}${owner.name ?? ''}`.trim() };
-  if (!cards.length && !excluded.length) return '';
+  // Its owner's rules: the note (their instruction, advice) and the merchants it pays (enforced).
+  const rules = (card: { note?: string; merchantLock?: string[] }) => ({
+    ...(card.note ? { ownerInstruction: card.note } : {}), ...(card.merchantLock?.length ? { onlyMerchants: card.merchantLock } : {}) });
+  if (!cards.length && !requestable.length && !excluded.length) return '';
   const currency = (policy?.currency ?? 'usd').toUpperCase();
   const amount = (minor: number) => `${formatMinorUnits(minor, currency)} ${currency} (amount ${minor})`;
-  const scales = [...new Set([currency, ...cards.map(card => cardCurrency(card).toUpperCase())])]
+  const scales = [...new Set([currency, ...[...cards, ...requestable].map(card => cardCurrency(card).toUpperCase())])]
     .map(code => `1 ${code} = ${10 ** minorUnitDigits(code)}`).join('; ');
-  return `\n\nPayment cards available to this task: ${JSON.stringify(cards.map(c => ({ name: c.label, id: c.id, currency: cardCurrency(c).toUpperCase(), ...whose(c.owner) })))}. `
+  const noted = [...cards, ...requestable].some((card) => card.note || card.merchantLock?.length);
+  return `\n\nPayment cards available to this task: ${JSON.stringify(cards.map(c => ({ name: c.label, id: c.id, currency: cardCurrency(c).toUpperCase(), ...whose(c.owner), ...rules(c) })))}. `
     + `${budgetLabel}: ${policy?.budget == null ? 'unlimited' : amount(policy.budget)}. Spent/reserved: ${amount(spent)}. `
     + `request_spend amounts are in the card currency's smallest unit (${scales}). `
     + 'Use request_spend with card_name to choose a card. Follow the user’s restrictions on each card. Over-budget payments require approval.'
+    + (noted ? ' A card’s ownerInstruction is its owner’s own instruction for using it: follow it, and never pay with a card against it (choose another card, or ask). onlyMerchants are the only checkouts it pays.' : '')
     + (cards.some((card) => card.owner?.kind === 'person' && !card.owner.you) ? ' Every payment with another person’s card asks that person first.' : '')
+    + (requestable.length ? ` Cards you may ask for (request_spend naming one asks whoever decides it; it never pays with another card instead): ${JSON.stringify(requestable.map(c => ({
+      name: c.label, id: c.id, ...(c.last4 ? { last4: c.last4 } : {}), currency: cardCurrency(c).toUpperCase(), ...whose(c.owner), ...rules(c), ...(c.why ? { notUsableYet: c.why } : {}) })))}.` : '')
     + (excluded.length ? ` Chosen for this task but not usable: ${excluded.map(({ label, why }) => `“${label}” (${why})`).join('; ')}: tell the person who chose it.` : '')
     // Here, not in request_spend's description: a harness with a tool budget (Antigravity) drops tools past it.
     + ' A granted payment the merchant did not charge (declined, 3-D Secure failed, abandoned) counts as spent until released: '
-    + 'POST /api/payments/requests/<request_id>/release {"reason": "…"} with platform_request, yours to do only while its card was never filled; '
-    + 'after a fill, ask a person who manages this task’s payments to release it.';
+    + 'report_payment_failed(request_id, reason) (or POST /api/payments/requests/<request_id>/failed {"reason": "…"} with platform_request) releases it while its card was never filled; '
+    + 'after a fill it asks whoever decides payments on the card, who releases it once the statement shows no charge.';
 }
 
 /** Would this request keep the task inside a budget it can be counted against? */

@@ -87,30 +87,77 @@ export async function activeNode(tabId) {
   return (await send(tabId, 'DOM.describeNode', { objectId: result.result.objectId })).node.backendNodeId;
 }
 
-/** What an action would land on, for classify.js (runs in the isolated world, as `this` = the node). */
+/**
+ * What an action would land on, for classify.js (runs in the isolated world, as `this` = the node).
+ *
+ * A <form> lets its fields' names shadow its own properties and methods, in every world
+ * (`<input name="method">` makes `form.method` that input): so everything here is read through
+ * its interface's prototype, never off a node, and a page can neither break nor steer it.
+ */
 export function DESCRIBE() {
-  const element = this.nodeType === 1 ? this : this.parentElement;
+  const read = (node, Type, key) => (node instanceof Type ? Reflect.get(Type.prototype, key, node) : undefined);
+  const attr = (e, name) => Element.prototype.getAttribute.call(e, name) || '';
+  const tagOf = (e) => read(e, Element, 'tagName') || '';
+  const element = this instanceof Element ? this : read(this, Node, 'parentElement');
   if (!element) return { tag: '', url: location.href };
-  const target = element.closest('button, a, input, select, textarea, summary, label, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch], [contenteditable=""], [contenteditable=true]') || element;
-  const words = (e) => (e.getAttribute('aria-label') || e.innerText || (e.tagName === 'INPUT' && e.type !== 'password' ? e.value : '') || e.getAttribute('title') || e.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
-  const form = target.form || target.closest('form');
-  const fields = form ? [...form.elements] : [];
-  const named = (f) => `${f.name || ''} ${f.id || ''} ${f.getAttribute('autocomplete') || ''}`;
-  const submit = form && form.querySelector('[type=submit], button:not([type])');
+  const target = Element.prototype.closest.call(element, 'button, a, input, select, textarea, summary, label, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch], [contenteditable=""], [contenteditable=true]') || element;
+  const input = (e, key) => read(e, HTMLInputElement, key);
+  const words = (e) => (attr(e, 'aria-label') || read(e, HTMLElement, 'innerText') || (input(e, 'type') !== 'password' && input(e, 'value')) || attr(e, 'title') || attr(e, 'alt') || '').replace(/\s+/g, ' ').trim();
+  // The form a control belongs to (its form="…" attribute included), else the one it is in.
+  const owner = [HTMLInputElement, HTMLButtonElement, HTMLSelectElement, HTMLTextAreaElement].find((Type) => target instanceof Type);
+  const form = (owner && read(target, owner, 'form')) || Element.prototype.closest.call(target, 'form');
+  // Its controls have no named properties of their own (only forms, documents and windows do).
+  const fields = form ? [...read(form, HTMLFormElement, 'elements')] : [];
+  const named = (f) => `${attr(f, 'name')} ${attr(f, 'id')} ${attr(f, 'autocomplete')}`;
+  const find = (e, selector) => Element.prototype.querySelector.call(e, selector);
+  const submit = form && find(form, '[type=submit], button:not([type])');
+  // A form that changes a password asks for the current one and a new one; a sign-up's two are both new.
+  const passwords = fields.filter((f) => input(f, 'type') === 'password');
+  const says = (f) => `${attr(f, 'autocomplete')} ${attr(f, 'name')} ${attr(f, 'id')} ${attr(f, 'aria-label')} ${attr(f, 'placeholder')} ${read(input(f, 'labels')?.[0], HTMLElement, 'innerText') || ''}`;
   return {
-    tag: target.tagName.toLowerCase(), role: (target.getAttribute('role') || '').toLowerCase(), label: words(target).slice(0, 200),
-    inputType: target.tagName === 'INPUT' ? (target.type || 'text').toLowerCase() : undefined,
-    autocomplete: target.getAttribute('autocomplete') || '', href: target.tagName === 'A' ? target.href : '',
-    editable: target.isContentEditable, checked: 'checked' in target ? target.checked : undefined, url: location.href,
+    tag: tagOf(target).toLowerCase(), role: attr(target, 'role').toLowerCase(), label: words(target).slice(0, 200),
+    inputType: input(target, 'type')?.toLowerCase(),
+    autocomplete: attr(target, 'autocomplete'), href: read(target, HTMLAnchorElement, 'href') ?? '',
+    editable: read(target, HTMLElement, 'isContentEditable') ?? false, checked: input(target, 'checked'), url: location.href,
     form: form ? {
-      action: form.action || '', method: (form.method || 'get').toLowerCase(),
-      hasPassword: fields.some((f) => f.type === 'password'), passwordFields: fields.filter((f) => f.type === 'password').length,
+      action: read(form, HTMLFormElement, 'action'), method: read(form, HTMLFormElement, 'method'),
+      hasPassword: passwords.length > 0, passwordFields: passwords.length,
       hasCard: fields.some((f) => /\bcc-|card.?num|cc.?num|cvc|cvv|security.?code/i.test(named(f))),
       hasRecipients: fields.some((f) => /\b(to|cc|bcc|recipients?)\b/i.test(named(f))),
-      hasMessage: fields.some((f) => f.tagName === 'TEXTAREA') || !!form.querySelector('[contenteditable=""], [contenteditable=true]'),
+      hasMessage: fields.some((f) => f instanceof HTMLTextAreaElement) || !!find(form, '[contenteditable=""], [contenteditable=true]'),
       hasFile: fields.some((f) => f.type === 'file'), submitLabel: submit ? words(submit).slice(0, 120) : '',
+      changesPassword: passwords.length >= 2 && passwords.some((f) => /current-password|\b(current|old|existing)\b|(old|current)_?pass/i.test(says(f)))
+        && passwords.some((f) => /new-password|\bnew\b|new_?pass/i.test(says(f))),
     } : undefined,
   };
+}
+
+/**
+ * The totals a checkout page shows (“Order total: $27.87”, “Total\n€12,50”), read in the
+ * isolated world: [{currency, value}] (`currency` as written: a symbol or a code), at most
+ * ten; none when the page shows no total. tavya compares them with the spend the person
+ * approved (wiki features/browser-extension § Consequential actions).
+ */
+export function PAGE_TOTAL() {
+  // Through the prototypes: <form name="body"> or <img name="body"> would shadow document.body (Document is [LegacyOverrideBuiltIns]).
+  const body = Reflect.get(Document.prototype, 'body', document);
+  const lines = String((body instanceof HTMLElement ? Reflect.get(HTMLElement.prototype, 'innerText', body) : '') ?? '').slice(0, 200000).split('\n').map((line) => line.trim()).filter(Boolean);
+  const money = /((?:US|CA|AU|NZ|S|HK|R|MX)?\$|€|£|¥|₹|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|NZD|CHF|SGD|HKD|SEK|NOK|DKK|PLN|BRL|MXN|CNY)\b)\s?(\d[\d.,\s]*\d|\d)|(\d[\d.,\s]*\d|\d)\s?(€|£|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|NZD|CHF|SGD|HKD|SEK|NOK|DKK|PLN|BRL|MXN|CNY)\b)/i;
+  const number = (text) => {
+    const digits = text.replace(/\s/g, '');
+    const decimal = /[.,](\d{1,2})$/.exec(digits);
+    const whole = (decimal ? digits.slice(0, decimal.index) : digits).replace(/[.,]/g, '');
+    return Number(`${whole}${decimal ? `.${decimal[1]}` : ''}`);
+  };
+  const totals = [];
+  for (let i = 0; i < lines.length && totals.length < 10; i++) {
+    if (!/\b(order total|grand total|total|amount due|amount to pay|you( will|'ll)? pay)\b/i.test(lines[i]) || /sub-?total|savings|before tax/i.test(lines[i])) continue;
+    const found = money.exec(lines[i].replace(/^.*?\b(total|due|pay)\b/i, '')) ?? (lines[i].length < 40 ? money.exec(lines[i + 1] ?? '') : null);
+    if (!found) continue;
+    const value = number(found[2] ?? found[3]);
+    if (Number.isFinite(value)) totals.push({ currency: found[1] ?? found[4], value });
+  }
+  return totals;
 }
 
 /** The accessibility tree as text: one line per node, with the uids actions take. Passwords and card numbers never appear. */
@@ -204,9 +251,10 @@ export async function press(tabId, combo) {
 /** Set a field: a select's option, a checkbox's state, else its text (selected and replaced, as typing does). */
 export async function fill(tabId, backendNodeId, value) {
   const kind = await callOn(tabId, backendNodeId, function () {
-    const el = this.nodeType === 1 ? this : this.parentElement;
-    if (el.tagName === 'SELECT') return 'select';
-    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) return 'check';
+    // instanceof, not tagName/nodeType: a <form>'s fields can shadow those (DESCRIBE).
+    const el = this instanceof Element ? this : this.parentElement;
+    if (el instanceof HTMLSelectElement) return 'select';
+    if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) return 'check';
     return 'text';
   });
   if (kind === 'select') {
@@ -227,8 +275,8 @@ export async function fill(tabId, backendNodeId, value) {
   }
   await send(tabId, 'DOM.focus', { backendNodeId });
   await callOn(tabId, backendNodeId, function () {
-    const el = this.nodeType === 1 ? this : this.parentElement;
-    if (typeof el.select === 'function') el.select();
+    const el = this instanceof Element ? this : this.parentElement;
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) el.select();
     else { const range = document.createRange(); range.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(range); }
   });
   if (value === '') await press(tabId, 'Delete');

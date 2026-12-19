@@ -8,7 +8,7 @@ test('UI-28: a deleted selected task leaves no stale view', async () => {
   const fn = (name) => { const at = src.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm')); return src.slice(at, src.indexOf('\n}', at) + 2); };
   const code = src.slice(start, src.indexOf('\n}', start) + 2) + '\n' + ['isSeries', 'fetchTaskView', 'taskViewUrl', 'adoptConversation'].map(fn).join('\n');
   let closed = false;
-  const ctx = vm.createContext({ S: { selected: 'gone', projectId: 'p', tasks: [{ id: 'gone' }] }, CONVERSATION_WINDOW: 100,
+  const ctx = vm.createContext({ withStatusPending: v => v, statusClock: 0, S: { selected: 'gone', projectId: 'p', tasks: [{ id: 'gone' }] }, CONVERSATION_WINDOW: 100,
     taskRecord: () => ({}), projectById: () => ({}), api: async () => { throw Object.assign(new Error('missing'), { status: 404 }); },
     closeTask: () => { closed = true; }, toast: () => {}, renderTaskPage: () => {} });
   vm.runInContext(code, ctx); await ctx.refreshTask('view.updated');

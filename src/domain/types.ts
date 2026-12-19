@@ -279,6 +279,8 @@ export const DEFAULT_URGENCY: Record<InboxItem['kind'], Urgency> = {
   assigned: 'normal',
   mentioned: 'normal',
   update: 'low',
+  // A test always names its level (Profile's Test button).
+  test: 'critical',
 };
 
 export interface InboxItem {
@@ -287,7 +289,9 @@ export interface InboxItem {
   userId: string;
   eventSeq: number;
   taskId: string;
-  kind: 'assigned' | 'mentioned' | 'review-requested' | 'approval-requested' | 'needs-you' | 'escalated' | 'update';
+  kind: 'assigned' | 'mentioned' | 'review-requested' | 'approval-requested' | 'needs-you' | 'escalated' | 'update'
+    /** Profile → Notifications → Test (#1596): the person's own test ask, through the real path; ends by itself. */
+    | 'test';
   urgency: Urgency;
   unread: boolean;
   actionable: boolean;

@@ -18,7 +18,7 @@
  *  Process heap comes from probe.mjs inside the app container, not from here.
  *
  *    node --experimental-strip-types benchmarks/load/collector.ts --out samples.jsonl \
- *      --admin-email E --admin-password P --origin https://loadtest.invalid [--every 5]
+ *      --app http://127.0.0.1:4505 --admin-email E --admin-password P --origin https://loadtest.invalid [--every 5]
  */
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
@@ -32,7 +32,8 @@ function option(name: string, fallback?: string): string {
 const out = option('out');
 const every = Number(option('every', '5')) * 1000;
 const origin = new URL(option('origin'));
-const app = option('app', 'http://127.0.0.1:4505');
+// The app's own address: its host port is one of 4505-4506 (sut-setup.sh passes the one Compose gave it).
+const app = option('app');
 const adminEmail = option('admin-email');
 const adminPassword = process.env.LOADTEST_ADMIN_PASSWORD ?? option('admin-password');
 const project = option('compose-project', 'karmax');

@@ -40,7 +40,7 @@ it.each([
   const card = { id: 'card', provider: 'test' };
   vi.spyOn(store, 'getCard').mockResolvedValue(card);
   vi.spyOn(BudgetService.prototype, 'claimFill').mockResolvedValue({ request: { id: 'request', cardId: 'card' }, domain: 'shop.example.com' });
-  vi.spyOn(BudgetService.prototype, 'cards').mockResolvedValue([card] as any);
+  vi.spyOn(BudgetService.prototype, 'reachesFor').mockImplementation(async (_ctx, cardId) => cardId === card.id);
   const details = { number: '4242424242424242', cvc: '123', expMonth: 12, expYear: 2030 };
   const core = makeCoreActivities({ store, worlds, profiles: new ProfileResolver(store, 'mock'),
     payments: {} as any, paymentRegistry: { forCard: () => ({ retrieveCardDetails: async () => details }) } as any,

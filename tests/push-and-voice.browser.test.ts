@@ -11,6 +11,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { Browser, Page } from 'playwright';
 import { PushDeliveryAdapter, vaultVapidKeys } from '../src/collaboration/push-delivery.js';
+import { BrowserDeliveryAdapter, DeliveryDispatcher } from '../src/collaboration/delivery.js';
 import { consoleRequest, hostedGateway, launchChromium, openConsole, signIn, type HostedGateway } from './helpers/browser.js';
 
 let browser: Browser, g: HostedGateway;
@@ -70,16 +71,20 @@ function fakeBrowser({ speech, push }: { speech: boolean; push: boolean }) {
   w.PushManager = function PushManager() {};
 }
 
+let stopped = false, pumping: Promise<void> | undefined;
 beforeAll(async () => {
   browser = await launchChromium();
   g = await hostedGateway(({ store, broker }) => {
     // The push services, faked: Google takes every message; Apple refuses ours (a bad VAPID JWT).
     const fetcher = (async (url: string) => new Response(null, { status: url.includes('apple') ? 403 : 201 })) as unknown as typeof fetch;
     const push = new PushDeliveryAdapter({ store, keys: vaultVapidKeys(broker), fetcher, publicUrl: 'https://tavya.example', siteName: async () => 'tavya' });
+    // The outbox's dispatcher, as production runs it: a level's Test is a real ask that goes through it (#1596).
+    const dispatcher = new DeliveryDispatcher(store, { browser: new BrowserDeliveryAdapter(), push });
+    pumping = (async () => { while (!stopped) { await dispatcher.drain().catch(() => undefined); await new Promise((resolve) => setTimeout(resolve, 100)); } })();
     return { pushKeys: vaultVapidKeys(broker), deliveryChannels: ['browser', 'push'], pushTest: (userId: string, urgency: 'low' | 'normal' | 'high' | 'critical') => push.test(userId, urgency) };
   });
 }, 60_000);
-afterAll(async () => { await g?.close(); await browser?.close(); });
+afterAll(async () => { stopped = true; await pumping; await g?.close(); await browser?.close(); });
 
 it('dictates into the new-task prompt and the message box, editable, and hides the mic where speech is unsupported', async () => {
   const { user, organization } = await g.owner({ name: 'Ada', email: 'ada@example.test', password: PASSWORD, organization: 'Acme' });
@@ -461,6 +466,7 @@ it('turns push on for this device from the notification settings, asking permiss
       // A level's Test rings its devices too, where that level is pushed.
       const test = card.locator('[data-notify-test="critical"]');
       expect(await test.getAttribute('title')).toBe('Send a test critical notification here, and to your devices if Push is on');
+      // It is a real ask (#1596): the arrival path shows it, the outbox pushes it.
       await test.click();
       await page.locator('.toast', { hasText: 'Not sent to Safari on Mac (refused (403)).' }).waitFor();
       await expect.poll(() => phoneRow.locator('.push-last-send').innerText()).toMatch(/^Test alert .+ · taken by Google$/);
@@ -471,7 +477,7 @@ it('turns push on for this device from the notification settings, asking permiss
       if (SHOTS) { await page.waitForTimeout(600); await shot(page, 'push-test-alert', '#notifications'); }
       // A level not pushed tests this browser alone.
       await card.locator('[data-notify-test="low"]').click();
-      await page.locator('.toast', { hasText: 'low notifications are silent.' }).waitFor();
+      await page.locator('.toast', { hasText: 'low notifications are silent here.' }).waitFor();
       expect((await g.store.listPushSends(user.id)).filter((send) => send.test)).toHaveLength(3);
       await card.getByRole('button', { name: 'Stop push to Safari on Mac' }).click();
       await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).map((entry) => entry.id)).not.toContain(mac.id);
