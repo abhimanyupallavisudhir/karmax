@@ -18,6 +18,8 @@ export type Scope = AutonomySettings['scope'];
 export const tableKey = (scope: Scope) => `autonomy-table:${scope.kind}:${scope.id}`;
 /** How long a cached table may serve without a re-read (bounds another app's write being unseen). */
 export const CACHE_MS = 1_000;
+/** New exceptions one change by an agent (or anyone who may only tighten) may add. */
+export const AGENT_EXCEPTIONS_PER_CHANGE = 20;
 
 /** A write that would loosen, by someone who may only tighten (403 at the routes). */
 export class LooseningRefused extends Error {
@@ -91,6 +93,9 @@ export class AutonomyTables {
       const edited = normalizeSettings(edit(draft) ?? draft, scope);
       if (!who.force && JSON.stringify({ ...edited, version: 0, updatedAt: 0, updatedBy: '' }) === JSON.stringify({ ...before, version: 0, updatedAt: 0, updatedBy: '' }))
         return { before, after: before, changed: false };
+      // Someone who may only tighten (an agent) adds at most a few exceptions at a time: each is checked against all others.
+      if (!who.mayLoosen && edited.exceptions.length - before.exceptions.length > AGENT_EXCEPTIONS_PER_CHANGE)
+        throw new ValidationError(`At most ${AGENT_EXCEPTIONS_PER_CHANGE} new exceptions at a time`);
       if (!who.mayLoosen && !isTighter(before, edited)) throw new LooseningRefused(loosening(before, edited) ?? 'loosen it');
       const after: AutonomySettings = { ...edited, version: before.version + 1, updatedAt: this.now(), updatedBy: who.by };
       const json = JSON.stringify(after);

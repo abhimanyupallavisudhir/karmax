@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyShortcut, cellAt, defaultSettings, isTighter, nearestStricterPreset, nextPreset, normalizeSettings, presetPreview, PRESETS, PRESETS_ORDER, ROWS,
-  strictestTable, tableOf, taskAutonomyTighter, type AutonomySettings, type Row,
+  strictestTable, strictness, tableOf, taskAutonomyTighter, type AutonomySettings, type Row,
 } from '../src/domain/autonomy.js';
 import { judge, type Action, type JudgeInput } from '../src/platform/autonomy/decide.js';
 import { AutonomyTables } from '../src/platform/autonomy/tables.js';
@@ -22,6 +22,9 @@ import { Store } from '../src/store/db.js';
  * store (compare-and-set, history, Undo) on SQLite and PostgreSQL.
  */
 const ada = { kind: 'user' as const, id: 'ada' };
+/** Where a URL is, as the server's browser judges it (decide()'s places). */
+const browser = new PersonBrowser({ store: {} as never, hub: { onChange: () => {} } as never, elicitations: () => undefined, consoleHosts: () => ['tavya.io'],
+  autonomy: { deps: { tables: { onChange: () => () => {} } } } as never });
 const actor = { taskId: 'task_1', personUserId: 'ada', organizationId: 'org_1', projectId: 'proj_1', principal: 'task:task_1' };
 const settingsOf = (preset: AutonomySettings['preset'], extra: Partial<AutonomySettings> = {}) => ({ ...defaultSettings(ada, preset), ...extra });
 const verdict = (settings: AutonomySettings, action: Partial<Action> & { row: Row }, input: Partial<JudgeInput> = {}) =>
@@ -50,6 +53,45 @@ describe('presets and tables', () => {
     expect(isTighter(base, { ...base, burstBrake: false })).toBe(false);
     // A preset switch that keeps every row as strict is tighter.
     expect(isTighter(base, { ...base, preset: 'careful', cells: { read: 'do' } })).toBe(true);
+  });
+
+  it('isTighter judges each place as decide() does: a loosening rule narrower than a sensitive entry is no tightening', () => {
+    const at = { at: 0, by: '', via: 'api' as const };
+    const google = { id: 'g', rows: '*' as const, place: { kind: 'site' as const, key: 'google.com' }, cell: 'do' as const, ...at };
+    const mail = { id: 'm', rows: ['sensitive' as Row], place: { kind: 'site' as const, key: 'mail.google.com' }, cell: 'do' as const, ...at };
+    const before = settingsOf('balanced', { exceptions: [google] });
+    const after = settingsOf('balanced', { exceptions: [google, mail] });
+    // decide(): before, Send on mail.google.com asks (google.com's Do never reaches a sensitive entry); after, it would not.
+    const place = browser.sitePlace('https://mail.google.com/').place!;
+    expect(cellAt(before, 'sensitive', place, 'send')).toBe('ask');
+    expect(cellAt(after, 'sensitive', place, 'send')).toBe('do');
+    expect(isTighter(before, after)).toBe(false);
+    // A stricter rule there is a tightening.
+    expect(isTighter(before, settingsOf('balanced', { exceptions: [google, { ...mail, cell: 'ask' as const }] }))).toBe(true);
+    // Agreement with decide() on every place either side names, every row, kind and sensitive entry: isTighter ⇒ never looser.
+    const hosts = ['https://google.com/', 'https://mail.google.com/', 'https://accounts.google.com/', 'https://x.mail.google.com/', 'https://shop.example/'];
+    for (const [b, a] of [[before, after], [after, before], [before, settingsOf('careful', { exceptions: [google] })]] as const) {
+      const looser = hosts.some((url) => ROWS.some((row) => [undefined, 'send', 'download'].some((kind) => {
+        const where = browser.sitePlace(url).place!;
+        return strictness(cellAt(a, row, where, kind as never)) < strictness(cellAt(b, row, where, kind as never));
+      })));
+      if (looser) expect(isTighter(b, a)).toBe(false);
+    }
+  });
+
+  it('isTighter stays fast: 1 000 exceptions, one changed (even everywhere), well under 150 ms', () => {
+    const at = { at: 0, by: '', via: 'api' as const };
+    const many = Array.from({ length: 1_000 }, (_, i) => ({ id: `e${i}`, rows: (i % 3 ? ['act'] : '*') as Row[] | '*', kinds: i % 5 ? undefined : ['download' as never],
+      place: { kind: 'site' as const, key: `${i % 7 ? `s${i}.` : ''}site${i % 50}.example` }, cell: (['do', 'ask', 'block', 'authorizer'] as const)[i % 4]!, ...at }));
+    const before = settingsOf('balanced', { exceptions: many });
+    const after = settingsOf('balanced', { exceptions: [...many, { id: 'new', rows: '*', place: { kind: 'site', key: 'site3.example' }, cell: 'block', ...at }] });
+    const started = performance.now();
+    expect(isTighter(before, after)).toBe(true);
+    expect(isTighter(after, before)).toBe(false);
+    // Even a change that covers every site (`*`).
+    const everywhere = settingsOf('balanced', { exceptions: [...many, { id: 'all', rows: ['act'], place: { kind: 'site', key: '*' }, cell: 'ask', ...at }] });
+    expect(isTighter(before, everywhere)).toBe(true);
+    expect(performance.now() - started).toBeLessThan(150);
   });
 
   it('the next preset and its one-line preview; Delegated is skipped without an Authorizer', () => {
@@ -201,8 +243,6 @@ describe('the migration never widens (property test)', () => {
   let seed = 1_2_18;
   const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31; return seed / 2 ** 31; };
   const pick = <T,>(list: readonly T[]) => list[Math.floor(random() * list.length)]!;
-  const browser = new PersonBrowser({ store: {} as never, hub: { onChange: () => {} } as never, elicitations: () => undefined, consoleHosts: () => ['tavya.io'],
-    autonomy: { deps: { tables: { onChange: () => () => {} } } } as never });
 
   function oldSettings(): LegacyBrowser {
     const out: LegacyBrowser = { sites: {} };

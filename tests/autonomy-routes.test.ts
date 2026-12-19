@@ -64,6 +64,11 @@ describe('the person’s table: they loosen; an agent acting for them only tight
     expect((await f.call('PATCH', '/api/user/autonomy', agent, { cells: { act: 'ask', read: 'ask' } })).body.table).toMatchObject({ read: 'ask', act: 'ask' });
     const blocked = (await f.call('PATCH', '/api/user/autonomy', agent, { addExceptions: [{ rows: '*', place: { kind: 'site', key: 'casino.example' }, cell: 'block' }] })).body;
     expect(blocked.exceptions).toEqual([expect.objectContaining({ place: { kind: 'site', key: 'casino.example' }, cell: 'block', via: 'api', by: `task-agent:${task.id}:do` })]);
+    // A few at a time: each one is checked against all the others (a flood of them is refused before any work).
+    const flood = Array.from({ length: 21 }, (_, i) => ({ rows: '*', place: { kind: 'site', key: `spam${i}.example` }, cell: 'block' }));
+    const flooded = await f.call('PATCH', '/api/user/autonomy', agent, { addExceptions: flood });
+    expect(flooded.status).toBe(400);
+    expect(flooded.body.error).toMatch(/At most 20 new exceptions/);
     // Careful asks to act but reads freely: with Read customized to Ask me, it stays so (else the switch would loosen Read).
     expect((await f.call('PATCH', '/api/user/autonomy', agent, { preset: 'careful' })).status).toBe(403);
     expect((await f.call('PATCH', '/api/user/autonomy', agent, { preset: 'careful', cells: { read: 'ask' } })).body).toMatchObject({ preset: 'careful', table: { read: 'ask' } });
