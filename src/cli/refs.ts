@@ -1,4 +1,4 @@
-import { HttpError, selectorFor, type Api } from './api.js';
+import { HttpError, SignedOutError, selectorFor, type Api } from './api.js';
 import { accountName, type Account } from './config.js';
 import { choose, CliError, EXIT, interactive } from './util.js';
 
@@ -68,10 +68,14 @@ export async function resolveTarget(api: Api, ref: string, fallbackProjectId?: s
   return pickAccount(api, ref, fallbackProjectId);
 }
 
-/** Cannot see it (as opposed to may not do it). */
+/**
+ * Cannot see it (as opposed to may not do it): a 404, or a 401 that stood after the sign-in was renewed. Never an
+ * ended sign-in (its renewal refused, or none to renew): that is an error naming the account, not a reason to act as
+ * another one.
+ */
 function notVisible(error: unknown): boolean {
   if (error instanceof HttpError) return error.status === 404 || error.status === 401;
-  return error instanceof CliError && (error.code === EXIT.notFound || error.code === EXIT.auth);
+  return !(error instanceof SignedOutError) && error instanceof CliError && error.code === EXIT.notFound;
 }
 
 /** An organization a route may be kept for (a personal project's has no shared id). */
@@ -94,6 +98,8 @@ async function pickAccount(api: Api, ref: string, fallbackProjectId?: string): P
     slug: target.organization ? (target.organization.slug ?? slug(target.organization.name)) : parsed.organization });
   const choose_ = (account: Account, target: Target, why?: string) => { api.switchTo(account.id, why); return target; };
 
+  // The account in use has no sign-in any more: that is said, naming it; never quietly another account instead.
+  if (api.account?.signedOut) await api.token();
   // Where to look first: an account chosen before for this organization, else the one in use.
   const routed = parsed.organization ? store.route(server, { slug: parsed.organization }) : undefined;
   const current = api.account && !api.account.signedOut ? api.account : undefined;
@@ -164,8 +170,8 @@ async function pickAccount(api: Api, ref: string, fallbackProjectId?: string): P
 
 /** A refusal (403 and the like) as the account that got it, and how to use another. */
 function named(error: unknown, account: Account, candidates: Account[], everyone: Account[]): unknown {
-  // The API names the account in its own refusals already.
-  if (!(error instanceof CliError) || error instanceof HttpError) return error;
+  // The API names the account in its own refusals already, and an ended sign-in says how to sign it in again.
+  if (!(error instanceof CliError) || error instanceof HttpError || error instanceof SignedOutError) return error;
   const others = candidates.filter((other) => other.id !== account.id);
   if (!others.length) return error;
   const message = `${error.message.replace(/[.;]+$/, '')} (as ${accountName(account, everyone)}; another account: ${others.map((other) => `--account ${selectorFor(other, everyone)}`).join(' or ')})`;

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { CLI_CLIENT_ID } from '../src/auth/oauth-server.js';
+import { digest } from '../src/auth/app-grants.js';
 
 /**
  * OAuth token exchange (RFC 8693) for the relay service's own sign-ins (wiki
@@ -37,10 +38,55 @@ describe('token exchange for the relay service', () => {
     // Audited as the person's.
     const audit = (await f.g.store.auditRecent(50)).filter((row) => row.action === 'app-grant.exchanged');
     expect(audit.at(-1)).toMatchObject({ principalId: `user:${f.user.id}`, detail: { grantId: listed[0]!.id, name: 'relay service on home-server' } });
-    // Its own sign-in: revoking it leaves the parent, and the parent's own revocation leaves it.
+    // Revoking it leaves the parent (the parent's revocation takes it along: see below).
     expect((await f.call('DELETE', `/api/user/app-grants/${listed[0]!.id}`)).status).toBe(200);
     expect((await f.form('/oauth/token', { grant_type: 'refresh_token', refresh_token: minted.body.refresh_token, client_id: CLI_CLIENT_ID })).status).toBe(400);
     expect((await f.call('GET', '/api/user/me', { bearer: parent.access_token })).status).toBe(200);
+  });
+
+  it('ends with the sign-in it was minted from: revoked in Apps, or revoked for refresh-token reuse (theft)', async () => {
+    const parent = await f.deviceLogin({}, 'stolen laptop');
+    const child = await exchange(parent.access_token, { host: 'stolen box' });
+    expect(child.status).toBe(200);
+    // The thief and the owner both hold the parent's refresh token: the second use is reuse, and revokes the parent…
+    expect((await f.form('/oauth/token', { grant_type: 'refresh_token', refresh_token: parent.refresh_token, client_id: CLI_CLIENT_ID })).status).toBe(200);
+    const reuse = await f.form('/oauth/token', { grant_type: 'refresh_token', refresh_token: parent.refresh_token, client_id: CLI_CLIENT_ID });
+    expect(reuse.body.error_description).toMatch(/reuse/);
+    // …and every sign-in exchanged from it: its access token stops at once, its refresh token is refused saying why.
+    expect((await f.call('GET', '/api/user/me', { bearer: child.body.access_token })).status).toBe(401);
+    const renew = await f.form('/oauth/token', { grant_type: 'refresh_token', refresh_token: child.body.refresh_token, client_id: CLI_CLIENT_ID });
+    expect(renew.status).toBe(400);
+    expect(renew.body.error_description).toMatch(/revoked/);
+    expect((await grants()).map((grant) => grant.name)).not.toContain('relay service on stolen box');
+
+    const other = await f.deviceLogin({}, 'old laptop');
+    const second = await exchange(other.access_token, { host: 'old box' });
+    const parentId = (await grants()).find((grant) => grant.name === 'old laptop')!.id;
+    expect((await f.call('DELETE', `/api/user/app-grants/${parentId}`)).status).toBe(200);
+    expect((await grants()).map((grant) => grant.name)).not.toContain('relay service on old box');
+    expect((await f.call('GET', '/api/user/me', { bearer: second.body.access_token })).status).toBe(401);
+  });
+
+  it('refuses an expired subject token', async () => {
+    const parent = await f.deviceLogin({}, 'sleepy laptop');
+    const key = `app-token:${digest(parent.access_token)}`;
+    const record = JSON.parse((await f.g.store.kvGet(key))!);
+    await f.g.store.kvSet(key, JSON.stringify({ ...record, expiresAt: Date.now() - 1000 }));
+    const refused = await exchange(parent.access_token, { host: 'late box' });
+    expect(refused.status).toBe(400);
+    expect(refused.body.error).toBe('invalid_grant');
+    expect((await grants()).map((grant) => grant.name)).not.toContain('relay service on late box');
+  });
+
+  it('revokes what it minted when the audit row cannot be written (never an unaccounted sign-in)', async () => {
+    const parent = await f.deviceLogin({}, 'audited laptop');
+    const authorization = f.g.authorization;
+    const audit = authorization.audit;
+    authorization.audit = async () => { throw new Error('audit store down'); };
+    try {
+      expect((await exchange(parent.access_token, { host: 'unaudited box' })).status).toBe(500);
+    } finally { authorization.audit = audit; }
+    expect((await grants()).map((grant) => grant.name)).not.toContain('relay service on unaudited box');
   });
 
   it('is advertised in the server’s metadata (the CLI asks before installing a service)', async () => {

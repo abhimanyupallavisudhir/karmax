@@ -191,8 +191,14 @@ export class OAuthRoutes {
         const client = await this.deps.oauth.client(params.get('client_id') ?? undefined);
         if (!client) throw new OAuthError('invalid_client', 'Unknown or missing client_id', 401, false);
         const { response, grant, parent } = await this.deps.oauth.exchange(params, client);
-        await this.deps.authorization?.audit(`user:${grant.userId}`, 'app-grant.exchanged', 'global',
-          { grantId: grant.id, from: parent.id, name: grant.name, scope: ceilingScope(grant.ceiling) });
+        // Never a sign-in nobody can account for: one whose audit row could not be written is revoked before anyone has it.
+        try {
+          await this.deps.authorization?.audit(`user:${grant.userId}`, 'app-grant.exchanged', 'global',
+            { grantId: grant.id, from: parent.id, name: grant.name, scope: ceilingScope(grant.ceiling) });
+        } catch (error) {
+          await this.deps.grants.revoke(grant.id).catch(() => undefined);
+          throw error;
+        }
         json(res, 200, response, NO_STORE);
       } else if (p === '/oauth/token') {
         json(res, 200, await this.deps.oauth.token(params, this.resources(issuer)), NO_STORE);

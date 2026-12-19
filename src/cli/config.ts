@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { Worker } from 'node:worker_threads';
 
 export const DEFAULT_SERVER = 'https://tavya.io';
 
@@ -40,6 +41,9 @@ interface ServerEntry {
   /** Which account an organization was resolved to (by id, with its slug): asked once, or the only one that could see it. */
   routes?: Record<string, { account: string; slug?: string }>;
 }
+
+/** A sign-in of an older CLI not moved in yet, and why: its server cannot be reached, or its keychain cannot be read here. */
+export interface LeftSignIn { server: string; why: 'offline' | 'keychain' }
 
 interface AccountsFile { version: 2; default?: string; servers: Record<string, ServerEntry> }
 
@@ -101,31 +105,80 @@ export function matchAccounts<T extends AccountUser>(accounts: T[], selector: st
 
 const lockName = (...parts: string[]) => crypto.createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 16);
 
-/** Whether the process that wrote a lock is gone (on this computer). */
-function holderGone(lock: string): boolean {
-  let pid: number;
-  try { pid = Number(fs.readFileSync(lock, 'utf8')); } catch { return false; }
+/** A lock older than this whose holder cannot be seen is taken over (its holder keeps it fresher than this while it runs). */
+const lockStaleMs = () => Number(process.env.TAVYA_LOCK_STALE_MS) || 60_000;
+
+/** A lock as it stands: its holder's token (`<pid> <random>`), and which file and write it is. */
+function readLock(lock: string): { token: string; ino: number; mtimeMs: number } | undefined {
+  try {
+    const stat = fs.statSync(lock);
+    return { token: fs.readFileSync(lock, 'utf8'), ino: stat.ino, mtimeMs: stat.mtimeMs };
+  } catch { return undefined; }
+}
+
+/** Whether the process that holds a lock is gone (on this computer). An older tavya wrote only its pid. */
+function holderGone(token: string): boolean {
+  const pid = Number(token.trim().split(/\s+/)[0]);
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
 }
 
 /**
- * Hold `lock` (a file naming this process) while `fn` runs. A lock whose
- * holder died is taken over at once; one older than a minute too (a holder
- * on another machine sharing the folder, or a reused pid).
+ * Take over a lock judged stale (`seen`). It is moved aside (an atomic rename:
+ * of two processes doing this, one moves it), and only if what was moved is
+ * that very file, unchanged since it was judged, is it deleted. Anything else
+ * is a live lock someone took meanwhile, and it is put back as it was (a link,
+ * which never replaces a lock created since).
  */
-async function holding<T>(lock: string, fn: () => Promise<T> | T): Promise<T> {
+function takeOver(lock: string, seen: { ino: number; mtimeMs: number }, token: string): void {
+  const aside = `${lock}.${token.replace(/\s+/g, '-')}.stale`;
+  try { fs.renameSync(lock, aside); } catch { return; }
+  try {
+    const moved = fs.statSync(aside);
+    if (moved.ino !== seen.ino || moved.mtimeMs !== seen.mtimeMs) try { fs.linkSync(aside, lock); } catch { /* a lock was created since: that one stands */ }
+  } finally { fs.rmSync(aside, { force: true }); }
+}
+
+/**
+ * Keep a held lock fresh: a thread of its own touches it while `fn` runs, so
+ * a holder whose own thread is blocked (a keychain asking for a password, a
+ * slow disk) is never taken for dead. Only while the lock is still its own.
+ */
+function heartbeat(lock: string, token: string): () => void {
+  const every = Math.max(50, Math.floor(lockStaleMs() / 6));
+  const worker = new Worker(`const { workerData: { lock, token, every } } = require('node:worker_threads');
+const fs = require('node:fs');
+setInterval(() => { try { if (fs.readFileSync(lock, 'utf8') === token) { const now = new Date(); fs.utimesSync(lock, now, now); } } catch {} }, every);`,
+  { eval: true, workerData: { lock, token, every } });
+  worker.unref();
+  return () => { void worker.terminate(); };
+}
+
+/**
+ * Hold `lock` while `fn` runs. The file names its holder with a token of its
+ * own (`<pid> <random>`); a lock whose holder died is taken over at once, one
+ * not freshened for a minute too (a holder on another machine sharing the
+ * folder, or a reused pid). `fresh` keeps it fresh from another thread while
+ * held (locks held across a network call or a keychain prompt). Only this
+ * holder's own lock is ever deleted.
+ */
+export async function holding<T>(lock: string, fn: () => Promise<T> | T, options: { fresh?: boolean } = {}): Promise<T> {
   fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
+  const token = `${process.pid} ${crypto.randomBytes(8).toString('hex')}`;
   for (;;) {
-    try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 }); break; } catch (error) {
+    try { fs.writeFileSync(lock, token, { flag: 'wx', mode: 0o600 }); break; } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      let age = 0;
-      try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch { continue; }
-      if (age > 60_000 || holderGone(lock)) { fs.rmSync(lock, { force: true }); continue; }
+      const seen = readLock(lock);
+      if (!seen) continue;
+      if (Date.now() - seen.mtimeMs > lockStaleMs() || holderGone(seen.token)) { takeOver(lock, seen, token); continue; }
       await new Promise((resolve) => setTimeout(resolve, 40 + Math.random() * 40));
     }
   }
-  try { return await fn(); } finally { fs.rmSync(lock, { force: true }); }
+  const stop = options.fresh ? heartbeat(lock, token) : undefined;
+  try { return await fn(); } finally {
+    stop?.();
+    if (readLock(lock)?.token === token) fs.rmSync(lock, { force: true });
+  }
 }
 
 /**
@@ -338,7 +391,7 @@ export class Credentials {
    * someone else already saved.
    */
   exclusive<T>(server: string, id: string, fn: () => Promise<T>): Promise<T> {
-    return holding(path.join(this.dir, `renew-${lockName(server, id)}.lock`), fn);
+    return holding(path.join(this.dir, `renew-${lockName(server, id)}.lock`), fn, { fresh: true });
   }
 
   // ── sign-ins of an older CLI ──
@@ -349,13 +402,18 @@ export class Credentials {
    * since. The same person already here takes the newer token (that one,
    * written after the last move); the replaced sign-in is handed to `revoke`.
    * `identify` answers who a sign-in is when the older CLI did not record it
-   * (null: the server ended it; undefined: it cannot tell now).
+   * (null: the server ended it; undefined: it cannot tell now); a token it
+   * renews on the way is handed to `keep` before anything else, so it is never lost.
+   * A sign-in is never dropped while it may still hold: one that cannot be
+   * read here (its keychain is locked or absent in this session) or whose
+   * person cannot be told now is left where it is, and said (`left`).
    */
-  async migrate(identify: (server: string, credential: StoredCredential) => Promise<{ user: AccountUser; credential: StoredCredential } | null | undefined>,
-    revoke: (server: string, credential: StoredCredential) => Promise<void> = async () => undefined): Promise<{ moved: string[]; left: string[] }> {
+  async migrate(identify: (server: string, credential: StoredCredential, keep: (renewed: StoredCredential) => Promise<void>)
+    => Promise<{ user: AccountUser; credential: StoredCredential } | null | undefined>,
+  revoke: (server: string, credential: StoredCredential) => Promise<void> = async () => undefined): Promise<{ moved: string[]; left: LeftSignIn[] }> {
     const pending = this.readLegacy();
     const moved: string[] = [];
-    const left: string[] = [];
+    const left: LeftSignIn[] = [];
     if (!pending || !Object.values(pending.hosts).some((entry) => entry.credential || entry.keychain)) return { moved, left };
     for (const server of Object.keys(pending.hosts)) {
       // An older CLI renews under the server's lock, and so does every process moving it in: whoever is second
@@ -364,22 +422,32 @@ export class Credentials {
         const legacy = this.readLegacy();
         const entry = legacy?.hosts[server];
         if (!entry || (!entry.credential && !entry.keychain)) return;
-        let credential = entry.credential;
+        let credential: StoredCredential | undefined;
         if (entry.keychain) {
           const value = this.keychain.getLegacy(server);
           if (value) try { credential = JSON.parse(value) as StoredCredential; } catch { /* unreadable: the file's, if any */ }
         }
-        if (!credential) { await this.dropLegacy(server); return; }
+        credential ??= entry.credential;
+        if (!credential) {
+          // In a keychain this session cannot read (SSH, no session bus, a locked keyring): its sign-in may well
+          // hold on the server, and only its token could end it. Left for a run that can read it; said, unless the
+          // same person is signed in here already (then it is only an older sign-in of theirs).
+          const here = entry.user?.id ? this.account(server, entry.user.id) : this.signedIn(server)[0];
+          if (!here || here.signedOut) left.push({ server, why: 'keychain' });
+          return;
+        }
         let user: AccountUser | undefined = entry.user?.id ? { id: entry.user.id, ...stripUndefined({ name: entry.user.name, email: entry.user.email }) } : undefined;
         if (!user) {
-          // Asking who it is may renew it (an expired access token): then the renewed one is what moves.
-          const known = await identify(server, credential).catch(() => undefined);
+          // Asking who it is may renew it (an expired access token): the renewed one is kept at once, in its old place,
+          // so a failure after the renewal never leaves only the spent token behind (the server revokes a reused one).
+          const keep = (renewed: StoredCredential) => this.keepLegacy(server, renewed).then(() => { credential = renewed; });
+          const known = await identify(server, credential, keep).catch(() => undefined);
           // The server ended it: nothing to move.
           if (known === null) { await this.dropLegacy(server); return; }
           if (known) { user = known.user; credential = known.credential; }
         }
         // Cannot tell who it is now (offline): left where it is, for the next run.
-        if (!user?.id) { left.push(server); return; }
+        if (!user?.id) { left.push({ server, why: 'offline' }); return; }
         await this.exclusive(server, user.id, async () => {
           const previous = this.get(server, user.id);
           await this.save(server, user, credential!, { activate: legacy!.default === server || !this.active(server) });
@@ -387,10 +455,26 @@ export class Credentials {
           if (previous?.refreshToken && previous.refreshToken !== credential!.refreshToken) await revoke(server, previous).catch(() => undefined);
         });
         moved.push(server);
-      });
+      }, { fresh: true });
     }
     if (pending.default && this.read().servers[pending.default] && moved.includes(pending.default)) await this.setDefault(pending.default);
     return { moved, left };
+  }
+
+  /** A sign-in of an older CLI renewed while moving it in: written back where it was (the file), replacing the spent one. */
+  private async keepLegacy(server: string, credential: StoredCredential): Promise<void> {
+    await holding(path.join(this.dir, 'hosts.lock'), () => {
+      let legacy: LegacyHosts;
+      try { legacy = JSON.parse(fs.readFileSync(this.legacyFile, 'utf8')) as LegacyHosts; } catch { return; }
+      const entry = legacy.hosts?.[server];
+      if (!entry) return;
+      legacy.hosts[server] = { ...(entry.user ? { user: entry.user } : {}), keychain: false, credential };
+      const temporary = `${this.legacyFile}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, `${JSON.stringify(legacy, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(temporary, this.legacyFile);
+    });
+    // The keychain's copy is the spent token now.
+    this.keychain.removeLegacy(server);
   }
 
   private readLegacy(): LegacyHosts | undefined {

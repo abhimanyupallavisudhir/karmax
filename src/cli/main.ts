@@ -8,7 +8,7 @@ import { completion } from './completion.js';
 import { parseRef, type Target } from './refs.js';
 import { CliError, EXIT, interactive, output, readStdin, type Output } from './util.js';
 import { Workspace } from './workspace.js';
-import { accounts, login, logout, logoutEverywhere, me, pickAccount, token, use, whoami } from './commands/auth.js';
+import { accounts, login, logout, logoutEverywhere, pickAccount, token, use, whoami } from './commands/auth.js';
 import { clone, diff, pull, push, status } from './commands/sync.js';
 import { env, run, secrets, setup } from './commands/env.js';
 import { personal, PERSONAL_HELP } from './commands/personal.js';
@@ -158,9 +158,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   const credentials = new Credentials();
   // Sign-ins an older tavya left (its one per server) become accounts here, moved, not copied.
   credentials.checkPermissions((text) => out.warn(text));
-  const migrated = await credentials.migrate(identify, revokeCredential)
+  // Shell completion stays local and instant: nothing that may reach the network.
+  const local = command === 'completion' || (command === 'accounts' && flags.names);
+  const migrated = local ? undefined : await credentials.migrate(identify, revokeCredential)
     .catch((error) => { out.warn(`could not move an older tavya’s sign-in in yet: ${(error as Error).message}`); return undefined; });
-  for (const left of migrated?.left ?? []) out.warn(`your sign-in to ${left} (from an older tavya) moves in once ${left} can be reached`);
+  for (const left of migrated?.left ?? []) out.warn(left.why === 'keychain'
+    ? `your sign-in to ${left.server} (from an older tavya) is in a keychain this session cannot read; it moves in when tavya runs where the keychain is unlocked (or \`tavya login\` again)`
+    : `your sign-in to ${left.server} (from an older tavya) moves in once ${left.server} can be reached`);
   // A pasted console URL names its server; a workspace remembers its own.
   const refServer = args[0] && /^https?:\/\//.test(args[0]) ? parseRef(args[0]).server : undefined;
   const selectors = [flags.account ?? []].flat().map(String);
@@ -177,9 +181,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   }
   const accountCommand = ['login', 'logout', 'use', 'accounts', 'completion'].includes(command);
   const named = selector && !bearer && !accountCommand ? pickAccount(credentials.accounts(server), selector, server, { signedOutToo: true }) : undefined;
-  // A workspace acts as the account it was cloned as, while that one is signed in here.
-  const cloned = workspace?.account && !named ? credentials.account(server, workspace.account) : undefined;
-  const accountId = named?.id ?? (cloned && !cloned.signedOut ? cloned.id : undefined);
+  // A workspace acts as the account it was cloned as: never quietly as another one when that one's sign-in ended or it was signed out here.
+  const cloned = workspace?.account && !named && !bearer && !accountCommand && workspace.server === server ? workspace.account : undefined;
+  if (cloned && !credentials.account(server, cloned))
+    throw new CliError(`this workspace was cloned as an account (${cloned}) that is not signed in to ${server} here; sign in as it (\`tavya login\`), `
+      + 'or say which account to use: --account', EXIT.auth);
+  const accountId = named?.id ?? cloned;
   const announce = (account: Account, why?: string) => {
     const all = credentials.accounts(server);
     if (out.json || out.quiet || all.filter((a) => !a.signedOut).length < 2) return;
@@ -204,22 +211,44 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 function usage(message: string): never { throw new CliError(message, EXIT.usage); }
 
 /** Who an older tavya's sign-in is (it did not always record the id). */
-async function identify(server: string, credential: StoredCredential): Promise<{ user: AccountUser; credential: StoredCredential } | null | undefined> {
+/** How long moving an older CLI's sign-in in may take: under the 30 s after which an older CLI takes its lock as abandoned. */
+const IDENTIFY_BUDGET_MS = 20_000;
+
+/**
+ * Who an older CLI's sign-in is (it did not record the id): asked of the server, renewing it once if its access
+ * token expired. A renewed token is handed to `keep` before anything else is tried. Within IDENTIFY_BUDGET_MS.
+ */
+async function identify(server: string, credential: StoredCredential, keep: (renewed: StoredCredential) => Promise<void>)
+  : Promise<{ user: AccountUser; credential: StoredCredential } | null | undefined> {
+  const deadline = AbortSignal.timeout(IDENTIFY_BUDGET_MS);
   const ask = async (current: StoredCredential) => {
-    const user = await me(new Api(server, new Credentials(), current.accessToken));
+    const response = await fetch(new URL('/api/user/me', server), { signal: deadline,
+      headers: { authorization: `Bearer ${current.accessToken}`, accept: 'application/json' } });
+    if (response.status === 401) throw new HttpError(401, 'signed out');
+    let user = response.ok ? await response.json().catch(() => undefined) as { id?: string; name?: string; email?: string } | undefined : undefined;
+    // A server from before /api/user/me says who it is in its session.
+    if (response.status === 404) {
+      const session = await fetch(new URL('/api/session', server), { signal: deadline, headers: { authorization: `Bearer ${current.accessToken}`, accept: 'application/json' } });
+      user = session.ok ? (await session.json().catch(() => ({})) as { user?: typeof user }).user : undefined;
+    }
     return user?.id ? { user: { id: user.id, ...(user.name ? { name: user.name } : {}), ...(user.email ? { email: user.email } : {}) }, credential: current } : undefined;
   };
   try { return await ask(credential); } catch (error) {
     if (!(error instanceof HttpError) || error.status !== 401 || !credential.refreshToken) return undefined;
   }
   // Its access token expired: renewed once (under the older CLI's lock, which the caller holds), then asked again.
-  const response = await fetch(new URL('/oauth/token', server), { method: 'POST', signal: AbortSignal.timeout(30_000),
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: credential.refreshToken, client_id: credential.clientId ?? CLI_CLIENT_ID }) });
+  let response: Response;
+  try {
+    response = await fetch(new URL('/oauth/token', server), { method: 'POST', signal: deadline,
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: credential.refreshToken, client_id: credential.clientId ?? CLI_CLIENT_ID }) });
+  } catch { return undefined; }
   const body = await response.json().catch(() => ({})) as Record<string, unknown>;
   if (response.status === 400 || response.status === 401) return null;
   if (!response.ok || typeof body.access_token !== 'string') return undefined;
-  return ask(tokenCredential(body, credential.clientId ?? CLI_CLIENT_ID)).catch(() => undefined);
+  const renewed = tokenCredential(body, credential.clientId ?? CLI_CLIENT_ID);
+  await keep(renewed);
+  return ask(renewed).catch(() => undefined);
 }
 
 /** Which of a task's agents a command means: `--agent`, or `--role` (its former name). */

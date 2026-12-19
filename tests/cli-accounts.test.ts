@@ -14,12 +14,13 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
-import { accountName, Credentials, matchAccounts } from '../src/cli/config.js';
+import { accountName, Credentials, holding, matchAccounts } from '../src/cli/config.js';
 import { selectorFor } from '../src/cli/api.js';
 import { displayWidth, output } from '../src/cli/util.js';
 import { install } from '../src/cli/commands/relay.js';
 import { serviceConfigDir, serviceCredentials } from '../src/cli/service-accounts.js';
 import { organizationScope } from '../src/platform/authorization.js';
+import { digest } from '../src/auth/app-grants.js';
 import type { ServiceHost } from '../src/cli/relay-service.js';
 
 const NISADA = 'NiṣādaHermaphroditarchaṃśa';
@@ -53,11 +54,11 @@ async function cookieOf(email: string): Promise<string> {
 const fresh = () => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-accounts-')); dirs.push(dir); return dir; };
 
 interface Run { code: number; stdout: string; stderr: string }
-function tavya(config: string, args: string[], options: { env?: Record<string, string>; url?: string; onStderr?: (text: string) => void; signal?: AbortSignal } = {}): Promise<Run> {
+function tavya(config: string, args: string[], options: { env?: Record<string, string>; url?: string; cwd?: string; onStderr?: (text: string) => void; signal?: AbortSignal } = {}): Promise<Run> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.resolve('bin/tavya.js'), ...args], {
       env: { ...process.env, TAVYA_URL: options.url ?? f.g.url, TAVYA_TOKEN: '', KARMAX_TOKEN: '', KARMAX_GATEWAY_URL: '', TAVYA_ACCOUNT: '',
-        TAVYA_CONFIG_DIR: config, TAVYA_NO_KEYCHAIN: '1', ...options.env }, stdio: ['ignore', 'pipe', 'pipe'], ...(options.signal ? { signal: options.signal } : {}) });
+        TAVYA_CONFIG_DIR: config, TAVYA_NO_KEYCHAIN: '1', ...options.env }, stdio: ['ignore', 'pipe', 'pipe'], ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.signal ? { signal: options.signal } : {}) });
     let stdout = ''; let stderr = '';
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; options.onStderr?.(stderr); });
@@ -185,6 +186,36 @@ describe('accounts', () => {
     expect(accounts.stdout).toMatch(/Ada .*signed out .*`tavya login --account ada`/);
   }, 30_000);
 
+  it('a workspace whose account was signed out says so, naming it; it never runs as the active account instead', async () => {
+    const config = fresh();
+    seed(config, [{ user: ada(), credential: await signIn(f.cookie) }, { user: nisada.user, credential: await signIn(nisada.cookie) }], f.user.id);
+    // Cloned as Nisada while Ada is active.
+    const folder = fresh();
+    fs.mkdirSync(path.join(folder, '.tavya'));
+    fs.writeFileSync(path.join(folder, '.tavya', 'workspace.json'), JSON.stringify({ version: 1, server: f.g.url, manifest: {}, resources: {},
+      secretFiles: {}, account: nisada.user.id }));
+    const asNisada = await tavya(config, ['api', 'GET', '/api/user/me'], { cwd: folder });
+    expect(asNisada.code, asNisada.stderr).toBe(0);
+    expect(JSON.parse(asNisada.stdout).id).toBe(nisada.user.id);
+    // Her sign-in ended (renewal refused on an earlier run): an error naming her, not Ada's answer.
+    const file = JSON.parse(fs.readFileSync(path.join(config, 'accounts.json'), 'utf8'));
+    file.servers[f.g.url].accounts[nisada.user.id].signedOut = { at: Date.now(), reason: 'This sign-in was revoked or signed out elsewhere' };
+    fs.writeFileSync(path.join(config, 'accounts.json'), JSON.stringify(file), { mode: 0o600 });
+    const ended = await tavya(config, ['api', 'GET', '/api/user/me'], { cwd: folder });
+    expect(ended.code).toBe(3);
+    expect(ended.stderr).toContain(`${NISADA}’s sign-in to ${f.g.url} ended`);
+    expect(ended.stderr).toContain('`tavya login --account nisadahermaphroditarchamsa`');
+    expect(ended.stdout).not.toContain(f.user.id);
+    // Signed out here altogether (logout): still an error, never the active account.
+    expect((await tavya(config, ['logout', 'nisada'])).code).toBe(0);
+    const gone = await tavya(config, ['api', 'GET', '/api/user/me'], { cwd: folder });
+    expect(gone.code).toBe(3);
+    expect(gone.stderr).toContain(`this workspace was cloned as an account (${nisada.user.id}) that is not signed in to ${f.g.url} here`);
+    expect(gone.stdout).toBe('');
+    // Saying which account is the way out.
+    expect((await tavya(config, ['api', 'GET', '/api/user/me', '--account', 'ada'], { cwd: folder })).code).toBe(0);
+  }, 30_000);
+
   it('two signed-in accounts with the same name are told apart by email', () => {
     const one = { id: 'u1', name: 'Ada', email: 'ada@work.test' };
     const two = { id: 'u2', name: 'ada', email: 'ada@home.test' };
@@ -228,6 +259,25 @@ describe('the account a task, URL or organization needs (auto-pick never raises 
     // A console URL works the same.
     const url = await tavya(config, ['task', 'status', `${f.g.url}/nisada/lab/tasks/1`]);
     expect(url.code, url.stderr).toBe(0);
+  }, 30_000);
+
+  it('an ended sign-in is never taken for “cannot see it”: a write as the active account whose sign-in was revoked fails naming it, done as nobody', async () => {
+    const shadow = fresh();
+    const revoked = await signIn(f.cookie, 'revoked for a write');
+    seed(shadow, [{ user: ada(), credential: { ...revoked, expiresAt: Date.now() - 1 } }, { user: nisada.user, credential: await signIn(nisada.cookie) }], f.user.id);
+    const grant = (await f.call('GET', '/api/user/app-grants')).body.grants.find((g: any) => g.name === 'revoked for a write');
+    expect((await f.call('DELETE', `/api/user/app-grants/${grant.id}`)).status).toBe(200);
+    const write = await tavya(shadow, ['task', 'status', 'add', 'nisada/lab#1', 'Not as anyone']);
+    expect(write.code).toBe(3);
+    expect(write.stderr).toContain(`Ada was signed out of ${f.g.url}`);
+    expect(write.stderr).toContain('`tavya login --account ada`');
+    expect((await f.call('GET', `/api/tasks/${labTask}/status`, { cookie: nisada.cookie })).body.items.map((item: any) => item.title)).not.toContain('Not as anyone');
+    expect(stored(shadow).routes?.[nisada.organization.id]).toBeUndefined();
+    // And once marked signed out: still the same error on the next run, not a quiet switch.
+    const again = await tavya(shadow, ['task', 'status', 'add', 'nisada/lab#1', 'Not as anyone']);
+    expect(again.code).toBe(3);
+    expect(again.stderr).toContain('`tavya login --account ada`');
+    expect(stored(shadow).routes?.[nisada.organization.id]).toBeUndefined();
   }, 30_000);
 
   it('a 403 where the account can see the task stays an error naming it, and nothing is done as the other account', async () => {
@@ -323,6 +373,63 @@ describe('moving sign-ins in from an older tavya', () => {
     expect(stored(config).active).toBe(f.user.id);
   }, 30_000);
 
+  it('a token renewed while moving in is kept at once: a failure right after loses nothing, and the next run moves it in', async () => {
+    const config = fresh();
+    const credential = await signIn(f.cookie, 'renewed on the way');
+    // Its access token expired on the server: asking who it is renews it.
+    const key = `app-token:${digest(credential.accessToken)}`;
+    await f.g.store.kvSet(key, JSON.stringify({ ...JSON.parse((await f.g.store.kvGet(key))!), expiresAt: Date.now() - 1000 }));
+    const flaky = await forwarder();
+    try {
+      // An older CLI's sign-in, not knowing whose it is.
+      fs.writeFileSync(path.join(config, 'hosts.json'), JSON.stringify({ default: flaky.url, hosts: { [flaky.url]: { user: { name: 'Ada' }, keychain: false, credential } } }));
+      // The server answers the renewal, then fails the question asked with the renewed token.
+      flaky.failAfterRenewal = true;
+      const first = await tavya(config, ['accounts', '--json'], { url: flaky.url });
+      expect(first.stderr).toContain(`your sign-in to ${flaky.url} (from an older tavya) moves in once`);
+      const kept = JSON.parse(fs.readFileSync(path.join(config, 'hosts.json'), 'utf8')).hosts[flaky.url].credential;
+      expect(kept.refreshToken).not.toBe(credential.refreshToken);
+      flaky.failAfterRenewal = false;
+      const second = await tavya(config, ['whoami', '--json'], { url: flaky.url });
+      expect(second.code, second.stderr).toBe(0);
+      expect(JSON.parse(second.stdout).user.id).toBe(f.user.id);
+      expect(stored(config, flaky.url).accounts[f.user.id].credential.refreshToken).toBe(kept.refreshToken);
+      // The spent token was never presented again: the sign-in stands.
+      expect((await f.call('GET', '/api/user/app-grants')).body.grants.map((g: any) => g.name)).toContain('renewed on the way');
+    } finally { await flaky.close(); }
+  }, 30_000);
+
+  it('a sign-in in a keychain this session cannot read is left where it is and said; it moves in where the keychain can be read', async () => {
+    const config = fresh();
+    const credential = await signIn(f.cookie, 'locked keychain');
+    const legacy = JSON.stringify({ default: f.g.url, hosts: { [f.g.url]: { user: { name: 'Ada' }, keychain: true } } });
+    fs.writeFileSync(path.join(config, 'hosts.json'), legacy);
+    // Over SSH, say: no keychain at all.
+    const locked = await tavya(config, ['accounts']);
+    expect(locked.stderr).toContain(`your sign-in to ${f.g.url} (from an older tavya) is in a keychain this session cannot read`);
+    expect(fs.readFileSync(path.join(config, 'hosts.json'), 'utf8')).toBe(legacy);
+    expect(await works(credential.accessToken)).toBe(true);
+    // Back at the desk.
+    const keychain = fakeKeychain();
+    keychain.set({ service: 'tavya', server: f.g.url }, JSON.stringify(credential));
+    const run = await tavya(config, ['whoami', '--json'], { env: keychain.env });
+    expect(run.code, run.stderr).toBe(0);
+    expect(JSON.parse(run.stdout).user.id).toBe(f.user.id);
+    expect(keychain.get({ service: 'tavya-account', server: f.g.url, user: f.user.id })).toContain(credential.refreshToken);
+  }, 30_000);
+
+  it('shell completion (`accounts --names`) never reaches the network, so never moves a sign-in in', async () => {
+    const config = fresh();
+    seed(config, [{ user: ada(), credential: await signIn(f.cookie) }], f.user.id);
+    const legacy = JSON.stringify({ hosts: { 'http://127.0.0.1:9': { user: { name: 'Elsewhere' }, keychain: false, credential: { accessToken: 'tva_x', refreshToken: 'tvr_x' } } } });
+    fs.writeFileSync(path.join(config, 'hosts.json'), legacy, { mode: 0o600 });
+    const names = await tavya(config, ['accounts', '--names']);
+    expect(names.code).toBe(0);
+    expect(names.stdout.trim()).toBe('ada');
+    expect(names.stderr).toBe('');
+    expect(fs.readFileSync(path.join(config, 'hosts.json'), 'utf8')).toBe(legacy);
+  }, 30_000);
+
   it('the desktop app’s own device token beside the CLI’s files is never touched', async () => {
     const config = fresh();
     const token = crypto.randomBytes(64);
@@ -353,9 +460,62 @@ describe('renewing a sign-in from several processes', () => {
     // Still signed in afterwards: had a refresh token been presented twice, the server would have revoked the sign-in.
     expect(await works(renewed.accessToken)).toBe(true);
     expect((await tavya(config, ['api', 'GET', '/api/projects', '--account', 'nisada'])).code).toBe(0);
+    // A revoked grant is deleted, so still being listed is what says it was never revoked.
     const grants = await f.call('GET', '/api/user/app-grants');
-    expect((grants.body.grants ?? grants.body).find((g: any) => g.name === 'busy laptop')?.revokedAt ?? null).toBeNull();
+    expect((grants.body.grants ?? grants.body).map((g: any) => g.name)).toContain('busy laptop');
   }, 30_000);
+
+  it('a holder kept busy past the stale age (a slow keychain) keeps its lock: several waiters, exactly one renewal, nothing revoked', async () => {
+    const config = fresh();
+    const keychain = fakeKeychain({ slowStoreMs: 4000 });
+    const credential = await signIn(f.cookie, 'slow keychain');
+    keychain.set({ service: 'tavya-account', server: f.g.url, user: f.user.id }, JSON.stringify({ ...credential, expiresAt: Date.now() - 1 }));
+    fs.writeFileSync(path.join(config, 'accounts.json'), JSON.stringify({ version: 2, default: f.g.url, servers: { [f.g.url]: { active: f.user.id,
+      accounts: { [f.user.id]: { user: ada(), keychain: true, addedAt: 1 } } } } }), { mode: 0o600 });
+    // Stale after 1.5 s: the holder's keychain write alone takes 4 s, on a thread it cannot use meanwhile.
+    const env = { ...keychain.env, TAVYA_LOCK_STALE_MS: '1500' };
+    const runs = await Promise.all(Array.from({ length: 4 }, () => tavya(config, ['api', 'GET', '/api/projects'], { env })));
+    for (const run of runs) expect(run.code, run.stderr).toBe(0);
+    expect(keychain.stores().filter((attrs) => attrs.user === f.user.id)).toHaveLength(1);
+    const renewed = JSON.parse(keychain.get({ service: 'tavya-account', server: f.g.url, user: f.user.id })!);
+    expect(renewed.refreshToken).not.toBe(credential.refreshToken);
+    expect(await works(renewed.accessToken)).toBe(true);
+    expect((await f.call('GET', '/api/user/app-grants')).body.grants.map((g: any) => g.name)).toContain('slow keychain');
+    expect(fs.readdirSync(config).filter((name) => name.endsWith('.lock') || name.endsWith('.stale'))).toEqual([]);
+  }, 60_000);
+
+  it('the lock: many processes over a stale lock never hold it at once, and each deletes only its own', async () => {
+    const dir = fresh();
+    const lock = path.join(dir, 'renew-test.lock');
+    // Left by a holder that died: everyone below finds it stale at once and races to take it over.
+    fs.writeFileSync(lock, '2147483646 dead');
+    const log = path.join(dir, 'log');
+    const script = path.join(dir, 'hold.mts');
+    fs.writeFileSync(script, `import fs from 'node:fs';
+import { holding } from ${JSON.stringify(path.resolve('src/cli/config.ts'))};
+for (let i = 0; i < 5; i++) await holding(${JSON.stringify(lock)}, async () => {
+  fs.appendFileSync(${JSON.stringify(log)}, 'in ' + process.pid + '\\n');
+  await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 20));
+  fs.appendFileSync(${JSON.stringify(log)}, 'out ' + process.pid + '\\n');
+}, { fresh: true });
+`);
+    const runs = await Promise.all(Array.from({ length: 6 }, () => new Promise<number>((resolve) => {
+      const child = spawn(process.execPath, ['--import', 'tsx', script], { env: { ...process.env, TAVYA_LOCK_STALE_MS: '300' }, stdio: 'ignore' });
+      child.on('close', (code) => resolve(code ?? -1));
+    })));
+    expect(runs).toEqual([0, 0, 0, 0, 0, 0]);
+    const lines = fs.readFileSync(log, 'utf8').trim().split('\n');
+    expect(lines).toHaveLength(6 * 5 * 2);
+    // Strictly alternating: one holder at a time.
+    lines.forEach((line, i) => expect(line.startsWith(i % 2 ? 'out ' : 'in ')).toBe(true));
+    for (let i = 0; i < lines.length; i += 2) expect(lines[i + 1]!.slice(4)).toBe(lines[i]!.slice(3));
+    expect(fs.readdirSync(dir).filter((name) => name.includes('.lock'))).toEqual([]);
+
+    // A holder whose lock was taken over meanwhile (judged stale elsewhere) leaves the new holder's lock alone.
+    await holding(lock, () => { fs.writeFileSync(lock, `${process.pid} someone-else`); });
+    expect(fs.readFileSync(lock, 'utf8')).toBe(`${process.pid} someone-else`);
+    fs.rmSync(lock);
+  }, 60_000);
 
   it('a lock left by a process that crashed is taken over at once', async () => {
     const config = fresh();
@@ -471,9 +631,27 @@ async function oldServer() {
   return { url, seen, close: () => new Promise((r) => server.close(r)) };
 }
 
+/** In front of the gateway: passes everything through, or (`failAfterRenewal`) fails every request that follows a renewal. */
+async function forwarder() {
+  const target = new URL(f.g.url);
+  const state = { failAfterRenewal: false, renewed: false };
+  const server = http.createServer((req, res) => {
+    if (state.failAfterRenewal && state.renewed) { res.writeHead(503); res.end(); return; }
+    if (req.url === '/oauth/token') state.renewed = true;
+    const upstream = http.request({ host: target.hostname, port: target.port, path: req.url, method: req.method, headers: { ...req.headers, host: target.host } },
+      (answer) => { res.writeHead(answer.statusCode ?? 502, answer.headers); answer.pipe(res); });
+    upstream.on('error', () => { res.writeHead(502); res.end(); });
+    req.pipe(upstream);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return Object.assign(state, { url, close: () => new Promise((r) => server.close(r)) }) as typeof state & { url: string; close: () => Promise<unknown> };
+}
+
 /** A `secret-tool` on PATH keeping items in a file: libsecret's keychain, as the CLI drives it. */
-function fakeKeychain() {
+function fakeKeychain(options: { slowStoreMs?: number } = {}) {
   const dir = fresh();
+  const stores = path.join(dir, 'stores.log');
   const items = path.join(dir, 'items.json');
   fs.writeFileSync(items, '[]');
   const tool = path.join(dir, 'secret-tool');
@@ -488,6 +666,10 @@ if (args[0] === '--version') { console.log('secret-tool 0.21'); process.exit(0);
 if (args[0] === 'lookup') { const want = attrs(args.slice(1)); const hit = all.find((i) => same(i.attrs, want)); if (!hit) process.exit(1); process.stdout.write(hit.secret); process.exit(0); }
 if (args[0] === 'clear') { const want = attrs(args.slice(1)); fs.writeFileSync(file, JSON.stringify(all.filter((i) => !same(i.attrs, want)))); process.exit(0); }
 if (args[0] === 'store') { const want = attrs(args.slice(3)); const secret = fs.readFileSync(0, 'utf8');
+  // A keychain that takes its time (macOS asking for a password): the CLI's thread is blocked meanwhile.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${options.slowStoreMs ?? 0});
+  fs.appendFileSync(${JSON.stringify(stores)}, JSON.stringify(want) + '\\n');
+  const all = JSON.parse(fs.readFileSync(file, 'utf8'));
   fs.writeFileSync(file, JSON.stringify([...all.filter((i) => !same(i.attrs, want)), { attrs: want, secret }])); process.exit(0); }
 process.exit(2);
 `, { mode: 0o755 });
@@ -497,5 +679,7 @@ process.exit(2);
     env: { PATH: `${dir}:${process.env.PATH}`, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/dev/null', TAVYA_NO_KEYCHAIN: '' },
     set: (attrs: Record<string, string>, secret: string) => fs.writeFileSync(items, JSON.stringify([...read().filter((i) => !same(i.attrs, attrs)), { attrs, secret }])),
     get: (attrs: Record<string, string>) => read().find((i) => same(i.attrs, attrs))?.secret,
+    /** Every store, in order (its attributes). */
+    stores: () => fs.existsSync(stores) ? fs.readFileSync(stores, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, string>) : [],
   };
 }
