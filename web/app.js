@@ -13371,7 +13371,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             ${draft?.id && !templateEdit ? taskCreatorHtml({ taskId: draft.id, creator: recordCreator(draft) }) : ''}
             ${promptField ? renderField(promptField, values[promptField.name], inherited[promptField.name], true) : ''}
             ${judgeForm ? avatarSectionTag : ''}
-            ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
+            ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.name === 'autonomy' ? 'autonomy' : f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
               ? '<p class="tf-basic-model" id="tf-basic-model" hidden></p>' : ''}</section>`).join('')}
             ${judgeForm ? '' : '<section class="tf-section tf-data" id="tf-data" hidden></section>'}
             ${otherFields.length && !judgeForm ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
@@ -37825,8 +37825,8 @@ function placeAskMenu(details) {
   menu.style.top = `${below + menu.offsetHeight > innerHeight - 8 ? Math.max(8, at.top - 4 - menu.offsetHeight) : below}px`;
 }
 // One open menu at a time; it closes when the page scrolls under it, or on a click elsewhere.
-document.addEventListener('scroll', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }), true);
-document.addEventListener('click', (event) => document.querySelectorAll('details.ask-always[open]').forEach((d) => { if (!d.contains(event.target)) d.open = false; }));
+globalThis.document?.addEventListener('scroll', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }), true);
+globalThis.document?.addEventListener('click', (event) => document.querySelectorAll('details.ask-always[open]').forEach((d) => { if (!d.contains(event.target)) d.open = false; }));
 /** How long after arming “Switch to <preset>” its confirming click is ignored. */
 const ASK_CONFIRM_MS = 400;
 /** Always ▾ on any ask card under `root`: changes the person's table, answers the card, then Done · Undo. */

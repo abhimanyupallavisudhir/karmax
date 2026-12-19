@@ -6989,7 +6989,7 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .ask-always { position: relative; display: inline-block; }
 .ask-always > summary { list-style: none; cursor: pointer; }
 .ask-always > summary::-webkit-details-marker { display: none; }
-.ask-always-menu { position: fixed; z-index: 1000; /* placed under its button by placeAskMenu: lists clip what overflows them */ min-width: 220px; max-width: 320px; padding: 4px;
+.ask-always-menu { position: fixed; z-index: 99; /* placed under its button by placeAskMenu: lists clip what overflows them */ min-width: 220px; max-width: 320px; padding: 4px;
   border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: 0 6px 20px rgb(0 0 0 / .14); display: grid; gap: 2px; }
 .ask-always-item { display: grid; gap: 2px; text-align: left; padding: 6px 8px; border: 0; border-radius: 6px; background: none; color: var(--ink); cursor: pointer; font-size: var(--fs-12h); }
 .ask-always-item:hover, .ask-always-item:focus-visible { background: var(--surface-2); }
