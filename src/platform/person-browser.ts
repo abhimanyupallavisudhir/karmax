@@ -6,10 +6,11 @@
  * The browser is a person's own item (wiki features/personal-items): their own
  * tasks use it as its sharing says; anyone else's task asks them (or the Authorizer
  * they chose), and organization admins never decide — they can only turn the
- * feature off for their organization. Every site needs the person's allow;
- * sensitive ones are asked about even under a broader allow. Sending, buying,
- * deleting, account changes, public posts and uploads ask on a card in the
- * task. Who answers the cards is the person's own choice (`answeredBy`: they,
+ * feature off for their organization. Sites are open unless the person chose
+ * otherwise; sensitive ones are asked about even under a broader allow. The
+ * step that commits money and security or identity changes ask on a card in
+ * the task; sending, posting, deleting and uploading ask on sensitive sites,
+ * and elsewhere only if the person chose so (`ordinaryActions`). Who answers the cards is the person's own choice (`answeredBy`: they,
  * their Authorizer except on sensitive sites, or their Authorizer everywhere;
  * spending always them), each card keeping the route it was given; the
  * Authorizer's decisions are listed for the person. The same cards an app's questions use
@@ -23,8 +24,8 @@ import type { Store } from '../store/db.js';
 import type { BrowserHub, BrowserResult } from '../gateway/browser-hub.js';
 import type { McpElicitation, McpElicitations } from './mcp-elicitations.js';
 import type { ElicitAction } from '../mcp/elicitation.js';
-import { sensitive, siteAccess, siteRule, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
-import { CONSEQUENCES } from '../../browser-extension/lib/classify.js';
+import { actionAsks, sensitive, siteAccess, siteRule, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
+import { CONSEQUENCES, RULES, judgeReported, reportedWhy } from '../../browser-extension/lib/classify.js';
 import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
 import { DEFAULT_SHARING, normalizeSharing, possessive, sharingShows, type PersonalSharing } from '../domain/personal-items.js';
 import { untrustedBlock } from '../domain/untrusted.js';
@@ -71,11 +72,24 @@ export interface BrowserSettings {
   /** Sites nobody decided on: allow (default since 2026-12-17; person-browser-migration.ts kept earlier users on ask), or ask first.
    *  Sensitive sites ask either way, until allowed per site. */
   otherSites: 'ask' | 'allow';
+  /** Sending, posting, deleting and uploading on ordinary sites: run without a card (default since 2026-12-18;
+   *  person-browser-migration.ts kept earlier users on ask), or ask first. Money and security changes ask either
+   *  way, and these four on sensitive sites. A plain per-person value: one migration maps it. */
+  ordinaryActions: 'ask' | 'allow';
   sites: Record<string, SitePolicyRule>;
   /** One click stopped every agent in every one of their browsers. */
   stopped?: { by: string; at: number };
 }
-const DEFAULT_SETTINGS: BrowserSettings = { sharing: { ...DEFAULT_SHARING }, otherSites: 'allow', sites: {} };
+const DEFAULT_SETTINGS: BrowserSettings = { sharing: { ...DEFAULT_SHARING }, otherSites: 'allow', ordinaryActions: 'allow', sites: {} };
+/** A payment card's approval covers the rest of that checkout (its other card fields, its Pay) for this long. */
+const CHECKOUT_MS = 15 * 60_000;
+/** A spend the person approved covers one click that pays on its site within this long of being asked. */
+const SPEND_COVERS_MS = 2 * 60 * 60_000;
+/** …when the page's total is at most this much above it. */
+const SPEND_MARGIN = 1.1;
+/** An intent the person already approved in a task on a site (today only `checkout`: one card per checkout). */
+const intentKey = (owner: string, taskId: string, site: string, intent: 'checkout') => `person-browser:intent:${owner}:${taskId}:${site}:${intent}`;
+const spendUsedKey = (spendId: string) => `person-browser:spend-used:${spendId}`;
 
 /** One decision the person's Authorizer made on a card of their browser: who, when, what, in which task. */
 export interface BrowserAuthorizerDecision {
@@ -95,6 +109,8 @@ export interface BrowserLogEntry {
   site: string; action: string; kind?: Consequence;
   /** An action the person was asked about: what its card named (“Place order”, ≤ 80 characters). Never other page text. */
   target?: string;
+  /** The spend the person approved that this payment used instead of a card (its id). */
+  spend?: string;
   outcome: 'done' | 'approved' | 'asked' | 'refused' | 'failed' | 'declined';
 }
 
@@ -133,7 +149,8 @@ export class PersonBrowser {
     if (!raw) return structuredClone(DEFAULT_SETTINGS);
     try {
       const value = JSON.parse(raw) as Partial<BrowserSettings>;
-      return { sharing: normalizeSharing(value.sharing), otherSites: value.otherSites === 'ask' ? 'ask' : 'allow', sites: value.sites ?? {},
+      return { sharing: normalizeSharing(value.sharing), otherSites: value.otherSites === 'ask' ? 'ask' : 'allow',
+        ordinaryActions: value.ordinaryActions === 'ask' ? 'ask' : 'allow', sites: value.sites ?? {},
         ...(value.answeredBy && value.answeredBy !== 'me' && BROWSER_ANSWERERS.includes(value.answeredBy) ? { answeredBy: value.answeredBy } : {}),
         ...(value.stopped ? { stopped: value.stopped } : {}) };
     } catch { return structuredClone(DEFAULT_SETTINGS); }
@@ -155,7 +172,7 @@ export class PersonBrowser {
 
   /** What an extension enforces: the sites, other sites, and whether agents are stopped. */
   policyFor(settings: BrowserSettings) {
-    return { sites: settings.sites, otherSites: settings.otherSites, stopped: !!settings.stopped };
+    return { sites: settings.sites, otherSites: settings.otherSites, ordinaryActions: settings.ordinaryActions, stopped: !!settings.stopped };
   }
 
   /**
@@ -190,6 +207,13 @@ export class PersonBrowser {
     if (value !== 'ask' && value !== 'allow') throw new ValidationError('otherSites must be ask or allow');
     if (narrowOnly && value === 'allow') throw new ValidationError('Only the person can allow sites they have not decided on');
     return this.change(userId, (settings) => { settings.otherSites = value; });
+  }
+
+  /** Sending, posting, deleting and uploading on ordinary sites: `allow` (no card) or `ask`. An agent acting for them may only choose ask. */
+  async setOrdinaryActions(userId: string, value: unknown, { narrowOnly = false } = {}): Promise<BrowserSettings> {
+    if (value !== 'ask' && value !== 'allow') throw new ValidationError('ordinaryActions must be ask or allow');
+    if (narrowOnly && value === 'allow') throw new ValidationError('Only the person can let agents act on ordinary sites without asking');
+    return this.change(userId, (settings) => { settings.ordinaryActions = value; });
   }
 
   /**
@@ -292,6 +316,8 @@ export class PersonBrowser {
         settings = await this.siteAllowed(context, String(args.url), settings);
       }
       let approved: Record<string, unknown> | undefined;
+      // Sent without a card: what it was (logged as done, with its kind), and the spend that stood for one.
+      let unasked: { kind?: Consequence; label: string; spend?: string } | undefined;
       // What is sent: the agent's command, or, once a page it led to is allowed, that page (`went`).
       let command: { name: string; args: Record<string, unknown> } = { name: action, args };
       let went: string | undefined;
@@ -299,8 +325,9 @@ export class PersonBrowser {
         const result = await this.deps.hub.command(owner, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
           name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
         if (result.ok) {
-          await this.record(context, String(result.data.site ?? siteFromUrl(result.data.url)), approved ? 'approved' : 'done', approved?.kind as Consequence | undefined,
-            approved ? String(approved.label) : undefined);
+          const where = String(result.data.site ?? siteFromUrl(result.data.url));
+          if (unasked) await this.record(context, where, unasked.spend ? 'approved' : 'done', unasked.kind, unasked.label, unasked.spend);
+          else await this.record(context, where, approved ? 'approved' : 'done', approved?.kind as Consequence | undefined, approved ? String(approved.label) : undefined);
           return answer({ ...result.data, ...(went ? { note: went } : {}) }, ownerName);
         }
         let code = String(result.code ?? 'failed');
@@ -326,10 +353,16 @@ export class PersonBrowser {
             : `${String(result.site)} is allowed now. Repeat your last call if it did not happen.`, { site: String(result.site) });
         }
         if (code === 'needs_approval') {
-          const kind = String(result.kind) as Consequence;
-          const site = String(result.site ?? '');
-          await this.approve(context, action, { kind, label: String(result.label ?? ''), site }, settings);
-          approved = { kind, label: String(result.label ?? ''), site };
+          const reported = { kind: String(result.kind) as Consequence, label: String(result.label ?? ''), site: String(result.site ?? '') };
+          const judged = await this.judgeAction(context, reported, result, settings);
+          if (judged.ask) {
+            await this.approve(context, action, reported, settings);
+            // A payment card's fields approved: the rest of this checkout (its Pay) is the same card's.
+            if (judged.kind === 'purchase' && !judged.commits)
+              await store.kvSet(intentKey(owner, task.id, reported.site, 'checkout'), JSON.stringify({ at: Date.now() }));
+          } else unasked = { ...(judged.kind ? { kind: judged.kind } : {}), label: reported.label, ...(judged.spend ? { spend: judged.spend } : {}) };
+          // The extension gets exactly what it reported: it re-checks the same verdict.
+          approved = reported;
           continue;
         }
         await this.record(context, String(result.site ?? ''), code === 'blocked' ? 'refused' : 'failed');
@@ -374,6 +407,55 @@ export class PersonBrowser {
       cardDecider(settings, { kind: 'site', site: verdict.site, sensitive: !!verdict.category }), verdict.site);
     // Allowed from now on, for every agent in their browser, by whoever answered (the person, or the Authorizer their setting sent it to).
     return this.setSite(context.owner, verdict.site, { access: 'allowed' }, by);
+  }
+
+  /**
+   * Does what the extension reported ask the person (policy.js `actionAsks`, as the extension
+   * applies it)? An extension with these rules (`RULES`) judged it already; an older one's
+   * verdict is judged again by them, so it stops asking for what no longer asks. A payment
+   * asks once per checkout: after its card fields were approved (15 minutes), or when the
+   * person approved a spend on that site for this task (`coveringSpend`), the click that pays
+   * runs without a second card.
+   */
+  private async judgeAction(context: Context, reported: { kind: Consequence; label: string; site: string }, result: Record<string, unknown>,
+    settings: BrowserSettings): Promise<{ ask: boolean; kind?: Consequence; commits?: boolean; spend?: string }> {
+    const why = reportedWhy(result.error);
+    const current = result.rules === RULES;
+    const verdict = current ? { kind: reported.kind, label: reported.label, why } : judgeReported({ kind: reported.kind, label: reported.label, why });
+    if (!actionAsks(sites, this.policyFor(settings), verdict, reported.site, siteOf)) return { ask: false, ...(verdict ? { kind: verdict.kind } : {}) };
+    if (verdict!.kind !== 'purchase') return { ask: true, kind: verdict!.kind };
+    const commits = why !== 'a payment card field';
+    const { store } = this.deps;
+    const checkout = intentKey(context.owner, context.task.id, reported.site, 'checkout');
+    const open = await store.kvGet(checkout);
+    if (open && Date.now() - Number(JSON.parse(open).at ?? 0) < CHECKOUT_MS) {
+      if (commits) await store.kvDelete(checkout);
+      return { ask: false, kind: 'purchase' };
+    }
+    // Only an extension that reads the page's total can show a spend covers it.
+    const spend = commits && current && Array.isArray(result.totals) ? await this.coveringSpend(context, reported.site, result.totals as PageTotal[]) : undefined;
+    return spend ? { ask: false, kind: 'purchase', spend } : { ask: true, kind: 'purchase', commits };
+  }
+
+  /**
+   * A spend the browser's person approved themselves (not their Authorizer, not automatically)
+   * for this task, on this registrable site, asked within 2 hours and not used by a click yet,
+   * when the page shows a total that does not pass its amount by more than 10% (in its
+   * currency; no total shown asks): used now, once. Its id, else undefined.
+   */
+  private async coveringSpend(context: Context, site: string, totals: PageTotal[]): Promise<string | undefined> {
+    const { store } = this.deps;
+    const here = registrable(site);
+    if (!here) return undefined;
+    const spends = await store.taskSpendRequests(context.task.id);
+    for (const spend of spends.reverse()) {
+      if (!['approved', 'authorized', 'settled'].includes(spend.status) || spend.resolvedBy !== `user:${context.owner}`) continue;
+      if (Date.now() - spend.createdAt > SPEND_COVERS_MS || registrable(spend.merchant ?? '') !== here) continue;
+      if (!totalsFit(totals, spend)) return undefined;
+      if (!(await store.kvCompareAndSet(spendUsedKey(spend.id), undefined, JSON.stringify({ taskId: context.task.id, at: Date.now() })))) continue;
+      return spend.id;
+    }
+    return undefined;
   }
 
   /** A consequential action: the person (or the Authorizer their setting names) agrees first. */
@@ -465,11 +547,11 @@ export class PersonBrowser {
     return out;
   }
 
-  private async record(context: Context, site: string, outcome: BrowserLogEntry['outcome'], kind?: Consequence, target?: string): Promise<void> {
+  private async record(context: Context, site: string, outcome: BrowserLogEntry['outcome'], kind?: Consequence, target?: string, spend?: string): Promise<void> {
     const named = target?.replace(/\s+/g, ' ').trim().slice(0, 80);
     await this.append(context.owner, { ts: Date.now(), taskId: context.task.id, ...(context.task.num !== undefined ? { taskNum: context.task.num } : {}),
       projectId: context.task.projectId, organizationId: context.organizationId, ...(context.person !== context.owner && context.person ? { personUserId: context.person } : {}),
-      site, action: context.input.action, ...(kind ? { kind } : {}), ...(named ? { target: named } : {}), outcome }).catch(() => undefined);
+      site, action: context.input.action, ...(kind ? { kind } : {}), ...(named ? { target: named } : {}), ...(spend ? { spend } : {}), outcome }).catch(() => undefined);
   }
 }
 
@@ -496,6 +578,37 @@ type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organ
   input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal } };
 
 class Waiting extends Error { constructor(readonly card: string, message: string) { super(message); } }
+
+/** A total a checkout page shows, as the extension read it (driver.js PAGE_TOTAL). */
+type PageTotal = { currency?: unknown; value?: unknown };
+const DOLLARS = ['usd', 'cad', 'aud', 'nzd', 'sgd', 'hkd', 'mxn'];
+const SYMBOLS: Record<string, string[]> = { '$': DOLLARS, 'us$': ['usd'], 'ca$': ['cad'], 'au$': ['aud'], 'nz$': ['nzd'], 's$': ['sgd'], 'hk$': ['hkd'], 'mx$': ['mxn'], 'r$': ['brl'],
+  '€': ['eur'], '£': ['gbp'], '₹': ['inr'], '¥': ['jpy', 'cny'] };
+const NO_MINOR_UNITS = ['jpy', 'krw'];
+/**
+ * The page shows a total, and every total it shows is in the spend's currency and passes its
+ * amount by at most 10%. No total read (a page that hides it, a label the extension misses) is
+ * an unknown amount: it does not fit, so the card asks.
+ */
+export function totalsFit(totals: PageTotal[], spend: { amount: number; currency: string }): boolean {
+  if (!totals.length) return false;
+  const currency = spend.currency.toLowerCase();
+  for (const total of totals) {
+    const written = String(total.currency ?? '').trim().toLowerCase();
+    const means = SYMBOLS[written] ?? [written];
+    const value = Number(total.value);
+    if (!means.includes(currency) || !Number.isFinite(value)) return false;
+    if (Math.round(value * (NO_MINOR_UNITS.includes(currency) ? 1 : 100)) > spend.amount * SPEND_MARGIN) return false;
+  }
+  return true;
+}
+/** The registrable domain of a site key, host or URL (a merchant as an agent wrote it); '' for a name that is none. */
+function registrable(value: string): string {
+  let host = String(value ?? '').trim().toLowerCase();
+  if (/^[a-z]+:\/\//.test(host)) { try { host = new URL(host).hostname; } catch { return ''; } }
+  host = host.replace(/[/:].*$/, '').replace(/\.$/, '');
+  return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) ? siteOf(host) : '';
+}
 
 const refused = (code: string, reason: string, extra: Record<string, unknown> = {}): BrowserAnswer => ({ status: 'refused', code, reason, ...extra });
 const pick = (from: Record<string, unknown>, keys: string[]) => Object.fromEntries(keys.filter((key) => from[key] !== undefined).map((key) => [key, from[key]]));

@@ -4,8 +4,8 @@
 // in a tab group of its own, in an agents' window — and refuses anything
 // outside them: other tabs, sites the person has not allowed, and actions that
 // ask the person first until tavya says they agreed.
-import { siteAccess, siteRule, hostOf, refusedSignIn } from './lib/policy.js';
-import { classifyAction, CONSEQUENCES } from './lib/classify.js';
+import { siteAccess, siteRule, hostOf, refusedSignIn, actionAsks } from './lib/policy.js';
+import { classifyAction, CONSEQUENCES, RULES } from './lib/classify.js';
 import * as cdp from './driver.js';
 import { MAX_SESSION_BYTES, fitSession, fromChromeCookies, sessionInPage, storageOf } from './lib/session.js';
 import { seal } from './lib/seal.js';
@@ -364,8 +364,19 @@ async function outcome(tabId, pageId) {
 /** Is `verdict` (a consequential action) the one tavya says the person approved? */
 const approves = (approved, verdict, site) => approved && approved.kind === verdict.kind && approved.label === verdict.label && approved.site === site;
 
-function needsApproval(verdict, site, extra = {}) {
-  return refuse(`Asks the person first: this ${CONSEQUENCES[verdict.kind]} (${verdict.why}).`, { code: 'needs_approval', kind: verdict.kind, label: verdict.label, site, ...extra });
+/** Does `verdict` ask the person first here (policy.js `actionAsks`, the same rule tavya applies), and has it not been approved? */
+async function unapproved(verdict, site, approved) {
+  if (!verdict || approves(approved, verdict, site)) return false;
+  const { policy } = await local('policy');
+  return actionAsks(await sensitiveSites(), policy, verdict, site);
+}
+
+/** `rules`: these rules judged it (tavya re-judges an older extension's). A payment says what totals the page shows, for a spend the person approved. */
+async function needsApproval(verdict, site, extra = {}, tabId) {
+  const totals = verdict.kind === 'purchase' && tabId !== undefined
+    ? await cdp.evaluate(tabId, `(${cdp.PAGE_TOTAL.toString()})()`).catch(() => undefined) : undefined;
+  return refuse(`Asks the person first: this ${CONSEQUENCES[verdict.kind]} (${verdict.why}).`,
+    { code: 'needs_approval', kind: verdict.kind, label: verdict.label, site, rules: RULES, ...(Array.isArray(totals) ? { totals } : {}), ...extra });
 }
 
 async function node(tabId, uid) {
@@ -476,7 +487,7 @@ async function act(name, args, task, approved, logged) {
       const described = await cdp.callOn(tabId, target, cdp.DESCRIBE);
       const verdict = classifyAction('click', described, args.consequence);
       if (verdict && verdict.kind === 'upload') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
-      if (verdict && !approves(approved, verdict, site)) throw needsApproval(verdict, site);
+      if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
       await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
       const result = await outcome(tabId, pageId);
       await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
@@ -493,7 +504,7 @@ async function act(name, args, task, approved, logged) {
         // Ticking a box is a click on it.
         const verdict = classifyAction('fill', described, undefined)
           ?? (/^(checkbox|radio)$/.test(described.inputType ?? '') || /checkbox|switch|radio/.test(described.role ?? '') ? classifyAction('click', described, undefined) : undefined);
-        if (verdict && !approves(approved, verdict, site)) throw needsApproval(verdict, site);
+        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
         targets.push([target, element.value ?? '']);
       }
       for (const [target, value] of targets) await cdp.fill(tabId, target, value);
@@ -509,7 +520,7 @@ async function act(name, args, task, approved, logged) {
         const active = await cdp.activeNode(tabId);
         const described = active ? await cdp.callOn(tabId, active, cdp.DESCRIBE) : { tag: 'body' };
         const verdict = classifyAction('key', { ...described, key, modifiers }, args.consequence);
-        if (verdict && !approves(approved, verdict, site)) throw needsApproval(verdict, site, args.text ? { typed: true } : {});
+        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, args.text ? { typed: true } : {}, tabId);
         await cdp.press(tabId, args.key);
         const result = await outcome(tabId, pageId);
         await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
@@ -556,8 +567,7 @@ async function act(name, args, task, approved, logged) {
       const name = String(args.name ?? 'file').slice(0, 200);
       if (String(args.data ?? '').length * 0.75 > UPLOAD_MAX_BYTES) throw refuse('Files up to 10 MB can be uploaded.', { code: 'bad_request' });
       const verdict = { kind: 'upload', label: name, why: 'a file from the agent' };
-      const { policy } = await local('policy');
-      if (!siteRule(policy, site).uploads && !approves(approved, verdict, site)) throw needsApproval(verdict, site);
+      if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
       await cdp.upload(tabId, target, name, String(args.type ?? ''), String(args.data ?? ''));
       await logged(site, approved ? 'done (approved)' : 'done', 'upload');
       return { ...(await pageInfo(tabId, pageId)), uploaded: name };
