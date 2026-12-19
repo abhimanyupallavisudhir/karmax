@@ -280,7 +280,7 @@ it('shoots the store screenshots', async () => {
   page = await context.newPage();
   await page.setViewportSize(SIZE);
   await page.goto(`${url}/profile`);
-  const log = page.locator('details.browser-log');
+  const log = page.locator('[data-personal="browser"] details.browser-log');
   await log.waitFor();
   await log.locator('summary').click();
   // Only the Browser section (the browser, who may use it, the sites and the log open), enlarged to fill the picture:
@@ -302,7 +302,7 @@ it('shoots the store screenshots', async () => {
   const pad = 12;
   // The section narrowed until, padded, it has the picture's shape, so it fills the frame top to bottom (no empty bands).
   const narrowed = await section.evaluate((element: any, { pad, ratio }: { pad: number; ratio: number }) => {
-    for (let width = element.getBoundingClientRect().width; width > 560; width -= 4) {
+    for (let width = element.getBoundingClientRect().width; width > 420; width -= 4) {
       element.style.width = `${width}px`;
       const box = element.getBoundingClientRect();
       if ((box.width + 2 * pad) / (box.height + 2 * pad) <= ratio) return true;

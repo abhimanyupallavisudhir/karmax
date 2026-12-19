@@ -41471,7 +41471,7 @@ function profileAutonomyPane() {
       <div class="setting-rows autonomy-body">Loading…</div>
       <div class="setting-rows personal-avatars" data-personal="avatars" aria-label="Authorizer">Loading…</div>
       <div class="section-sub">As a task’s Authorizer ${conceptTip('task-authorizer')}</div>
-      <div class="setting-rows personal-auto-approve">Loading…</div>
+      <div class="setting-rows personal-auto-approve" data-personal="auto-approve">Loading…</div>
     </div>`;
 }
 async function hydrateProfileAutonomy() {
@@ -41640,7 +41640,7 @@ async function hydratePersonalItems() {
 }
 
 async function hydratePersonalAvatars() {
-  const box = $('#profile-personal .personal-avatars');
+  const box = $('#profile-autonomy .personal-avatars');
   if (!box) return;
   let organizations;
   try { ({ organizations = [] } = await api('/api/user/personal-avatars') ?? {}); }
@@ -41667,7 +41667,7 @@ async function hydratePersonalAvatars() {
 // organization that disallows it. What it approved is listed, each with Revoke.
 const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you — including GitHub access to repositories you’re an admin of on GitHub. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
 async function hydrateAutoApprove() {
-  const box = $('#profile-personal .personal-auto-approve');
+  const box = $('#profile-autonomy .personal-auto-approve');
   if (!box) return;
   let organizations;
   try { ({ organizations = [] } = await api('/api/user/auto-approve') ?? {}); }
