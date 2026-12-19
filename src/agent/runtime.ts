@@ -322,12 +322,16 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       if (input.role !== 'do') throw new Error(input.role === 'agent'
         ? 'open_pr without a branch finishes the whole task, which its main agent ("Agent") decides: say in your reply that your part is ready (it goes to whoever called you). To have a branch of your own reviewed and landed now, call open_pr with that branch.'
         : `open_pr finishes the task's work, which its main agent ("Agent") decides; as ${input.role === 'confirm' ? 'its Reviewer, decide with confirm_decision' : input.role === 'responder' ? 'its Responder, give your answer in your reply' : 'this step, finish your turn'}.`);
+      // The turn's last ending stands: a pause asked before this (one a
+      // message then answered mid-turn, say) no longer holds the proposal.
+      const replacedWait = wait;
+      wait = undefined;
       openPrRequested = true;
       completed = true;
       // It rides on the review info, which the workflow keeps across turns
       // and runs: the newest description stands until another replaces it.
       if (description) reviewInfo = { ...reviewInfo, pullRequestDescription: description };
-      return journal();
+      return journal().then(() => (replacedWait ? { replacedWait } : {}));
     },
     // Optional, structured task-finish annotation. Provider completion is established
     // independently by the adapter's verified terminal event; this tool may add a summary
@@ -400,8 +404,11 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       // step (a legacy Merge/Resolve turn, a pre-1.27 Reviewer or Responder)
       // has nothing that would resume it.
       if (!resumable) throw new Error('nothing resumes this turn after a pause: it is a one-shot step of an older run. Finish the turn instead (a job you started keeps running; its log stays in .karmax-injection/jobs/<id>/).');
+      // The turn's last ending stands: an open_pr called before this is withdrawn.
+      const replacedOpenPr = openPrRequested;
       wait = next;
-      return journal();
+      openPrRequested = false;
+      return journal().then(() => (replacedOpenPr ? { replacedOpenPr } : {}));
     },
     jobStarted(id) {
       if (!jobsStarted.includes(id)) jobsStarted.push(id);

@@ -26,9 +26,12 @@ data versions at their paths, secret files, and the project's install commands.
 | `tavya projects` / `tavya open` | List your projects; open this one in the browser |
 | `tavya api GET /api/projects` | Any API call |
 
-`tavya login` signs in through your browser (it works over SSH too). Scripts and
-CI use `TAVYA_TOKEN` (`tavya token create`); inside a task world tavya is
-already signed in. Every command takes `--json`.
+`tavya login` signs in through your browser (it works over SSH too). Each
+sign-in adds an account: `tavya accounts` lists them, `tavya use <account>`
+switches, `--account <account>` picks one for a single command, and a task or URL
+only another of your accounts can see is opened as that one. Scripts and CI use
+`TAVYA_TOKEN` (`tavya token create`); inside a task world tavya is already
+signed in. Every command takes `--json`.
 
 Data moves with [restic](https://restic.net), downloaded once and checked against
 a pinned digest; it goes between your machine and storage directly.

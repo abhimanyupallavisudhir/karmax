@@ -56,6 +56,36 @@ describe('control-plane image contents', () => {
   });
 });
 
+describe('what the server imports is in its image', () => {
+  // The image copies only some folders (deploy/Dockerfile's COPY lines). A server module importing a file outside them
+  // starts in tests and CI but not in the image: src/cli/refs.ts, shared with the server, once imported the CLI's
+  // network code, which imports cli/package.json, and the rehearsed update failed with ERR_MODULE_NOT_FOUND.
+  it('every module the gateway reaches by a relative import is under a folder the image copies', () => {
+    const dockerfile = read('deploy/Dockerfile');
+    const final = dockerfile.slice(dockerfile.lastIndexOf('\nFROM '));
+    const copied = [...final.matchAll(/^COPY (?!--from)(?:--\S+ )*(.+) \S+$/gm)].flatMap((match) => match[1]!.split(/\s+/));
+    const inImage = (file: string) => copied.some((source) => file === source || file.startsWith(`${source.replace(/\/$/, '')}/`));
+    const seen = new Set<string>();
+    const outside: string[] = [];
+    const visit = (file: string, from: string) => {
+      if (seen.has(file)) return;
+      seen.add(file);
+      if (!inImage(file)) { outside.push(`${file} (imported by ${from})`); return; }
+      if (!/\.(?:ts|mts|js|mjs)$/.test(file)) return;
+      const text = read(file);
+      for (const match of text.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.{1,2}\/[^'"]+)['"]/g)) {
+        const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), match[1]!));
+        const resolved = [target, target.replace(/\.js$/, '.ts'), target.replace(/\.mjs$/, '.mts'), `${target}.ts`, `${target}/index.ts`]
+          .find((candidate) => fs.existsSync(path.join(repoRoot, candidate)) && fs.statSync(path.join(repoRoot, candidate)).isFile());
+        if (resolved) visit(resolved, file);
+      }
+    };
+    visit('src/main.ts', 'the image\'s entry');
+    expect(seen.size).toBeGreaterThan(200);
+    expect(outside).toEqual([]);
+  });
+});
+
 describe('base images (CI-27)', () => {
   const dockerfiles = tracked('*Dockerfile', '**/*.Dockerfile').filter((file) => fs.existsSync(path.join(repoRoot, file)));
 

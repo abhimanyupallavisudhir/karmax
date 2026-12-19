@@ -11,13 +11,13 @@
  *   acme/site#12           …of that organization
  *   https://…/acme/site/tasks/12[?attempt=2]   a console link, as copied
  *
- * The parser is the `tavya` CLI's (src/cli/refs.ts), so the CLI, links and
+ * The parser is the `tavya` CLI's (src/cli/ref-syntax.ts), so the CLI, links and
  * agents' tools all accept the same forms. A project named here is looked
  * up only in organizations the caller belongs to, so a refusal never tells a
  * stranger which projects exist; whether the caller may then read or act on
  * the task is the tool's own check, exactly as for an id.
  */
-import { parseRef, slug } from '../cli/refs.js';
+import { parseRef, slug } from '../cli/ref-syntax.js';
 import type { Organization, Project, TaskRecord } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { NotFoundError, ValidationError } from './errors.js';

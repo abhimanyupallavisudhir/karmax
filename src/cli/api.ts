@@ -1,5 +1,5 @@
 import process from 'node:process';
-import { Credentials, DEFAULT_SERVER, normalizeServer, type StoredCredential } from './config.js';
+import { accountName, Credentials, fold, matchAccounts, DEFAULT_SERVER, normalizeServer, type Account, type StoredCredential } from './config.js';
 import { CliError, EXIT } from './util.js';
 import { CLI_USER_AGENT } from '../domain/cli-version.js';
 import { updateCommand } from './update.js';
@@ -28,22 +28,78 @@ export function resolveServer(flag?: string, credentials = new Credentials()): s
   return normalizeServer(value);
 }
 
+/** How a command tells its person which account it acts as (`as Niṣāda`), once. */
+export type Announce = (account: Account, why?: string) => void;
+
+/**
+ * The API as one account (wiki features/cli-multi-account). A token from the
+ * environment (`TAVYA_TOKEN`, `KARMAX_TOKEN`) is that token's account and
+ * nothing else. Otherwise the account is the one asked for, else the server's
+ * active one; `switchTo` may change it only before anything was written (the
+ * account a reference resolves to is chosen with reads alone).
+ */
 export class Api {
   private credential: StoredCredential | undefined;
   private readonly fromEnvironment: boolean;
   private renewing: Promise<void> | undefined;
+  private accountId: string | undefined;
+  /** A request that may have changed something was sent: the account is fixed from then on. */
+  private wrote = false;
+  private announced = false;
 
-  constructor(readonly server: string, private credentials = new Credentials(), token = process.env.TAVYA_TOKEN ?? process.env.KARMAX_TOKEN) {
+  constructor(readonly server: string, private credentials = new Credentials(), token = process.env.TAVYA_TOKEN ?? process.env.KARMAX_TOKEN,
+    account?: string, private options: { pinned?: boolean; announce?: Announce } = {}) {
     this.fromEnvironment = Boolean(token);
-    this.credential = token ? { accessToken: token } : credentials.get(server);
+    this.accountId = token ? undefined : account ?? credentials.active(server)?.id;
+    this.credential = token ? { accessToken: token } : this.accountId ? credentials.get(server, this.accountId) : undefined;
   }
 
   get signedIn(): boolean { return Boolean(this.credential); }
 
+  /** The stored account this acts as (none for a token from the environment). */
+  get account(): Account | undefined { return this.accountId ? this.credentials.account(this.server, this.accountId) : undefined; }
+
+  /** Whether the account may still be chosen by what a reference resolves to: not named by the person, nor a token's. */
+  get switchable(): boolean { return !this.fromEnvironment && !this.options.pinned && !this.wrote; }
+
+  get store(): Credentials { return this.credentials; }
+
+  /** The same client as another of the server's accounts (reads only, to see who can see something). */
+  as(account: string): Api { return new Api(this.server, this.credentials, '', account, { pinned: true }); }
+
+  /** Act as another account from now on. Only before anything was written. */
+  switchTo(account: string, why?: string): void {
+    if (this.fromEnvironment || this.wrote) throw new CliError('internal: an account changes only before anything is written', EXIT.failed);
+    if (account === this.accountId) return;
+    this.accountId = account;
+    this.credential = this.credentials.get(this.server, account);
+    this.renewing = undefined;
+    const chosen = this.account;
+    if (chosen) { this.announced = true; this.options.announce?.(chosen, why); }
+  }
+
+  /** "as Abhimanyu on tavya.io" (with the email when two accounts share a name). */
+  who(): string {
+    const account = this.account;
+    if (!account) return this.server;
+    return `as ${accountName(account, this.credentials.accounts(this.server))} on ${this.server}`;
+  }
+
+  private notSignedIn(): CliError {
+    const account = this.accountId ? this.credentials.account(this.server, this.accountId) : undefined;
+    if (account?.signedOut)
+      return new CliError(`${accountName(account, this.credentials.accounts(this.server))}’s sign-in to ${this.server} ended (${account.signedOut.reason.replace(/[.;]+$/, '')}); `
+        + `run \`tavya login --account ${selectorFor(account, this.credentials.accounts(this.server))}\``, EXIT.auth);
+    const others = this.credentials.signedIn(this.server);
+    if (!this.accountId && others.length > 1)
+      return new CliError(`no account is active on ${this.server}; choose one: ${others.map((a) => `\`tavya use ${selectorFor(a, others)}\``).join(', ')}`, EXIT.auth);
+    return new CliError(`not signed in to ${this.server}; run \`tavya login\``, EXIT.auth);
+  }
+
   /** The bearer for a request, renewed first when it is about to expire. */
   async token(): Promise<string> {
     const credential = this.credential;
-    if (!credential) throw new CliError(`not signed in to ${this.server}; run \`tavya login\``, EXIT.auth);
+    if (!credential) throw this.notSignedIn();
     if (expiring(credential)) await this.renew(credential);
     return this.credential!.accessToken;
   }
@@ -55,24 +111,34 @@ export class Api {
    */
   async renewToken(): Promise<string> {
     const credential = this.credential;
-    if (!credential) throw new CliError(`not signed in to ${this.server}; run \`tavya login\``, EXIT.auth);
+    if (!credential) throw this.notSignedIn();
     if (credential.refreshToken) await this.renew(credential);
     return this.credential!.accessToken;
+  }
+
+  /** The account's stored sign-in changed (signed in again, another process renewed it): use that one. */
+  reload(): void {
+    if (this.fromEnvironment || !this.accountId) return;
+    this.credential = this.credentials.get(this.server, this.accountId);
   }
 
   /**
    * Replace `stale` with a fresh access token. Each refresh token works once
    * and the server revokes the sign-in when one is presented twice, so a
-   * process renews at most once at a time, and processes take turns: whoever
-   * comes second picks up the token the first one saved.
+   * process renews at most once at a time, and processes (commands, the relay)
+   * take turns on the account's lock: whoever comes second re-reads the store
+   * and picks up the token the first one saved.
    */
   private renew(stale: StoredCredential): Promise<void> {
     if (this.credential !== stale) return Promise.resolve();
-    this.renewing ??= this.credentials.exclusive(this.server, async () => {
-      const saved = this.credentials.get(this.server);
-      if (saved?.refreshToken && saved.refreshToken !== stale.refreshToken) {
+    const id = this.accountId;
+    if (this.fromEnvironment || !id) return this.refresh(stale);
+    this.renewing ??= this.credentials.exclusive(this.server, id, async () => {
+      const saved = this.credentials.get(this.server, id);
+      if (!saved) throw this.notSignedIn();
+      if (saved.refreshToken !== stale.refreshToken || saved.accessToken !== stale.accessToken) {
         this.credential = saved;
-        if (!expiring(saved)) return;
+        if (!expiring(saved) && saved.accessToken !== stale.accessToken) return;
       }
       await this.refresh(this.credential!);
     }).finally(() => { this.renewing = undefined; });
@@ -80,7 +146,8 @@ export class Api {
   }
 
   private async refresh(credential: StoredCredential): Promise<void> {
-    if (!credential.refreshToken) throw new CliError(`your sign-in to ${this.server} expired; run \`tavya login\``, EXIT.auth);
+    const named = this.account ? `${accountName(this.account, this.credentials.accounts(this.server))}’s sign-in to ${this.server}` : `your sign-in to ${this.server}`;
+    if (!credential.refreshToken) throw new CliError(`${named} expired; run \`tavya login\``, EXIT.auth);
     const clientId = credential.clientId ?? CLI_CLIENT_ID;
     let response: Response;
     try {
@@ -88,20 +155,23 @@ export class Api {
         headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', 'user-agent': USER_AGENT },
         body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: credential.refreshToken, client_id: clientId }) });
     } catch (error) {
-      throw new CliError(`cannot reach ${this.server} to renew your sign-in: ${(error as Error & { cause?: Error }).cause?.message ?? (error as Error).message}`);
+      throw new CliError(`cannot reach ${this.server} to renew ${named}: ${(error as Error & { cause?: Error }).cause?.message ?? (error as Error).message}`);
     }
     const body = await response.json().catch(() => ({})) as Record<string, unknown>;
     if (response.ok && typeof body.access_token === 'string') {
       this.credential = tokenCredential(body, clientId);
-      if (!this.fromEnvironment) this.credentials.save(this.server, this.credential);
+      if (!this.fromEnvironment && this.accountId) await this.credentials.renewed(this.server, this.accountId, this.credential);
       return;
     }
     // Only the server saying no ends the sign-in; an outage or a rate limit keeps it for the next try.
     if (response.status !== 400 && response.status !== 401)
-      throw new CliError(`could not renew your sign-in to ${this.server}: ${statusWords(response.status, response.headers)}`);
-    if (!this.fromEnvironment) this.credentials.remove(this.server);
+      throw new CliError(`could not renew ${named}: ${statusWords(response.status, response.headers)}`);
     const reason = typeof body.error_description === 'string' ? body.error_description : 'it expired';
-    throw new SignedOutError(`signed out of ${this.server}: ${reason}; run \`tavya login\``, reason);
+    // Only this account is signed out: the others keep working.
+    const account = this.account;
+    if (!this.fromEnvironment && this.accountId) await this.credentials.signOut(this.server, this.accountId, reason);
+    const again = account ? `tavya login --account ${selectorFor(account, this.credentials.accounts(this.server))}` : 'tavya login';
+    throw new SignedOutError(`${account ? `${accountName(account, this.credentials.accounts(this.server))} was signed out of` : 'signed out of'} ${this.server}: ${reason}; run \`${again}\``, reason);
   }
 
   async request<T = any>(method: string, path: string, body?: unknown, options: { raw?: boolean; retried?: boolean } = {}): Promise<T> {
@@ -111,14 +181,30 @@ export class Api {
       return this.request(method, path, body, { ...options, retried: true });
     }
     if (options.raw) {
-      if (!response.ok) throw await httpError(response);
+      if (!response.ok) throw this.named(await httpError(response));
       return response as T;
     }
     const text = await response.text();
     let parsed: unknown = undefined;
     try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
-    if (!response.ok) throw errorFrom(response.status, parsed, response.headers);
+    if (!response.ok) throw this.named(errorFrom(response.status, parsed, response.headers));
     return parsed as T;
+  }
+
+  /**
+   * A refusal says which account was refused when several are signed in here,
+   * and how to act as another: it is never tried again as another account by
+   * itself (an account sees the thing but may not do this; another might, and
+   * that is the person's call).
+   */
+  private named(error: HttpError): HttpError {
+    const account = this.account;
+    if (error.status !== 403 || !account) return error;
+    const all = this.credentials.accounts(this.server);
+    const others = all.filter((other) => other.id !== account.id && !other.signedOut);
+    if (!others.length) return error;
+    return new HttpError(error.status, `${error.message.replace(/[.;]+$/, '')} (as ${accountName(account, all)}; another account: ${others
+      .map((other) => `--account ${selectorFor(other, all)}`).join(' or ')})`, error.body);
   }
 
   async fetch(method: string, path: string, body?: unknown): Promise<Response> {
@@ -128,6 +214,12 @@ export class Api {
   /** The response, and the sign-in it was sent with (a 401 renews that one, unless another request already did). */
   private async send(method: string, path: string, body?: unknown): Promise<{ response: Response; credential: StoredCredential | undefined }> {
     const token = await this.token();
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase())) {
+      this.wrote = true;
+      // A write says once which account it is made as, when the server has several.
+      const account = this.account;
+      if (account && !this.announced) { this.announced = true; this.options.announce?.(account); }
+    }
     const credential = this.credential;
     const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json', 'user-agent': USER_AGENT };
     if (body !== undefined) headers['content-type'] = 'application/json';
@@ -195,4 +287,15 @@ function errorFrom(status: number, body: unknown, headers = new Headers()): Http
   const message = statusWords(status, headers, said);
   return new HttpError(status, status === 401 ? `${message}; run \`tavya login\``
     : status === 426 ? `${message}\nUpdate: ${updateCommand()}` : message, record);
+}
+
+/** A word that names this account alone among others (for `tavya use …`, `--account …`): its name's first word (without accents), else its email, else its id. */
+export function selectorFor(account: { id: string; name?: string; email?: string }, among: Array<{ id: string; name?: string; email?: string }>): string {
+  const first = fold((account.name ?? '').trim().split(/\s+/)[0] ?? '');
+  for (const word of [first, account.email, account.id]) {
+    if (!word) continue;
+    const matches = matchAccounts(among.some((other) => other.id === account.id) ? among : [...among, account], word);
+    if (matches.length === 1 && matches[0]!.id === account.id) return /^[\w.@+-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`;
+  }
+  return account.id;
 }

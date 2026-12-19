@@ -253,6 +253,7 @@ export async function clone(api: Api, ref: string, directory: string | undefined
   project.finish(describeManifest(manifest));
   fs.mkdirSync(root, { recursive: true });
   const workspace = Workspace.create(root, api.server, manifest);
+  if (api.account) workspace.account = api.account.id;
   if (options.gitViaTavya) workspace.gitViaTavya = true;
   await syncRepositories(workspace, out, false);
   const report = await syncData(api, workspace, out, { resources: options.resources, secrets: options.secrets, force: false });

@@ -86,3 +86,39 @@ it('types a code by hand, explains a wrong one, and lists the sign-in under Prof
     expect(console.errors).toEqual([]);
   } finally { await console.context.close(); }
 });
+
+// Several accounts (wiki features/cli-multi-account): the page says who approves, offers another
+// account, and a code started for another account (`tavya login --account x`) cannot be approved here.
+it('says who approves, refuses a code meant for another account, and switches accounts on the page', async () => {
+  const other = await f.g.owner({ name: 'Bea', email: 'bea@example.test', password: f.password, organization: 'Studio' });
+  const start = await f.form('/oauth/device', { client_id: 'tavya-cli', name: 'shared-laptop', login_hint: other.user.id });
+  const console = await openConsole(browser, { ip: '192.0.2.73' });
+  const { page } = console;
+  try {
+    await signIn(console.context, f.g.url, f.user.email, f.password);
+    await console.step('as Ada: the code is for another account', async () => {
+      await page.goto(start.body.verification_uri_complete);
+      await page.locator('.grant-as').waitFor();
+      expect(await page.locator('.grant-as').innerText()).toBe('As Ada · ada@example.test · Use another account');
+      await expect.poll(() => page.locator('#grant-msg').innerText()).toBe('This sign-in is for another account. Use another account to approve it.');
+      expect(await page.locator('#device-approve').isHidden()).toBe(true);
+      // Whose account it is meant for is never shown.
+      expect(await page.locator('body').innerText()).not.toContain('Bea');
+    });
+    await console.step('Use another account: signed out, back on the same code', async () => {
+      await page.locator('#device-other').click();
+      await page.locator('#email').waitFor();
+      await page.locator('#email').fill('bea@example.test');
+      await page.locator('#pw').fill(f.password);
+      await page.locator('#login-btn').click();
+      await page.locator('#device-approve').waitFor();
+      expect(await page.locator('.grant-as').innerText()).toBe('As Bea · bea@example.test · Use another account');
+      await page.locator('#device-approve').click();
+      await page.getByRole('heading', { name: 'Signed in' }).waitFor();
+    });
+    const token = await f.form('/oauth/token', { grant_type: DEVICE, device_code: start.body.device_code, client_id: 'tavya-cli' });
+    expect(token.status).toBe(200);
+    expect((await f.call('GET', '/api/user/me', { bearer: token.body.access_token })).body.id).toBe(other.user.id);
+    expect(console.errors).toEqual([]);
+  } finally { await console.context.close(); }
+});

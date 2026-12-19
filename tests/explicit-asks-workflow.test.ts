@@ -102,4 +102,19 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     await run.handle.signal('cancel');
     expect((await run.handle.result()).stage).toBe('cancelled');
   });
+  // tavya-error bc2171db88797086 (2026-12-18): an agent paused 24 h for an
+  // answer that then reached it mid-turn; it worked on and called open_pr
+  // ("pull request requested"), yet the task slept the 24 h on the earlier
+  // pause and no pull request opened. The last ending the turn chose stands.
+  it('open_pr after a pause in the same turn goes to Review at once, not after the pause', async () => {
+    const run = await start('pause-then-pr', '@run echo multi > accounts.txt && git add accounts.txt && git commit -qm "Accounts"\n@pause 1440\n@openpr Accounts', { layers: [] });
+    try {
+      await expect.poll(async () => {
+        const current = await view(run.handle);
+        return current.waitingFor?.kind === 'timer' ? 'slept on the pause' : current.stage;
+      }, { timeout: 30_000 }).toBe('done');
+    } finally { await run.stop(); }
+    expect((await git(run.repo, ['show', 'main:accounts.txt'])).stdout).toContain('multi');
+    expect(run.seen.some((current) => current.waitingFor?.kind === 'timer')).toBe(false);
+  }, 60_000);
 });
