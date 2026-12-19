@@ -242,6 +242,24 @@ export async function enqueueDerivations(db: SqlDatabase, organizationId: string
   return added;
 }
 
+/**
+ * Each deriver's room for more of the organization's backfill: `max` less
+ * what it has queued at backfill priority, counted only up to `max` (one
+ * index range each, LIMIT max), so a deriver's backlog of any size costs no
+ * more to look at than a full queue.
+ */
+export async function backfillRoom(db: SqlDatabase, organizationId: string, derivers: readonly string[], max: number): Promise<Map<string, number>> {
+  const room = new Map<string, number>();
+  if (!derivers.length) return room;
+  const one = `SELECT CAST(? AS TEXT) AS deriver, COUNT(*) AS n FROM (SELECT 1 AS one FROM derive_jobs WHERE organizationId = ? AND deriver = ? AND state = 'queued' AND priority = ?
+    LIMIT ?) counted`;
+  const rows = await db.prepare(derivers.map(() => one).join(' UNION ALL '))
+    .all(...derivers.flatMap((deriver) => [deriver, organizationId, deriver, DERIVE_PRIORITY.backfill, max])) as Row[];
+  for (const deriver of derivers) room.set(deriver, max);
+  for (const row of rows) room.set(String(row.deriver), Math.max(0, max - Number(row.n)));
+  return room;
+}
+
 /** The organization's queued count moves by `delta` (a row while it has any). */
 async function countQueued(db: SqlDatabase, organizationId: string, delta: number, now: number): Promise<void> {
   await db.prepare(`INSERT INTO derive_queues (organizationId, queued, servedAt) VALUES (?, ?, 0)
