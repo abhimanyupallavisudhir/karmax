@@ -170,8 +170,10 @@ export class WorkerProcessManager {
         });
       });
       child.once('error', () => this.terminate(new Error('worker process could not start')));
+      // A drained child exits by itself, closing its channel first: its exit
+      // (above) says whether that was clean.
       child.once('disconnect', () => {
-        if (!this.stopRequested) this.terminate(new Error('worker control channel disconnected'));
+        if (!(this.stopRequested || this.drainRequested)) this.terminate(new Error('worker control channel disconnected'));
       });
       child.on('message', (value: unknown) => {
         if (!value || typeof value !== 'object') return;
