@@ -22961,7 +22961,7 @@ function adoptStatusAnswer(v, list) {
   const view = S.view?.taskId === v.taskId ? S.view : null;
   if (!view || !Array.isArray(list?.items)) return;
   const adopted = withStatusPending({ taskId: v.taskId, todos: { ...list, items: list.items.map((item) => ({ ...item })) } });
-  view.todos = { ...(view.todos || {}), items: adopted.todos.items, ...(list.unseen != null ? { unseen: adopted.todos.unseen } : {}),
+  view.todos = { ...view.todos, items: adopted.todos.items, ...(list.unseen != null ? { unseen: adopted.todos.unseen } : {}),
     ...(list.now ? { now: list.now } : {}) };
   repaintStatus();
 }
