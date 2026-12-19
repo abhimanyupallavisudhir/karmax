@@ -317,6 +317,24 @@ index 760 B a file (650 B); a one-file version +1.8 ms (+0.4 ms), a 1,000-file v
 resumed half way by a new indexer from its cursor, then 8,000 changed files caught up from the tree diff in 9.8 s
 (7.7 s). Wiki `features/project-files` § Search.
 
+## Extraction feed: room check and held feeds (files-feed-room-*)
+
+`benchmarks/files-feed-room.ts` (task #1600): the queue as tavya.io had it on 2026-12-19 (four organizations, 42,896 queued
+backfill jobs, OCR 326–18,718 each; 75 project feeds in three of them), on PostgreSQL 15 and SQLite, E2B 8 vCPU.
+[PostgreSQL](files-feed-room-pg-2026-12-19.json) · [SQLite](files-feed-room-sqlite-2026-12-19.json):
+
+| the room check, organization with ocr 18,718 / pdf 3,389 / office 1,485 / text 34 queued (p50 / p95, 2,000 runs) | PostgreSQL | SQLite |
+|---|---|---|
+| before: one `COUNT(*) … GROUP BY deriver` over every queued backfill job | 7.094 / 8.572 ms | 2.056 / 2.364 ms |
+| after: `backfillRoom`, each extractor counted up to 1,000 | 1.089 / 1.308 ms | 0.323 / 0.41 ms |
+| after, OCR held (not counted) | 0.827 / 0.998 ms | 0.22 / 0.319 ms |
+
+- **Held feeds, a minute, steady state** (the indexer run every 2 s, the old retry's pace: an upper bound): 0 feed writes,
+  3 room counts (one per organization per 60 s), 0 project reads, 60 pages of `file_text_feeds` read (≤ 50 rows each). Before:
+  ~600 feed writes and ~600 GROUP BY counts (20 held feeds rewritten and recounted every 2 s).
+- After the first minute every feed was held by OCR alone or, in the organization whose PDF and Office queues were over
+  1,000 too, by those three; plain text went on in all 75.
+
 ## Search inside PDFs, Office files and scans (files-search-extract-*)
 
 `benchmarks/files-search-extract.ts` (task #1450, C5b: text extractors on the derivation queue): files already in a real
