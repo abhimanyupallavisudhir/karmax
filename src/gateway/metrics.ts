@@ -12,6 +12,21 @@ export type MemorySource = () => { heap?: WorkerHeap; separate: boolean };
 const STALE_MS = 60_000;
 
 const BOUNDS = [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 10];
+/** A console build id, as the server stamps it (static-assets.ts consoleBuild). */
+const CONSOLE_BUILD_ID = /^[0-9a-f]{16}$/;
+/** Distinct builds remembered at once: a deploy adds one; anything else is unknown. */
+const CONSOLE_BUILDS_KEPT = 32;
+
+/** Whether a console tab runs the build this server serves (#1623). */
+export type ConsoleBuildState = 'current' | 'outdated' | 'unknown';
+/** A tab's build, from its `x-tavya-build` header or its socket's `build=`: valid or nothing. */
+export function consoleBuildOf(value: unknown): string | undefined {
+  const build = Array.isArray(value) ? value[0] : value;
+  return typeof build === 'string' && CONSOLE_BUILD_ID.test(build) ? build : undefined;
+}
+export function consoleBuildState(build: string | undefined, current: string | undefined): ConsoleBuildState {
+  return !build || !current ? 'unknown' : build === current ? 'current' : 'outdated';
+}
 type Sample = { count: number; sum: number; errors: number; buckets: number[] };
 
 /** Fixed-cardinality, content-free operational measurements. Route IDs, query
@@ -20,7 +35,44 @@ export class GatewayMetrics {
   private readonly delay = monitorEventLoopDelay({ resolution: 20 });
   private readonly requests = new Map<string, Sample>();
   private active = 0;
-  constructor(private readonly memory: MemorySource = () => ({ separate: false })) { this.delay.enable(); }
+  /** Console requests and open console sockets, by the build their tab runs; judged against the current build when read. */
+  private readonly consoleRequests = new Map<string, number>();
+  private readonly consoleTabs = new Map<string, number>();
+  constructor(private readonly memory: MemorySource = () => ({ separate: false }),
+    private readonly currentConsoleBuild: () => string | undefined = () => undefined) { this.delay.enable(); }
+
+  /** A request from a console tab running `build` (its `x-tavya-build` header). */
+  consoleRequest(build: string | undefined): void {
+    const key = build && (this.consoleRequests.has(build) || this.consoleRequests.size < CONSOLE_BUILDS_KEPT) ? build : '';
+    this.consoleRequests.set(key, (this.consoleRequests.get(key) ?? 0) + 1);
+  }
+
+  /** A console tab's event socket opened; the returned function is called once as it closes. */
+  consoleTab(build: string | undefined): () => void {
+    const key = build && (this.consoleTabs.has(build) || this.consoleTabs.size < CONSOLE_BUILDS_KEPT) ? build : '';
+    this.consoleTabs.set(key, (this.consoleTabs.get(key) ?? 0) + 1);
+    let closed = false;
+    return () => {
+      if (closed) return;
+      closed = true;
+      const left = (this.consoleTabs.get(key) ?? 1) - 1;
+      if (left > 0) this.consoleTabs.set(key, left); else this.consoleTabs.delete(key);
+    };
+  }
+
+  /** Open console tabs and their requests: current, outdated (a build this server no longer serves) or unknown. */
+  private consoleLines(): string[] {
+    const current = this.currentConsoleBuild();
+    const tally = (counts: Map<string, number>) => {
+      const by: Record<ConsoleBuildState, number> = { current: 0, outdated: 0, unknown: 0 };
+      for (const [build, count] of counts) by[consoleBuildState(build || undefined, current)] += count;
+      return Object.entries(by);
+    };
+    return [
+      '# TYPE karmax_console_tabs gauge', ...tally(this.consoleTabs).map(([state, n]) => `karmax_console_tabs{build="${state}"} ${n}`),
+      '# TYPE karmax_console_requests_total counter', ...tally(this.consoleRequests).map(([state, n]) => `karmax_console_requests_total{build="${state}"} ${n}`),
+    ];
+  }
   close(): void { this.delay.disable(); }
 
   begin(url: string): (status: number) => void {
@@ -53,6 +105,7 @@ export class GatewayMetrics {
     const lines = [
       '# TYPE karmax_http_inflight gauge', `karmax_http_inflight ${this.active}`,
       ...this.memoryLines(),
+      ...this.consoleLines(),
       '# TYPE karmax_event_loop_delay_seconds gauge',
       `karmax_event_loop_delay_seconds{quantile="0.95"} ${seconds(this.delay.percentile(95))}`,
       `karmax_event_loop_delay_seconds{quantile="0.99"} ${seconds(this.delay.percentile(99))}`,

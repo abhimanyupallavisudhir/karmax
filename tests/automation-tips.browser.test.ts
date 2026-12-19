@@ -72,7 +72,7 @@ async function renderTask(page: Page, kind: 'review' | 'answer', tip: Tip | null
     S.view = v; S.selected = 'task_1';
     const agent = review
       ? '<div class="msg agent"><div class="role">Agent</div><div class="md"><p>The pricing page is rebuilt with the three plans and the yearly switch. Screenshots are in the review.</p></div></div>'
-      : '<div class="msg agent input-request"><div class="msg-meta"><span class="role">Input requested</span></div><div class="msg-text md"><p>Should <b>Team</b> or <b>Pro</b> be the plan selected by default on the pricing page?</p></div></div>';
+      : '<div class="msg agent"><div class="msg-meta"><span class="role">Agent</span></div><div class="msg-text md"><p>Should <b>Team</b> or <b>Pro</b> be the plan selected by default on the pricing page?</p></div></div>';
     document.getElementById('thread').innerHTML = agent + (review ? conversationReviewInfo(v, true) : '') + autoTipSlotHtml(v);
     document.getElementById('tp-foot').innerHTML = review ? '<button class="btn primary">Confirm</button>' : '<button class="btn primary">Send</button>';
   })()`), { kind, tip });

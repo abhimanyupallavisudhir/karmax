@@ -66,7 +66,7 @@ global.S = {
 };
 
 global.DEFAULT_EXPLANATION_SETTINGS = { model: 'google/gemini-3.6-flash' };
-for (const fn of ['wikiMarkdownCodeRanges', 'wikiRefMatches', 'wikiRefHref', 'withWikiRefLinks', 'safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'setupStep', 'setupEnded', 'setupGroupEntries', 'setupRunState', 'setupRestore', 'setupCause', 'setupOutput', 'setupWhatHtml', 'setupPhaseText', 'setupOwnsError', 'setupGroupHtml', 'setupFixesHtml', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'conversationBookmarks', 'bookmarkNavHtml', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'plainWithFormBlocks', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'stuckProviderStop', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'askClosedHtml', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'formAnswerRef', 'formAnswerRefHtml', 'renderConversationEntry']) eval(extractFn(fn));
+for (const fn of ['wikiMarkdownCodeRanges', 'wikiRefMatches', 'wikiRefHref', 'withWikiRefLinks', 'safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'setupStep', 'setupEnded', 'setupGroupEntries', 'setupRunState', 'setupRestore', 'setupCause', 'setupOutput', 'setupWhatHtml', 'setupPhaseText', 'setupOwnsError', 'setupGroupHtml', 'setupFixesHtml', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'conversationBookmarks', 'bookmarkNavHtml', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'plainWithFormBlocks', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'stuckProviderStop', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'askClosedHtml', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'formAnswerRef', 'formAnswerRefHtml', 'renderConversationEntry']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
@@ -456,28 +456,61 @@ ok(spend.includes('data-idx="0"') && spend.includes('data-idx="3" data-kind="run
 ok(conversationError({ error: 'boom <x>' }).includes('boom &lt;x&gt;') && conversationError({}) === '', 'a recorded failure shows once, escaped, in the conversation');
 
 
-// Input prompts use the same model picker, pending/error UI, and durable annotations.
+// #1592/#1623: the wait is the agent's own message; nothing in the conversation
+// draws it a second time, as "Input requested" or otherwise.
 eval(extractFn('humanWaitDetail'));
 S.taskEvents = [];
 const requestView = { taskId: 'task-1', status: 'waiting', updatedAt: 1710000010000,
   waitingFor: { kind: 'human', detail: 'Choose a deployment target.' },
   actions: [{ name: 'followUp', enabled: true, roles: ['do'] }] };
-const requestTranscript = { role: 'do', messages: [] };
 const requestKey = `input-request:${requestView.updatedAt}`;
-// #1592: the current wait is no "Input requested" card repeating the agent's
-// message: its message (with its form) and its Status item are its places.
-let requestHtml = conversationPane(requestView, requestTranscript);
+const askTranscript = { role: 'do', messages: [
+  { id: 'ask', role: 'agent', text: 'Choose a deployment target.', ts: 1710000009000 },
+  { id: 'next', role: 'user', text: 'Production, please', ts: 1710000040000 },
+] };
+let requestHtml = conversationPane(requestView, { role: 'do', messages: [] });
 ok(!requestHtml.includes('input-request') && !requestHtml.includes('Input requested'), 'no Input requested card for the current wait');
-S.taskEvents = [{ seq: 30, ts: 1710000011000, type: 'conversation.explanation', payload: {
+// An explanation of a wait saved before 2026-12-20 (sourceRequest) stands under
+// the message it explains, and the wait's text is never repeated.
+const waitExplanation = { seq: 30, ts: 1710000011000, type: 'conversation.explanation', payload: {
   role: 'do', sourceKey: requestKey, sourceRequest: { text: requestView.waitingFor.detail, ts: requestView.updatedAt },
   text: 'Pick where the update should go.', model: 'google/gemini-3.6-flash',
-} }];
-requestHtml = conversationPane(requestView, requestTranscript);
-ok((requestHtml.match(/class="msg agent input-request"/g) || []).length === 1, 'explained current prompt appears once');
-ok(requestHtml.indexOf('Choose a deployment target.') < requestHtml.indexOf('Pick where the update should go.'), 'explanation follows its input prompt');
-const resolvedHtml = conversationPane({ ...requestView, status: 'active', waitingFor: undefined }, requestTranscript);
-ok(resolvedHtml.includes('Choose a deployment target.') && resolvedHtml.includes('Pick where the update should go.'), 'resolved prompt and explanation survive reload');
-ok(!conversationPane(requestView, { role: 'merge', messages: [] }).includes('input-request'), 'input explanation stays in its own conversation');
+} };
+S.taskEvents = [waitExplanation];
+requestHtml = conversationPane(requestView, askTranscript);
+ok(!requestHtml.includes('input-request') && !requestHtml.includes('Input requested'), 'an explained wait draws no card');
+ok(requestHtml.split('Choose a deployment target.').length === 2, 'the wait text appears once: the agent message');
+ok(requestHtml.indexOf('Choose a deployment target.') < requestHtml.indexOf('Pick where the update should go.')
+  && requestHtml.indexOf('Pick where the update should go.') < requestHtml.indexOf('Production, please'), 'the explanation stands under the message it explains');
+ok(conversationEntries(askTranscript).map((entry) => entry.type).join(',') === 'message,explanation,message', 'explanation is attached to its message');
+const resolvedHtml = conversationPane({ ...requestView, status: 'active', waitingFor: undefined }, askTranscript);
+ok(resolvedHtml.includes('Pick where the update should go.') && !resolvedHtml.includes('input-request'), 'resolved: still under its message');
+// With no such message in the page, it is not shown at all (never an orphan card).
+const lonely = conversationPane(requestView, { role: 'do', messages: [{ id: 'before', role: 'user', text: 'Earlier question', ts: 1710000000000 }] });
+ok(!lonely.includes('Pick where the update should go.') && !lonely.includes('Choose a deployment target.'), 'an explanation of a wait without its message is not shown');
+ok(!conversationPane(requestView, { role: 'merge', messages: [] }).includes('Pick where the update should go.'), 'it stays in its own conversation');
+// A message repeated in two turns: the explanation goes under the one it explained (not later).
+S.taskEvents = [waitExplanation];
+const repeated = conversationEntries({ role: 'do', messages: [askTranscript.messages[0], askTranscript.messages[1],
+  { id: 'ask2', role: 'agent', text: 'Choose a deployment target.', ts: 1710000050000 }] });
+ok(repeated.map((entry) => entry.type + (entry.message ? ':' + entry.message.id : '')).join(',') === 'message:ask,explanation,message:next,message:ask2',
+  'an explanation attaches to the message it explained, not a later repeat');
+S.taskEvents = [];
+
+// Master-wide (#1623): no conversation entry is labelled Input requested,
+// Needs attention or CI failed, whatever the task waits on, and the console
+// builds no entry of the removed kind.
+{
+  const renderer = extractFn('renderConversationEntry') + extractFn('conversationEntries');
+  for (const label of ['Input requested', 'Needs attention', 'CI failed', "'input-request'"])
+    ok(!renderer.includes(label), `the conversation never draws ${label}`);
+  for (const reason of [undefined, 'input', 'error', 'ci', 'merge', 'authorization']) {
+    S.taskEvents = [waitExplanation];
+    const html = conversationPane({ ...requestView, waitingFor: { ...requestView.waitingFor, ...(reason ? { reason } : {}) } }, askTranscript);
+    ok(!/Input requested|Needs attention|CI failed|input-request/.test(html), `no wait card when waiting for ${reason || 'a person'}`);
+  }
+  S.taskEvents = [];
+}
 
 // The control is present beside Explain and reflects the global preference.
 global.markdownEnabled = () => true;
@@ -490,46 +523,24 @@ mathPreference = true;
 global.markdownEnabled = () => false;
 ok(explainMessageAffordance(mathEntry, S.view).includes('disabled><span class="tex-mark"'), 'math toggle explains Markdown prerequisite and is disabled without it');
 
-// Task 219 stored updatedAt=17: a workflow revision must not send an explained
-// request to the start of the thread. Include surrounding history (the original
-// input-request fixture had no messages and used an epoch timestamp).
-const revisionView = { ...requestView, updatedAt: 17 };
-const revisionKey = 'input-request:17';
-const revisionTranscript = { role: 'do', messages: [
-  { id: 'before', role: 'user', text: 'Earlier question', ts: 1710000000000 },
-] };
-const annotation = { seq: 40, ts: 1710000011000, type: 'conversation.explanation', payload: {
-  role: 'do', sourceKey: revisionKey,
-  sourceRequest: { text: revisionView.waitingFor.detail, ts: 17 },
-  text: 'First explanation',
-} };
-S.taskEvents = [annotation];
-const afterExplanation = conversationPane(revisionView, revisionTranscript);
-ok(afterExplanation.indexOf('Earlier question') < afterExplanation.indexOf('Choose a deployment target.'),
-  'explaining a revision-stamped request keeps it after prior messages');
-ok((afterExplanation.match(/class="msg agent input-request"/g) || []).length === 1,
-  'revision-stamped request remains visible exactly once');
-let revisionEntries = conversationEntries(revisionTranscript);
-ok(revisionEntries[1].type === 'input-request' && revisionEntries[2].type === 'explanation',
-  'explanation stays directly beneath revision-stamped request');
-const laterTranscript = { role: 'do', messages: [...revisionTranscript.messages,
-  { id: 'later', role: 'user', text: 'Later follow-up', ts: 1710000020000 },
-] };
-S.taskEvents = [{ ...annotation, seq: 50, ts: 1710000030000,
-  payload: { ...annotation.payload, text: 'Second explanation' } }, annotation];
-revisionEntries = conversationEntries(laterTranscript);
-ok(revisionEntries.map((entry) => entry.type).join(',') === 'message,input-request,explanation,explanation,message',
-  'reload and repeated explanation preserve the original request position before later follow-ups');
-S.taskEvents.push({ seq: 39, ts: 1710000010000, type: 'view.updated', payload: {
-  waitingFor: 'human', waitingDetail: revisionView.waitingFor.detail,
-} });
-revisionEntries = conversationEntries(laterTranscript);
-ok(revisionEntries.find((entry) => entry.type === 'input-request').ts === 1710000010000,
-  'durable human-wait event supplies the actual request time when available');
-S.taskEvents = [annotation];
-ok(conversationPane({ ...revisionView, status: 'active', waitingFor: undefined }, laterTranscript)
-  .indexOf('Choose a deployment target.') < conversationPane({ ...revisionView, status: 'active', waitingFor: undefined }, laterTranscript)
-  .indexOf('Later follow-up'), 'resolved revision-stamped request survives a bounded history reload in order');
+// Task 219 stored updatedAt=17 as a wait's time: an explanation of such a wait
+// still finds its message by text, not by that time.
+{
+  const revisionTranscript = { role: 'do', messages: [
+    { id: 'before', role: 'user', text: 'Earlier question', ts: 1710000000000 },
+    { id: 'ask', role: 'agent', text: 'Choose a deployment target.', ts: 1710000009000 },
+    { id: 'later', role: 'user', text: 'Later follow-up', ts: 1710000020000 },
+  ] };
+  const annotation = { seq: 40, ts: 1710000011000, type: 'conversation.explanation', payload: {
+    role: 'do', sourceKey: 'input-request:17', sourceRequest: { text: requestView.waitingFor.detail, ts: 17 }, text: 'First explanation',
+  } };
+  S.taskEvents = [{ ...annotation, seq: 50, ts: 1710000030000, payload: { ...annotation.payload, text: 'Second explanation' } }, annotation];
+  const entries = conversationEntries(revisionTranscript);
+  ok(entries.map((entry) => entry.type).join(',') === 'message,message,explanation,explanation,message',
+    'revision-stamped wait explanations stay under their message, in order, before later follow-ups');
+  ok(entries[2].explanation.text === 'First explanation' && entries[3].explanation.text === 'Second explanation', 'repeated explanations keep their order');
+  S.taskEvents = [];
+}
 
 // A message that waited is never lost (wiki features/queued-messages): it shows
 // with its clock and copy button; Unsend only where there is a box to take it into.
@@ -538,13 +549,13 @@ ok(conversationPane({ ...revisionView, status: 'active', waitingFor: undefined }
   const stubbedCopy = global.messageCopyButton;
   global.messageCopyButton = (text) => `<button class="msg-copy" data-copy-msg="${text}"></button>`;
   const kept = { message: { id: 'u9', role: 'user', text: 'Write it as CSV', ts: 1710000040000 }, role: 'do', mine: true };
-  const live = pendingMessagesHtml({ ...revisionView, status: 'active', pendingMessages: [kept] }, { role: 'do' }, [], true);
+  const live = pendingMessagesHtml({ ...requestView, updatedAt: 17, status: 'active', pendingMessages: [kept] }, { role: 'do' }, [], true);
   ok(live.includes('data-pending="u9"') && live.includes('Write it as CSV') && live.includes('Not sent yet.') && live.includes('unsend-pending'),
     'a kept message shows as not sent, with Unsend for its sender');
-  const ended = pendingMessagesHtml({ ...revisionView, status: 'cancelled', pendingMessages: [kept] }, { role: 'do' }, [], false);
+  const ended = pendingMessagesHtml({ ...requestView, updatedAt: 17, status: 'cancelled', pendingMessages: [kept] }, { role: 'do' }, [], false);
   ok(ended.includes('Write it as CSV') && ended.includes('the task ended') && !ended.includes('unsend-pending') && ended.includes('data-copy-msg="Write it as CSV"'),
     'when its task ended first it stays on screen, copyable, without Unsend into a box that is gone');
-  ok(!pendingMessagesHtml({ ...revisionView, pendingMessages: [kept] }, { role: 'do' }, [{ type: 'message', message: kept.message }], true),
+  ok(!pendingMessagesHtml({ ...requestView, updatedAt: 17, pendingMessages: [kept] }, { role: 'do' }, [{ type: 'message', message: kept.message }], true),
     'once delivered it shows only as said');
   global.messageCopyButton = stubbedCopy;
 }
