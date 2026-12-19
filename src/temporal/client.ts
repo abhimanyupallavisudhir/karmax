@@ -1,4 +1,4 @@
-import { Client, Connection, type WorkflowClientInterceptor } from '@temporalio/client';
+import { Client, Connection, defaultGrpcRetryOptions, makeGrpcRetryInterceptor, type WorkflowClientInterceptor } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/lib/time';
 import { TemporalConn } from './config.js';
 import { WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
@@ -28,14 +28,48 @@ export function defaultWorkflowTaskTimeout(): WorkflowClientInterceptor {
   };
 }
 
+/**
+ * Temporal's gRPC retries (the SDK's own defaults), ended by `close`. The SDK
+ * retries a failed call from a timer, and a timer that fires after its
+ * connection closed starts the retry on the shut-down channel: grpc-js throws
+ * "Channel has been shut down" from the timer, uncaught, and the call never
+ * settles (a test harness closing its client as its server stopped failed
+ * whichever test file ran next in CI). So closing first stops new retries, lets
+ * a retry already waiting start on the still-open channel (at most the SDK's
+ * 5 s backoff), and only then closes it: a call failing after that fails to
+ * its caller.
+ */
+export function retriesEndingAtClose(): { interceptor: ReturnType<typeof makeGrpcRetryInterceptor>; close(connection: Pick<Connection, 'close'>): Promise<void> } {
+  const defaults = defaultGrpcRetryOptions();
+  let closing = false;
+  let retryWaitsUntil = 0;
+  return {
+    interceptor: makeGrpcRetryInterceptor({
+      retryableDecider: (attempt, status) => !closing && defaults.retryableDecider(attempt, status),
+      delayFunction: (attempt, status) => {
+        const delay = defaults.delayFunction(attempt, status);
+        retryWaitsUntil = Math.max(retryWaitsUntil, Date.now() + delay);
+        return delay;
+      },
+    }),
+    async close(connection) {
+      closing = true;
+      const wait = retryWaitsUntil - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait + 10));
+      await connection.close();
+    },
+  };
+}
+
 export async function makeClient(conn: TemporalConn): Promise<{ client: Client; close(): Promise<void> }> {
+  const retries = retriesEndingAtClose();
   const connection = await Connection.connect({ address: conn.address, apiKey: conn.apiKey, tls: conn.tls,
-    channelArgs: { 'grpc.max_receive_message_length': MAX_RECEIVE_BYTES } });
+    channelArgs: { 'grpc.max_receive_message_length': MAX_RECEIVE_BYTES }, interceptors: [retries.interceptor] });
   const client = new Client({ connection, namespace: conn.namespace, interceptors: { workflow: [defaultWorkflowTaskTimeout()] } });
   return {
     client,
     async close() {
-      await connection.close();
+      await retries.close(connection);
     },
   };
 }

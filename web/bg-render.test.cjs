@@ -68,11 +68,17 @@ global.S = { liveOutput: { do: { text: 'streaming text', turnId: 'turn-1', role:
 let bubble, thread;
 global.document.getElementById = (id) => (id === 'live-bubble' ? bubble : id === 'ck-thread' ? thread : null);
 eval(extractFn('updateLiveBubble'));
-for (const name of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'liveBubbleRole', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf']) eval(extractFn(name));
+for (const name of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'liveBubbleRole', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf',
+  'liveBubbleInner', 'liveTextHtml', 'paintLiveText', 'typesetLiveMath']) eval(extractFn(name));
+global.renderAgentMessageBody = (text) => text;
+global.markdownEnabled = () => true;
+global.mathjaxEnabled = () => false;
+global.messageCopyButton = () => '';
+global.wireMessageCopies = () => {};
 for (const name of ['captureConversationScroll', 'restoreConversationScroll', 'paintConversationEnd']) eval(extractFn(name));
 
 function makeBubble() {
-  return { innerHTML: '', classList: { remove() {} } };
+  return { innerHTML: '', classList: { remove() {} }, querySelector: () => null };
 }
 // A thread of plain rows (the message box and its end are pinned by web/inline-composer.browser.test.cjs).
 const makeThread = (scrollTop, clientHeight) => ({ scrollHeight: 1000, scrollTop, clientHeight, dataset: {},

@@ -1659,8 +1659,7 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .ck-agent .setup-fix { min-height: 0; padding: 0 4px; border: 0; background: none; color: var(--accent); font-size: var(--fs-11); font-weight: 500; line-height: 16px; }
 .ck-agent .setup-fix:hover { text-decoration: underline; }
 /* Several live bubbles, each with its own Stop beside its label. */
-.live-bubble .role { display: flex; align-items: center; gap: 6px; }
-.live-bubble .live-stop { width: 20px; height: 20px; margin-left: auto; border-radius: 999px; }
+.live-bubble .live-stop { width: 20px; height: 20px; border-radius: 999px; }
 .ck-switch { width: auto; max-width: 220px; }
 /* Delegated and forked work and branches: rail sections whose rows open the
    task; each row's chip is its status, as in the task list. */
@@ -4394,6 +4393,8 @@ html[data-theme="dark"] .github-signin-btn:active,
 .inst-url { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--fs-12)/1.4 var(--font-mono); color: var(--ink-2); }
 .tip-chip.info-dot { width: auto; height: auto; padding: 3px 8px; border: 1px solid var(--line); font-size: var(--fs-11); line-height: 14px; font-weight: 600; cursor: help; }
 .tip-chip.info-dot.waiting, .tip-chip.info-dot.failed, .tip-chip.info-dot.done { border-color: transparent; }
+/* A message its turn ended before (pramana#231): quiet, beside who said it. */
+.tip-chip.info-dot.interrupted-mark { padding: 1px 6px; font-size: var(--fs-10); font-weight: 500; color: var(--ink-3); }
 .inst-h { display: flex; align-items: center; gap: 6px; margin-top: 22px; }
 .inst-fold > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; list-style: none; color: var(--ink-2); font-size: var(--fs-12h); }
 .inst-fold > summary::-webkit-details-marker { display: none; }
