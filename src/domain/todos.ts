@@ -130,7 +130,7 @@ export interface TodoRoute { method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: 
 /** An answer offered on a derived item: its label and the call it makes. */
 /** `disabled`: shown, not usable yet; `tip` says why. */
 /** One “Always ▾” entry of a card (src/domain/autonomy.ts ShortcutKind), with its route. */
-export interface AskShortcut { kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; route: TodoRoute }
+export interface AskShortcut { kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true; route: TodoRoute }
 export interface TodoAction { label: string; route: TodoRoute; primary?: boolean; tip?: string; disabled?: boolean;
   /** Ask the person why first (this is the box's placeholder): their words go as the body's `reason`. */
   reason?: string }

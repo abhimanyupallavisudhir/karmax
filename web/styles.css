@@ -6994,6 +6994,9 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .ask-always-item { display: grid; gap: 2px; text-align: left; padding: 6px 8px; border: 0; border-radius: 6px; background: none; color: var(--ink); cursor: pointer; font-size: var(--fs-12h); }
 .ask-always-item:hover, .ask-always-item:focus-visible { background: var(--surface-2); }
 .ask-always-preview { color: var(--ink-3); font-size: var(--fs-12); }
+a.ask-always-item { text-decoration: none; }
+.ask-always-item.armed { background: var(--surface-2); font-weight: 600; }
+.ask-always-item.armed .ask-always-preview { font-weight: 400; }
 .ask-why { color: var(--ink-3); font-size: var(--fs-12h); font-style: italic; margin-top: 2px; }
 .ask-note { color: var(--ink-3); font-size: var(--fs-12h); margin-top: 2px; }
 .row-ask-q .ask-why, .row-ask-q .ask-note { display: block; }

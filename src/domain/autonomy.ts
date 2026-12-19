@@ -243,14 +243,12 @@ export function looserCell(row: Row, cell: Cell, authorizerChosen: boolean): Cel
 }
 
 /** The next looser preset, for "Switch to <next>" (Delegated needs an Authorizer: without one it is skipped). */
-export function nextPreset(preset: Preset, authorizerChosen: boolean): Preset | undefined {
-  for (let i = PRESETS_ORDER.indexOf(preset) + 1; i < PRESETS_ORDER.length; i++) {
-    const next = PRESETS_ORDER[i]!;
-    if (next === 'delegated' && !authorizerChosen) continue;
-    return next;
-  }
-  return undefined;
+/** The next looser preset, never skipping one (Delegated without an Authorizer is offered as “needs an Authorizer”, not passed over). */
+export function nextPreset(preset: Preset): Preset | undefined {
+  return PRESETS_ORDER[PRESETS_ORDER.indexOf(preset) + 1];
 }
+/** Does switching to this preset need an Authorizer first (its rows name one)? */
+export const presetNeedsAuthorizer = (preset: Preset) => ROWS.some((row) => PRESETS[preset][row] === 'authorizer');
 
 const CELL_PHRASE: Record<Cell, string> = { do: 'Do', authorizer: 'Authorizer', ask: 'Ask me' };
 /** One line saying which rows change between two tables, grouped by their new cell ("Sensitive places, Security, Lending access: Authorizer"). */
@@ -340,8 +338,9 @@ export function applyShortcut(settings: AutonomySettings, card: CardSubject, sho
     if (PRESETS[next.preset][card.row] === looser) delete next.cells[card.row];
     return next;
   }
-  const preset = nextPreset(settings.preset, authorizerChosen);
+  const preset = nextPreset(settings.preset);
   if (!preset) throw new AutonomyValidationError('There is no looser preset');
+  if (presetNeedsAuthorizer(preset) && !authorizerChosen) throw new AutonomyValidationError(`${PRESET_LABELS[preset]} needs an Authorizer: choose one first`);
   next.preset = preset;
   next.cells = {};
   return next;

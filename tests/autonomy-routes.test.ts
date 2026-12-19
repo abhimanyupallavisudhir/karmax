@@ -40,7 +40,7 @@ describe('the person’s table: they loosen; an agent acting for them only tight
     const me = { cookie: f.cookie };
     const start = (await f.call('GET', `/api/user/autonomy?organizationId=${f.organization.id}`)).body;
     expect(start).toMatchObject({ preset: 'balanced', table: { read: 'do', act: 'do', sensitive: 'ask', security: 'ask', money: 'ask', lending: 'ask' },
-      customized: false, burstBrake: true, authorizer: null, next: { preset: 'full' } });
+      customized: false, burstBrake: true, authorizer: null, next: { preset: 'delegated', needsAuthorizer: true } });
     const { bearer, task } = await delegatedAgent(f.user.id);
     const agent = { bearer };
 
@@ -227,6 +227,12 @@ describe('a card’s “Always ▾”', () => {
       await card(task.id, id, subject);
       // Not the agent's, even acting for the person.
       expect((await f.call('POST', '/api/autonomy/shortcut', { bearer }, { card: id, task: task.id, kind })).status).toBe(403);
+      if (kind === 'preset') {
+        // Balanced's next is Delegated, never skipped: with no Authorizer it is refused, and the card stays open.
+        const refused = await f.call('POST', '/api/autonomy/shortcut', me, { card: id, task: task.id, kind });
+        expect([refused.status, refused.body.error]).toEqual([400, expect.stringMatching(/needs an Authorizer/)]);
+        await f.call('PATCH', '/api/user/autonomy', me, { preset: 'delegated', cells: { act: 'ask' } });
+      }
       const before = (await f.call('GET', '/api/user/autonomy')).body;
       const done = await f.call('POST', '/api/autonomy/shortcut', me, { card: id, task: task.id, kind });
       expect([kind, done.status]).toEqual([kind, 200]);

@@ -22,7 +22,7 @@
  * `judge` is pure; `Autonomy.decide` loads what it needs (≤ 3 cached rows).
  */
 import {
-  cellAt, looserCell, nextPreset, presetPreview, PRESET_LABELS, ROW_LABELS, ROWS, strictestTable, strictness, tableOf, taskTable,
+  cellAt, looserCell, nextPreset, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, ROW_LABELS, ROWS, strictestTable, strictness, tableOf, taskTable,
   type ActionKind, type AutonomySettings, type Cell, type Place, type Preset, type Row, type Table, type TaskAutonomy,
 } from '../../domain/autonomy.js';
 import type { AutonomyTables } from './tables.js';
@@ -51,7 +51,8 @@ export interface Action {
 }
 export type Decider = { kind: 'person'; userId: string } | { kind: 'authorizer'; avatarId: string; for: string };
 export type ShortcutKind = 'here' | 'kind' | 'preset';
-export interface Shortcut { kind: ShortcutKind; label: string; preview?: string }
+/** A card's “Always ▾” entry; `needsAuthorizer`: not a switch but a link to choosing one (Profile → Autonomy). */
+export interface Shortcut { kind: ShortcutKind; label: string; preview?: string; needsAuthorizer?: true }
 export type Verdict =
   | { verdict: 'allow'; row: Row; via: 'table' | 'exception' | 'intent' | 'sharing'; spend?: string }
   | { verdict: 'ask'; row: Row; decider: Decider; card: { what: string; where?: string; amount?: string; why?: string; note?: string };
@@ -156,8 +157,10 @@ export function shortcutsFor(settings: AutonomySettings, action: Action, authori
   const table = tableOf(settings);
   const looser = looserCell(action.row, table[action.row], authorizerChosen);
   if (looser) out.push({ kind: 'kind', label: `${ROW_LABELS[action.row]}: ${looser === 'do' ? 'always allow' : 'your Authorizer decides'}` });
-  const next = nextPreset(settings.preset, authorizerChosen);
-  if (next) out.push({ kind: 'preset', label: `Switch to ${PRESET_LABELS[next]}`, preview: presetPreview(settings, next) });
+  const next = nextPreset(settings.preset);
+  // Never skipped: without an Authorizer, Delegated's entry says so and leads to choosing one.
+  if (next && presetNeedsAuthorizer(next) && !authorizerChosen) out.push({ kind: 'preset', label: `${PRESET_LABELS[next]} needs an Authorizer · Choose…`, needsAuthorizer: true });
+  else if (next) out.push({ kind: 'preset', label: `Switch to ${PRESET_LABELS[next]}`, preview: presetPreview(settings, next) });
   return out;
 }
 

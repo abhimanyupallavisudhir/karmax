@@ -237,7 +237,9 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await forYouCard(home, /shop\.test/).locator('summary').click();
   const menu = forYouCard(home, /shop\.test/).getByRole('menuitem');
   await menu.first().waitFor();
-  expect((await menu.allInnerTexts()).map((text) => text.split('\n')[0])).toEqual(['Always allow shop.test', 'Read and browse: always allow', 'Switch to Full']);
+  // The next preset is never skipped: without an Authorizer, Delegated's entry leads to choosing one.
+  expect((await menu.allInnerTexts()).map((text) => text.split('\n')[0])).toEqual(['Always allow shop.test', 'Read and browse: always allow', 'Delegated needs an Authorizer · Choose…']);
+  expect(await menu.last().getAttribute('href')).toMatch(/\/profile#autonomy$/);
   if (SHOTS) { await home.waitForTimeout(200); await shot(home, 'for-you-always-menu'); }
   await forYouCard(home, /shop\.test/).locator('summary').click();
   const siteCard = await answerFromForYou(home, /shop\.test/, 'Allow once', 'for-you-site-card');

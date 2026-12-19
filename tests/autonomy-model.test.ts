@@ -94,11 +94,19 @@ describe('presets and tables', () => {
     expect(performance.now() - started).toBeLessThan(150);
   });
 
-  it('the next preset and its one-line preview; Delegated is skipped without an Authorizer', () => {
-    expect(nextPreset('balanced', true)).toBe('delegated');
-    expect(nextPreset('balanced', false)).toBe('full');
+  it('the next preset never skips one: Delegated without an Authorizer says so and links to choosing one', () => {
+    expect(nextPreset('careful')).toBe('balanced');
+    expect(nextPreset('balanced')).toBe('delegated');
+    expect(nextPreset('delegated')).toBe('full');
+    expect(nextPreset('full')).toBeUndefined();
     expect(presetPreview(settingsOf('balanced'), 'delegated')).toBe('Sensitive places, Security, Lending access: Authorizer');
-    expect(nextPreset('full', true)).toBeUndefined();
+    // On a card: with an Authorizer, Switch to Delegated; without one, the entry says what it needs (a link, never a switch past it).
+    const asked = (authorizer?: string) => verdict(settingsOf('balanced', { cells: { act: 'ask' } }),
+      { row: 'act', kind: 'send', place: { kind: 'site', key: 'shop.example' } }, authorizer ? { authorizer } : {});
+    const preset = (v: any) => v.shortcuts.find((s: any) => s.kind === 'preset');
+    expect(preset(asked('avatar_1'))).toEqual({ kind: 'preset', label: 'Switch to Delegated', preview: 'Act: Do · Sensitive places, Security, Lending access: Authorizer' });
+    expect(preset(asked())).toEqual({ kind: 'preset', label: 'Delegated needs an Authorizer · Choose…', needsAuthorizer: true });
+    expect(() => applyShortcut(settingsOf('balanced'), { row: 'act' }, 'preset', { authorizerChosen: false, by: 'user:ada', at: 1 })).toThrow(/Authorizer/);
   });
 
   it('Money is never an Authorizer’s, and nonsense is refused', () => {
@@ -299,7 +307,7 @@ describe('decide() on the browser surface', () => {
     const send = { row: 'act' as const, kind: 'send' as const, place: { kind: 'site' as const, key: 'shop.example' } };
     const v = verdict(balanced, send);
     expect(v.verdict === 'ask' && v.shortcuts.map((s) => [s.kind, s.label])).toEqual([
-      ['here', 'Always allow this on shop.example'], ['kind', 'Act: always allow'], ['preset', 'Switch to Full']]);
+      ['here', 'Always allow this on shop.example'], ['kind', 'Act: always allow'], ['preset', 'Delegated needs an Authorizer · Choose…']]);
     const at = 1;
     const here = applyShortcut(balanced, { row: 'act', kind: 'send', place: send.place }, 'here', { authorizerChosen: false, by: 'user:ada', at });
     expect(cellAt(here, 'act', send.place, 'send')).toBe('do');

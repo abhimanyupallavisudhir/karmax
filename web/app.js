@@ -37779,9 +37779,13 @@ const ASK_SHORTCUT_TIP = { here: 'From now on agents do this here without asking
   kind: 'Changes this row of your Autonomy for every task.', preset: 'Switches your Autonomy preset for every task.' };
 /** model: { attrs, compact, title (html), why, note, noAuthorizer, buttons: [{label, primary, tip, attr}], shortcuts, waitingOn, chips } */
 function askCard(m) {
+  // A preset switch is confirmed in place (its first click shows what changes); Delegated without an Authorizer leads to choosing one.
+  const item = (s) => s.needsAuthorizer
+    ? `<a role="menuitem" class="ask-always-item" href="${esc(profileRoute())}#autonomy" data-spa title="${esc(conceptText('avatar'))}">${esc(s.label)}</a>`
+    : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
+      s.preview && s.kind !== 'preset' ? `<span class="ask-always-preview">${esc(s.preview)}</span>` : ''}</button>`;
   const always = m.shortcuts?.length ? `<details class="ask-always"><summary class="btn sm" title="Allow this from now on">Always ▾</summary><div class="ask-always-menu" role="menu">${
-    m.shortcuts.map((s) => `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}" title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
-      s.preview ? `<span class="ask-always-preview">${esc(s.preview)}</span>` : ''}</button>`).join('')}</div></details>` : '';
+    m.shortcuts.map(item).join('')}</div></details>` : '';
   const buttons = (m.buttons || []).map((b) => `<button type="button" class="btn sm${b.primary ? ' primary' : ''}" ${b.attr}${b.tip ? ` title="${esc(b.tip)}"` : ''}>${esc(b.label)}</button>`).join('');
   const actions = buttons ? `${buttons}${always}` : `<span class="task-sub">Waiting on ${esc(m.waitingOn || 'its owner')}</span>`;
   const note = m.note ? `<div class="ask-note">${m.noAuthorizer ? `No Authorizer here · <a href="${esc(profileRoute())}#autonomy" data-spa>Choose one</a>` : esc(m.note)}</div>` : '';
@@ -37831,8 +37835,17 @@ function wireAskShortcuts(root, onDone) {
   });
   root?.querySelectorAll('[data-ask-card] [data-ask-shortcut]:not([data-wired])').forEach((button) => {
     button.dataset.wired = '1';
-    button.addEventListener('click', async () => {
+    button.addEventListener('click', async (event) => {
       const card = button.closest('[data-ask-card]');
+      // Switch to <preset>: the first click asks to confirm, saying what changes; the second applies it.
+      if (button.dataset.askConfirm !== undefined && !button.dataset.armed) {
+        event.preventDefault();
+        button.dataset.armed = '1';
+        button.classList.add('armed');
+        button.innerHTML = `Confirm${button.dataset.askConfirm ? ` · <span class="ask-always-preview">${esc(button.dataset.askConfirm)}</span>` : ''}`;
+        placeAskMenu(button.closest('details'));
+        return;
+      }
       card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
       try {
         const done = await api('/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify({ card: card.dataset.askCard, task: card.dataset.askTask, kind: button.dataset.askShortcut }) });

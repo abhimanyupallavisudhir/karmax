@@ -15,7 +15,7 @@ import type http from 'node:http';
 import type { Store } from '../store/db.js';
 import { actorPrincipal, requireInteractiveHuman, type CallerIdentity } from '../platform/identity.js';
 import {
-  applyShortcut, AutonomyValidationError, CELL_LABELS, nextPreset, normalizeException, normalizeSettings, presetPreview, PRESET_LABELS, PRESETS,
+  applyShortcut, AutonomyValidationError, CELL_LABELS, nextPreset, normalizeException, normalizeSettings, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, PRESETS,
   ROW_LABELS, ROWS, SHORTCUT_KINDS, tableDiff, tableOf, type AutonomySettings, type CardSubject, type ShortcutKind,
 } from '../domain/autonomy.js';
 import { LooseningRefused, type ChangeRecord } from '../platform/autonomy/tables.js';
@@ -71,12 +71,12 @@ export class AutonomyRoutes {
     const settings = await this.tables.get(scope);
     const table = tableOf(settings);
     const authorizer = organizationId ? await this.deps.autonomy.authorizerOf(userId, organizationId) : undefined;
-    const next = nextPreset(settings.preset, !!authorizer);
+    const next = nextPreset(settings.preset);
     return {
       ...settings, table, customized: ROWS.some((row) => table[row] !== PRESETS[settings.preset][row]),
       stored: await this.tables.stored(scope),
       ...(organizationId ? { authorizer: authorizer ?? null } : {}),
-      ...(next ? { next: { preset: next, preview: presetPreview(settings, next) } } : {}),
+      ...(next ? { next: { preset: next, preview: presetPreview(settings, next), ...(organizationId && presetNeedsAuthorizer(next) && !authorizer ? { needsAuthorizer: true } : {}) } } : {}),
       breaches: (await this.deps.breaches?.(userId)) ?? 0,
     };
   }

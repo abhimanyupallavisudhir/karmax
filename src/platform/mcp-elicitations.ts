@@ -115,7 +115,7 @@ export interface McpElicitation {
 /** What the one ask card (web/app.js askCard) shows beyond its message. */
 export interface AutonomyCard {
   row: string; kind?: string; place?: { kind: string; key: string }; what: string; where?: string; amount?: string; why?: string; note?: string;
-  shortcuts: Array<{ kind: 'here' | 'kind' | 'preset'; label: string; preview?: string }>;
+  shortcuts: Array<{ kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true }>;
   noAuthorizer?: boolean;
 }
 
