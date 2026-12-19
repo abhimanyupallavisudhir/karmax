@@ -459,7 +459,7 @@ export class PersonBrowser {
    * `person_browser` for a task (`taskId`, its agent `role`, `token` for the Authorizer's call):
    * checks who and where with decide(), asks when it says so, and runs `action` in their browser.
    */
-  async run(input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<BrowserAnswer> {
+  async run(input: { taskId: string; role: string; participant?: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<BrowserAnswer> {
     const { store } = this.deps;
     const action = input.action as BrowserAction;
     if (!BROWSER_ACTIONS.includes(action)) return refused('bad_request', `action must be one of ${BROWSER_ACTIONS.join(', ')}`);
@@ -563,9 +563,9 @@ export class PersonBrowser {
     }
   }
 
-  private actor(task: { taskId: string; organizationId: string; projectId: string; person?: string }, owner: string): Actor {
+  private actor(task: { taskId: string; organizationId: string; projectId: string; person?: string; participant?: string }, owner: string): Actor {
     return { taskId: task.taskId, ...(task.person ? { personUserId: task.person } : {}), organizationId: task.organizationId, projectId: task.projectId,
-      principal: task.taskId ? `task:${task.taskId}` : `user:${owner}` };
+      principal: task.taskId ? `task:${task.taskId}` : `user:${owner}`, ...(task.participant ? { participant: task.participant } : {}) };
   }
 
   /** When someone else's task uses the owner's browser: their own table still limits it (decide() reads it), and it was let in. */
@@ -577,7 +577,8 @@ export class PersonBrowser {
 
   private async decide(context: Context, action: Omit<Action, 'surface' | 'owner'>, extra: Pick<JudgeInput, 'intent' | 'paused'> = {}, findIntent?: () => Promise<{ spend?: string } | undefined>): Promise<Verdict> {
     const { task, organizationId, person, owner } = context;
-    const actor = this.actor({ taskId: task.id, organizationId, projectId: task.projectId, ...(person ? { person } : {}) }, owner);
+    const actor = this.actor({ taskId: task.id, organizationId, projectId: task.projectId, ...(person ? { person } : {}),
+      ...(context.input.participant ? { participant: context.input.participant } : {}) }, owner);
     const sharing = await this.sharingFor(owner, person, (await this.stored(owner)).sharing);
     const stale = !!context.connection && context.connection.policy.acked < context.connection.policy.version && judgedStale(context.input.action);
     const full: Action = { surface: 'browser', owner: { kind: 'user', userId: owner }, ...action, ...(stale ? { stale: true } : {}) };
@@ -840,7 +841,7 @@ export function actionRowOf(site: string, verdict: { kind: string }): Row {
 }
 
 type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organizationId: string; person?: string; owner: string; ownerName: string; label: string;
-  input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal };
+  input: { taskId: string; role: string; participant?: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal };
   /** The browser it runs in (once picked). */
   connection?: BrowserConnection };
 

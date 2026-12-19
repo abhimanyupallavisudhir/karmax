@@ -28,7 +28,9 @@ import {
 import type { AutonomyTables } from './tables.js';
 import { pageAmount } from './intents.js';
 
-export interface Actor { taskId: string; personUserId?: string; organizationId: string; projectId: string; principal: string }
+export interface Actor { taskId: string; personUserId?: string; organizationId: string; projectId: string; principal: string;
+  /** Which of the task's agents acts (its own budget may be smaller than the task's). */
+  participant?: string }
 export interface Action {
   surface: 'browser' | 'app' | 'vault' | 'spend' | 'permission' | 'authorization' | 'repository' | 'connection' | 'relay' | 'elicitation';
   row: Row;
@@ -167,8 +169,15 @@ export interface AutonomyDeps {
   taskField(taskId: string): Promise<{ value?: TaskAutonomy; creator?: string } | undefined>;
   /** The person's chosen Authorizer in an organization, if live. */
   authorizer(userId: string, organizationId: string): Promise<string | undefined>;
-  /** What is left of a task's budget. */
-  budget?(taskId: string): Promise<{ remaining: number; currency: string } | undefined>;
+  /** What is left of a task's budget for one of its agents (none set: undefined, and Money's Do asks). */
+  budget?(taskId: string, participant?: string): Promise<{ remaining: number; currency: string } | undefined>;
+  /** What Money's Do already allowed a task (not yet a payment record), reserved atomically: the budget is cumulative. */
+  ledger?: MoneyLedger;
+}
+export interface MoneyLedger {
+  used(taskId: string, currency: string): Promise<number>;
+  /** Add `minor` to what is used, unless that would pass `limit`; whether it did. */
+  reserve(taskId: string, currency: string, minor: number, limit: number): Promise<boolean>;
 }
 const CHAIN_MS = 2_000;
 const CHAIN_DEPTH = 12;
@@ -228,14 +237,23 @@ export class Autonomy {
       this.taskChain(actor.taskId),
       this.authorizerOf(owner, actor.organizationId),
     ]);
-    const budget = action.row === 'money' && this.deps.budget ? await this.deps.budget(actor.taskId).catch(() => undefined) : undefined;
+    const left = action.row === 'money' && this.deps.budget ? await this.deps.budget(actor.taskId, actor.participant).catch(() => undefined) : undefined;
+    const used = left && this.deps.ledger ? await this.deps.ledger.used(actor.taskId, left.currency) : 0;
+    const budget = left ? { ...left, remaining: Math.max(0, left.remaining - used) } : undefined;
     // A page's totals stand for the amount when the surface knew none (a `$` read in the budget's own currency).
     if (action.row === 'money' && !action.amount && action.intent?.totals) {
       const amount = pageAmount(action.intent.totals, budget?.currency);
       if (amount) action = { ...action, amount };
     }
-    return judge({ actor, action, owner, settings, ...(taskChain ? { taskChain } : {}), ...(authorizer ? { authorizer } : {}),
-      ...(budget ? { budget } : {}), ...extra });
+    const input: JudgeInput = { actor, action, owner, settings, ...(taskChain ? { taskChain } : {}), ...(authorizer ? { authorizer } : {}),
+      ...(budget ? { budget } : {}), ...extra };
+    const verdict = judge(input);
+    // Money's Do on the step that commits it: reserved against the budget at once, so the next payment sees it spent
+    // (a card's fields, before its Pay, reserve nothing; an approved intent is a payment record already).
+    if (verdict.verdict === 'allow' && action.row === 'money' && verdict.via !== 'intent' && action.amount && left && this.deps.ledger
+      && action.intent?.commits !== false && !(await this.deps.ledger.reserve(actor.taskId, left.currency, action.amount.minor, left.remaining)))
+      return judge({ ...input, budget: { ...left, remaining: 0 } });
+    return verdict;
   }
 }
 

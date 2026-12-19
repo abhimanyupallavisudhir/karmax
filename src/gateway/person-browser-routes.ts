@@ -18,6 +18,8 @@ import type { AppGrants } from '../auth/app-grants.js';
 import { BROWSER_CLIENT_ID } from '../auth/oauth-server.js';
 import { requireHumanSubject, actorPrincipal, type CallerIdentity } from '../platform/identity.js';
 import type { ScopedToken } from '../platform/tokens.js';
+import { defaultParticipant } from '../platform/agent-authority.js';
+import type { AgentRole } from '../domain/types.js';
 import { normalizeSharing, widensSharing } from '../domain/personal-items.js';
 import { ValidationError } from '../platform/errors.js';
 import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
@@ -159,7 +161,9 @@ export class PersonBrowserRoutes {
         const abort = new AbortController();
         res.once('close', () => { if (!res.writableEnded) abort.abort(); });
         const { action, ...args } = (b ?? {}) as Record<string, unknown>;
-        return json(res, 200, await service.run({ taskId, role, token: ctx.token, action: String(action ?? ''), args, signal: abort.signal })), true;
+        // Which agent acts: its own budget (Money's Do) may be smaller than the task's.
+        const participant = ctx.record.participant ?? defaultParticipant(role as AgentRole);
+        return json(res, 200, await service.run({ taskId, role, participant, token: ctx.token, action: String(action ?? ''), args, signal: abort.signal })), true;
       }
 
       const organizationSettings = p.match(/^\/api\/organizations\/([^/]+)\/browser-settings$/);

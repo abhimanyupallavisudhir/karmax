@@ -185,7 +185,7 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
-import { createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
+import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
@@ -1459,13 +1459,12 @@ export class Gateway {
         const task = await deps.store.getTask(taskId);
         return task && deps.api && 'taskAutonomyDefault' in deps.api ? deps.api.taskAutonomyDefault(task) : undefined;
       },
-      budget: async (taskId) => {
+      budget: async (taskId, participant) => {
       const task = await deps.store.taskMetadata(taskId);
       const rails = this.deps.paymentRegistry ?? this.deps.payments;
       if (!task || !rails) return undefined;
       const { BudgetService } = await import('../autonomy/payments.js');
-      const policy = await new BudgetService(deps.store, rails).participantPolicy(task.projectId, taskId);
-      return { remaining: policy.budget === null || policy.budget === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, policy.budget - policy.spent), currency: policy.currency };
+      return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
     } });
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });

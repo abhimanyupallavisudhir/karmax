@@ -5,7 +5,7 @@ import {
 } from '../src/domain/autonomy.js';
 import { judge, type Action, type JudgeInput } from '../src/platform/autonomy/decide.js';
 import { AutonomyTables } from '../src/platform/autonomy/tables.js';
-import { createAutonomy } from '../src/platform/autonomy/index.js';
+import { budgetLeft, createAutonomy } from '../src/platform/autonomy/index.js';
 import { AUTONOMY_MIGRATION_KEY, legacySettings, migrateAutonomyPhase1, OWNER_BALANCED, type LegacyBrowser } from '../src/platform/autonomy/migration.js';
 import { actionRowOf, PersonBrowser } from '../src/platform/person-browser.js';
 import { actionAsks, siteAccess, siteRule } from '../browser-extension/lib/policy.js';
@@ -165,6 +165,49 @@ describe('decide() on the browser surface', () => {
     expect(buy(2_500)).toMatchObject({ verdict: 'ask', cause: 'budget', card: { note: 'Beyond this task’s budget' } });
     expect(verdict(full, { row: 'money', kind: 'purchase', place: { kind: 'site', key: 'shop.example' } }, { budget: { remaining: 2_000, currency: 'usd' } }))
       .toMatchObject({ verdict: 'ask', cause: 'budget' });
+  });
+
+  it('Money is never an Authorizer’s, even through an exception for every row', () => {
+    const everything = normalizeSettings({ ...settingsOf('careful'), exceptions: [{ id: 'x', rows: '*', place: { kind: 'site', key: 'shop.example' }, cell: 'authorizer', at: 0, by: 'user:ada', via: 'profile' }] }, ada);
+    expect(everything.exceptions[0]!.rows).toEqual(ROWS.filter((row) => row !== 'money'));
+    const buy = verdict(everything, { row: 'money', kind: 'purchase', place: { kind: 'site', key: 'shop.example' }, amount: { minor: 100, currency: 'usd' } },
+      { authorizer: 'avatar_1', budget: { remaining: 1_000, currency: 'usd' } });
+    expect(buy).toMatchObject({ verdict: 'ask', decider: { kind: 'person' } });
+    expect(verdict(everything, { row: 'act', kind: 'send', place: { kind: 'site', key: 'shop.example' } }, { authorizer: 'avatar_1' }))
+      .toMatchObject({ verdict: 'ask', decider: { kind: 'authorizer' } });
+  });
+
+  it('Money’s Do counts what it already allowed: the budget is cumulative, and no budget means ask', async () => {
+    const store = await Store.create(':memory:');
+    try {
+      let budget: { remaining: number; currency: string } | undefined = { remaining: 2_000, currency: 'usd' };
+      const asked: Array<string | undefined> = [];
+      const autonomy = createAutonomy(store, { budget: async (_taskId, participant) => { asked.push(participant); return budget; } });
+      await autonomy.deps.tables.change(ada, (t) => ({ ...t, preset: 'full', cells: {} }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+      const pay = (minor: number) => autonomy.decide({ ...actor, participant: 'agent-2' }, { surface: 'browser', row: 'money', kind: 'purchase',
+        place: { kind: 'site', key: 'shop.example' }, amount: { minor, currency: 'usd' }, what: 'Pay', outward: true, intent: { key: 'checkout:shop.example', commits: true } });
+      expect((await pay(1_500)).verdict).toBe('allow');
+      // 1 500 of 2 000 used: another 1 500 no longer fits; 500 does, and then nothing more.
+      expect(await pay(1_500)).toMatchObject({ verdict: 'ask', cause: 'budget' });
+      expect((await pay(500)).verdict).toBe('allow');
+      expect(await pay(1)).toMatchObject({ verdict: 'ask', cause: 'budget' });
+      // Concurrent payments never overrun it together.
+      budget = { remaining: 4_000, currency: 'usd' };
+      const together = await Promise.all([1, 2, 3, 4].map(() => pay(1_000)));
+      expect(together.filter((v) => v.verdict === 'allow')).toHaveLength(2);
+      // The agent's own budget is asked for (its participant), not only the task's.
+      expect(new Set(asked)).toEqual(new Set(['agent-2']));
+      // No budget (none set): Money's Do asks.
+      budget = undefined;
+      expect(await pay(1)).toMatchObject({ verdict: 'ask', cause: 'budget' });
+      // What the gateway reads: the agent's own policy (its participant), and a budget never set is none, not unlimited.
+      const calls: unknown[] = [];
+      const payments = (budget: number | null, spent: number) => ({ participantPolicy: async (...args: unknown[]) => { calls.push(args); return { budget, spent, currency: 'usd' }; } });
+      expect(await budgetLeft(payments(null, 0), 'proj_1', 'task_1', 'agent-2')).toBeUndefined();
+      expect(await budgetLeft(payments(1_000, 300), 'proj_1', 'task_1', 'agent-2')).toEqual({ remaining: 700, currency: 'usd' });
+      expect(await budgetLeft(payments(1_000, 1_300), 'proj_1', 'task_1')).toEqual({ remaining: 0, currency: 'usd' });
+      expect(calls[0]).toEqual(['proj_1', 'task_1', 'agent-2']);
+    } finally { await store.close(); }
   });
 
   it('a task stricter than its person; a child never looser than its parent', async () => {

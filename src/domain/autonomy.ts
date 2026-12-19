@@ -300,9 +300,11 @@ export function normalizeException(raw: unknown): Exception {
   const cell = value.cell;
   if (cell !== 'block' && !isCell(cell)) throw new AutonomyValidationError('An exception’s cell is do, authorizer, ask or block');
   if (cell === 'authorizer' && rows !== '*' && rows.includes('money')) throw new AutonomyValidationError('Money is never decided by an Authorizer');
+  // “Every row” to the Authorizer: every row but Money (a payment from the person's money is theirs).
+  const named = cell === 'authorizer' && rows === '*' ? ROWS.filter((row) => row !== 'money') : rows;
   const kinds = Array.isArray(value.kinds) ? value.kinds.filter((kind): kind is ActionKind => (ACTION_KINDS as readonly string[]).includes(kind)) : undefined;
   return { id: typeof value.id === 'string' && value.id ? value.id.slice(0, 64) : `ex_${Math.random().toString(36).slice(2, 10)}`,
-    rows: rows === '*' ? '*' : [...new Set(rows)], place: { kind: place.kind, key: place.key.trim().toLowerCase().slice(0, 300) }, cell,
+    rows: named === '*' ? '*' : [...new Set(named)], place: { kind: place.kind, key: place.key.trim().toLowerCase().slice(0, 300) }, cell,
     ...(kinds?.length ? { kinds } : {}), at: Number(value.at) || 0, by: typeof value.by === 'string' ? value.by : '',
     via: (['profile', 'card', 'migration', 'extension', 'api'] as const).find((via) => via === value.via) ?? 'api' };
 }
