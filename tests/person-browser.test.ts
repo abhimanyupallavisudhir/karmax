@@ -12,7 +12,7 @@ import { createAutonomy } from '../src/platform/autonomy/index.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { ORDINARY_ACTIONS_MIGRATION_KEY, OTHER_SITES_MIGRATION_KEY, pinOrdinaryActionsForExistingPeople, pinOtherSitesForExistingPeople } from '../src/platform/person-browser-migration.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
-import { actionAsks, actionRow, approxSite, siteAccess } from '../browser-extension/lib/policy.js';
+import { actionAsks, actionRow, approxSite, siteAccess, siteRule } from '../browser-extension/lib/policy.js';
 import { classifyAction, judgeReported, reportedWhy, ROWS, RULES } from '../browser-extension/lib/classify.js';
 import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
 import { extensionIdFromKey, bundledExtensionId, browserRedirectUris, STORE_EXTENSION_IDS } from '../src/auth/browser-extension-ids.js';
@@ -1171,6 +1171,33 @@ describe.each(storeBackends)('old extensions never bypass a stricter table ($nam
     await f.autonomy.deps.tables.change({ kind: 'user', id: 'jane' }, (t: any) => ({ ...t, cells: { act: 'ask' } }), { by: 'user:jane', via: 'profile', mayLoosen: true });
     await vi.waitFor(() => expect(f.broadcasts.length).toBeGreaterThan(pushed));
     expect(f.broadcasts.at(-1)!.message.policy.downloads).toBeUndefined();
+  });
+
+  it('another person’s task: their blocks, Asks and download Asks reach the owner’s extension policy, in siteAccess and the broadcast', async () => {
+    const f = await fixture({ open, fresh: true });
+    await table(f, 'full');
+    const exception = (key: string, cell: string, rows: string[] | '*', kinds?: string[]) => ({ id: `j_${key}`, rows, place: { kind: 'site', key }, cell, ...(kinds ? { kinds } : {}), at: 0, by: 'user:jane', via: 'profile' });
+    await f.autonomy.deps.tables.change({ kind: 'user', id: 'jane' }, (t: any) => ({ ...t, preset: 'full', cells: {}, exceptions: [
+      exception('casino.example', 'block', '*'), exception('forum.example', 'ask', ['read'], ['open']), exception('files.example', 'ask', ['act'], ['download'])] }),
+    { by: 'user:jane', via: 'profile', mayLoosen: true });
+    const janes = await f.task('jane');
+    const asked = f.run(janes.id, 'list_pages', { person: 'ada' });
+    await f.elicitations.answer(janes.id, (await f.card(janes.id)).id, 'ada', 'accept');
+    await asked;
+    expect(await f.run(janes.id, 'list_pages', { person: 'ada' })).toMatchObject({ status: 'done' });
+    // Ada's own settings say nothing of these sites; Jane's task is attached, so her rules bind Ada's browser too.
+    const policy = await f.service.policyFor(f.browser);
+    for (const said of [policy, f.broadcasts.at(-1)!.message.policy]) {
+      const local = (url: string) => siteAccess(sites, said, url, { consoleHosts: ['tavya.io'], siteOf: approxSite }).access;
+      expect(local('https://casino.example/')).toBe('blocked');
+      expect(local('https://www.casino.example/')).toBe('blocked');
+      expect(local('https://forum.example/')).not.toBe('allowed');
+      expect(local('https://www.forum.example/')).not.toBe('allowed');
+      expect(said.otherSites).toBe('ask');
+      // files.example opens, but its downloads are not the extension's to allow.
+      expect(siteRule(said, 'files.example').downloads).toBe(false);
+      expect(said.downloads).toBeUndefined();
+    }
   });
 
   it('(a) a stricter task attaches to a browser holding a looser policy and acts at once: it asks', async () => {

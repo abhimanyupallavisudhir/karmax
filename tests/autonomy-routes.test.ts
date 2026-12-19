@@ -68,7 +68,13 @@ describe('the person’s table: they loosen; an agent acting for them only tight
     const flood = Array.from({ length: 21 }, (_, i) => ({ rows: '*', place: { kind: 'site', key: `spam${i}.example` }, cell: 'block' }));
     const flooded = await f.call('PATCH', '/api/user/autonomy', agent, { addExceptions: flood });
     expect(flooded.status).toBe(400);
-    expect(flooded.body.error).toMatch(/At most 20 new exceptions/);
+    expect(flooded.body.error).toMatch(/At most 20 exceptions changed at a time/);
+    // No reserved or bare names: such a key would cover hosts nobody named.
+    for (const key of ['unnamed.invalid', 'com']) {
+      const odd = await f.call('PATCH', '/api/user/autonomy', agent, { addExceptions: [{ rows: '*', place: { kind: 'site', key }, cell: 'block' }] });
+      expect(odd.status).toBe(400);
+      expect(odd.body.error).toMatch(/not a site an exception can name/);
+    }
     // Careful asks to act but reads freely: with Read customized to Ask me, it stays so (else the switch would loosen Read).
     expect((await f.call('PATCH', '/api/user/autonomy', agent, { preset: 'careful' })).status).toBe(403);
     expect((await f.call('PATCH', '/api/user/autonomy', agent, { preset: 'careful', cells: { read: 'ask' } })).body).toMatchObject({ preset: 'careful', table: { read: 'ask' } });

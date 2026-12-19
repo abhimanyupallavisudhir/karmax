@@ -131,6 +131,17 @@ function mostSpecific(covering: readonly Exception[], row: Row, kind?: ActionKin
   }
   return best;
 }
+/** What decides `row` (and `kind`) among `covering`, before the table: a block covering the place, else the most specific exception. */
+type CellParts = { block: boolean; best?: Exception };
+function cellParts(covering: readonly Exception[], row: Row, kind?: ActionKind): CellParts {
+  return { block: covering.some((exception) => exception.cell === 'block' && matches(exception, row, kind)), best: mostSpecific(covering, row, kind) };
+}
+/** The cell from its parts, at a place whose sensitive entry is `specificLength` long (0: not sensitive). */
+function cellOfParts({ block, best }: CellParts, table: Table, row: Row, specificLength: number): ExceptionCell {
+  if (block) return 'block';
+  if (best && specificLength && strictness(best.cell) < strictness(table[row]) && best.place.key.length < specificLength) return table[row];
+  return best?.cell ?? table[row];
+}
 /**
  * THE cell (decide() and isTighter both evaluate through it): a block covering the place wins; else
  * the most specific exception, unless the place is a sensitive entry (`specific`: its sites.json
@@ -138,10 +149,7 @@ function mostSpecific(covering: readonly Exception[], row: Row, kind?: ActionKin
  * google.com never reaches mail.google.com; a stricter rule always does; else the table.
  */
 function cellFrom(covering: readonly Exception[], table: Table, row: Row, specific: string | undefined, kind?: ActionKind): ExceptionCell {
-  if (covering.some((exception) => exception.cell === 'block' && matches(exception, row, kind))) return 'block';
-  const exception = mostSpecific(covering, row, kind);
-  if (exception && specific && strictness(exception.cell) < strictness(table[row]) && exception.place.key.length < specific.length) return table[row];
-  return exception?.cell ?? table[row];
+  return cellOfParts(cellParts(covering, row, kind), table, row, specific?.length ?? 0);
 }
 const coveringOf = (exceptions: readonly Exception[], place: Place | undefined) => place ? exceptions.filter((exception) => placeCovers(exception.place, place)) : [];
 /** coveringOf, indexed: a site's covering rules are those keyed by one of its domain suffixes (or `*`), found by lookup, not by a scan. */
@@ -175,63 +183,133 @@ export function cellAt(settings: Pick<AutonomySettings, 'preset' | 'cells' | 'ex
 
 // ── tighter / looser ───────────────────────────────────────────────────────
 const exceptionSignature = (e: Exception) => JSON.stringify([e.rows === '*' ? '*' : [...e.rows].sort(), e.place.kind, e.place.key.toLowerCase(), e.cell, e.kinds ? [...e.kinds].sort() : null]);
-/** A host no rule names but `*` (what an unnamed site is judged as). */
-const UNNAMED: Place = { kind: 'site', key: 'unnamed.invalid' };
-
 /**
- * Is `after` no looser than `before` anywhere (planned/autonomy § Decisions 6)? Evaluated through
- * cellFrom, as decide() evaluates, at every place a changed exception covers:
- * - the table may only tighten (rows nothing names fall back to it);
- * - a site's cell is decided by the exceptions covering it, so every host is judged like the longest
- *   key either side names that covers it; each such key is judged as an ordinary host and as a
- *   sensitive one at every entry depth that changes which rules may loosen it (one per covering
- *   key's length, and deeper than all);
- * - every kind an exception narrows to, and none;
- * - the preset may only move stricter; turning the burst brake off is loosening.
- * Cost: linear in the exceptions per affected place, so a person's 1 000 exceptions stay cheap.
+ * A host no exception names: only `*` covers it (an empty key: no rule's key covers it, since keys are
+ * never empty). Never a made-up host name, which a rule keyed like it would also cover.
  */
-export function isTighter(before: AutonomySettings, after: AutonomySettings): boolean {
-  if (presetStrictness(after.preset) < presetStrictness(before.preset)) return false;
-  if (before.burstBrake && !after.burstBrake) return false;
-  const tableBefore = tableOf(before), tableAfter = tableOf(after);
-  if (ROWS.some((row) => strictness(tableAfter[row]) < strictness(tableBefore[row]))) return false;
-  // Which exceptions changed (a multiset difference by what they say, not their ids).
+export const UNNAMED_SITE: Place = Object.freeze({ kind: 'site', key: '' }) as Place;
+
+/** The exceptions `after` adds and the ones it drops, by what they say (a multiset difference; ids do not count). */
+export function exceptionChanges(before: AutonomySettings, after: AutonomySettings): { added: Exception[]; removed: Exception[] } {
   const count = new Map<string, number>();
   for (const e of before.exceptions) { const key = exceptionSignature(e); count.set(key, (count.get(key) ?? 0) + 1); }
-  for (const e of after.exceptions) { const key = exceptionSignature(e); count.set(key, (count.get(key) ?? 0) - 1); }
-  const changedKeys = new Set([...count].filter(([, n]) => n !== 0).map(([key]) => key));
-  if (!changedKeys.size) return true;
-  const changed = [...before.exceptions, ...after.exceptions].filter((e) => changedKeys.has(exceptionSignature(e)));
+  const added: Exception[] = [];
+  for (const e of after.exceptions) {
+    const key = exceptionSignature(e), n = count.get(key) ?? 0;
+    if (n > 0) count.set(key, n - 1); else added.push(e);
+  }
+  const removed: Exception[] = [];
+  for (const e of before.exceptions) {
+    const key = exceptionSignature(e), n = count.get(key) ?? 0;
+    if (n > 0) { removed.push(e); count.set(key, n - 1); }
+  }
+  return { added, removed };
+}
+
+/**
+ * Do `after`'s exceptions leave every place no looser than `before`'s (tables compared by the caller)?
+ * Evaluated through cellParts/cellOfParts, as decide() evaluates, at every place a changed exception covers:
+ * - a site's cell is decided by the exceptions covering it, so every host is judged like the longest
+ *   key either side names that covers it, and a host no key names (UNNAMED_SITE) when `*` changed;
+ * - each as an ordinary host and as a sensitive one at every entry length that changes which
+ *   exception may loosen it (the step points of cellOfParts: 1 and each side's best key + 1);
+ * - every kind an exception narrows to, and none.
+ * Cost: places × rows × kinds × the exceptions covering each place: bounded by the caps on a change
+ * (EXCEPTIONS_PER_PERSON exceptions, keys of at most SITE_KEY_LABELS labels).
+ */
+function exceptionsTighter(before: AutonomySettings, after: AutonomySettings, tableBefore: Table, tableAfter: Table): boolean {
+  const { added, removed } = exceptionChanges(before, after);
+  const changed = [...added, ...removed];
+  if (!changed.length) return true;
   const kinds = new Set<ActionKind | undefined>([undefined]);
   for (const e of [...before.exceptions, ...after.exceptions]) for (const kind of e.kinds ?? []) kinds.add(kind);
-  // Places: every key named either side that a changed exception covers (and a host only `*` covers).
   const named = new Map<string, Place>();
-  for (const e of [...before.exceptions, ...after.exceptions, ...(changed.some((e) => e.place.key === '*') ? [{ place: UNNAMED }] : [])])
+  for (const e of [...before.exceptions, ...after.exceptions])
     if (e.place.key !== '*' || e.place.kind !== 'site') named.set(`${e.place.kind}:${e.place.key.toLowerCase()}`, e.place);
+  if (changed.some((e) => e.place.kind === 'site' && e.place.key === '*')) named.set('site:', UNNAMED_SITE);
   const indexBefore = coveringIndex(before.exceptions), indexAfter = coveringIndex(after.exceptions), indexChanged = coveringIndex(changed);
+  const forRow = (list: readonly Exception[], row: Row) => list.filter((e) => e.rows === '*' || e.rows.includes(row));
   for (const place of named.values()) {
-    if (!indexChanged(place).length) continue;
+    const touching = indexChanged(place);
+    if (!touching.length) continue;
     const coverBefore = indexBefore(place), coverAfter = indexAfter(place);
-    const depths = new Set<number>([0]);
-    if (place.kind === 'site') for (const e of [...coverBefore, ...coverAfter]) { depths.add(e.place.key.length); depths.add(e.place.key.length + 1); }
-    for (const depth of depths) {
-      const specific = depth ? 'x'.repeat(depth) : undefined;
-      for (const row of ROWS) for (const kind of kinds)
-        if (strictness(cellFrom(coverAfter, tableAfter, row, specific, kind)) < strictness(cellFrom(coverBefore, tableBefore, row, specific, kind))) return false;
+    // Only a (row, kind) some changed exception matches can change (the rest compare equal sets, over a table
+    // the caller found no looser): its rows, and its kinds (all of them when one names none).
+    const rows = new Set<Row>(touching.flatMap((e) => e.rows === '*' ? [...ROWS] : e.rows));
+    const touchedKinds = touching.some((e) => !e.kinds) ? kinds : new Set<ActionKind | undefined>(touching.flatMap((e) => e.kinds ?? []));
+    for (const row of rows) {
+      const rowBefore = forRow(coverBefore, row), rowAfter = forRow(coverAfter, row);
+      for (const kind of touchedKinds) {
+        const partsBefore = cellParts(rowBefore, row, kind), partsAfter = cellParts(rowAfter, row, kind);
+        const lengths = place.kind !== 'site' ? [0] : [0, 1, (partsBefore.best?.place.key.length ?? 0) + 1, (partsAfter.best?.place.key.length ?? 0) + 1];
+        for (const length of lengths)
+          if (strictness(cellOfParts(partsAfter, tableAfter, row, length)) < strictness(cellOfParts(partsBefore, tableBefore, row, length))) return false;
+      }
     }
   }
   return true;
 }
 
-/** What loosened, in words (for a refusal): the first row that did, else the preset or the brake. */
+/**
+ * What `after` loosens compared with `before`, in words (for a refusal), or undefined when it is no
+ * looser anywhere (planned/autonomy § Decisions 6): the preset may only move stricter, the table
+ * may only tighten row by row, turning the burst brake off is loosening, and every place keeps a
+ * cell at least as strict. One evaluation: callers ask this once per change.
+ */
 export function loosening(before: AutonomySettings, after: AutonomySettings): string | undefined {
-  if (isTighter(before, after)) return undefined;
   if (presetStrictness(after.preset) < presetStrictness(before.preset)) return `switch to ${PRESET_LABELS[after.preset]}`;
   if (before.burstBrake && !after.burstBrake) return 'turn the burst brake off';
-  const a = tableOf(after), b = tableOf(before);
-  const row = ROWS.find((r) => strictness(a[r]) < strictness(b[r]));
+  const tableBefore = tableOf(before), tableAfter = tableOf(after);
+  const row = ROWS.find((r) => strictness(tableAfter[r]) < strictness(tableBefore[r]));
   if (row) return `let agents ${ROW_LABELS[row].toLowerCase()} with less checking`;
-  return 'loosen an exception';
+  return exceptionsTighter(before, after, tableBefore, tableAfter) ? undefined : 'loosen an exception';
+}
+
+/** Is `after` no looser than `before` anywhere? (`loosening` says what, in one evaluation.) */
+export const isTighter = (before: AutonomySettings, after: AutonomySettings): boolean => loosening(before, after) === undefined;
+
+// ── what a change may write ────────────────────────────────────────────────
+/** Exceptions a person keeps at most (written by anyone; older stored tables are still read up to EXCEPTIONS_MAX). */
+export const EXCEPTIONS_PER_PERSON = 300;
+/** Exceptions one change by someone who may only tighten (an agent) may add, drop or edit. */
+export const EXCEPTIONS_PER_AGENT_CHANGE = 20;
+/** Labels a site key may have at most (a.b.c.d.e.f.example.com is 8). */
+export const SITE_KEY_LABELS = 8;
+const RESERVED_TLDS = new Set(['invalid', 'localhost', 'test']);
+const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+/**
+ * Why a site key is not one an exception can name, or undefined: `*`; a public host (2–8 LDH labels,
+ * not a bare top-level domain, not under .invalid, .localhost or .test); an IPv4 address; or a host,
+ * IPv4 or bracketed IPv6 address with a port (matched exactly, so it covers nothing else).
+ */
+export function siteKeyProblem(key: string): string | undefined {
+  if (key === '*') return undefined;
+  const port = /^(.+):(\d{1,5})$/.exec(key);
+  const host = port ? port[1]! : key;
+  if (port && /^\[[0-9a-f:]+\]$/.test(host)) return undefined;
+  if (IPV4.test(host)) return undefined;
+  const labels = host.split('.');
+  const plausible = labels.every((label) => LABEL.test(label)) && labels.length <= SITE_KEY_LABELS
+    && (port ? true : labels.length >= 2 && !RESERVED_TLDS.has(labels.at(-1)!) && !/^\d+$/.test(labels.at(-1)!));
+  return plausible ? undefined : `${key} is not a site an exception can name (a public host such as shop.example.com, at most ${SITE_KEY_LABELS} labels)`;
+}
+
+/**
+ * What may not be written, or undefined: new site keys must be plausible (siteKeyProblem), a person
+ * keeps at most EXCEPTIONS_PER_PERSON exceptions, and someone who may only tighten changes at most
+ * EXCEPTIONS_PER_AGENT_CHANGE (added, removed or edited) at a time. These bound isTighter's work.
+ */
+export function changeProblem(before: AutonomySettings, after: AutonomySettings, { mayLoosen, restoring = false }: { mayLoosen: boolean;
+  /** Undo: back to a table that was stored before (its keys and size were accepted then, or by the migration). */
+  restoring?: boolean }): string | undefined {
+  const { added, removed } = exceptionChanges(before, after);
+  if (!restoring) for (const e of added) if (e.place.kind === 'site') { const problem = siteKeyProblem(e.place.key); if (problem) return problem; }
+  if (!restoring && after.exceptions.length > EXCEPTIONS_PER_PERSON && after.exceptions.length > before.exceptions.length)
+    return `At most ${EXCEPTIONS_PER_PERSON} exceptions: remove some first (Profile → Autonomy), or set the table instead`;
+  if (!mayLoosen && Math.max(added.length, removed.length) > EXCEPTIONS_PER_AGENT_CHANGE)
+    return `At most ${EXCEPTIONS_PER_AGENT_CHANGE} exceptions changed at a time`;
+  return undefined;
 }
 
 // ── the card shortcuts ─────────────────────────────────────────────────────

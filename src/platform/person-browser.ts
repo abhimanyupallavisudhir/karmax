@@ -33,7 +33,7 @@ import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
 import { readAvatarCall } from './avatar-decisions.js';
 import { PERSON_BROWSER_ACTIONS } from '../domain/person-browser-tool.js';
-import { PRESETS, tableOf, type ActionKind, type AutonomySettings, type Cell, type Place, type Row } from '../domain/autonomy.js';
+import { PRESETS, tableOf, UNNAMED_SITE, type ActionKind, type AutonomySettings, type Cell, type Place, type Row } from '../domain/autonomy.js';
 import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/decide.js';
 import { LooseningRefused } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
@@ -387,7 +387,12 @@ export class PersonBrowser {
       if (now - info.at > ATTACHED_MS && ![...connection.pages].some((page) => page.startsWith(`${taskId}:`))) connection.attached.delete(taskId);
     const judges = connection.attached.size ? [...connection.attached].map(([taskId, info]) => ({ taskId, ...info }))
       : [{ taskId: '', organizationId: '', projectId: '', person: owner }];
-    const allowedForAll = async (action: Omit<Action, 'what' | 'outward' | 'surface'>, site?: string) => {
+    /**
+     * decide() for every attached task, strictest wins: allow only if each allows; block if each blocks (one
+     * task's block, another's allow: ask, so the extension asks the server, which answers per task); else ask.
+     */
+    const strictestFor = async (action: Omit<Action, 'what' | 'outward' | 'surface'>, site?: string): Promise<'allow' | 'ask' | 'block'> => {
+      let allowAll = true, blockAll = true;
       for (const task of judges) {
         const full: Action = { surface: 'browser', what: '', outward: false, ...action, owner: { kind: 'user', userId: owner } };
         const sharing = await this.sharingFor(owner, task.person, stored.sharing);
@@ -396,31 +401,32 @@ export class PersonBrowser {
         if (verdict.verdict === 'ask' && verdict.cause === 'cell' && site && task.taskId && action.kind === 'open'
           && await this.deps.store.kvGet(siteOkKey(owner, task.taskId, site)))
           verdict = await this.deps.autonomy.decide(this.actor(task, owner), full, { ...sharing, intent: {} });
-        if (verdict.verdict !== 'allow') return false;
+        if (verdict.verdict !== 'allow') allowAll = false;
+        if (verdict.verdict !== 'block') blockAll = false;
       }
-      return true;
+      return allowAll ? 'allow' : blockAll ? 'block' : 'ask';
     };
+    // Every person whose settings judge a task here: the owner, and each attached task's person (their own table, exceptions and blocks).
+    const people = new Set<string>([owner]);
+    for (const task of judges) if (task.person) people.add(task.person);
+    const exceptions = (await Promise.all([...people].map(async (id) => id === owner ? settings : this.tables.get({ kind: 'user', id }))))
+      .flatMap((each) => each.exceptions.filter((e) => e.place.kind === 'site'));
     const out: Record<string, SitePolicyRule> = {};
     const keys = new Set<string>(connection.learned);
-    for (const exception of settings.exceptions) {
-      if (exception.place.kind !== 'site' || exception.place.key === '*') continue;
-      if (exception.cell === 'block') out[exception.place.key] = { access: 'blocked' };
-      else keys.add(exception.place.key);
-    }
-    for (const key of keys) {
-      if (out[key]) continue;
+    for (const exception of exceptions) if (exception.place.key !== '*') keys.add(exception.place.key);
+    for (const key of [...keys].sort()) {
       const where = this.sitePlaceOfKey(key);
       if (!where.place) continue;
-      // Not open to every attached task: said, so a shorter allowed key does not reach it (the longest key decides a host).
-      if (!(await allowedForAll({ row: where.row, place: where.place, kind: 'open' }, where.site))) { out[key] = { access: 'ask' }; continue; }
-      out[key] = { access: 'allowed', ...(await allowedForAll({ row: where.row === 'sensitive' ? 'sensitive' : 'act', place: where.place, kind: 'download' })) ? { downloads: true } : {} };
+      // Not open to every attached task: said (blocked or ask), so a shorter allowed key does not reach it (the longest key decides a host).
+      const open = await strictestFor({ row: where.row, place: where.place, kind: 'open' }, where.site);
+      if (open !== 'allow') { out[key] = { access: open === 'block' ? 'blocked' : 'ask' }; continue; }
+      out[key] = { access: 'allowed', ...(await strictestFor({ row: where.row === 'sensitive' ? 'sensitive' : 'act', place: where.place, kind: 'download' })) === 'allow' ? { downloads: true } : {} };
     }
-    // Sites nobody named: open everywhere only if every attached task may, and no exception reads stricter somewhere.
-    const nowhere: Place = { kind: 'site', key: 'tavya-unnamed.invalid' };
-    const readTighter = settings.exceptions.some((e) => e.place.kind === 'site' && (e.rows === '*' || e.rows.includes('read')) && e.cell !== 'do');
-    const otherSites = !readTighter && (await allowedForAll({ row: 'read', place: nowhere, kind: 'open' })) ? 'allow' : 'ask';
-    const downloadTighter = settings.exceptions.some((e) => e.place.kind === 'site' && e.place.key !== '*' && (e.rows === '*' || e.rows.includes('act')) && e.cell !== 'do');
-    const downloads = !downloadTighter && (await allowedForAll({ row: 'act', place: nowhere, kind: 'download' }));
+    // Sites nobody named: open everywhere only if every attached task may, and no one's exception reads stricter somewhere.
+    const readTighter = exceptions.some((e) => (e.rows === '*' || e.rows.includes('read')) && e.cell !== 'do');
+    const otherSites = !readTighter && (await strictestFor({ row: 'read', place: UNNAMED_SITE, kind: 'open' })) === 'allow' ? 'allow' : 'ask';
+    const downloadTighter = exceptions.some((e) => e.place.key !== '*' && (e.rows === '*' || e.rows.includes('act')) && e.cell !== 'do');
+    const downloads = !downloadTighter && (await strictestFor({ row: 'act', place: UNNAMED_SITE, kind: 'download' })) === 'allow';
     return { sites: out, otherSites, ordinaryActions: 'ask', stopped: !!stored.stopped, decide: 1, ...(downloads ? { downloads: 'allow' } : {}) };
   }
 

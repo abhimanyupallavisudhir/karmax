@@ -11,15 +11,13 @@
  * session (their console or CLI) has; the routes decide that.
  */
 import type { Store } from '../../store/db.js';
-import { defaultSettings, isTighter, loosening, normalizeSettings, type AutonomySettings, type Preset } from '../../domain/autonomy.js';
+import { changeProblem, defaultSettings, loosening, normalizeSettings, type AutonomySettings, type Preset } from '../../domain/autonomy.js';
 import { ValidationError } from '../errors.js';
 
 export type Scope = AutonomySettings['scope'];
 export const tableKey = (scope: Scope) => `autonomy-table:${scope.kind}:${scope.id}`;
 /** How long a cached table may serve without a re-read (bounds another app's write being unseen). */
 export const CACHE_MS = 1_000;
-/** New exceptions one change by an agent (or anyone who may only tighten) may add. */
-export const AGENT_EXCEPTIONS_PER_CHANGE = 20;
 
 /** A write that would loosen, by someone who may only tighten (403 at the routes). */
 export class LooseningRefused extends Error {
@@ -81,7 +79,7 @@ export class AutonomyTables {
    * `expectVersion`: refuse if the table moved on since the caller read it (Undo).
    */
   async change(scope: Scope, edit: (settings: AutonomySettings) => AutonomySettings | void,
-    who: { by: string; via: string; mayLoosen: boolean; expectVersion?: number; force?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
+    who: { by: string; via: string; mayLoosen: boolean; expectVersion?: number; force?: boolean; restoring?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
     const key = tableKey(scope);
     for (let attempt = 0; attempt < 8; attempt++) {
       const raw = await this.store.kvGet(key);
@@ -93,10 +91,11 @@ export class AutonomyTables {
       const edited = normalizeSettings(edit(draft) ?? draft, scope);
       if (!who.force && JSON.stringify({ ...edited, version: 0, updatedAt: 0, updatedBy: '' }) === JSON.stringify({ ...before, version: 0, updatedAt: 0, updatedBy: '' }))
         return { before, after: before, changed: false };
-      // Someone who may only tighten (an agent) adds at most a few exceptions at a time: each is checked against all others.
-      if (!who.mayLoosen && edited.exceptions.length - before.exceptions.length > AGENT_EXCEPTIONS_PER_CHANGE)
-        throw new ValidationError(`At most ${AGENT_EXCEPTIONS_PER_CHANGE} new exceptions at a time`);
-      if (!who.mayLoosen && !isTighter(before, edited)) throw new LooseningRefused(loosening(before, edited) ?? 'loosen it');
+      // Bounded before it is judged (plausible keys, at most 300 exceptions, an agent's change at most 20 of them), then judged once.
+      const problem = changeProblem(before, edited, { mayLoosen: who.mayLoosen, restoring: !!who.restoring });
+      if (problem) throw new ValidationError(problem);
+      const looser = who.mayLoosen ? undefined : loosening(before, edited);
+      if (looser) throw new LooseningRefused(looser);
       const after: AutonomySettings = { ...edited, version: before.version + 1, updatedAt: this.now(), updatedBy: who.by };
       const json = JSON.stringify(after);
       if (!(await this.store.kvCompareAndSet(key, raw, json))) continue;
@@ -131,6 +130,6 @@ export class AutonomyTables {
     if (!row) throw new ValidationError(`No change ${version} to undo`);
     const change = this.record(scope, row);
     const back = change.before ?? defaultSettings(scope, this.options.defaultPreset?.(scope));
-    return this.change(scope, () => ({ ...back }), { by: who.by, via: 'undo', mayLoosen: who.mayLoosen, expectVersion: version, force: true });
+    return this.change(scope, () => ({ ...back }), { by: who.by, via: 'undo', mayLoosen: who.mayLoosen, expectVersion: version, force: true, restoring: true });
   }
 }

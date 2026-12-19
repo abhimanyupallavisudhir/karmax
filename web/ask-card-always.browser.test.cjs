@@ -1,7 +1,8 @@
 // A browser ask card's Always ▾ (wiki features/autonomy § Cards): “Always
 // here” and “Always this kind” apply in one click (then Done · Undo); “Switch
 // to <preset>” is confirmed in place — its first click turns it into
-// “Confirm · <what changes>”, and only the second applies it; the next preset
+// “Confirm · <what changes>”, and only a second click at least 400 ms later
+// applies it (a double-click only arms it); the next preset
 // is never skipped: Delegated without an Authorizer is a link to choosing one.
 // Run: node web/ask-card-always.browser.test.cjs   (ASK_SCREENSHOTS=<dir> also saves screenshots)
 const assert = require('node:assert/strict');
@@ -56,8 +57,26 @@ const card = (id, shortcuts) => ({ id, taskId: 't', organizationId: 'o', status:
       assert.equal(sent.length, 0);
       assert.equal(await ask.locator('details.ask-always').evaluate((d) => d.open), true);
       if (shots) await page.screenshot({ path: `${shots}/ask-card-confirm.png` });
+      await new Promise((resolve) => setTimeout(resolve, 450));
       await item.click();
       await page.waitForFunction(() => true);
+      assert.deepEqual(sent.filter((s) => s.path === '/api/autonomy/shortcut').map((s) => s.body), [{ card: 'el_1', task: 't', kind: 'preset' }]);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    // A fast double-click only arms it: the confirming click must come after the preview could be read.
+    {
+      const { page, context, sent, errors, ask } = await open([{ kind: 'preset', label: 'Switch to Delegated', preview: 'Sensitive places, Security, Lending access: Authorizer' }]);
+      await ask.locator('summary').click();
+      const item = ask.locator('[data-ask-shortcut="preset"]');
+      await item.dblclick();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(sent.length, 0);
+      assert.match((await item.innerText()).replace(/\s+/g, ' '), /^Confirm · /);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await item.click();
+      await page.waitForFunction(() => true);
+      await new Promise((resolve) => setTimeout(resolve, 200));
       assert.deepEqual(sent.filter((s) => s.path === '/api/autonomy/shortcut').map((s) => s.body), [{ card: 'el_1', task: 't', kind: 'preset' }]);
       assert.deepEqual(errors, []);
       await context.close();

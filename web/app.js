@@ -37827,6 +37827,8 @@ function placeAskMenu(details) {
 // One open menu at a time; it closes when the page scrolls under it, or on a click elsewhere.
 document.addEventListener('scroll', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }), true);
 document.addEventListener('click', (event) => document.querySelectorAll('details.ask-always[open]').forEach((d) => { if (!d.contains(event.target)) d.open = false; }));
+/** How long after arming “Switch to <preset>” its confirming click is ignored. */
+const ASK_CONFIRM_MS = 400;
 /** Always ▾ on any ask card under `root`: changes the person's table, answers the card, then Done · Undo. */
 function wireAskShortcuts(root, onDone) {
   root?.querySelectorAll('[data-ask-card] details.ask-always:not([data-wired])').forEach((details) => {
@@ -37837,10 +37839,12 @@ function wireAskShortcuts(root, onDone) {
     button.dataset.wired = '1';
     button.addEventListener('click', async (event) => {
       const card = button.closest('[data-ask-card]');
-      // Switch to <preset>: the first click asks to confirm, saying what changes; the second applies it.
-      if (button.dataset.askConfirm !== undefined && !button.dataset.armed) {
+      // Switch to <preset>: the first click asks to confirm, saying what changes; a second one applies it,
+      // but not within ASK_CONFIRM_MS of the first (a double-click only arms it: the preview must be readable first).
+      if (button.dataset.askConfirm !== undefined && (!button.dataset.armed || Date.now() - Number(button.dataset.armed) < ASK_CONFIRM_MS)) {
         event.preventDefault();
-        button.dataset.armed = '1';
+        if (button.dataset.armed) return;
+        button.dataset.armed = String(Date.now());
         button.classList.add('armed');
         button.innerHTML = `Confirm${button.dataset.askConfirm ? ` · <span class="ask-always-preview">${esc(button.dataset.askConfirm)}</span>` : ''}`;
         placeAskMenu(button.closest('details'));

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyShortcut, cellAt, defaultSettings, isTighter, nearestStricterPreset, nextPreset, normalizeSettings, presetPreview, PRESETS, PRESETS_ORDER, ROWS,
-  strictestTable, strictness, tableOf, taskAutonomyTighter, type AutonomySettings, type Row,
+  strictestTable, strictness, tableOf, taskAutonomyTighter, ACTION_KINDS, type AutonomySettings, type Exception, type ExceptionCell, type Row,
 } from '../src/domain/autonomy.js';
 import { judge, type Action, type JudgeInput } from '../src/platform/autonomy/decide.js';
 import { AutonomyTables } from '../src/platform/autonomy/tables.js';
@@ -92,6 +92,84 @@ describe('presets and tables', () => {
     const everywhere = settingsOf('balanced', { exceptions: [...many, { id: 'all', rows: ['act'], place: { kind: 'site', key: '*' }, cell: 'ask', ...at }] });
     expect(isTighter(before, everywhere)).toBe(true);
     expect(performance.now() - started).toBeLessThan(150);
+  });
+
+  it('isTighter names no magic host: a rule keyed like a reserved name never hides the hosts no rule names', () => {
+    const at = { at: 0, by: '', via: 'api' as const };
+    const rule = (key: string, cell: ExceptionCell, id = key) => ({ id, rows: '*' as const, place: { kind: 'site' as const, key }, cell, ...at });
+    const before = settingsOf('full', { exceptions: [rule('*', 'ask')] });
+    const evil = browser.sitePlace('https://evil.com/').place!;
+    for (const after of [
+      settingsOf('full', { exceptions: [rule('unnamed.invalid', 'block')] }),
+      settingsOf('full', { exceptions: [rule('invalid', 'block')] }),
+      settingsOf('full', { exceptions: [rule('*', 'do'), rule('invalid', 'block')] }),
+      settingsOf('full', { exceptions: [rule('*', 'do'), rule('tavya-unnamed.invalid', 'block')] }),
+    ]) {
+      expect(strictness(cellAt(after, 'read', evil, 'open'))).toBeLessThan(strictness(cellAt(before, 'read', evil, 'open')));
+      expect(isTighter(before, after)).toBe(false);
+    }
+    // Moving `*` stricter is a tightening; a sensitive host no rule names is judged too.
+    expect(isTighter(before, settingsOf('full', { exceptions: [rule('*', 'block')] }))).toBe(true);
+    expect(isTighter(settingsOf('balanced', { exceptions: [{ ...rule('*', 'do'), rows: ['act'] }] }), settingsOf('balanced'))).toBe(true);
+    expect(isTighter(settingsOf('balanced'), settingsOf('balanced', { exceptions: [{ ...rule('*', 'do'), rows: ['act'] }] }))).toBe(true);
+    expect(isTighter(settingsOf('careful'), settingsOf('careful', { exceptions: [{ ...rule('*', 'do'), rows: ['act'] }] }))).toBe(false);
+  });
+
+  it('an exception names a plausible public host: no reserved names, no bare top-level domain, LDH labels, at most 8 labels', async () => {
+    const store = await Store.create(':memory:');
+    try {
+      const tables = new AutonomyTables(store);
+      const add = (key: string, mayLoosen = true) => tables.change(ada, (t) => ({ ...t, exceptions: [...t.exceptions,
+        { id: `x_${key}`, rows: '*', place: { kind: 'site', key }, cell: 'block', at: 1, by: '', via: 'api' }] }), { by: 'user:ada', via: 'profile', mayLoosen });
+      for (const key of ['invalid', 'unnamed.invalid', 'a.localhost', 'localhost', 'x.test', 'com', 'a_b.example.com', 'a..example.com', '-a.example.com', 'a.b.c.d.e.f.g.h.example.com'])
+        await expect(add(key), key).rejects.toThrow(/not a site an exception can name/);
+      for (const key of ['shop.example', 'a.b.c.d.e.f.example.com', 'xn--bcher-kva.example', '127.0.0.1:3000', 'localhost:5173', '*']) await add(key);
+      expect((await tables.get(ada)).exceptions).toHaveLength(6);
+    } finally { await store.close(); }
+  });
+
+  it('a change is bounded: an agent changes at most 20 exceptions (added, removed or edited), a person keeps at most 300', async () => {
+    const store = await Store.create(':memory:');
+    try {
+      const tables = new AutonomyTables(store);
+      const at = { at: 1, by: '', via: 'api' as const };
+      const make = (n: number, prefix: string) => Array.from({ length: n }, (_, i) => ({ id: `${prefix}${i}`, rows: '*' as const, place: { kind: 'site' as const, key: `${prefix}${i}.example` }, cell: 'ask' as const, ...at }));
+      await tables.change(ada, (t) => ({ ...t, exceptions: make(100, 's') }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+      // A whole-list PATCH that blocks 21 of them: the same count, 21 changed.
+      await expect(tables.change(ada, (t) => ({ ...t, exceptions: t.exceptions.map((e, i) => i < 21 ? { ...e, cell: 'block' as const } : e) }),
+        { by: 'task-agent:t1:do', via: 'api', mayLoosen: false })).rejects.toThrow(/At most 20 exceptions/);
+      await tables.change(ada, (t) => ({ ...t, exceptions: t.exceptions.map((e, i) => i < 20 ? { ...e, cell: 'block' as const } : e) }),
+        { by: 'task-agent:t1:do', via: 'api', mayLoosen: false });
+      // The person: up to 300, refused beyond with what to do.
+      await tables.change(ada, (t) => ({ ...t, exceptions: [...t.exceptions, ...make(200, 'p')] }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+      await expect(tables.change(ada, (t) => ({ ...t, exceptions: [...t.exceptions, ...make(1, 'q')] }), { by: 'user:ada', via: 'profile', mayLoosen: true }))
+        .rejects.toThrow(/At most 300 exceptions/);
+    } finally { await store.close(); }
+  });
+
+  it('isTighter at the caps stays fast: 300 exceptions over nested keys 8 labels deep, 20 changed, under 50 ms', () => {
+    const at = { at: 0, by: '', via: 'api' as const };
+    const cells = ['do', 'ask', 'authorizer', 'block'] as const;
+    const kinds = [undefined, ...ACTION_KINDS.map((k) => [k])];
+    const chain = ['example.com', 'a.example.com', 'a.a.example.com', 'a.a.a.example.com', 'a.a.a.a.example.com', 'a.a.a.a.a.example.com', 'a.a.a.a.a.a.example.com'];
+    const exceptions: Exception[] = [];
+    // 140 on the chain (every row, kind and cell), 140 leaves 8 labels deep under it.
+    for (let i = 0; i < 140; i++) exceptions.push({ id: `c${i}`, rows: i % 7 ? [ROWS[i % 6]!] : '*', place: { kind: 'site', key: chain[i % 7]! },
+      cell: cells[i % 3]!, ...(kinds[i % 10] ? { kinds: kinds[i % 10] as never } : {}), ...at });
+    for (let i = 0; i < 140; i++) exceptions.push({ id: `l${i}`, rows: [ROWS[i % 6]!], place: { kind: 'site', key: `l${i}.a.a.a.a.a.a.example.com` },
+      cell: cells[i % 3]!, ...(kinds[i % 10] ? { kinds: kinds[i % 10] as never } : {}), ...at });
+    const before = settingsOf('balanced', { exceptions });
+    const added = Array.from({ length: 20 }, (_, i) => ({ id: `n${i}`, rows: [ROWS[i % 6]!], place: { kind: 'site' as const, key: i % 2 ? 'example.com' : '*' },
+      cell: 'block' as const, ...(kinds[i % 10] ? { kinds: kinds[i % 10] as never } : {}), ...at }));
+    const after = settingsOf('balanced', { exceptions: [...exceptions, ...added] });
+    const times: number[] = [];
+    for (let n = 0; n < 5; n++) {
+      const started = performance.now();
+      expect(isTighter(before, after)).toBe(true);
+      expect(isTighter(after, before)).toBe(false);
+      times.push(performance.now() - started);
+    }
+    expect(Math.min(...times) / 2).toBeLessThan(50);
   });
 
   it('the next preset never skips one: Delegated without an Authorizer says so and links to choosing one', () => {
