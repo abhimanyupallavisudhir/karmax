@@ -11,7 +11,7 @@ const fn = (name) => { const at = src.search(new RegExp(`^(?:async )?function ${
 // view's pending-decision count is the server's word on how many there are.
 function page(server) {
   const reads = [];
-  const ctx = vm.createContext({
+  const ctx = vm.createContext({ withStatusPending: v => v, statusClock: 0,
     S: { selected: 't', projectId: 'p', tasks: [], taskOpenEpoch: 1, view: { taskId: 't', pendingDecisions: 1 },
       approvalRequests: [{ id: 'old', status: 'pending' }], permissionRequests: [], authorizationRequests: [], approvalItems: [], connections: [],
       taskApprovalsFor: 't', taskApprovalsCount: 1 },
@@ -78,7 +78,7 @@ test('a slower superseded reload never overwrites a newer one', async () => {
 // video-explainers #4: the task's creator could not see srajma/dam-videos. Only
 // the repository's GitHub admins the request was routed to may decide it.
 test('a GitHub access request offers its decision only to the admins it was routed to', () => {
-  const ctx = vm.createContext({ S: { user: 'owner' }, esc: (value) => String(value),
+  const ctx = vm.createContext({ withStatusPending: v => v, statusClock: 0, S: { user: 'owner' }, esc: (value) => String(value),
     principalLabel: (principal) => ({ owner: 'Ann Owner' })[principal.userId] ?? principal.userId, authorizerLabel: (principal) => principal });
   vm.runInContext(src.slice(src.indexOf('const APPROVAL_PRINCIPAL ='), src.indexOf('function approvalOrg(', src.indexOf('const APPROVAL_PRINCIPAL ='))), ctx); // the approver's budget pill beside "Decided by"
   vm.runInContext(['repositoryAccessRequestRows', 'ignoredChip', 'ignoreRequestButton', 'mayApproveRequest', 'authorizerRouteHtml', 'deciderLineHtml', 'policyTip'].map(fn).join('\n'), ctx);

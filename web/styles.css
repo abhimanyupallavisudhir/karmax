@@ -1561,6 +1561,14 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-reply-show { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 @keyframes status-reply-sent { 0%, 85% { opacity: 1; } 100% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .status-reply-sent { animation: none; } }
+/* A save that failed or had no answer: one line under the item, and Retry (wiki features/task-status § One click). */
+.todo-item:has(> .status-save-error) { flex-wrap: wrap; }
+.status-save-error { flex-basis: 100%; display: flex; align-items: center; gap: 8px; min-width: 0; margin: 1px 0 3px 21px; color: var(--danger); font: 500 var(--fs-12)/1.5 var(--font-ui); }
+.todo-ov-item > .status-save-error { margin: 0 12px 8px 41px; }
+.status-save-error-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-retry { flex: none; padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+@media (pointer: coarse) { .status-retry { padding: 6px 4px; } }
+@media (max-width: 640px) { .todo-ov-item > .status-save-error { margin-left: 34px; margin-right: 8px; } }
 .status-archive { display: block; margin-top: 6px; }
 .todo-ov-fold { padding: 0 8px; }
 .todo-ov-sub { margin: 6px 8px 0 29px; color: var(--ink-2); font-size: var(--fs-12); font-weight: 600; }
