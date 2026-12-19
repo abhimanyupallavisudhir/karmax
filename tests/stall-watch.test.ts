@@ -33,11 +33,14 @@ it('names the code that held the event loop, while it held it', async () => {
   const stall = await nextStall(reports);
   expect(stall.blockedMs).toBeGreaterThanOrEqual(1_000);
   expect(stall.blockedMs).toBeLessThan(2_500);
-  expect(stall.samples).toBeGreaterThan(100);
-  expect(stall.top[0]!.frame).toMatch(/^(hold|freeze)TheLoopForATest \(.*tests\/stall-watch\.test\.ts:\d+\)$/);
-  expect(stall.top[0]!.share).toBeGreaterThan(0.5);
-  expect(stall.stack[0]).toBe(stall.top[0]!.frame);
-  expect(describeStall(stall)).toMatch(/^event loop stood still 1\.\d s: \d+% (hold|freeze)TheLoopForATest \(/);
+  // How many samples a stall gets is the CPU its thread got: a loaded CI
+  // runner gave this one 18 (CI #4846), an idle machine ~1000. What is
+  // asserted is what it names, from however many there were.
+  expect(stall.samples).toBeGreaterThan(0);
+  const culprit = /^(hold|freeze)TheLoopForATest \(.*tests\/stall-watch\.test\.ts:\d+\)$/;
+  expect(stall.stack[0]).toMatch(culprit);
+  expect(stall.top.find(({ frame }) => frame === stall.stack[0])!.share).toBeGreaterThan(0.5);
+  expect(describeStall(stall)).toMatch(/^event loop stood still 1\.\d s: .*\d+% (hold|freeze)TheLoopForATest \(/);
   // A loop that keeps running is never reported.
   for (let i = 0; i < 10; i++) { holdTheLoopForATest(50); await new Promise((resolve) => setTimeout(resolve, 20)); }
   await new Promise((resolve) => setTimeout(resolve, 300));
