@@ -529,19 +529,21 @@ export class PersonBrowser {
       // What is sent: the agent's command, or, once a page it led to is allowed, that page (`went`).
       let command: { name: string; args: Record<string, unknown> } = { name: action, args };
       let went: string | undefined;
+      // The person (or their Authorizer) let this command go on while the browser held an older policy: what it does is theirs.
+      let letGoOn = false;
       for (let round = 0; round < 4; round++) {
         // The browser holds this task's policy before it acts: a stricter one it has not confirmed makes this ask (a stale policy is never looser).
         await this.syncPolicy(connection);
         if (!approved && judgedStale(command.name) && !(await this.deps.hub.policyHeld(connection, this.deps.ackWaitMs ?? ACK_WAIT_MS)))
-          await this.askStale(context, command.name);
+          letGoOn = await this.askStale(context, command.name) || letGoOn;
         const result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
           name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
         if (result.ok) {
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
-          const breach = !approved && !unasked ? await this.audit(context, command, result.data, where) : undefined;
+          const breach = !approved && !unasked && !letGoOn ? await this.audit(context, command, result.data, where) : undefined;
           if (breach) return answer({ ...result.data, note: breach }, ownerName);
           if (unasked) await this.record(context, where, unasked.spend ? 'approved' : 'done', unasked.kind, unasked.label, unasked.spend);
-          else await this.record(context, where, approved ? 'approved' : 'done', approved?.kind as Consequence | undefined, approved ? String(approved.label) : undefined);
+          else await this.record(context, where, approved || letGoOn ? 'approved' : 'done', approved?.kind as Consequence | undefined, approved ? String(approved.label) : undefined);
           return answer({ ...result.data, ...(went ? { note: went } : {}) }, ownerName);
         }
         let code = String(result.code ?? 'failed');
@@ -767,10 +769,11 @@ export class PersonBrowser {
   }
 
   /** A command sent while the browser has not confirmed its newer, stricter policy: it asks (CEO condition (a)). */
-  private async askStale(context: Context, name: string): Promise<void> {
+  /** Asks whether a task may go on while its browser holds an older policy; true when someone let it (that command is theirs, never a breach). */
+  private async askStale(context: Context, name: string): Promise<boolean> {
     const verdict = await this.decide(context, { row: 'act', what: name, outward: true });
-    if (verdict.verdict !== 'ask') return;
-    await this.ask(context, 'action', `Let task #${context.task.num ?? context.task.id} go on in your browser (${name.replace(/_/g, ' ')})? Your browser hasn’t confirmed your latest settings yet.`, { kind: 'stale', label: name }, verdict);
+    if (verdict.verdict !== 'ask') return false;
+    return !!await this.ask(context, 'action', `Let task #${context.task.num ?? context.task.id} go on in your browser (${name.replace(/_/g, ' ')})? Your browser hasn’t confirmed your latest settings yet.`, { kind: 'stale', label: name }, verdict);
   }
 
   /** A card on the task, routed as decide() said; returns who accepted it, else throws (declined) or `Waiting` (not answered yet). */

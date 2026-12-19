@@ -1218,6 +1218,29 @@ describe.each(storeBackends)('old extensions never bypass a stricter table ($nam
     expect(f.sent.length).toBe(sent + 1);
   });
 
+  it('(b) what the person let go on (a stale card they accepted) is never a breach', async () => {
+    const f = await fixture({ open, fresh: true });
+    await table(f, 'full');
+    f.browser.decides = false;
+    const own = await f.task('ada');
+    expect(await f.run(own.id, 'new_page', { url: 'https://news.example/' })).toMatchObject({ status: 'done' });
+    // The table tightens; this older browser has not confirmed it yet.
+    f.control.acks = false;
+    await table(f, 'balanced', { act: 'ask' });
+    f.respondWith((command) => command.name === 'click' ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Send' } }
+      : { ok: true, data: { page_id: 1, url: 'https://example.com/', site: 'example.com' } });
+    expect(await f.run(own.id, 'click', { uid: '4' })).toMatchObject({ status: 'waiting' });
+    const stale = await f.card(own.id);
+    expect(stale.request.message).toMatch(/hasn’t confirmed your latest settings yet/);
+    await f.elicitations.answer(own.id, stale.id, 'ada', 'accept');
+    // It goes on, as she said: no breach, no pause.
+    const done = await f.run(own.id, 'click', { uid: '4' });
+    expect(done).toMatchObject({ status: 'done' });
+    expect((done as any).note).toBeUndefined();
+    expect(await f.store.kvGet(pausedKey('ada', own.id))).toBeUndefined();
+    expect(await f.service.breaches(f.org)).toBe(0);
+  });
+
   it('(b) an old extension that acted where decide() would have asked: a breach, counted; the task is paused there; one card resumes it', async () => {
     const f = await fixture({ open, fresh: true });
     await table(f, 'balanced', { act: 'ask' });
