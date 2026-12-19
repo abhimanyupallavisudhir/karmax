@@ -367,6 +367,88 @@ function zipOf(members: Record<string, Buffer>, zlib: typeof import('node:zlib')
   return Buffer.concat([...locals, directory, end]);
 }
 
+/** pdftotext, pdftoppm, tesseract and vips: enough for a PDF's text layer and OCR, without LibreOffice. */
+const pdfTools = ['pdftotext', 'pdftoppm', 'tesseract', 'vips', 'vipsheader'].every(has);
+
+/**
+ * A PDF of `pages`, hand-made: each page's typed lines (Helvetica, a text
+ * layer) and, under them, a scanned image (a grayscale JPEG, no text).
+ */
+function pdfOf(pages: Array<{ lines?: string[]; scan?: { jpeg: Buffer; width: number; height: number } }>): Buffer {
+  const objects: Buffer[] = [Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from(`<< /Type /Pages /Kids [${pages.map((_, i) => `${4 + i * 3} 0 R`).join(' ')}] /Count ${pages.length} >>`),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')];
+  pages.forEach((page, i) => {
+    const image = page.scan ? Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${page.scan.width} /Height ${page.scan.height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.scan.jpeg.length} >>\nstream\n`), page.scan.jpeg, Buffer.from('\nendstream')])
+      : Buffer.from('<< >>');
+    const text = (page.lines ?? []).map((line, at) => `BT /F1 12 Tf 72 ${760 - at * 18} Td (${line}) Tj ET`).join('\n');
+    const draw = Buffer.from(`${page.scan ? 'q 612 0 0 792 0 0 cm /Im0 Do Q\n' : ''}${text}`);
+    objects.push(Buffer.from(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >>${page.scan ? ` /XObject << /Im0 ${5 + i * 3} 0 R >>` : ''} >> /Contents ${6 + i * 3} 0 R >>`),
+      image, Buffer.concat([Buffer.from(`<< /Length ${draw.length} >>\nstream\n`), draw, Buffer.from('\nendstream')]));
+  });
+  const parts: Buffer[] = [Buffer.from('%PDF-1.4\n')];
+  const offsets: number[] = [];
+  let at = parts[0]!.length;
+  objects.forEach((object, index) => {
+    const chunk = Buffer.concat([Buffer.from(`${index + 1} 0 obj\n`), object, Buffer.from('\nendobj\n')]);
+    offsets.push(at); parts.push(chunk); at += chunk.length;
+  });
+  const xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}`;
+  parts.push(Buffer.from(`${xref}trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${at}\n%%EOF\n`));
+  return Buffer.concat(parts);
+}
+
+/**
+ * OCR skips what a text layer already holds (ocrmypdf's --skip-text), by one
+ * rule on both sides: the PDF extractor counts the pages with fewer than 16
+ * letters and digits (`textless`), and OCR reads exactly those. A PDF whose
+ * count is 0 is never given to OCR (wiki ops/deriver); a scanned page with
+ * only a stamped page number still counts as without text.
+ */
+describe.skipIf(!pdfTools)('converter host: pages without text', () => {
+  let typed: string, mixed: string, scan: string;
+  const text = async (op: ConversionOp, file: string) => {
+    const result = await converters.convert(op, sourceOf(file, path.basename(file)));
+    return { text: result.outputs.text?.toString('utf8') ?? '', meta: result.meta };
+  };
+
+  beforeAll(() => {
+    const work = fs.mkdtempSync(path.join(dir, 'pages-'));
+    const at = (name: string) => path.join(work, name);
+    // A scanned receipt: a typed page made a grayscale picture, as a scanner would.
+    fs.writeFileSync(at('receipt.pdf'), pdfOf([{ lines: ['Scanned receipt', 'Okapi feed invoice number 4711', 'Total due forty two euros'] }]));
+    execFileSync('pdftoppm', ['-r', '150', '-gray', '-singlefile', '-png', at('receipt.pdf'), at('receipt')]);
+    execFileSync('vips', ['colourspace', at('receipt.png'), at('receipt.v'), 'b-w']);
+    execFileSync('vips', ['jpegsave', at('receipt.v'), at('receipt.jpg'), '--Q', '85']);
+    const size = (field: string) => Number(execFileSync('vipsheader', ['-f', field, at('receipt.png')]).toString());
+    const receipt = { jpeg: fs.readFileSync(at('receipt.jpg')), width: size('width'), height: size('height') };
+    const prose = ['Quarterly zebra report for the northern region', 'Revenue grew in every district this quarter'];
+    typed = at('typed.pdf'); mixed = at('mixed.pdf'); scan = at('scan.pdf');
+    fs.writeFileSync(typed, pdfOf([{ lines: prose }, { lines: prose }]));
+    // Page 1 typed; page 2 the scan, with its page number stamped as text (8 letters and digits: still a page without text).
+    fs.writeFileSync(mixed, pdfOf([{ lines: prose }, { scan: receipt, lines: ['Page 2 of 2'] }]));
+    fs.writeFileSync(scan, pdfOf([{ scan: receipt }]));
+  }, 120_000);
+
+  it('counts the pages without text, and OCR reads only those: none of a typed PDF, the scanned page of a mixed one', async () => {
+    const typedLayer = await text('pdf-text', typed);
+    expect(typedLayer.meta).toMatchObject({ pages: 2, textless: 0 });
+    expect(typedLayer.text).toContain('Quarterly zebra report');
+    const mixedLayer = await text('pdf-text', mixed);
+    expect(mixedLayer.meta).toMatchObject({ pages: 2, textless: 1 });
+    expect(mixedLayer.text).toContain('Revenue grew');
+    expect((await text('pdf-text', scan)).meta).toMatchObject({ pages: 1, textless: 1 });
+    // OCR of the mixed PDF: its second page only (the receipt's words, not the typed page's).
+    const read = await text('ocr', mixed);
+    expect(read.meta).toMatchObject({ pages: 2, ocrPages: 1 });
+    expect(read.text).toMatch(/invoice number 4711/);
+    expect(read.text).not.toMatch(/zebra/i);
+    // What the PDF extractor counted is what OCR would read: of the typed PDF, nothing.
+    expect(await text('ocr', typed)).toMatchObject({ text: '', meta: { pages: 2, ocrPages: 0 } });
+    expect((await text('ocr', scan)).meta).toMatchObject({ pages: 1, ocrPages: 1 });
+  }, 180_000);
+});
+
 describe('converter host bounds', () => {
   it('no host at its socket is unavailable: the job waits, nothing is held against the file', async () => {
     const away = new Converters({ socket: path.join(dir, 'nobody.sock') });

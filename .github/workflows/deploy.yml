@@ -158,6 +158,7 @@ jobs:
             chmod 700 ./deploy/.karmax-update ./deploy/.karmax-runner
             ./deploy/.karmax-runner start '$DEPLOY_SHA' '$RUN_KEY' ./deploy/.karmax-update '$RELEASE_IMAGE'
           "
+          state=''
           for attempt in $(seq 1 180); do
             state=$(ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=30 "$TARGET" \
               "cat '/opt/karmax/deploy/.updates/$RUN_KEY/status'") || { sleep 10; continue; }
@@ -165,7 +166,7 @@ jobs:
               success)
                 ssh -o StrictHostKeyChecking=yes "$TARGET" \
                   "tail -n 100 '/opt/karmax/deploy/.updates/$RUN_KEY/log'"
-                exit 0 ;;
+                break ;;
               failed:*)
                 ssh -o StrictHostKeyChecking=yes "$TARGET" \
                   "tail -n 100 '/opt/karmax/deploy/.updates/$RUN_KEY/log'" || true
@@ -175,8 +176,26 @@ jobs:
               *) echo "invalid deployment status: $state" >&2; exit 1 ;;
             esac
           done
-          echo "deployment is still running after $attempt polls; inspect its durable log and status" >&2
-          exit 1
+          [ "$state" = success ] || {
+            echo "deployment is still running after $attempt polls; inspect its durable log and status" >&2; exit 1; }
+          # The updater never moves an environment backward: a SHA older than the
+          # one it runs (a late dispatch, or CI of an older commit finishing last)
+          # succeeds without deploying anything. Then this run has nothing of its
+          # own to smoke-check, canary or record: the commit keeps the verdict its
+          # own deploy earned, and the newer one already carries it.
+          running=$(ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=30 "$TARGET" \
+            "git -C /opt/karmax rev-parse --verify 'HEAD^{commit}'")
+          case "$running" in
+            "${DEPLOY_SHA,,}") exit 0 ;;
+            ''|*[!0-9a-f]*) echo "the host reports no source revision: $running" >&2; exit 1 ;;
+          esac
+          [ "${#running}" -eq 40 ] || { echo "the host reports no source revision: $running" >&2; exit 1; }
+          ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=30 "$TARGET" \
+            "git -C /opt/karmax merge-base --is-ancestor '$DEPLOY_SHA' '$running'" || {
+            echo "$DEPLOY_ENVIRONMENT runs $running, which neither is nor contains $DEPLOY_SHA" >&2; exit 1; }
+          echo "superseded=$running" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Superseded::$DEPLOY_ENVIRONMENT already runs $running, which contains ${DEPLOY_SHA:0:12}: nothing deployed, smoke-checked or recorded"
+          echo "Superseded: $DEPLOY_ENVIRONMENT already runs \`$running\`, which contains \`$DEPLOY_SHA\`. Nothing was deployed, smoke-checked or recorded." >> "$GITHUB_STEP_SUMMARY"
 
       # The Cloudflare edge Workers (wiki features/edge-worker-deploy), right
       # after the app they serve: each one the installation runs is bundled
@@ -188,7 +207,7 @@ jobs:
       # has no deploy-edge command and is skipped with a notice.
       - name: Deploy the edge Workers
         id: edge
-        if: ${{ env.DEPLOY_ENVIRONMENT == 'production' }}
+        if: ${{ env.DEPLOY_ENVIRONMENT == 'production' && steps.deploy.outputs.superseded == '' }}
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKERS_DEPLOY_TOKEN }}
@@ -214,19 +233,19 @@ jobs:
       # deploy to the environment can start before it finishes. It runs even
       # when an edge Worker failed: the app is up either way.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' && steps.deploy.outputs.superseded == '' }}
         with:
           ref: ${{ env.DEPLOY_SHA }}
           persist-credentials: false
           sparse-checkout: scripts
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' && steps.deploy.outputs.superseded == '' }}
         with:
           node-version: '22.16.0'
 
       - name: Smoke-check the deployed instance
         id: smoke
-        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' && steps.deploy.outputs.superseded == '' }}
         env:
           URL: ${{ env.DEPLOY_ENVIRONMENT == 'staging' && vars.STAGING_URL || vars.PRODUCTION_URL || 'https://tavya.io' }}
           SMOKE_TOKEN: ${{ env.DEPLOY_ENVIRONMENT == 'staging' && secrets.STAGING_SMOKE_TOKEN || secrets.PRODUCTION_SMOKE_TOKEN }}
@@ -240,7 +259,7 @@ jobs:
       # Promote reads this: a commit is promotable once deploy/staging is a
       # success naming its image.
       - name: Record the verdict on the commit
-        if: ${{ !cancelled() && steps.deploy.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.deploy.outcome != 'skipped' && steps.deploy.outputs.superseded == '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEPLOYED: ${{ steps.deploy.outcome }}
@@ -265,7 +284,7 @@ jobs:
       # runs, then its verdict with its duration and cost.
       - name: Is a canary due?
         id: due
-        if: ${{ env.DEPLOY_ENVIRONMENT == 'staging' }}
+        if: ${{ env.DEPLOY_ENVIRONMENT == 'staging' && steps.deploy.outputs.superseded == '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANARY_MODE: ${{ inputs.canary || 'due' }}
