@@ -8,11 +8,18 @@ import { RepositoryIntegrityError, type BlobType, type PackedBlob } from './form
  * blob with the tree's id, and needs storing as data all the same.
  *
  * Kept compact, in typed arrays rather than one object per blob (a 200 GB
- * resource is ~200k data blobs and as many trees): 32 bytes of id, four
- * 32-bit columns, a type byte and an open-addressing table of 32-bit slots,
- * ~60 bytes a blob at most (`bytes()` says exactly). Index files are immutable
- * and named by their content's hash, so a repository loads each once
- * (`loaded`) and only reads the new ones later.
+ * resource is ~200k data blobs and as many trees; tavya.io has one of 4M):
+ * 32 bytes of id, four 32-bit columns, a type byte and an open-addressing
+ * table of 32-bit slots, ~60 bytes a blob at most (`bytes()` says exactly).
+ * Index files are immutable and named by their content's hash, so a
+ * repository loads each once (`loaded`) and only reads the new ones later.
+ *
+ * An index file is added in two steps, so that a large index never holds the
+ * event loop (tavya-error 51418bff3c9e7555: 11.5 s adding 92 index files at
+ * once): {@link indexColumns} turns its JSON into the same columns (one pass,
+ * no object per blob, every field checked first, so a damaged file adds
+ * nothing), and {@link BlobIndex.addColumns} adds any range of them, which the
+ * reader (repository.ts) does a slice at a time between turns of the loop.
  */
 
 /** One blob's place, as `lookup` returns it. */
@@ -24,8 +31,80 @@ export interface IndexFile {
   packs: Array<{ id: string; blobs: Array<{ id: string; type: BlobType; offset: number; length: number; uncompressed_length?: number }> }>;
 }
 
+/** An index file's blobs, compact: what the reader keeps of it between reading and adding it. */
+export interface IndexColumns {
+  readonly count: number;
+  /** The packs it names, hex; `packOf` numbers blobs into this list. */
+  readonly packs: readonly string[];
+  readonly ids: Uint8Array;
+  readonly packOf: Uint32Array;
+  readonly offsets: Uint32Array;
+  readonly lengths: Uint32Array;
+  /** Uncompressed length, 0 for a blob stored uncompressed. */
+  readonly raw: Uint32Array;
+  readonly types: Uint8Array;
+}
+
 const TYPES: BlobType[] = ['data', 'tree'];
 const ID_BYTES = 32;
+const HEX_ID = /^[0-9a-f]{64}$/;
+
+/** The columns of one index file's JSON. Throws on anything malformed, before a caller adds any of it. */
+export function indexColumns(file: IndexFile): IndexColumns {
+  if (!file || !Array.isArray(file.packs)) throw new RepositoryIntegrityError('an index file is malformed');
+  let count = 0;
+  for (const pack of file.packs) {
+    if (!pack || !Array.isArray(pack.blobs)) throw new RepositoryIntegrityError('an index file is malformed');
+    if (typeof pack.id !== 'string' || !HEX_ID.test(pack.id)) throw new RepositoryIntegrityError('an index names a malformed pack');
+    count += pack.blobs.length;
+  }
+  const columns = emptyColumns(count, file.packs.map((pack) => pack.id));
+  let at = 0;
+  file.packs.forEach((pack, number) => {
+    for (const blob of pack.blobs) setBlob(columns, at++, number, blob.id, blob.type, blob.offset, blob.length, blob.uncompressed_length);
+  });
+  return columns;
+}
+
+/** The columns of one pack's blobs (a pack header's, or the writer's). */
+function packColumns(pack: string, blobs: readonly PackedBlob[]): IndexColumns {
+  if (typeof pack !== 'string' || !HEX_ID.test(pack)) throw new RepositoryIntegrityError('an index names a malformed pack');
+  const columns = emptyColumns(blobs.length, [pack]);
+  blobs.forEach((blob, at) => setBlob(columns, at, 0, blob.id, blob.type, blob.offset, blob.length, blob.uncompressedLength));
+  return columns;
+}
+
+function emptyColumns(count: number, packs: string[]): IndexColumns {
+  return { count, packs, ids: new Uint8Array(count * ID_BYTES), packOf: new Uint32Array(count), offsets: new Uint32Array(count),
+    lengths: new Uint32Array(count), raw: new Uint32Array(count), types: new Uint8Array(count) };
+}
+
+function setBlob(columns: IndexColumns, at: number, pack: number, id: unknown, type: unknown, offset: number, length: number, raw: number | undefined): void {
+  if (!writeHexId(id, columns.ids, at * ID_BYTES)) throw new RepositoryIntegrityError('an index names a malformed blob');
+  const kind = type === 'data' ? 0 : type === 'tree' ? 1 : -1;
+  if (kind < 0) throw new RepositoryIntegrityError('an index names an unknown blob type');
+  columns.packOf[at] = pack;
+  columns.offsets[at] = offset;
+  columns.lengths[at] = length;
+  columns.raw[at] = raw ?? 0;
+  columns.types[at] = kind;
+}
+
+/** Nibble of each lowercase hex digit's char code, -1 for any other. */
+const NIBBLE = new Int8Array(128).fill(-1);
+for (let digit = 0; digit < 16; digit++) NIBBLE['0123456789abcdef'.charCodeAt(digit)] = digit;
+
+/** Decode a 64-digit lowercase hex id into `into` at `at`; false if it is not one. */
+function writeHexId(id: unknown, into: Uint8Array, at: number): boolean {
+  if (typeof id !== 'string' || id.length !== ID_BYTES * 2) return false;
+  for (let i = 0; i < ID_BYTES; i++) {
+    const high = NIBBLE[id.charCodeAt(2 * i)] ?? -1;
+    const low = NIBBLE[id.charCodeAt(2 * i + 1)] ?? -1;
+    if ((high | low) < 0) return false;
+    into[at + i] = (high << 4) | low;
+  }
+  return true;
+}
 
 export class BlobIndex {
   /** Index files whose blobs are in here. */
@@ -50,70 +129,77 @@ export class BlobIndex {
       + this.types.byteLength + this.table.byteLength + this.packs.length * (64 + 48);
   }
 
-  /** Add every blob an index file lists. A blob already known keeps its place. */
+  /** Add every blob an index file lists, at once (a small one: the writer's). A blob already known keeps its place. */
   addIndexFile(name: string, file: IndexFile): void {
     if (this.loaded.has(name)) return;
-    if (!file || !Array.isArray(file.packs)) throw new RepositoryIntegrityError('an index file is malformed');
-    for (const pack of file.packs) {
-      if (!Array.isArray(pack.blobs)) throw new RepositoryIntegrityError('an index file is malformed');
-      this.addPack(pack.id, pack.blobs.map((blob) => ({ id: blob.id, type: blob.type, offset: blob.offset, length: blob.length,
-        ...(blob.uncompressed_length ? { uncompressedLength: blob.uncompressed_length } : {}) })));
-    }
+    this.addColumns(indexColumns(file));
     this.loaded.add(name);
   }
 
-  /** Add a pack's blobs (the writer, after uploading one). */
-  addPack(pack: string, blobs: readonly PackedBlob[]): void {
-    if (!/^[0-9a-f]{64}$/.test(pack)) throw new RepositoryIntegrityError('an index names a malformed pack');
-    let number = this.packNumbers.get(pack);
-    if (number === undefined) { number = this.packs.length; this.packs.push(pack); this.packNumbers.set(pack, number); }
-    this.reserve(this.count + blobs.length);
-    for (const blob of blobs) {
-      if (!/^[0-9a-f]{64}$/.test(blob.id)) throw new RepositoryIntegrityError('an index names a malformed blob');
-      const id = Buffer.from(blob.id, 'hex');
-      const type = TYPES.indexOf(blob.type);
-      if (type < 0) throw new RepositoryIntegrityError('an index names an unknown blob type');
-      if (this.find(id, type) >= 0) continue;
+  /** Add a pack's blobs (a pack header's). */
+  addPack(pack: string, blobs: readonly PackedBlob[]): void { this.addColumns(packColumns(pack, blobs)); }
+
+  /** Add the blobs numbered `from` to `to` (exclusive) of an index file's
+   * columns: no allocation but the index's own growth. A blob already known
+   * keeps its place. The caller marks the file `loaded` once all are in. */
+  addColumns(columns: IndexColumns, from = 0, to = columns.count): void {
+    this.reserve(this.count + Math.max(0, to - from));
+    const numbers = new Int32Array(columns.packs.length).fill(-1);
+    for (let blob = from; blob < to; blob++) {
+      const start = blob * ID_BYTES;
+      const type = columns.types[blob]!;
+      if (this.findAt(columns.ids, start, type) >= 0) continue;
+      const local = columns.packOf[blob]!;
+      let number = numbers[local]!;
+      if (number < 0) numbers[local] = number = this.packNumber(columns.packs[local]!);
       const at = this.count++;
-      this.ids.set(id, at * ID_BYTES);
+      for (let i = 0, into = at * ID_BYTES; i < ID_BYTES; i++) this.ids[into + i] = columns.ids[start + i]!;
       this.packOf[at] = number;
-      this.offsets[at] = blob.offset;
-      this.lengths[at] = blob.length;
-      this.raw[at] = blob.uncompressedLength ?? 0;
+      this.offsets[at] = columns.offsets[blob]!;
+      this.lengths[at] = columns.lengths[blob]!;
+      this.raw[at] = columns.raw[blob]!;
       this.types[at] = type;
-      this.place(id, at);
+      this.place(at);
     }
   }
 
   has(id: string, type: BlobType): boolean { return this.lookup(id, type) !== undefined; }
 
   lookup(id: string, type: BlobType): IndexEntry | undefined {
-    if (!/^[0-9a-f]{64}$/.test(id)) return undefined;
-    const at = this.find(Buffer.from(id, 'hex'), TYPES.indexOf(type));
+    if (!HEX_ID.test(id)) return undefined;
+    const at = this.findAt(Buffer.from(id, 'hex'), 0, TYPES.indexOf(type));
     if (at < 0) return undefined;
     const raw = this.raw[at]!;
     return { pack: this.packs[this.packOf[at]!]!, type, offset: this.offsets[at]!, length: this.lengths[at]!,
       ...(raw ? { uncompressedLength: raw } : {}) };
   }
 
-  /** The blob numbered `at` whose id and type these are, or -1. */
-  private find(id: Uint8Array, type: number): number {
+  private packNumber(pack: string): number {
+    let number = this.packNumbers.get(pack);
+    if (number === undefined) { number = this.packs.length; this.packs.push(pack); this.packNumbers.set(pack, number); }
+    return number;
+  }
+
+  /** The blob numbered `at` whose id (32 bytes of `ids` from `start`) and type these are, or -1. */
+  private findAt(ids: Uint8Array, start: number, type: number): number {
     const mask = this.table.length - 1;
     if (mask < 0 || type < 0) return -1;
-    for (let slot = hash(id) & mask; ; slot = (slot + 1) & mask) {
+    for (let slot = hash(ids, start) & mask; ; slot = (slot + 1) & mask) {
       const value = this.table[slot]!;
       if (!value) return -1;
-      if (this.types[value - 1] === type && equalAt(this.ids, (value - 1) * ID_BYTES, id)) return value - 1;
+      if (this.types[value - 1] === type && equalAt(this.ids, (value - 1) * ID_BYTES, ids, start)) return value - 1;
     }
   }
 
-  private place(id: Uint8Array, at: number): void {
+  /** Put blob `at` (already in the columns) in the table. */
+  private place(at: number): void {
     const mask = this.table.length - 1;
-    let slot = hash(id) & mask;
+    let slot = hash(this.ids, at * ID_BYTES) & mask;
     while (this.table[slot]) slot = (slot + 1) & mask;
     this.table[slot] = at + 1;
   }
 
+  /** Room for `wanted` blobs in all. */
   private reserve(wanted: number): void {
     if (wanted > this.packOf.length) {
       const capacity = Math.max(1024, wanted, Math.ceil(this.packOf.length * 1.5));
@@ -130,14 +216,14 @@ export class BlobIndex {
       let slots = Math.max(2048, this.table.length);
       while (wanted * 2 > slots) slots *= 2;
       this.table = new Int32Array(slots);
-      for (let at = 0; at < this.count; at++) this.place(this.ids.subarray(at * ID_BYTES, at * ID_BYTES + ID_BYTES), at);
+      for (let at = 0; at < this.count; at++) this.place(at);
     }
   }
 }
 
-function hash(id: Uint8Array): number { return (id[0]! | (id[1]! << 8) | (id[2]! << 16) | (id[3]! << 24)) >>> 0; }
+function hash(ids: Uint8Array, at: number): number { return (ids[at]! | (ids[at + 1]! << 8) | (ids[at + 2]! << 16) | (ids[at + 3]! << 24)) >>> 0; }
 
-function equalAt(ids: Uint8Array, at: number, id: Uint8Array): boolean {
-  for (let i = 0; i < ID_BYTES; i++) if (ids[at + i] !== id[i]) return false;
+function equalAt(ids: Uint8Array, at: number, other: Uint8Array, start: number): boolean {
+  for (let i = 0; i < ID_BYTES; i++) if (ids[at + i] !== other[start + i]) return false;
   return true;
 }
