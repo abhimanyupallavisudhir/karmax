@@ -11,7 +11,7 @@ let roots: string[] = [];
 afterEach(() => { for (const root of roots) fs.rmSync(root, { recursive: true, force: true }); roots = []; });
 
 /** A fake /proc: meminfo plus the per-process files the guard reads. */
-function fakeProc(availableMb: number, processes: Array<{ pid: number; ppid: number; comm: string; score: number; uid?: string; rssMb?: number }>) {
+function fakeProc(availableMb: number, processes: Array<{ pid: number; ppid: number; comm: string; score: number; uid?: string; rssMb?: number; adj?: number }>) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-guard-proc-'));
   roots.push(root);
   fs.writeFileSync(path.join(root, 'meminfo'), `MemTotal:        2030592 kB\nMemFree:           10000 kB\nMemAvailable:    ${availableMb * 1024} kB\n`);
@@ -21,6 +21,7 @@ function fakeProc(availableMb: number, processes: Array<{ pid: number; ppid: num
     fs.writeFileSync(path.join(dir, 'comm'), `${p.comm}\n`);
     fs.writeFileSync(path.join(dir, 'status'), `Name:\t${p.comm}\nPPid:\t${p.ppid}\nUid:\t${p.uid ?? uid}\t${p.uid ?? uid}\t${p.uid ?? uid}\t${p.uid ?? uid}\nVmRSS:\t${(p.rssMb ?? 1) * 1024} kB\n`);
     fs.writeFileSync(path.join(dir, 'oom_score'), `${p.score}\n`);
+    if (p.adj !== undefined) fs.writeFileSync(path.join(dir, 'oom_score_adj'), `${p.adj}\n`);
     fs.writeFileSync(path.join(dir, 'cmdline'), `${p.comm}\0--flag\0`);
   }
   return root;
@@ -58,6 +59,29 @@ describe('sandbox memory guard', () => {
     const result = pick(fakeProc(80, sandbox));
     expect(result.stderr).toBe('');
     expect(result.stdout.trim()).toBe('2001');
+  });
+
+  // pramana#231: Chrome raises its renderers' oom_score_adj, so by the kernel's
+  // score a 20 MB renderer outranked a 5 GB job; the guard killed renderers
+  // while the job thrashed the machine until it stopped answering.
+  it('picks the process using the most memory, not the highest oom_score', () => {
+    const vm = [
+      { pid: 1, ppid: 0, comm: 'systemd', score: 0, uid: '0' },
+      { pid: 900, ppid: 1, comm: 'node', score: 10, rssMb: 120 },
+      { pid: 910, ppid: 900, comm: 'opencode', score: 40, rssMb: 600 },
+      { pid: 1472, ppid: 910, comm: 'chrome', score: 320, rssMb: 180, adj: 300 },
+      { pid: 1642, ppid: 1472, comm: 'chrome', score: 1000, rssMb: 20, adj: 1000 },
+      { pid: 1661, ppid: 1472, comm: 'chrome', score: 1000, rssMb: 22, adj: 1000 },
+      { pid: 2000, ppid: 1, comm: 'bash', score: 1, rssMb: 4 },
+      { pid: 2010, ppid: 2000, comm: 'python', score: 640, rssMb: 5100 },
+      { pid: 2011, ppid: 2000, comm: 'python', score: 300, rssMb: 2400 },
+      // Exempted by the kernel: never, whatever it holds.
+      { pid: 2020, ppid: 1, comm: 'karmax-keep', score: 0, rssMb: 9000, adj: -1000 },
+    ];
+    expect(pick(fakeProc(13, vm)).stdout.trim()).toBe('2010');
+    // With the job gone, the next largest that is not the agent or its ancestors.
+    expect(pick(fakeProc(13, vm.filter((p) => p.pid !== 2010))).stdout.trim()).toBe('2011');
+    expect(pick(fakeProc(13, vm.filter((p) => p.comm !== 'python'))).stdout.trim()).toBe('1472');
   });
 
   it('does nothing while memory is available', () => {
