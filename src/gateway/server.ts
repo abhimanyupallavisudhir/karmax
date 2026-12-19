@@ -76,6 +76,7 @@ import { RelayHub } from './relay-hub.js';
 import type { RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
+import { coarseNeeds } from '../platform/task-needs.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference } from '../platform/task-ref.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
@@ -1901,8 +1902,15 @@ export class Gateway {
 
   /** What each task of an organization waits on from people: its task_needs rows (src/platform/task-needs.ts), read from the requests' records, once per response. */
   private async approvalCounts(organizationId: string): Promise<ApprovalCounts> {
-    await this.deps.api?.taskNeeds?.settled();
+    await this.deps.api?.taskNeeds?.settled({ organizationId });
     return this.deps.store.taskNeedsIn({ organizationId });
+  }
+
+  /** approvalCounts as a project's reader may read them: the kinds only for whoever may act on its tasks (task:edit). */
+  private async readerApprovalCounts(token: string, projectId: string, organizationId: string): Promise<ApprovalCounts> {
+    const counts = await this.approvalCounts(organizationId);
+    if (!counts.size || (await this.deps.api.mayActOnProjectTasks(token, projectId))) return counts;
+    return new Map([...counts].map(([taskId, needs]) => [taskId, coarseNeeds(needs)]));
   }
 
   /** A list row says what it waits for now — a machine, or why a model login is not given yet — as the task's page does (KarmaxApi.withLiveWait). */
@@ -1935,6 +1943,20 @@ export class Gateway {
     return { ...view, ...(subTaskSummaries ? { subTaskSummaries } : {}), ...(forkSummaries ? { forkSummaries } : {}),
       ...(forkSourceSummaries ? { forkSourceSummaries } : {}),
       approvalRequests: count?.open || undefined, pendingDecisions: count?.open || undefined, needs: count };
+  }
+
+  /** A task view's needs (its own, its sub-tasks' and forks') as the reader may read them (KarmaxApi.needsForReader). */
+  private async needsForReader(token: string, view: TaskView): Promise<TaskView> {
+    if (!view.needs && !view.subTaskSummaries?.some((s) => s.lastView?.needs) && !view.forkSummaries?.some((s) => s.lastView?.needs)
+      && !view.forkSourceSummaries?.some((s) => s.lastView?.needs)) return view;
+    const own = await this.deps.api.needsForReader(token, view.taskId, view.needs);
+    if (own === view.needs) return view;
+    const coarse = <T extends ChildTaskSummary>(summary: T): T => summary.lastView?.needs
+      ? { ...summary, lastView: { ...summary.lastView, needs: coarseNeeds(summary.lastView.needs), approvalRequests: summary.lastView.needs.open ? 1 : undefined } } : summary;
+    return { ...view, needs: own, approvalRequests: own?.open || undefined, pendingDecisions: own?.open || undefined,
+      ...(view.subTaskSummaries ? { subTaskSummaries: view.subTaskSummaries.map(coarse) } : {}),
+      ...(view.forkSummaries ? { forkSummaries: view.forkSummaries.map(coarse) } : {}),
+      ...(view.forkSourceSummaries ? { forkSourceSummaries: view.forkSourceSummaries.map(coarse) } : {}) };
   }
 
   private async credentialRequestView(request: CredentialAccessRequest, organizationId: string, readerUserId?: string): Promise<CredentialAccessRequest> {
@@ -8063,7 +8085,7 @@ export class Gateway {
               includeArchived: url.searchParams.get('includeArchived') === '1', limit, offset,
             });
             const organizationId = (await store.getProject(projectId))?.organizationId;
-            const counts: ApprovalCounts = organizationId ? (await this.approvalCounts(organizationId)) : new Map();
+            const counts: ApprovalCounts = organizationId ? (await this.readerApprovalCounts(token, projectId, organizationId)) : new Map();
             const waits = await machineWaits(store).catch(() => new Map<string, MachineWait>());
             return this.json(res, 200, { ...result, tasks: (await __asyncCollections.map(result.tasks, async task => ({ ...task,
               lastView: (await this.withApprovalRequests(await this.liveWait(task.id, task.lastView, waits), task.id, counts)) }))) });
@@ -8094,7 +8116,7 @@ export class Gateway {
           // request into thousands of synchronous SQLite reads. Drawer-only fields
           // (including stageTransitions) are resolved by the single-task endpoint.
           const organizationId = (await store.getProject(projectId))?.organizationId;
-          const approvalCounts: ApprovalCounts = organizationId ? (await this.approvalCounts(organizationId)) : new Map();
+          const approvalCounts: ApprovalCounts = organizationId ? (await this.readerApprovalCounts(token, projectId, organizationId)) : new Map();
           const waits = await machineWaits(store).catch(() => new Map<string, MachineWait>());
           const listed = (await __asyncCollections.map(page, async (t) => ({
             ...t,
@@ -8560,7 +8582,7 @@ export class Gateway {
         if (!view) return this.json(res, 200, null);
         // Mirror the record's sequential number onto the view (the workflow only
         // knows the opaque id) so the drawer can show `#num` + a permalink.
-        const projected = (await this.withApprovalRequests(view, viewMatch[1]!))!;
+        const projected = await this.needsForReader(token, (await this.withApprovalRequests(view, viewMatch[1]!))!);
         const numbered = rec?.num != null ? { ...projected, num: rec.num } : projected;
         // `messages=N`: the console's task page reads the newest N messages, and
         // nothing of them when `known` names the revision it holds (wiki

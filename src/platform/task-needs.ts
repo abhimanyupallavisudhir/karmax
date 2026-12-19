@@ -3,7 +3,7 @@ import type { KarmaxEvent, TaskNeeds } from '../domain/types.js';
 import { DEFAULT_URGENCY, urgencyRank } from '../domain/types.js';
 import { DECISION_KIND_NAMES } from '../domain/decision-kinds.js';
 import type { RequestRecord } from '../domain/task-asks.js';
-import { taskRequests } from './task-asks.js';
+import { taskRequests, type TaskRequestsOptions } from './task-asks.js';
 
 /**
  * What a task waits on from people, one answer for every place that says it
@@ -24,13 +24,17 @@ import { taskRequests } from './task-asks.js';
 const SETTLED = new Set(['done', 'cancelled']);
 
 /**
- * A task's open requests: the one "still asks someone" rule. Open is the
- * request's own record saying so (pending and not ignored; a spend waiting on
+ * A task's open requests: the one "still asks someone" rule, for its label,
+ * its Status card, the agent's wait (openTaskRequests) and For me. Open is the
+ * request's own record saying so (pending and not put off; a spend waiting on
  * approval or funding; an app connection requested or connecting; an MCP
- * question unanswered…), whatever events were recorded.
+ * question unanswered and not expired…), whatever events were recorded.
+ * `strict` fails on a failed read rather than reading it as none.
  */
-export async function openRequests(store: Store, organizationId: string, taskId: string): Promise<RequestRecord[]> {
-  return (await taskRequests(store, organizationId, taskId)).filter((request) => request.state === 'open');
+export async function openRequests(store: Store, organizationId: string, taskId: string,
+  options: TaskRequestsOptions = { lean: true }): Promise<RequestRecord[]> {
+  return (await taskRequests(store, organizationId, taskId, undefined, undefined, { lean: true, ...options }))
+    .filter((request) => request.state === 'open');
 }
 
 /** Order kinds as the catalogue lists them (src/domain/decision-kinds.ts), a step last. */
@@ -39,24 +43,37 @@ function orderKinds(kinds: Iterable<string>): string[] {
   return [...DECISION_KIND_NAMES.filter((kind) => set.has(kind)), ...(set.has('step') ? ['step'] : [])];
 }
 
-/** What `taskId` needs from people now, or undefined for nothing. */
-export async function computeTaskNeeds(store: Store, taskId: string): Promise<{ needs?: TaskNeeds; scope?: { projectId: string; organizationId: string } }> {
-  const task = await store.taskMetadataAsync(taskId).catch(() => undefined);
-  if (!task) return {};
-  const organizationId = (await store.getProject(task.projectId).catch(() => undefined))?.organizationId ?? 'org_personal';
+/**
+ * What `taskId` needs from people now (undefined: nothing), and its open
+ * requests. Every read must succeed: a failed one throws, never reads as
+ * "nothing open" (that would clear the task's label and its For me rows).
+ */
+export async function computeTaskNeeds(store: Store, taskId: string): Promise<{ needs?: TaskNeeds; scope?: { projectId: string; organizationId: string }; open: RequestRecord[] }> {
+  const task = await store.taskMetadataAsync(taskId);
+  if (!task) return { open: [] };
+  const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
   const scope = { projectId: task.projectId, organizationId };
-  if (SETTLED.has(String(task.lastView?.status ?? ''))) return { scope };
-  const requests = await openRequests(store, organizationId, taskId);
-  const steps = await store.openStatusStepCount(taskId).catch(() => 0);
-  if (!requests.length && !steps) return { scope };
-  const urgencies = requests.length ? await store.requestUrgencies(taskId).catch(() => new Map<string, number>()) : new Map<string, number>();
+  if (SETTLED.has(String(task.lastView?.status ?? ''))) return { scope, open: [] };
+  const requests = await openRequests(store, organizationId, taskId, { strict: true });
+  const steps = await store.openStatusStepCount(taskId);
+  if (!requests.length && !steps) return { scope, open: [] };
+  const urgencies = requests.length ? await store.requestUrgencies(taskId) : new Map<string, number>();
   const asking = requests.filter((request) => !request.step);
   const urgency = Math.max(
     ...requests.map((request) => urgencies.get(request.id) ?? urgencyRank(DEFAULT_URGENCY['approval-requested'])),
     // A Status card's step asks no louder than normal; a request, as it was asked.
     ...(steps ? [urgencyRank('normal')] : []));
-  return { scope, needs: { kinds: orderKinds([...asking.map((request) => request.kind), ...(steps || asking.length < requests.length ? ['step'] : [])]),
+  return { scope, open: requests, needs: { kinds: orderKinds([...asking.map((request) => request.kind), ...(steps || asking.length < requests.length ? ['step'] : [])]),
     open: asking.length, urgency } };
+}
+
+/**
+ * What a reader who may not act on a task learns of its needs: that it needs
+ * someone (and how loudly), never which kinds of request (a spend, a vault
+ * item…) nor how many.
+ */
+export function coarseNeeds(needs: TaskNeeds): TaskNeeds {
+  return { kinds: needs.open ? [] : needs.kinds.filter((kind) => kind === 'step'), open: needs.open ? 1 : 0, urgency: needs.urgency };
 }
 
 /** The event types after which a task's requests or steps may have opened or closed. */
@@ -66,19 +83,35 @@ export function affectsNeeds(event: Pick<KarmaxEvent, 'type' | 'payload'>): bool
   return NEEDS_EVENT.test(event.type);
 }
 
+/** One task's write: whether its needs changed, how many approval rows it dropped, its organization. */
+export interface NeedsWrite { changed: boolean; dropped: number; organizationId?: string }
+
+/** Retries after a failed read: 5 s, 30 s, 2 min, then every 10 min until a read succeeds or a newer change reads it. */
+const RETRY_MS = [5_000, 30_000, 120_000, 600_000];
+
+/** How long a read waits for needs writes already under way before it serves what is stored. */
+export const SETTLE_WAIT_MS = 200;
+
 /**
  * Keeps `task_needs` current: on each event that may open or close a request
  * (and each Status card write: `refresh`), it reads the task's requests again,
- * writes what it needs, and drops its approval rows from people's For me once
- * nothing asks them. One read per task at a time; events that arrive meanwhile
- * make one more.
+ * writes what it needs, and drops the approval rows of people's For me that no
+ * open request stands behind. One read per task at a time (repair included);
+ * events that arrive meanwhile make one more. A failed read writes nothing and
+ * drops nothing: it is retried.
  */
 export class TaskNeedsWatch {
-  private running = new Map<string, Promise<void>>();
+  private running = new Map<string, Promise<NeedsWrite>>();
   private again = new Set<string>();
+  private retries = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Failed reads in a row, per task: how long its next retry waits. */
+  private failures = new Map<string, number>();
+  /** Each task's organization as last read: which runs an organization's list waits for. */
+  private organizations = new Map<string, string>();
   private listeners = new Set<(taskId: string, scope: { projectId: string; organizationId: string }) => void>();
+  private closed = false;
 
-  constructor(private readonly store: Store) {}
+  constructor(private readonly store: Store, private readonly options: { retryMs?: readonly number[] } = {}) {}
 
   /** Told when a task's needs changed (the gateway's change notice: open pages read it again). */
   onChange(listener: (taskId: string, scope: { projectId: string; organizationId: string }) => void): () => void {
@@ -87,46 +120,96 @@ export class TaskNeedsWatch {
   }
 
   note(event: Pick<KarmaxEvent, 'type' | 'payload' | 'taskId'>): void {
-    if (event.taskId && affectsNeeds(event)) void this.refresh(event.taskId).catch((error) =>
-      console.warn(`  • Task needs of ${event.taskId} not read (the next change reads them): ${error instanceof Error ? error.message : String(error)}`));
+    if (event.taskId && affectsNeeds(event)) void this.refresh(event.taskId).catch(() => { /* retried (refresh) */ });
   }
 
-  /** Read `taskId`'s needs again now; resolves once they are written. */
-  refresh(taskId: string): Promise<void> {
+  /**
+   * Read `taskId`'s needs again now; resolves once they are written, with what
+   * every pass of this run wrote. A read that fails rejects, and is retried later.
+   */
+  refresh(taskId: string): Promise<NeedsWrite> {
     const current = this.running.get(taskId);
     if (current) { this.again.add(taskId); return current; }
+    const pending = this.retries.get(taskId);
+    if (pending) { clearTimeout(pending); this.retries.delete(taskId); }
     const run = (async () => {
+      const total: NeedsWrite = { changed: false, dropped: 0 };
       try {
         do {
           this.again.delete(taskId);
-          await this.apply(taskId);
+          const one = await this.apply(taskId);
+          total.changed ||= one.changed; total.dropped += one.dropped;
+          if (one.organizationId) total.organizationId = one.organizationId;
         } while (this.again.has(taskId));
+        this.failures.delete(taskId);
+        return total;
+      } catch (error) {
+        this.again.delete(taskId);
+        const attempt = (this.failures.get(taskId) ?? 0) + 1;
+        this.failures.set(taskId, attempt);
+        this.retryLater(taskId, attempt, error);
+        throw error;
       } finally { this.running.delete(taskId); }
     })();
     this.running.set(taskId, run);
     return run;
   }
 
-  /**
-   * Resolves once the reads under way for `taskIds` (all of them when none are
-   * given) are written, so a page read right after a request is made or decided
-   * shows it: read-your-writes without making every event wait for its write.
-   */
-  async settled(taskIds?: Iterable<string>): Promise<void> {
-    const runs = taskIds ? [...taskIds].map((id) => this.running.get(id)).filter((run): run is Promise<void> => !!run) : [...this.running.values()];
-    if (runs.length) await Promise.allSettled(runs);
+  private retryLater(taskId: string, attempt: number, error: unknown): void {
+    if (this.closed) return;
+    const steps = this.options.retryMs ?? RETRY_MS;
+    const delay = steps[Math.min(attempt - 1, steps.length - 1)]!;
+    console.warn(`  • Task needs of ${taskId} not read (retried in ${Math.round(delay / 1000)} s): ${error instanceof Error ? error.message : String(error)}`);
+    const timer = setTimeout(() => {
+      if (this.retries.get(taskId) !== timer) return;
+      this.retries.delete(taskId);
+      void this.refresh(taskId).catch(() => { /* retried again, later */ });
+    }, delay);
+    timer.unref?.();
+    this.retries.set(taskId, timer);
   }
 
-  /** Write one task's needs; returns how many approval rows it dropped. */
-  async apply(taskId: string): Promise<{ changed: boolean; dropped: number; organizationId?: string }> {
-    const { needs, scope } = await computeTaskNeeds(this.store, taskId);
+  /** Stop retrying (shutdown, tests). */
+  close(): void {
+    this.closed = true;
+    for (const timer of this.retries.values()) clearTimeout(timer);
+    this.retries.clear();
+  }
+
+  /**
+   * Waits, at most `waitMs`, for the writes under way for `taskIds` (or, given
+   * an organization, its tasks'), so a page read right after a request is made
+   * or decided shows it: read-your-writes without making events wait for their
+   * write, and without a list read ever waiting on a stream of changes.
+   */
+  async settled(scope: Iterable<string> | { organizationId: string }, waitMs = SETTLE_WAIT_MS): Promise<void> {
+    const ids = Symbol.iterator in Object(scope) ? new Set(scope as Iterable<string>) : undefined;
+    const organizationId = ids ? undefined : (scope as { organizationId: string }).organizationId;
+    const runs = [...this.running].filter(([taskId]) => ids ? ids.has(taskId)
+      : (this.organizations.get(taskId) ?? organizationId) === organizationId).map(([, run]) => run);
+    if (!runs.length) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.allSettled(runs), new Promise((resolve) => { timer = setTimeout(resolve, waitMs); })]);
+    clearTimeout(timer);
+  }
+
+  /**
+   * Write one task's needs and drop the approval rows no open request stands
+   * behind. Not serialised: call it through `refresh`.
+   */
+  private async apply(taskId: string): Promise<NeedsWrite> {
+    // Rows asked after this point are newer than what is read below: never dropped by this pass.
+    const upTo = await this.store.lastTaskEventSeq(taskId);
+    const { needs, scope, open } = await computeTaskNeeds(this.store, taskId);
     if (!scope) {
       // Deleted: nothing of it should ask anyone.
       const changed = await this.store.setTaskNeeds(taskId, { projectId: '', organizationId: '' }, undefined);
-      return { changed, dropped: await this.store.dischargeClosedRequestRows(taskId) };
+      this.organizations.delete(taskId);
+      return { changed, dropped: await this.store.dischargeClosedRequestRows(taskId, [], upTo) };
     }
+    this.organizations.set(taskId, scope.organizationId);
     const changed = await this.store.setTaskNeeds(taskId, scope, needs);
-    const dropped = await this.store.dischargeClosedRequestRows(taskId);
+    const dropped = await this.store.dischargeClosedRequestRows(taskId, open.filter((request) => !request.step).map((request) => request.id), upTo);
     if (changed || dropped) for (const listener of this.listeners) {
       try { listener(taskId, scope); } catch { /* a listener's failure is its own */ }
     }
@@ -134,16 +217,17 @@ export class TaskNeedsWatch {
   }
 
   /**
-   * Boot: read again every task that has needs, an approval row, or an approval
-   * ask in the last 60 days, so rows an older build left (a request closed with
-   * no event, as #1566's) go, and every list says the same as its records.
-   * Returns, per organization, how many tasks' needs it rewrote and how many
-   * approval rows it dropped.
+   * Boot: read again every task that has needs, an approval row, an open
+   * Status step, or an approval ask in the last 60 days, so rows an older build
+   * left (a request closed with no event, as #1566's) go, and every list says
+   * the same as its records. Each through `refresh`, so it never overwrites a
+   * newer live write. Returns, per organization, how many tasks' needs it
+   * rewrote and how many approval rows it dropped.
    */
   async repair(now = Date.now()): Promise<Record<string, { tasks: number; rowsDropped: number }>> {
     const out: Record<string, { tasks: number; rowsDropped: number }> = {};
     for (const taskId of await this.store.taskNeedsCandidates(now - 60 * 86_400_000)) {
-      const result = await this.apply(taskId).catch(() => undefined);
+      const result = await this.refresh(taskId).catch(() => undefined);
       if (!result || (!result.changed && !result.dropped)) continue;
       const entry = out[result.organizationId ?? '(deleted)'] ??= { tasks: 0, rowsDropped: 0 };
       if (result.changed) entry.tasks += 1;

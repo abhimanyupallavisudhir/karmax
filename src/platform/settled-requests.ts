@@ -4,7 +4,7 @@ import { AuthorizationRequests } from './authorization-requests.js';
 import { VaultItems, releaseReferenceCopies } from '../autonomy/vault-items.js';
 import { CONNECTION_PREFIX, OPEN_CONNECTION, ignoreTaskConnectionRequests } from '../integrations/connection-requests.js';
 import { tasksWithPendingRepositoryAccess, withdrawRepositoryAccessRequests } from '../integrations/repository-access.js';
-import { ELICITATION_PREFIX, openElicitations, type McpElicitation } from './mcp-elicitations.js';
+import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { relayRequests, saveRelayBinding, withdrawRelayRequest } from './relays.js';
 
 /** Who ignored a request whose task settled. */
@@ -80,29 +80,16 @@ export async function tasksWithOpenRequests(store: Store): Promise<Set<string>> 
 }
 
 /**
- * How many requests of one task still wait on someone: permissions,
- * credentials, authorizations, repository access, app connections and
- * payments. Such a request is an ask, so a Do turn that ends with one open
- * waits for its answer rather than going to Review (software-dev
- * EXPLICIT_ASKS); its decision reaches the agent as a message.
+ * How many requests of one task still wait on someone, of every kind (wiki
+ * features/task-status § One label): the same rule as the task's label and
+ * Status card (`openRequests`), so what holds the agent is what people see
+ * asked. Such a request is an ask, so a Do turn that ends with one open waits
+ * for its answer rather than going to Review (software-dev EXPLICIT_ASKS);
+ * its decision reaches the agent as a message. One put off (Ignore / Not now)
+ * asks nobody and holds nothing; it stays decidable on the Status card.
  */
 export async function openTaskRequests(store: Store, organizationId: string, taskId: string): Promise<number> {
-  let open = (await new PermissionRequests(store, organizationId).requests({ taskId, status: 'pending' })).length;
-  open += (await new VaultItems(store, undefined, undefined, organizationId).requests({ taskId, status: 'pending' }))
-    .filter((request) => !request.dismissed).length;
-  open += (await new AuthorizationRequests(store, organizationId).requests({ status: 'pending' }))
-    .filter((request) => !request.dismissed && request.target.kind === 'task' && request.target.taskId === taskId).length;
-  open += (await tasksWithPendingRepositoryAccess(store, organizationId)).filter((id) => id === taskId).length;
-  for (const { value } of (await store.kvEntries(CONNECTION_PREFIX))) {
-    try {
-      const c = JSON.parse(value);
-      if (c.taskId === taskId && OPEN_CONNECTION.includes(c.status) && !c.dismissed) open++;
-    } catch { /* an unreadable record is left alone */ }
-  }
-  open += (await store.listPaymentSpendRequests({ taskId }))
-    .filter((request) => request.status === 'pending_approval' || request.status === 'needs_funding').length;
-  open += await openElicitations(store, taskId);
-  // Browsing through a person's computer: an approval, or a step to turn it on (wiki features/browsing-relay).
-  open += (await relayRequests(store, { taskId })).filter((request) => request.status === 'pending' && !request.dismissed).length;
-  return open;
+  // Imported when used: task-needs reads every request module, some of which import this one.
+  const { openRequests } = await import('./task-needs.js');
+  return (await openRequests(store, organizationId, taskId)).length;
 }

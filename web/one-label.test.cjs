@@ -36,7 +36,7 @@ const ctx = vm.createContext({
 vm.runInContext([constant('PARKED_WAITS'), constant('URGENCY_LEVELS'),
   ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou',
     'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'taskLabel', 'viewStatusHtml', 'needsOnlyHtml', 'stageIndicator', 'stagePickerHtml', 'retireMove',
-    'urgencyRank', 'urgencyChip', 'taskRow', 'askActionHtml', 'statusItemBodyHtml', 'conversationApprovalRequests'].map(fn)].join('\n'), ctx);
+    'urgencyRank', 'urgencyChip', 'taskRow', 'askActionHtml', 'statusItemBodyHtml', 'conversationApprovalRequests', 'askDecidable'].map(fn)].join('\n'), ctx);
 const labels = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
 const urgency = (html) => html.match(/urgency-chip (\w+)/)?.[1] || '';
 // The header's stage picker shows its label in its first option.
@@ -186,4 +186,20 @@ test('every open request has exactly one place on the task page to decide it, an
   // An item without buttons of its own opens the card (Open → the Requests card), so none is hidden.
   assert.match(src, /item\.path \? `<a class="btn sm" data-spa href="\$\{esc\(item\.path\)\}" data-todo-go>Open<\/a>`/);
   assert.match(src, /data-todo-go'\)\) \{\n[^\n]*\n\s*setTimeout\(\(\) => document\.getElementById\('task-approval-requests'\)/);
+});
+
+test('a request put off (Ignore / Not now) folds but keeps its answers: still decidable on the Status card', () => {
+  vm.runInContext(constant('todoIsDerived'), ctx);
+  const actions = [{ label: 'Approve', primary: true, route: { method: 'POST', path: '/api/x/approve' } }];
+  const open = { id: 'permission:r1', kind: 'permission', requestId: 'r1', done: false, mayDecide: true, actions };
+  assert.equal(ctx.askDecidable(open), true);
+  const putOff = { ...open, dismissed: { by: 'user:owner', at: 1 } };
+  // (todoClosed is the page's own, loaded by the test above.)
+  ctx.putOff = putOff;
+  assert.equal(vm.runInContext('todoClosed(putOff)', ctx), true, 'it folds with the answered ones');
+  assert.equal(ctx.askDecidable(putOff), true, 'and keeps its Approve');
+  assert.equal(ctx.askDecidable({ ...putOff, mayDecide: false }), false);
+  assert.equal(ctx.askDecidable({ ...open, done: true }), false, 'decided: nothing left to answer');
+  // A question put aside is not reopened by this: it has no answers of its own.
+  assert.equal(ctx.askDecidable({ id: 'question:m1', kind: 'question', done: false, dismissed: { by: 'user:owner', at: 1 } }), false);
 });

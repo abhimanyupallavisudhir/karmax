@@ -207,7 +207,7 @@ import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, statusTask, statusWaitsOn, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
-import { TaskNeedsWatch } from './task-needs.js';
+import { TaskNeedsWatch, coarseNeeds } from './task-needs.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
@@ -4420,6 +4420,24 @@ export class KarmaxApi {
   }
 
   // ─── Runs a linked chat sender starts (wiki planned/assistant §3) ─────────
+
+  /** Whether `principalId` may act on a project's tasks (task:edit there): else its lists say only that a task needs someone, not for what. */
+  private async mayActOnTasks(principalId: string, project: Project): Promise<boolean> {
+    const principal = principalRefOf(principalId);
+    if (principal?.kind !== 'user') return true;
+    return allows(await this.personCapabilities(principal.userId, project).catch(() => []), 'task:edit');
+  }
+
+  /** Whether `token`'s holder may act on a project's tasks (task:edit): else lists show them only that a task needs someone. */
+  async mayActOnProjectTasks(token: string, projectId: string): Promise<boolean> {
+    return (await this.checkTool(token, 'task:edit', { projectId })).ok;
+  }
+
+  /** A task's needs as `token`'s holder may read them: the kinds only for whoever may act on the task (task:edit). */
+  async needsForReader(token: string, taskId: string, needs: TaskNeeds | undefined): Promise<TaskNeeds | undefined> {
+    if (!needs) return needs;
+    return (await this.checkTool(token, 'task:edit', { taskId })).ok ? needs : coarseNeeds(needs);
+  }
 
   /** What a person may do in a project now; nothing outside its organization. */
   private async personCapabilities(userId: string, project: Project): Promise<Capability[]> {
@@ -8890,8 +8908,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    * approval budget covers it, are called to decide. `auto`: the person the task
    * acts for, opted in to "Approve all I hold", whose approval budget someone set
    * and covers it: the caller approves it as them at once (and announces it if
-   * that fails). None can, or no field: undefined, and it waits on the task's card
-   * for anyone with `payment:write`, as before.
+   * that fails). None it names can: everyone who may approve it is asked
+   * (`spendDeciders`, the field's fallback). No field: undefined, and the caller
+   * asks the same people (the gateway's spend route).
    */
   async routeSpendByAuthorizer(request: { id: string; taskId: string; projectId: string; organizationId: string; amount: number; currency: string;
     merchant?: string | null; why?: string | null; participant?: string | null },
@@ -8937,8 +8956,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
 
   /**
    * Everyone who may approve a spend on an organization's or project's card
-   * (`payment:write` where the card is), the task's person first: who a spend
-   * asks when its task names no Authorizer that can (wiki features/task-authorizer § Fallback).
+   * (`payment:write` where the card is; a project's members are the
+   * organization's), the task's person first: who a spend asks when its
+   * task names no Authorizer, or none that can (wiki features/task-authorizer § Fallback).
    */
   async spendDeciders(request: { taskId: string; organizationId?: string }, card: { scope: string; scopeId?: string }): Promise<string[]> {
     const store = this.deps.store;
@@ -11777,10 +11797,16 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const result = evaluateQuery(tasks, q, { ...ctx, tags });
     if (stepsForCaller) result.statusSteps = stepsForCaller;
     // What each row's task waits on from people, as its page's header says it (one small indexed read).
+    const listed = new Set(result.tasks.map((task) => task.id));
+    await this.taskNeeds.settled(listed);
     const needs = await this.deps.store.taskNeedsIn({ projectIds: projects.map((project) => project.id) }).catch(() => new Map<string, TaskNeeds>());
     if (needs.size) {
-      const listed = new Set(result.tasks.map((task) => task.id));
-      const shown = Object.fromEntries([...needs].filter(([taskId]) => listed.has(taskId)));
+      // Which kinds of request a task waits on is for whoever may act on it; a reader sees only that it needs someone.
+      const reader = new Set<string>();
+      for (const project of projects) if (!(await this.mayActOnTasks(principalId, project))) reader.add(project.id);
+      const projectOf = new Map(result.tasks.map((task) => [task.id, task.projectId]));
+      const shown = Object.fromEntries([...needs].filter(([taskId]) => listed.has(taskId))
+        .map(([taskId, need]) => [taskId, reader.has(projectOf.get(taskId) ?? '') ? coarseNeeds(need) : need]));
       if (Object.keys(shown).length) result.needs = shown;
     }
     if (ctx.userId) {

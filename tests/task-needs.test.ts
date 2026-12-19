@@ -2,7 +2,8 @@ import { describe, it, expect } from 'vitest';
 import { storeBackends, type StoreBackend } from './helpers/store-backends.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
 import { AuthorizationRequests } from '../src/platform/authorization-requests.js';
-import { TaskNeedsWatch, affectsNeeds } from '../src/platform/task-needs.js';
+import { TaskNeedsWatch, affectsNeeds, coarseNeeds } from '../src/platform/task-needs.js';
+import { requestAsks } from '../src/domain/task-asks.js';
 
 /**
  * What a task needs from people (wiki features/task-status § One label) is read
@@ -47,12 +48,12 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     const request = await requests.request({ taskId: f.task.id, projectId: f.project.id, role: 'developer', capabilities: ['task:read' as any],
       audience: ['user:reviewer'], recipients: ['user:reviewer'], reason: 'To read it', requestedBy: 'user:owner' });
     await f.event(f.task.id, 'permission.approval-requested', { requestId: request.id, recipients: ['reviewer'], urgency: 'critical' });
-    await f.watch.apply(f.task.id);
+    await f.watch.refresh(f.task.id);
     expect(await f.needs()).toEqual({ kinds: ['permission'], open: 1, urgency: 3 });
     expect(await f.rows()).toHaveLength(1);
     // Decided through its own record, with no closing event (as an organization card's spend was).
     await requests.resolve(request.id, { action: 'approve', by: 'user:reviewer', alreadyAuthorized: true });
-    const { changed, dropped } = await f.watch.apply(f.task.id);
+    const { changed, dropped } = await f.watch.refresh(f.task.id);
     expect(changed).toBe(true);
     expect(dropped).toBe(1);
     expect(await f.needs()).toBeUndefined();
@@ -67,10 +68,10 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
       authorization: { level: 'developer' } as any, capabilities: ['task:read' as any], missingCapabilities: ['task:read' as any],
       audience: ['user:reviewer'], recipients: ['user:reviewer'], reason: 'To run', requestedBy: 'user:owner' } as any);
     await f.event(f.task.id, 'authorization.approval-requested', { requestId: request.id, recipients: ['reviewer'] });
-    await f.watch.apply(f.task.id);
+    await f.watch.refresh(f.task.id);
     expect(await f.needs()).toEqual({ kinds: ['authorization'], open: 1, urgency: 2 });
     await requests.dismiss(request.id, 'user:reviewer');
-    await f.watch.apply(f.task.id);
+    await f.watch.refresh(f.task.id);
     expect(await f.needs()).toBeUndefined();
     expect(await f.rows()).toEqual([]);
   });
@@ -80,7 +81,7 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     const spend = await f.store.createPaymentSpendRequest({ organizationId: f.organization.id, projectId: f.project.id, taskId: f.task.id,
       amount: 16_500, status: 'pending_approval', merchant: 'client.example.co.uk' } as any);
     await f.event(f.task.id, 'spend.approval-requested', { requestId: spend.id, audience: ['user:reviewer'], urgency: 'critical' });
-    await f.watch.apply(f.task.id);
+    await f.watch.refresh(f.task.id);
     expect(await f.needs()).toEqual({ kinds: ['spend'], open: 1, urgency: 3 });
     const [row] = await f.rows();
     expect(row).toBeTruthy();
@@ -88,7 +89,7 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     const queued = await f.deliveries(row!.id);
     // Approved and paid: the record says so; no spend.approval-resolved was recorded.
     await f.store.updatePaymentSpendRequest(spend.id, { status: 'settled' });
-    await f.watch.apply(f.task.id);
+    await f.watch.refresh(f.task.id);
     expect(await f.needs()).toBeUndefined();
     expect(await f.rows()).toEqual([]);
     // A decided request never rings: its queued deliveries went with its row.
@@ -110,7 +111,7 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     expect(await f.needs()).toMatchObject({ kinds: ['permission'], open: 1 });
     await requests.resolve(request.id, { action: 'approve', by: 'user:reviewer', alreadyAuthorized: true });
     f.watch.note({ ...event, type: 'permission.approval-resolved' });
-    await f.watch.settled();
+    await f.watch.settled({ organizationId: f.organization.id });
     expect(await f.needs()).toBeUndefined();
     await f.watch.settled(['task_nothing_running']);
   });
@@ -127,13 +128,13 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     const f = await fixture(open);
     await (f.store as any).db.prepare(`INSERT INTO task_todos (taskId, id, text, owner, section, done, createdBy, createdAt, updatedAt)
       VALUES (?, 'redirect', 'Add the redirect URI', 'you', 'you', 0, 'agent', ?, ?)`).run(f.task.id, Date.now(), Date.now());
-    await f.watch.apply(f.task.id);
+    await f.watch.refresh(f.task.id);
     expect(await f.needs()).toEqual({ kinds: ['step'], open: 0, urgency: 1 });
     const done = await f.make('Shipped', 'done');
     const spend = await f.store.createPaymentSpendRequest({ organizationId: f.organization.id, projectId: f.project.id, taskId: done.id,
       amount: 100, status: 'pending_approval' } as any);
     expect(spend.id).toBeTruthy();
-    await f.watch.apply(done.id);
+    await f.watch.refresh(done.id);
     expect(await f.needs(done.id)).toBeUndefined();
   });
 
@@ -156,4 +157,115 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     // Idempotent.
     expect((await f.watch.repair())[f.organization.id]?.rowsDropped ?? 0).toBe(0);
   });
+
+  it('a request asked while a read is under way keeps its row and its queued notification', async () => {
+    const f = await fixture(open);
+    const requests = new PermissionRequests(f.store, f.organization.id);
+    const ask = async (reason: string) => {
+      const request = await requests.request({ taskId: f.task.id, projectId: f.project.id, role: 'developer', capabilities: ['task:read' as any],
+        audience: ['user:reviewer'], recipients: ['user:reviewer'], reason, requestedBy: 'user:owner' });
+      await f.event(f.task.id, 'permission.approval-requested', { requestId: request.id, recipients: ['reviewer'] });
+      return request;
+    };
+    const a = await ask('A');
+    await f.watch.refresh(f.task.id);
+    await requests.resolve(a.id, { action: 'approve', by: 'user:reviewer', alreadyAuthorized: true });
+    // B is asked after this read saw no open request, and before it discharges.
+    const steps = f.store.openStatusStepCount.bind(f.store);
+    let b: Awaited<ReturnType<typeof ask>> | undefined;
+    (f.store as any).openStatusStepCount = async (taskId: string) => { b ??= await ask('B'); return steps(taskId); };
+    await f.watch.refresh(f.task.id);
+    (f.store as any).openStatusStepCount = steps;
+    const [row] = await f.rows();
+    expect(row, "B's row").toBeTruthy();
+    const queued = await f.deliveries(row!.id);
+    // B's own read (its event's) lists it.
+    await f.watch.refresh(f.task.id);
+    expect(await f.needs()).toMatchObject({ kinds: ['permission'], open: 1 });
+    expect(await f.rows()).toHaveLength(1);
+    expect(await f.deliveries(row!.id)).toBe(queued);
+    expect(b).toBeTruthy();
+  });
+
+  it('a failed read writes nothing and drops nothing, and is retried', async () => {
+    const store = await open();
+    const f = await fixture(async () => store);
+    const watch = new TaskNeedsWatch(f.store, { retryMs: [20] });
+    const requests = new PermissionRequests(f.store, f.organization.id);
+    const request = await requests.request({ taskId: f.task.id, projectId: f.project.id, role: 'developer', capabilities: ['task:read' as any],
+      audience: ['user:reviewer'], recipients: ['user:reviewer'], reason: 'To read it', requestedBy: 'user:owner' });
+    await f.event(f.task.id, 'permission.approval-requested', { requestId: request.id, recipients: ['reviewer'] });
+    await watch.refresh(f.task.id);
+    expect(await f.rows()).toHaveLength(1);
+    // The database fails once, mid-read.
+    const entries = f.store.kvEntries.bind(f.store);
+    let failures = 1;
+    (f.store as any).kvEntries = async (prefix: string) => { if (failures > 0) { failures -= 1; throw new Error('connection reset'); } return entries(prefix); };
+    await expect(watch.refresh(f.task.id)).rejects.toThrow('connection reset');
+    expect(await f.needs()).toMatchObject({ kinds: ['permission'], open: 1 });
+    expect(await f.rows()).toHaveLength(1);
+    // Meanwhile the request was decided: the retry reads it.
+    await requests.resolve(request.id, { action: 'approve', by: 'user:reviewer', alreadyAuthorized: true });
+    await expect.poll(async () => f.needs(), { timeout: 2_000, interval: 20 }).toBeUndefined();
+    expect(await f.rows()).toEqual([]);
+    watch.close();
+  });
+
+  it('boot repair waits its turn behind a live read of the same task, never runs beside it', async () => {
+    const f = await fixture(open);
+    let inside = 0; let most = 0;
+    const read = f.store.taskMetadataAsync.bind(f.store);
+    (f.store as any).taskMetadataAsync = async (id: string) => {
+      inside += 1; most = Math.max(most, inside);
+      try { await new Promise((resolve) => setTimeout(resolve, 30)); return await read(id); } finally { inside -= 1; }
+    };
+    await f.store.createPaymentSpendRequest({ organizationId: f.organization.id, projectId: f.project.id, taskId: f.task.id,
+      amount: 500, status: 'pending_approval' } as any);
+    await f.event(f.task.id, 'spend.approval-requested', { requestId: 'x', audience: ['user:reviewer'] });
+    await Promise.all([f.watch.refresh(f.task.id), f.watch.repair(), f.watch.refresh(f.task.id)]);
+    (f.store as any).taskMetadataAsync = read;
+    expect(most).toBe(1);
+    expect(await f.needs()).toMatchObject({ kinds: ['spend'], open: 1 });
+  });
+
+  it('boot repair reads a task whose only need is an open Status step', async () => {
+    const f = await fixture(open);
+    await (f.store as any).db.prepare(`INSERT INTO task_todos (taskId, id, text, owner, section, done, createdBy, createdAt, updatedAt)
+      VALUES (?, 'dns', 'Add the DNS record', 'you', 'you', 0, 'agent', ?, ?)`).run(f.task.id, Date.now(), Date.now());
+    expect(await f.store.taskNeedsCandidates(Date.now() - 1000)).toContain(f.task.id);
+    await f.watch.repair();
+    expect(await f.needs()).toEqual({ kinds: ['step'], open: 0, urgency: 1 });
+  });
+
+  it('a list read waits for its tasks\' writes at most a moment, then serves what is stored', async () => {
+    const f = await fixture(open);
+    const read = f.store.taskMetadataAsync.bind(f.store);
+    (f.store as any).taskMetadataAsync = async (id: string) => { await new Promise((resolve) => setTimeout(resolve, 1_000)); return read(id); };
+    const slow = f.watch.refresh(f.task.id);
+    const started = Date.now();
+    await f.watch.settled([f.task.id], 50);
+    expect(Date.now() - started).toBeLessThan(500);
+    // Another task's write is never waited for.
+    const other = Date.now();
+    await f.watch.settled(['task_other']);
+    expect(Date.now() - other).toBeLessThan(20);
+    (f.store as any).taskMetadataAsync = read;
+    await slow;
+  });
 });
+
+describe('put off and read-only', () => {
+  it('a request put off (Not now) stays on the Status card, folded, with its answers; one withdrawn does not', () => {
+    const actions = [{ label: 'Approve', primary: true, route: { method: 'POST' as const, path: '/a' } }];
+    const [item] = requestAsks([{ kind: 'permission', id: 'r1', title: 'Allow reading', state: 'closed', putOff: { by: 'user:owner', at: 5 },
+      mayDecide: true, actions, createdAt: 1 }]);
+    expect(item).toMatchObject({ id: 'permission:r1', done: false, dismissed: { by: 'user:owner', at: 5 }, actions });
+    expect(requestAsks([{ kind: 'permission', id: 'r2', title: 'Allow', state: 'closed', createdAt: 1 }])).toEqual([]);
+  });
+
+  it('a reader who may not act on a task learns only that it needs someone', () => {
+    expect(coarseNeeds({ kinds: ['spend', 'credential'], open: 2, urgency: 3 })).toEqual({ kinds: [], open: 1, urgency: 3 });
+    expect(coarseNeeds({ kinds: ['step'], open: 0, urgency: 1 })).toEqual({ kinds: ['step'], open: 0, urgency: 1 });
+  });
+});
+

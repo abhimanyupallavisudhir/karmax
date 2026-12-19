@@ -154,6 +154,8 @@ import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES
 import { paymentMerchantMatches } from '../util/payment-merchant.js';
 import { previewHostname } from '../gateway/previews.js';
 import { SETTLES_REQUESTS, settleTaskRequests, tasksWithOpenRequests } from '../platform/settled-requests.js';
+import { OPEN_CONNECTION } from '../integrations/connection-requests.js';
+import { ELICITATION_OPEN_FOR_MS } from '../platform/mcp-elicitations.js';
 import { avatarOfTask } from '../platform/avatars.js';
 import { reportError } from '../platform/error-reports.js';
 import { withPullRequestStates } from '../integrations/github-pr.js';
@@ -312,13 +314,16 @@ const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.res
  * when the relay comes online. Raised as `relay.approval-requested`, it is no
  * approval (nobody can grant it), so it lists as `needs-you` of its own, beside
  * any approval rather than in its place (pramana#292). As SQL, over events `e`. */
-const TURN_ON_ASK = "(e.type='relay.approval-requested' AND json_extract(e.payload, '$.want')='online')";
+// COALESCE: a relay approval has no `want`, and NOT (… AND NULL) is NULL, which dropped every relay approval from the asks.
+const TURN_ON_ASK = "(e.type='relay.approval-requested' AND COALESCE(json_extract(e.payload, '$.want'), '')='online')";
 const isTurnOnAsk = (ev: { type: string; payload: Record<string, unknown> }) => ev.type === 'relay.approval-requested' && ev.payload.want === 'online';
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
   'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed', 'environment.approval-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
 const APPROVAL_DISMISSALS = sqlList(APPROVAL_DISMISSAL_TYPES);
 const APPROVAL_SILENCERS = sqlList([...APPROVAL_DECISION_TYPES, ...APPROVAL_DISMISSAL_TYPES]);
+/** An app connection's request that stopped asking (connected, declined, failed…), over events `r`: its record's status, announced as `connection.updated`. */
+const CONNECTION_STOPPED_ASKING = `(r.type='connection.updated' AND COALESCE(json_extract(r.payload, '$.status'), '') NOT IN (${sqlList(OPEN_CONNECTION)}))`;
 
 /**
  * Does an event type mean "a human is being asked to review this"? Such events
@@ -7456,14 +7461,19 @@ export class Store {
 
   /** Approval asks on a task that still ask someone: neither answered nor
    * ignored since they were (last) raised. A request passed on to other people
-   * is raised again, so an earlier Ignore no longer silences it. */
+   * is raised again, so an earlier Ignore no longer silences it. It agrees with
+   * the records' rule (`openRequests`, src/platform/task-needs.ts) for every
+   * kind and state (tests/task-needs-kinds.test.ts): an app connection that
+   * stopped asking says so with `connection.updated` (no decision event unless
+   * a sweep resumes its task), and an MCP question expires by age. */
   private async hasPendingApprovals(taskId: string): Promise<boolean> {
     return Boolean((await this.db.prepare(`SELECT 1 FROM events e
       WHERE e.taskId=? AND e.type IN (${APPROVAL_ASKS}) AND NOT ${TURN_ON_ASK}
+        AND NOT (e.type='mcp.elicitation-requested' AND e.ts < ?)
         AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId
-          AND r.type IN (${APPROVAL_SILENCERS}) AND r.seq > e.seq
+          AND (r.type IN (${APPROVAL_SILENCERS}) OR ${CONNECTION_STOPPED_ASKING}) AND r.seq > e.seq
           AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
-      LIMIT 1`).get(taskId)));
+      LIMIT 1`).get(taskId, Date.now() - ELICITATION_OPEN_FOR_MS)));
   }
 
   /** The people a task still asks to turn their computer's relay on: its turn-on asks neither ticked nor put aside. */
@@ -8485,24 +8495,61 @@ export class Store {
     return out;
   }
 
-  /** The tasks to read again at boot: each with needs, or an approval row, or an approval ask in its events since `since`. */
+  /** The tasks to read again at boot: each with needs, an approval row, an open Needs-you step, or an approval ask in its events since `since`. */
   async taskNeedsCandidates(since: number): Promise<string[]> {
     const rows = (await this.db.prepare(`SELECT taskId FROM task_needs
       UNION SELECT taskId FROM inbox WHERE kind='approval-requested' AND subject IS NULL
+      UNION SELECT taskId FROM task_todos WHERE section = 'you' AND done = 0 AND deletedAt IS NULL AND (status IS NULL OR status <> 'dropped')
       UNION SELECT DISTINCT taskId FROM events WHERE ts >= ? AND type IN (${APPROVAL_ASKS}, 'spend.requested')`).all(since)) as Array<{ taskId: string }>;
     return rows.map((row) => String(row.taskId));
   }
 
+  /** The newest event of a task (0 for none): what a needs read has seen. */
+  async lastTaskEventSeq(taskId: string): Promise<number> {
+    const row = (await this.db.prepare('SELECT MAX(seq) AS seq FROM events WHERE taskId=?').get(taskId)) as { seq?: number | string | null } | undefined;
+    return Number(row?.seq ?? 0);
+  }
+
   /**
-   * Drop a task's approval rows once it has no open request that asks anyone
-   * (task_needs `open`, read from the requests' records): the one rule For me
-   * and the bell follow, whatever events were or were not recorded (#1566: an
-   * organization card's approval recorded none). Returns how many it dropped.
+   * Drop the approval rows of a task that no open request stands behind: the
+   * one rule For me and the bell follow, whatever events were or were not
+   * recorded (#1566: an organization card's approval recorded none). A row is
+   * one person's for the task and points at the newest ask it was raised for
+   * (`eventSeq`); it stands for that request and every earlier one. So a row
+   * goes only when its own request is not among `openIds` (read from the
+   * records) and no open request was asked at or before it; and only a row
+   * last raised at or before `upTo`, the newest event when the records were
+   * read: a request asked meanwhile (whose ask raises or makes the row) is
+   * never dropped by a read that could not see it. The check is repeated in
+   * the delete itself. Returns how many rows it dropped (with their queued
+   * notifications).
    */
-  async dischargeClosedRequestRows(taskId: string): Promise<number> {
-    const needs = (await this.taskNeedsFor([taskId])).get(taskId);
-    if (needs && needs.open > 0) return 0;
-    return this.deleteInbox("taskId=? AND kind='approval-requested' AND subject IS NULL", [taskId]);
+  async dischargeClosedRequestRows(taskId: string, openIds: readonly string[], upTo: number): Promise<number> {
+    const rows = (await this.db.prepare(`SELECT i.id AS id, i.eventSeq AS seq, json_extract(e.payload, '$.requestId') AS requestId FROM inbox i
+      LEFT JOIN events e ON e.seq = i.eventSeq
+      WHERE i.taskId=? AND i.kind='approval-requested' AND i.subject IS NULL AND i.eventSeq <= ?`).all(taskId, upTo)) as
+      Array<{ id: string; seq: number | string; requestId?: string | null }>;
+    if (!rows.length) return 0;
+    const open = new Set(openIds);
+    // When each open request was first asked: a row raised later stands for it too.
+    let firstOpenAsk = Number.POSITIVE_INFINITY;
+    if (open.size) {
+      const asks = (await this.db.prepare(`SELECT MIN(seq) AS seq FROM events WHERE taskId=? AND type IN (${APPROVAL_ASKS}, 'spend.requested')
+        AND json_extract(payload, '$.requestId') IN (${[...open].map(() => '?').join(', ')})`).get(taskId, ...open)) as { seq?: number | string | null } | undefined;
+      // An open request with no ask event (an older build's): every row may stand for it.
+      firstOpenAsk = asks?.seq == null ? 0 : Number(asks.seq);
+    }
+    let dropped = 0;
+    for (const row of rows) {
+      if (row.requestId && open.has(String(row.requestId))) continue;
+      if (firstOpenAsk <= Number(row.seq)) continue;
+      // Re-checked as it is deleted: a row raised since the read (a newer eventSeq) stays.
+      const gone = (await this.db.prepare('DELETE FROM inbox WHERE id=? AND eventSeq <= ? RETURNING id').all(String(row.id), upTo)) as Array<{ id: string }>;
+      if (!gone.length) continue;
+      (await deleteRows(this.db, 'delivery_outbox', 'inboxId', [String(row.id)]));
+      dropped += 1;
+    }
+    return dropped;
   }
 
   async statusUnseenCounts(userId: string, projectIds: readonly string[]): Promise<Map<string, number>> {

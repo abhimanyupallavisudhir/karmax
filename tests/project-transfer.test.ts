@@ -28,6 +28,8 @@ describe('project transfer', () => {
     const task = (await store.createTask({ projectId: project.id, title: 'History', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'Keep me' } }));
     (await store.saveView(task.id, { taskId: task.id, status: 'done', stage: 'done' } as any));
     (await store.appendEvent({ taskId: task.id, type: 'example', ts: 1, payload: { text: 'History' } }));
+    // What a task needs from people moves with it to the destination's lists and counts.
+    (await store.setTaskNeeds(task.id, { projectId: project.id, organizationId: source.id }, { kinds: ['step'], open: 0, urgency: 1 }));
     const tokens = new TokenAuthority(store);
     const old = (await tokens.mint({ taskId: task.id, profileId: 'developer', principal: 'user:alice', projectIds: [project.id], organizationId: source.id, ceiling: ['*'], grantorCaps: ['*'] }));
     const preview = (await transfers.preview(project.id, destination.id));
@@ -40,6 +42,8 @@ describe('project transfer', () => {
     expect((await store.userIsProjectMember(project.id, 'alice'))).toBe(false);
     expect((await store.userIsProjectMember(project.id, 'bob'))).toBe(true);
     expect((await tokens.verify(old.token))).toBeUndefined();
+    expect((await store.taskNeedsIn({ organizationId: destination.id })).has(task.id)).toBe(true);
+    expect((await store.taskNeedsIn({ organizationId: source.id })).has(task.id)).toBe(false);
     expect(await transfers.move(project.id, destination.id, preview.id)).toEqual(moved);
     expect((await store.auditSince()).filter(r => r.scopeKey === 'organization:' + source.id).some(r => r.action === 'project.transferred')).toBe(true);
   });

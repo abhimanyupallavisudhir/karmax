@@ -23086,6 +23086,11 @@ function statusEscalatable(v, item) {
     && v?.status === 'waiting' && ['human', 'parent'].includes(v.waitingFor?.kind);
 }
 // One item of the Status tab; its key changes only with what it shows.
+/** Whether the reader decides this derived item here: open, or a request put off (Ignore / Not now), which folds but keeps its answers. */
+function askDecidable(item) {
+  if (!todoIsDerived(item) || item.mayDecide === false) return false;
+  return !todoClosed(item) || (!!item.dismissed && !item.done && !item.replaced && !item.withdrawn && !!item.actions?.length);
+}
 function statusTabItemHtml(v, item, state) {
   const expanded = state.expanded.has(item.id);
   const editing = state.edit?.id === item.id;
@@ -23110,7 +23115,7 @@ function statusTabItemHtml(v, item, state) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
     // A question's answer is its Reply (below), like any item's.
-    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
+    const act = askDecidable(item) && !form && item.kind !== 'question' && item.kind !== 'attention'
       // Decided right here, through the request's own routes.
       ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
         // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).

@@ -7,7 +7,7 @@ import type { ServiceConnection } from '../integrations/service-connections.js';
 import { taskRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
 import type { RequestRecord } from '../domain/task-asks.js';
 import type { RequestKind } from '../domain/decision-kinds.js';
-import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
+import { ELICITATION_OPEN_FOR_MS, ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
 import { avatarDecision } from './avatar-decisions.js';
@@ -48,18 +48,24 @@ export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'ma
  * (KarmaxApi.authorizationAskOf).
  */
 export async function taskRequests(store: Store, organizationId: string, taskId: string, decide?: DecideRequest,
-  authorizationTitle?: (request: AuthorizationRequest) => Promise<string>): Promise<RequestRecord[]> {
+  authorizationTitle?: (request: AuthorizationRequest) => Promise<string>, options: TaskRequestsOptions = {}): Promise<RequestRecord[]> {
   const records: RequestRecord[] = [];
+  const { strict = false, lean = false } = options;
   const actor = (by?: string) => !by ? undefined : by.includes(':') ? by : `user:${by}`;
   const decided = (resolution?: { action: string; by: string; at: number }) => resolution
     ? { decidedBy: actor(resolution.by), decidedAt: resolution.at, ...(resolution.action === 'deny' ? { declined: true } : {}) } : {};
-  const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => load().catch(() => []);
+  // A failed read is not "nothing asked": strict readers (task_needs) fail rather than clear what a task needs.
+  const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => strict ? load() : load().catch(() => []);
   const push = async (record: RequestRecord, raw: RawRequest) => {
+    // Put off ("Not now"/Ignore) while still pending: no longer asking, yet decidable from its folded item.
+    const off = record.state === 'closed' ? putOffOf(raw) : undefined;
+    if (off) record = { ...record, putOff: off };
+    if (lean) { records.push(record); return; }
     // An Authorizer called in to decide it: its chip on the item (avatar-decisions.ts, task #1205).
     const avatar = record.state === 'closed' ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
       { open: record.state === 'open', ...(record.decidedBy ? { by: record.decidedBy } : {}), ...(record.declined ? { declined: true } : {}) }).catch(() => undefined);
     const shown = avatar ? { ...record, avatarDecision: avatar } : record;
-    records.push(record.state === 'open' && decide ? { ...shown, ...(await decide(raw).catch(() => ({}))) } : shown);
+    records.push((record.state === 'open' || off) && decide ? { ...shown, ...(await decide(raw).catch(() => ({}))) } : shown);
   };
 
   for (const request of await read(() => new PermissionRequests(store, organizationId).requests({ taskId }))) {
@@ -71,7 +77,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   for (const request of await read(() => vault.requests({ taskId }))) {
     const what = request.name || request.domain || request.itemId || 'a vault item';
     // A person's item says whose it is: "Let Jane's task #42 use Abhimanyu's GitHub login?"
-    const personal = request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
+    const personal = !lean && request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
     const title = personal?.ownerUserId ? await personalRequestTitle(store, taskId, request.mode, personal.ownerUserId, personal.label, personal.type)
       : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
     await push({ kind: 'credential', id: request.id, title,
@@ -82,7 +88,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   for (const request of await read(() => new AuthorizationRequests(store, organizationId).requests({ taskId }))) {
     if (request.target.kind !== 'task') continue;
     const fallback = `Authorize this task as ${request.authorization.level}`;
-    const title = (await authorizationTitle?.(request).catch(() => undefined)) ?? fallback;
+    const title = (lean ? undefined : await authorizationTitle?.(request).catch(() => undefined)) ?? fallback;
     await push({ kind: 'authorization', id: request.id, title, why: request.reason,
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'authorization', request });
@@ -93,14 +99,12 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'repository-access', request });
   }
-  for (const { value } of await read(() => store.kvEntries(CONNECTION_PREFIX))) {
-    let c: ServiceConnection;
-    try { c = JSON.parse(value); } catch { continue; }
+  for (const c of await read(() => taskConnections(store, taskId))) {
     if (c.taskId !== taskId || c.organizationId !== organizationId) continue;
     const kind = connectionKind(c);
     const open = OPEN_CONNECTION.includes(c.status);
     // A request for a person's own account says whose: "Let Jane's task #42 use Abhimanyu's Gmail account?"
-    const offered = kind === 'connection' && c.offers?.length ? (await offeredOwners(store, c))[0] : undefined;
+    const offered = !lean && kind === 'connection' && c.offers?.length ? (await offeredOwners(store, c))[0] : undefined;
     const title = offered ? await personalRequestTitle(store, taskId, 'use', offered, c.label || c.toolkit, 'account')
       : kind === 'account' ? `${c.reconnects ? 'Sign in again to' : 'Connect'} your ${c.label || c.toolkit} account`
       : kind === 'project-account' ? `Connect the project's ${c.label || c.toolkit} account` : `Connect ${c.label || c.toolkit}`;
@@ -114,7 +118,8 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     let r: McpElicitation;
     try { r = JSON.parse(value); } catch { continue; }
     if (r.organizationId !== organizationId) continue;
-    const open = r.status === 'open';
+    // Unanswered for a week, it has expired (mcp-elicitations OPEN_FOR_MS), whether or not a sweep has marked it yet.
+    const open = r.status === 'open' && r.createdAt > Date.now() - ELICITATION_OPEN_FOR_MS;
     const question = r.request.message.replace(/\s+/g, ' ').trim();
     // A person's browser asks in its own words ("Click “Send” on … in your browser?", wiki features/browser-extension);
     // what follows the question (what the action does, a sensitive site's warning) is its why.
@@ -122,7 +127,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const then = browser ? /^[^?]*\?\s+(\S[\s\S]*)$/.exec(browser)?.[1] : undefined;
     await push({ kind: 'elicitation', id: r.id, title: browser ?? `${r.source.label}: ${question}`,
       ...(r.request.mode === 'url' ? { why: `Opens ${hostOf(r.request.url)}` } : then ? { why: then } : {}),
-      state: open ? (r.dismissed ? 'closed' : 'open') : r.status === 'expired' ? 'closed' : 'done',
+      state: open ? (r.dismissed ? 'closed' : 'open') : r.status === 'expired' || r.status === 'open' ? 'closed' : 'done',
       ...(r.decidedBy ? { decidedBy: r.decidedBy } : {}), ...(r.decidedAt ? { decidedAt: r.decidedAt } : {}),
       ...(r.status === 'declined' || r.status === 'cancelled' ? { declined: true } : {}), createdAt: r.createdAt }, { kind: 'elicitation', request: r });
   }
@@ -132,7 +137,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const person = request.resolvedBy && !String(request.resolvedBy).startsWith('system');
     if (!asked && !person) continue;
     // A person's card: whose it is, in the ask (wiki features/personal-items § Cards).
-    const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+    const card = !lean && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
     const title = card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
       : spendAskTitle(request);
     await push({ kind: 'spend', id: request.id, title,
@@ -146,9 +151,9 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     if (request.organizationId !== organizationId) continue;
     // Turning it on (the relay is allowed but offline): the owner's step on their computer, its how in the body.
     const online = request.want === 'online';
-    const ownerName = online ? (await store.userDisplayName(request.owner)) ?? undefined : undefined;
+    const ownerName = online && !lean ? (await store.userDisplayName(request.owner)) ?? undefined : undefined;
     const title = online ? relayOnlineTitle({ ...(ownerName ? { name: ownerName } : {}), yours: request.owner === request.requester })
-      : await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
+      : lean ? 'Browse through a computer' : await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
     const why = online ? [request.why, RELAY_TURN_ON_HOW].filter(Boolean).join('\n\n') : request.why;
     await push({ kind: 'relay', id: request.id, title, ...(why ? { why } : {}), ...(online ? { step: true as const } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
@@ -169,6 +174,30 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       createdAt: change.createdAt }, { kind: 'environment', request: change });
   }
   return records.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** How taskRequests reads: `strict` fails on a failed read instead of reading it as none; `lean` skips the words and chips only a reader needs. */
+export interface TaskRequestsOptions { strict?: boolean; lean?: boolean }
+
+/** Who put a still-pending request off, and when (its record's `dismissed`). */
+function putOffOf(raw: RawRequest): { by: string; at: number } | undefined {
+  const request = raw.request as { status?: string; dismissed?: unknown; createdAt?: number };
+  const pending = raw.kind === 'connection' || raw.kind === 'account' || raw.kind === 'project-account'
+    ? OPEN_CONNECTION.includes((raw.request as ServiceConnection).status)
+    : raw.kind === 'elicitation' ? request.status === 'open' && Number(request.createdAt ?? 0) > Date.now() - ELICITATION_OPEN_FOR_MS
+    : raw.kind === 'spend' ? false : request.status === 'pending';
+  if (!pending || !request.dismissed) return undefined;
+  const off = request.dismissed as { by?: unknown; at?: unknown };
+  return { by: typeof off.by === 'string' ? off.by : '', at: typeof off.at === 'number' ? off.at : Number(request.createdAt ?? 0) };
+}
+
+/** A task's app-connection requests (kv `connection:`, one scan of them all: a whole needs read with 2,000 of them took 7–9 ms p50 on Postgres). */
+async function taskConnections(store: Store, taskId: string): Promise<ServiceConnection[]> {
+  const out: ServiceConnection[] = [];
+  for (const { value } of await store.kvEntries(CONNECTION_PREFIX)) {
+    try { const c = JSON.parse(value) as ServiceConnection; if (c.taskId === taskId) out.push(c); } catch { /* unreadable: skipped */ }
+  }
+  return out;
 }
 
 /**

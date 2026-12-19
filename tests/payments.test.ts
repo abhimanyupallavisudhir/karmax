@@ -26,6 +26,13 @@ describe('payment providers — the connect surface (SPEC §7.6, task 1g)', () =
     expect(r.detail).toContain('each organization');
     if (prevId === undefined) delete process.env.STRIPE_CLIENT_ID; else process.env.STRIPE_CLIENT_ID = prevId;
   });
+  it("Stripe's top-up link comes from the stored connection: listing a spend waiting on funding calls Stripe never", async () => {
+    let calls = 0;
+    const store = { getPaymentConnection: async () => ({ status: 'ready', accountId: 'acct_1', livemode: false }) } as unknown as Store;
+    const stripe = new StripeIssuingProvider(store, (async () => { calls += 1; throw new Error('no network'); }) as never);
+    expect(await stripe.fundingUrl('org_1')).toBe('https://dashboard.stripe.com/test/connect/accounts/acct_1/issuing/balance');
+    expect(calls).toBe(0);
+  });
 });
 
 describe('evaluateSpend (four outcomes; SPEC §7.6)', () => {
