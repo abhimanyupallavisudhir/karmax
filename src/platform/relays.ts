@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Store } from '../store/db.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type PersonalSharing } from '../domain/personal-items.js';
-import { RELAY_LOG_DAYS, RELAY_LOG_LIMIT, type RelayBinding, type RelayDropCause, type RelayLogEntry } from '../domain/browsing-relay.js';
+import { addRelayEvents, boundRelayEvents, RELAY_LOG_DAYS, RELAY_LOG_LIMIT, type RelayBinding, type RelayDropCause, type RelayEvent, type RelayLogEntry } from '../domain/browsing-relay.js';
 import { ValidationError } from './errors.js';
 
 type Kv = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries'>;
@@ -160,8 +160,12 @@ const DROPPED = (owner: string) => `relay:dropped:${owner}`;
 export async function relayDrop(store: Pick<Store, 'kvGet'>, owner: string): Promise<RelayDrop | undefined> {
   try { const raw = await store.kvGet(DROPPED(owner)); return raw ? JSON.parse(raw) as RelayDrop : undefined; } catch { return undefined; }
 }
-export async function saveRelayDrop(store: Pick<Store, 'kvSet' | 'kvDelete'>, owner: string, drop: RelayDrop | undefined): Promise<void> {
-  if (drop) await store.kvSet(DROPPED(owner), JSON.stringify(drop)); else await store.kvDelete(DROPPED(owner));
+export async function saveRelayDrop(store: Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete'>, owner: string, drop: RelayDrop | undefined): Promise<void> {
+  if (!drop) return store.kvDelete(DROPPED(owner));
+  // A closed account keeps nothing (a drop timer can fire after its erasure purged the rest).
+  if (await accountClosed(store, owner)) return;
+  await store.kvSet(DROPPED(owner), JSON.stringify(drop));
+  if (await accountClosed(store, owner)) await store.kvDelete(DROPPED(owner));
 }
 
 // ── which computer each task's browsing goes through (sticky) ──
@@ -230,9 +234,62 @@ export async function relayLog(store: Pick<Store, 'kvEntries'>, owner: string, l
   return (await relayLogEntries(store, owner)).slice(0, limit).map(({ entry }) => entry);
 }
 
+// ── the person's relay history (connects and closes) ──
+
+const EVENTS_PREFIX = 'relay:events:';
+const EVENTS = (owner: string) => `${EVENTS_PREFIX}${owner}`;
+
+function parseEvents(raw: string | undefined): RelayEvent[] {
+  if (!raw) return [];
+  try { const list = JSON.parse(raw); return Array.isArray(list) ? list as RelayEvent[] : []; } catch { return []; }
+}
+
+/**
+ * Add events to a person's relay history: one row per person (a JSON list,
+ * at most RELAY_EVENTS_LIMIT short entries), so an append is one read and one
+ * compare-and-set, and the bound is applied on every write. A concurrent
+ * writer (an old process still closing while the new one starts) makes the
+ * compare fail, and the append is redone on what it wrote.
+ */
+export async function appendRelayEvents(store: Pick<Store, 'kvGet' | 'kvCompareAndSet' | 'kvDelete'>, owner: string, events: readonly RelayEvent[], now = Date.now()): Promise<void> {
+  if (!events.length || await accountClosed(store, owner)) return;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const raw = await store.kvGet(EVENTS(owner));
+    const next = JSON.stringify(addRelayEvents(parseEvents(raw), events, now));
+    if (await store.kvCompareAndSet(EVENTS(owner), raw, next)) {
+      // Closed while this was written (after the check above, before the erasure's purge read the row): never leave it behind.
+      if (await accountClosed(store, owner)) await store.kvDelete(EVENTS(owner));
+      return;
+    }
+    // Someone else wrote first: a short random wait, so racing writers stop meeting each other.
+    await new Promise((resolve) => setTimeout(resolve, 2 + Math.random() * 20 * Math.min(attempt + 1, 5)));
+  }
+  throw new Error(`could not add to ${owner}’s relay history: it kept changing`);
+}
+
+/** The person closed their tavya account (the erasure's fence, set before it purges): nothing more is kept about their relay. */
+export async function accountClosed(store: Pick<Store, 'kvGet'>, owner: string): Promise<boolean> {
+  return !!(await store.kvGet(`account-closed:${owner}`));
+}
+
+/** A person's relay history, oldest first (within the limits). */
+export async function relayEvents(store: Pick<Store, 'kvGet'>, owner: string, now = Date.now()): Promise<RelayEvent[]> {
+  return boundRelayEvents(parseEvents(await store.kvGet(EVENTS(owner))), now);
+}
+
+/** Every person's latest relay event (what a starting hub reads to find relays a restart left behind). */
+export async function latestRelayEvents(store: Pick<Store, 'kvEntries'>): Promise<Array<{ owner: string; event: RelayEvent }>> {
+  const out: Array<{ owner: string; event: RelayEvent }> = [];
+  for (const { key, value } of await store.kvEntries(EVENTS_PREFIX)) {
+    const last = parseEvents(value).at(-1);
+    if (last) out.push({ owner: key.slice(EVENTS_PREFIX.length), event: last });
+  }
+  return out;
+}
+
 /** Everything tavya keeps about a person's relay (account closure, data export). */
 export async function relayData(store: Pick<Store, 'kvEntries' | 'kvGet'>, userId: string) {
-  return { settings: await relaySettings(store, userId), log: await relayLog(store, userId, RELAY_LOG_LIMIT),
+  return { settings: await relaySettings(store, userId), log: await relayLog(store, userId, RELAY_LOG_LIMIT), history: await relayEvents(store, userId),
     requests: (await relayRequests(store, { owner: userId })).map(({ id, taskId, status, createdAt }) => ({ id, taskId, status, createdAt })) };
 }
 
@@ -241,5 +298,6 @@ export async function deleteRelayData(store: Kv, userId: string): Promise<void> 
   for (const { key } of await store.kvEntries(LOG(userId))) await store.kvDelete(key);
   for (const request of await relayRequests(store, { owner: userId })) await store.kvDelete(RELAY_REQUEST_PREFIX + request.id);
   await store.kvDelete(DROPPED(userId));
+  await store.kvDelete(EVENTS(userId));
   for (const { taskId } of await relayBindings(store, userId)) await store.kvDelete(BOUND_PREFIX + taskId);
 }

@@ -52,8 +52,14 @@ const REVIEW_ITEMS = [
 /** Deliberately narrow automation. Shared content is never deleted by user-id
  * cascade or labelled anonymous. Manual decisions remain explicit and auditable. */
 export class AccountErasureService {
+  /**
+   * `hooks.fenced`: run once the account is fenced and before anything of it is
+   * purged, for what lives outside the store and could write after the purge
+   * (the gateway closes the person's browsing relays: their close would record
+   * their computer again).
+   */
   constructor(private store: Store, private identity: Pick<IdentityService, 'listUsers' | 'removeUser'>,
-    private broker?: CredentialBroker, private gitHome?: string) {}
+    private broker?: CredentialBroker, private gitHome?: string, private hooks: { fenced?: (userId: string) => Promise<void> } = {}) {}
 
   async get(userId: string): Promise<ErasureCase | undefined> {
     const raw = await this.store.kvGet(caseKey(userId));
@@ -160,6 +166,8 @@ export class AccountErasureService {
       return next;
     });
     if (record.state !== 'closing') return record;
+    // Best effort: the store refuses what they would write once fenced all the same.
+    await this.hooks.fenced?.(userId).catch(() => {});
     // External side effects are idempotent; successful steps survive failures.
     // Concurrent retries execute the same narrow cleanup and merge progress.
     let activeStep = 'personal-credentials';

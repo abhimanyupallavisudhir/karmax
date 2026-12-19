@@ -594,6 +594,7 @@ export const PLATFORM_API_CATALOG = {
     'POST /api/user/push-subscriptions (a browser: body {endpoint, keys: {p256dh, auth}, label?} = PushSubscription.toJSON() + a device name, a browser push service endpoint; a phone app: body {kind: "fcm", token, platform: android|ios, label?, replaces?: the device id its previous token had}, 409 until Installation → Phone apps has a Firebase key (GET /api/meta nativePush); a desktop app: body {kind: "desktop", key: 16–64 [A-Za-z0-9_-] it keeps, label?}, reached while it runs over its /ws connection after it sends {type: "push-device", deviceId}; subscribing a device again keeps its id, by another person moves it to them)',
     'DELETE /api/user/push-subscriptions/:subscriptionId (one of the caller\'s own devices; 404 otherwise)',
     'GET /api/meta (deployment flags: hosted, hostLocal — tells you which host-local routes exist here)',
+    'GET /api/cli/latest (public, no sign-in: {latest?, relayReconnectsFrom, update} — the newest @tavya/cli release as npm names it (unknown while the server has not heard yet), the first release whose `tavya relay` reconnects by itself, and the command that updates an npm install)',
     'POST /api/attachments (JSON dataUrl or image bytes)', 'POST /api/files (raw prompt file bytes)',
     'GET /api/attachments/:attachmentId',
     'POST /api/logout', 'GET /api/health/live', 'GET /api/health/ready',
