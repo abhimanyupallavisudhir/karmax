@@ -1124,6 +1124,10 @@ a.git-repo-name:hover { color:var(--accent); }
 .chip.blocked, .chip.failed { background: var(--danger-weak); color: var(--danger); border-color: transparent; }
 .chip.done { background: var(--merged-weak); color: var(--merged); border-color: transparent; }
 .chip.approval-needed { background: var(--working-weak); color: var(--working); border-color: transparent; }
+/* A chip that takes you where it is fixed (Profile → Browser's “No Authorizer chosen” → My Authorizer). */
+button.chip.chip-link { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
+button.chip.chip-link:hover, button.chip.chip-link:focus-visible { color: var(--accent); border-color: var(--accent); }
+.personal-section.flash { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; transition: outline-color .6s; }
 /* A step under way (a pull request approved, landing): a pulsing dot says it is moving. */
 .chip.live::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 5px; vertical-align: 1px;
   border-radius: 50%; background: currentColor; animation: pulse 1.4s ease-in-out infinite; }

@@ -723,17 +723,24 @@ export interface EvalResult {
   statusUnseen?: Record<string, number>;
   /** For the signed-in person: task id → the open Needs-you steps of its Status
    *  card that wait on them (For me lists each one, ticked in place). A step
-   *  that ticks itself (turning on their computer's browsing relay) has no Done:
-   *  its `how` instead, and `ignore`, the call that puts it aside. */
+   *  that ticks itself (turning on their computer's browsing relay) has "I did
+   *  it" instead of Done, its `how`, and `ignore`, the call that puts it aside. */
   statusSteps?: Record<string, StatusStep[]>;
   total: number;
 }
 
-/** A Needs-you step as a For me row lists it (SearchResult.statusSteps). */
+/**
+ * A Needs-you step as a For me row lists it (SearchResult.statusSteps). Every
+ * step is ticked with `PATCH /api/tasks/:id/status/:stepId {done: true}`, the
+ * contract consoles of every release rely on (pramana#292). One that
+ * `ticksItself` (turning on a computer's browsing relay) cannot be ticked on
+ * someone's word: that tick is "I did it", and the server checks the fact.
+ */
 export interface StatusStep {
   id: string;
   title: string;
   how?: string;
+  ticksItself?: true;
   ignore?: { method: 'POST'; path: string; body: Record<string, unknown> };
 }
 
