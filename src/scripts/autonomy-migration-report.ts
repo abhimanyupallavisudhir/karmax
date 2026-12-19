@@ -21,7 +21,13 @@ import { AUTONOMY_MIGRATION_KEY, migrateAutonomyPhase1 } from '../platform/auton
 const { values: args } = parseArgs({ options: { done: { type: 'boolean', default: false } } });
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
 try { await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
-const db = openSqlDatabase(process.env.KARMAX_DATABASE_URL ?? path.join(paths().state, 'karmax.db'), { readOnly: !process.env.KARMAX_DATABASE_URL });
+/** PostgreSQL: a read-only session (every transaction refuses writes), so the report cannot change production even by mistake. */
+function readOnlyUrl(url: string): string {
+  const parsed = new URL(url);
+  parsed.searchParams.set('options', `${parsed.searchParams.get('options') ?? ''} -c default_transaction_read_only=on`.trim());
+  return parsed.href;
+}
+const db = openSqlDatabase(process.env.KARMAX_DATABASE_URL ? readOnlyUrl(process.env.KARMAX_DATABASE_URL) : path.join(paths().state, 'karmax.db'), { readOnly: !process.env.KARMAX_DATABASE_URL });
 
 const kvGet = async (k: string) => ((await db.prepare('SELECT v FROM kv WHERE k = ?').get(k)) as { v?: string } | undefined)?.v;
 if (args.done) {
