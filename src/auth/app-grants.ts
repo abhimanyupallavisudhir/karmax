@@ -72,6 +72,8 @@ export interface AppGrant {
   refresh?: { current: string; previous: string[] };
   /** `app` grants: the console session the phone app's WebView holds. */
   sessionId?: string;
+  /** Minted by a token exchange from this grant (a relay service's own sign-in): never exchanged again. */
+  exchangedFrom?: string;
 }
 
 interface TokenRecord { type: 'access' | 'pat'; grantId: string; userId: string; expiresAt: number }
@@ -103,7 +105,7 @@ export class AppGrants {
   constructor(private store: Store, private options: { sessions?: AppSessions } = {}) {}
 
   async create(input: { userId: string; kind: AppGrantKind; clientId: string; name: string; ceiling?: AppGrantCeiling;
-    resource?: string; expiresAt?: number; createdBy?: AppGrant['createdBy']; sessionId?: string }): Promise<AppGrant> {
+    resource?: string; expiresAt?: number; createdBy?: AppGrant['createdBy']; sessionId?: string; exchangedFrom?: string }): Promise<AppGrant> {
     const now = Date.now();
     if (input.kind === 'app' && !input.sessionId) throw new AppGrantError('invalid_request', 'An app grant stands for a console session');
     if (input.kind === 'token' && !(Number.isFinite(input.expiresAt) && input.expiresAt! > now && input.expiresAt! <= now + MAX_TOKEN_TTL_MS))
@@ -116,6 +118,7 @@ export class AppGrants {
       createdAt: now, expiresAt: input.kind === 'token' ? input.expiresAt! : now + GRANT_IDLE_TTL_MS,
       ...(input.createdBy ? { createdBy: input.createdBy } : {}),
       ...(input.kind === 'app' ? { sessionId: input.sessionId } : {}),
+      ...(input.exchangedFrom ? { exchangedFrom: input.exchangedFrom } : {}),
     };
     await this.store.transaction(async () => {
       await this.store.kvSet(grantKey(grant.id), JSON.stringify(grant));

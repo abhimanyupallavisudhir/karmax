@@ -5,7 +5,7 @@ import type { ScopedToken } from '../platform/tokens.js';
 import { actorPrincipal, requireHumanSubject, type CallerIdentity } from '../platform/identity.js';
 import { allows, type Capability } from '../platform/capabilities.js';
 import { AppGrants, ceilingScope, type AppGrant, type AppGrantCeiling } from '../auth/app-grants.js';
-import { DEVICE_CODE_GRANT, OAuthError, OAuthServer, type Approval } from '../auth/oauth-server.js';
+import { DEVICE_CODE_GRANT, OAuthError, OAuthServer, TOKEN_EXCHANGE_GRANT, type Approval } from '../auth/oauth-server.js';
 import { serveRemoteMcp, remoteMcpServerCard } from '../platform/remote-mcp.js';
 import { BRAND } from '../domain/brand.js';
 import { clientAddress } from './client-address.js';
@@ -151,7 +151,7 @@ export class OAuthRoutes {
         registration_endpoint: `${issuer}/oauth/register`,
         revocation_endpoint: `${issuer}/oauth/revoke`,
         response_types_supported: ['code'],
-        grant_types_supported: ['authorization_code', 'refresh_token', DEVICE_CODE_GRANT],
+        grant_types_supported: ['authorization_code', 'refresh_token', DEVICE_CODE_GRANT, TOKEN_EXCHANGE_GRANT],
         code_challenge_methods_supported: ['S256'],
         token_endpoint_auth_methods_supported: ['none'],
         revocation_endpoint_auth_methods_supported: ['none'],
@@ -185,7 +185,15 @@ export class OAuthRoutes {
       if (p === '/oauth/device') {
         json(res, 200, await this.deps.oauth.startDevice({ clientId: params.get('client_id') ?? undefined,
           name: params.get('name') ?? undefined, scope: params.get('scope') ?? undefined,
-          resource: this.resource(params, issuer) }, `${issuer}/device`), NO_STORE);
+          resource: this.resource(params, issuer), loginHint: params.get('login_hint') ?? undefined }, `${issuer}/device`), NO_STORE);
+      } else if (p === '/oauth/token' && params.get('grant_type') === TOKEN_EXCHANGE_GRANT) {
+        // A relay service's own sign-in (wiki features/cli-multi-account): audited as the person's.
+        const client = await this.deps.oauth.client(params.get('client_id') ?? undefined);
+        if (!client) throw new OAuthError('invalid_client', 'Unknown or missing client_id', 401, false);
+        const { response, grant, parent } = await this.deps.oauth.exchange(params, client);
+        await this.deps.authorization?.audit(`user:${grant.userId}`, 'app-grant.exchanged', 'global',
+          { grantId: grant.id, from: parent.id, name: grant.name, scope: ceilingScope(grant.ceiling) });
+        json(res, 200, response, NO_STORE);
       } else if (p === '/oauth/token') {
         json(res, 200, await this.deps.oauth.token(params, this.resources(issuer)), NO_STORE);
       } else if (p === '/oauth/revoke') {
@@ -327,7 +335,12 @@ export class OAuthRoutes {
     if (p === '/api/oauth/device' && method === 'GET') {
       const request = await this.oauthCall(res, () => this.deps.oauth.deviceRequest(url.searchParams.get('code') ?? '', limiter));
       if (request === null) return true;
-      json(res, request ? 200 : 404, request ? { ...request, levels: await this.levels() } : { error: 'That code is not valid or has expired.' });
+      if (!request) { json(res, 404, { error: 'That code is not valid or has expired.' }); return true; }
+      // Who approves (the page says so, and offers another account); a code started for another account says that, never whose.
+      const { loginHint, ...shown } = request;
+      const person = await this.deps.userName(subject.userId);
+      json(res, 200, { ...shown, approver: { name: person?.name ?? null, email: person?.email ?? null },
+        ...(loginHint && loginHint !== subject.userId ? { forAnotherAccount: true } : {}), levels: await this.levels() });
       return true;
     }
     const device = p.match(/^\/api\/oauth\/device\/(approve|deny)$/);

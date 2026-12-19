@@ -29,7 +29,7 @@ describe('authorization server metadata', () => {
       revocation_endpoint: `${f.g.url}/oauth/revoke`,
       code_challenge_methods_supported: ['S256'],
       client_id_metadata_document_supported: true,
-      grant_types_supported: ['authorization_code', 'refresh_token', DEVICE],
+      grant_types_supported: ['authorization_code', 'refresh_token', DEVICE, 'urn:ietf:params:oauth:grant-type:token-exchange'],
     });
   });
 

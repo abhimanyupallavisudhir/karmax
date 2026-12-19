@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
-import { PLATFORMS, nextCliVersion, npmVersions, releaseAssets, releaseProblems, writeCliVersion } from '../scripts/cli-release-version.mjs';
+import { PLATFORMS, nextCliVersion, npmVersions, releaseAssets, releaseNotes, releaseProblems, writeCliVersion } from '../scripts/cli-release-version.mjs';
 
 // Pull requests no longer pick CLI versions: two in flight always conflicted
 // on cli/package.json's version line (GL-5). The release computes it instead.
@@ -181,4 +181,19 @@ describe('the CLI release workflow', () => {
     expect(inputs.length).toBeGreaterThan(10);
     expect(inputs.filter((file) => !covered(file))).toEqual([]);
   }, 60_000);
+});
+
+describe('release notes', () => {
+  it('a release’s notes are its section of cli/CHANGELOG.md; a release without one has none', () => {
+    const changelog = '# Notes\n\n## 1.5.1\n\nFixes.\n\n## 1.5.0\n\nSeveral accounts.\n\n- one\n\n## 1.4.0\n\nOld.\n';
+    expect(releaseNotes(changelog, '1.5.0')).toBe('Several accounts.\n\n- one');
+    expect(releaseNotes(changelog, '1.5.1')).toBe('Fixes.');
+    expect(releaseNotes(changelog, '1.5.2')).toBe('');
+  });
+
+  it('a raised floor (a minor or major release) says what changed, and the release workflow publishes it', () => {
+    const floor = JSON.parse(fs.readFileSync('cli/package.json', 'utf8')).version as string;
+    if (floor.endsWith('.0')) expect(releaseNotes(fs.readFileSync('cli/CHANGELOG.md', 'utf8'), floor)).not.toBe('');
+    expect(fs.readFileSync('.github/workflows/cli-release.yml', 'utf8')).toContain("releaseNotes(fs.readFileSync('cli/CHANGELOG.md', 'utf8')");
+  });
 });

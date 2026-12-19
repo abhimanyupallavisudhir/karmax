@@ -151,7 +151,11 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ needs.bundle.outputs.sha }}', sparse-checkout: scripts }
+        with:
+          ref: '${{ needs.bundle.outputs.sha }}'
+          sparse-checkout: |
+            scripts
+            cli
       - uses: actions/download-artifact@v4
         with: { path: assets, merge-multiple: true }
       - name: Missing executables
@@ -173,7 +177,15 @@ jobs:
           SHA: '${{ needs.bundle.outputs.sha }}'
           MISSING: '${{ steps.missing.outputs.missing }}'
         run: |
+          # The version's section of cli/CHANGELOG.md, if it has one, then how to install.
+          changes=$(node --input-type=module -e "
+            import fs from 'node:fs';
+            import { releaseNotes } from './scripts/cli-release-version.mjs';
+            process.stdout.write(releaseNotes(fs.readFileSync('cli/CHANGELOG.md', 'utf8'), process.argv[1]));" "${TAG#cli-v}")
           notes="Install: \`curl -fsSL https://tavya.io/cli/install.sh | sh\` or \`npm install -g @tavya/cli\`."
+          if [ -n "$changes" ]; then notes="$changes
+
+          $notes"; fi
           if [ -n "$MISSING" ]; then notes="$notes
 
           Not built for this version: $MISSING (use npm there, or the previous release)."; fi

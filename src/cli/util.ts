@@ -61,10 +61,32 @@ export async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** Choose one of several on a terminal (1-based answer); undefined elsewhere or for no answer. */
+export async function choose(question: string, options: string[]): Promise<number | undefined> {
+  if (!interactive()) return undefined;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = (await rl.question(`${question}\n${options.map((option, i) => `  ${i + 1}) ${option}`).join('\n')}\nNumber: `)).trim();
+    const n = Number(answer);
+    return Number.isInteger(n) && n >= 1 && n <= options.length ? n - 1 : undefined;
+  } finally { rl.close(); }
+}
+
+/** Columns a string takes on a terminal: combining marks take none, wide (East Asian) characters two. */
+export function displayWidth(text: string): number {
+  let width = 0;
+  for (const char of text.normalize('NFC')) {
+    if (/\p{M}|\u200b|\u200d/u.test(char)) continue;
+    width += /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]|[\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u.test(char) ? 2 : 1;
+  }
+  return width;
+}
+
 export function table(rows: string[][]): string {
   if (!rows.length) return '';
-  const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => (row[column] ?? '').length)));
-  return rows.map((row) => row.map((cell, column) => column === row.length - 1 ? cell : cell.padEnd(widths[column]!)).join('  ').trimEnd()).join('\n');
+  const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => displayWidth(row[column] ?? ''))));
+  const pad = (cell: string, width: number) => cell + ' '.repeat(Math.max(0, width - displayWidth(cell)));
+  return rows.map((row) => row.map((cell, column) => column === row.length - 1 ? cell : pad(cell, widths[column]!)).join('  ').trimEnd()).join('\n');
 }
 
 export function shellQuote(value: string): string {
