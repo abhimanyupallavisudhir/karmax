@@ -1049,6 +1049,11 @@ async function applyRoute() {
     const clean = new URL(location.href);
     clean.searchParams.delete('as');
     if (as === S.user.id) return go(`${clean.pathname}${clean.search}${clean.hash}`, { replace: true });
+    // In the apps, that account may be signed in here too: it opens there.
+    if (appAccountList().some((account) => account.id === as && !account.signedOut)) {
+      appAccounts().use({ id: as, path: `${clean.pathname}${clean.search}${clean.hash}` }).catch((error) => toast(plainError(error), true));
+      return go(homeRoute(), { replace: true });
+    }
     closeTaskDom();
     S.otherAccount = { userId: as, url: clean.href, name: S.linkedAsks?.find((ask) => ask.linked?.accountId === as)?.linked.account };
     S.tab = 'other-account';
@@ -6962,7 +6967,8 @@ async function boot() {
   if (sessionSignedOut(session)) {
     // The phone app signs in through the system browser (wiki features/phone-apps).
     // Signed out (or its app revoked): nothing of the last person stays on the device.
-    if (nativeApp()) { offlineFiles()?.wipe().catch(() => {}); return renderAppSignIn(); }
+    // With several accounts, only this account's own storage is this page's (wiki planned/apps-multi-account).
+    if (nativeApp()) { offlineFiles()?.wipe().catch(() => {}); await wireAppAccounts(); await loadAppAccounts(); return renderAppSignIn(); }
     // A page of a public organization or project opens read-only, without an
     // account (wiki features/public-projects); one that is not public asks to
     // sign in at its own address, so signing in opens it there.
@@ -6987,6 +6993,7 @@ async function boot() {
   S.user = session.user || null;
   forgetOldDrafts();
   wireNativeApp().catch(() => {});
+  wireAppAccounts().then(announceAppAccount).catch(() => {});
   startOfflineFiles(S.user).catch(() => {});
   startCameraBackup(S.user).catch(() => {});
   if (location.pathname === '/mcp-callback') return finishMcpCallback();
@@ -8756,7 +8763,7 @@ function renderShell() {
             <button class="rail-icon" id="rail-help" type="button" data-shortcut="help.keyboard" aria-label="Keyboard shortcuts" title="${esc(commandHint('Keyboard shortcuts', 'help.keyboard'))}" aria-haspopup="dialog">${ICON.keyboard}</button>
           </div>
           <div class="rail-person">
-            <a class="rail-profile" id="rail-profile" data-spa data-shortcut="nav.profile" href="${profileRoute()}" title="${esc(commandHint('Your profile', 'nav.profile'))}"><span class="avatar">${userAvatarHtml()}</span><span class="rail-person-name">${esc(userDisplayName())}</span></a>
+            ${railProfileHtml()}
             <a class="rail-icon has-badge" id="bell" data-shortcut="nav.notifications" data-spa href="${esc(inboxRoute(DEFAULT_LIST_QUERY))}" title="${esc(commandHint('For me — what needs you, in every organization', 'nav.notifications'))}" aria-label="For me">${ICON.bell}<span class="badge hidden" id="bell-badge">0</span></a>
           </div>
         </div>
@@ -8807,10 +8814,12 @@ function renderShell() {
   syncRailToggle();
   $('#rail-scrim')?.addEventListener('click', closeMobileNav);
   $('#rail')?.addEventListener('click', (event) => {
-    if (event.target.closest('.folder-toggle, .rail-edit-action, .rail-inline-edit, .organization-combo')) return;
+    if (event.target.closest('.folder-toggle, .rail-edit-action, .rail-inline-edit, .organization-combo, #rail-profile')) return;
     if (event.target.closest('a, button, [data-project], [data-nav]')) closeMobileNav();
   });
   // #rail-profile and #bell are real <a> links (open profile / inbox, incl. in a new tab); installLinkRouter() handles them.
+  // In the apps #rail-profile opens the accounts menu instead (Profile is its last item).
+  wireAccountMenu();
   wireOrganizationCombo($('#org-switcher'), () => currentOrg()?.id, async (id) => {
     if (id === '__new') return createOrganization();
     // Recheck membership before entering an organization discovered on focus.
@@ -9487,6 +9496,7 @@ function renderMain() {
   else if (S.tab === 'settings') content = settingsView(proj);
   else if (S.tab === 'global') content = globalSettingsView();
   else if (S.tab === 'other-account') content = otherAccountView();
+  else if (S.tab === 'no-account') content = noAccountView();
 
   // Background refreshes (a WebSocket event fires renderMain while a task runs)
   // must not blow away whatever the user is mid-typing in #main. Snapshot the
@@ -9498,6 +9508,7 @@ function renderMain() {
   $('#project-local-checkout')?.addEventListener('click', () => openProjectCheckout(proj));
   if (isTaskListTab() && !(S.publicView && S.tab === 'home')) wireTasksView();
   if (S.tab === 'other-account') wireOtherAccountView();
+  if (S.tab === 'no-account') wireNoAccountView();
   if (S.tab === 'queue') wireQueueView();
   if (S.tab === 'wiki') wireWikiView(proj);
   if (S.tab === 'files') wireFilesView(proj);
@@ -40597,6 +40608,194 @@ function wireOtherAccountView() {
     catch { input.select(); toast('Select the link and copy it', true); }
   });
 }
+
+// ── Several accounts in the apps (wiki planned/apps-multi-account) ──────────
+// The desktop and phone shells hold several tavya accounts at once, each in its
+// own browser storage (cookies, drafts, caches: separate partitions), so this
+// page only ever is one account. The shell's TavyaAccounts plugin says which
+// accounts it holds and switches between them; this page draws the switcher
+// in the profile menu, asks the shell which account a link opens in (the shell
+// reads with each account's own sign-in: read first, never a write), and says
+// so when none of them can see it.
+//   list() → {here, active, adding, accounts: [{id, name, email, image?, forMe?, signedOut?}], canAdd, addHint?}
+//   use({id, path?}) · add() · cancelAdd() · remove({id}) · here({id, name, email, image?}) → {use?}
+//   route({path, as?}) → {id} | {choose: [ids]} | {none: true}   · event 'accounts'
+function appAccounts() { return nativePlugin('TavyaAccounts'); }
+function appAccountList() { return S.appAccounts?.accounts || []; }
+function appAccountName(account) { return account?.name || account?.email || 'Account'; }
+function appAccountAvatar(account) {
+  return account?.image ? `<img src="${esc(account.image)}" alt="">` : esc((appAccountName(account).trim().charAt(0) || '?').toUpperCase());
+}
+async function loadAppAccounts() {
+  const plugin = appAccounts();
+  if (!plugin) return null;
+  S.appAccounts = await plugin.list().catch(() => null);
+  paintAccountMenu();
+  return S.appAccounts;
+}
+let appAccountsWired = false;
+async function wireAppAccounts() {
+  const plugin = appAccounts();
+  if (!plugin || appAccountsWired) return;
+  appAccountsWired = true;
+  await plugin.addListener('accounts', (state) => { S.appAccounts = state; paintAccountMenu(); }).catch(() => {});
+}
+// Signed in: tell the shell who this page is (the first start after an update learns the
+// account it already had; a second sign-in to the same account goes back to that one).
+async function announceAppAccount() {
+  const plugin = appAccounts();
+  if (!plugin || !S.user?.id) return;
+  const answer = await plugin.here({ id: S.user.id, name: S.user.name || '', email: S.user.email || '', ...(S.user.image ? { image: S.user.image } : {}) }).catch(() => null);
+  if (answer?.use) toast(`Already signed in as ${S.user.name || S.user.email}`);
+  await loadAppAccounts();
+}
+
+/** The profile entry at the rail's foot: in the apps, a menu of accounts, Add account and Profile. */
+function railProfileHtml() {
+  const inner = `<span class="avatar">${userAvatarHtml()}</span><span class="rail-person-name">${esc(userDisplayName())}</span>`;
+  if (!appAccounts()) return `<a class="rail-profile" id="rail-profile" data-spa data-shortcut="nav.profile" href="${profileRoute()}" title="${esc(commandHint('Your profile', 'nav.profile'))}">${inner}</a>`;
+  const others = appAccountList().filter((account) => account.id !== S.user?.id && !account.signedOut).reduce((sum, account) => sum + (Number(account.forMe) || 0), 0);
+  return `<div class="account-switch">
+    <button class="rail-profile" id="rail-profile" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" title="Accounts and profile">${inner}<span class="account-caret" aria-hidden="true">${others ? `<span class="account-others" title="For you in your other accounts">${others > 99 ? '99+' : others}</span>` : ''}<svg viewBox="0 0 16 16" width="14" height="14"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="m4.5 6.5 3.5-3 3.5 3M4.5 9.5l3.5 3 3.5-3"/></svg></span></button>
+    <div class="account-menu" id="account-menu" role="menu" aria-label="Accounts" hidden></div>
+  </div>`;
+}
+function accountMenuHtml() {
+  const state = S.appAccounts || {};
+  const rows = appAccountList().map((account) => {
+    const current = account.id === S.user?.id;
+    const count = !current && !account.signedOut && Number(account.forMe) > 0 ? `<span class="account-count" title="For you">${account.forMe > 99 ? '99+' : account.forMe}</span>` : '';
+    return `<button type="button" class="account-row${account.signedOut ? ' signed-out' : ''}" role="menuitemradio" aria-checked="${current}" data-account="${esc(account.id)}"
+      ${account.signedOut ? `title="${esc(account.email || '')} was signed out"` : ''}>
+      <span class="avatar">${appAccountAvatar(account)}</span>
+      <span class="account-names"><span class="account-name">${esc(appAccountName(account))}</span><span class="account-email">${account.signedOut ? 'Sign in again' : esc(account.email || '')}</span></span>
+      ${count}${current ? '<span class="account-check" aria-hidden="true">✓</span>' : ''}</button>`;
+  }).join('');
+  const add = state.canAdd === false
+    ? `<button type="button" class="account-action" role="menuitem" aria-disabled="true" title="${esc(state.addHint || 'This device can’t hold another account.')}">${ICON.plus}<span>Add account</span></button>`
+    : `<button type="button" class="account-action" role="menuitem" data-add-account title="Stay signed in to this one too">${ICON.plus}<span>Add account</span></button>`;
+  return `${rows}<div class="account-sep" role="separator"></div>${add}
+    <a class="account-action" role="menuitem" data-spa href="${profileRoute()}"><span class="account-action-icon" aria-hidden="true">${userAvatarHtml()}</span><span>Profile</span></a>`;
+}
+function paintAccountMenu() {
+  const menu = $('#account-menu');
+  const person = $('.rail-person');
+  if (!person || !appAccounts()) return;
+  const open = menu && !menu.hidden;
+  const slot = person.querySelector('.account-switch, .rail-profile');
+  if (slot) slot.outerHTML = railProfileHtml();
+  wireAccountMenu();
+  if (open) openAccountMenu();
+}
+function openAccountMenu() {
+  const menu = $('#account-menu'), button = $('#rail-profile');
+  if (!menu || !button) return;
+  menu.innerHTML = accountMenuHtml();
+  menu.hidden = false;
+  button.setAttribute('aria-expanded', 'true');
+  (menu.querySelector('[aria-checked="true"]') || menu.querySelector('[role^="menuitem"]'))?.focus({ preventScroll: true });
+  const close = (event) => {
+    if (event.type === 'keydown' && event.key !== 'Escape') return;
+    if (event.type === 'pointerdown' && event.target.closest?.('.account-switch')) return;
+    closeAccountMenu();
+    if (event.type === 'keydown') button.focus();
+  };
+  closeAccountMenu.listener = close;
+  document.addEventListener('pointerdown', close, true);
+  document.addEventListener('keydown', close, true);
+}
+function closeAccountMenu() {
+  const menu = $('#account-menu');
+  if (menu) menu.hidden = true;
+  $('#rail-profile')?.setAttribute('aria-expanded', 'false');
+  if (closeAccountMenu.listener) {
+    document.removeEventListener('pointerdown', closeAccountMenu.listener, true);
+    document.removeEventListener('keydown', closeAccountMenu.listener, true);
+    closeAccountMenu.listener = null;
+  }
+}
+function wireAccountMenu() {
+  const button = $('#rail-profile'), menu = $('#account-menu');
+  if (!button || !menu || button.tagName !== 'BUTTON') return;
+  button.addEventListener('click', () => (menu.hidden ? openAccountMenu() : closeAccountMenu()));
+  menu.addEventListener('keydown', (event) => {
+    if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    const items = [...menu.querySelectorAll('[role^="menuitem"]:not([aria-disabled="true"])')];
+    const at = items.indexOf(document.activeElement);
+    items[(at + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus();
+  });
+  menu.addEventListener('click', (event) => {
+    const row = event.target.closest('[data-account]');
+    const plugin = appAccounts();
+    if (row) {
+      closeAccountMenu();
+      if (row.dataset.account !== S.user?.id) plugin?.use({ id: row.dataset.account }).catch((error) => toast(plainError(error), true));
+      return;
+    }
+    if (event.target.closest('[data-add-account]')) {
+      closeAccountMenu();
+      plugin?.add().catch((error) => toast(plainError(error), true));
+      return;
+    }
+    if (event.target.closest('a[href]')) closeAccountMenu();
+  });
+}
+
+// A link from outside (a notification, io.tavya.app://open, a shared link): the shell
+// says which signed-in account can see it, reading as each one; this page opens it,
+// moves it to that account, asks which one, or says none can.
+async function openLinkInAccount(target, as) {
+  const plugin = appAccounts();
+  if (!plugin) return openPushedUrl(target);
+  const where = await plugin.route({ path: target, ...(as ? { as } : {}) }).catch(() => ({}));
+  if (where.id && where.id !== S.user?.id) return plugin.use({ id: where.id, path: target }).catch((error) => toast(plainError(error), true));
+  if (where.choose?.length) return chooseAccountFor(target, where.choose);
+  if (where.none) return showNoAccountFor(target);
+  openPushedUrl(target);
+}
+function chooseAccountFor(target, ids) {
+  const accounts = ids.map((id) => appAccountList().find((account) => account.id === id)).filter(Boolean);
+  document.querySelector('.account-choose-dialog')?.remove();
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card account-choose-dialog';
+  dialog.setAttribute('aria-labelledby', 'account-choose-title');
+  dialog.innerHTML = `<h2 id="account-choose-title">${target ? 'Open as' : 'Use account'}</h2>
+    <div class="account-choose">${accounts.map((account) => `<button type="button" class="account-row" data-account="${esc(account.id)}">
+      <span class="avatar">${appAccountAvatar(account)}</span><span class="account-names"><span class="account-name">${esc(appAccountName(account))}</span><span class="account-email">${esc(account.email || '')}</span></span>
+      ${account.id === S.user?.id ? '<span class="account-check" aria-hidden="true">✓</span>' : ''}</button>`).join('')}</div>`;
+  document.body.appendChild(dialog);
+  const done = () => { dialog.close(); dialog.remove(); };
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); done(); });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) return done();
+    const row = event.target.closest('[data-account]');
+    if (!row) return;
+    done();
+    if (row.dataset.account === S.user?.id) { if (target) openPushedUrl(target); }
+    else appAccounts()?.use({ id: row.dataset.account, ...(target ? { path: target } : {}) }).catch((error) => toast(plainError(error), true));
+  });
+  dialog.showModal();
+  dialog.querySelector('.account-row')?.focus();
+}
+function showNoAccountFor(target) {
+  closeTaskDom();
+  S.noAccount = { path: target };
+  S.tab = 'no-account';
+  renderRail();
+  renderMain();
+}
+function noAccountView() {
+  const names = appAccountList().filter((account) => !account.signedOut).map(appAccountName);
+  return `<div class="card other-account no-account">
+    <div class="section-h">None of your accounts can see this</div>
+    <p class="setting-muted">Signed in here: ${esc(names.join(', ') || 'none')}.</p>
+    <div class="no-account-actions"><button class="btn sm primary" id="no-account-add" type="button" title="Sign in to the account it was shared with">${ICON.plus}<span>Add account</span></button></div>
+  </div>`;
+}
+function wireNoAccountView() {
+  $('#no-account-add')?.addEventListener('click', () => appAccounts()?.add().catch((error) => toast(plainError(error), true)));
+}
 // A tapped push opens its page in this console, in place (web/service-worker.js; the app's own listener below).
 function openPushedUrl(path) {
   try {
@@ -40802,7 +41001,7 @@ function openAppLink({ url, path, ask } = {}) {
     } else if (link && link.origin === location.origin) target = `${link.pathname}${link.search}${link.hash}`;
   } catch { return; }
   if (!target.startsWith('/') || target.startsWith('//') || target.startsWith('/\\')) return;
-  openPushedUrl(target);
+  openLinkInAccount(target);
 }
 
 // Share to tavya (Android's share sheet, the iOS Share Extension): the shell
@@ -40912,7 +41111,16 @@ async function wireNativeApp() {
   if (desktopShell()) return;
   const push = nativePlugin('PushNotifications');
   if (!push) return;
-  await push.addListener('pushNotificationActionPerformed', ({ notification }) => openPushedUrl(notification?.data?.url));
+  // A push names the account it is for (`user`): with several here, it opens in that one.
+  await push.addListener('pushNotificationActionPerformed', ({ notification }) => {
+    const { url, user } = notification?.data || {};
+    if (typeof url !== 'string') return;
+    if (!appAccounts()) return openPushedUrl(url);
+    try {
+      const link = new URL(url, location.origin);
+      if (link.origin === location.origin) openLinkInAccount(`${link.pathname}${link.search}${link.hash}`, user);
+    } catch {}
+  });
   // FCM hands a new token whenever it rotates one (and at every register): the server gets it, replacing the old.
   await push.addListener('registration', ({ value }) => {
     if (value && nativePushDeviceId() && !nativePushEnabling) saveNativePushToken(value).catch(() => {});
@@ -40980,26 +41188,38 @@ const APP_CLIENTS = { [APP_CLIENT_ID]: { label: 'Phone', where: 'on your phone' 
   'tavya-browser': { label: 'Browser', where: 'in this browser', who: 'Agents work here only on sites you allow' } };
 function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
-  document.title = `Sign in · ${siteName()}`;
+  // Several accounts in the app: this page may be adding one, or be one whose sign-in ended.
+  const state = S.appAccounts || {};
+  const ended = state.here ? (state.accounts || []).find((account) => account.id === state.here && account.signedOut) : null;
+  const others = (state.accounts || []).some((account) => account.id !== state.here && !account.signedOut);
+  document.title = `${state.adding ? 'Add account' : 'Sign in'} · ${siteName()}`;
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card app-sign-in">
     <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
-    <button class="btn primary" id="app-sign-in" type="button" title="Opens your browser. New here? Create your account there.">Sign in</button>
+    ${ended ? `<p class="app-sign-in-ended"><span class="avatar">${appAccountAvatar(ended)}</span><span><b>${esc(appAccountName(ended))}</b> was signed out.</span></p>` : ''}
+    <button class="btn primary" id="app-sign-in" type="button" title="${state.adding ? 'Opens your browser. Pick the account to add there.' : 'Opens your browser. New here? Create your account there.'}">${ended ? 'Sign in again' : state.adding ? 'Add account' : 'Sign in'}</button>
+    ${state.adding && others ? '<button class="btn ghost sm" id="app-sign-in-cancel" type="button">Cancel</button>' : ''}
+    ${ended ? `<div class="app-sign-in-more">${others ? '<button class="btn ghost sm" id="app-sign-in-others" type="button">Other accounts</button>' : ''}<button class="btn ghost sm" id="app-sign-in-remove" type="button" title="Forget it on this device">Remove</button></div>` : ''}
     <p class="auth-err" id="app-sign-in-err" role="alert">${esc(error)}</p>
   </div></div>`;
   $('#app-sign-in').addEventListener('click', async (event) => {
     event.currentTarget.disabled = true;
-    try { await appSignIn(); }
+    try { await appSignIn({ hint: ended?.id, choose: !!state.adding || others }); }
     catch (error) { renderAppSignIn(plainError(error)); }
   });
+  $('#app-sign-in-cancel')?.addEventListener('click', () => appAccounts()?.cancelAdd().catch(() => {}));
+  $('#app-sign-in-others')?.addEventListener('click', () => chooseAccountFor(null, (state.accounts || []).filter((account) => account.id !== state.here && !account.signedOut).map((account) => account.id)));
+  $('#app-sign-in-remove')?.addEventListener('click', () => appAccounts()?.remove({ id: ended.id }).catch((error) => toast(plainError(error), true)));
 }
-async function appSignIn() {
+// `hint`: the account to sign in again (the consent page refuses another); `choose`: show whose sign-in it is first.
+async function appSignIn({ hint, choose } = {}) {
   const random = (bytes) => base64url(crypto.getRandomValues(new Uint8Array(bytes)));
   const verifier = random(32), state = random(16);
   const challenge = base64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
   const desktop = !!desktopShell();
   const clientId = desktop ? DESKTOP_CLIENT_ID : APP_CLIENT_ID;
   const authorize = `${location.origin}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: clientId,
-    redirect_uri: desktop ? DESKTOP_REDIRECT_URI : APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state })}`;
+    redirect_uri: desktop ? DESKTOP_REDIRECT_URI : APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state,
+    ...(hint ? { login_hint: hint } : choose ? { prompt: 'select_account' } : {}) })}`;
   const signIn = nativePlugin('TavyaSignIn');
   let back;
   try { back = new URL((await signIn.open({ url: authorize, callbackScheme: 'io.tavya.app' })).url); }
@@ -48053,16 +48273,11 @@ async function renderDeviceApproval() {
       history.replaceState({ kx: 1 }, '', `/device?code=${encodeURIComponent(request.userCode)}`);
       // Who approves, and a way to approve as another account (the CLI adds one account per approval).
       const approver = request.approver || {};
-      const who = [approver.name, approver.email && approver.email !== approver.name ? approver.email : ''].filter(Boolean).join(' · ');
       $('#device-detail').innerHTML = `<p class="grant-who"><b>${esc(request.deviceName || request.client?.name || 'A device')}</b>
         <span class="task-sub">${esc(request.client?.name || '')}</span> ${grantClientChip(request.client)}</p>
-        <p class="grant-as task-sub">${who ? `As <b>${esc(who)}</b> · ` : ''}<a href="#" id="device-other">Use another account</a></p>
+        ${grantAsMarkup(approver)}
         ${request.forAnotherAccount ? '' : grantLimitMarkup(levels, projects, request.requested || {})}`;
-      $('#device-other').addEventListener('click', async (event) => {
-        event.preventDefault();
-        try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
-        location.reload();
-      });
+      wireGrantAs();
       $('#device-continue').hidden = true;
       $('.grant-actions').hidden = false;
       if (request.forAnotherAccount) {
@@ -48090,6 +48305,19 @@ async function renderDeviceApproval() {
   if (initial) await lookup(); else input.focus();
 }
 
+// Who allows a sign-in, and a way to allow it as another account (the CLI and the apps add one account per sign-in).
+function grantAsMarkup(approver) {
+  const who = [approver?.name, approver?.email && approver.email !== approver.name ? approver.email : ''].filter(Boolean).join(' · ');
+  return `<p class="grant-as task-sub">${who ? `As <b>${esc(who)}</b> · ` : ''}<a href="#" id="grant-other">Use another account</a></p>`;
+}
+function wireGrantAs() {
+  $('#grant-other')?.addEventListener('click', async (event) => {
+    event.preventDefault();
+    try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+    location.reload();
+  });
+}
+
 async function renderOAuthConsent() {
   document.title = `Allow access · ${siteName()}`;
   const id = new URLSearchParams(location.search).get('request') || '';
@@ -48102,10 +48330,12 @@ async function renderOAuthConsent() {
   const app = APP_CLIENTS[client.id];
   const phone = !!app;
   grantFrame(`<h1 class="grant-title">${phone ? `${siteNameMarkup()} ${app.where}` : esc(client.name || 'An app')}</h1>
-    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? app.who || 'Sign the app in as you' : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
-    <div id="consent-limit">${phone ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
-    <div class="grant-actions"><button class="btn primary" id="consent-allow">Allow</button><button class="btn" id="consent-deny">Deny</button></div>
-    <p class="grant-msg" id="grant-msg" role="alert"></p>`);
+    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? app.who || (request.approver ? '' : 'Sign the app in as you') : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
+    ${grantAsMarkup(request.approver)}
+    <div id="consent-limit">${phone || request.forAnotherAccount ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
+    <div class="grant-actions"><button class="btn primary" id="consent-allow"${request.forAnotherAccount ? ' hidden' : ''}>Allow</button><button class="btn" id="consent-deny">Deny</button></div>
+    <p class="grant-msg" id="grant-msg" role="alert">${request.forAnotherAccount ? 'This sign-in is for another account. Use another account to allow it.' : ''}</p>`);
+  wireGrantAs();
   wireGrantLimit($('#consent-limit'), request.levels || [], projects);
   const decide = async (decision) => {
     $('#consent-allow').disabled = $('#consent-deny').disabled = true;

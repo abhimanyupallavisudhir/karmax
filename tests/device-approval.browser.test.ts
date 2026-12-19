@@ -106,7 +106,7 @@ it('says who approves, refuses a code meant for another account, and switches ac
       expect(await page.locator('body').innerText()).not.toContain('Bea');
     });
     await console.step('Use another account: signed out, back on the same code', async () => {
-      await page.locator('#device-other').click();
+      await page.locator('#grant-other').click();
       await page.locator('#email').waitFor();
       await page.locator('#email').fill('bea@example.test');
       await page.locator('#pw').fill(f.password);
