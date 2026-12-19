@@ -188,7 +188,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
       if (method === 'PUT' && item === 'now') return api.setStatusNow(getToken(), task, (body as { text?: unknown } | undefined)?.text);
       if (method === 'POST' && !item) return (await api.addTodo(getToken(), task, (body ?? {}) as Record<string, unknown>)).item;
       if (method === 'PATCH' && item) return api.updateTodo(getToken(), task, item, (body ?? {}) as Record<string, unknown>);
-      if (method === 'DELETE' && item) { await api.deleteTodo(getToken(), task, item); return { ok: true }; }
+      if (method === 'DELETE' && item) return { ok: true, ...(await api.deleteTodo(getToken(), task, item)) };
       throw new Error(`${method} ${path} is not a Status operation`);
     },
     removeFollowUpTrigger: async (taskId, triggerId) => {

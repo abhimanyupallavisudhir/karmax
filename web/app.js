@@ -14890,10 +14890,14 @@ function adoptConversation(view, previous) {
 }
 // The open task's view, its conversation adopted onto what the page holds.
 async function fetchTaskView(taskId, previous) {
+  // When this read began: a person's change answered after it is laid over what it carries (withStatusPending).
+  const read = ++statusClock;
   const known = previous?.taskId === taskId ? previous.conversationWindow?.revision : undefined;
   const view = await api(taskViewUrl(taskId, known));
   if (!view) return view;
-  return adoptConversation(view, previous) ?? adoptConversation(await api(taskViewUrl(taskId)), null);
+  const adopted = adoptConversation(view, previous) ?? adoptConversation(await api(taskViewUrl(taskId)), null);
+  if (adopted) adopted.statusRead = read;
+  return adopted;
 }
 // Read more of the open conversation (`query` of GET …/transcript) into what
 // the page holds, once at a time per `key`; what it read, or undefined when the
@@ -15320,7 +15324,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     // No execution yet: a draft or a task waiting for its trigger is its form.
     if (!view) { if (!showDraftPage(taskId) && !$('#tf-page')) renderTaskLoadingPage(rec, null, true); return; }
     noteTriggerFired(taskId);
-    S.view = pendingCancellationView(view, taskId);
+    S.view = withStatusPending(pendingCancellationView(view, taskId));
     // The auto tab is resolved ONCE, now that the view is in hand — in the Confirm/
     // Review gate that's Check-in (the conversation that led here is the thing to
     // read); later refreshes never switch tabs under the user.
@@ -15422,7 +15426,7 @@ async function refreshTask(reason = 'all') {
       return;
     }
     const becameDraft = !!view?.state?.draft && !S.view?.state?.draft;
-    S.view = pendingCancellationView(view, id);
+    S.view = withStatusPending(pendingCancellationView(view, id));
     Object.assign(S, Object.fromEntries(Object.entries({ widgets, sessions, attemptGroup: attempts, connections })
       .filter(([, value]) => value !== undefined)));
     // Moved back to a draft (stage picker) while open: its page becomes its form.
@@ -15937,6 +15941,7 @@ function patchTaskPage(main, html) {
   KarmaxMarkdown.noteTextBoxes(main);
   const template = document.createElement('template');
   template.innerHTML = html;
+  keepStatusRows(main, template.content);
   const pairs = [];
   // A section keyed on the server state it was built from keeps its hydrated
   // content and any unsaved edits until that state changes.
@@ -15988,6 +15993,56 @@ function patchTaskPage(main, html) {
     patchChildren(old, fresh, retained.nodes);
   }
   return !!sameThread;
+}
+
+// The Status card, drawn again, is patched in place rather than replaced: a
+// row that stays is never detached, so a press and a release that straddle
+// the repaint stay one click (Chromium drops a click whose pressed node was
+// removed or moved; wiki features/task-status § One click). It is then kept
+// like any section whose key is unchanged.
+function keepStatusRows(main, fresh) {
+  const old = main.querySelector('#task-status');
+  const next = fresh.querySelector('#task-status');
+  if (!old || !next || old.dataset.liveKey === next.dataset.liveKey) return;
+  morphStatusNode(old, next);
+}
+// Rows by their item, sections by their section, else by id; the rest by place.
+function statusMorphKey(node) {
+  if (node.nodeType !== Node.ELEMENT_NODE) return null;
+  if (node.dataset.todoId) return `item:${node.dataset.todoId}`;
+  if (node.dataset.section) return `${node.nodeName}:section:${node.dataset.section}`;
+  if (node.dataset.statusFold) return `fold:${node.dataset.statusFold}`;
+  return node.id ? `#${node.id}` : null;
+}
+function morphStatusNode(old, next) {
+  if (old.nodeType !== next.nodeType || old.nodeName !== next.nodeName) { old.replaceWith(next); return next; }
+  if (old.nodeType !== Node.ELEMENT_NODE) {
+    if (old.nodeValue !== next.nodeValue) old.nodeValue = next.nodeValue;
+    return old;
+  }
+  // An open reply box is the person's: its text, caret and composition stay as they are.
+  if (old.classList.contains('status-reply-box') && old.dataset.replyTo === next.dataset.replyTo) return old;
+  syncAttributes(old, next);
+  const fresh = [...next.childNodes];
+  const olds = [...old.childNodes];
+  const byKey = new Map(olds.map((node) => [statusMorphKey(node), node]).filter(([key]) => key));
+  const used = new Set();
+  const matches = fresh.map((node) => {
+    const key = statusMorphKey(node);
+    const match = key ? byKey.get(key) : olds.find((candidate) => !used.has(candidate) && !statusMorphKey(candidate) && candidate.nodeName === node.nodeName);
+    if (!match || used.has(match) || match.nodeType !== node.nodeType || match.nodeName !== node.nodeName) return null;
+    used.add(match);
+    return match;
+  });
+  // What goes, first: a node that stays in order is then never moved.
+  for (const node of olds) if (!used.has(node)) node.remove();
+  let cursor = old.firstChild;
+  fresh.forEach((node, index) => {
+    const kept = matches[index] ? morphStatusNode(matches[index], node) : node;
+    if (kept === cursor) cursor = cursor.nextSibling;
+    else old.insertBefore(kept, cursor);
+  });
+  return old;
 }
 
 // A kept thread's messages are patched row by row (patchConversationRows); what
@@ -22307,7 +22362,7 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${statusAttachClip(item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
+    ${statusAttachClip(item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
   </li>`;
 }
 
@@ -22346,7 +22401,8 @@ function statusSection(v) {
   const archive = archived.length ? `<button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${archiveOpen}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button>
     ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(row).join('')}</ul>` : ''}` : '';
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
+    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments, statusFailure(v.taskId, item.id)?.message]),
+    targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button>${S.publicView ? '' : '<button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button>'}</span></div>
     ${statusNowHtml(v, 'card')}
@@ -22741,21 +22797,21 @@ async function dismissTodo(v, item) {
   // A card item of its own: a step put aside for everyone, anything else put away for the reader.
   if (!todoIsDerived(item)) {
     const step = itemSection(item) === 'you';
-    todoPatchLocal(v, item.id, step ? { status: 'dropped' } : { putAway: true, archived: true, unseen: false, updated: false, seenAt: Date.now() });
-    try {
-      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status/${encodeURIComponent(item.id)}/dismiss`, { method: 'POST', body: '{}' });
-      toast(step ? 'Not now' : 'Put away');
-    } catch (e) { toast(e.message, true); }
-    await refreshTask('todos');
+    const answer = await statusChanges(v, [{ id: item.id, change: step ? { status: 'dropped' } : { putAway: true, archived: true, unseen: false, updated: false, seenAt: Date.now() } }],
+      (timeoutMs) => api(`${statusItemPath(v, item.id)}/dismiss`, { method: 'POST', body: '{}', timeoutMs }),
+      (now) => (step ? now.status === 'dropped' : !!now.putAway));
+    if (!answer) return;
+    toast(step ? 'Not now' : 'Put away');
+    // A step put aside reaches the agent: the task is read again; a put away is the reader's own, and the answer is its card.
+    if (step) await refreshTask('todos'); else adoptStatusAnswer(v, answer);
     return;
   }
   const route = item.dismissRoute;
   if (!route?.path) return;
-  todoPatchLocal(v, item.id, { dismissed: { at: Date.now(), byLabel: 'You' } });
-  try {
-    await api(route.path, { method: route.method || 'POST', body: JSON.stringify(route.body ?? {}) });
-    toast(item.dismiss === 'not-now' ? 'Not now' : 'Request ignored');
-  } catch (e) { toast(e.message, true); }
+  const answer = await statusChanges(v, [{ id: item.id, change: { dismissed: { at: Date.now(), byLabel: 'You' } } }],
+    (timeoutMs) => api(route.path, { method: route.method || 'POST', body: JSON.stringify(route.body ?? {}), timeoutMs }), (now) => !!now.dismissed);
+  if (!answer) return;
+  toast(item.dismiss === 'not-now' ? 'Not now' : 'Request ignored');
   await refreshTask('todos');
 }
 
@@ -22799,21 +22855,155 @@ async function confirmFromTodos(v, button, targets) {
   if (own) await runTaskAction(v, 'confirm', button);
 }
 
+// ── One click (wiki features/task-status § One click) ──
+// A person's own change to the card — a ✓ (seen), a tick, a put away — shows
+// at once and stays. A read of the task that began before its save was
+// answered may carry the card as it was before: the change is laid over any
+// such read (the write's answer wins over every read begun before it), so no
+// older read brings the item back. A save that fails, or has no answer in
+// STATUS_SAVE_TIMEOUT_MS, puts the item back with its error and Retry — never
+// silently. `statusClock` orders reads and answers: a read is stamped with
+// the clock when it starts (fetchTaskView), a change with it when its answer came.
+const STATUS_SAVE_TIMEOUT_MS = 15_000;
+let statusClock = 0;
+// `${taskId}\n${itemId}` → { taskId, itemId, change, answered?, answeredAt? }
+const statusPending = new Map();
+// `${taskId}\n${itemId}` → { taskId, itemId, at, message, retry, took }
+const statusFailed = new Map();
+const statusKey = (taskId, itemId) => `${taskId}\n${itemId}`;
+const statusFailure = (taskId, itemId) => statusFailed.get(statusKey(taskId, itemId));
+
+// The view, or a card the server answered with, as this person's changes leave it.
+// `view.statusRead`: when its read began (none: as old as can be).
+function withStatusPending(view) {
+  const items = view?.todos?.items;
+  if (!items) return view;
+  const read = view.statusRead;
+  const byId = new Map(items.map((item) => [item.id, item]));
+  for (const [key, entry] of statusPending) {
+    if (entry.taskId !== view.taskId) continue;
+    // Answered a minute ago: no read begun before that is still on its way.
+    if (entry.answered != null && Date.now() - entry.answeredAt > 60_000) { statusPending.delete(key); continue; }
+    // A read begun after the answer shows the change as the server holds it.
+    if (entry.answered != null && read != null && read > entry.answered) continue;
+    const item = byId.get(entry.itemId);
+    if (item && entry.change === null) items.splice(items.indexOf(item), 1);
+    else if (item) Object.assign(item, entry.change);
+  }
+  // A failed save that took after all (no answer in time, but it landed): its error goes.
+  for (const [key, failure] of statusFailed) {
+    if (failure.taskId !== view.taskId || read == null || read < failure.at) continue;
+    const item = byId.get(failure.itemId);
+    if (!item || failure.took(item)) statusFailed.delete(key);
+  }
+  if (view.todos.unseen != null) view.todos.unseen = items.filter((item) => item.unseen).length;
+  return view;
+}
+
+function repaintStatus() {
+  scheduleTaskPageRender();
+  paintStatusTab();
+}
+
+// What went wrong, in a line: the server's words, or that it did not answer.
+function statusSaveError(error) {
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') return 'Not saved: no answer';
+  return String(error?.message || 'Not saved').split('\n')[0];
+}
+
+// Change items of `v`'s card at once and save them with `send(timeoutMs)`.
+// `changes`: [{ id, change }] — what each item looks like once saved (null: deleted);
+// `took(item)`: whether a read shows it saved. Answers what `send` answered,
+// or undefined when it failed (the items are back as they were, with Retry).
+async function statusChanges(v, changes, send, took) {
+  if (!v || !changes.length) return undefined;
+  const items = () => (S.view?.taskId === v.taskId ? S.view : v).todos?.items || [];
+  const entries = changes.map(({ id, change }) => {
+    const key = statusKey(v.taskId, id);
+    const list = items();
+    const item = list.find((candidate) => candidate.id === id);
+    const before = !item ? null : change === null ? { item, index: list.indexOf(item) }
+      : Object.fromEntries(Object.keys(change).map((field) => [field, item[field]]));
+    statusFailed.delete(key);
+    const entry = { taskId: v.taskId, itemId: id, change };
+    statusPending.set(key, entry);
+    if (item && change === null) list.splice(list.indexOf(item), 1);
+    else if (item) Object.assign(item, change);
+    return { key, entry, before };
+  });
+  repaintStatus();
+  try {
+    const answer = await send(STATUS_SAVE_TIMEOUT_MS);
+    const answered = ++statusClock;
+    for (const { entry } of entries) Object.assign(entry, { answered, answeredAt: Date.now() });
+    return answer;
+  } catch (error) {
+    const at = ++statusClock;
+    for (const { key, entry, before } of entries) {
+      if (statusPending.get(key) === entry) statusPending.delete(key);
+      const list = items();
+      const item = list.find((candidate) => candidate.id === entry.itemId);
+      if (entry.change === null && before && !item) list.splice(Math.min(before.index, list.length), 0, before.item);
+      else if (item && before && entry.change !== null) Object.assign(item, before);
+      // Gone meanwhile (its maker deleted it): nothing to save; the next read drops it.
+      if (error?.status === 404) continue;
+      statusFailed.set(key, { taskId: v.taskId, itemId: entry.itemId, at, message: statusSaveError(error), took,
+        retry: () => statusChanges(S.view?.taskId === v.taskId ? S.view : v, [{ id: entry.itemId, change: entry.change }], send, took) });
+    }
+    repaintStatus();
+    if (error?.status === 404) refreshTask('todos');
+    return undefined;
+  }
+}
+
+// The card a write answered with (it was read after the write): its items, as this person's changes leave them.
+function adoptStatusAnswer(v, list) {
+  const view = S.view?.taskId === v.taskId ? S.view : null;
+  if (!view || !Array.isArray(list?.items)) return;
+  const adopted = withStatusPending({ taskId: v.taskId, todos: { ...list, items: list.items.map((item) => ({ ...item })) } });
+  view.todos = { ...(view.todos || {}), items: adopted.todos.items, ...(list.unseen != null ? { unseen: adopted.todos.unseen } : {}),
+    ...(list.now ? { now: list.now } : {}) };
+  repaintStatus();
+}
+
+// A failed save's line under its item: what went wrong, and Retry.
+function statusFailedHtml(v, item) {
+  const failure = statusFailure(v.taskId, item.id);
+  if (!failure) return '';
+  return `<div class="status-save-error" role="alert"><span class="status-save-error-text" title="${esc(failure.message)}">${esc(failure.message)}</span><button type="button" class="status-retry" data-status-retry="${esc(item.id)}">Retry</button></div>`;
+}
+async function retryStatusSave(v, itemId) {
+  const failure = statusFailure(v.taskId, itemId);
+  if (failure) await failure.retry();
+}
+
+// A Needs-you step ticked (or not), a work item's status, an item deleted:
+// at once, and it stays; the page then reads the task again (a tick may be
+// what the task waited on).
+function statusItemPath(v, id) { return `/api/tasks/${encodeURIComponent(v.taskId)}/status/${encodeURIComponent(id)}`; }
+async function patchStatusItem(v, id, change, body, took) {
+  const answer = await statusChanges(v, [{ id, change }],
+    (timeoutMs) => api(statusItemPath(v, id), { method: 'PATCH', body: JSON.stringify(body), timeoutMs }), took);
+  if (answer) await refreshTask('todos');
+  return answer;
+}
+const tickStatusStep = (v, id, done) => patchStatusItem(v, id, { done }, { done }, (item) => !!item.done === done);
+async function deleteStatusItem(v, id) {
+  const answer = await statusChanges(v, [{ id, change: null }],
+    (timeoutMs) => api(statusItemPath(v, id), { method: 'DELETE', timeoutMs }), (item) => !item);
+  if (answer) await refreshTask('todos');
+}
+
 // Mark items seen (or new again) for the reader: shown at once, then saved.
+// The save's answer is the card read after it, so no further read is needed.
 async function markStatusSeen(v, ids, seen = true) {
   if (!ids.length) return;
   const at = Date.now();
-  for (const id of ids) {
-    const item = (v.todos?.items || []).find((candidate) => candidate.id === id);
-    if (item) Object.assign(item, seen ? { unseen: false, updated: false, seenAt: at } : { unseen: true, seenAt: undefined, archived: false, putAway: false });
-  }
-  if (v.todos && seen) v.todos.unseen = Math.max(0, (v.todos.unseen || 0) - ids.length);
-  scheduleTaskPageRender();
-  paintStatusTab();
-  try {
-    await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status/seen`, { method: 'POST', body: JSON.stringify({ ids, seen }) });
-  } catch (e) { toast(e.message, true); }
-  await refreshTask('todos');
+  const change = seen ? { unseen: false, updated: false, seenAt: at } : { unseen: true, seenAt: undefined, archived: false, putAway: false };
+  const answer = await statusChanges(v, ids.map((id) => ({ id, change })),
+    (timeoutMs) => api(`/api/tasks/${encodeURIComponent(v.taskId)}/status/seen`, { method: 'POST', body: JSON.stringify({ ids, seen }), timeoutMs }),
+    (item) => !item.unseen === seen);
+  if (answer) adoptStatusAnswer(v, answer);
 }
 
 // Every item of a section the reader has not seen.
@@ -22853,9 +23043,7 @@ function wireTodos() {
   card.addEventListener('change', (event) => {
     const id = event.target.dataset?.todoTick;
     if (!id) return;
-    const done = event.target.checked;
-    todoPatchLocal(view(), id, { done });
-    todoRequest(view(), 'PATCH', id, { done });
+    tickStatusStep(view(), id, event.target.checked);
   });
   card.addEventListener('click', async (event) => {
     const target = event.target.closest('button');
@@ -22863,6 +23051,8 @@ function wireTodos() {
     if (target.dataset.statusFold) {
       toggleStatusFold(view(), target.dataset.statusFold);
       scheduleTaskPageRender();
+    } else if (target.dataset.statusRetry) {
+      await retryStatusSave(view(), target.dataset.statusRetry);
     } else if (target.dataset.statusSeen) {
       await markStatusSeen(view(), [target.dataset.statusSeen]);
     } else if (target.dataset.statusSeenAll) {
@@ -23046,7 +23236,8 @@ function statusTabItemHtml(v, item, state) {
   const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
-    S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);
+    S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
+    statusFailure(v.taskId, item.id)?.message]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
       data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
     <div class="todo-ov-row">
@@ -23056,7 +23247,7 @@ function statusTabItemHtml(v, item, state) {
       ${expanded ? '' : statusAttachClip(item)}${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
-    ${detail}${statusReplyHtml(v, item, 'tab')}
+    ${statusFailedHtml(v, item)}${detail}${statusReplyHtml(v, item, 'tab')}
   </li>`;
 }
 
@@ -23207,16 +23398,14 @@ function wireStatusTab(host) {
   const tick = (id) => {
     const item = statusTabItem(id);
     if (!item || todoIsDerived(item) || itemSection(item) !== 'you' || item.status === 'dropped') return;
-    const done = !item.done;
-    todoPatchLocal(v(), id, { done });
-    todoRequest(v(), 'PATCH', id, { done });
+    tickStatusStep(v(), id, !item.done);
   };
   const setStatus = async (id, status, note) => {
     const item = statusTabItem(id);
     if (!item) return;
     state().statusDraft = null;
-    todoPatchLocal(v(), id, { status, done: status === 'done', ...(note !== undefined ? { note } : {}) });
-    await todoRequest(v(), 'PATCH', id, { status, ...(note !== undefined ? { note } : {}) });
+    await patchStatusItem(v(), id, { status, done: status === 'done', ...(note !== undefined ? { note } : {}) },
+      { status, ...(note !== undefined ? { note } : {}) }, (now) => now.status === status);
   };
   const listOrder = () => sortedTodos((v().todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id);
   // Move one item next to another of its section (by drag or Alt+↑/↓).
@@ -23274,6 +23463,7 @@ function wireStatusTab(host) {
     if (await statusReplyClick(v(), button, 'tab')) return;
     if (button.id === 'todo-ov-add') { st.add = st.add || { section: 'work', title: '', body: '' }; st.focusField = 'add'; st.scrollTo = 'add'; repaint(); }
     else if (button.dataset.statusFold) { const fold = button.dataset.statusFold; if (st.folds.has(fold)) st.folds.delete(fold); else st.folds.add(fold); repaint(); }
+    else if (button.dataset.statusRetry) await retryStatusSave(v(), button.dataset.statusRetry);
     else if (button.dataset.statusSeen) await markStatusSeen(v(), [button.dataset.statusSeen]);
     else if (button.dataset.statusUnseen) await markStatusSeen(v(), [button.dataset.statusUnseen], false);
     else if (button.dataset.statusSeenAll) await markStatusSeen(v(), statusUnseenIds(v(), button.dataset.statusSeenAll));
@@ -23293,11 +23483,7 @@ function wireStatusTab(host) {
       st.focusField = 'edit';
       repaint();
     } else if (button.dataset.todoDelete) {
-      const id = button.dataset.todoDelete;
-      v().todos.items = v().todos.items.filter((item) => item.id !== id);
-      repaint();
-      scheduleTaskPageRender();
-      await todoRequest(v(), 'DELETE', id);
+      await deleteStatusItem(v(), button.dataset.todoDelete);
     } else if (button.dataset.todoPreview !== undefined) {
       const which = button.closest('[data-todo-editor]').dataset.todoEditor;
       const draft = which === 'add' ? st.add : st.edit;
@@ -23997,7 +24183,7 @@ function wireParams(v) {
       // The reply's view leaves out the conversation: keep the one shown.
       if (updated?.view && S.selected === v.taskId && S.view?.taskId === v.taskId) {
         const { messageCount: _count, lastMessage: _last, transcriptRoles: _roles, reviewInfo: _info, ...fresh } = updated.view;
-        S.view = { ...S.view, ...fresh };
+        S.view = withStatusPending({ ...S.view, ...fresh });
       }
       toast('Parameter changes saved');
       loadParamEffective(v.taskId);

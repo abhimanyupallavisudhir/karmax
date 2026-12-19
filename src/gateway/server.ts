@@ -8256,10 +8256,7 @@ export class Gateway {
           return this.json(res, added.created ? 201 : 200, added.item);
         }
         if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req)));
-        if (itemId && method === 'DELETE') {
-          await api.deleteTodo(token, taskId, itemId);
-          return this.json(res, 200, { ok: true });
-        }
+        if (itemId && method === 'DELETE') return this.json(res, 200, { ok: true, ...(await api.deleteTodo(token, taskId, itemId)) });
       }
       const bookmarksMatch = p.match(/^\/api\/tasks\/([^/]+)\/bookmarks(?:\/([^/]+))?$/);
       if (bookmarksMatch) {

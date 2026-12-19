@@ -130,6 +130,9 @@ const sameAttachments = (a: StatusAttachment[] | undefined, b: StatusAttachment[
 /** The task doing an item, as the card's task (`cardTaskId`) names it: its number, its address, and `label` (`#12`, or `site#12` in another project). */
 export type TodoTaskLinker = (taskId: string, cardTaskId: string) => Promise<{ num?: number; path?: string; label?: string } | undefined>;
 
+/** What a seen mark did: the ids it wrote, and those it left as they were (wiki features/task-status § One click). */
+export interface SeenResult { marked: string[]; alreadySeen: string[]; alreadyGone: string[] }
+
 export class TaskTodos {
   constructor(private readonly store: TodoStore, private readonly now: () => number = Date.now, private readonly linkTask?: TodoTaskLinker) {}
 
@@ -250,20 +253,34 @@ export class TaskTodos {
    * Info, and the agent's work once finished. Seen is per person, so it
    * needs one; nothing else changes and nobody is told.
    */
-  async markSeen(taskId: string, caller: TodoCaller, raw: unknown, seen = true): Promise<string[]> {
+  async markSeen(taskId: string, caller: TodoCaller, raw: unknown, seen = true): Promise<SeenResult> {
     if (!caller.userId) throw new ValidationError('only a person marks items seen: seen is per person');
     if (!Array.isArray(raw) || !raw.length || !raw.every((id) => typeof id === 'string')) throw new ValidationError('ids must be a list of item ids');
     const ids = [...new Set(raw as string[])];
     const rows = new Map((await this.store.todoRows(taskId)).map((row) => [row.id, row]));
+    const marks = await this.store.statusSeenMarks(taskId, caller.userId);
+    const now = this.now();
+    // A mark is idempotent (wiki features/task-status § One click): an item
+    // gone meanwhile (the agent deleted it) or already marked so is not an error,
+    // and nothing is written for it — a second click, a retry, or a stale
+    // card's ✓ all succeed.
+    const alreadyGone: string[] = [];
+    const alreadySeen: string[] = [];
+    const write: string[] = [];
     for (const id of ids) {
       const row = rows.get(id);
-      if (!row) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
+      if (!row) { alreadyGone.push(id); continue; }
       if (seen && !seeable(row)) throw new ValidationError(row.section === 'you'
         ? `"${row.title}" needs you: it is done or not, never just seen`
         : `"${row.title}" is not finished yet: only done (or dropped) work is marked seen`);
+      const mark = marks.get(id);
+      const state = seenState(row, mark, now);
+      // Seen already, unchanged since, and not followed (a ✓ on a followed item ends following).
+      if (seen && !state.unseen && !state.updated && !mark?.follow) { alreadySeen.push(id); continue; }
+      write.push(id);
     }
-    await this.store.setStatusSeen(taskId, caller.userId, ids, seen ? { at: this.now() } : undefined);
-    return ids;
+    if (write.length) await this.store.setStatusSeen(taskId, caller.userId, write, seen ? { at: now } : undefined);
+    return { marked: write, alreadySeen, alreadyGone };
   }
 
   /**
@@ -289,9 +306,10 @@ export class TaskTodos {
    * follow it (they replied to it since). Open work is not put away: it shows
    * while it is open.
    */
-  async dismissItem(taskId: string, projectId: string, caller: TodoCaller, id: string): Promise<{ shared: boolean; item: TodoItemView }> {
+  async dismissItem(taskId: string, projectId: string, caller: TodoCaller, id: string): Promise<{ shared: boolean; item?: TodoItemView; alreadyGone?: true }> {
     const current = (await this.store.todoRows(taskId)).find((row) => row.id === id);
-    if (!current) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
+    // Gone meanwhile (deleted by whoever added it): nothing left to put away, which is what was asked.
+    if (!current) return { shared: false, alreadyGone: true };
     if (current.section !== 'you') {
       if (!caller.userId) throw new ValidationError('only a person puts an item away: it is put away for them alone');
       if (!seeable(current)) throw new ValidationError(`"${current.title}" is not finished yet: only done (or dropped) work is put away`);
@@ -300,8 +318,9 @@ export class TaskTodos {
     }
     const now = this.now();
     let changed = false;
+    let gone = false;
     const row = await this.store.changeTodo(taskId, id, (step) => {
-      if (!step || step.deletedAt) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
+      if (!step || step.deletedAt) { gone = true; return null; }
       if (todoClosed(step)) return null;
       changed = true;
       const next: TodoRow = { ...step, status: 'dropped', updatedAt: now, changedAt: now, doneBy: caller.actor, doneAt: now };
@@ -311,6 +330,7 @@ export class TaskTodos {
       }
       return next;
     });
+    if (gone) return { shared: true, alreadyGone: true };
     if (changed && row) await this.audit(caller, projectId, 'todo.dismissed', taskId, row);
     return { shared: true, item: await this.view(taskId, row ?? current, caller) };
   }
@@ -507,11 +527,13 @@ export class TaskTodos {
   }
 
   /** Delete an item: only whoever made it. */
-  async remove(taskId: string, projectId: string, caller: TodoCaller, id: string): Promise<void> {
+  async remove(taskId: string, projectId: string, caller: TodoCaller, id: string): Promise<{ alreadyGone?: true }> {
     if (isAskId(id)) throw this.askRefusal(id);
     let removed: TodoRow | undefined;
+    let gone = false;
     await this.store.changeTodo(taskId, id, (current) => {
-      if (!current || current.deletedAt) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
+      // Deleted already (a second delete, a retry): done, and said so rather than refused.
+      if (!current || current.deletedAt) { gone = true; return null; }
       if (current.createdBy !== caller.actor)
         throw new CapabilityError(`only whoever added "${current.title}" may delete it; tick it off instead`);
       removed = current;
@@ -521,6 +543,7 @@ export class TaskTodos {
       return { ...current, deletedAt: this.now(), updatedAt: this.now(), notice, noticeBy: caller.actor };
     });
     if (removed) await this.audit(caller, projectId, 'todo.deleted', taskId, removed);
+    return gone ? { alreadyGone: true } : {};
   }
 
   /** The agent's quiet note: what people changed since it was last told, cleared as it is read. */
