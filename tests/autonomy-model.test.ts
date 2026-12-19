@@ -238,27 +238,38 @@ describe('the migration never widens (property test)', () => {
   const siteOf = (host: string) => getDomain(host, { allowPrivateDomains: true }) ?? host;
   const HOSTS = ['shop.example', 'www.shop.example', 'news.example', 'chase.com', 'online.chase.com', 'accounts.google.com', 'google.com',
     'mail.google.com', 'paypal.com', 'irs.gov', 'example.org', 'localhost:8080'];
-  const KEYS = ['shop.example', 'news.example', 'chase.com', 'online.chase.com', 'accounts.google.com', 'google.com', 'mail.google.com', 'paypal.com', 'irs.gov', 'localhost:8080'];
+  // Nested keys (a rule on a parent and on its subdomain) so the longest-rule-wins cases are generated.
+  const KEYS = ['shop.example', 'www.shop.example', 'news.example', 'chase.com', 'online.chase.com', 'accounts.google.com', 'google.com', 'mail.google.com', 'paypal.com', 'irs.gov', 'localhost:8080'];
   const KINDS = ['send', 'post', 'delete', 'account', 'purchase', 'upload'] as const;
   let seed = 1_2_18;
   const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31; return seed / 2 ** 31; };
   const pick = <T,>(list: readonly T[]) => list[Math.floor(random() * list.length)]!;
+
+  /** Who answered an action's card before (master's cardDecider): the approvals of the site's own rule key, exactly; payments the person's. */
+  const cardDecider = (policy: LegacyBrowser, card: { kind: 'action'; site: string; consequence: string }) => {
+    if (card.consequence === 'purchase') return 'person';
+    if (siteRule(policy, card.site).approvals === 'avatar') return 'avatar';
+    const by = policy.answeredBy ?? 'me';
+    if (by === 'me') return 'person';
+    if (by === 'authorizer-except-sensitive' && sites && actionRowOf(card.site, { kind: card.consequence }) === 'sensitive') return 'person';
+    return 'avatar';
+  };
 
   function oldSettings(): LegacyBrowser {
     const out: LegacyBrowser = { sites: {} };
     if (random() < 0.8) out.otherSites = pick(['ask', 'allow'] as const);
     if (random() < 0.8) out.ordinaryActions = pick(['ask', 'allow'] as const);
     if (random() < 0.3) out.answeredBy = pick(['me', 'authorizer', 'authorizer-except-sensitive']);
-    const n = Math.floor(random() * 5);
+    const n = Math.floor(random() * 6);
     for (let i = 0; i < n; i++) {
       const access = pick(['allowed', 'allowed', 'blocked'] as const);
-      out.sites![pick(KEYS)] = { access, ...(random() < 0.3 ? { approvals: 'avatar' } : {}), ...(random() < 0.4 ? { downloads: true } : {}), ...(random() < 0.4 ? { uploads: true } : {}) };
+      out.sites![pick(KEYS)] = { access, ...(random() < 0.4 ? { approvals: 'avatar' } : {}), ...(random() < 0.4 ? { downloads: true } : {}), ...(random() < 0.4 ? { uploads: true } : {}) };
     }
     return out;
   }
 
   it('2 000 random settings × every site × open, each action kind, download: allowed after ⇒ allowed before', () => {
-    let checked = 0, allowedAfter = 0;
+    let checked = 0, allowedAfter = 0, toAuthorizer = 0;
     for (let n = 0; n < 2_000; n++) {
       const owner = n % 10 === 0;
       const raw = oldSettings();
@@ -277,10 +288,17 @@ describe('the migration never widens (property test)', () => {
         for (const kind of KINDS) {
           const row = actionRowOf(site, { kind });
           const place = { kind: 'site' as const, key: site, ...(where.category ? { category: where.category } : {}) };
-          const after = judge({ actor, owner: 'ada', settings, action: { surface: 'browser', row, kind, place, what: '', outward: true,
+          const after = judge({ actor, owner: 'ada', settings, authorizer: 'avatar_1', action: { surface: 'browser', row, kind, place, what: '', outward: true,
             ...(kind === 'purchase' ? { amount: { minor: 100, currency: 'usd' } } : {}) }, budget: { remaining: 1_000_000, currency: 'usd' } });
           checked++;
           if (after.verdict === 'allow') { allowedAfter++; expect([raw, host, kind, actionAsks(sites, policy, { kind }, site, siteOf)]).toEqual([raw, host, kind, false]); }
+          // Who decides is never widened either: a card the Authorizer answers now went to it before (the old cardDecider:
+          // the approvals of the very rule that decided the site, never a shorter one's) or did not ask at all.
+          if (after.verdict === 'ask' && after.decider.kind === 'authorizer' && actionAsks(sites, policy, { kind }, site, siteOf)) {
+            toAuthorizer++;
+            expect([raw, host, kind, before.access === 'allowed' ? cardDecider(policy, { kind: 'action', site, consequence: kind }) : 'never opened'])
+              .not.toContainEqual('person');
+          }
         }
         // Downloads: cancelled unless allowed for the site (no exemption).
         const download = judge({ actor, owner: 'ada', settings, action: { surface: 'browser', row: where.row === 'sensitive' ? 'sensitive' : 'act', kind: 'download',
@@ -291,7 +309,18 @@ describe('the migration never widens (property test)', () => {
     }
     // It is a real test: many actions are allowed after, and each was checked against before.
     expect(allowedAfter).toBeGreaterThan(5_000);
+    expect(toAuthorizer).toBeGreaterThan(500);
     expect(checked).toBeGreaterThan(150_000);
+  });
+
+  it('a parent’s “approvals by my Authorizer” does not reach a subdomain with its own rule (the old exact-key rule)', () => {
+    const { settings } = legacySettings('ada', { otherSites: 'ask', ordinaryActions: 'ask',
+      sites: { 'example.com': { access: 'allowed', approvals: 'avatar' }, 'shop.example.com': { access: 'allowed' } } }, { at: 0 });
+    const send = (key: string) => judge({ actor, owner: 'ada', settings, authorizer: 'avatar_1',
+      action: { surface: 'browser', row: 'act', kind: 'send', place: { kind: 'site', key }, what: 'Send', outward: true } });
+    expect(send('example.com')).toMatchObject({ verdict: 'ask', decider: { kind: 'authorizer' } });
+    expect(send('shop.example.com')).toMatchObject({ verdict: 'ask', decider: { kind: 'person' } });
+    expect(send('cart.shop.example.com')).toMatchObject({ verdict: 'ask', decider: { kind: 'person' } });
   });
 
   it('answered by an Authorizer → Ask me (counted); per-site rules → exceptions; the owner → Balanced', () => {

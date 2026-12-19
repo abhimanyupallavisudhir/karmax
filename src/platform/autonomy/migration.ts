@@ -28,7 +28,7 @@ import sites from '../../../browser-extension/lib/sites.json' with { type: 'json
 import { getDomain } from 'tldts';
 import {
   defaultSettings, nearestStricterPreset, normalizeSettings, PRESETS, ROWS, strictestTable, tableOf,
-  type AutonomySettings, type Exception, type Preset, type Row, type Table,
+  type ActionKind, type AutonomySettings, type Exception, type Preset, type Row, type Table,
 } from '../../domain/autonomy.js';
 import { tableKey, type AutonomyTables } from './tables.js';
 
@@ -49,6 +49,9 @@ export interface LegacyBrowser {
 export interface Mapped { settings: AutonomySettings; answeredByAuthorizer: boolean; exceptions: number }
 
 /** One person's table from their stored browser settings (`raw`: absent = never stored, the old defaults). */
+/** The action kinds an old per-site `approvals: 'avatar'` sent to the Authorizer (a purchase stayed the person's). */
+const APPROVAL_KINDS: ActionKind[] = ['send', 'post', 'delete', 'upload', 'account'];
+
 export function legacySettings(userId: string, raw: LegacyBrowser | undefined,
   { owner = false, at = Date.now(), table }: { owner?: boolean; at?: number; table?: Table } = {}): Mapped {
   const scope = { kind: 'user' as const, id: userId };
@@ -82,14 +85,14 @@ export function legacySettings(userId: string, raw: LegacyBrowser | undefined,
     const reachesSensitive = !!risky && key.length >= risky.entry.length;
     if (rule.access === 'allowed') add(key, reachesSensitive ? ['read', 'sensitive'] : ['read'], 'do', ['open']);
     const acts: Row[] = risky ? ['act', 'sensitive'] : ['act'];
-    if (rule.approvals === 'avatar') {
-      // Its actions that asked went to the Authorizer; payments stayed the person's.
-      const rows = (['act', 'sensitive', 'security'] as Row[]).filter((row) => base[row] === 'ask');
-      if (rows.length) add(key, rows, 'authorizer', ['send', 'post', 'delete', 'upload', 'account']);
-    }
-    // The longest rule decided a host alone: what a shorter rule covering it allowed, this one did not (an ask here).
+    // The longest rule decided a host alone (its downloads, uploads and who answered its cards): what a shorter rule
+    // covering it gave, this one did not, so here it is taken back (an ask, the person's).
     const shorter = Object.entries(value.sites ?? {}).filter(([other, o]) => other !== key && o?.access === 'allowed' && !other.includes(':')
       && !key.includes(':') && host.endsWith(`.${other}`)).map(([, o]) => o);
+    // Its actions that asked went to the Authorizer; payments stayed the person's.
+    const toAuthorizer = (['act', 'sensitive', 'security'] as Row[]).filter((row) => base[row] === 'ask');
+    if (toAuthorizer.length && rule.approvals === 'avatar') add(key, toAuthorizer, 'authorizer', APPROVAL_KINDS);
+    else if (toAuthorizer.length && shorter.some((o) => o?.approvals === 'avatar')) add(key, toAuthorizer, 'ask', APPROVAL_KINDS);
     for (const [flag, kind] of [['downloads', 'download'], ['uploads', 'upload']] as const) {
       if (rule[flag] === true) add(key, acts, 'do', [kind]);
       else if (shorter.some((o) => o?.[flag] === true)) add(key, ['act', 'sensitive'], 'ask', [kind]);
