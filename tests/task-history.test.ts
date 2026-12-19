@@ -28,6 +28,21 @@ async function fixture(store: Store) {
 }
 
 describe.each(storeBackends)('task history index ($name)', ({ name, open }) => {
+  // pramana#231: a message its turn never finished is not in the conversation, so it is found as a step.
+  it('indexes an interrupted message, which the conversation never had', async () => {
+    const store = await open();
+    const f = await fixture(store);
+    const t = await f.task();
+    await f.step(t.id, T, 'turn', { kind: 'turn', phase: 'started', title: 'Agent started working' });
+    await store.appendLiveOutput({ taskId: t.id, type: 'agent.output', ts: T + 1_000,
+      payload: { text: 'The Kosala kingdom c. 900 BCE', source: 'assistant', role: 'do', turnId: 'turn-1', attempt: 1 } });
+    await f.step(t.id, T + 2_000, 'turn', { kind: 'turn', phase: 'failed', title: 'Agent turn failed' });
+    await indexTaskHistory(store, t.id, none, { creator: 'user:owner' });
+    const { hits } = await searchTaskHistory(store, [{ taskId: t.id }], 'Kosala');
+    expect(hits.map((hit) => [hit.kind, hit.who])).toEqual([['step', 'interrupted']]);
+    await store.close();
+  });
+
   it('indexes messages and the latest phase of each step, leaving out replies the conversation already has', async () => {
     const store = await open();
     const f = await fixture(store);

@@ -119,10 +119,11 @@ export async function indexTaskHistory(store: Store, taskId: string, scrubbing: 
     const entries: Pending[] = [];
     for (const step of steps) {
       const latest = events.get(Number(step.last));
-      if (!latest || (latest.kind === 'message' && !latest.bySubagent)) continue;
+      // A message is the conversation's, indexed with it; an interrupted one never reached it.
+      if (!latest || (latest.kind === 'message' && !latest.bySubagent && !latest.interrupted)) continue;
       const detail = latest.detail ?? (step.detail == null ? undefined : events.get(Number(step.detail))?.detail);
       const text = [latest.title, detail].filter((part) => typeof part === 'string' && part).join('\n');
-      const who = latest.bySubagent ? 'subagent' : String(latest.kind ?? 'step');
+      const who = latest.bySubagent ? 'subagent' : latest.interrupted ? 'interrupted' : String(latest.kind ?? 'step');
       entries.push({ ref: `e:${Number(step.first)}`, ts: Number(step.startedAt), kind: 'step', who: scrubbing.scrub(who),
         text: keptText(scrubbing.scrub(text)), digest: String(step.last) });
     }

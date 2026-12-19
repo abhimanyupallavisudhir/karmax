@@ -165,11 +165,12 @@ import { coordinatorSetting } from '../domain/coordinator.js';
 import { agentHistoryArchive, type AgentHistoryArchive, type AgentHistoryRow } from './agent-histories.js';
 import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
+import { liveSpeaker, settlesLiveOutput, unsettledDraft, type LiveDraft } from '../domain/live-output.js';
 import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
 import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, POSTGRES_JSON_FUNCTION, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
-  sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
+  sqliteStepTriggers, stepKey, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { FILE_ACTIVITY_TABLE_NAMES, activityFeed, activityHead, changedUnder, deletePlaceFileRows, insertFileActivity, loggedVersions, migrateFileActivity, versionSeq, type FeedCursor } from './file-activity.js';
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
@@ -9543,6 +9544,9 @@ export class Store {
       // A task's events append under its row, so they commit in seq order and
       // its inbox (one actionable row per user) is rewritten one event at a time.
       (await this.lockTask(ev.taskId));
+      // A turn's start or end settles what its agent showed before it (settleLiveOutput).
+      const settles = settlesLiveOutput(ev);
+      if (settles) (await this.settleLiveOutput(ev.taskId, settles.speaker, settles.which));
       const info = (await this.db
         .prepare('INSERT INTO events (taskId, type, ts, payload, origin) VALUES (?, ?, ?, ?, ?)')
         .run(ev.taskId, ev.type, ev.ts, jsonText(ev.payload), PROCESS_EVENT_ORIGIN));
@@ -9568,11 +9572,58 @@ export class Store {
   async appendLiveOutput(ev: KarmaxEvent): Promise<number> {
     return this.db.transaction(async () => {
       (await this.lockTask(ev.taskId));
+      const next = ev.payload as LiveDraft;
+      const speaker = liveSpeaker(next);
+      // Another turn or attempt of this agent publishing first keeps what the last one showed.
+      (await this.settleLiveOutput(ev.taskId, speaker, (draft) => draft.turnId !== next.turnId || draft.attempt !== next.attempt));
+      // Each agent's own: two agents sharing a role (Agent 1 beside the main one) never replace each other's.
       (await this.db.prepare(`DELETE FROM events WHERE type = 'agent.output' AND taskId = ?
-        AND json_extract(payload, '$.source') = 'assistant' AND json_extract(payload, '$.role') = ?`)
-        .run(ev.taskId, String((ev.payload as { role?: unknown }).role ?? '')));
+        AND json_extract(payload, '$.source') = 'assistant'
+        AND COALESCE(json_extract(payload, '$.participant'), json_extract(payload, '$.role')) = ?`)
+        .run(ev.taskId, speaker));
       return this.appendEvent(ev);
     });
+  }
+
+  /** What an agent showed people stays in the conversation. Its streamed text
+   *  (a draft: `agent.output`, one row per agent) is replaced by its next
+   *  publication and deleted when the task ends; a turn that ends without the
+   *  message that completes it (a lost world, a deploy, a person's Stop, a
+   *  retry) would leave nothing of what was read (pramana#231). So each draft
+   *  of `speaker` (every agent's when undefined) that `which` names is kept as
+   *  an interrupted message (`agent.activity` of kind `message`, `interrupted:
+   *  true`, at the time it was last shown) unless its own turn and attempt
+   *  carry it: the attempt completed (its answer is the turn's result), or a
+   *  completed message of that attempt begins with its text. A settled draft is
+   *  deleted, so it is never kept twice. Callers hold the task's lock. */
+  async settleLiveOutput(taskId: string, speaker: string | undefined, which: (draft: LiveDraft) => boolean = () => true): Promise<number> {
+    const rows = (await this.db.prepare(`SELECT seq, ts, payload FROM events WHERE taskId = ? AND type = 'agent.output'
+      AND json_extract(payload, '$.source') = 'assistant' ORDER BY seq`).all(taskId)) as { seq: number; ts: number; payload: string }[];
+    let settled = 0;
+    for (const row of rows) {
+      const draft = JSON.parse(row.payload) as LiveDraft;
+      if (speaker !== undefined && liveSpeaker(draft) !== speaker) continue;
+      if (!which(draft)) continue;
+      const kept = unsettledDraft(draft, await this.attemptActivities(taskId, draft));
+      if (!kept) continue;
+      (await this.appendEvent({ taskId, type: 'agent.activity', ts: Number(row.ts), payload: { id: `interrupted:${row.seq}`, ...kept } }));
+      (await this.db.prepare('DELETE FROM events WHERE seq = ?').run(row.seq));
+      settled++;
+    }
+    return settled;
+  }
+
+  /** The turn markers and messages one attempt of a draft's turn recorded. */
+  private async attemptActivities(taskId: string, draft: LiveDraft): Promise<Record<string, unknown>[]> {
+    if (!draft.turnId || draft.attempt == null) return [];
+    await this.countBeforeRead(taskId);
+    const turn = (await this.db.prepare('SELECT first, last FROM agent_turns WHERE taskId = ? AND turn = ?')
+      .get(taskId, stepKey(this.db.dialect, `${draft.turnId}/${draft.attempt}`))) as { first: number; last: number } | undefined;
+    if (!turn) return [];
+    // Only its turn's markers and messages are read, not every step's output.
+    return ((await this.db.prepare(`SELECT payload FROM events WHERE taskId = ? AND type = 'agent.activity' AND seq >= ? AND seq <= ?
+      AND (payload LIKE '{"id":"turn",%' OR payload LIKE '%"kind":"message"%') ORDER BY seq`)
+      .all(taskId, Number(turn.first), Number(turn.last))) as { payload: string }[]).map((row) => JSON.parse(row.payload));
   }
 
   /** Append only while the task exists, atomically with that check, so work
@@ -9654,7 +9705,7 @@ export class Store {
   private async latestAgentOutput(taskId: string, after: number, final: number): Promise<EventRow[]> {
     return (await this.db.prepare(`SELECT * FROM events WHERE seq IN (SELECT MAX(seq) FROM events
       WHERE type = 'agent.output' AND taskId = ? AND seq > ? AND seq <= ? AND json_extract(payload, '$.source') = 'assistant'
-      GROUP BY json_extract(payload, '$.role'))`).all(taskId, after, final)) as EventRow[];
+      GROUP BY COALESCE(json_extract(payload, '$.participant'), json_extract(payload, '$.role')))`).all(taskId, after, final)) as EventRow[];
   }
 
   async hasMergedTaskEvent(taskId: string): Promise<boolean> {
@@ -10017,6 +10068,9 @@ export class Store {
    *  and are only useful for the live stream while the task runs. */
   async pruneAgentOutput(taskId: string): Promise<number> {
     return this.db.transaction(async () => {
+    (await this.lockTask(taskId));
+    // What its agents showed and nothing carried stays, as interrupted messages.
+    (await this.settleLiveOutput(taskId, undefined));
 
     const info = (await this.db
       .prepare("DELETE FROM events WHERE taskId = ? AND type = 'agent.output'")
