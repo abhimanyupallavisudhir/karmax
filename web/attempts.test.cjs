@@ -60,7 +60,6 @@ global.taskHasUnreadAsk = () => false;
 global.unreadRow = () => '';
 eval(extractFn('statusUnseenChip'));
 global.rowAsk = () => undefined;
-global.rowOwnAsk = () => undefined;
 global.markTaskAsksRead = () => {};
 global.ICON = { fork: '', trash: '', close: '' };
 for (const name of ['ARCHIVE_ICON', 'UNARCHIVE_ICON']) global[name] = eval(src.match(new RegExp(`const ${name} = ('[^\\n]*');`))[1]);

@@ -5899,10 +5899,13 @@ export class KarmaxApi {
         const may = decider === 'owner' || (decider === 'avatar' && (await relaySettings(this.deps.store, owner)).sharing.decides === 'avatar');
         const waitingOn = may ? undefined : (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner';
         const route = `/api/relay/requests/${encodeURIComponent(raw.request.id)}`;
-        // Turning it on is done on that computer: nothing to click, only Ignore.
+        // Turning it on is done on that computer, and ticks itself: "I did it" only asks tavya to
+        // look again (the step's tick, updateTodo), and Ignore puts it aside.
         if (raw.request.want === 'online') return { mayDecide: decider === 'owner',
           ...(decider === 'owner' ? {} : { waitingOn: (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner' }),
-          ...(decider === 'owner' ? { dismissRoute: { method: 'POST' as const, path: `${route}/deny`, body: { dismiss: true } } } : {}) };
+          ...(decider === 'owner' ? { dismissRoute: { method: 'POST' as const, path: `${route}/deny`, body: { dismiss: true } },
+            actions: [{ label: 'I did it', primary: true, tip: 'Checks that your computer is online now',
+              route: { method: 'PATCH' as const, path: `/api/tasks/${encodeURIComponent(raw.request.taskId)}/status/${encodeURIComponent(raw.request.id)}`, body: { done: true } } }] } : {}) };
         const requester = raw.request.requester && raw.request.requester !== owner ? (await this.deps.store.userDisplayName(raw.request.requester)) ?? 'their' : undefined;
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `${route}/deny`, body: { dismiss: true } },
@@ -6210,13 +6213,61 @@ export class KarmaxApi {
   }
 
   /** `PATCH /api/tasks/:id/todos/:itemId`: tick, untick, or edit one's own. */
-  async updateTodo(token: string, taskId: string, itemId: string, patch: TodoInput & Record<string, unknown>): Promise<TodoItemView> {
+  async updateTodo(token: string, taskId: string, itemId: string, patch: TodoInput & Record<string, unknown>,
+    opts: { confirmOnline?: (owner: string) => Promise<boolean> } = {}): Promise<TodoItemView> {
     const { task, caller } = await this.todoTask(token, taskId, true);
+    const turnOn = await this.turnOnStep(task.id, itemId);
+    if (turnOn) return this.tickTurnOnStep(token, task, caller, turnOn, patch, opts.confirmOnline);
     const linked = await this.todoInputTask(token, task, patch);
     const result = await this.withTodoAttachments(task, caller, itemId, linked,
       (attached) => this.todos.update(taskId, task.projectId, caller, itemId, attached as TodoInput & Record<string, unknown>));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
     return await this.settleLinkedTodo(patch, result.item) ? await this.todos.item(taskId, itemId, caller) : result.item;
+  }
+
+  /**
+   * A step For me lists that is no row of the card but a request of this task:
+   * its ask to turn its person's computer on (`want: online`). Every id
+   * SearchResult.statusSteps lists is ticked by PATCH /status/:id, consoles of
+   * every release rely on it (pramana#292); another task's request is no item
+   * of this one, and an item of the card's own keeps its id.
+   */
+  private async turnOnStep(taskId: string, itemId: string): Promise<RelayRequest | undefined> {
+    if (!itemId.startsWith('rrq_')) return undefined;
+    const request = await relayRequest(this.deps.store, itemId);
+    if (request?.taskId !== taskId || request.want !== 'online') return undefined;
+    if (await this.deps.store.todoRow(taskId, itemId)) return undefined;
+    return request;
+  }
+
+  /**
+   * "I did it" on a step to turn a computer's relay on: it ticks itself when
+   * that relay comes online, so the tick only asks tavya to look again, never
+   * settles on the caller's word. Online: settled as the relay's arrival
+   * settles it, waking the task (once, however the presses race it). Not yet:
+   * one line naming the account the relay must be signed in as — a person with
+   * two accounts turns on the other one's (pramana#292).
+   */
+  private async tickTurnOnStep(token: string, task: TaskRecord, caller: TodoCaller, request: RelayRequest, patch: Record<string, unknown>,
+    confirmOnline: ((owner: string) => Promise<boolean>) | undefined): Promise<TodoItemView> {
+    // Its owner's step, as its card's "I did it" is theirs alone (`decider: owner`): not a teammate's,
+    // and not an agent's, whatever it may say in the conversation.
+    if (caller.userId !== request.owner) throw new CapabilityError('Only the person whose computer it is can say they turned it on.');
+    if (patch.done !== true || Object.keys(patch).some((key) => key !== 'done'))
+      throw new ValidationError('This step ticks itself once that computer is online: “I did it” ({done: true}) asks tavya to check now.');
+    const item = async () => {
+      const found = (await this.listTodos(token, task.id)).items.find((candidate) => candidate.kind === 'relay' && candidate.requestId === request.id);
+      if (!found) throw new NotFoundError(`no Status item ${request.id} on task ${task.id}`);
+      return found;
+    };
+    if (request.status !== 'pending') return item();
+    const name = (await this.deps.store.userDisplayName(request.owner)) ?? 'its owner';
+    if (confirmOnline && await confirmOnline(request.owner)) {
+      // Online is not yet done: answer 200 only once the step is ticked (settled, by this press or another).
+      if ((await relayRequest(this.deps.store, request.id))?.status !== 'pending') return item();
+      throw new ConflictError(`Online as ${name}, but this step did not tick. Try again in a moment.`);
+    }
+    throw new ConflictError(`Not online yet as ${name}: turn on browsing in the tavya app, or run \`tavya relay\`, signed in as that account.`);
   }
 
   /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. Its saved attachments go with it. */
@@ -11933,7 +11984,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     for (const request of await relayRequests(this.deps.store, { owner: userId })) {
       if (request.want !== 'online' || request.status !== 'pending' || request.dismissed || !tasks.has(request.taskId)) continue;
       const step: StatusStep = { id: request.id, title: relayOnlineTitle({ ...(name ? { name } : {}), yours: true }), how: RELAY_TURN_ON_HOW,
-        ignore: { method: 'POST', path: `/api/relay/requests/${encodeURIComponent(request.id)}/deny`, body: { dismiss: true } } };
+        ticksItself: true, ignore: { method: 'POST', path: `/api/relay/requests/${encodeURIComponent(request.id)}/deny`, body: { dismiss: true } } };
       (out.get(request.taskId) ?? out.set(request.taskId, []).get(request.taskId)!).push(step);
     }
     return out;
