@@ -312,6 +312,7 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   const control = { acks: true };
   const hub = {
     online: (userId: string) => online.has(userId) ? [browser] : [],
+    servingPerson: (userId: string) => online.has('ada') && (userId === 'ada' || [...browser.attached.values()].some((t: any) => t.person === userId)) ? [browser] : [],
     attachedTo: (taskId: string) => browser.attached.has(taskId) ? [browser] : [],
     pick: (userId: string) => online.has(userId) ? browser : undefined,
     command: async (userId: string, command: any) => { sent.push({ userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
@@ -898,7 +899,7 @@ describe.each(storeBackends)('other sites: allowed by default ($name)', ({ open 
   it('people who used their browser before stay on “Ask me first”; a stored choice is kept; an account that asked gets Allow; once', async () => {
     const store = await open();
     stores.push(store);
-    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store) });
+    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [], servingPerson: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store) });
     // Ada signed an extension in; Bo's task used Cy's browser (a grant); Di has activity only; Ed chose Allow; Flo chose Ask; Gus never touched it.
     await store.kvSet('app-grant:g1', JSON.stringify({ id: 'g1', kind: 'browser', userId: 'ada' }));
     await store.kvSet('app-grant:g2', JSON.stringify({ id: 'g2', kind: 'cli', userId: 'gus' }));
@@ -1068,7 +1069,7 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
   it('migration: people who used their browser stay on Ask first, the owner gets Don’t ask, a stored choice is kept; counted per organization; once', async () => {
     const store = await open();
     stores.push(store);
-    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store) });
+    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [], servingPerson: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store) });
     const firm = (await store.createOrganization({ name: 'Firm', ownerUserId: 'owner' })).id;
     const other = (await store.createOrganization({ name: 'Other', ownerUserId: 'cy' })).id;
     for (const user of ['ada', 'di']) await store.setOrganizationMembership(firm, user, 'member');
@@ -1142,6 +1143,34 @@ describe.each(storeBackends)('old extensions never bypass a stricter table ($nam
     expect(local('https://sub.example.com/')).not.toBe('allowed');
     expect(local('https://deep.sub.example.com/')).not.toBe('allowed');
     expect(local('https://other.example/')).not.toBe('allowed');
+  });
+
+  it('the broadcast is computed once per change of its inputs, not per command; another person’s tightening reaches the browser their task uses', async () => {
+    const f = await fixture({ open, fresh: true });
+    await table(f, 'full');
+    const own = await f.task('ada');
+    expect(await f.run(own.id, 'new_page', { url: 'https://news.example/' })).toMatchObject({ status: 'done' });
+    const computed = f.service.policyComputations;
+    for (let n = 0; n < 5; n++) expect(await f.run(own.id, 'take_snapshot')).toMatchObject({ status: 'done' });
+    expect(f.service.policyComputations).toBe(computed);
+    // The table changes: recomputed (once), and pushed.
+    await table(f, 'full', { act: 'ask' });
+    await vi.waitFor(() => expect(f.service.policyComputations).toBe(computed + 1));
+    expect(await f.run(own.id, 'take_snapshot')).toMatchObject({ status: 'done' });
+    expect(f.service.policyComputations).toBe(computed + 1);
+    // Jane's task joins Ada's browser; Jane then tightens her own table: Ada's browser gets a stricter policy at once.
+    await f.autonomy.deps.tables.change({ kind: 'user', id: 'jane' }, (t: any) => ({ ...t, preset: 'full', cells: {} }), { by: 'user:jane', via: 'profile', mayLoosen: true });
+    const janes = await f.task('jane');
+    const asked = f.run(janes.id, 'list_pages', { person: 'ada' });
+    await f.elicitations.answer(janes.id, (await f.card(janes.id)).id, 'ada', 'accept');
+    await asked;
+    await table(f, 'full');
+    expect(await f.run(own.id, 'take_snapshot')).toMatchObject({ status: 'done' });
+    expect(f.broadcasts.at(-1)!.message.policy.downloads).toBe('allow');
+    const pushed = f.broadcasts.length;
+    await f.autonomy.deps.tables.change({ kind: 'user', id: 'jane' }, (t: any) => ({ ...t, cells: { act: 'ask' } }), { by: 'user:jane', via: 'profile', mayLoosen: true });
+    await vi.waitFor(() => expect(f.broadcasts.length).toBeGreaterThan(pushed));
+    expect(f.broadcasts.at(-1)!.message.policy.downloads).toBeUndefined();
   });
 
   it('(a) a stricter task attaches to a browser holding a looser policy and acts at once: it asks', async () => {

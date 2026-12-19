@@ -71,6 +71,7 @@ const COMMAND_MS = 75_000;
 const ACK_WAIT_MS = 3_000;
 /** A task stays attached to a browser this long after its last command (its pages keep it attached anyway). */
 const ATTACHED_MS = 30 * 60_000;
+const POLICY_CACHE_MS = 60_000;
 /** Commands that may act (the rest only read): while a browser's policy is unconfirmed, they ask. */
 /** What a browser may still do while it holds a stale policy: listing its pages reads nothing of them. Everything else asks (CEO condition (a)). */
 const STALE_SAFE = new Set(['list_pages']);
@@ -192,14 +193,44 @@ export class PersonBrowser {
         .map((e) => [e.place.key, e.cell]));
       const was = strict(before);
       for (const [site, cell] of strict(after)) if (was.get(site) !== cell) await this.revokeSiteGrants(scope.id, site);
+      // Their browsers, and any browser where a task of theirs is at work (their own limits apply there too).
       void this.pushPolicies(scope.id);
     });
+  }
+
+  /**
+   * The browser's policy, recomputed only when one of its inputs changed (decide() runs for every
+   * attached task and named site, so not per command): the owner's table and stored settings, each
+   * attached task (its person's table), the sites learned, and an epoch every task-field change and
+   * every Allow once given or taken back bumps.
+   */
+  private policies = new WeakMap<object, { key: string; at: number; policy: Record<string, unknown> }>();
+  private epoch = 0;
+  /** How often policyFor ran (tests: the cache holds). */
+  policyComputations = 0;
+  private async cachedPolicy(connection: BrowserConnection): Promise<Record<string, unknown>> {
+    const now = Date.now();
+    for (const [taskId, info] of connection.attached)
+      if (now - info.at > ATTACHED_MS && ![...connection.pages].some((page) => page.startsWith(`${taskId}:`))) connection.attached.delete(taskId);
+    const people = new Set<string>([connection.userId]);
+    for (const info of connection.attached.values()) if (info.person) people.add(info.person);
+    const versions = await Promise.all([...people].sort().map(async (id) => `${id}@${(await this.tables.get({ kind: 'user', id })).version}`));
+    const key = JSON.stringify([this.epoch, versions, (await this.deps.store.kvGet(settingsKey(connection.userId))) ?? '',
+      [...connection.attached.entries()].map(([id, info]) => [id, info.person ?? '']).sort(), [...connection.learned].sort()]);
+    const held = this.policies.get(connection);
+    // A safety net for what no key names (a grant kept in kv only): recomputed at least every minute.
+    if (held && held.key === key && now - held.at < POLICY_CACHE_MS) return held.policy;
+    this.policyComputations++;
+    const policy = await this.policyFor(connection);
+    this.policies.set(connection, { key, at: now, policy });
+    return policy;
   }
 
   /** Forget every task's Allow once for a site of this person's (they now ask about it, or block it). */
   private async revokeSiteGrants(owner: string, site: string): Promise<void> {
     const prefix = `person-browser:site-ok:${owner}:`;
     for (const { key } of await this.deps.store.kvEntries(prefix).catch(() => [])) if (key.endsWith(`:${site}`)) await this.deps.store.kvDelete(key);
+    this.epoch++;
   }
 
   private get tables() { return this.deps.autonomy.deps.tables; }
@@ -395,23 +426,24 @@ export class PersonBrowser {
 
   /** Bring one browser's policy up to date (pushed when it changed); its version. */
   async syncPolicy(connection: BrowserConnection): Promise<number> {
-    return this.deps.hub.pushPolicy(connection, await this.policyFor(connection));
+    return this.deps.hub.pushPolicy(connection, await this.cachedPolicy(connection));
   }
 
   /** A newly connected extension: who, its policy, tavya's own hosts. */
   async welcome(connection: BrowserConnection, user: { id: string; name: string }): Promise<void> {
-    this.deps.hub.pushPolicy(connection, await this.policyFor(connection), 'welcome', { user, consoleHosts: this.deps.consoleHosts() });
+    this.deps.hub.pushPolicy(connection, await this.cachedPolicy(connection), 'welcome', { user, consoleHosts: this.deps.consoleHosts() });
   }
 
   /** Every browser of a person gets its policy again (a table, Stop or sharing changed). */
   /** A task's Autonomy field changed (only ever stricter once started): every browser it is attached to gets its new policy at once. */
   async taskChanged(taskId: string): Promise<void> {
     this.deps.autonomy.forgetTask();
+    this.epoch++;
     for (const connection of this.deps.hub.attachedTo(taskId)) await this.syncPolicy(connection).catch(() => undefined);
   }
 
   async pushPolicies(userId: string): Promise<void> {
-    for (const connection of this.deps.hub.online(userId)) await this.syncPolicy(connection).catch(() => undefined);
+    for (const connection of this.deps.hub.servingPerson(userId)) await this.syncPolicy(connection).catch(() => undefined);
   }
 
   // ── devices and the log ──────────────────────────────────────────────────
@@ -663,6 +695,7 @@ export class PersonBrowser {
     await this.ask(context, 'site', `Let agents use **${where.site}** in your browser?${warning}`, { site: where.site }, verdict, where.site, { ...where.place!, key: where.site });
     // Allow once: this task may use it until it ends (decided() stores it for an answer that comes later too).
     await this.deps.store.kvSet(siteOkKey(context.owner, context.task.id, where.site), JSON.stringify({ at: Date.now() }));
+    this.epoch++;
     context.connection?.learned.add(where.site);
   }
 
@@ -783,7 +816,7 @@ export class PersonBrowser {
     const authorizer = by.startsWith('avatar:') && record.policy === 'avatar' && record.route?.avatar === by.slice('avatar:'.length);
     if (authorizer && action !== 'cancel' && kind !== 'resume') await this.noteDecision(owner, kind, record, action === 'accept' ? 'allowed' : 'declined', by.slice('avatar:'.length));
     if (action !== 'accept' || (by !== `user:${owner}` && !authorizer)) return;
-    if (kind === 'site') await this.deps.store.kvSet(siteOkKey(owner, record.taskId, record.source.server), JSON.stringify({ by, at: Date.now() }));
+    if (kind === 'site') { await this.deps.store.kvSet(siteOkKey(owner, record.taskId, record.source.server), JSON.stringify({ by, at: Date.now() })); this.epoch++; }
     if (kind === 'share') await this.deps.store.kvSet(grantKey(owner, record.taskId), JSON.stringify({ by, at: Date.now() }));
     if (kind === 'resume' && by === `user:${owner}`) await this.deps.store.kvDelete(pausedKey(owner, record.taskId));
   }
