@@ -35934,7 +35934,7 @@ function stripeIssueHtml(scope) {
 // Spend, card and payment states, said in words.
 const PAYMENT_STATUS_LABELS = { pending_approval: 'Awaiting approval', needs_funding: 'Needs funds', authorized: 'Authorized',
   consumed: 'Spent', granted: 'Approved', denied: 'Denied', canceled: 'Canceled', cancelled: 'Canceled', inactive: 'Inactive',
-  active: 'Active', succeeded: 'Paid', failed: 'Failed', pending: 'Pending', expired: 'Expired', refunded: 'Refunded' };
+  active: 'Active', succeeded: 'Paid', failed: 'Failed', pending: 'Pending', expired: 'Expired', refunded: 'Refunded', reversed: 'Not charged' };
 const PAYMENT_PROVIDER_LABELS = { stripe: 'Stripe Issuing', 'vault-card': 'Saved card', mock: 'Test funds' };
 // A card's Raise limit and Revoke, shown only where the server says its route lets the reader (fail-closed).
 // Raising a limit only mirrors one set with the bank, so only a saved card has it.
@@ -36048,6 +36048,25 @@ function relayLogRows(log) {
       <td class="setting-muted${!row.connections && row.refused ? ' relay-refused' : ''}" title="${esc(what)}">${esc(!row.connections && row.refused ? 'Refused' : formatBytes(row.bytes))}</td><td class="setting-muted">${esc(when)}</td></tr>`;
   }).join('');
 }
+// The history of the person's relays (connects and closes, kept 30 days), so a
+// stop can be explained after the fact: who ended it and why, in plain words.
+function relayHistoryWhat(e) {
+  if (e.event === 'online') return `On${e.networkChanged ? ' · another network' : ''}`;
+  if (e.event === 'lost') return 'Not back after tavya restarted';
+  if (e.closer === 'network' || e.reason === 'heartbeat') return 'Stopped answering (asleep or offline)';
+  if (e.closer === 'tavya') return { restarting: 'tavya restarted', replaced: 'Replaced by a newer one', reconnected: 'Reconnected', 'turned-off': 'Turned off from tavya' }[e.reason]
+    || (String(e.reason || '').startsWith('sign-in') ? 'Sign-in ended' : 'Closed by tavya');
+  return e.reason === 'turned off' ? 'Turned off' : e.reason === 'reconnecting' ? 'Reconnected' : 'Closed';
+}
+function relayHistoryRows(history) {
+  return history.map((e) => {
+    const when = new Date(e.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    // A flap kept as one row: how many times, and since when.
+    const first = e.count > 1 && e.first ? `${e.count} times since ${new Date(e.first).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : '';
+    const detail = [first, e.version, e.kind === 'service' ? 'installed' : '', e.code ? `code ${e.code}` : '', e.up != null ? `up ${insDuration(e.up * 1000)}` : ''].filter(Boolean).join(' · ');
+    return `<tr><td class="setting-muted">${esc(when)}</td><td title="${esc(e.label)}">${esc(e.label)}</td><td title="${esc(detail)}">${esc(relayHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
+  }).join('');
+}
 async function hydratePersonalRelay(card) {
   const box = card?.querySelector('.personal-relay');
   if (!box) return;
@@ -36060,19 +36079,28 @@ async function hydratePersonalRelay(card) {
   // Several computers (an installed one on an always-on machine, a laptop): each task stays on the one it began with.
   const computers = r.computers?.length ? r.computers : [{ label: r.label || 'A computer', version: r.version, service: false }];
   const computersTip = computers.map((c) => `${c.label}${c.service ? ' — always on (installed)' : ''}${c.version ? ` · ${c.version}` : ''}`).join('\n');
+  const turnOn = desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay';
+  const stopped = !r.online && r.stopped
+    ? `Stopped ${new Date(r.stopped.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}. ${r.stopped.why}` : '';
   const status = r.online
     ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(computersTip)}">${esc(computers.map((c) => c.label).join(', '))}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
-    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted" title="Laptops sleep with the lid shut. To keep agents’ browsing going, run tavya relay --install on a computer that stays on.">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
+    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted" title="Laptops sleep with the lid shut. To keep agents’ browsing going, run tavya relay --install on a computer that stays on.">${esc(turnOn)}</span></span>`;
+  // A relay that cannot reconnect by itself (tavya CLI before 1.4.15) stops at tavya's next restart: say so, with the command that fixes it.
+  const updates = [...new Set((r.online ? computers.map((c) => c.update) : [r.stopped?.update]).filter(Boolean))];
   box.innerHTML = `<div class="setting-row personal-row">
       <span class="setting-label">${status}</span>
       <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
       <span class="setting-actions"></span></div>
+    ${stopped ? `<div class="relay-note setting-muted">${esc(stopped)}</div>` : ''}
+    ${updates.map((text) => `<div class="relay-note relay-update" role="note">${esc(text)}</div>`).join('')}
     ${(view.requests || []).map((q) => `<div class="setting-row personal-row" data-relay-request="${esc(q.id)}">
       <span class="setting-label"><span class="personal-what"><span class="personal-name">${esc(`${q.requester ? `${q.requester}’s` : 'A'} task ${q.taskNum != null ? `#${q.taskNum}` : ''} asks to browse through it`)}</span>${q.why ? `<span class="personal-sites setting-muted" title="${esc(q.why)}">${esc(q.why)}</span>` : ''}</span></span>
       <span class="setting-value"></span>
       <span class="setting-actions"><button class="btn sm primary" type="button" data-relay-allow>Allow</button><button class="btn sm" type="button" data-relay-allow="always" title="${esc(`${q.requester || 'Their'} tasks use it from now on, without asking`)}">Always</button><button class="btn sm ghost" type="button" data-relay-deny>Decline</button></span></div>`).join('')}
     ${view.log?.length ? `<details class="relay-log"><summary>Log · ${view.log.length} ${view.log.length === 1 ? 'site' : 'sites'}</summary>
-      <table class="relay-log-table"><thead><tr><th>Site</th><th>Task</th><th>Data</th><th>Last</th></tr></thead><tbody>${relayLogRows(view.log)}</tbody></table></details>` : ''}`;
+      <table class="relay-log-table"><thead><tr><th>Site</th><th>Task</th><th>Data</th><th>Last</th></tr></thead><tbody>${relayLogRows(view.log)}</tbody></table></details>` : ''}
+    ${view.history?.length ? `<details class="relay-history"><summary>History</summary>
+      <table class="relay-history-table"><thead><tr><th>When</th><th>Computer</th><th>What</th></tr></thead><tbody>${relayHistoryRows(view.history)}</tbody></table></details>` : ''}`;
   const refresh = () => hydratePersonalRelay(card);
   const save = async (sharing, control) => {
     if (control) control.disabled = true;
@@ -36691,8 +36719,17 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
       box.querySelector('.pay-requests').innerHTML = pending.length ? pending.map(spendRequestRow).join('')
         : '<div class="setting-muted">No pending requests</div>';
       box.querySelector('.pay-transactions').innerHTML = transactions.length ? `<details class="settings-disclosure compact"><summary><b>Payment activity</b><span>${transactions.length}</span></summary>${transactions.slice(0, 50).map((t) =>
-        `<div class="queue-item"><div style="flex:1"><b>${esc(money(t.amount, t.currency))}</b> ${t.merchant ? `at ${esc(t.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(t.status))}</span><div class="task-sub">${esc(PAYMENT_PROVIDER_LABELS[t.provider] || t.provider)} · ${new Date(t.createdAt).toLocaleString()}</div></div></div>`).join('')}</details>`
+        `<div class="queue-item"><div style="flex:1"><b>${esc(money(t.amount, t.currency))}</b> ${t.merchant ? `at ${esc(t.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(t.status))}</span><div class="task-sub">${esc(PAYMENT_PROVIDER_LABELS[t.provider] || t.provider)} · ${new Date(t.createdAt).toLocaleString()}</div></div>${t.mayRelease ? `<button class="btn sm" type="button" data-payrelease="${esc(t.spendRequestId)}" title="The merchant never took it (declined, 3-D Secure failed): stop counting it as spent">Not charged</button>` : ''}</div>`).join('')}</details>`
         : '<div class="setting-muted">No payments yet</div>';
+      box.querySelectorAll('[data-payrelease]').forEach((b) => b.addEventListener('click', async () => {
+        const reason = await promptText('Why was it not charged?', '3-D Secure failed');
+        if (!reason?.trim()) return;
+        try {
+          await api(`/api/payments/requests/${encodeURIComponent(b.dataset.payrelease)}/release?organizationId=${encodeURIComponent(organizationId)}`, { method: 'POST', body: JSON.stringify({ reason }) });
+          toast('Released');
+          renderLedger();
+        } catch (e) { toast(e.message, true); }
+      }));
       box.querySelectorAll('[data-payapprove],[data-paydeny]').forEach((b) => b.addEventListener('click', async () => {
         const id = b.dataset.payapprove || b.dataset.paydeny;
         const op = b.dataset.payapprove ? 'approve' : 'deny';
@@ -47066,7 +47103,7 @@ function taskPaymentsHtml(id, liveKey) {
       <select class="payment-currency" aria-label="Budget currency" title="Only payments in this currency count toward the budget; others ask for approval." hidden disabled><option value="usd">USD</option></select>
       <input id="${id}-budget" class="payment-budget" type="number" min="0" step="0.01" placeholder="Unlimited" disabled>
       ${live ? '<span class="payment-spent" role="status" title="Includes payments reserved for checkout">Loading spent…</span>' : ''}</div>
-    ${live ? '<button class="btn sm payment-save" type="button" disabled>Save payments</button>' : ''}
+    ${live ? '<div class="payment-excluded" role="status" hidden></div><button class="btn sm payment-save" type="button" disabled>Save payments</button>' : ''}
     <span class="payment-error" role="status"></span>
   </div>`;
 }
@@ -47122,13 +47159,35 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
       box.refreshSpent = () => api(`/api/tasks/${encodeURIComponent(taskId)}/payments`)
         .then(({ spent, currency }) => { box.querySelector('.payment-spent').textContent = `${money(spent, currency)} spent`; }).catch(() => {});
     }
+    // Chosen cards that still cannot pay: a task this one spends under limits its cards (or its authority does).
+    let excluded = live?.excluded || [];
+    const excludedBox = box.querySelector('.payment-excluded');
+    function paintExcluded() {
+      if (!excludedBox) return;
+      const shown = excluded.filter(e => selected.has(e.cardId));
+      excludedBox.hidden = !shown.length;
+      excludedBox.innerHTML = shown.map(e => `<div class="payment-excluded-row" title="${esc(e.reason)}">⚠ <b>${esc(e.label)}</b> can’t pay${e.by ? `: <a href="${esc(taskUrl(e.by.id, { num: e.by.num, projectId: e.by.projectId }))}">#${esc(String(e.by.num ?? e.by.id))}</a> limits cards` : ''}${e.kind === 'ancestor-cards' ? ` <button class="btn xs" type="button" data-allow-in="${esc(e.by.id)}" data-allow-card="${esc(e.cardId)}">Allow there</button>` : ''}</div>`).join('');
+      excludedBox.querySelectorAll('[data-allow-in]').forEach(button => button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const target = `/api/tasks/${encodeURIComponent(button.dataset.allowIn)}/payments`;
+          const above = await api(target);
+          await api(target, { method: 'PUT', body: JSON.stringify({ cardIds: [...new Set([...(above.cardIds || []), button.dataset.allowCard])], budget: above.budget, currency: above.currency }) });
+          excluded = (await api(`/api/tasks/${encodeURIComponent(taskId)}/payments`)).excluded || [];
+          paint();
+          toast('Card allowed');
+        } catch (e) { button.disabled = false; toast(e.message, true); }
+      });
+    }
     function expand(open) { menu.hidden = !open; input.setAttribute('aria-expanded', String(open)); active = -1; input.removeAttribute('aria-activedescendant'); }
     function paint() {
       box.dataset.policy = JSON.stringify({ cardIds: [...selected] });
       box.querySelector('.mcp-chips').innerHTML = [...selected].map(id => {
         const name = cards.find(c => c.id === id)?.label || 'Unavailable card';
-        return `<span class="mcp-chip"><span>${esc(name)}</span><button type="button" data-remove="${esc(id)}" aria-label="Remove ${esc(name)}">×</button></span>`;
+        const out = excluded.find(e => e.cardId === id);
+        return `<span class="mcp-chip${out ? ' excluded' : ''}"${out ? ` title="${esc(out.reason)}"` : ''}><span>${out ? '⚠ ' : ''}${esc(name)}</span><button type="button" data-remove="${esc(id)}" aria-label="Remove ${esc(name)}">×</button></span>`;
       }).join('');
+      paintExcluded();
       box.querySelectorAll('[data-remove]').forEach(button => button.onclick = () => { selected.delete(button.dataset.remove); change(); input.focus(); });
       const filtered = cards.filter(c => c.label.toLowerCase().includes(input.value.toLowerCase()));
       options.innerHTML = filtered.map((c, i) => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${i}" aria-selected="${selected.has(c.id)}" data-card="${esc(c.id)}"><span>${esc(c.label)}${c.last4 ? `<small>•••• ${esc(c.last4)}</small>` : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button></div>`).join('') || '<span class="payment-empty">No matching cards</span>';
@@ -47182,6 +47241,8 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
           const result = await api(`/api/tasks/${encodeURIComponent(taskId)}/payments`, { method: 'PUT', body: JSON.stringify(policy) });
           delete S.paymentEdits?.[taskId];
           box.querySelector('.payment-spent').textContent = `${money(result.spent, result.currency)} spent`;
+          excluded = result.excluded || [];
+          paint();
           // The box already shows what was saved; don't repaint it for that.
           const rec = taskRecord(taskId);
           if (rec) rec.params = { ...rec.params, paymentPolicy: policy };

@@ -32,7 +32,7 @@ const requests: string[] = [];
 const PAGES: Record<string, string> = {
   'shop.test/': `<!doctype html><title>Shop</title><h1>Shop</h1><p>secret-page-text-7Q</p>
     <button onclick="document.title='Added'">Add to cart</button>
-    <form action="/order" method="post"><button>Place order</button></form>
+    <form action="/order" method="post"><input type="hidden" name="method" value="card"><input type="hidden" name="action" value="buy"><button>Place order</button></form>
     <a href="http://blocked.test:PORT/">Partner</a> <a href="http://mybank.test:PORT/">My bank</a>
     <button onclick="setTimeout(() => { location.href = 'http://mycreditunion.test:PORT/'; }, 2500)">Sign in later</button> <a href="/invoice.bin" download>Invoice</a> <a href="/terms" target="_blank">Terms</a>
     <label>Note <input id="note" aria-label="Note"></label>`,

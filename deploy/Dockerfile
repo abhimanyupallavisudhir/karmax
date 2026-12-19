@@ -50,6 +50,10 @@ USER karmax
 ARG KARMAX_REVISION=
 ENV KARMAX_REVISION=$KARMAX_REVISION
 LABEL org.opencontainers.image.revision=$KARMAX_REVISION
+# How this release judges another container's processes on the shared data volume
+# (LIVENESS_PROTOCOL, src/util/process-liveness.ts): deploy/karmax drains only
+# between two releases that judge them alike.
+LABEL io.tavya.liveness="1"
 
 EXPOSE 4505
 VOLUME ["/var/lib/karmax"]

@@ -1,0 +1,64 @@
+import { afterEach, expect, it } from 'vitest';
+import { describeStall, EventLoopStall, stallThresholdMs, watchStalls, type StallReport, type StallWatch } from '../src/runtime/stall-watch.js';
+import { errorFingerprint } from '../src/platform/error-reports.js';
+
+let watch: StallWatch | undefined;
+afterEach(async () => { await watch?.stop(); watch = undefined; });
+
+function freezeTheLoopForATest(ms: number): number {
+  const end = Date.now() + ms;
+  let x = 0;
+  while (Date.now() < end) x += Math.sqrt(x + 1);
+  return x;
+}
+// A loop already running when sampling starts runs on-stack-replaced code the
+// profiler has no record of, so its time is its caller's: the report names
+// the step that called it (here this one), never the code around it.
+function holdTheLoopForATest(ms: number): number { return freezeTheLoopForATest(ms) + 1; }
+
+async function nextStall(reports: StallReport[], ms = 5_000): Promise<StallReport> {
+  const deadline = Date.now() + ms;
+  while (!reports.length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(reports.length).toBeGreaterThan(0);
+  return reports.shift()!;
+}
+
+// tavya-error 67fdc0137fcaceba: after a boot the gateway's loop stood still
+// for 11.46 s and nothing could say what ran. A stall now names its code.
+it('names the code that held the event loop, while it held it', async () => {
+  const reports: StallReport[] = [];
+  watch = watchStalls({ thresholdMs: 200, report: (stall) => reports.push(stall) });
+  await new Promise((resolve) => setTimeout(resolve, 300)); // the watcher is up
+  holdTheLoopForATest(1_200);
+  const stall = await nextStall(reports);
+  expect(stall.blockedMs).toBeGreaterThanOrEqual(1_000);
+  expect(stall.blockedMs).toBeLessThan(2_500);
+  expect(stall.samples).toBeGreaterThan(100);
+  expect(stall.top[0]!.frame).toMatch(/^(hold|freeze)TheLoopForATest \(.*tests\/stall-watch\.test\.ts:\d+\)$/);
+  expect(stall.top[0]!.share).toBeGreaterThan(0.5);
+  expect(stall.stack[0]).toBe(stall.top[0]!.frame);
+  expect(describeStall(stall)).toMatch(/^event loop stood still 1\.\d s: \d+% (hold|freeze)TheLoopForATest \(/);
+  // A loop that keeps running is never reported.
+  for (let i = 0; i < 10; i++) { holdTheLoopForATest(50); await new Promise((resolve) => setTimeout(resolve, 20)); }
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  expect(reports).toEqual([]);
+});
+
+it('reports a stall as a bug of its culprit', () => {
+  const stall = (frame: string): StallReport => ({ blockedMs: 11_460, samples: 9_000, top: [{ frame, share: 0.9 }], stack: [frame, 'boot (src/main.ts:1141)'] });
+  const one = new EventLoopStall(stall('parseHistory (src/store/history.ts:40)'), 'gateway');
+  const again = new EventLoopStall({ ...stall('parseHistory (src/store/history.ts:52)'), blockedMs: 6_000 }, 'gateway');
+  const other = new EventLoopStall(stall('walkFiles (src/world/files.ts:7)'), 'gateway');
+  expect(one.message).toBe('event loop stood still 11.5 s: 90% parseHistory (src/store/history.ts:40); stack: parseHistory (src/store/history.ts:40) ← boot (src/main.ts:1141) (gateway)');
+  const key = (error: Error) => errorFingerprint('stall', error.name, error.message, error.stack);
+  expect(key(one)).toBe(key(again));
+  expect(key(one)).not.toBe(key(other));
+  expect(describeStall({ blockedMs: 3_000, samples: 0, top: [], stack: [] })).toMatch(/no JavaScript ran during it/);
+});
+
+it('is on at a second by default, and off at 0', () => {
+  expect(stallThresholdMs({})).toBe(1_000);
+  expect(stallThresholdMs({ KARMAX_STALL_REPORT_MS: '2500' })).toBe(2_500);
+  expect(stallThresholdMs({ KARMAX_STALL_REPORT_MS: '0' })).toBe(0);
+  expect(watchStalls({ thresholdMs: 0, report: () => {} })).toBeUndefined();
+});

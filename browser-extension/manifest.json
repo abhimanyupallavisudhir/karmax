@@ -3,7 +3,7 @@
   "name": "tavya",
   "short_name": "tavya",
   "version": "1.1.0",
-  "description": "Let your tavya agents work in your own browser: their own tab group, and they ask before sensitive sites, sending or buying.",
+  "description": "Your tavya agents work in your own browser, in their own tab group, and ask before sensitive sites, payments and account changes.",
   "homepage_url": "https://tavya.io/docs/browser-extension",
   "minimum_chrome_version": "125",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnebYLm0O64CiwuswRW9gBvnjSM/4JFWMZc4+Nh8eIjH+ZJNMig/0ip/fLuoLPb1p2H81Dx64cgwunFhcXqE6iRWRzffhEUnmuMpSvz38sv7uFbsm2NnjyDjEP303tPknCSlgtkZGbNcBgJCIyx+kr+Ntgxt70TO0IeJNRpIj5BgjmXyt4VuxfS53bjtEdmnpyOv6NlWCrsrqaLVrLxJlIonTpYuFNIphJROO6AfJ7La+v2TsYFDX4Fh6UzgcRmITRFidsnpmD7+bsfc1pmMNTG56faR+bV9EhG/4WpGaPHmvV51+PZcYT3osMp/hOMAHL2qHwd7P9SeKxXbyY2ZZ0QIDAQAB",
