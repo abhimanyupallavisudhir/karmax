@@ -8,7 +8,7 @@
  *    backfill job of the organization's extractors, room = max − the largest) and after (`backfillRoom`: each
  *    extractor counted only up to the max), with all four extractors looked at and with OCR held (not looked at).
  * 2. Feed touches: the indexer run every 2 s (the old retry's pace: an upper bound on the new one's wakes) for
- *    10 simulated minutes; statements counted that write a feed row and that count room.
+ *    10 simulated minutes; statements counted that write a feed row, count room, read a page of feeds, and read a project.
  *
  * Usage: npx tsx benchmarks/files-feed-room.ts [--postgres <url> | --sqlite] [--runs 2000] [--out <file.json>] */
 import crypto from 'node:crypto';
@@ -93,12 +93,14 @@ const roomCheck = {
 console.log('room check (org A)', roomCheck, 'room after:', Object.fromEntries(await backfillRoom(db, org, all, FEED_QUEUED_MAX)));
 
 // ── 2. feed touches while held ──────────────────────────────────────────────
-const statements = { feedWrites: 0, roomCounts: 0, feedReads: 0 };
+const statements = { feedWrites: 0, roomCounts: 0, feedReads: 0, projectReads: 0 };
+const getProject = store.getProject.bind(store);
+(store as { getProject: typeof store.getProject }).getProject = ((id: string) => { statements.projectReads++; return getProject(id); }) as typeof store.getProject;
 const prepare = db.prepare.bind(db);
 (db as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
   if (sql.startsWith('UPDATE file_text_feeds')) statements.feedWrites++;
   else if (sql.includes('FROM derive_jobs WHERE organizationId = ? AND deriver = ?') && sql.includes('LIMIT ?')) statements.roomCounts++;
-  else if (sql.startsWith('SELECT * FROM file_text_feeds WHERE done = 0')) statements.feedReads++;
+  else if (sql.startsWith('SELECT * FROM file_text_feeds WHERE')) statements.feedReads++;
   return prepare(sql);
 }) as typeof db.prepare;
 let clock = Date.now();
@@ -107,7 +109,8 @@ const perMinute: Array<typeof statements> = [];
 for (let minute = 0; minute < 10; minute++) {
   const start = { ...statements };
   for (let tick = 0; tick < 30; tick++) { await indexer.runUntilIdle(); clock += 2_000; }
-  perMinute.push({ feedWrites: statements.feedWrites - start.feedWrites, roomCounts: statements.roomCounts - start.roomCounts, feedReads: statements.feedReads - start.feedReads });
+  perMinute.push({ feedWrites: statements.feedWrites - start.feedWrites, roomCounts: statements.roomCounts - start.roomCounts, feedReads: statements.feedReads - start.feedReads,
+    projectReads: statements.projectReads - start.projectReads });
 }
 const feeds = await prepare('SELECT done, cursors FROM file_text_feeds').all() as Array<{ done: unknown; cursors: unknown }>;
 const touches = { perMinute, feeds: feeds.length, done: feeds.filter((feed) => Number(feed.done)).length,

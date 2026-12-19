@@ -1,5 +1,5 @@
 {
-  "at": "2026-12-19T02:29:31.091Z",
+  "at": "2026-12-19T03:00:39.225Z",
   "database": "PostgreSQL",
   "host": {
     "cpus": 8,
@@ -41,16 +41,16 @@
   },
   "roomCheck": {
     "before": {
-      "p50Ms": 4.473,
-      "p95Ms": 7.073
+      "p50Ms": 7.094,
+      "p95Ms": 8.572
     },
     "afterAllFour": {
-      "p50Ms": 0.895,
-      "p95Ms": 1.131
+      "p50Ms": 1.089,
+      "p95Ms": 1.308
     },
     "afterOcrHeld": {
-      "p50Ms": 0.77,
-      "p95Ms": 1.054
+      "p50Ms": 0.827,
+      "p95Ms": 0.998
     }
   },
   "touches": {
@@ -58,52 +58,62 @@
       {
         "feedWrites": 76,
         "roomCounts": 87,
-        "feedReads": 135
+        "feedReads": 135,
+        "projectReads": 150
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       },
       {
         "feedWrites": 0,
         "roomCounts": 3,
-        "feedReads": 60
+        "feedReads": 60,
+        "projectReads": 0
       }
     ],
     "feeds": 75,

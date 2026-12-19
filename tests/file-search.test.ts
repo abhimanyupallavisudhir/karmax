@@ -343,26 +343,34 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect(Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM derived_files WHERE deriver = 'text'").get() as any).n)).toBeGreaterThanOrEqual(12);
   }, 180_000);
 
-  it('an extractor whose queue is full holds back only itself: the others go on, it keeps its place (through a restart), and reads what it missed once it has room', async () => {
+  it('an extractor whose queue is full holds back only itself: the others go on, it keeps its place (through a restart and an older release), and reads what it missed once it has room, each file once', async () => {
     const f = await fixture(postgres);
     await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'off' });
     const memos = Array.from({ length: 6 }, (_, i) => ({ path: `inbox/memo-${i}.md`, data: Buffer.from(`quokka${i} memo\n`) }));
     const scans = Array.from({ length: 3 }, (_, i) => ({ path: `inbox/scan-${i}.png`, data: Buffer.from(`png ${i}`) }));
-    const papers = Array.from({ length: 3 }, (_, i) => ({ path: `inbox/paper-${i}.pdf`, data: Buffer.from(`%PDF ${i}`) }));
+    const papers = Array.from({ length: 5 }, (_, i) => ({ path: `inbox/paper-${i}.pdf`, data: Buffer.from(`%PDF ${i}`) }));
     await f.resources.importFiles(f.data.id, [...memos, ...scans, ...papers, { path: 'inbox/deck.docx', data: Buffer.from('docx') }]);
     await f.search(f.maintainer, 'x');
     await f.settle();
     const db = f.store.db;
-    // Stand-ins for the converter host's extractors; OCR cannot run yet (no implementation: its jobs wait, untouched).
     const { DERIVER_IMPLEMENTATIONS } = await import('../src/world/derive/media.js');
     const { PDF_TEXT_DERIVER, OFFICE_TEXT_DERIVER, OCR_DERIVER, DERIVE_PRIORITY, derivedSource } = await import('../src/domain/derivatives.js');
     const { enqueueDerivations } = await import('../src/store/derivatives.js');
     const { FilesIndexer } = await import('../src/platform/files-search.js');
-    const stand = (spec: any, word: string) => ({ ...spec, converters: false, derive: async ({ name }: { name: string }) => ({ objects: [], text: { text: `${word} ${name}` } }) });
+    // Every derive call counted by (deriver, source): "read once" is what ran, not what was kept.
+    const calls = new Map<string, number>();
+    const counted = (implementation: any) => ({ ...implementation, derive: (input: any) => {
+      const key = `${implementation.name} ${input.source}`;
+      calls.set(key, (calls.get(key) ?? 0) + 1);
+      return implementation.derive(input);
+    } });
+    // Stand-ins for the converter host's extractors; OCR cannot run yet (no implementation: its jobs wait, untouched).
+    const stand = (spec: any, word: string) => counted({ ...spec, converters: false, derive: async ({ name }: { name: string }) => ({ objects: [], text: { text: `${word} ${name}` } }) });
     const derivations = f.derivations as any;
-    derivations.deps.implementations = { ...DERIVER_IMPLEMENTATIONS, pdf: stand(PDF_TEXT_DERIVER, 'layer'), office: stand(OFFICE_TEXT_DERIVER, 'slides') };
+    derivations.deps.implementations = { ...DERIVER_IMPLEMENTATIONS, text: counted(DERIVER_IMPLEMENTATIONS.text), pdf: stand(PDF_TEXT_DERIVER, 'layer'),
+      office: stand(OFFICE_TEXT_DERIVER, 'slides') };
     delete derivations.deps.implementations.ocr;
-    // One clock for the indexer and the deriver: it passes a full queue's hold when the test says so.
+    // One clock for the indexer and the deriver, ahead of real time by what the test says: it passes a full queue's hold.
     let ahead = 0;
     const clock = () => Date.now() + ahead;
     derivations.deps.now = clock;
@@ -375,7 +383,10 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     const queued = async () => Object.fromEntries((await db.prepare(`SELECT deriver, COUNT(*) AS n FROM derive_jobs WHERE state = 'queued' AND priority = 1 GROUP BY deriver`).all() as any[])
       .map((row) => [row.deriver, Number(row.n)]));
     const jobsFor = async (path: string) => (await db.prepare('SELECT deriver FROM derive_jobs WHERE path = ? ORDER BY deriver').all(path) as any[]).map((row) => row.deriver);
+    const sourceOf = async (path: string) => String((await db.prepare('SELECT e.source FROM file_index_entries e JOIN file_index_folders d ON d.id = e.folderId WHERE e.projectId = ? AND d.path = ? AND e.name = ?')
+      .get(f.project.id, path.slice(0, path.lastIndexOf('/')), path.slice(path.lastIndexOf('/') + 1)) as any).source);
     const feed = async () => await db.prepare('SELECT * FROM file_text_feeds WHERE projectId = ?').get(f.project.id) as any;
+    const placesOf = (row: any) => Object.fromEntries(Object.entries(JSON.parse(row.cursors ?? '{}')).filter(([name]) => name !== '@'));
     const drain = async () => { while (await f.derivations!.runOnce()); };
 
     await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'auto' });
@@ -383,8 +394,15 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     // OCR's backlog does not hold back plain text, PDF or Office, and each stops at its own room.
     expect(await queued()).toEqual({ text: 3, pdf: 3, office: 1, ocr: 3 });
     // A PDF is queued for its text layer only, while OCR has no room.
-    expect(await jobsFor('inbox/paper-0.pdf')).toEqual(['pdf']);
+    const queuedPaper = String((await db.prepare("SELECT path FROM derive_jobs WHERE deriver = 'pdf' ORDER BY path LIMIT 1").get() as any).path);
+    expect(await jobsFor(queuedPaper)).toEqual(['pdf']);
     expect(await jobsFor('inbox/scan-0.png')).toEqual([]);
+    // Plain text and PDF each stopped at its own room, at different places; OCR is still at the start.
+    const split = placesOf(await feed());
+    expect(split.office).toBe('done');
+    expect(Array.isArray(split.pdf) || Array.isArray(split.text)).toBe(true);
+    expect(JSON.stringify(split.pdf ?? null)).not.toBe(JSON.stringify(split.text ?? null));
+    expect(Number((await feed()).modified) === -1 || (split.ocr as any)?.[0] === -1).toBe(true);
 
     // A file plain text has passed, edited now: the write queues it at write priority, read before the backfill queued ahead of it.
     const passed = String((await db.prepare("SELECT path FROM derive_jobs WHERE deriver = 'text' AND priority = 1 ORDER BY path LIMIT 1").get() as any).path);
@@ -393,17 +411,31 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect(await f.derivations!.runOnce()).toBe(true);
     expect(f.paths(await f.search(f.maintainer, 'echidna'))).toEqual([`site/data/raw/${passed}`]);
     expect((await queued()).text).toBe(3);
+    // A scan OCR has not reached yet, edited now: queued at write priority (it runs once OCR can, and the feed does not queue it again).
+    const scanBefore = await sourceOf('inbox/scan-1.png');
+    expect((await f.change(f.maintainer, [{ op: 'write', path: 'site/data/raw/inbox/scan-1.png', text: 'png edited' }])).status).toBe(200);
+    const scanAfter = await sourceOf('inbox/scan-1.png');
+    expect(scanAfter).not.toBe(scanBefore);
+    expect(Number((await db.prepare("SELECT COUNT(*) AS n FROM derive_jobs WHERE deriver = 'ocr' AND priority = 0 AND source = ?").get(scanAfter) as any).n)).toBe(1);
+
+    // Drained, plain text and PDF go on from their own places in one step: two places read, each up to its room.
+    await drain();
+    ahead += 61_000;
+    expect(await indexer.step()).toBe(true);
+    const oneStep = await queued();
+    expect(oneStep.pdf).toBe(2);
+    expect(oneStep.text).toBeGreaterThan(0);
 
     // The others run to the end, a queue's worth at a time; OCR stays at its place.
-    for (let round = 0; round < 6 && (await feed()).cursors?.includes('"text":"done"') !== true; round++) { await drain(); ahead += 61_000; await indexer.runUntilIdle(); }
+    for (let round = 0; round < 6 && placesOf(await feed()).text !== 'done'; round++) { await drain(); ahead += 61_000; await indexer.runUntilIdle(); }
     await drain();
     const held = await feed();
     expect(Number(held.done)).toBe(0);
-    expect(JSON.parse(held.cursors)).toEqual({ text: 'done', pdf: 'done', office: 'done' });
+    expect(placesOf(held)).toEqual({ text: 'done', pdf: 'done', office: 'done' });
     expect(Number(held.modified)).toBe(-1);
     for (const memo of [0, 1, 2, 3, 4, 5].filter((i) => `inbox/memo-${i}.md` !== passed))
       expect(f.paths(await f.search(f.maintainer, `quokka${memo}`))).toEqual([`site/data/raw/inbox/memo-${memo}.md`]);
-    expect(f.paths(await f.search(f.maintainer, 'layer paper-1.pdf'))).toEqual(['site/data/raw/inbox/paper-1.pdf']);
+    expect(f.paths(await f.search(f.maintainer, 'layer paper-4.pdf'))).toEqual(['site/data/raw/inbox/paper-4.pdf']);
     expect(await queued()).toEqual({ ocr: 3 });
 
     // Held by OCR alone, the feed is left as it is: no write while the hold lasts, nor at a look that finds OCR still full.
@@ -418,24 +450,50 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect(await restarted.runUntilIdle()).toBe(0);
     expect(await feed()).toEqual(held);
 
-    // OCR's backlog drains: OCR reads what it missed, a queue's worth at a time, the PDF its text layer was read from too, and nothing is read twice.
+    // A release that knows only the shared place (a deploy's drain, a rollback) restarts the feed, as turning contents on there does — leaving `cursors`
+    // as they were: plain text reads from the start again, and queues a file whose text is not made (here: its record gone).
+    const memo5 = await sourceOf('inbox/memo-5.md');
+    await db.prepare("DELETE FROM derived_files WHERE source = ? AND deriver = 'text'").run(memo5);
+    await db.prepare("UPDATE file_text_feeds SET modified = -1, entry = '', done = 0, fed = 0, read = 0, updatedAt = ? WHERE projectId = ?").run(clock(), f.project.id);
+    ahead += 61_000;
+    await restarted.runUntilIdle();
+    expect(await jobsFor('inbox/memo-5.md')).toEqual(['text']);
+    for (let round = 0; round < 6 && placesOf(await feed()).text !== 'done'; round++) { await drain(); ahead += 61_000; await restarted.runUntilIdle(); }
+    await drain();
+    expect(placesOf(await feed())).toEqual({ text: 'done', pdf: 'done', office: 'done' });
+    // ... and then ends it (done, the shared place at the end) while OCR is still behind: the feed is still this release's to run, OCR from its place.
+    const last = await db.prepare('SELECT modified, id FROM file_index_entries WHERE projectId = ? ORDER BY modified DESC, id DESC LIMIT 1').get(f.project.id) as any;
+    await db.prepare('UPDATE file_text_feeds SET modified = ?, entry = ?, done = 1, updatedAt = ? WHERE projectId = ?').run(Number(last.modified), String(last.id), clock(), f.project.id);
+
+    // OCR's backlog drains: OCR reads what it missed, a queue's worth at a time, the PDFs their text layer was read from too.
     await db.prepare("DELETE FROM derive_jobs WHERE path LIKE 'seed-%'").run();
     await db.prepare('UPDATE derive_queues SET queued = queued - 3 WHERE organizationId = ?').run(f.organizationId);
     derivations.deps.implementations = { ...derivations.deps.implementations, ocr: stand(OCR_DERIVER, 'wombat') };
     ahead += 61_000;
     await restarted.runUntilIdle();
-    expect(await queued()).toEqual({ ocr: 3 });
-    for (let round = 0; round < 6 && Number((await feed()).done) !== 1; round++) { await drain(); ahead += 61_000; await restarted.runUntilIdle(); }
+    expect((await queued()).ocr).toBeLessThanOrEqual(3);
+    for (let round = 0; round < 8 && !(Number((await feed()).done) === 1 && (await feed()).cursors === null); round++) { await drain(); ahead += 61_000; await restarted.runUntilIdle(); }
     await drain();
     expect(Number((await feed()).done)).toBe(1);
     expect((await feed()).cursors).toBeNull();
-    expect(await jobsFor('inbox/paper-0.pdf')).toEqual([]);
     expect(f.paths(await f.search(f.maintainer, 'wombat paper-0.pdf'))).toEqual(['site/data/raw/inbox/paper-0.pdf']);
     expect(f.paths(await f.search(f.maintainer, 'wombat scan-2.png'))).toEqual(['site/data/raw/inbox/scan-2.png']);
-    const made = async (deriver: string) => Number((await db.prepare('SELECT COUNT(*) AS n FROM derived_files WHERE deriver = ?').get(deriver) as any).n);
-    expect(await made('ocr')).toBe(6);
-    expect(await made('pdf')).toBe(3);
-    expect(await made('office')).toBe(1);
+    // Each file read once by each extractor that wants it — the scan edited before OCR reached it once, in its new bytes only; the memo
+    // whose record went, twice for plain text (it had to be).
+    for (let i = 0; i < 5; i++) {
+      const paper = await sourceOf(`inbox/paper-${i}.pdf`);
+      expect([calls.get(`pdf ${paper}`), calls.get(`ocr ${paper}`)]).toEqual([1, 1]);
+    }
+    for (const scan of [0, 2]) expect(calls.get(`ocr ${await sourceOf(`inbox/scan-${scan}.png`)}`)).toBe(1);
+    expect([calls.get(`ocr ${scanAfter}`), calls.get(`ocr ${scanBefore}`)]).toEqual([1, undefined]);
+    expect(calls.get(`office ${await sourceOf('inbox/deck.docx')}`)).toBe(1);
+    for (const memo of [0, 1, 2, 3, 4]) {
+      const path = `inbox/memo-${memo}.md`;
+      if (path !== passed) expect(calls.get(`text ${await sourceOf(path)}`)).toBe(1);
+    }
+    expect(calls.get(`text ${memo5}`)).toBe(`inbox/memo-5.md` === passed ? undefined : 2);
+    expect([...calls.values()].every((n) => n <= 2)).toBe(true);
+    expect([...calls.entries()].filter(([, n]) => n > 1).map(([key]) => key)).toEqual(`inbox/memo-5.md` === passed ? [] : [`text ${memo5}`]);
   }, 180_000);
 
   it('finds files by their text, with the match marked, as the project chooses (names only, automatic, everything)', async () => {
