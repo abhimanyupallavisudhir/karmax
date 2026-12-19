@@ -26,7 +26,7 @@ import { ExecutionOutput } from './execution-output.js';
 import { TaskSecrets, handleRef, paymentCardDetails, recordSecretRefs, secretScope } from '../autonomy/task-secrets.js';
 import { AsyncInterval } from '../util/async-interval.js';
 import * as __asyncCollections from '../util/async-collections.js';
-import { GatewayMetrics, type MemorySource } from './metrics.js';
+import { consoleBuildOf, consoleBuildState, GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
 import { savedMediaBytes } from '../store/mp4-faststart.js';
 import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
@@ -1101,6 +1101,8 @@ const SOCKET_DECISION_TTL_MS = 5_000;
 const SOCKET_REACH_REFRESH_MS = 30_000;
 /** The console tab a request came from; that tab's own socket is not told of its writes. */
 const CONSOLE_CLIENT_HEADER = 'x-tavya-client';
+/** The console build a tab runs (web/app.js CONSOLE_BUILD): counted against the current one (#1623). */
+const CONSOLE_BUILD_HEADER = 'x-tavya-build';
 /** A browser's event socket can die without a close (sleep, network change,
  * NAT expiry). Each side checks the other this often: the gateway with protocol
  * pings, the console with an application `ping` it can see answered. */
@@ -1567,6 +1569,9 @@ export class Gateway {
     const auth = await this.socketAuth(req, url);
     if (!auth) { ws.close(4401, 'unauthorized'); return; }
     if (ws.readyState !== WebSocketClient.OPEN) return;
+    // A console tab says which build it runs as it connects: open tabs by build (#1623).
+    if (url.searchParams.has('build') && this.operationalMetrics)
+      lifetime.add(this.operationalMetrics.consoleTab(consoleBuildOf(url.searchParams.get('build'))));
     // A person's socket stands on their session and their access, anything
     // else on its token (and its ancestors and delegations). It decides again
     // when a change touches what it stands on, never for another principal's
@@ -2335,12 +2340,13 @@ export class Gateway {
     }
     const port = await findFreePortFrom(preferredPort);
     const bindHost = process.env.KARMAX_HOST?.trim() || '127.0.0.1';
-    this.operationalMetrics = new GatewayMetrics(this.deps.memory);
+    this.operationalMetrics = new GatewayMetrics(this.deps.memory, () => consoleBuild(this.deps.staticDir)?.id);
     // Every request's body must arrive within Node's 5 minutes, but the Git
     // gateway's: a push of several GB takes longer, and it times out a stalled
     // transfer itself. Headers still have to arrive within headersTimeout.
     const server = serverWithRequestDeadline((req, res) => {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
+      if (req.headers[CONSOLE_BUILD_HEADER] !== undefined) this.operationalMetrics!.consoleRequest(consoleBuildOf(req.headers[CONSOLE_BUILD_HEADER]));
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
       this.responses.set(req, res);
@@ -4028,7 +4034,7 @@ export class Gateway {
         try {
           receipt = await reportFromPerson(store, { by, kind, ...(task ? { task } : {}), ...(organizationId ? { organizationId } : {}),
             ...(message ? { message } : {}), ...(typeof b.where === 'string' ? { where: b.where } : {}),
-            ...(typeof b.note === 'string' ? { note: b.note } : {}) });
+            ...(typeof b.note === 'string' ? { note: b.note } : {}), ...this.reportingConsole(req) });
         } catch (error) {
           if (error instanceof ReportsOffError) return this.json(res, 409, { error: error.message, code: error.code });
           if (error instanceof EmptyReportError) return this.json(res, 400, { error: error.message });
@@ -10026,31 +10032,10 @@ export class Gateway {
         const conversation = await api.taskConversation(token, taskId, role);
         let message: string | undefined;
         let sourceEvent: Awaited<ReturnType<typeof store.eventBySeq>>;
-        let sourceRequest: { text: string; ts: number } | undefined;
         let userContext: string[] = [];
-        if (sourceKey.startsWith('input-request:')) {
-          const saved = (await store.eventsOfType(taskId, 'conversation.explanation'))
-            .find((event) => event.payload?.role === role && event.payload?.sourceKey === sourceKey && event.payload?.sourceRequest);
-          if (saved) {
-            const source = saved.payload.sourceRequest as { text?: unknown; ts?: unknown };
-            if (typeof source.text === 'string' && typeof source.ts === 'number') {
-              sourceRequest = { text: source.text, ts: source.ts };
-            }
-          } else {
-            const view = await api.getTaskView(token, taskId);
-            const followUp = view?.actions.find((action) => action.name === 'followUp');
-            const detail = view?.waitingFor?.detail?.trim();
-            if (!view || view.status !== 'waiting' || view.waitingFor?.kind !== 'human' || !detail
-              || !followUp || (followUp.roles?.length && !followUp.roles.includes(role))
-              || sourceKey !== `input-request:${view.updatedAt}` || body.inputRequest !== detail) {
-              return this.json(res, 409, { error: 'This input request has changed. Refresh the conversation and try again.' });
-            }
-            sourceRequest = { text: detail, ts: view.updatedAt };
-          }
-          message = sourceRequest?.text;
-          userContext = conversation.messages.filter((item) => item.role === 'user'
-            && (!Number(item.ts) || Number(item.ts) <= Number(sourceRequest?.ts))).map((item) => item.text);
-        } else if (sourceKey.startsWith('message:')) {
+        // A wait is the agent's own question (its message): explain that message.
+        // Explanations of waits (`input-request:…`) are no longer made or stored.
+        if (sourceKey.startsWith('message:')) {
           const id = sourceKey.slice('message:'.length);
           const index = conversation.messages.findIndex((item) => item.id === id && item.role === 'agent');
           if (index >= 0) {
@@ -10108,7 +10093,6 @@ export class Gateway {
           const event = { taskId, type: 'conversation.explanation', ts: Date.now(), payload: {
             role, sourceKey, text: explanation, provider, model: settings.model,
             ...(sourceEvent ? { sourceEvent } : {}),
-            ...(sourceRequest ? { sourceRequest } : {}),
           } };
           const seq = (await this.emitTaskEvent(event));
           return this.json(res, 200, { ...event, seq });
@@ -18074,6 +18058,13 @@ export class Gateway {
   /** Who may follow a report: its sender, the other agents of the task that
    *  sent it and whoever can read that task, and those who can read the
    *  project reports go to. */
+  /** The console build a report was sent from, and whether it was still the current one (#1623). */
+  private reportingConsole(req: http.IncomingMessage): { console?: { build: string; outdated: boolean } } {
+    const build = consoleBuildOf(req.headers[CONSOLE_BUILD_HEADER]);
+    const current = consoleBuild(this.deps.staticDir)?.id;
+    return build ? { console: { build, outdated: consoleBuildState(build, current) === 'outdated' } } : {};
+  }
+
   private async mayReadReport(token: string, caller: string, receipt: ReportReceipt): Promise<boolean> {
     if (caller === receipt.by) return true;
     const sender = /^task-agent:([^:]+):/.exec(receipt.by)?.[1];

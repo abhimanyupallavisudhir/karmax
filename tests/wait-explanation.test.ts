@@ -14,7 +14,10 @@ import { findFreePortFrom } from '../src/util/ports.js';
 import { EXPLANATIONS_ENABLED } from '../src/config/features.js';
 // Keep the real explanation client: with isolate:false, a module mock cannot
 // replace the client captured by a Gateway imported by an earlier test file.
-describe.skipIf(!EXPLANATIONS_ENABLED)('input request explanations over HTTP', () => {
+// A wait is the agent's own message (#1592): it is explained as that message,
+// and an explanation of the wait itself (`input-request:…`, with its text kept
+// as sourceRequest) is no longer made or stored (#1623).
+describe('explanations of a wait', () => {
   let home: string;
   let store: Store;
   let base: string;
@@ -23,8 +26,6 @@ describe.skipIf(!EXPLANATIONS_ENABLED)('input request explanations over HTTP', (
   let view: any;
   let close: () => Promise<void>;
   let modelServer: http.Server;
-  let tokens: TokenAuthority;
-  let projectId: string;
   const modelRequests: any[] = [];
   const sourceKey = 'input-request:1710000010000';
   const post = (body: object) => fetch(`${base}/api/tasks/${taskId}/explanations`, {
@@ -51,11 +52,10 @@ describe.skipIf(!EXPLANATIONS_ENABLED)('input request explanations over HTTP', (
     view = { status: 'waiting', updatedAt: 1710000010000,
       waitingFor: { kind: 'human', detail: 'Choose a deployment target.' },
       actions: [{ name: 'followUp', roles: ['do'], enabled: true }] };
-    tokens = new TokenAuthority();
-    projectId = project.id;
-    const gateway = (await Gateway.create({ store, bus: new KarmaxBus(), tokens,
+    const gateway = (await Gateway.create({ store, bus: new KarmaxBus(), tokens: new TokenAuthority(),
       contributions: new ContributionRegistry(), overlays: new Overlays(), client: {} as any,
-      api: { taskConversation: async () => ({ messages: [{ role: 'user', text: 'Publish my update', ts: 1 }] }),
+      api: { taskConversation: async () => ({ messages: [{ id: 'u1', role: 'user', text: 'Publish my update', ts: 1 },
+        { id: 'a1', role: 'agent', text: 'Choose a deployment target.', ts: 2 }] }),
         getTaskView: async () => view } as any,
       taskQueue: 'test', staticDir: home, worlds: new WorldRegistry(),
       agentInfo: { provider: 'mock', reason: 'test' },
@@ -75,52 +75,21 @@ describe.skipIf(!EXPLANATIONS_ENABLED)('input request explanations over HTTP', (
     fs.rmSync(home, { recursive: true, force: true });
   });
 
-  it('rejects stale text and the wrong conversation before calling the model', async () => {
+  it('refuses to explain a wait and stores nothing, whatever it is sent', async () => {
     for (const body of [
-      { role: 'do', sourceKey, inputRequest: 'Different question' },
-      { role: 'merge', sourceKey, inputRequest: view.waitingFor.detail },
-      { role: 'do', sourceKey: 'input-request:1', inputRequest: view.waitingFor.detail },
-    ]) expect((await post(body)).status).toBe(409);
+      { role: 'do', sourceKey, inputRequest: view.waitingFor.detail },
+      { role: 'do', sourceKey, inputRequest: view.waitingFor.detail, sourceRequest: { text: 'Injected', ts: 1 } },
+    ]) expect((await post(body)).status).toBe(404);
     expect(modelRequests).toHaveLength(0);
+    expect(await store.eventsOfType(taskId, 'conversation.explanation')).toEqual([]);
   });
 
-  it('lets only a settings manager point an explanation at another endpoint with the organization\'s key', async () => {
-    const received: string[] = [];
-    const other = http.createServer((req, res) => { received.push(String(req.headers.authorization)); res.end('{}'); });
-    await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve));
-    try {
-      const agent = (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal: 'user:reader', projectId,
-        ceiling: ['task:conversation:read', 'task:conversation:message'],
-        grantorCaps: ['task:conversation:read', 'task:conversation:message'] })).token;
-      const response = await fetch(`${base}/api/tasks/${taskId}/explanations`, {
-        method: 'POST', headers: { authorization: `Bearer ${agent}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ role: 'do', sourceKey, inputRequest: view.waitingFor.detail, settings: {
-          endpoint: `http://127.0.0.1:${(other.address() as { port: number }).port}/v1/chat/completions`,
-          model: 'any', prompt: 'Explain.' } }),
-      });
-      expect(response.status).toBe(403);
-      expect(received).toEqual([]);
-    } finally { await new Promise<void>((resolve) => other.close(() => resolve())); }
-  });
-
-  it('explains the authoritative prompt and persists its source through resolution', async () => {
-    const response = await post({ role: 'do', sourceKey, inputRequest: view.waitingFor.detail });
+  it.skipIf(!EXPLANATIONS_ENABLED)('explains the agent message that asks, without a sourceRequest', async () => {
+    const response = await post({ role: 'do', sourceKey: 'message:a1', sourceRequest: { text: 'Injected', ts: 1 } });
     expect(response.status).toBe(200);
     const event = await response.json() as any;
-    expect(event.payload).toMatchObject({ sourceKey, text: 'Pick where to publish.',
-      sourceRequest: { text: 'Choose a deployment target.', ts: view.updatedAt } });
-    expect(modelRequests).toHaveLength(1);
-    expect(modelRequests[0].url).toBe('/v1/chat/completions');
+    expect(event.payload).toMatchObject({ sourceKey: 'message:a1', text: 'Pick where to publish.' });
+    expect(event.payload).not.toHaveProperty('sourceRequest');
     expect(modelRequests[0].body.messages[1].content).toContain('Choose a deployment target.');
-    expect(modelRequests[0].body.messages[1].content).toContain('Publish my update');
-    view = { status: 'active', updatedAt: 1710000020000, actions: [] };
-    const reloaded = await fetch(`${base}/api/tasks/${taskId}/explanations`, {
-      headers: { authorization: `Bearer ${token}` },
-    });
-    expect((await reloaded.json() as any[])[0].payload.sourceRequest).toEqual(event.payload.sourceRequest);
-    // The model picker can also explain a historical prompt again.
-    expect((await post({ role: 'do', sourceKey })).status).toBe(200);
-    expect(modelRequests).toHaveLength(2);
-    expect((await post({ role: 'do', sourceKey: 'input-request:1710000020000', inputRequest: 'Gone' })).status).toBe(409);
   });
 });

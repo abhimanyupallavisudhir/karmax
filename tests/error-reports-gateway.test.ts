@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import WebSocket from 'ws';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -7,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { KarmaxBus } from '../src/contrib/bus.js';
 import { ContributionRegistry } from '../src/contrib/registry.js';
 import { Gateway, routeCapability } from '../src/gateway/server.js';
+import { consoleBuild } from '../src/gateway/static-assets.js';
 import { clientWentAway } from '../src/gateway/error-status.js';
 import { AuthorizationService, ORGANIZATION_GRANT_CEILING, projectScope } from '../src/platform/authorization.js';
 import { PLATFORM_API_CATALOG } from '../src/platform/catalog.js';
@@ -123,6 +125,48 @@ describe('error reports through the gateway', () => {
     // A person may file 20 an hour (the report above that was refused as off counted too).
     for (let i = 0; i < 16; i++) expect((await call(tokenFor.tenantOwner!, 'POST', '/api/error-reports', { message: 'HTTP 502' })).status).toBe(200);
     expect((await call(tokenFor.tenantOwner!, 'POST', '/api/error-reports', { message: 'HTTP 502' })).status).toBe(429);
+    expect((await call(tokenFor.operator!, 'PUT', '/api/settings/error-reports', { projectId: null })).status).toBe(200);
+  });
+
+  // #1623: a report and its sender's tab are judged against the console this server serves.
+  it('stamps a report with the console build it was sent from, counts outdated tabs, and says nothing for other clients', async () => {
+    fs.writeFileSync(path.join(home, 'app.js'), "const CONSOLE_BUILD = '__CONSOLE_BUILD__';\n");
+    fs.writeFileSync(path.join(home, 'styles.css'), ':root { --tavya-build: "__CONSOLE_BUILD__"; }\n');
+    const current = consoleBuild(home)!.id;
+    const old = '0123456789abcdef';
+    expect(current).toMatch(/^[0-9a-f]{16}$/);
+    expect(current).not.toBe(old);
+    expect((await call(tokenFor.operator!, 'PUT', '/api/settings/error-reports', { projectId: ops.id })).status).toBe(200);
+    const send = (message: string, build?: string) => fetch(`${base}/api/error-reports`, { method: 'POST',
+      headers: { authorization: `Bearer ${tokenFor.operator}`, 'content-type': 'application/json', ...(build ? { 'x-tavya-build': build } : {}) },
+      body: JSON.stringify({ message }) });
+    const sent: Array<[string, string | undefined]> = [['From an old tab', old], ['From a current tab', current], ['From the CLI', undefined], ['Forged build', 'x"}']];
+    for (const [message, build] of sent)
+      expect((await send(message, build)).status).toBe(200);
+    const detail = async (message: string) => (await store.listProjectEvents(ops.id))
+      .find((event) => event.type === ERROR_EVENT_TYPE && event.payload.message === message)?.payload.detail;
+    expect(await detail('From an old tab')).toMatchObject({ console: { build: old, outdated: true } });
+    expect(await detail('From a current tab')).toMatchObject({ console: { build: current, outdated: false } });
+    expect(await detail('From the CLI')).not.toHaveProperty('console');
+    expect(await detail('Forged build')).not.toHaveProperty('console');
+    // Open tabs by build, from their event socket; requests by the header.
+    const sockets = await Promise.all([old, current].map((build) => new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`${base.replace(/^http/, 'ws')}/ws?build=${build}`, { headers: { authorization: `Bearer ${tokenFor.operator}` } });
+      ws.once('message', () => resolve(ws));
+      ws.once('error', reject);
+    })));
+    const metrics = async () => (await call(tokenFor.operator!, 'GET', '/api/metrics')).text();
+    let text = await metrics();
+    expect(text).toContain('karmax_console_tabs{build="outdated"} 1\n');
+    expect(text).toContain('karmax_console_tabs{build="current"} 1\n');
+    expect(text).toMatch(/^karmax_console_requests_total\{build="outdated"\} 1$/m);
+    expect(text).toMatch(/^karmax_console_requests_total\{build="current"\} 1$/m);
+    expect(text).toMatch(/^karmax_console_requests_total\{build="unknown"\} 1$/m);
+    for (const ws of sockets) ws.close();
+    await expect.poll(async () => (text = await metrics()).includes('karmax_console_tabs{build="outdated"} 0\n')).toBe(true);
+    expect(text).toContain('karmax_console_tabs{build="current"} 0\n');
+    fs.rmSync(path.join(home, 'app.js'));
+    fs.rmSync(path.join(home, 'styles.css'));
     expect((await call(tokenFor.operator!, 'PUT', '/api/settings/error-reports', { projectId: null })).status).toBe(200);
   });
 
