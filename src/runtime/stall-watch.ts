@@ -45,15 +45,9 @@ export function stallThresholdMs(env: NodeJS.ProcessEnv = process.env): number {
   return Number.isFinite(ms) && ms >= 0 ? ms : 1_000;
 }
 
-// CommonJS, evaluated in the worker (no loader there for TypeScript).
-const WATCHER = String.raw`
-const { parentPort, workerData } = require('node:worker_threads');
-const { Session } = require('node:inspector');
-const beat = new Float64Array(workerData.beat);
-const threshold = workerData.thresholdMs;
-let session, since = 0, busy = false, started;
-const post = (method, params) => new Promise((resolve, reject) =>
-  session.post(method, params || {}, (error, result) => error ? reject(error) : resolve(result)));
+/** The watcher's summary of a CPU profile (exported for tests): JavaScript,
+ * evaluated in the worker. */
+export const SUMMARIZE = String.raw`
 function summarize(profile) {
   const nodes = new Map(profile.nodes.map((node) => [node.id, node]));
   const parent = new Map();
@@ -65,14 +59,20 @@ function summarize(profile) {
     return (frame.functionName || (url ? '(anonymous)' : '')) + (url ? ' (' + url + ':' + (frame.lineNumber + 1) + ')' : '');
   };
   const own = new Map();
-  let samples = 0, heaviest, most = 0;
+  // V8's pseudo-frames ((garbage collector), (program)) have no caller: the
+  // culprit is the most sampled stack of code, with them only if nothing else ran.
+  const pseudo = (frame) => !frame.url && /^\(.*\)$/.test(frame.functionName || '');
+  let samples = 0, heaviest, most = 0, fallback, mostPseudo = 0;
   for (const [id, count] of counts) {
-    const frame = name(nodes.get(id).callFrame) || '(unknown)';
+    const callFrame = nodes.get(id).callFrame;
+    const frame = name(callFrame) || '(unknown)';
     if (frame === '(idle)') continue;
     samples += count;
     own.set(frame, (own.get(frame) || 0) + count);
-    if (count > most) { most = count; heaviest = id; }
+    if (pseudo(callFrame)) { if (count > mostPseudo) { mostPseudo = count; fallback = id; } }
+    else if (count > most) { most = count; heaviest = id; }
   }
+  heaviest ??= fallback;
   const stack = [];
   for (let id = heaviest; id !== undefined && stack.length < 12; id = parent.get(id)) {
     const frame = name(nodes.get(id).callFrame);
@@ -81,6 +81,18 @@ function summarize(profile) {
   const top = [...own].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([frame, count]) => ({ frame, share: samples ? count / samples : 0 }));
   return { samples, top, stack };
 }
+`;
+
+// CommonJS, evaluated in the worker (no loader there for TypeScript).
+const WATCHER = String.raw`
+const { parentPort, workerData } = require('node:worker_threads');
+const { Session } = require('node:inspector');
+const beat = new Float64Array(workerData.beat);
+const threshold = workerData.thresholdMs;
+let session, since = 0, busy = false, started;
+const post = (method, params) => new Promise((resolve, reject) =>
+  session.post(method, params || {}, (error, result) => error ? reject(error) : resolve(result)));
+${SUMMARIZE}
 async function check() {
   const age = Date.now() - beat[0];
   if (!session) {
