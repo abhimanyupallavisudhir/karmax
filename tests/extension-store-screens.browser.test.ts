@@ -180,8 +180,8 @@ it('shoots the store screenshots', async () => {
   await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.map((b: any) => b.online), { timeout: 15_000 }).toEqual([true]);
   await popup.close();
 
-  // Sites are open by default; the pictures show a person who chose “Ask me first”, so a new site asks.
-  await api('PATCH', '/api/user/browser', { otherSites: 'ask' });
+  // Sites open freely under Balanced; the pictures show a person whose Autonomy asks before opening one.
+  await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask' } });
   const userId = ((await (await fetch(`${url}/api/session`, { headers: { cookie } })).json()) as { user: { id: string } }).user.id;
   const repo = await h.makeRepo(newId('office'));
   const project = await h.store.createProject('Office', { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });

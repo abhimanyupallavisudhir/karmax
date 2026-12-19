@@ -55,7 +55,7 @@ describe('presets and tables', () => {
   it('the next preset and its one-line preview; Delegated is skipped without an Authorizer', () => {
     expect(nextPreset('balanced', true)).toBe('delegated');
     expect(nextPreset('balanced', false)).toBe('full');
-    expect(presetPreview(settingsOf('balanced'), 'delegated')).toBe('Sensitive places, Security, Lending access: your Authorizer decides');
+    expect(presetPreview(settingsOf('balanced'), 'delegated')).toBe('Sensitive places, Security, Lending access: Authorizer');
     expect(nextPreset('full', true)).toBeUndefined();
   });
 

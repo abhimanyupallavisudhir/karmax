@@ -198,8 +198,8 @@ export function nextPreset(preset: Preset, authorizerChosen: boolean): Preset | 
   return undefined;
 }
 
-const CELL_PHRASE: Record<Cell, string> = { do: 'no check', authorizer: 'your Authorizer decides', ask: 'you decide' };
-/** One line saying which rows change between two tables, grouped by their new cell ("Sensitive places, Security, Lending access: your Authorizer decides"). */
+const CELL_PHRASE: Record<Cell, string> = { do: 'Do', authorizer: 'Authorizer', ask: 'Ask me' };
+/** One line saying which rows change between two tables, grouped by their new cell ("Sensitive places, Security, Lending access: Authorizer"). */
 export function tableDiff(from: Table, to: Table): string {
   const groups = new Map<Cell, Row[]>();
   for (const row of ROWS) if (from[row] !== to[row]) groups.set(to[row], [...(groups.get(to[row]) ?? []), row]);
@@ -279,7 +279,7 @@ export function applyShortcut(settings: AutonomySettings, card: CardSubject, sho
   }
   if (shortcut === 'kind') {
     const looser = looserCell(card.row, tableOf(settings)[card.row], authorizerChosen);
-    if (!looser) throw new AutonomyValidationError(`${ROW_LABELS[card.row]} already needs no check`);
+    if (!looser) throw new AutonomyValidationError(`${ROW_LABELS[card.row]} is already Do`);
     next.cells = { ...next.cells, [card.row]: looser };
     if (PRESETS[next.preset][card.row] === looser) delete next.cells[card.row];
     return next;

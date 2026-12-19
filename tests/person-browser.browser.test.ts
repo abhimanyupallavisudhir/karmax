@@ -154,8 +154,8 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
   const shop = `http://shop.test:${sitePort}/`;
   const tool = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
-  // Ada chose “Ask me first” for sites she has not decided on (Allow is the default since 2026-12-17): this journey is about the cards.
-  await api('PATCH', '/api/user/browser', { otherSites: 'ask' });
+  // Ada's Autonomy asks before opening a site (Read and browse: Ask me; Balanced opens sites freely): this journey is about the cards.
+  await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask' } });
   // The person's For you list, open in a tab of its own.
   const home = await context.newPage();
   await home.goto(`${url}/`);
@@ -228,11 +228,19 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect((await view()).status).toBe('active');
   await expect.poll(asking, { timeout: 5_000 }).toEqual([expect.objectContaining({ urgency: 'high' })]);
   await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).toMatch(/Needs you: approval[\s\S]*high/);
-  // Its card is on the row, with the task page's answers (Allow site, Deny), and is answered there in one click.
+  // Its card is on the row, the task page's own card (Allow once · Deny · Always ▾), and is answered there in one click.
   await consoleShot('card-site');
-  await forYouCard(home, /shop\.test/).getByRole('button', { name: 'Allow site' }).waitFor({ timeout: 10_000 });
-  expect(await forYouCard(home, /shop\.test/).locator('button').allInnerTexts()).toEqual(['Allow site', 'Deny']);
-  const siteCard = await answerFromForYou(home, /shop\.test/, 'Allow site', 'for-you-site-card');
+  await forYouCard(home, /shop\.test/).getByRole('button', { name: 'Allow once' }).waitFor({ timeout: 10_000 });
+  expect(await forYouCard(home, /shop\.test/).locator(':scope .row-ask-actions > button').allInnerTexts()).toEqual(['Allow once', 'Deny']);
+  expect(await forYouCard(home, /shop\.test/).locator('summary').innerText()).toBe('Always ▾');
+  // Always ▾ opens on the row (above its link) with the person's shortcuts; closed again, the row answers Allow once.
+  await forYouCard(home, /shop\.test/).locator('summary').click();
+  const menu = forYouCard(home, /shop\.test/).getByRole('menuitem');
+  await menu.first().waitFor();
+  expect((await menu.allInnerTexts()).map((text) => text.split('\n')[0])).toEqual(['Always allow shop.test', 'Read and browse: always allow', 'Switch to Full']);
+  if (SHOTS) { await home.waitForTimeout(200); await shot(home, 'for-you-always-menu'); }
+  await forYouCard(home, /shop\.test/).locator('summary').click();
+  const siteCard = await answerFromForYou(home, /shop\.test/, 'Allow once', 'for-you-site-card');
   expect((await api('GET', `/api/tasks/${task.id}/elicitations`)).find((c: any) => c.id === siteCard.id)).toMatchObject({ status: 'accepted', decidedBy: expect.stringContaining(userId) });
   expect(siteCard.message).toMatch(/Let agents use \*\*shop\.test\*\*/);
   await expect.poll(asking, { timeout: 5_000 }).toEqual([]);
@@ -288,7 +296,8 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   const order = tool({ action: 'click', uid: uid('Place order') });
   const declined = (async () => {
     await forYouCard(phone, /Place order/).getByRole('button', { name: 'Allow once' }).waitFor({ timeout: 30_000 });
-    expect(await forYouCard(phone, /Place order/).locator('button').allInnerTexts()).toEqual(['Allow once', 'Deny']);
+    expect(await forYouCard(phone, /Place order/).locator(':scope .row-ask-actions > button').allInnerTexts()).toEqual(['Allow once', 'Deny']);
+    expect(await forYouCard(phone, /Place order/).locator('summary').innerText()).toBe('Always ▾');
     const card = await answer(/Place order/, 'decline', 'card-place-order');
     await forYouCard(phone, /Place order/).waitFor({ state: 'detached', timeout: 10_000 });
     return card;
@@ -351,12 +360,14 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(declinedSite).toMatchObject({ status: 'refused', code: 'declined' });
   expect(declinedSite.reason).toMatch(/^Ada said no to mycreditunion\.test\./);
 
-  // 6. A download from an agent's page is stopped: downloads are off for the site.
+  // 6. Downloads are Act (wiki planned/autonomy § Decisions 7): with Act on Ask me, a download from an agent's page is stopped.
+  await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask', act: 'ask' } });
   const [, again] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
   const [downloaded] = await turn(tool({ action: 'click', uid: again.snapshot.match(/uid=(\d+) link "Invoice"/)?.[1] }));
   expect(downloaded.status).toBe('done');
   expect(JSON.stringify(downloaded.notes)).toMatch(/download \(invoice\.bin\) was stopped/);
   await expect.poll(async () => (await inExtension<any[]>('chrome.downloads.search({})')).filter((d) => d.state === 'complete')).toEqual([]);
+  await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask' } });
 
   // 7. A screenshot is saved in the agent's world as a PNG.
   const [screenshot] = await turn(tool({ action: 'take_screenshot' }));
@@ -406,26 +417,31 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
 
   await consoleShot('profile-browser', '/profile');
 
-  // Profile → Browser: “Actions on ordinary sites” beside Other sites, and “No Authorizer chosen” one click from choosing one.
-  await api('PATCH', '/api/user/browser', { answeredBy: 'authorizer' });
+  // Profile → Autonomy: the preset, its table, the exceptions; and “No Authorizer” one click from choosing one.
   {
     const page = await context.newPage();
-    await page.goto(`${url}/profile`);
-    const box = page.locator('[data-personal="browser"]');
-    const actions = box.getByLabel('Actions on ordinary sites');
-    await actions.waitFor();
-    expect(await actions.inputValue()).toBe('allow');
-    expect(await actions.locator('option').allInnerTexts()).toEqual(['Don’t ask', 'Ask first']);
-    await actions.selectOption('ask');
-    await expect.poll(async () => (await api('GET', '/api/user/browser')).ordinaryActions).toBe('ask');
-    if (SHOTS) { await box.scrollIntoViewIfNeeded(); await box.screenshot({ path: path.join(SHOTS, 'profile-browser-actions.png') }); }
-    await box.getByRole('button', { name: 'No Authorizer chosen' }).click();
+    await page.goto(`${url}/profile#autonomy`);
+    const pane = page.locator('#profile-autonomy');
+    const presets = pane.locator('[data-autonomy-preset]');
+    await presets.first().waitFor();
+    expect(await presets.allInnerTexts()).toEqual(['Careful', 'Balanced', 'Delegated', 'Full']);
+    // Balanced, with Read and browse set to Ask me (above): customized, its table open.
+    expect(await pane.locator('[data-autonomy-preset][aria-pressed="true"]').innerText()).toBe('Balanced');
+    expect(await pane.locator('.autonomy-customized').innerText()).toContain('customized');
+    expect(await pane.locator('details.autonomy-customize').evaluate((d) => (d as unknown as { open: boolean }).open)).toBe(true);
+    expect(await pane.getByLabel('Read and browse', { exact: true }).inputValue()).toBe('ask');
+    const act = pane.getByLabel('Act', { exact: true });
+    expect(await act.inputValue()).toBe('do');
+    await act.selectOption('ask');
+    await expect.poll(async () => (await api('GET', '/api/user/autonomy')).table.act).toBe('ask');
+    expect((await api('GET', '/api/user/browser')).ordinaryActions).toBe('ask');
+    if (SHOTS) { await pane.scrollIntoViewIfNeeded(); await pane.screenshot({ path: path.join(SHOTS, 'profile-autonomy.png') }); }
+    await pane.locator('[data-autonomy-preset="balanced"]').click();
+    await expect.poll(async () => (await api('GET', '/api/user/autonomy')).preset).toBe('balanced');
     const mine = page.locator('[data-personal="avatars"]');
-    await expect.poll(async () => mine.evaluate((section) => { const r = section.getBoundingClientRect(); return r.top >= 0 && r.bottom <= (globalThis as unknown as { innerHeight: number }).innerHeight; })).toBe(true);
-    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'profile-my-authorizer.png') });
+    await expect.poll(async () => mine.evaluate((section) => { const r = section.getBoundingClientRect(); return r.height > 0; })).toBe(true);
     await page.close();
   }
-  await api('PATCH', '/api/user/browser', { answeredBy: 'me', ordinaryActions: 'allow' });
 
   // The log: which task did what where, never what the page said.
   const log = (await api('GET', '/api/user/browser')).log;

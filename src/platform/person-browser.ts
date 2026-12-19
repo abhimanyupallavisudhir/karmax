@@ -184,7 +184,22 @@ export interface SitePlace { blank?: true; row: Row; site: string; place?: Place
 export class PersonBrowser {
   constructor(private deps: PersonBrowserDeps) {
     // A table that changes reaches every browser of its person at once (a stricter one asks until acknowledged).
-    deps.autonomy.deps.tables.onChange((scope) => { if (scope.kind === 'user') void this.pushPolicies(scope.id); });
+    deps.autonomy.deps.tables.onChange(async (scope, before, after) => {
+      if (scope.kind !== 'user') return;
+      // A site the person now asks about or blocks: what a task was allowed there once is taken back too.
+      const strict = (settings: AutonomySettings | undefined) => new Map((settings?.exceptions ?? [])
+        .filter((e) => e.place.kind === 'site' && (e.cell === 'ask' || e.cell === 'block') && (e.rows === '*' || e.rows.includes('read')) && !e.kinds?.length)
+        .map((e) => [e.place.key, e.cell]));
+      const was = strict(before);
+      for (const [site, cell] of strict(after)) if (was.get(site) !== cell) await this.revokeSiteGrants(scope.id, site);
+      void this.pushPolicies(scope.id);
+    });
+  }
+
+  /** Forget every task's Allow once for a site of this person's (they now ask about it, or block it). */
+  private async revokeSiteGrants(owner: string, site: string): Promise<void> {
+    const prefix = `person-browser:site-ok:${owner}:`;
+    for (const { key } of await this.deps.store.kvEntries(prefix).catch(() => [])) if (key.endsWith(`:${site}`)) await this.deps.store.kvDelete(key);
   }
 
   private get tables() { return this.deps.autonomy.deps.tables; }
@@ -257,7 +272,11 @@ export class PersonBrowser {
         if (rule.access === 'ask') return;
         const mapped = legacySettings(userId, { sites: { [site]: merged as never } }, { table: tableOf(settings) }).settings.exceptions;
         for (const exception of mapped) settings.exceptions.push({ ...exception, id: `site_${Math.random().toString(36).slice(2, 10)}`, by, via: 'extension' });
-      }, { by, mayLoosen: !narrowOnly });
+      }, { by, mayLoosen: !narrowOnly }).then(async (settings) => {
+        // “Ask” for a site: what a task was allowed there once is taken back (blocked: the exception says it).
+        if (rule.access === 'ask') await this.revokeSiteGrants(userId, site);
+        return settings;
+      });
     } catch (error) {
       if (error instanceof ValidationError && narrowOnly) throw new ValidationError('Only the person can allow a site, or let it do more');
       throw error;

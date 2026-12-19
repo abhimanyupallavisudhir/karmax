@@ -76,7 +76,7 @@ describe('the person’s table: they loosen; an agent acting for them only tight
     expect(history.slice(0, 3).map((c: any) => [c.by, c.via, c.what])).toEqual([
       [`task-agent:${task.id}:do`, 'api', 'Preset: Balanced → Careful'],
       [`task-agent:${task.id}:do`, 'api', 'Exception: casino.example · Everything · Blocked'],
-      [`task-agent:${task.id}:do`, 'api', 'Read and browse: you decide'],
+      [`task-agent:${task.id}:do`, 'api', 'Read and browse: Ask me'],
     ]);
     // Undo: the agent cannot undo its own tightening (that loosens) …
     const latest = history[0].version;

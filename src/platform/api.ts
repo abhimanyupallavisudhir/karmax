@@ -5795,7 +5795,7 @@ export class KarmaxApi {
    * show — else whom it waits on, and its Ignore if they may use it.
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'afterActions'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -5859,7 +5859,12 @@ export class KarmaxApi {
             ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }])).map((holder) => holder.slice('user:'.length)) }, r) : decision.whoCanGrantText;
         // Its one-click answers (a browser card's Allow and Deny), through its own route, for its item and For you rows.
         const answers = may ? elicitationAnswers(r) : undefined;
-        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
+        // Its “Always ▾” (wiki features/autonomy § Cards): the card's own person only, never on an Authorizer's card.
+        const shortcuts = may && r.autonomy?.shortcuts.length && r.policy !== 'avatar' && 'userId' in deciders && deciders.userId === userId
+          ? r.autonomy.shortcuts.map((s) => ({ ...s, route: { method: 'POST' as const, path: '/api/autonomy/shortcut', body: { card: r.id, task: r.taskId, kind: s.kind } } }))
+          : undefined;
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(shortcuts ? { shortcuts } : {}),
+          ...(r.autonomy?.noAuthorizer ? { noAuthorizer: true } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}),
           ...(answers ? { actions: answers } : {}) };
       }
