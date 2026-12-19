@@ -44,6 +44,8 @@ const PING_MS = 20_000;
 /** The task id of a policy barrier's command (an older extension answers it after storing the policy before it). */
 export const BARRIER_TASK = 'tavya-policy-barrier';
 const HELLO_MS = 10_000;
+/** What every command still waiting gets when its browser disconnects (never the browser's own answer). */
+const DISCONNECTED: BrowserResult = Object.freeze({ ok: false, error: 'The browser disconnected', code: 'offline' });
 
 export class BrowserHub {
   private connections = new Map<string, Set<BrowserConnection>>();
@@ -98,7 +100,7 @@ export class BrowserHub {
       clearTimeout(hello);
       this.connections.get(grant.userId)?.delete(connection);
       if (!this.connections.get(grant.userId)?.size) this.connections.delete(grant.userId);
-      for (const [, waiting] of connection.pending) { clearTimeout(waiting.timer); waiting.resolve({ ok: false, error: 'The browser disconnected', code: 'offline' }); }
+      for (const [, waiting] of connection.pending) { clearTimeout(waiting.timer); waiting.resolve(DISCONNECTED); }
       connection.pending.clear();
     });
   }
@@ -134,9 +136,21 @@ export class BrowserHub {
     const version = ++connection.policy.version;
     connection.policy.json = json;
     this.send(connection, { type, ...extra, policy: { ...policy, policyVersion: version } });
-    if (!connection.decides) void this.commandOn(connection, { taskId: BARRIER_TASK, name: 'list_pages', args: {}, task: { id: BARRIER_TASK } }, PING_MS)
-      .then((result) => { if (result.ok || result.code !== 'offline') this.acknowledged(connection, version); });
+    if (!connection.decides) this.barrier(connection, version);
     return version;
+  }
+
+  /**
+   * An older extension's acknowledgement: its own answer (`result`) to a command sent behind the
+   * policy. Silence is none: a barrier no answer reaches in time is forgotten, a disconnect settles
+   * nothing, and until a later one is answered that browser's actions ask.
+   */
+  private barrier(connection: BrowserConnection, version: number) {
+    if (connection.ws.readyState !== 1) return;
+    const id = crypto.randomUUID();
+    const timer = setTimeout(() => connection.pending.delete(id), PING_MS);
+    connection.pending.set(id, { timer, resolve: (result) => { if (result !== DISCONNECTED) this.acknowledged(connection, version); } });
+    this.send(connection, { type: 'command', id, name: 'list_pages', args: {}, task: { id: BARRIER_TASK } });
   }
 
   private acknowledged(connection: BrowserConnection, version: number) {
