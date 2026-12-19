@@ -410,11 +410,12 @@ export class Credentials {
    */
   async migrate(identify: (server: string, credential: StoredCredential, keep: (renewed: StoredCredential) => Promise<void>)
     => Promise<{ user: AccountUser; credential: StoredCredential } | null | undefined>,
-  revoke: (server: string, credential: StoredCredential) => Promise<void> = async () => undefined): Promise<{ moved: string[]; left: LeftSignIn[] }> {
+  revoke: (server: string, credential: StoredCredential) => Promise<void> = async () => undefined): Promise<{ moved: string[]; left: LeftSignIn[]; plaintext: string[] }> {
     const pending = this.readLegacy();
     const moved: string[] = [];
     const left: LeftSignIn[] = [];
-    if (!pending || !Object.values(pending.hosts).some((entry) => entry.credential || entry.keychain)) return { moved, left };
+    const plaintext: string[] = [];
+    if (!pending || !Object.values(pending.hosts).some((entry) => entry.credential || entry.keychain)) return { moved, left, plaintext };
     for (const server of Object.keys(pending.hosts)) {
       // An older CLI renews under the server's lock, and so does every process moving it in: whoever is second
       // reads `hosts.json` again and finds nothing left to move (never a token another process already moved and renewed).
@@ -427,6 +428,7 @@ export class Credentials {
           const value = this.keychain.getLegacy(server);
           if (value) try { credential = JSON.parse(value) as StoredCredential; } catch { /* unreadable: the file's, if any */ }
         }
+        const fromKeychain = Boolean(credential);
         credential ??= entry.credential;
         if (!credential) {
           // In a keychain this session cannot read (SSH, no session bus, a locked keyring): its sign-in may well
@@ -440,7 +442,10 @@ export class Credentials {
         if (!user) {
           // Asking who it is may renew it (an expired access token): the renewed one is kept at once, in its old place,
           // so a failure after the renewal never leaves only the spent token behind (the server revokes a reused one).
-          const keep = (renewed: StoredCredential) => this.keepLegacy(server, renewed).then(() => { credential = renewed; });
+          const keep = (renewed: StoredCredential) => this.keepLegacy(server, renewed, fromKeychain).then((where) => {
+            credential = renewed;
+            if (where === 'file' && fromKeychain) plaintext.push(server);
+          });
           const known = await identify(server, credential, keep).catch(() => undefined);
           // The server ended it: nothing to move.
           if (known === null) { await this.dropLegacy(server); return; }
@@ -458,23 +463,31 @@ export class Credentials {
       }, { fresh: true });
     }
     if (pending.default && this.read().servers[pending.default] && moved.includes(pending.default)) await this.setDefault(pending.default);
-    return { moved, left };
+    // Only those still waiting are worth a word: one moved in since is in the keychain or accounts.json now.
+    return { moved, left, plaintext: plaintext.filter((server) => !moved.includes(server)) };
   }
 
-  /** A sign-in of an older CLI renewed while moving it in: written back where it was (the file), replacing the spent one. */
-  private async keepLegacy(server: string, credential: StoredCredential): Promise<void> {
-    await holding(path.join(this.dir, 'hosts.lock'), () => {
+  /**
+   * A sign-in of an older CLI renewed while moving it in, kept where it came from before anything else is tried:
+   * its keychain item is replaced in place; only if the keychain refuses is it written into hosts.json (0600), and
+   * the keychain's item, the spent token now, is removed only once that write is done. Where it went, if anywhere.
+   */
+  private async keepLegacy(server: string, credential: StoredCredential, fromKeychain: boolean): Promise<'keychain' | 'file' | undefined> {
+    if (fromKeychain && this.keychain.setLegacy(server, JSON.stringify(credential))) return 'keychain';
+    const written = await holding(path.join(this.dir, 'hosts.lock'), () => {
       let legacy: LegacyHosts;
-      try { legacy = JSON.parse(fs.readFileSync(this.legacyFile, 'utf8')) as LegacyHosts; } catch { return; }
+      try { legacy = JSON.parse(fs.readFileSync(this.legacyFile, 'utf8')) as LegacyHosts; } catch { return false; }
       const entry = legacy.hosts?.[server];
-      if (!entry) return;
+      if (!entry) return false;
       legacy.hosts[server] = { ...(entry.user ? { user: entry.user } : {}), keychain: false, credential };
       const temporary = `${this.legacyFile}.${process.pid}.tmp`;
       fs.writeFileSync(temporary, `${JSON.stringify(legacy, null, 2)}\n`, { mode: 0o600 });
       fs.renameSync(temporary, this.legacyFile);
+      return true;
     });
-    // The keychain's copy is the spent token now.
-    this.keychain.removeLegacy(server);
+    if (!written) return undefined;
+    if (fromKeychain) this.keychain.removeLegacy(server);
+    return 'file';
   }
 
   private readLegacy(): LegacyHosts | undefined {
@@ -514,9 +527,11 @@ interface Keychain {
   set(server: string, id: string, value: string): boolean;
   remove(server: string, id: string): void;
   getLegacy(server: string): string | undefined;
+  setLegacy(server: string, value: string): boolean;
   removeLegacy(server: string): void;
 }
-const NO_KEYCHAIN: Keychain = { get: () => undefined, set: () => false, remove: () => undefined, getLegacy: () => undefined, removeLegacy: () => undefined };
+const NO_KEYCHAIN: Keychain = { get: () => undefined, set: () => false, remove: () => undefined, getLegacy: () => undefined, setLegacy: () => false,
+  removeLegacy: () => undefined };
 
 const keychain = {
   available(): 'security' | 'secret-tool' | undefined {
@@ -552,6 +567,16 @@ const keychain = {
     const run = tool === 'security' ? spawnSync('security', ['find-generic-password', '-s', LEGACY_SERVICE, '-a', server, '-w'], { encoding: 'utf8' })
       : tool === 'secret-tool' ? spawnSync('secret-tool', ['lookup', 'service', LEGACY_SERVICE, 'server', server], { encoding: 'utf8' }) : undefined;
     return run?.status === 0 && run.stdout.trim() ? run.stdout.trim() : undefined;
+  },
+  /** Replace the older CLI's item in place (a token renewed while moving it in). */
+  setLegacy(server: string, value: string): boolean {
+    const tool = this.available();
+    if (tool === 'security')
+      return spawnSync('security', ['add-generic-password', '-U', '-s', LEGACY_SERVICE, '-a', server, '-w', value], { stdio: 'ignore' }).status === 0;
+    if (tool === 'secret-tool')
+      return spawnSync('secret-tool', ['store', '--label', `tavya (${server})`, 'service', LEGACY_SERVICE, 'server', server],
+        { input: value, stdio: ['pipe', 'ignore', 'ignore'] }).status === 0;
+    return false;
   },
   removeLegacy(server: string): void {
     const tool = this.available();

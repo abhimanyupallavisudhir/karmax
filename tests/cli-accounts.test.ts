@@ -280,6 +280,42 @@ describe('the account a task, URL or organization needs (auto-pick never raises 
     expect(stored(shadow).routes?.[nisada.organization.id]).toBeUndefined();
   }, 30_000);
 
+  it('an organization chosen before for an account whose sign-in ended: an error naming it, nothing done as another, the choice kept', async () => {
+    // Ada can see and write in Nisada's organization; it was chosen for Nisada, whose sign-in has since ended.
+    await f.g.authorization.grant('system:test', { principalId: `user:${f.user.id}`, scopeKey: organizationScope(nisada.organization.id), profileId: 'developer' });
+    await f.g.store.setOrganizationPlan(nisada.organization.id, 'team');
+    await f.g.store.setOrganizationMembership(nisada.organization.id, f.user.id, 'member');
+    try {
+      const shared = await f.g.store.createTask({ projectId: lab.id, title: 'Routed', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: '' } as any });
+      await f.g.store.numberTask(shared.id);
+      const num = (await f.g.store.getTask(shared.id))!.num;
+      const shadow = fresh();
+      const file = JSON.parse(fs.readFileSync(path.join(config, 'accounts.json'), 'utf8'));
+      const entry = file.servers[f.g.url];
+      entry.active = f.user.id;
+      entry.routes = { [nisada.organization.id]: { account: nisada.user.id, slug: 'nisada' } };
+      entry.accounts[nisada.user.id].signedOut = { at: Date.now(), reason: 'This sign-in was revoked or signed out elsewhere' };
+      delete entry.accounts[nisada.user.id].credential;
+      fs.writeFileSync(path.join(shadow, 'accounts.json'), JSON.stringify(file), { mode: 0o600 });
+      const routes = JSON.stringify(stored(shadow).routes);
+      // By the organization's name, and by the project's alone (the organization learnt from the task).
+      for (const ref of [`nisada/lab#${num}`, `lab#${num}`]) {
+        const write = await tavya(shadow, ['task', 'status', 'add', ref, 'As Ada by mistake']);
+        expect(write.code, write.stderr).toBe(3);
+        expect(write.stderr).toContain(`goes to ${NISADA} (chosen before for its organization), whose sign-in to ${f.g.url} ended`);
+        expect(write.stderr).toContain('`tavya login --account nisadahermaphroditarchamsa`, or act as another account for this command: --account ada');
+      }
+      expect((await f.call('GET', `/api/tasks/${shared.id}/status`, { cookie: nisada.cookie })).body.items).toEqual([]);
+      expect(JSON.stringify(stored(shadow).routes)).toBe(routes);
+      // Said with --account, it is Ada's to do.
+      const chosen = await tavya(shadow, ['task', 'status', 'add', `nisada/lab#${num}`, 'As Ada on purpose', '--account', 'ada']);
+      expect(chosen.code, chosen.stderr).toBe(0);
+    } finally {
+      await f.g.authorization.revoke('system:test', `user:${f.user.id}`, organizationScope(nisada.organization.id));
+      await f.g.store.removeOrganizationMembership(nisada.organization.id, f.user.id);
+    }
+  }, 40_000);
+
   it('a 403 where the account can see the task stays an error naming it, and nothing is done as the other account', async () => {
     // Ada sees Nisada's organization as a Viewer: she may read the task, not write to it.
     await f.g.authorization.grant('system:test', { principalId: `user:${f.user.id}`, scopeKey: organizationScope(nisada.organization.id), profileId: 'viewer' });
@@ -398,6 +434,66 @@ describe('moving sign-ins in from an older tavya', () => {
       expect((await f.call('GET', '/api/user/app-grants')).body.grants.map((g: any) => g.name)).toContain('renewed on the way');
     } finally { await flaky.close(); }
   }, 30_000);
+
+  it('a token renewed while moving in from the keychain goes back into the keychain, never into a file', async () => {
+    const config = fresh();
+    const credential = await signIn(f.cookie, 'renewed in the keychain');
+    const key = `app-token:${digest(credential.accessToken)}`;
+    await f.g.store.kvSet(key, JSON.stringify({ ...JSON.parse((await f.g.store.kvGet(key))!), expiresAt: Date.now() - 1000 }));
+    const flaky = await forwarder();
+    try {
+      const legacy = JSON.stringify({ default: flaky.url, hosts: { [flaky.url]: { user: { name: 'Ada' }, keychain: true } } });
+      fs.writeFileSync(path.join(config, 'hosts.json'), legacy, { mode: 0o600 });
+      const keychain = fakeKeychain();
+      keychain.set({ service: 'tavya', server: flaky.url }, JSON.stringify(credential));
+      flaky.failAfterRenewal = true;
+      const first = await tavya(config, ['accounts', '--json'], { url: flaky.url, env: keychain.env });
+      expect(first.stderr).toContain('moves in once');
+      expect(first.stderr).not.toContain('hosts.json, readable only by you');
+      expect(fs.readFileSync(path.join(config, 'hosts.json'), 'utf8')).toBe(legacy);
+      const kept = JSON.parse(keychain.get({ service: 'tavya', server: flaky.url })!);
+      expect(kept.refreshToken).not.toBe(credential.refreshToken);
+      flaky.failAfterRenewal = false;
+      const second = await tavya(config, ['whoami', '--json'], { url: flaky.url, env: keychain.env });
+      expect(second.code, second.stderr).toBe(0);
+      expect(JSON.parse(keychain.get({ service: 'tavya-account', server: flaky.url, user: f.user.id })!).refreshToken).toBe(kept.refreshToken);
+      expect((await f.call('GET', '/api/user/app-grants')).body.grants.map((g: any) => g.name)).toContain('renewed in the keychain');
+    } finally { await flaky.close(); }
+  }, 30_000);
+
+  it('a keychain that refuses the renewed token: into hosts.json (said), the spent item removed only after; nothing removed when that write cannot be made', async () => {
+    const keychain = fakeKeychain({ refuseStore: true });
+    const saved = { PATH: process.env.PATH, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS, TAVYA_NO_KEYCHAIN: process.env.TAVYA_NO_KEYCHAIN };
+    Object.assign(process.env, keychain.env);
+    try {
+      const original = { accessToken: 'tva_old', refreshToken: 'tvr_old', expiresAt: 1, clientId: 'tavya-cli' };
+      const renewed = { accessToken: 'tva_new', refreshToken: 'tvr_new', expiresAt: Date.now() + 60_000, clientId: 'tavya-cli' };
+      const server = 'https://elsewhere.test';
+      for (const corrupt of [true, false]) {
+        const config = fresh();
+        fs.writeFileSync(path.join(config, 'hosts.json'), JSON.stringify({ hosts: { [server]: { user: { name: 'Ada' }, keychain: true } } }), { mode: 0o600 });
+        keychain.set({ service: 'tavya', server }, JSON.stringify(original));
+        const result = await new Credentials(config).migrate(async (_server, _credential, keep) => {
+          // hosts.json becomes unreadable between being read and the renewed token being written back.
+          if (corrupt) fs.writeFileSync(path.join(config, 'hosts.json'), '{ not json');
+          await keep(renewed);
+          return undefined;
+        });
+        expect(result.left).toEqual([{ server, why: 'offline' }]);
+        if (corrupt) {
+          // Written nowhere: the keychain's item is the only copy there is, and stays.
+          expect(JSON.parse(keychain.get({ service: 'tavya', server })!).refreshToken).toBe('tvr_old');
+          expect(result.plaintext).toEqual([]);
+        } else {
+          expect(JSON.parse(fs.readFileSync(path.join(config, 'hosts.json'), 'utf8')).hosts[server]).toMatchObject({ keychain: false, credential: renewed });
+          expect(keychain.get({ service: 'tavya', server })).toBeUndefined();
+          expect(result.plaintext).toEqual([server]);
+        }
+      }
+    } finally {
+      for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  });
 
   it('a sign-in in a keychain this session cannot read is left where it is and said; it moves in where the keychain can be read', async () => {
     const config = fresh();
@@ -649,7 +745,7 @@ async function forwarder() {
 }
 
 /** A `secret-tool` on PATH keeping items in a file: libsecret's keychain, as the CLI drives it. */
-function fakeKeychain(options: { slowStoreMs?: number } = {}) {
+function fakeKeychain(options: { slowStoreMs?: number; refuseStore?: boolean } = {}) {
   const dir = fresh();
   const stores = path.join(dir, 'stores.log');
   const items = path.join(dir, 'items.json');
@@ -666,6 +762,7 @@ if (args[0] === '--version') { console.log('secret-tool 0.21'); process.exit(0);
 if (args[0] === 'lookup') { const want = attrs(args.slice(1)); const hit = all.find((i) => same(i.attrs, want)); if (!hit) process.exit(1); process.stdout.write(hit.secret); process.exit(0); }
 if (args[0] === 'clear') { const want = attrs(args.slice(1)); fs.writeFileSync(file, JSON.stringify(all.filter((i) => !same(i.attrs, want)))); process.exit(0); }
 if (args[0] === 'store') { const want = attrs(args.slice(3)); const secret = fs.readFileSync(0, 'utf8');
+  if (${options.refuseStore ? 'true' : 'false'}) process.exit(1);
   // A keychain that takes its time (macOS asking for a password): the CLI's thread is blocked meanwhile.
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${options.slowStoreMs ?? 0});
   fs.appendFileSync(${JSON.stringify(stores)}, JSON.stringify(want) + '\\n');

@@ -34,7 +34,8 @@ export function namesOrganization(organization: Organization, ref: string): bool
  *   sees it but may not do something (403) is an error that names it.
  */
 export async function resolveTarget(api: Api, ref: string, fallbackProjectId?: string): Promise<Target> {
-  if (!api.switchable || api.store.signedIn(api.server).length < 2) return resolveOnce(api, ref, fallbackProjectId);
+  // Several accounts known here, signed in or not: one whose sign-in ended may be where this goes (and must be said).
+  if (!api.switchable || api.store.accounts(api.server).length < 2 || !api.store.signedIn(api.server).length) return resolveOnce(api, ref, fallbackProjectId);
   return pickAccount(api, ref, fallbackProjectId);
 }
 
@@ -68,10 +69,30 @@ async function pickAccount(api: Api, ref: string, fallbackProjectId?: string): P
     slug: target.organization ? (target.organization.slug ?? slug(target.organization.name)) : parsed.organization });
   const choose_ = (account: Account, target: Target, why?: string) => { api.switchTo(account.id, why); return target; };
 
+  /**
+   * The account this would go to (chosen before for its organization, or the task's own person) has no sign-in
+   * here any more: an error naming it, never another account instead, and what was chosen stays as it is.
+   */
+  const refuseEnded = (id: string | undefined, why: string) => {
+    if (!id || candidates.some((account) => account.id === id)) return;
+    const account = everyone.find((one) => one.id === id);
+    // The task's person not signed in here at all: nothing chose them on this computer.
+    if (!account && why === 'the task acts for it') return;
+    const others = candidates.map((other) => `--account ${selectorFor(other, everyone)}`).join(' or ');
+    throw new CliError(account
+      ? `${ref} goes to ${name(account)} (${why}), whose sign-in to ${server} ended; run \`tavya login --account ${selectorFor(account, everyone)}\``
+        + `${others ? `, or act as another account for this command: ${others}` : ''}`
+      : `${ref} goes to an account (${id}, ${why}) that is not signed in to ${server} here; sign in as it (\`tavya login\`)`
+        + `${others ? `, or act as another account for this command: ${others}` : ''}`, EXIT.auth);
+  };
+  const routeOf = (organization: { id?: string; slug?: string }) =>
+    routable(organization.id) || organization.slug ? store.route(server, { ...(routable(organization.id) ? { id: organization.id } : {}), ...(organization.slug ? { slug: organization.slug } : {}) }) : undefined;
+
   // The account in use has no sign-in any more: that is said, naming it; never quietly another account instead.
   if (api.account?.signedOut) await api.token();
   // Where to look first: an account chosen before for this organization, else the one in use.
   const routed = parsed.organization ? store.route(server, { slug: parsed.organization }) : undefined;
+  refuseEnded(routed, 'chosen before for its organization');
   const current = api.account && !api.account.signedOut ? api.account : undefined;
   const first = candidates.find((account) => account.id === routed) ?? current ?? candidates[0]!;
   const tried = await attempt(first);
@@ -85,7 +106,9 @@ async function pickAccount(api: Api, ref: string, fallbackProjectId?: string): P
       if (own?.target) return choose_(person!, own.target, target.taskNumber != null ? `#${target.taskNumber} acts for this account` : 'the task acts for this account');
     }
     if (target.actsFor === first.id) return choose_(first, target, first.id !== api.account?.id ? 'the task acts for this account' : undefined);
+    refuseEnded(target.actsFor, 'the task acts for it');
     const remembered = routable(organization.id) ? store.route(server, { id: organization.id }) : undefined;
+    refuseEnded(remembered, 'chosen before for its organization');
     if (remembered === first.id) return choose_(first, target);
     if (remembered) {
       const other = candidates.find((account) => account.id === remembered);
@@ -109,12 +132,10 @@ async function pickAccount(api: Api, ref: string, fallbackProjectId?: string): P
   if (!readers.length) {
     const refused = others.find((outcome) => outcome.error && !notVisible(outcome.error));
     if (refused) throw named(refused.error, refused.account, candidates, everyone);
-    // An organization that went to an account whose sign-in ended: say which (never who owns what nobody here can see).
-    const gone = parsed.organization ? store.route(server, { slug: parsed.organization }) : undefined;
-    const ended = gone ? everyone.find((account) => account.id === gone && account.signedOut) : undefined;
-    throw new CliError(`none of your accounts on ${server} (${candidates.map(name).join(', ')}) can see ${ref}`
-      + (ended ? `; it was ${name(ended)}’s, whose sign-in ended: \`tavya login --account ${selectorFor(ended, everyone)}\`` : ''), EXIT.notFound);
+    throw new CliError(`none of your accounts on ${server} (${candidates.map(name).join(', ')}) can see ${ref}`, EXIT.notFound);
   }
+  for (const reader of readers) refuseEnded(reader.target!.actsFor, 'the task acts for it');
+  refuseEnded(routeOf(organizationOf(readers[0]!.target!)), 'chosen before for its organization');
   if (readers.length === 1) {
     const only = readers[0]!;
     const organization = organizationOf(only.target!);

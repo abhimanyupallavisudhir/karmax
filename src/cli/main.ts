@@ -165,6 +165,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   for (const left of migrated?.left ?? []) out.warn(left.why === 'keychain'
     ? `your sign-in to ${left.server} (from an older tavya) is in a keychain this session cannot read; it moves in when tavya runs where the keychain is unlocked (or \`tavya login\` again)`
     : `your sign-in to ${left.server} (from an older tavya) moves in once ${left.server} can be reached`);
+  for (const server of migrated?.plaintext ?? []) out.warn(`your sign-in to ${server} (from an older tavya) was renewed while moving it in, and the keychain `
+    + 'refused the new token: it is in hosts.json, readable only by you, until it moves in');
   // A pasted console URL names its server; a workspace remembers its own.
   const refServer = args[0] && /^https?:\/\//.test(args[0]) ? parseRef(args[0]).server : undefined;
   const selectors = [flags.account ?? []].flat().map(String);
@@ -333,7 +335,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
         return attach(server, args[0], { ticket: flags.ticket });
       }
       // A task id needs no lookup, unless which of several accounts can see it must be found first.
-      const direct = args[0] && /^task[_-]/.test(args[0]) && !(client.switchable && credentials.signedIn(server).length > 1);
+      const direct = args[0] && /^task[_-]/.test(args[0]) && !(client.switchable && credentials.accounts(server).length > 1);
       const taskId = direct ? args[0]! : (await resolveTask(client, args[0], workspace)).taskId;
       return attach(server, taskId, { token: await client.token() });
     }
