@@ -385,6 +385,13 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     // A PDF is queued for its text layer only, while OCR has no room.
     expect(await jobsFor('inbox/paper-0.pdf')).toEqual(['pdf']);
     expect(await jobsFor('inbox/scan-0.png')).toEqual([]);
+    // Each carries the version its place was indexed at (a data place's revision, a repository's commit), so it opens
+    // that snapshot or commit, never whatever is newest when it runs.
+    const indexed = new Map((await db.prepare('SELECT place, version FROM file_index_places WHERE projectId = ?').all(f.project.id) as any[]).map((row) => [row.place, row.version]));
+    const fed = await db.prepare("SELECT place, version FROM derive_jobs WHERE priority = 1 AND path NOT LIKE 'seed-%'").all() as any[];
+    expect(fed.length).toBe(7);
+    expect(fed.every((job) => job.version && job.version === indexed.get(job.place))).toBe(true);
+    expect(indexed.get(f.data.id)).toMatch(/^revision_/);
 
     // A file plain text has passed, edited now: the write queues it at write priority, read before the backfill queued ahead of it.
     const passed = String((await db.prepare("SELECT path FROM derive_jobs WHERE deriver = 'text' AND priority = 1 ORDER BY path LIMIT 1").get() as any).path);

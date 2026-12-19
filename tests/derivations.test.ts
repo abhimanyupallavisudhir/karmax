@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { FILE_SHARE_REACH } from '../src/platform/authz/rules/file-shares.js';
 import { Derivations } from '../src/platform/derivations.js';
+import { DeriveMetrics } from '../src/platform/derive-metrics.js';
 import type { FilesActivity } from '../src/platform/files-activity.js';
 import { Converters } from '../src/world/derive/converters.js';
 import type { ProjectFiles } from '../src/world/project-files.js';
@@ -83,8 +84,9 @@ async function fixture(postgres: boolean, options: { converters?: 'host' | 'real
   const gateway = f.gateway as unknown as { projectFiles(): ProjectFiles; filesActivity(): FilesActivity; derivationsService?: Derivations };
   const logs: string[] = [];
   // Thumbnails alone unless the test is about text for search (C5b): a picture is OCR's too.
+  const metrics = new DeriveMetrics();
   const derivations = new Derivations({ store: f.store, objects: f.objects, files: gateway.projectFiles(), activity: gateway.filesActivity(), converters,
-    now: () => Date.now() + ahead, log: (line) => logs.push(line), ...(options.extract ? {} : { registry: [MEDIA_DERIVER] }) });
+    now: () => Date.now() + ahead, log: (line) => logs.push(line), metrics, ...(options.extract ? {} : { registry: [MEDIA_DERIVER] }) });
   gateway.derivationsService = derivations;
   f.resources.derivedFiles = derivations;
   const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
@@ -115,7 +117,7 @@ async function fixture(postgres: boolean, options: { converters?: 'host' | 'real
   const drain = async () => { let ran = 0; while (await derivations.runOnce()) ran++; return ran; };
   const jobs = async (deriver = 'media') => (await f.store.db.prepare('SELECT source, deriver, priority, state, attempts, refusals FROM derive_jobs WHERE deriver = ? ORDER BY source')
     .all(deriver)) as Array<Record<string, unknown>>;
-  return { ...f, organizationId, maintainer, derivations, converters, call, route, write, listing, derived, drain, jobs, logs,
+  return { ...f, organizationId, maintainer, derivations, metrics, converters, call, route, write, listing, derived, drain, jobs, logs,
     advance: (ms: number) => { ahead += ms; } };
 }
 
@@ -139,6 +141,13 @@ describe.each(backends)('thumbnails and previews ($name)', ({ postgres }) => {
     expect([pending.status, pending.body.state]).toEqual([404, 'pending']);
 
     expect(await f.drain()).toBe(2);
+    // Where each job's time went: opening its file, the converter, writing back; for /api/metrics and the deriver's summary line.
+    expect(f.derivations.timings.map((timing) => Object.keys(timing.steps))).toEqual([['open', 'extract', 'write'], ['open', 'extract', 'write']]);
+    expect(f.derivations.timings.every((timing) => Object.values(timing.steps).every((ms) => ms >= 0) && timing.ok)).toBe(true);
+    for (const step of ['open', 'extract', 'write']) expect(f.metrics.prometheus()).toContain(`karmax_derive_step_seconds_count{deriver="media",step="${step}"} 2`);
+    expect(f.metrics.prometheus()).toContain('karmax_derive_jobs_total{deriver="media",outcome="ok"} 2');
+    expect(f.metrics.summary()).toMatch(/^jobs and p50\/p95 s per step: media 2: open [\d.]+\/[\d.]+, extract [\d.]+\/[\d.]+, write [\d.]+\/[\d.]+; git mirrors: /);
+    expect(f.metrics.summary()).toBeUndefined();
     shown = await f.listing('site/data/raw/photos');
     const beach = byName(shown.body)['beach.jpg'];
     // Orientation 6: as shown, 480 wide; taken from EXIF (no offset: read as UTC).

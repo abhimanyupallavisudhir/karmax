@@ -1,0 +1,35 @@
+{
+  "note": "2 local origins of 150 MiB, cache cap 100 MiB, 20 alternating reads pinned to a commit while one branch moves; 8-vCPU E2B machine, local file:// origins (no network). before = master f75fe2104, after = this branch.",
+  "before": {
+    "date": "2026-12-19T03:38:59.173Z",
+    "revision": "f75fe2104",
+    "repos": 2,
+    "mbEach": 150,
+    "capMb": 100,
+    "reads": 20,
+    "readMs": {
+      "p50": 17419,
+      "p95": 17789,
+      "max": 17790
+    },
+    "cloned": 20,
+    "askedOrigin": 20,
+    "jobsPerHourIfOpenOnly": 207
+  },
+  "after": {
+    "date": "2026-12-19T03:39:46.077Z",
+    "revision": "851cde271",
+    "repos": 2,
+    "mbEach": 150,
+    "capMb": 100,
+    "reads": 20,
+    "readMs": {
+      "p50": 17,
+      "p95": 17391,
+      "max": 17628
+    },
+    "cloned": 2,
+    "askedOrigin": 2,
+    "jobsPerHourIfOpenOnly": 216514
+  }
+}
