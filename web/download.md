@@ -19,7 +19,7 @@ Install the .deb with `sudo apt install ./tavya_*.deb`. On Ubuntu 24.04 and late
 
 [Add to Chrome](https://chromewebstore.google.com/detail/tavya/mhonfehplnhlolcnadgcpiablgmdiclc) — Chrome, Edge, Brave and other Chromium browsers. Edge asks you to allow extensions from other stores first.
 
-Agents work in your own browser, with your sign-ins: in a tab group of their own, only on sites you allow, and they ask before sending, buying, deleting, posting or changing an account. One click stops them. Sign in from its toolbar button. It is in Early access: turn it on in **Organization settings → Advanced → Early access**.
+Agents work in your own browser, with your sign-ins: in a tab group of their own, on sites you haven't blocked, and they ask before paying, before changing your account's security, and before sending or posting from your email, bank and other sensitive sites. One click stops them. Sign in from its toolbar button. It is in Early access: turn it on in **Organization settings → Advanced → Early access**.
 
 Or [download it](/download/browser-extension.zip) and load it yourself (it won't update itself): unzip it, open `chrome://extensions` (Edge: `edge://extensions`), turn on Developer mode and choose **Load unpacked** with the `tavya-extension` folder.
 
