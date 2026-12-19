@@ -311,6 +311,7 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   const control = { acks: true };
   const hub = {
     online: (userId: string) => online.has(userId) ? [browser] : [],
+    attachedTo: (taskId: string) => browser.attached.has(taskId) ? [browser] : [],
     pick: (userId: string) => online.has(userId) ? browser : undefined,
     command: async (userId: string, command: any) => { sent.push({ userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
     commandOn: async (connection: any, command: any) => { sent.push({ userId: connection.userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },

@@ -169,6 +169,13 @@ export class BrowserHub {
     return [...(this.connections.get(userId) ?? [])].sort((a, b) => b.connectedAt - a.connectedAt);
   }
 
+  /** Every connected extension a task is attached to (it holds pages there or sent it a command). */
+  attachedTo(taskId: string): BrowserConnection[] {
+    const out: BrowserConnection[] = [];
+    for (const set of this.connections.values()) for (const connection of set) if (connection.attached.has(taskId)) out.push(connection);
+    return out;
+  }
+
   /** Tell every extension of a person (a policy change, a stop). */
   broadcast(userId: string, message: Record<string, unknown>): void {
     for (const connection of this.online(userId)) this.send(connection, message);

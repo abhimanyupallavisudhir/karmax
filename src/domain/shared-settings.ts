@@ -9,7 +9,7 @@ export const COMMON_SETTINGS_WORKFLOW = '__common__';
  * such copies, writes to a workflow row route them into the shared row, and a
  * boot migration moved the old ones there. */
 export const SHARED_SETTING_NAMES: ReadonlySet<string> = new Set([
-  'base', 'target', 'repoBranches', 'multiPr', 'copyGlobs', 'remote', 'landingAuthority', 'otherAttempts', 'responder', 'authorizer', 'confirm',
+  'base', 'target', 'repoBranches', 'multiPr', 'copyGlobs', 'remote', 'landingAuthority', 'otherAttempts', 'responder', 'authorizer', 'autonomy', 'confirm',
 ]);
 
 /** Settings rows that are not a workflow's: their keys are never shared fields. */

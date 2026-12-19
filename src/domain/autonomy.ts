@@ -253,6 +253,44 @@ export function normalizeException(raw: unknown): Exception {
     via: (['profile', 'card', 'migration', 'extension', 'api'] as const).find((via) => via === value.via) ?? 'api' };
 }
 
+// ── card shortcuts ─────────────────────────────────────────────────────────
+export type ShortcutKind = 'here' | 'kind' | 'preset';
+export const SHORTCUT_KINDS: readonly ShortcutKind[] = ['here', 'kind', 'preset'];
+/** What a card asked about, as its `autonomy` records it. */
+export interface CardSubject { row: Row; kind?: string; place?: Place }
+
+/**
+ * A card's "Always ▾" applied to the person's settings (a copy is edited):
+ * - `here`: an exception Do for this row at this place (this kind of action, when the card names one);
+ *   Money's stays within the task's budget, which decide() checks before any table.
+ * - `kind`: the row's cell one step looser (Ask me → Authorizer when one is chosen and the row is not Money → Do).
+ * - `preset`: the next looser preset (its rows replace any customized ones).
+ * Throws when it would change nothing it may.
+ */
+export function applyShortcut(settings: AutonomySettings, card: CardSubject, shortcut: ShortcutKind,
+  { authorizerChosen, by, at }: { authorizerChosen: boolean; by: string; at: number }): AutonomySettings {
+  const next = structuredClone(settings) as AutonomySettings;
+  if (shortcut === 'here') {
+    if (!card.place) throw new AutonomyValidationError('This card names no place to always allow');
+    const kind = (ACTION_KINDS as readonly string[]).includes(card.kind ?? '') ? card.kind as ActionKind : undefined;
+    next.exceptions = [...next.exceptions, { id: `ex_${Math.random().toString(36).slice(2, 10)}`, rows: [card.row], place: { kind: card.place.kind, key: card.place.key.toLowerCase() },
+      cell: 'do', ...(kind ? { kinds: [kind] } : {}), at, by, via: 'card' }];
+    return next;
+  }
+  if (shortcut === 'kind') {
+    const looser = looserCell(card.row, tableOf(settings)[card.row], authorizerChosen);
+    if (!looser) throw new AutonomyValidationError(`${ROW_LABELS[card.row]} already needs no check`);
+    next.cells = { ...next.cells, [card.row]: looser };
+    if (PRESETS[next.preset][card.row] === looser) delete next.cells[card.row];
+    return next;
+  }
+  const preset = nextPreset(settings.preset, authorizerChosen);
+  if (!preset) throw new AutonomyValidationError('There is no looser preset');
+  next.preset = preset;
+  next.cells = {};
+  return next;
+}
+
 // ── a task's field ─────────────────────────────────────────────────────────
 /** `params.autonomy`: `same` (the person's table) or a preset the task may not be looser than. */
 export type TaskAutonomy = 'same' | Preset;

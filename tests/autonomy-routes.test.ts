@@ -1,0 +1,190 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
+import { MockPaymentProvider, PaymentRegistry, VaultCardProvider } from '../src/autonomy/payments.js';
+
+/**
+ * Autonomy through the gateway with real sessions (wiki features/autonomy § API;
+ * planned/autonomy § Decisions 6): the person loosens and tightens their own
+ * table from their session; an agent acting for them may tighten, never loosen,
+ * on every write route (the table, exceptions, the burst brake, Undo, a task's
+ * field, card shortcuts, sharing, a card's cap), and its change is logged with
+ * its task. The card's "Always ▾" is the person's alone, answers the card, and
+ * is undone by one call.
+ */
+const TEST_CARD = { number: '4242424242424242', cvc: '123', expMonth: 12, expYear: 2035 };
+let f: AppGrantFixture;
+beforeAll(async () => {
+  f = await appGrantFixture(({ store, broker }) => {
+    const registry = new PaymentRegistry(store);
+    registry.register(new MockPaymentProvider(store));
+    registry.register(new VaultCardProvider(store, broker));
+    return { paymentRegistry: registry };
+  });
+});
+afterAll(async () => { await f.g.close(); });
+
+/** An agent of a task acting for `userId`, allowed to edit tasks. */
+async function delegatedAgent(userId: string, params: Record<string, unknown> = { prompt: 'work' }) {
+  const task = await f.g.store.createTask({ projectId: f.site.id, title: 'Work', workflow: 'just-do', workflowVersion: '1',
+    createdBy: { kind: 'user', userId }, params });
+  const caps = ['task:read', 'task:edit'] as never[];
+  const person = (await f.g.tokens.mintPrincipal(`user:${userId}`, caps, f.site.id, 60_000, f.organization.id)).token;
+  const delegation = (await f.g.tokens.delegateHuman(person, { taskId: task.id, projectId: f.site.id, organizationId: f.organization.id }))!;
+  const bearer = (await f.g.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `user:${userId}`, projectId: f.site.id,
+    organizationId: f.organization.id, ceiling: caps, grantorCaps: caps, delegationId: delegation.id })).token;
+  return { bearer, task };
+}
+
+describe('the person’s table: they loosen; an agent acting for them only tightens', () => {
+  it('preset, cells, exceptions, the burst brake and Undo, both directions, each logged with who', async () => {
+    const me = { cookie: f.cookie };
+    const start = (await f.call('GET', `/api/user/autonomy?organizationId=${f.organization.id}`)).body;
+    expect(start).toMatchObject({ preset: 'balanced', table: { read: 'do', act: 'do', sensitive: 'ask', security: 'ask', money: 'ask', lending: 'ask' },
+      customized: false, burstBrake: true, authorizer: null, next: { preset: 'full' } });
+    const { bearer, task } = await delegatedAgent(f.user.id);
+    const agent = { bearer };
+
+    // The person loosens and tightens freely.
+    expect((await f.call('PATCH', '/api/user/autonomy', me, { preset: 'full' })).body).toMatchObject({ preset: 'full', table: { money: 'do' } });
+    expect((await f.call('PATCH', '/api/user/autonomy', me, { preset: 'balanced', cells: { act: 'ask' } })).body)
+      .toMatchObject({ preset: 'balanced', customized: true, table: { act: 'ask' } });
+
+    // An agent: every loosening is refused (403) and changes nothing …
+    const loosenings: Array<Record<string, unknown>> = [
+      { preset: 'full' }, { cells: { act: 'do' } }, { cells: {} }, { burstBrake: false },
+      { addExceptions: [{ rows: ['money'], place: { kind: 'site', key: 'shop.example' }, cell: 'do' }] },
+    ];
+    for (const body of loosenings) {
+      const refused = await f.call('PATCH', '/api/user/autonomy', agent, body);
+      expect([JSON.stringify(body), refused.status]).toEqual([JSON.stringify(body), 403]);
+      expect(refused.body.error).toMatch(/Only you can .*an agent acting for you may only tighten/);
+    }
+    expect((await f.call('GET', '/api/user/autonomy')).body).toMatchObject({ preset: 'balanced', table: { act: 'ask' }, exceptions: [] });
+    // … every tightening is allowed.
+    expect((await f.call('PATCH', '/api/user/autonomy', agent, { cells: { act: 'ask', read: 'ask' } })).body.table).toMatchObject({ read: 'ask', act: 'ask' });
+    const blocked = (await f.call('PATCH', '/api/user/autonomy', agent, { addExceptions: [{ rows: '*', place: { kind: 'site', key: 'casino.example' }, cell: 'block' }] })).body;
+    expect(blocked.exceptions).toEqual([expect.objectContaining({ place: { kind: 'site', key: 'casino.example' }, cell: 'block', via: 'api', by: `task-agent:${task.id}:do` })]);
+    // Careful asks to act but reads freely: with Read customized to Ask me, it stays so (else the switch would loosen Read).
+    expect((await f.call('PATCH', '/api/user/autonomy', agent, { preset: 'careful' })).status).toBe(403);
+    expect((await f.call('PATCH', '/api/user/autonomy', agent, { preset: 'careful', cells: { read: 'ask' } })).body).toMatchObject({ preset: 'careful', table: { read: 'ask' } });
+    // Removing a block loosens: refused to the agent, the person's to do.
+    const blockId = blocked.exceptions[0].id;
+    expect((await f.call('PATCH', '/api/user/autonomy', agent, { removeExceptions: [blockId] })).status).toBe(403);
+
+    // The history says who did what, newest first; the agent's changes carry its task.
+    const history = (await f.call('GET', '/api/user/autonomy/history')).body.changes;
+    expect(history.slice(0, 3).map((c: any) => [c.by, c.via, c.what])).toEqual([
+      [`task-agent:${task.id}:do`, 'api', 'Preset: Balanced → Careful'],
+      [`task-agent:${task.id}:do`, 'api', 'Exception: casino.example · Everything · Blocked'],
+      [`task-agent:${task.id}:do`, 'api', 'Read and browse: you decide'],
+    ]);
+    // Undo: the agent cannot undo its own tightening (that loosens) …
+    const latest = history[0].version;
+    expect((await f.call('POST', '/api/user/autonomy/undo', agent, { version: latest })).status).toBe(403);
+    // … the person can; and the agent may undo a loosening of the person's (that tightens).
+    expect((await f.call('POST', '/api/user/autonomy/undo', me, { version: latest })).body).toMatchObject({ preset: 'balanced' });
+    const loosened = (await f.call('PATCH', '/api/user/autonomy', me, { removeExceptions: [blockId] })).body;
+    expect(loosened.exceptions).toEqual([]);
+    expect((await f.call('POST', '/api/user/autonomy/undo', agent, { version: loosened.version })).body.exceptions)
+      .toEqual([expect.objectContaining({ place: { kind: 'site', key: 'casino.example' }, cell: 'block' })]);
+    // An Undo of a change that is no longer the latest says so.
+    expect((await f.call('POST', '/api/user/autonomy/undo', me, { version: latest })).status).toBe(400);
+    // Agents never choose the Authorizer (Profile → Autonomy's chooser is My Authorizer's route).
+    expect((await f.call('PUT', '/api/user/personal-avatars', agent, { organizationId: f.organization.id, avatars: [] })).status).toBe(403);
+  });
+
+  it('sharing and a card’s cap: the same rule on their own routes', async () => {
+    const me = { cookie: f.cookie };
+    const { bearer } = await delegatedAgent(f.user.id);
+    const agent = { bearer };
+    // Sharing of the browser: an agent narrows, never widens.
+    expect((await f.call('PATCH', '/api/user/browser', agent, { sharing: { visibility: 'private' } })).status).toBe(200);
+    expect((await f.call('PATCH', '/api/user/browser', agent, { sharing: { visibility: 'organization' } })).status).toBe(403);
+    expect((await f.call('PATCH', '/api/user/browser', me, { sharing: { visibility: 'organization' } })).status).toBe(200);
+    // A card's cap: an agent lowers it, never raises it.
+    const card = (await f.call('POST', '/api/user/cards', me, { label: 'Visa', cap: 5_000, details: TEST_CARD })).body;
+    expect((await f.call('PATCH', `/api/user/cards/${card.id}`, agent, { cap: 4_000 })).body).toMatchObject({ cap: 4_000 });
+    expect((await f.call('PATCH', `/api/user/cards/${card.id}`, agent, { cap: 9_000 })).status).toBe(403);
+    expect((await f.call('PATCH', `/api/user/cards/${card.id}`, me, { cap: 9_000 })).body).toMatchObject({ cap: 9_000 });
+    await f.call('DELETE', `/api/user/cards/${card.id}`);
+  });
+});
+
+describe('a task’s Autonomy field', () => {
+  it('is free before its first start; then only stricter, for a person and an agent alike; an agent never loosens it', async () => {
+    const me = { cookie: f.cookie };
+    const draft = await f.g.store.createTask({ projectId: f.site.id, title: 'Later', workflow: 'just-do', workflowVersion: '1.7.0',
+      createdBy: { kind: 'user', userId: f.user.id }, params: { prompt: 'x', draft: true } });
+    expect((await f.call('GET', `/api/tasks/${draft.id}/autonomy`)).body).toEqual({ autonomy: 'same' });
+    expect((await f.call('PUT', `/api/tasks/${draft.id}/autonomy`, me, { autonomy: 'careful' })).body).toMatchObject({ autonomy: 'careful', before: 'same' });
+    expect((await f.call('PUT', `/api/tasks/${draft.id}/autonomy`, me, { autonomy: 'full' })).body).toMatchObject({ autonomy: 'full' });
+    expect((await f.call('PUT', `/api/tasks/${draft.id}/autonomy`, me, { autonomy: 'everything' })).status).toBe(400);
+
+    // Started: fixed, only stricter.
+    const { bearer, task } = await delegatedAgent(f.user.id, { prompt: 'x', autonomy: 'balanced' });
+    expect((await f.call('GET', `/api/tasks/${task.id}/autonomy`)).body).toEqual({ autonomy: 'balanced' });
+    expect((await f.call('PUT', `/api/tasks/${task.id}/autonomy`, me, { autonomy: 'full' })).status).toBe(400);
+    expect((await f.call('PUT', `/api/tasks/${task.id}/autonomy`, me, { autonomy: 'same' })).status).toBe(400);
+    // Its own agent tightens it; then may not loosen it back.
+    expect((await f.call('PUT', `/api/tasks/${task.id}/autonomy`, { bearer }, { autonomy: 'careful' })).body).toMatchObject({ autonomy: 'careful', before: 'balanced' });
+    const refused = await f.call('PUT', `/api/tasks/${task.id}/autonomy`, { bearer }, { autonomy: 'balanced' });
+    expect(refused.status).toBe(403);
+    expect(refused.body.error).toMatch(/Only a person can loosen/);
+    // An agent editing a draft's parameters may not loosen it either.
+    const { bearer: other } = await delegatedAgent(f.user.id);
+    const edited = await f.call('PATCH', `/api/tasks/${draft.id}/params`, { bearer: other }, { params: { autonomy: 'careful' } });
+    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+    expect((await f.call('PATCH', `/api/tasks/${draft.id}/params`, { bearer: other }, { params: { autonomy: 'full' } })).status).toBe(403);
+    const audits = await f.g.store.auditRecentByActionPrefix('task.autonomy.set');
+    expect(audits.map((row: any) => [row.detail.taskId, row.detail.before, row.detail.autonomy])).toEqual(expect.arrayContaining([
+      [task.id, 'balanced', 'careful'], [draft.id, 'same', 'careful']]));
+  });
+});
+
+describe('a card’s “Always ▾”', () => {
+  /** An open browser card of Ada's task, as PersonBrowser.ask records it. */
+  async function card(taskId: string, id: string, autonomy: Record<string, unknown>, policy: 'ask' | 'avatar' = 'ask') {
+    await f.g.store.kvSet(`mcp-elicitation:${taskId}:${id}`, JSON.stringify({
+      id, organizationId: f.organization.id, projectId: f.site.id, taskId, role: 'do',
+      source: { kind: 'browser', connectionId: `browser-action:${f.user.id}`, label: 'Ada’s browser', server: 'shop.example', accountId: `browser:${f.user.id}:shop.example` },
+      deciders: { userId: f.user.id }, tool: 'person_browser', args: { kind: 'action' }, policy, fingerprint: `fp-${id}`, status: 'open', createdAt: Date.now(),
+      request: { mode: 'form', message: 'Click **“Send”** on **shop.example** in your browser? It sends a message.', requestedSchema: { type: 'object', properties: {} } },
+      autonomy }));
+  }
+  const shortcuts = [{ kind: 'here', label: 'Always allow this on shop.example' }, { kind: 'kind', label: 'Act: always allow' },
+    { kind: 'preset', label: 'Switch to Full', preview: '…' }];
+
+  it('each changes the table, answers the card, and is undone by one call; the person’s alone, never on an Authorizer’s card', async () => {
+    const me = { cookie: f.cookie };
+    await f.call('PATCH', '/api/user/autonomy', me, { preset: 'balanced', cells: { act: 'ask' }, exceptions: [] });
+    const { bearer, task } = await delegatedAgent(f.user.id);
+    const subject = { row: 'act', kind: 'send', place: { kind: 'site', key: 'shop.example' }, what: 'Send', shortcuts };
+    const cases: Array<[string, (view: any) => void]> = [
+      ['here', (view) => expect(view.exceptions).toEqual([expect.objectContaining({ rows: ['act'], place: { kind: 'site', key: 'shop.example' }, cell: 'do', kinds: ['send'], via: 'card' })])],
+      ['kind', (view) => expect(view.table.act).toBe('do')],
+      ['preset', (view) => expect(view).toMatchObject({ preset: 'full', customized: false })],
+    ];
+    for (const [kind, check] of cases) {
+      const id = `el_${kind}`;
+      await card(task.id, id, subject);
+      // Not the agent's, even acting for the person.
+      expect((await f.call('POST', '/api/autonomy/shortcut', { bearer }, { card: id, task: task.id, kind })).status).toBe(403);
+      const before = (await f.call('GET', '/api/user/autonomy')).body;
+      const done = await f.call('POST', '/api/autonomy/shortcut', me, { card: id, task: task.id, kind });
+      expect([kind, done.status]).toEqual([kind, 200]);
+      expect(done.body).toMatchObject({ done: true, undo: before.version + 1, card: { status: 'accepted' } });
+      check(done.body.autonomy);
+      // Answered: a second shortcut on it is refused.
+      expect((await f.call('POST', '/api/autonomy/shortcut', me, { card: id, task: task.id, kind })).status).toBe(409);
+      // Undo: back to exactly what it was.
+      const undone = (await f.call('POST', '/api/user/autonomy/undo', me, { version: done.body.undo })).body;
+      expect([kind, undone.preset, undone.table, undone.exceptions]).toEqual([kind, before.preset, before.table, before.exceptions]);
+    }
+    // A card its Authorizer decides offers none, and the route refuses one.
+    await card(task.id, 'el_routed', subject, 'avatar');
+    expect((await f.call('POST', '/api/autonomy/shortcut', me, { card: 'el_routed', task: task.id, kind: 'here' })).status).toBe(403);
+    // A shortcut the card did not offer is refused.
+    await card(task.id, 'el_none', { ...subject, shortcuts: [] });
+    expect((await f.call('POST', '/api/autonomy/shortcut', me, { card: 'el_none', task: task.id, kind: 'preset' })).status).toBe(400);
+  });
+});

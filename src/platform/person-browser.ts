@@ -62,6 +62,8 @@ export const siteOkKey = (owner: string, taskId: string, site: string) => `perso
 export const pausedKey = (owner: string, taskId: string) => `autonomy:paused:browser:${owner}:${taskId}`;
 /** Policy breaches counted (planned/autonomy § Old extensions (b)), per organization and in all. */
 export const breachKey = (organizationId?: string) => organizationId ? `autonomy:breaches:${organizationId}` : 'autonomy:breaches';
+/** A person's own count (Profile → Autonomy shows it). */
+export const personBreachKey = (userId: string) => `autonomy:breaches:user:${userId}`;
 const LOG_KEPT = 500;
 /** How long one command may take in the browser (a page load, wait_for's longest wait). */
 const COMMAND_MS = 75_000;
@@ -379,6 +381,12 @@ export class PersonBrowser {
   }
 
   /** Every browser of a person gets its policy again (a table, Stop or sharing changed). */
+  /** A task's Autonomy field changed (only ever stricter once started): every browser it is attached to gets its new policy at once. */
+  async taskChanged(taskId: string): Promise<void> {
+    this.deps.autonomy.forgetTask();
+    for (const connection of this.deps.hub.attachedTo(taskId)) await this.syncPolicy(connection).catch(() => undefined);
+  }
+
   async pushPolicies(userId: string): Promise<void> {
     for (const connection of this.deps.hub.online(userId)) await this.syncPolicy(connection).catch(() => undefined);
   }
@@ -420,6 +428,8 @@ export class PersonBrowser {
 
   /** Policy breaches counted so far (an organization's, or all). */
   async breaches(organizationId?: string): Promise<number> { return Number(await this.deps.store.kvGet(breachKey(organizationId))) || 0; }
+  /** Breaches by old extensions in this person's browser. */
+  async personBreaches(userId: string): Promise<number> { return Number(await this.deps.store.kvGet(personBreachKey(userId))) || 0; }
 
   // ── an agent's command ───────────────────────────────────────────────────
   /**
@@ -680,7 +690,7 @@ export class PersonBrowser {
   private async breach(context: Context, what: string, detail: Record<string, unknown>): Promise<void> {
     const { store } = this.deps;
     await store.kvSet(pausedKey(context.owner, context.task.id), JSON.stringify({ what, at: Date.now() }));
-    for (const key of [breachKey(context.organizationId), breachKey()]) {
+    for (const key of [breachKey(context.organizationId), breachKey(), personBreachKey(context.owner)]) {
       for (let attempt = 0; attempt < 5; attempt++) {
         const raw = await store.kvGet(key);
         if (await store.kvCompareAndSet(key, raw, String((Number(raw) || 0) + 1))) break;

@@ -131,7 +131,8 @@ async function connect(now = false) {
       retryMs = 1000;
       const { stopped = false } = await local('stopped');
       const map = await agents();
-      ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped,
+      // `policy.decide`: it asks tavya (decide()) before every action its rules flag, and acknowledges each policy it is sent.
+      ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped, policy: { decide: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => { void onMessage(ws, event.data); };
@@ -173,6 +174,8 @@ async function onMessage(ws, data) {
     await setLocal({ user: message.user ?? (await local('user')).user, policy: message.policy, consoleHosts: message.consoleHosts ?? [] });
     if (message.policy?.stopped && !(await local('stopped')).stopped) await stopAll('stopped from tavya', false);
     if (message.policy && !message.policy.stopped && (await local('stopped')).stopped) await setLocal({ stopped: false });
+    // Held from now on: until tavya hears this, it treats every action from this browser as one to ask about.
+    if (message.policy?.policyVersion !== undefined) reply(ws, { type: 'policy-ack', version: message.policy.policyVersion });
     return badge();
   }
   if (message.type === 'command') {
@@ -371,6 +374,9 @@ async function unapproved(verdict, site, approved) {
   return actionAsks(await sensitiveSites(), policy, verdict, site);
 }
 
+/** What a flagged action did, for tavya's audit (it checks what ran without its approval). */
+const did = (verdict, site) => verdict ? { did: { kind: verdict.kind, label: verdict.label, site } } : {};
+
 /** `rules`: these rules judged it (tavya re-judges an older extension's). A payment says what totals the page shows, for a spend the person approved. */
 async function needsApproval(verdict, site, extra = {}, tabId) {
   const totals = verdict.kind === 'purchase' && tabId !== undefined
@@ -491,7 +497,7 @@ async function act(name, args, task, approved, logged) {
       await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
       const result = await outcome(tabId, pageId);
       await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-      return { ...result, clicked: described.label || described.tag };
+      return { ...result, clicked: described.label || described.tag, ...did(verdict, site) };
     }
     case 'fill': {
       const { tabId, pageId } = await page(task, args.page_id);
@@ -524,7 +530,7 @@ async function act(name, args, task, approved, logged) {
         await cdp.press(tabId, args.key);
         const result = await outcome(tabId, pageId);
         await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-        return result;
+        return { ...result, ...did(verdict, site) };
       }
       await logged(site);
       return await pageInfo(tabId, pageId);
@@ -570,7 +576,7 @@ async function act(name, args, task, approved, logged) {
       if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
       await cdp.upload(tabId, target, name, String(args.type ?? ''), String(args.data ?? ''));
       await logged(site, approved ? 'done (approved)' : 'done', 'upload');
-      return { ...(await pageInfo(tabId, pageId)), uploaded: name };
+      return { ...(await pageInfo(tabId, pageId)), uploaded: name, ...did(verdict, site) };
     }
     default:
       throw refuse(`Unknown action ${name}`, { code: 'bad_request' });
@@ -611,7 +617,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     void (async () => {
       const { site } = await checkPage(tabId).catch(() => ({ site: '' }));
       const { policy } = await local('policy');
-      if (site && siteRule(policy, site).downloads) return;
+      // `downloads: 'allow'`: tavya's decide() lets every task here download, on any site it may open.
+      if (site && (policy?.downloads === 'allow' || siteRule(policy, site).downloads)) return;
       entry.notes.push(`A download (${params.suggestedFilename || 'a file'}) was stopped: downloads are off for ${site || 'this site'}. The person can turn them on for it in the extension.`);
       blockDownload(params.url);
     })();
