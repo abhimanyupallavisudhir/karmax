@@ -35,7 +35,7 @@ const ANSWER = [
     // A person may reply: forms said in the conversation are live.
     const followUp = { name: 'followUp', label: 'Send', enabled: true };
     let view = { taskId: 't', projectId: 'p', title: task.title, workflow: 'software-dev', stage: 'do', status: 'active', actions: [followUp], state: {},
-      messages: [{ id: 'm1', role: 'user', text: 'Model each dynasty on its own', ts: 1 }],
+      messages: [{ id: 'm1', role: 'user', text: 'Model each dynasty on its own', ts: 1 }, { id: 'm2', role: 'agent', text: 'An **earlier** answer about Magadha', ts: 2 }],
       agentTurn: { turnId: 'turn-8', role: 'do', state: 'running' } };
     let window = [{ seq: 10, type: 'agent.activity', taskId: 't', ts: 10, payload: { ...turn, id: 'turn', kind: 'turn', phase: 'started', title: 'Agent started working' } }];
     const { sockets } = await fakeConsole(context, { project, tasks: [task], schema, api(p) {
@@ -66,6 +66,33 @@ const ANSWER = [
     send('agent.output', { ...turn, text: `${ANSWER}\n\nMore to come`, source: 'assistant' });
     await bubble.getByText('More to come').waitFor();
 
+    // Streaming neither pushes the conversation out of the render cache (each
+    // version is drawn once) nor typesets math in text about to be replaced:
+    // once the stream pauses, at most.
+    await page.evaluate(() => {
+      const md = globalThis.KarmaxMarkdown;
+      window.rendered = [];
+      const render = md.renderMarkdown;
+      md.renderMarkdown = (src, opts) => { window.rendered.push(String(src)); return render(src, opts); };
+      window.liveTypesets = 0;
+      window.MathJax = { typesetPromise: async (nodes) => { if (nodes.some((node) => node.closest('#live-bubble'))) window.liveTypesets++; } };
+      md.ensureMathJax = () => Promise.resolve(true);
+    });
+    const long = 'A sentence about the kingdoms of the Gangetic plain. '.repeat(500);
+    for (let i = 1; i <= 170; i++) {
+      send('agent.output', { ...turn, text: `${ANSWER}\n\n${long}\n\nMath $x^{${i}}$, version ${i}.`, source: 'assistant' });
+      await page.waitForFunction((n) => document.querySelector('#live-bubble .live-text')?.textContent.includes(`version ${n}.`), i);
+    }
+    assert.equal(await page.evaluate(() => window.liveTypesets), 0, 'no math typeset while text streams');
+    await page.waitForFunction(() => window.liveTypesets === 1, null, { timeout: 3000 });
+    // A repaint of the page draws the conversation from the cache: what was said is not rendered again.
+    await page.evaluate(() => { window.rendered = []; });
+    send('agent.activity', { ...turn, id: 'status-1', kind: 'status', phase: 'completed', title: 'Reading the sources' });
+    await page.locator('#ck-thread').getByText('Reading the sources').waitFor();
+    assert.ok(!(await page.evaluate(() => window.rendered.some((src) => src.includes('answer about Magadha')))), 'the conversation stays cached');
+    send('agent.output', { ...turn, text: `${ANSWER}\n\nMore to come`, source: 'assistant' });
+    await page.waitForFunction(() => document.querySelector('#live-bubble .live-text')?.textContent.trim().endsWith('More to come'));
+
     // 2. The world is lost: the store keeps the draft as an interrupted message, then the turn fails.
     const kept = send('agent.activity', { ...turn, id: 'interrupted:1000', kind: 'message', phase: 'completed', interrupted: true, title: `${ANSWER}\n\nMore to come` });
     const failed = send('agent.activity', { ...turn, id: 'turn', kind: 'turn', phase: 'failed', title: 'Agent turn failed', detail: 'lost the connection to the agent' });
@@ -92,6 +119,10 @@ const ANSWER = [
     send('agent.output', { ...turn, attempt: 2, text: 'That critique is spot-on', source: 'assistant' });
     await bubble.getByText('That critique is spot-on').waitFor();
     await check('beside the retry');
+
+    // 4. The first try completes its message after all (it ran on beside the retry): its kept copy is emptied and goes.
+    send('agent.activity', { ...turn, id: 'interrupted:1000', kind: 'message', phase: 'completed', interrupted: true, title: '' });
+    await page.waitForFunction(() => !document.querySelector('#ck-thread .msg.agent.interrupted'));
 
     assert.deepEqual(errors, []);
     console.log('Interrupted message: ok');

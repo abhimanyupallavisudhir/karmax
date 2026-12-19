@@ -5891,8 +5891,8 @@ function wireTexToggles(root) {
 // A message body: Markdown when enabled, otherwise the previous plain-escaped
 // text (the .msg-text pre-wrap handles its newlines). The caller adds the `md`
 // class so the two whitespace models don't collide.
-function renderMessageBody(text, math = mathjaxEnabled()) {
-  return markdownEnabled() ? renderMarkdown(text, { math }) : esc(text);
+function renderMessageBody(text, math = mathjaxEnabled(), render = {}) {
+  return markdownEnabled() ? renderMarkdown(text, { math }, render) : esc(text);
 }
 
 // A little copy control for a message bubble — copies the raw source text (the
@@ -5998,13 +5998,15 @@ function wireMessageCopies(root = document) {
 // Every repaint of a task page renders each message drawn, and rendering
 // (sanitizing above all) is most of a repaint's cost: the cache holds the
 // messages of a conversation window and more, least recently used out first.
-function renderMarkdown(src, opts = {}) {
+// Text still streaming is drawn uncached (`cached: false`): each of its
+// versions is drawn once, and would push the conversation's out.
+function renderMarkdown(src, opts = {}, { cached = true } = {}) {
+  if (!cached) return markdownHtml(src, opts);
   const cache = renderMarkdown.cache ||= new Map();
   const key = JSON.stringify([src, opts]);
   const hit = cache.get(key);
   if (hit !== undefined) { cache.delete(key); cache.set(key, hit); return hit; }
-  // Absolute links may name a page of this console (installLinkRouter opens those in place).
-  const html = highlightFences(globalThis.KarmaxMarkdown.renderMarkdown(src, opts).replace(/<a href="((?:\/|https?:)[^"]*)"/g, '<a href="$1" data-app-link'));
+  const html = markdownHtml(src, opts);
   const size = key.length + html.length;
   if (size <= 64_000) {
     cache.set(key, html);
@@ -6016,6 +6018,10 @@ function renderMarkdown(src, opts = {}) {
     }
   }
   return html;
+}
+function markdownHtml(src, opts) {
+  // Absolute links may name a page of this console (installLinkRouter opens those in place).
+  return highlightFences(globalThis.KarmaxMarkdown.renderMarkdown(src, opts).replace(/<a href="((?:\/|https?:)[^"]*)"/g, '<a href="$1" data-app-link'));
 }
 function ensureMathJax() {
   return globalThis.KarmaxMarkdown.ensureMathJax();
@@ -6127,13 +6133,15 @@ function requestHighlighter(html) {
 function typesetMath(root) {
   const scope = root || document.getElementById('ck-thread');
   const enabled = () => mathjaxEnabled();
-  if (!scope || !enabled() || !scope.querySelector('.md-math')) return;
-  ensureMathJax().then(() => {
+  if (!scope || !enabled() || !scope.querySelector('.md-math')) return Promise.resolve();
+  return ensureMathJax().then(() => {
     if (!scope.isConnected || !enabled() || !window.MathJax || !window.MathJax.typesetPromise) return;
-    const pending = [...scope.querySelectorAll('.md-math')].filter((node) => !node.dataset.typeset);
+    // Text still streaming is typeset only when it pauses (typesetLiveMath).
+    const live = !!scope.closest('.live-text');
+    const pending = [...scope.querySelectorAll('.md-math')].filter((node) => !node.dataset.typeset && (live || !node.closest('.live-text')));
     if (!pending.length) return;
     pending.forEach((node) => { node.dataset.typeset = '1'; });
-    window.MathJax.typesetPromise(pending).catch(() => {
+    return window.MathJax.typesetPromise(pending).catch(() => {
       pending.forEach((node) => { delete node.dataset.typeset; });
     });
   });
@@ -14868,7 +14876,20 @@ function liveBubbleInner(v, live, stop = '') {
     messageCopyButton(live.text)}</div><div class="msg-text live-text${markdownEnabled() ? ' md' : ''}">${liveTextHtml(v, live)}</div>`;
 }
 function liveTextHtml(v, live) {
-  return renderAgentMessageBody(live.text, v, mathjaxEnabled(), { key: `live:${live.turnId}`, live: false });
+  return renderAgentMessageBody(live.text, v, mathjaxEnabled(), { key: `live:${live.turnId}`, live: false }, { cached: false });
+}
+// Math in streaming text is typeset once the stream pauses, never in text the
+// next publication replaces; the reader's place holds as formulas change height.
+const LIVE_MATH_PAUSE_MS = 600;
+function typesetLiveMath(el) {
+  if (!el || !mathjaxEnabled()) return;
+  clearTimeout(el.liveMathTimer);
+  el.liveMathTimer = setTimeout(() => {
+    if (!el.isConnected) return;
+    const thread = el.closest('#ck-thread');
+    const before = thread && captureConversationScroll(thread);
+    typesetMath(el).then(() => { if (thread?.isConnected && before) restoreConversationScroll(thread, before); });
+  }, LIVE_MATH_PAUSE_MS);
 }
 // Patch a drawn bubble's text in place (its Stop keeps its listener); false
 // when it shows another speaker, or none, and must be drawn again.
@@ -14878,7 +14899,7 @@ function paintLiveText(el, v, live) {
   text.innerHTML = liveTextHtml(v, live);
   const copy = el.querySelector('.msg-copy');
   if (copy) copy.dataset.copyMsg = live.text;
-  if (mathjaxEnabled()) typesetMath(text);
+  typesetLiveMath(text);
   return true;
 }
 // Streamed text arrives every 150 ms per agent: draw it at most once a frame.
@@ -16396,6 +16417,7 @@ function renderTaskPage() {
     wireMessageCopies(thread);
     wireMessageForms(thread, v);
     typesetMath(thread);
+    thread.querySelectorAll('.live-text').forEach(typesetLiveMath);
     paintConversationSearch(thread);
   }
   restoreFocus(main, focusState);
@@ -19571,17 +19593,20 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
     if (entry.activity.kind !== 'message') continue;
     lastProviderMessage.set(`${entry.activityGroup}/${conversationTextKey(entry.activity.title)}`, entry);
   }
+  // An interrupted message a completed one carried after all is emptied (Store.dropCarriedInterruptions): gone.
   const visibleActivities = [...activities.values()].filter((entry) =>
     entry.activity.kind !== 'message'
-      || lastProviderMessage.get(`${entry.activityGroup}/${conversationTextKey(entry.activity.title)}`) === entry);
+      || (!entry.activity.interrupted || entry.activity.title)
+        && lastProviderMessage.get(`${entry.activityGroup}/${conversationTextKey(entry.activity.title)}`) === entry);
+  // What an agent said: an interrupted message never stands in for a message the view holds.
   const providerTexts = new Set(
     visibleActivities
-      .filter((entry) => entry.activity.kind === 'message')
+      .filter((entry) => entry.activity.kind === 'message' && !entry.activity.interrupted)
       .map((entry) => conversationTextKey(entry.activity.title)),
   );
   const providerGroupTexts = new Set(
     visibleActivities
-      .filter((entry) => entry.activity.kind === 'message')
+      .filter((entry) => entry.activity.kind === 'message' && !entry.activity.interrupted)
       .map((entry) => `${entry.activityGroup}/${conversationTextKey(entry.activity.title)}`),
   );
   // Every message carries the epoch-ms time it was written. Transcripts finished
@@ -20113,8 +20138,8 @@ function renderWaitDetail(text, v = S.view, math = mathjaxEnabled(), form = null
   return html + esc(String(text).slice(at));
 }
 
-function renderAgentMessageBody(text, v = S.view, math = mathjaxEnabled(), form = null) {
-  return withMessageForms(markdownEnabled() ? annotateWorldFileLinks(renderMessageBody(text, math), v) : plainWithFormBlocks(text, v), form, v);
+function renderAgentMessageBody(text, v = S.view, math = mathjaxEnabled(), form = null, render = {}) {
+  return withMessageForms(markdownEnabled() ? annotateWorldFileLinks(renderMessageBody(text, math, render), v) : plainWithFormBlocks(text, v), form, v);
 }
 
 // With Markdown rendering off an agent's text stays plain, but its forms are
@@ -25448,7 +25473,7 @@ function updateLiveBubble() {
   if (!paintLiveText(b, S.view, live)) {
     b.innerHTML = liveBubbleInner(S.view, live);
     wireMessageCopies(b);
-    if (mathjaxEnabled()) typesetMath(b);
+    typesetLiveMath(b.querySelector('.live-text'));
   }
   if (!thread) return;
   restoreConversationScroll(thread, before);

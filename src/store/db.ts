@@ -165,7 +165,7 @@ import { coordinatorSetting } from '../domain/coordinator.js';
 import { agentHistoryArchive, type AgentHistoryArchive, type AgentHistoryRow } from './agent-histories.js';
 import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
-import { liveSpeaker, settlesLiveOutput, unsettledDraft, type LiveDraft } from '../domain/live-output.js';
+import { carries, completesMessage, liveSpeaker, sameAttempt, settlesLiveOutput, unsettledDraft, type AttemptRecord, type LiveDraft } from '../domain/live-output.js';
 import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
 import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
@@ -6215,6 +6215,10 @@ export class Store {
     // an already-finished task is not a repeated delete over the same rows.
     const settledNow = PRUNE_OUTPUT_STATUS.has(view.status) && !PRUNE_OUTPUT_STATUS.has(prev?.lastView?.status ?? '');
     if (settledNow) (await this.pruneAgentOutput(taskId));
+    // A failed task keeps its stream for people to read, but no turn of it streams
+    // on: what its agents showed becomes interrupted messages now, also when no
+    // turn recorded its end (reconcile found its run dead: a worker that died).
+    else if (view.status === 'failed' && prev?.lastView?.status !== 'failed') (await this.settleAllLiveOutput(taskId));
     if (['done', 'cancelled', 'failed'].includes(view.status)) (await this.retireTaskSpendRequests(taskId, view.status));
     if (prev && SETTLES_REQUESTS.has(view.status) && !SETTLES_REQUESTS.has(prev.lastView?.status ?? ''))
       (await this.settleRequests(prev.projectId, taskId, view.status));
@@ -9551,6 +9555,9 @@ export class Store {
         .prepare('INSERT INTO events (taskId, type, ts, payload, origin) VALUES (?, ?, ?, ?, ?)')
         .run(ev.taskId, ev.type, ev.ts, jsonText(ev.payload), PROCESS_EVENT_ORIGIN));
       const seq = Number(info.lastInsertRowid);
+      // A message its attempt completed after all carries what was kept of it: that copy is dropped.
+      const completes = completesMessage(ev);
+      if (completes) (await this.dropCarriedInterruptions(ev.taskId, completes));
       if (ev.type === 'view.updated' && ev.payload.status === 'done')
         (await this.db.prepare('UPDATE tasks SET completedAt=? WHERE id=? AND completedAt IS NULL').run(ev.ts, ev.taskId));
       (await this.materializeInbox(seq, ev));
@@ -9574,70 +9581,121 @@ export class Store {
       (await this.lockTask(ev.taskId));
       const next = ev.payload as LiveDraft;
       const speaker = liveSpeaker(next);
-      // Another turn or attempt of this agent publishing first keeps what the last one showed.
-      (await this.settleLiveOutput(ev.taskId, speaker, (draft) => draft.turnId !== next.turnId || draft.attempt !== next.attempt));
-      // Each agent's own: two agents sharing a role (Agent 1 beside the main one) never replace each other's.
-      (await this.db.prepare(`DELETE FROM events WHERE type = 'agent.output' AND taskId = ?
-        AND json_extract(payload, '$.source') = 'assistant'
-        AND COALESCE(json_extract(payload, '$.participant'), json_extract(payload, '$.role')) = ?`)
-        .run(ev.taskId, speaker));
+      // One row per agent and attempt: it replaces only its own attempt's last
+      // (Agent 1 beside the main one, or an old attempt still streaming beside
+      // its retry, never replaces another's). Those of attempts that are over
+      // were settled when they ended (settlesLiveOutput).
+      for (const draft of await this.liveDrafts(ev.taskId)) {
+        // (One that names no turn, written before drafts did, is replaced by any.)
+        if (draft.speaker === speaker && (sameAttempt(draft.payload, next) || draft.payload.turnId == null))
+          (await this.db.prepare('DELETE FROM events WHERE seq = ?').run(draft.seq));
+      }
       return this.appendEvent(ev);
     });
   }
 
-  /** What an agent showed people stays in the conversation. Its streamed text
-   *  (a draft: `agent.output`, one row per agent) is replaced by its next
-   *  publication and deleted when the task ends; a turn that ends without the
-   *  message that completes it (a lost world, a deploy, a person's Stop, a
-   *  retry) would leave nothing of what was read (pramana#231). So each draft
-   *  of `speaker` (every agent's when undefined) that `which` names is kept as
-   *  an interrupted message (`agent.activity` of kind `message`, `interrupted:
-   *  true`, at the time it was last shown) unless its own turn and attempt
-   *  carry it: the attempt completed (its answer is the turn's result), or a
-   *  completed message of that attempt holds its whole text. A settled draft is
-   *  deleted, so it is never kept twice. Callers hold the task's lock. */
-  async settleLiveOutput(taskId: string, speaker: string | undefined, which: (draft: LiveDraft) => boolean = () => true): Promise<number> {
-    const rows = (await this.db.prepare(`SELECT seq, ts, payload FROM events WHERE taskId = ? AND type = 'agent.output'
+  /** A task's drafts: its assistants' streamed text (one SELECT; parsed here, never matched in SQL). */
+  private async liveDrafts(taskId: string): Promise<{ seq: number; ts: number; speaker: string; payload: LiveDraft }[]> {
+    const rows = (await this.db.prepare(`SELECT seq, ts, payload FROM events WHERE type = 'agent.output' AND taskId = ?
       AND json_extract(payload, '$.source') = 'assistant' ORDER BY seq`).all(taskId)) as { seq: number; ts: number; payload: string }[];
+    return rows.map((row) => {
+      const payload = JSON.parse(row.payload) as LiveDraft;
+      return { seq: Number(row.seq), ts: Number(row.ts), speaker: liveSpeaker(payload), payload };
+    });
+  }
+
+  /** What an agent showed people stays in the conversation. Its streamed text
+   *  (a draft: `agent.output`, one row per agent and attempt) is replaced by
+   *  its attempt's next publication and deleted when the task ends; an attempt
+   *  that is over without the message that completes it (a lost world, a
+   *  deploy, a person's Stop, a retry) would leave nothing of what was read
+   *  (pramana#231). So each draft of `speaker` (every agent's when undefined)
+   *  that `which` names is kept as an interrupted message (`agent.activity` of
+   *  kind `message`, `interrupted: true`, at the time it was last shown) unless
+   *  its own turn and attempt carry it (unsettledDraft), then deleted. Callers
+   *  hold the task's lock. */
+  async settleLiveOutput(taskId: string, speaker: string | undefined, which: (draft: LiveDraft) => boolean = () => true): Promise<number> {
     let settled = 0;
-    for (const row of rows) {
-      const draft = JSON.parse(row.payload) as LiveDraft;
-      if (speaker !== undefined && liveSpeaker(draft) !== speaker) continue;
-      if (!which(draft)) continue;
+    for (const draft of await this.liveDrafts(taskId)) {
+      if (speaker !== undefined && draft.speaker !== speaker) continue;
+      if (!which(draft.payload)) continue;
       // One that names no turn (written before drafts did) cannot be placed: left as before.
-      if (typeof draft.turnId !== 'string' || draft.attempt == null) continue;
-      if ((await this.keepInterruptedText(taskId, draft, { id: `interrupted:${row.seq}`, ts: Number(row.ts) })) !== undefined) settled++;
-      (await this.db.prepare('DELETE FROM events WHERE seq = ?').run(row.seq));
+      if (typeof draft.payload.turnId !== 'string' || draft.payload.attempt == null) continue;
+      if ((await this.keepInterruptedText(taskId, draft.payload, draft.ts)) !== undefined) settled++;
+      (await this.db.prepare('DELETE FROM events WHERE seq = ?').run(draft.seq));
     }
     return settled;
   }
 
-  /** Keep `draft` as an interrupted message with step id `at.id` at time
-   *  `at.ts`, unless its own attempt carries it (unsettledDraft) or that step
-   *  exists already: its seq, else undefined. settleLiveOutput's write, and
-   *  the operator's for text found only in a session (restore-interrupted-message). */
-  async keepInterruptedText(taskId: string, draft: LiveDraft, at: { id: string; ts: number }): Promise<number | undefined> {
+  /** Every draft a task's agents still show, kept unless carried: a task that
+   *  failed (also one reconcile found dead, which recorded no turn's end) or
+   *  ended. */
+  async settleAllLiveOutput(taskId: string): Promise<number> {
     return this.db.transaction(async () => {
       (await this.lockTask(taskId));
-      if (draft.turnId != null && draft.attempt != null && (await this.db.prepare('SELECT 1 FROM agent_steps WHERE taskId = ? AND turn = ? AND step = ?')
-        .get(taskId, stepKey(this.db.dialect, `${draft.turnId}/${draft.attempt}`), stepKey(this.db.dialect, at.id)))) return undefined;
-      const kept = unsettledDraft(draft, await this.attemptActivities(taskId, draft));
-      if (!kept) return undefined;
-      return this.appendEvent({ taskId, type: 'agent.activity', ts: at.ts, payload: { id: at.id, ...kept } });
+      return this.settleLiveOutput(taskId, undefined);
     });
   }
 
-  /** The turn markers and messages one attempt of a draft's turn recorded. */
-  private async attemptActivities(taskId: string, draft: LiveDraft): Promise<Record<string, unknown>[]> {
-    if (!draft.turnId || draft.attempt == null) return [];
-    await this.countBeforeRead(taskId);
-    const turn = (await this.db.prepare('SELECT first, last FROM agent_turns WHERE taskId = ? AND turn = ?')
-      .get(taskId, stepKey(this.db.dialect, `${draft.turnId}/${draft.attempt}`))) as { first: number; last: number } | undefined;
-    if (!turn) return [];
-    // Only its turn's markers and messages are read, not every step's output.
-    return ((await this.db.prepare(`SELECT payload FROM events WHERE taskId = ? AND type = 'agent.activity' AND seq >= ? AND seq <= ?
-      AND (payload LIKE '{"id":"turn",%' OR payload LIKE '%"kind":"message"%') ORDER BY seq`)
-      .all(taskId, Number(turn.first), Number(turn.last))) as { payload: string }[]).map((row) => JSON.parse(row.payload));
+  /** Keep `draft` as an interrupted message of its attempt at time `ts`,
+   *  unless its attempt carries it or kept it already (unsettledDraft): its
+   *  seq, else undefined. settleLiveOutput's write, and the operator's for text
+   *  found only in a session (restore-interrupted-message). */
+  async keepInterruptedText(taskId: string, draft: LiveDraft, ts: number): Promise<number | undefined> {
+    return this.db.transaction(async () => {
+      (await this.lockTask(taskId));
+      if (typeof draft.turnId !== 'string' || draft.attempt == null) return undefined;
+      const kept = unsettledDraft(draft, await this.attemptRecord(taskId, draft));
+      if (!kept) return undefined;
+      return this.appendEvent({ taskId, type: 'agent.activity', ts, payload: kept });
+    });
+  }
+
+  /** What would become of `draft` (the operator's dry run): the message that
+   *  keepInterruptedText would write, or undefined. Reads only, also on a
+   *  read-only database: steps not counted yet (`stepsPending`) are counted
+   *  first by the write, so the answer may change. */
+  async interruptedTextPreview(taskId: string, draft: LiveDraft): Promise<{ message?: Record<string, unknown>; stepsPending: boolean }> {
+    const stepsPending = !!(await this.db.prepare('SELECT 1 FROM agent_steps_pending WHERE taskId = ?').get(taskId));
+    if (typeof draft.turnId !== 'string' || draft.attempt == null) return { stepsPending };
+    const message = unsettledDraft(draft, await this.attemptRecord(taskId, draft, { count: false }));
+    return { ...(message ? { message } : {}), stepsPending };
+  }
+
+  /** What one attempt recorded that decides whether its draft is carried,
+   *  read through its steps (one row each, by key): its turn marker first, and
+   *  only if it did not complete, the latest of its messages. */
+  private async attemptRecord(taskId: string, of: { turnId?: unknown; attempt?: unknown }, opts: { count?: boolean } = {}): Promise<AttemptRecord> {
+    if (opts.count !== false) await this.countBeforeRead(taskId);
+    const turn = stepKey(this.db.dialect, `${String(of.turnId)}/${String(of.attempt)}`);
+    const marker = (await this.db.prepare(`SELECT e.payload FROM agent_steps s JOIN events e ON e.seq = s.last
+      WHERE s.taskId = ? AND s.turn = ? AND s.step = ?`).get(taskId, turn, 'turn')) as { payload: string } | undefined;
+    if (marker && (JSON.parse(marker.payload) as { phase?: unknown }).phase === 'completed') return { completed: true, messages: [], kept: [] };
+    const rows = (await this.db.prepare(`SELECT s.step, e.payload FROM agent_steps s JOIN events e ON e.seq = s.last
+      WHERE s.taskId = ? AND s.turn = ? AND e.payload LIKE '%"kind":"message"%' ORDER BY s.first`).all(taskId, turn)) as { step: string; payload: string }[];
+    const messages: string[] = [];
+    const kept: { step: string; title: string }[] = [];
+    for (const row of rows) {
+      const said = JSON.parse(row.payload) as { id?: unknown; kind?: unknown; phase?: unknown; title?: unknown; interrupted?: unknown; bySubagent?: unknown };
+      if (said.kind !== 'message' || typeof said.title !== 'string') continue;
+      if (said.interrupted) kept.push({ step: String(said.id), title: said.title });
+      else if (said.phase === 'completed' && !said.bySubagent) messages.push(said.title);
+    }
+    return { completed: false, messages, kept };
+  }
+
+  /** An attempt that completed a message after its draft was kept (an old
+   *  attempt still running beside its retry) said it after all: each of its
+   *  interrupted messages that message holds is emptied, so it is not shown
+   *  twice. Callers hold the task's lock. */
+  private async dropCarriedInterruptions(taskId: string, message: { title: string; turnId?: unknown; attempt?: unknown; role?: unknown; participant?: unknown }): Promise<void> {
+    const record = await this.attemptRecord(taskId, message);
+    for (const kept of record.kept) {
+      if (!kept.title || !carries(message.title, kept.title)) continue;
+      (await this.appendEvent({ taskId, type: 'agent.activity', ts: Date.now(), payload: {
+        id: kept.step, kind: 'message', phase: 'completed', interrupted: true, title: '', turnId: message.turnId, attempt: message.attempt,
+        ...(message.role != null ? { role: message.role } : {}), ...(message.participant != null ? { participant: message.participant } : {}) } }));
+    }
   }
 
   /** Append only while the task exists, atomically with that check, so work

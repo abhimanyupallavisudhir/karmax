@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Store } from '../src/store/db.js';
 import { unsettledDraft } from '../src/domain/live-output.js';
+import { withRefusedForms } from '../src/domain/message-forms.js';
 import { storeBackends } from './helpers/store-backends.js';
 
 /**
@@ -33,6 +34,12 @@ async function events(store: Store, taskId: string) {
 }
 const interrupted = async (store: Store, taskId: string) =>
   (await events(store, taskId)).filter((event) => event.type === 'agent.activity' && event.payload.interrupted);
+/** The interrupted messages people see: each step's latest, unless a completed message emptied it. */
+async function shown(store: Store, taskId: string) {
+  const latest = new Map<string, Record<string, any>>();
+  for (const event of await interrupted(store, taskId)) latest.set(`${event.payload.turnId}/${event.payload.attempt}/${event.payload.id}`, event.payload);
+  return [...latest.values()].filter((payload) => payload.title);
+}
 const drafts = async (store: Store, taskId: string) =>
   (await events(store, taskId)).filter((event) => event.type === 'agent.output');
 
@@ -88,14 +95,92 @@ describe.each(storeBackends)('what an agent showed stays ($name)', ({ open }) =>
     } finally { await store.close(); }
   });
 
-  it('keeps the first try when a retry publishes before its start is recorded', async () => {
+  it('keeps each attempt\'s draft apart, and the first try once the retry starts', async () => {
     const { store, taskId } = await fixture();
     try {
       await store.appendEvent(turnEvent(taskId, 'started', 1));
       await store.appendLiveOutput(draft(taskId, ANSWER, 1));
+      // The retry publishes before its start is recorded: neither replaces the other, nothing is settled yet.
       await store.appendLiveOutput(draft(taskId, 'That critique is spot-on', 2));
+      expect(await interrupted(store, taskId)).toHaveLength(0);
+      expect((await drafts(store, taskId)).map((event) => event.payload.text)).toEqual([ANSWER, 'That critique is spot-on']);
+      await store.appendEvent(turnEvent(taskId, 'started', 2));
       expect((await interrupted(store, taskId)).map((event) => event.payload.title)).toEqual([ANSWER]);
       expect((await drafts(store, taskId)).map((event) => event.payload.text)).toEqual(['That critique is spot-on']);
+    } finally { await store.close(); }
+  });
+
+  it('leaves a retry\'s draft alone when the old attempt\'s failure is recorded late', async () => {
+    const { store, taskId } = await fixture();
+    try {
+      // Temporal timed out attempt 1's heartbeat and started attempt 2 while attempt 1 still ran.
+      await store.appendEvent(turnEvent(taskId, 'started', 1));
+      await store.appendEvent(turnEvent(taskId, 'started', 2));
+      await store.appendLiveOutput(draft(taskId, 'Attempt two is still wri', 2));
+      await store.appendEvent(turnEvent(taskId, 'failed', 1));
+      expect(await interrupted(store, taskId)).toHaveLength(0);
+      expect((await drafts(store, taskId)).map((event) => event.payload.text)).toEqual(['Attempt two is still wri']);
+      await store.appendLiveOutput(draft(taskId, 'Attempt two is still writing.', 2));
+      await store.appendEvent(message(taskId, 'Attempt two is still writing.', 2));
+      await store.appendEvent(turnEvent(taskId, 'completed', 2));
+      expect(await shown(store, taskId)).toEqual([]);
+    } finally { await store.close(); }
+  });
+
+  it('keeps one copy of an old attempt that streams beside its retry, and none once it says it after all', async () => {
+    const { store, taskId } = await fixture();
+    try {
+      await store.appendEvent(turnEvent(taskId, 'started', 1));
+      await store.appendLiveOutput(draft(taskId, 'One', 1));
+      await store.appendEvent(turnEvent(taskId, 'started', 2));
+      // Ten publications, the two attempts taking turns: no fragments, and the old one's copy grows in place.
+      let one = 'One', two = 'Two';
+      for (let i = 0; i < 5; i++) {
+        one += ` ${i}`; two += ` ${i}`;
+        await store.appendLiveOutput(draft(taskId, one, 1));
+        await store.appendLiveOutput(draft(taskId, two, 2));
+      }
+      expect((await shown(store, taskId)).map((payload) => [payload.attempt, payload.title])).toEqual([[1, 'One']]);
+      // The retry completes: the old attempt's latest text is kept, as the same message grown.
+      await store.appendEvent(message(taskId, two, 2));
+      await store.appendEvent(turnEvent(taskId, 'completed', 2));
+      expect((await shown(store, taskId)).map((payload) => [payload.attempt, payload.title])).toEqual([[1, one]]);
+      expect(new Set((await interrupted(store, taskId)).map((event) => event.payload.id)).size).toBe(1);
+      // The old attempt completes its message after all: it is not shown twice.
+      await store.appendEvent(message(taskId, `${one} and done.`, 1));
+      expect(await shown(store, taskId)).toEqual([]);
+      // Left: the retry's last draft, which its answer carries (it goes with the next publication).
+      expect((await drafts(store, taskId)).map((event) => event.payload.attempt)).toEqual([2]);
+    } finally { await store.close(); }
+  });
+
+  it('keeps it when the task fails with no end of its turn recorded (its worker died)', async () => {
+    const { store, taskId } = await fixture();
+    try {
+      await store.saveView(taskId, { taskId, stage: 'do', status: 'running', messages: [], state: {} } as any);
+      await store.appendEvent(turnEvent(taskId, 'started', 1));
+      await store.appendLiveOutput(draft(taskId, ANSWER, 1));
+      // Reconcile found the run dead and marked the task failed: no turn marker at all.
+      await store.saveView(taskId, { taskId, stage: 'do', status: 'failed', messages: [], state: {} } as any);
+      expect((await shown(store, taskId)).map((payload) => payload.title)).toEqual([ANSWER]);
+      expect(await drafts(store, taskId)).toHaveLength(0);
+      // Saved again as failed: nothing more.
+      await store.saveView(taskId, { taskId, stage: 'do', status: 'failed', messages: [], state: {} } as any);
+      expect(await interrupted(store, taskId)).toHaveLength(1);
+    } finally { await store.close(); }
+  });
+
+  it('adds nothing when the completed message is its draft with a form refused', async () => {
+    const { store, taskId } = await fixture();
+    try {
+      const asked = 'Which region?\n\n```form\n{"fields": 3}\n```\n';
+      const said = withRefusedForms(asked);
+      expect(said.problems).not.toHaveLength(0);
+      await store.appendEvent(turnEvent(taskId, 'started', 1));
+      await store.appendLiveOutput(draft(taskId, asked, 1));
+      await store.appendEvent(message(taskId, said.text, 1));
+      await store.appendEvent(turnEvent(taskId, 'failed', 1));
+      expect(await interrupted(store, taskId)).toHaveLength(0);
     } finally { await store.close(); }
   });
 
@@ -186,30 +271,39 @@ describe.each(storeBackends)('putting back a lost message ($name)', ({ open }) =
       await store.appendEvent(message(taskId, 'That critique is spot-on', 2));
       await store.appendEvent(turnEvent(taskId, 'completed', 2));
       const lost = { text: ANSWER, source: 'assistant', role: 'do', turnId: TURN, attempt: 1 };
-      const at = { id: 'interrupted:prt_answer', ts: 1797656121005 };
-      const seq = await store.keepInterruptedText(taskId, lost, at);
+      // The dry run says what would be written, and writes nothing.
+      const preview = await store.interruptedTextPreview(taskId, lost);
+      expect(preview).toMatchObject({ stepsPending: false, message: { id: 'interrupted', interrupted: true, title: ANSWER, attempt: 1 } });
+      expect(await interrupted(store, taskId)).toHaveLength(0);
+      const seq = await store.keepInterruptedText(taskId, lost, 1797656121005);
       expect(seq).toBeGreaterThan(0);
-      expect(await store.keepInterruptedText(taskId, lost, at)).toBeUndefined();
+      expect(await store.keepInterruptedText(taskId, lost, 1797656121005)).toBeUndefined();
+      expect((await store.interruptedTextPreview(taskId, lost)).message).toBeUndefined();
       const kept = await interrupted(store, taskId);
-      expect(kept.map((event) => [event.payload.id, event.payload.attempt, event.payload.title])).toEqual([['interrupted:prt_answer', 1, ANSWER]]);
+      expect(kept.map((event) => [event.payload.id, event.payload.attempt, event.payload.title])).toEqual([['interrupted', 1, ANSWER]]);
       // The attempt that completed carries its own answer: nothing is added to it.
-      expect(await store.keepInterruptedText(taskId, { ...lost, text: 'That critique is spot-on', attempt: 2 }, { id: 'interrupted:other', ts: 1 })).toBeUndefined();
+      expect(await store.keepInterruptedText(taskId, { ...lost, text: 'That critique is spot-on', attempt: 2 }, 1)).toBeUndefined();
     } finally { await store.close(); }
   });
 });
 
 describe('unsettledDraft', () => {
   const base = { text: ANSWER, source: 'assistant', role: 'do', turnId: TURN, attempt: 1 };
+  const record = (messages: string[] = [], kept: { step: string; title: string }[] = [], completed = false) => ({ completed, messages, kept });
   it('leaves a draft that names no turn as it was', () => {
-    expect(unsettledDraft({ ...base, turnId: undefined }, [])).toBeUndefined();
-    expect(unsettledDraft({ ...base, text: '  \n' }, [])).toBeUndefined();
+    expect(unsettledDraft({ ...base, turnId: undefined }, record())).toBeUndefined();
+    expect(unsettledDraft({ ...base, text: '  \n' }, record())).toBeUndefined();
   });
-  it('is exact: another attempt\'s message, a sub-agent\'s, or one that holds only part of the text carries nothing', () => {
-    const msg = (title: string, extra = {}) => ({ id: 'm', kind: 'message', phase: 'completed', title, turnId: TURN, attempt: 1, ...extra });
-    expect(unsettledDraft(base, [msg(ANSWER, { attempt: 2 })])).toBeDefined();
-    expect(unsettledDraft(base, [msg(ANSWER, { bySubagent: true })])).toBeDefined();
-    expect(unsettledDraft(base, [msg(ANSWER.slice(0, 20))])).toBeDefined();
-    expect(unsettledDraft(base, [msg(`${ANSWER}\n`)])).toBeUndefined();
-    expect(unsettledDraft({ ...base, text: `${ANSWER}  ` }, [msg(ANSWER)])).toBeUndefined();
+  it('is exact: only the whole text, in a completed message of its own attempt, carries it', () => {
+    expect(unsettledDraft(base, record([ANSWER.slice(0, 20)]))).toBeDefined();
+    expect(unsettledDraft(base, record([`${ANSWER}\n`]))).toBeUndefined();
+    expect(unsettledDraft({ ...base, text: `${ANSWER}  ` }, record([ANSWER]))).toBeUndefined();
+    expect(unsettledDraft(base, record([], [], true))).toBeUndefined();
+  });
+  it('grows the interrupted message it continues; one a message emptied stays emptied', () => {
+    expect(unsettledDraft(base, record([], [{ step: 'interrupted', title: ANSWER.slice(0, 30) }]))?.id).toBe('interrupted');
+    expect(unsettledDraft(base, record([], [{ step: 'interrupted', title: ANSWER }]))).toBeUndefined();
+    expect(unsettledDraft(base, record([], [{ step: 'interrupted', title: '' }]))?.id).toBe('interrupted:2');
+    expect(unsettledDraft(base, record([], [{ step: 'interrupted', title: 'Something else' }]))?.id).toBe('interrupted:2');
   });
 });
