@@ -213,8 +213,17 @@ const OCR_SIDE = 3508;
 /** One file's OCR stops after this many pages, or this long, keeping what it read (`truncated`). */
 export const OCR_PAGES_MAX = 100;
 export const OCR_BUDGET_MS = Number(process.env.KARMAX_DERIVE_OCR_BUDGET_MS) || 240_000;
-/** A page with fewer letters and digits than this in its text layer is taken as scanned (OCR reads it). */
+/**
+ * A page with fewer letters and digits than this in its text layer is taken as
+ * scanned (OCR reads it). 16 sits above what a scan's layer holds by itself — a
+ * page number ("Page 3 of 12": 8), a date (8), a Bates stamp ("ABC0001234": 10),
+ * a scanner app's mark ("CamScanner": 10) — and far below a page of typed text
+ * (hundreds). The PDF extractor counts pages by the same rule (`textless`), so a
+ * PDF it finds with none is one OCR would read nothing of.
+ */
 const SCANNED_PAGE_CHARS = 16;
+/** The 1-based pages of a text layer (letters and digits a page) that OCR reads. */
+const scannedPages = (pages) => pages.flatMap((count, index) => (count < SCANNED_PAGE_CHARS ? [index + 1] : []));
 /** One XML part of an Office file is read up to this size, all of them up to the second. */
 const PART_MAX = 64 * MiB, PARTS_MAX = 256 * MiB;
 
@@ -260,10 +269,10 @@ async function pdfLayer(dir, input) {
   return { text: readHead(file, TEXT_CHARS_MAX * 4).replace(/\f/g, '\n\n'), pages };
 }
 
-/** A PDF's text layer. */
+/** A PDF's text layer, and how many of its pages have none (`textless`: the pages OCR reads; 0 when it would read none). */
 async function pdfText(dir, input) {
   const layer = await pdfLayer(dir, input);
-  return keepText(dir, layer.text, { pages: layer.pages.length });
+  return keepText(dir, layer.text, { pages: layer.pages.length, textless: scannedPages(layer.pages).length });
 }
 
 const ocrEnv = { OMP_THREAD_LIMIT: '1' };
@@ -278,7 +287,7 @@ async function ocr(dir, input, started = Date.now()) {
     return keepText(dir, readHead(path.join(dir, 'page.txt'), TEXT_CHARS_MAX * 4), { ocrPages: 1 });
   }
   const layer = await pdfLayer(dir, input);
-  const scanned = layer.pages.flatMap((count, index) => (count < SCANNED_PAGE_CHARS ? [index + 1] : []));
+  const scanned = scannedPages(layer.pages);
   const texts = [];
   let read = 0, skipped = 0, truncated = false, failure;
   for (const page of scanned) {
@@ -579,7 +588,9 @@ export async function handle(request, { root, scratch, timeoutMs = JOB_TIMEOUT_M
 export function tools() {
   const has = (name) => PATHS.some((dir) => fs.existsSync(path.join(dir, name)));
   return { vips: has('vipsthumbnail') && has('vipsheader'), pdf: has('pdftoppm') && has('pdfinfo'), office: has('soffice'), video: has('ffmpeg') && has('ffprobe'),
-    text: has('pdftotext'), ocr: has('tesseract') };
+    text: has('pdftotext'), ocr: has('tesseract'),
+    // pdf-text tells how many pages have no text layer (`textless`): an app asks before it relies on that.
+    textPages: true };
 }
 
 /** Serve requests on `socket` (its directory is the shared root), `concurrency` at a time (the rest wait), each in a job directory under `scratch`. */
