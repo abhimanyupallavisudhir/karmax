@@ -21,6 +21,8 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import type { Store } from '../src/store/db.js';
+import { paths } from '../src/config/paths.js';
+import { foreignProcessesLive, probeForeignAnchors, resetProcessLivenessForTests } from '../src/util/process-liveness.js';
 import { storeBackends } from './helpers/store-backends.js';
 
 let port = 47_310;
@@ -153,4 +155,36 @@ describe.each(storeBackends)('what the edge\'s health check hears ($name)', ({ o
       expect(await serving()).toBe(503);
     } finally { await one.close(); await store.close(); }
   }, 30_000);
+});
+
+describe.each(storeBackends)('a lone app replaced in place ($name)', ({ open }) => {
+  it('answers the edge\'s first check 200, not 503 from its predecessor\'s stale anchor', async () => {
+    const store = await open();
+    const tokens = new TokenAuthority(store);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-stale-anchor-'));
+    const live = path.join(paths(home).state, 'instances', 'live');
+    fs.mkdirSync(live, { recursive: true });
+    // The previous container's anchor: another pid namespace, its process gone, so nothing holds its lock.
+    const stale = (pid: number) => { const file = path.join(live, `1-${pid}-77.lock`); fs.writeFileSync(file, ''); return file; };
+    resetProcessLivenessForTests();
+    let one: Awaited<ReturnType<typeof app>> | undefined;
+    try {
+      // As main.ts boots: probe before listening.
+      const first = stale(424_242);
+      await probeForeignAnchors(home);
+      expect(fs.existsSync(first)).toBe(false);
+      one = await app(store, tokens, { beside: () => foreignProcessesLive(home), ready: () => false });
+      expect((await fetch(`${one.base}/api/health/serving`)).status).toBe(200);
+      // Unprobed, the same anchor would count as a live app beside it: the hazard the order avoids.
+      stale(424_243);
+      expect((await fetch(`${one.base}/api/health/serving`)).status).toBe(503);
+    } finally { await one?.close(); await store.close(); resetProcessLivenessForTests(); fs.rmSync(home, { recursive: true, force: true }); }
+  }, 30_000);
+
+  it('main.ts probes other containers\' anchors before its gateway listens', () => {
+    const main = fs.readFileSync(path.join(import.meta.dirname, '../src/main.ts'), 'utf8');
+    const probe = main.indexOf('await probeForeignAnchors();');
+    expect(probe).toBeGreaterThan(0);
+    expect(probe).toBeLessThan(main.indexOf('await gateway.listen('));
+  });
 });

@@ -135,8 +135,8 @@ it('starts only after configuration validates, preserves secrets, and waits for 
   const at = (part: string) => calls.findIndex(call => call.includes(part));
   expect(calls.findIndex(call => call.endsWith('config --quiet'))).toBeLessThan(at(' build app postgresql caddy'));
   // Built first, so whether `up` replaces a running app is known before it does (it would drain first).
-  expect(at(' build app postgresql caddy')).toBeLessThan(at('up -d --remove-orphans'));
-  expect(at('up -d --remove-orphans')).toBeLessThan(at('/api/health/ready'));
+  expect(at(' build app postgresql caddy')).toBeLessThan(at('up -d --no-build --remove-orphans'));
+  expect(at('up -d --no-build --remove-orphans')).toBeLessThan(at('/api/health/ready'));
   expect(result.stdout).toContain('Karmax is ready');
   expect(fs.readFileSync(path.join(h.deploy, '.turnkey.env'), 'utf8')).toContain('KEEP_SETTING=retained');
   expect(fs.readFileSync(path.join(h.deploy, '.secrets', 'vault_key'), 'utf8')).toBe('original-vault_key');
@@ -666,7 +666,7 @@ it('configure-backups writes the bucket key and public key, never a private key,
   expect(env).toContain('KARMAX_PG_BACKUP_PREFIX=s3://tavya-db-backups/tavya.io\n');
   expect(env).toContain('KARMAX_PG_BACKUP_ENDPOINT=https://acct.eu.r2.cloudflarestorage.com\n');
   expect(env).toContain('KEEP_SETTING=retained');
-  expect(h.calls().some(args => args.join(' ').endsWith('up -d --remove-orphans'))).toBe(true);
+  expect(h.calls().some(args => args.join(' ').endsWith('up -d --no-build --remove-orphans'))).toBe(true);
   // Never on a command line, where any user on the host could read it.
   expect(h.calls().flat().join(' ')).not.toContain('backup-secret');
   // Reconfiguring replaces the settings instead of repeating them.

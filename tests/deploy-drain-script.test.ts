@@ -317,3 +317,18 @@ it('copies a backup from the live app, never the drainer', () => {
   // Every copy out of the app goes through app_cp.
   expect(operator.match(/\bdc cp "app:/g)).toHaveLength(1);
 });
+
+// Only the drainer left (the new app died): the copy and the exec fail, never exit the script, so
+// cmd_backup_candidate's `if ! app_cp …` removes the partial backup.
+it('fails a copy or exec with no live app, so the caller cleans up', () => {
+  const alone = run(`live_app_id() { return 1; }
+if app_cp /tmp/snapshot "$ROOT_DIR/out"; then log copied; else log "cp failed $?"; fi
+app_exec rm -rf /tmp/snapshot || log "exec failed $?"
+log cleaned up`, { draining: true });
+  expect(alone.status).toBe(0);
+  expect(alone.calls).toContain('cp failed 1');
+  expect(alone.calls).toContain('exec failed 1');
+  expect(alone.calls).toContain('cleaned up');
+  expect(alone.calls).not.toContain('docker cp');
+  expect(alone.stderr).toContain('the app is not running');
+});

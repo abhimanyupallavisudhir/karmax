@@ -1085,16 +1085,18 @@ live_app_id() {
 }
 
 # Run a command in the live app, stdin attached, no TTY: by Compose, unless a
-# drainer runs beside it.
+# drainer runs beside it. No live app: fails (returns 1) as a failed `dc exec`
+# would, so a caller's cleanup still runs.
 app_exec() {
   if [ -z "$(docker ps -q --filter "name=^/$(drainer_name)$" 2>/dev/null)" ]; then dc exec -T app "$@"; return; fi
-  live=$(live_app_id) || die 'the app is not running'
+  live=$(live_app_id) || { echo 'karmax: the app is not running' >&2; return 1; }
   docker exec -i "$live" "$@"
 }
-# `compose cp app:PATH DEST`, from the live app as app_exec runs in it, never the drainer.
+# `compose cp app:PATH DEST`, from the live app as app_exec runs in it, never the drainer;
+# no live app: fails (returns 1), so cmd_backup_candidate removes its partial backup.
 app_cp() {
   if [ -z "$(docker ps -q --filter "name=^/$(drainer_name)$" 2>/dev/null)" ]; then dc cp "app:$1" "$2"; return; fi
-  live=$(live_app_id) || die 'the app is not running'
+  live=$(live_app_id) || { echo 'karmax: the app is not running' >&2; return 1; }
   docker cp "$live:$1" "$2"
 }
 

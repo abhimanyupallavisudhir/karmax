@@ -59,7 +59,7 @@ import { EntitlementQueueReconciler } from './platform/entitlement-queue-reconci
 import { beginRuntimeLifecycle, endRuntimeLifecycle } from './util/runtime-lifecycle.js';
 import type { WorldHandle } from './world/types.js';
 import { DeployDrain, SHUTDOWN_BACKSTOP_MS } from './runtime/deploy-drain.js';
-import { foreignProcessesLive } from './util/process-liveness.js';
+import { foreignProcessesLive, probeForeignAnchors } from './util/process-liveness.js';
 import type { DeliveryChannel, KarmaxEvent } from './domain/types.js';
 
 /** Bytes of agent conversation records one hourly run moves to the object store. */
@@ -598,6 +598,10 @@ async function main() {
     remoteAccess,
   }));
   const preferred = process.env.KARMAX_PORT ? Number(process.env.KARMAX_PORT) : undefined;
+  // Before the edge's first health check: an anchor nobody probed counts as a
+  // live app beside this one, so a lone app replaced in place would answer
+  // /api/health/serving 503 from its predecessor's stale anchor while it boots.
+  await probeForeignAnchors();
   const { url, internalUrl, port, close: closeGateway } = await gateway.listen(preferred);
   gatewayPort = port;
 
@@ -626,8 +630,8 @@ async function main() {
   // dogfooding boot's sweep SIGKILLed prod's in-flight agents, including the
   // very agent that booted it).
   const { reapOrphans } = await import('./agent/custody.js');
-  const { probeForeignAnchors } = await import('./util/process-liveness.js');
-  // Another container's records are judged by its anchors: probe them first.
+  // Another container's records are judged by its anchors: probe them again
+  // (the worker's start may have outlasted the probes above).
   await probeForeignAnchors();
   const orphans = reapOrphans();
   if (orphans.reaped) console.log(`  • Reaped ${orphans.reaped} orphaned agent process tree(s) from a prior run`);
