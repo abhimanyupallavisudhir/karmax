@@ -92,11 +92,12 @@ it('a Review image opens one viewer however often the page re-rendered, and Esca
     page.on('pageerror', (error) => errors.push(error.message));
     let resolves = 0;
     page.on('request', (request) => { if (request.url().endsWith('/review-action')) resolves++; });
-    await page.goto(`${running.url}/personal/images/tasks/${task.num}`);
+    // A finished task's review files are in its Status tab's Review section.
+    await page.goto(`${running.url}/personal/images/tasks/${task.num}/status`);
     const button = page.getByRole('button', { name: 'Screenshot' });
     await button.waitFor();
-    // Live events repaint the task page; the conversation keeps the unchanged
-    // review row, buttons and all.
+    // Live events repaint the task page; the Status tab keeps the unchanged
+    // Review section, buttons and all.
     await button.evaluate((el) => { (el as any).marker = true; });
     await page.evaluate(COUNT_RENDERS);
     for (let i = 0; i < 6; i++) {

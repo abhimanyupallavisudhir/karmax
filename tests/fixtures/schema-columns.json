@@ -2166,6 +2166,19 @@
    "unique": ["(id)"],
    "checks": []
   },
+  "task_needs": {
+   "columns": {
+    "taskId": {"notnull":true,"default":false,"type":"TEXT"},
+    "projectId": {"notnull":true,"default":false,"type":"TEXT"},
+    "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
+    "kinds": {"notnull":true,"default":false,"type":"TEXT"},
+    "open": {"notnull":true,"default":false,"type":"INTEGER"},
+    "urgency": {"notnull":true,"default":false,"type":"INTEGER"},
+    "updatedAt": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": ["(taskId)"],
+   "checks": []
+  },
   "task_status_seen": {
    "columns": {
     "taskId": {"notnull":true,"default":false,"type":"TEXT"},
@@ -4755,6 +4768,20 @@
     "ord": {"notnull":true,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)"],
+   "checks": [],
+   "triggers": []
+  },
+  "task_needs": {
+   "columns": {
+    "taskId": {"notnull":true,"default":false,"type":"TEXT"},
+    "projectId": {"notnull":true,"default":false,"type":"TEXT"},
+    "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
+    "kinds": {"notnull":true,"default":false,"type":"TEXT"},
+    "open": {"notnull":true,"default":false,"type":"BIGINT"},
+    "urgency": {"notnull":true,"default":false,"type":"BIGINT"},
+    "updatedAt": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(\"taskId\")"],
    "checks": [],
    "triggers": []
   },

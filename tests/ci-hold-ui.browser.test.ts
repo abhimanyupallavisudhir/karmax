@@ -1,6 +1,7 @@
 import { afterAll, expect, it } from 'vitest';
 import { closeConsoleBrowser, consolePage } from './helpers/console-page.js';
 import { MANIFESTS } from '../src/contrib/manifests.js';
+import { conversationAsks } from '../src/domain/task-asks.js';
 
 afterAll(closeConsoleBrowser);
 
@@ -24,7 +25,9 @@ const view = {
   ],
   waitingFor: { kind: 'human', audience: ['@creator'], reason: 'ci', summary: 'CI keeps failing on GitHub’s side',
     detail: `Installing system packages failed: Ubuntu’s package mirror did not answer. Not this change: it failed before any of its code ran. It failed 4 times in a row, with automatic reruns in between.\n\nRun: ${run}` },
-};
+} as Record<string, unknown>;
+// Its Needs-you item, as the server lists the hold (KarmaxApi.listTodos: the wait said by no message).
+view.todos = { items: conversationAsks(view as never).map((ask) => ({ ...ask, section: 'you', owner: 'you', mayDecide: true, open: true })) };
 
 it('holds a CI failure in plain words, with Retry CI, Send to the agent and Cancel', async () => {
   const ui = await consolePage({ api: (call) => {
@@ -52,8 +55,14 @@ it('holds a CI failure in plain words, with Retry CI, Send to the agent and Canc
     expect(buttons).toEqual(['Retry CI', 'Send to the agent', 'Cancel']);
     expect(await actions.locator('[data-act="confirm"]').getAttribute('title')).toBe('Run the failed CI jobs again.');
     const body = await ui.page.locator('body').innerText();
-    expect(body).toContain('Not this change: it failed before any of its code ran.');
-    expect(await ui.page.locator('.input-request .role').innerText()).toBe('CI failed');
+    // Said by no message, the hold is its Needs-you item, shown as the task opens (no second card in the conversation).
+    const item = ui.page.locator('.todo-item[data-todo-id="question:wait"]').first();
+    await item.waitFor();
+    expect(await item.locator('.todo-text').innerText()).toBe('Installing system packages failed: Ubuntu’s package mirror did not answer.');
+    // Opened, its whole text: in the Status tab.
+    await item.locator('[data-todo-open="question:wait"]').click();
+    await expect.poll(() => ui.page.locator('body').innerText()).toContain('Not this change: it failed before any of its code ran.');
+    expect(await ui.page.locator('.input-request').count()).toBe(0);
     expect(body).not.toContain('Authorize GitHub merge');
     const link = ui.page.locator(`a[href="${run}"]`).first();
     await link.waitFor();

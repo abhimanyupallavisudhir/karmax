@@ -38,7 +38,7 @@ Object.assign(global, require('../tests/helpers/console-glossary.cjs')());
 
 // The real stage vocabulary, not a stub: a child must read exactly as it does in
 // the task list and on its own page.
-for (const name of ['taskRecord', 'numLabel', 'parentTaskContext', 'stoppedHold', 'taskStatus', 'stageLabel', 'landingResolve', 'needsYou', 'waitingLabel', 'accountWaitReason', 'waitingText', 'statusTone', 'statusHtml', 'subTaskState', 'subTaskStateHtml', 'subTasksSection', 'pullRequestLanes', 'listState', 'patchLifecycleView', 'pendingCancellationView', 'patchSubTaskSummaryFromEvent', 'subTaskSummaryEventNeedsRefresh']) eval(extractFn(name));
+for (const name of ['taskRecord', 'numLabel', 'parentTaskContext', 'stoppedHold', 'taskStatus', 'stageLabel', 'landingResolve', 'needsYou', 'waitingLabel', 'accountWaitReason', 'waitingText', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'taskLabel', 'viewStatusHtml', 'subTaskState', 'subTaskStateHtml', 'subTasksSection', 'pullRequestLanes', 'listState', 'patchLifecycleView', 'pendingCancellationView', 'patchSubTaskSummaryFromEvent', 'subTaskSummaryEventNeedsRefresh']) eval(extractFn(name));
 
 let pass = 0, fail = 0;
 const ok = (condition, message) => {
@@ -89,9 +89,11 @@ for (const [view, label, tone] of cases) {
   ok(s.tone === tone, `${JSON.stringify(view)} has tone ${tone}, got ${s.tone}`);
 }
 ok(state({ stage: 'done', status: 'done' }).complete && !state({ stage: 'merge', status: 'active' }).complete, 'only finished work is complete');
-ok(state({ stage: 'do', status: 'waiting', waitingFor: { kind: 'timer', until: 1 }, approvalRequests: 2 }).approval === true,
+// #1592: from its requests' own records (needs), as the task list and its page say it.
+const need = { kinds: ['spend'], open: 1, urgency: 1 };
+ok(subTaskStateHtml(state({ stage: 'do', status: 'waiting', waitingFor: { kind: 'timer', until: 1 }, needs: need }), 'x').includes('>Needs you: approval<'),
   'a child paused on an approval request says so, as the task list does');
-ok(state({ stage: 'do', status: 'active' }).approval === false, 'no approval chip without a request');
+ok(!subTaskStateHtml(state({ stage: 'do', status: 'active', approvalRequests: 2 }), 'x').includes('approval'), 'no approval chip without an open request record');
 
 const panel = subTasksSection({
   taskId: 'parent',
@@ -136,7 +138,7 @@ S.searchResult = null;
 
 const approval = subTasksSection({ taskId: 'parent', workflow: 'software-dev', subTaskSummaries: [
   { id: 'needs-key', num: 16, title: 'Paddle storage packs', workflow: 'software-dev',
-    lastView: { stage: 'do', status: 'waiting', waitingFor: { kind: 'timer', until: 1 }, approvalRequests: 2 } },
+    lastView: { stage: 'do', status: 'waiting', waitingFor: { kind: 'timer', until: 1 }, needs: { kinds: ['spend'], open: 1, urgency: 1 } } },
 ] });
 ok(approval.includes('Waiting until 4:00 PM') && approval.includes('>Needs you: approval<'), 'a child waiting on an approval shows it in the parent');
 

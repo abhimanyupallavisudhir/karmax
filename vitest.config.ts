@@ -13,6 +13,8 @@ export default defineConfig({
       KARMAX_AGENT_PROVIDER: 'mock',
       KARMAX_AGENT_MIN_FREE_MB: '0',
       KARMAX_AGENT_MAX_LOAD_FACTOR: '0',
+      // Nor the runner's free disk the Git mirror cache's floor (tests/git-mirror-cache.test.ts sets it).
+      KARMAX_GIT_MIRROR_MIN_FREE_BYTES: '0',
       // Every engine call site that still keeps the code it replaces compares the two (tests/helpers/authz-shadow.ts).
       KARMAX_AUTHZ_SHADOW: '1',
     },

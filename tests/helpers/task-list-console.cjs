@@ -18,7 +18,7 @@ const task = (n, title, lastView, extra = {}) => ({ id: `t${n}`, projectId: 'p',
 const statusTasks = [
   task(41, 'Checkout keeps the cart when you sign in', { stage: 'review', status: 'waiting', waitingFor: { kind: 'human' } }, { tags: ['g2'] }),
   task(40, 'Store orders offline', { stage: 'do', status: 'waiting', waitingFor: { kind: 'human' } }),
-  task(39, 'Update prices on the shop', { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', reason: 'approval' }, approvalRequests: 1 }, { params: { priority: 2 } }),
+  task(39, 'Update prices on the shop', { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', reason: 'approval' }, needs: { kinds: ['permission'], open: 1, urgency: 2 } }, { params: { priority: 2 } }),
   task(38, 'Offline mode for the reading list', { stage: 'do', status: 'active' }, { tags: ['g3'] }),
   task(37, 'Fix the double charge on retries', { stage: 'merge', status: 'active' }, { tags: ['g1', 'g2'], params: { priority: 3 } }),
   task(36, 'Render the launch film', { stage: 'do', status: 'waiting', waitingFor: { kind: 'job', summary: 'render', until: NOW + 2 * H } }),

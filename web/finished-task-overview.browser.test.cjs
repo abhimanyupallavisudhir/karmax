@@ -81,16 +81,21 @@ const root = __dirname;
       await page.locator(selector).screenshot({ path: path.join(process.env.SCREENSHOT_DIR, name) });
     };
 
+    // #1592: the work summary and its outputs are the Status tab's Review
+    // section, not a "Summary" card closing the conversation.
+    await open('status');
+    await page.waitForSelector('#status-foot .review-info');
+    const reviewSection = await page.locator('#status-foot').innerText();
+    assert.match(reviewSection, /Review[\s\S]*3 file\(s\) changed\.[\s\S]*Merged into main as 1a2b3c4d\./i, 'the work summary keeps what the work was');
+    assert.match(reviewSection, /Screenshot/, 'review outputs stay openable');
+    assert.equal(await page.locator('.review-info').count(), 1, 'the summary shows once');
     await open(undefined);
     await page.waitForSelector('.agent-forks');
-    await page.waitForSelector('.review-info');
     await shot('finished-task-overview.png');
     const overview = await page.locator('.task-page').innerText();
     assert.match(await page.locator('.tp-crumbs').innerText(), /^Shop\s*›\s*#10 Ship reporting$/, 'the breadcrumb names the project, then the finished parent by number and title');
-    assert.match(overview, /summary[\s\S]*3 file\(s\) changed\.[\s\S]*Merged into main as 1a2b3c4d\./i, 'the work summary keeps what the work was');
-    assert.equal(await page.locator('.review-info').count(), 1, 'the summary shows once');
+    assert.equal(await page.locator('#ck-thread .review-info').count(), 0, 'no Summary card in the conversation of a finished task');
     assert.equal(await page.locator('#tp-rail #task-notes').inputValue(), 'Ask design about the icon', 'notes are in the rail');
-    assert.match(overview, /Screenshot/, 'review outputs stay openable');
     assert.match(overview, /Forks\s*2/i, 'finished and live forks are both listed');
     assert.match(overview, /Forked from\s*#8\s*Sketch the export[\s\S]*#9\s*Export as CSV[\s\S]*Forks/i,
       'the tasks it was forked from are listed, oldest first, above its own forks');

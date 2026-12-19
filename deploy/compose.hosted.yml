@@ -32,6 +32,10 @@ services:
       KARMAX_HOME: /var/lib/karmax
       # The deriver's socket (below), when it runs; its directory holds sockets only.
       KARMAX_DERIVE_SOCKET: ${KARMAX_DERIVER:+/run/derive/host.sock}
+      # Git mirror cache (src/world/git-mirror.ts): empty keeps the defaults, 20 GiB
+      # and a free-disk floor of max(10%, 20 GiB) of the data volume's filesystem.
+      KARMAX_GIT_MIRROR_MAX_BYTES: ${KARMAX_GIT_MIRROR_MAX_BYTES:-}
+      KARMAX_GIT_MIRROR_MIN_FREE_BYTES: ${KARMAX_GIT_MIRROR_MIN_FREE_BYTES:-}
       # PostgreSQL-backed production cells isolate workflow work from HTTP.
       KARMAX_WORKER_MODE: ${KARMAX_WORKER_MODE:-process}
       # Empty uses the release's public prebuilt image; org/project choices win.

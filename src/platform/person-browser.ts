@@ -256,13 +256,17 @@ export class PersonBrowser {
 
   async log(userId: string, limit = 100): Promise<BrowserLogEntry[]> {
     const rows = await this.deps.store.kvEntries(logPrefix(userId));
-    return rows.map((row) => { try { return JSON.parse(row.value) as BrowserLogEntry; } catch { return undefined; } })
+    // Newest first; rows of one millisecond in the order they were written (the key's sequence after its time).
+    return rows.sort((a, b) => b.key.localeCompare(a.key))
+      .map((row) => { try { return JSON.parse(row.value) as BrowserLogEntry; } catch { return undefined; } })
       .filter((entry): entry is BrowserLogEntry => !!entry).sort((a, b) => b.ts - a.ts).slice(0, limit);
   }
 
   private appended = 0;
+  /** Orders rows written in the same millisecond by this process (a random suffix alone would not). */
+  private written = 0;
   async append(userId: string, entry: BrowserLogEntry): Promise<void> {
-    const key = `${logPrefix(userId)}${String(entry.ts).padStart(15, '0')}-${Math.random().toString(36).slice(2, 8)}`;
+    const key = `${logPrefix(userId)}${String(entry.ts).padStart(15, '0')}-${String(++this.written).padStart(12, '0')}-${Math.random().toString(36).slice(2, 8)}`;
     // An ask and what came of it (asked again, done, approved, declined) are one action: the newer row replaces the ask's.
     const pending = await this.deps.store.kvGet(askedKey(userId, entry.taskId));
     if (pending) {

@@ -540,6 +540,18 @@ against master. Each run's logs are in `files-roundtrip-<date>/<mode>-<sha12>/`.
 
 - [files-roundtrip-2026-12-17.md](files-roundtrip-2026-12-17.md) — every step passed at 985c2eb0d; three `restic check --read-data` exit 0; 22,969 files restored byte-identical (task #1555).
 
+## Git mirror cache below a repository's size (git-mirror-cache-*)
+
+`benchmarks/git-mirror-cache.ts` (task #1607): two local origins of 150 MiB, a cache cap of 100 MiB (below either, as
+tavya.io's 2 GiB cap was below its two 2.1 GB mirrors on 2026-12-19), 20 alternating reads pinned to a commit while one
+branch moves; E2B 8 vCPU, `file://` origins (no network). [git-mirror-cache-2026-12-19.json](git-mirror-cache-2026-12-19.json),
+before = master `f75fe2104`, after = this change. Wiki `ops/deriver` § Git mirrors.
+
+| | read p50 | p95 | reads that cloned | `ls-remote` |
+|---|---|---|---|---|
+| before | 17.4 s | 17.8 s | 20 / 20 | 20 |
+| after | 17 ms | 17.4 s (each repository's first clone) | 2 / 20 | 2 |
+
 ## Native writer memory (restic-native-write-memory-*)
 
 `benchmarks/restic-native-write-memory.ts`: N large native writes at once, each into its own restic repository, through

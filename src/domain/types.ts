@@ -1367,6 +1367,22 @@ export interface TaskList {
 }
 
 /** The live asks a person has on one task: their inbox kinds, and when the newest arrived. */
+/**
+ * What a task waits on from people, as every list row and its header say it
+ * (wiki features/task-status § One label): the kinds of its open requests
+ * (src/domain/decision-kinds.ts) and `step` for an open Needs-you step, read
+ * from the requests' own records when one opens or closes (src/platform/task-needs.ts).
+ * Its question and its Review are the view's own (`waitingFor`, `stage`).
+ */
+export interface TaskNeeds {
+  /** Open kinds, each once, in DECISION_KINDS order; `step` last. */
+  kinds: string[];
+  /** How many open requests ask someone (an ignored one asks nobody). */
+  open: number;
+  /** The loudest of them (`urgencyRank`: 0 low … 3 critical). */
+  urgency: number;
+}
+
 export interface AttentionAsk {
   kinds: string[];
   at: number;
@@ -2200,7 +2216,7 @@ export interface ChildTaskSummary {
   workflow: string;
   /** `approvalRequests` is the gateway's projection, as on a task-list row. */
   /** A draft sub-task that never ran reads `state.draft` (`queued` once queued, until its parent starts it). */
-  lastView?: Pick<TaskView, 'stage' | 'status' | 'waitingFor' | 'pointOfNoReturnPassed' | 'approvalRequests'> & { state?: { draft?: boolean; queued?: boolean } };
+  lastView?: Pick<TaskView, 'stage' | 'status' | 'waitingFor' | 'pointOfNoReturnPassed' | 'approvalRequests' | 'needs'> & { state?: { draft?: boolean; queued?: boolean } };
   /** It is the parent's pull request of this checkout (SPEC §11.1), not a sub-task; `target` is where it lands,
    *  `pr` the provider's pull request it opened. */
   pullRequest?: { checkout: string; target?: string; pr?: Pick<TaskPullRequest, 'number' | 'url'> & Partial<Pick<TaskPullRequest, 'merged' | 'state'>> };
@@ -2255,6 +2271,9 @@ export interface TaskView {
   /** Pending credential decisions projected by the gateway. The vault remains
    * the source of truth; workflows do not persist or replay this host state. */
   approvalRequests?: number;
+  /** What it waits on from people, projected by the gateway from task_needs
+   * (src/platform/task-needs.ts): every list row and its header say it alike. */
+  needs?: TaskNeeds;
   /** Every pending decision, including those dismissed from the inbox: dismissal
    * silences the notification, but the agent still waits on the decision. */
   pendingDecisions?: number;

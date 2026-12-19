@@ -7,7 +7,7 @@
 export { CRYPTO_OVERHEAD, decrypt, encrypt, mac, masterKeyOf, sha256, type CipherKey } from './crypto.js';
 export { blobSize, openBlob, openUnpacked, parsePackHeader, readPack, RepositoryIntegrityError, unpacked, unpackedJson,
   type BlobType, type PackedBlob } from './format.js';
-export { BlobIndex, type IndexEntry, type IndexFile } from './blob-index.js';
+export { BlobIndex, indexColumns, type IndexColumns, type IndexEntry, type IndexFile } from './blob-index.js';
 export { DirectoryBackend, RepositoryFileMissing, RepositoryQuotaExceeded, StoreBackend, type FileKind, type RepositoryBackend, type WritableKind } from './backend.js';
 export { NativeRepository, RepositoryKeyError, unlock, treeCache, type ReaderStats, type RepositoryConfig, type Snapshot, type TreeNode } from './repository.js';
 export { RepositoryPool } from './pool.js';

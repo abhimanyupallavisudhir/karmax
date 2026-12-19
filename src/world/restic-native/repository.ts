@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { isFastKey, openKeyFile, type ResticKeyFile } from '../restic-keys.js';
-import { BlobIndex, type IndexEntry, type IndexFile } from './blob-index.js';
+import { BlobIndex, indexColumns, type IndexEntry, type IndexFile } from './blob-index.js';
 import { RepositoryFileMissing, type RepositoryBackend } from './backend.js';
 import { masterKeyOf, sha256, type CipherKey } from './crypto.js';
 import { blobSize, openBlob, openUnpacked, RepositoryIntegrityError, type BlobType } from './format.js';
@@ -51,6 +52,8 @@ const SLICE_BYTES = 1024 * 1024;
 export const TREE_HEAP_FACTOR = 1.5;
 /** Index files read at once. */
 const INDEX_READS = 8;
+/** Blobs of an index file added between two turns of the event loop (~2 ms). */
+const ADD_SLICE = 32_768;
 
 /** Trees parsed, kept across repositories by id, up to a byte budget
  * (`KARMAX_RESTIC_NATIVE_TREE_MB`, default 128) of heap: a tree weighs its
@@ -176,18 +179,30 @@ export class NativeRepository {
       const present = new Set(names);
       const rebuild = [...this.index.loaded].some((name) => !present.has(name));
       const index = rebuild ? new BlobIndex() : this.index;
-      const fresh = names.filter((name) => !index.loaded.has(name));
-      const files: Array<[string, IndexFile]> = [];
+      // Sorted, so which copy of a blob stored twice is used does not depend on timing.
+      const fresh = names.filter((name) => !index.loaded.has(name)).sort();
+      // An index may list millions of blobs (tavya-error 51418bff3c9e7555: 4M
+      // in 92 files, 11.5 s of the gateway's event loop added at once). So no
+      // more than one file's decoding, or ADD_SLICE blobs, between two turns
+      // of the loop; a file is kept only as its columns, its JSON dropped as
+      // soon as it is read. Blobs added before the refresh ends are really
+      // there, so a lookup meanwhile may already see them.
       for (let at = 0; at < fresh.length; at += INDEX_READS) {
-        files.push(...await Promise.all(fresh.slice(at, at + INDEX_READS).map(async (name): Promise<[string, IndexFile]> => {
+        const read = await Promise.all(fresh.slice(at, at + INDEX_READS).map(async (name): Promise<[string, Buffer]> => {
           const data = await this.backend.read('index', name);
           this.stats.indexFiles++; this.stats.requests++; this.stats.bytes += data.length;
-          return [name, openUnpacked<IndexFile>(this.key, data, 'an index file')];
-        })));
+          return [name, data];
+        }));
+        for (const [name, data] of read) {
+          await yieldTurn();
+          const columns = indexColumns(openUnpacked<IndexFile>(this.key, data, 'an index file'));
+          for (let from = 0; from < columns.count; from += ADD_SLICE) {
+            await yieldTurn();
+            index.addColumns(columns, from, Math.min(columns.count, from + ADD_SLICE));
+          }
+          index.loaded.add(name);
+        }
       }
-      // Sorted, so which copy of a blob stored twice is used does not depend on timing.
-      files.sort((a, b) => a[0] < b[0] ? -1 : 1);
-      for (const [name, file] of files) index.addIndexFile(name, file);
       for (const [name, file] of learned) index.addIndexFile(name, file);
       this.index = index;
     })().finally(() => { this.refreshing = undefined; this.learnedDuring = undefined; });

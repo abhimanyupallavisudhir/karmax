@@ -5,16 +5,18 @@ import { VaultItems, type CredentialAccessRequest } from '../autonomy/vault-item
 import { CONNECTION_PREFIX, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
 import { taskRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
-import type { RequestRecord } from '../domain/task-asks.js';
+import type { RequestRecord, AskDismissals } from '../domain/task-asks.js';
+import { askDismissalsKey, readAskDismissals } from '../domain/task-asks.js';
 import type { RequestKind } from '../domain/decision-kinds.js';
-import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
+import { ELICITATION_OPEN_FOR_MS, ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
-import { fillReportOf } from '../domain/fill-reports.js';
+import { fillReportKey, type FillReport } from '../domain/fill-reports.js';
 import { avatarDecision } from './avatar-decisions.js';
 import { relayRequests, type RelayRequest } from './relays.js';
 import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
 import { RELAY_TURN_ON_HOW, relayOnlineTitle } from '../domain/browsing-relay.js';
+import { formatMinorUnits, minorUnitDigits } from '../util/currency.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -48,13 +50,19 @@ export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'ma
  * (KarmaxApi.authorizationAskOf).
  */
 export async function taskRequests(store: Store, organizationId: string, taskId: string, decide?: DecideRequest,
-  authorizationTitle?: (request: AuthorizationRequest) => Promise<string>): Promise<RequestRecord[]> {
+  authorizationTitle?: (request: AuthorizationRequest) => Promise<string>, options: TaskRequestsOptions = {}): Promise<RequestRecord[]> {
   const records: RequestRecord[] = [];
+  const { strict = false, lean = false } = options;
   const actor = (by?: string) => !by ? undefined : by.includes(':') ? by : `user:${by}`;
   const decided = (resolution?: { action: string; by: string; at: number }) => resolution
     ? { decidedBy: actor(resolution.by), decidedAt: resolution.at, ...(resolution.action === 'deny' ? { declined: true } : {}) } : {};
-  const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => load().catch(() => []);
+  // A failed read is not "nothing asked": strict readers (task_needs) fail rather than clear what a task needs.
+  const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => strict ? load() : load().catch(() => []);
   const push = async (record: RequestRecord, raw: RawRequest) => {
+    // Put off ("Not now"/Ignore) while still pending: no longer asking, yet decidable from its folded item.
+    const off = record.state === 'closed' ? putOffOf(raw) : undefined;
+    if (off) record = { ...record, putOff: off };
+    if (lean) { records.push(record); return; }
     // An Authorizer called in to decide it: its chip on the item (avatar-decisions.ts, task #1205).
     const avatar = record.state === 'closed' ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
       { open: record.state === 'open', ...(record.decidedBy ? { by: record.decidedBy } : {}), ...(record.declined ? { declined: true } : {}) }).catch(() => undefined);
@@ -62,7 +70,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     // Decided, a payment may still offer its decider something: a settled one's Not charged (wiki features/payments § Payments that didn't go through).
     const after = record.state === 'done' && raw.kind === 'spend' && decide
       ? ((await decide(raw).catch(() => ({}))) as Pick<RequestRecord, 'afterActions'>).afterActions : undefined;
-    records.push(record.state === 'open' && decide ? { ...shown, ...(await decide(raw).catch(() => ({}))) }
+    records.push((record.state === 'open' || off) && decide ? { ...shown, ...(await decide(raw).catch(() => ({}))) }
       : after?.length ? { ...shown, afterActions: after } : shown);
   };
 
@@ -75,7 +83,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   for (const request of await read(() => vault.requests({ taskId }))) {
     const what = request.name || request.domain || request.itemId || 'a vault item';
     // A person's item says whose it is: "Let Jane's task #42 use Abhimanyu's GitHub login?"
-    const personal = request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
+    const personal = !lean && request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
     const title = personal?.ownerUserId ? await personalRequestTitle(store, taskId, request.mode, personal.ownerUserId, personal.label, personal.type)
       : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
     await push({ kind: 'credential', id: request.id, title,
@@ -86,7 +94,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   for (const request of await read(() => new AuthorizationRequests(store, organizationId).requests({ taskId }))) {
     if (request.target.kind !== 'task') continue;
     const fallback = `Authorize this task as ${request.authorization.level}`;
-    const title = (await authorizationTitle?.(request).catch(() => undefined)) ?? fallback;
+    const title = (lean ? undefined : await authorizationTitle?.(request).catch(() => undefined)) ?? fallback;
     await push({ kind: 'authorization', id: request.id, title, why: request.reason,
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'authorization', request });
@@ -97,14 +105,12 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'repository-access', request });
   }
-  for (const { value } of await read(() => store.kvEntries(CONNECTION_PREFIX))) {
-    let c: ServiceConnection;
-    try { c = JSON.parse(value); } catch { continue; }
+  for (const c of await read(() => taskConnections(store, taskId))) {
     if (c.taskId !== taskId || c.organizationId !== organizationId) continue;
     const kind = connectionKind(c);
     const open = OPEN_CONNECTION.includes(c.status);
     // A request for a person's own account says whose: "Let Jane's task #42 use Abhimanyu's Gmail account?"
-    const offered = kind === 'connection' && c.offers?.length ? (await offeredOwners(store, c))[0] : undefined;
+    const offered = !lean && kind === 'connection' && c.offers?.length ? (await offeredOwners(store, c))[0] : undefined;
     const title = offered ? await personalRequestTitle(store, taskId, 'use', offered, c.label || c.toolkit, 'account')
       : kind === 'account' ? `${c.reconnects ? 'Sign in again to' : 'Connect'} your ${c.label || c.toolkit} account`
       : kind === 'project-account' ? `Connect the project's ${c.label || c.toolkit} account` : `Connect ${c.label || c.toolkit}`;
@@ -118,7 +124,8 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     let r: McpElicitation;
     try { r = JSON.parse(value); } catch { continue; }
     if (r.organizationId !== organizationId) continue;
-    const open = r.status === 'open';
+    // Unanswered for a week, it has expired (mcp-elicitations OPEN_FOR_MS), whether or not a sweep has marked it yet.
+    const open = r.status === 'open' && r.createdAt > Date.now() - ELICITATION_OPEN_FOR_MS;
     const question = r.request.message.replace(/\s+/g, ' ').trim();
     // A person's browser asks in its own words ("Click “Send” on … in your browser?", wiki features/browser-extension);
     // what follows the question (what the action does, a sensitive site's warning) is its why.
@@ -126,48 +133,55 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const then = browser ? /^[^?]*\?\s+(\S[\s\S]*)$/.exec(browser)?.[1] : undefined;
     await push({ kind: 'elicitation', id: r.id, title: browser ?? `${r.source.label}: ${question}`,
       ...(r.request.mode === 'url' ? { why: `Opens ${hostOf(r.request.url)}` } : then ? { why: then } : {}),
-      state: open ? (r.dismissed ? 'closed' : 'open') : r.status === 'expired' ? 'closed' : 'done',
+      state: open ? (r.dismissed ? 'closed' : 'open') : r.status === 'expired' || r.status === 'open' ? 'closed' : 'done',
       ...(r.decidedBy ? { decidedBy: r.decidedBy } : {}), ...(r.decidedAt ? { decidedAt: r.decidedAt } : {}),
       ...(r.status === 'declined' || r.status === 'cancelled' ? { declined: true } : {}), createdAt: r.createdAt }, { kind: 'elicitation', request: r });
   }
-  for (const request of await read(() => store.taskSpendRequests(taskId))) {
+  // A spend has no record of its own for "Not now": it is the task's put-aside list (kv), read here
+  // so a put-off spend is closed in every reader at once, as every other kind's own record makes it.
+  const spends = await read(() => store.taskSpendRequests(taskId));
+  const spendsOff = spends.length ? await spendDismissals(store, taskId, strict) : {};
+  for (const request of spends) {
     // A payment its agent reported the merchant never charged asks whoever decides payments on the card to release it
     // (wiki features/payments § Payments that didn't go through): open until they answer or put it aside.
-    const report = request.status === 'settled' ? await fillReportOf(store, request.id) : undefined;
-    const asked = SPEND_ASKING.has(request.status) || !!report;
+    const report = request.status === 'settled' ? await spendFillReport(store, request.id, strict) : undefined;
+    const asking = SPEND_ASKING.has(request.status) || !!report;
+    const off = asking ? spendsOff[`spend:${request.id}`] : undefined;
+    const asked = asking && !off;
     // A spend within its policy asked nobody: only one a person decided was an ask.
     const person = request.resolvedBy && !String(request.resolvedBy).startsWith('system');
-    if (!asked && !person) continue;
+    if (!asked && !off && !person) continue;
     const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
     // A person's card: whose it is, in the ask (wiki features/personal-items § Cards).
-    const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+    const card = !lean && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
     // A card it may not use yet asks for the card too (wiki features/payments § Asking for a card).
-    const cardAsk = card && asked && request.status !== 'needs_funding' && !!(await store.kvGet(`spend-card-ask:${request.id}`).catch(() => undefined));
+    const cardAsk = card && asking && request.status !== 'needs_funding' && !!(await store.kvGet(`spend-card-ask:${request.id}`).catch(() => undefined));
     const title = report ? `Never charged: release ${amount}${card ? ` with “${card.label}”` : ''}?`
       : cardAsk && card.scope !== 'user' ? `Let it use “${card.label}” to pay ${amount}`
       : card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
-      : request.status === 'needs_funding' ? `Fund the card for ${amount}` : `Approve ${amount}`;
+      : spendAskTitle(request);
     // Whoever decides reads the card owner's note beside the agent's reason; a payment that
     // the merchant never charged says so (reversed: released, wiki features/payments § Payments that didn't go through).
     const why = [report ? `The agent reports: “${report.reason}”. It still counts until it is released; check the statement first.` : '',
-      card?.note ? `Card note: “${card.note}”` : '', request.status === 'reversed' ? String(request.reason ?? '') : '', request.why ?? '']
+      card?.note ? `Card note: “${card.note}”` : '', request.status === 'reversed' ? String((request as { reason?: unknown }).reason ?? '') : '', request.why ?? '']
       .filter(Boolean).join(' — ');
     await push({ kind: 'spend', id: request.id, title,
       ...(why ? { why } : {}),
-      state: asked ? 'open' : ['expired', 'canceled', 'reversed'].includes(request.status) ? 'closed' : 'done',
-      ...(!asked && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
-      ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt }, { kind: 'spend', request });
+      state: asked ? 'open' : off || ['expired', 'canceled', 'reversed'].includes(request.status) ? 'closed' : 'done',
+      ...(!asked && !off && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
+      ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt },
+    { kind: 'spend', request: off ? { ...request, dismissed: off, ...(report ? { fillReported: true } : {}) } as typeof request : request });
   }
   // Browsing through another person's computer (wiki features/browsing-relay): its owner decides.
   for (const request of await read(() => relayRequests(store, { taskId }))) {
     if (request.organizationId !== organizationId) continue;
     // Turning it on (the relay is allowed but offline): the owner's step on their computer, its how in the body.
     const online = request.want === 'online';
-    const ownerName = online ? (await store.userDisplayName(request.owner)) ?? undefined : undefined;
+    const ownerName = online && !lean ? (await store.userDisplayName(request.owner)) ?? undefined : undefined;
     const title = online ? relayOnlineTitle({ ...(ownerName ? { name: ownerName } : {}), yours: request.owner === request.requester })
-      : await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
+      : lean ? 'Browse through a computer' : await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
     const why = online ? [request.why, RELAY_TURN_ON_HOW].filter(Boolean).join('\n\n') : request.why;
-    await push({ kind: 'relay', id: request.id, title, ...(why ? { why } : {}),
+    await push({ kind: 'relay', id: request.id, title, ...(why ? { why } : {}), ...(online ? { step: true as const } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'relay', request });
   }
@@ -188,6 +202,44 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   return records.sort((a, b) => a.createdAt - b.createdAt);
 }
 
+/** How taskRequests reads: `strict` fails on a failed read instead of reading it as none; `lean` skips the words and chips only a reader needs. */
+export interface TaskRequestsOptions { strict?: boolean; lean?: boolean }
+
+/** Who put a still-pending request off, and when (its record's `dismissed`). */
+function putOffOf(raw: RawRequest): { by: string; at: number } | undefined {
+  const request = raw.request as { status?: string; dismissed?: unknown; createdAt?: number };
+  const pending = raw.kind === 'connection' || raw.kind === 'account' || raw.kind === 'project-account'
+    ? OPEN_CONNECTION.includes((raw.request as ServiceConnection).status)
+    : raw.kind === 'elicitation' ? request.status === 'open' && Number(request.createdAt ?? 0) > Date.now() - ELICITATION_OPEN_FOR_MS
+    : raw.kind === 'spend' ? SPEND_ASKING.has(String(request.status)) || (raw.request as { fillReported?: boolean }).fillReported === true
+    : request.status === 'pending';
+  if (!pending || !request.dismissed) return undefined;
+  const off = request.dismissed as { by?: unknown; at?: unknown };
+  return { by: typeof off.by === 'string' ? off.by : '', at: typeof off.at === 'number' ? off.at : Number(request.createdAt ?? 0) };
+}
+
+/** The spends put aside ("Not now") on a task, by item id (`spend:<id>`). A failed read throws when strict. */
+/** A settled payment's "never charged" report (domain/fill-reports.ts): under `strict` a failed read throws, never "none reported". */
+async function spendFillReport(store: Store, requestId: string, strict: boolean): Promise<FillReport | undefined> {
+  const raw = strict ? await store.kvGet(fillReportKey(requestId)) : await store.kvGet(fillReportKey(requestId)).catch(() => undefined);
+  if (!raw) return undefined;
+  try { return JSON.parse(raw) as FillReport; } catch { return undefined; }
+}
+
+async function spendDismissals(store: Store, taskId: string, strict: boolean): Promise<AskDismissals> {
+  const raw = strict ? await store.kvGet(askDismissalsKey(taskId)) : await store.kvGet(askDismissalsKey(taskId)).catch(() => undefined);
+  try { return readAskDismissals(raw ? JSON.parse(raw) : undefined).items; } catch { return {}; }
+}
+
+/** A task's app-connection requests (kv `connection:`, one scan of them all: a whole needs read with 2,000 of them took 7–9 ms p50 on Postgres). */
+async function taskConnections(store: Store, taskId: string): Promise<ServiceConnection[]> {
+  const out: ServiceConnection[] = [];
+  for (const { value } of await store.kvEntries(CONNECTION_PREFIX)) {
+    try { const c = JSON.parse(value) as ServiceConnection; if (c.taskId === taskId) out.push(c); } catch { /* unreadable: skipped */ }
+  }
+  return out;
+}
+
 /**
  * Which of task #1093's connection kinds a request is: a person's own account
  * (sign in again, or one they connect for a task as theirs) is theirs alone;
@@ -205,8 +257,19 @@ const hostOf = (url: string) => { try { return new URL(url).host; } catch { retu
 /** Spend requests a person still has to approve or fund. */
 const SPEND_ASKING = new Set(['pending_approval', 'needs_funding']);
 
+/** A spend's Needs-you title, each amount in its own currency (1250 JPY is ¥1,250, never $12.50). */
+export function spendAskTitle(request: Pick<SpendRequestRow, 'amount' | 'currency' | 'merchant' | 'status' | 'cardId'>): string {
+  const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
+  if (request.status !== 'needs_funding') return `Approve ${amount}`;
+  return request.cardId ? `Fund the card for ${amount}` : `Choose a card for ${amount}`;
+}
+
+/** `amount` in minor units of `currency`, with that currency's digits (src/util/currency.ts). */
 function money(amount: number, currency: string): string {
-  try { return new Intl.NumberFormat('en', { style: 'currency', currency }).format(amount / 100); } catch { return `${amount / 100} ${currency}`; }
+  const digits = minorUnitDigits(currency);
+  try {
+    return new Intl.NumberFormat('en', { style: 'currency', currency, minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount / 10 ** digits);
+  } catch { return `${formatMinorUnits(amount, currency)} ${currency.toUpperCase()}`; }
 }
 
 /** What a permission request asks for, in a few words. */

@@ -93,7 +93,11 @@ describe('self-hosted console journeys (real gateway, mock agent)', () => {
         { timeout: 30_000 }).toBe('done'));
       expect((await git(repo, ['show', 'main:journey.txt'])).stdout).toContain('shipped from the console');
       const landed = (await git(repo, ['rev-parse', '--short=8', 'main'])).stdout.trim();
-      await step('the console reports the merge', () => page.getByText(`Merged into main as ${landed}.`).waitFor());
+      // A finished task's review info, the landing's line with it, is in its Status tab's Review section.
+      await step('the console reports the merge', async () => {
+        await page.goto(`${page.url().replace(/\/$/, '')}/status`);
+        await page.locator('#status-foot').getByText(`Merged into main as ${landed}.`).waitFor();
+      });
       expect(errors).toEqual([]);
     } finally { await context.close(); }
   }, 90_000);
