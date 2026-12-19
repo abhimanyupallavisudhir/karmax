@@ -33,6 +33,11 @@ export const BROWSER_CLIENT_ID = 'tavya-browser';
 /** The first-party apps whose code buys a console session, never bearer tokens. */
 export const APP_CLIENT_IDS: readonly string[] = [APP_CLIENT_ID, DESKTOP_CLIENT_ID];
 export const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
+/** RFC 8693: the CLI trades a person's own CLI sign-in for an independent one its relay service keeps (wiki features/cli-multi-account). */
+export const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
+export const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
+/** Service sign-ins one person may mint an hour. */
+const EXCHANGES_PER_HOUR = 10;
 const DEVICE_TTL_MS = 15 * 60_000;
 const DEVICE_INTERVAL_S = 5;
 const CODE_TTL_MS = 60_000;
@@ -63,6 +68,8 @@ export class OAuthError extends Error {
 
 interface DeviceRecord {
   userCode: string; clientId: string; name?: string; requested?: AppGrantCeiling; resource?: string;
+  /** The account the device means to sign in as (`login_hint`, a user id): approving as another is refused. */
+  loginHint?: string;
   expiresAt: number; interval: number; lastPolledAt?: number;
   status: 'pending' | 'approved' | 'denied';
   approval?: Approval;
@@ -169,9 +176,11 @@ export class OAuthServer {
   }
 
   // ── device authorization (RFC 8628) ──────────────────────────────────────
-  async startDevice(input: { clientId?: string; name?: string; scope?: string; resource?: string }, verificationUri: string) {
+  async startDevice(input: { clientId?: string; name?: string; scope?: string; resource?: string; loginHint?: string }, verificationUri: string) {
     const client = await this.client(input.clientId);
     if (!client) throw new OAuthError('invalid_client', 'Unknown client_id', 401, false);
+    if (input.loginHint !== undefined && !/^[\w-]{1,128}$/.test(input.loginHint))
+      throw new OAuthError('invalid_request', 'login_hint must be a user id', 400, false);
     await this.maybeSweep();
     const deviceCode = crypto.randomBytes(32).toString('base64url');
     let userCode = '';
@@ -184,6 +193,7 @@ export class OAuthServer {
       ...(input.name?.trim() ? { name: input.name.trim().slice(0, 100) } : {}),
       ...(scopeCeiling(input.scope) ? { requested: scopeCeiling(input.scope) } : {}),
       ...(input.resource ? { resource: input.resource } : {}),
+      ...(input.loginHint ? { loginHint: input.loginHint } : {}),
       expiresAt: Date.now() + DEVICE_TTL_MS, interval: DEVICE_INTERVAL_S };
     await this.store.kvSet(deviceKey(deviceCode), JSON.stringify(record));
     return { device_code: deviceCode, user_code: userCode, verification_uri: verificationUri,
@@ -198,12 +208,14 @@ export class OAuthServer {
     const { record } = found;
     const client = await this.client(record.clientId).catch(() => undefined);
     return { userCode: record.userCode, deviceName: record.name, status: record.status, expiresAt: record.expiresAt,
-      requested: record.requested, client: client && clientView(client) };
+      requested: record.requested, client: client && clientView(client), ...(record.loginHint ? { loginHint: record.loginHint } : {}) };
   }
 
   async decideDevice(rawCode: string, limiter: string[], decision: Approval | 'deny'): Promise<boolean> {
     const found = await this.findDevice(rawCode, limiter);
     if (!found || found.record.status !== 'pending') return false;
+    if (decision !== 'deny' && found.record.loginHint && found.record.loginHint !== decision.userId)
+      throw new OAuthError('access_denied', 'This sign-in was started for another account. Sign in to tavya as that account, then approve it.', 403, false);
     return this.updateRecord<DeviceRecord>(found.key, (record) => record.status !== 'pending' ? undefined
       : decision === 'deny' ? { ...record, status: 'denied' } : { ...record, status: 'approved', approval: decision });
   }
@@ -402,7 +414,43 @@ export class OAuthServer {
         throw e;
       }
     }
-    throw new OAuthError('unsupported_grant_type', 'grant_type must be authorization_code, refresh_token or the device code grant');
+    throw new OAuthError('unsupported_grant_type', 'grant_type must be authorization_code, refresh_token, the device code grant or token exchange');
+  }
+
+  /**
+   * RFC 8693 token exchange, for one purpose only: `tavya relay --install`
+   * gives the relay service its own sign-in per account without a browser
+   * (wiki features/cli-multi-account § Relay). The subject must be the access
+   * token of a person's own CLI device sign-in: never a task's or agent's
+   * token, a personal API token, a Files-only or another app's grant, or a
+   * sign-in that was itself exchanged (no chains). The new sign-in has exactly
+   * the parent's limits, is named "relay service on <host>" in the person's
+   * Apps, is revoked on its own (or with sign-out-everywhere), and at most
+   * EXCHANGES_PER_HOUR are minted per person an hour.
+   */
+  async exchange(params: URLSearchParams, client: OAuthClient): Promise<{ response: TokenResponse; grant: AppGrant; parent: AppGrant }> {
+    if (client.clientId !== CLI_CLIENT_ID) throw new OAuthError('unauthorized_client', 'Only the tavya CLI may exchange a sign-in');
+    const type = params.get('subject_token_type');
+    if (type && type !== ACCESS_TOKEN_TYPE) throw new OAuthError('invalid_request', 'subject_token_type must be an access token');
+    if (params.get('actor_token') || params.get('requested_token_type') && params.get('requested_token_type') !== ACCESS_TOKEN_TYPE)
+      throw new OAuthError('invalid_request', 'Only an access token for the same person can be requested');
+    const subject = params.get('subject_token') ?? '';
+    const refuse = (why: string) => new OAuthError('invalid_grant', why);
+    // Access tokens only: a personal token (tvp_), a task's or agent's token, a refresh token are never exchanged.
+    if (!subject.startsWith('tva_')) throw refuse('Only a person’s own CLI sign-in can be exchanged (not a personal, task or agent token)');
+    const parent = await this.grants.authenticate(subject);
+    if (!parent) throw refuse('The sign-in is not valid, expired or was revoked');
+    if (parent.kind !== 'cli' || parent.clientId !== CLI_CLIENT_ID) throw refuse('Only a person’s own CLI sign-in can be exchanged');
+    if (parent.createdBy?.kind === 'agent') throw refuse('A sign-in an agent approved cannot be exchanged');
+    if (parent.ceiling?.files) throw refuse('A Files-only sign-in cannot be exchanged');
+    if (parent.exchangedFrom) throw refuse('A sign-in made by an exchange cannot be exchanged again');
+    if (!this.allow(`exchange:${parent.userId}`, EXCHANGES_PER_HOUR, 60 * 60_000))
+      throw new OAuthError('slow_down', `At most ${EXCHANGES_PER_HOUR} relay service sign-ins an hour; try again later`, 429);
+    const host = (params.get('host') ?? '').replace(/[^\p{L}\p{N} ._'’-]/gu, '').trim().slice(0, 60) || 'a computer';
+    const grant = await this.grants.create({ userId: parent.userId, kind: 'cli', clientId: CLI_CLIENT_ID, name: `relay service on ${host}`,
+      ...(parent.ceiling ? { ceiling: parent.ceiling } : {}), ...(parent.resource ? { resource: parent.resource } : {}),
+      createdBy: { kind: 'user' }, exchangedFrom: parent.id });
+    return { response: this.tokenResponse(grant, await this.grants.issue(grant)), grant, parent };
   }
 
   async revoke(params: URLSearchParams): Promise<void> {

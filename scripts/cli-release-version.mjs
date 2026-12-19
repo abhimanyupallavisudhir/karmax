@@ -47,6 +47,19 @@ export function releaseAssets() {
   return [...PLATFORMS.map((target) => `tavya-${target}${target.startsWith('windows') ? '.exe' : ''}`), 'tavya.mjs', 'SHA256SUMS'];
 }
 
+/**
+ * A release's notes: its section of cli/CHANGELOG.md (`## <version>`), or ''
+ * for a release without one (fixes only).
+ * @param {string} changelog @param {string} version
+ */
+export function releaseNotes(changelog, version) {
+  const lines = changelog.split('\n');
+  const start = lines.findIndex((line) => line.trim() === `## ${version}`);
+  if (start < 0) return '';
+  const end = lines.findIndex((line, index) => index > start && /^##\s/.test(line));
+  return lines.slice(start + 1, end < 0 ? undefined : end).join('\n').trim();
+}
+
 /** @param {string} version */
 export function parseVersion(version) {
   const match = SEMVER.exec(version.trim());

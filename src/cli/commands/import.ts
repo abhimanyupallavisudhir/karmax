@@ -349,6 +349,7 @@ export async function importProject(api: Api, dir: string, out: Output, flags: R
   manifest = await fetchManifest(api, { projectId: project.id });
   const mapping = Object.fromEntries(checkouts.map((checkout) => [checkout.world!, checkout.local]));
   const adopted = workspace ?? Workspace.create(root, api.server, manifest, mapping);
+  if (!workspace && api.account) adopted.account = api.account.id;
   adopted.manifest = manifest;
   adopted.checkouts = { ...adopted.checkouts, ...mapping };
   for (const { world, file } of secretFiles) adopted.setSecretFile(world, digest(fs.readFileSync(file, 'utf8')));

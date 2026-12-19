@@ -221,7 +221,9 @@ describe('`tavya relay` (the CLI process)', () => {
     await until(() => [...((hub() as any).relays.get(f.user.id)?.values() ?? [])].some((c: any) => c !== first), 15_000, 'reconnected').catch((e) => { throw new Error(`${e.message} exit=${child?.exitCode}\n${stderr}`); });
     await until(() => (stderr.match(/Routing your agents’ browsing/g) ?? []).length === 3, 8000, 'online again');
     expect(stderr).toContain('Renewing the sign-in and reconnecting…');
-    const saved = JSON.parse(fs.readFileSync(path.join(config, 'hosts.json'), 'utf8')).hosts[f.g.url].credential;
+    // The older CLI's sign-in (hosts.json, no user id) was moved in as Ada's account, and renewed there.
+    const saved = JSON.parse(fs.readFileSync(path.join(config, 'accounts.json'), 'utf8')).servers[f.g.url].accounts[f.user.id].credential;
+    expect(JSON.parse(fs.readFileSync(path.join(config, 'hosts.json'), 'utf8')).hosts[f.g.url].credential).toBeUndefined();
     expect(saved.refreshToken).not.toBe(login.refresh_token);
     expect(child.exitCode).toBeNull();
 
@@ -233,7 +235,7 @@ describe('`tavya relay` (the CLI process)', () => {
     await hub().recheckRelays();
     expect(await exited).toBe(3);
     expect(stderr).toContain('Stopped: this computer’s sign-in to tavya was revoked or signed out elsewhere.');
-    expect(stderr).toContain('`tavya login`, then `tavya relay`');
+    expect(stderr).toContain('`tavya login --account ada`');
     expect(stderr).not.toContain('Your sign-in ended');
   }, 60_000);
 });
