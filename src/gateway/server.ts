@@ -1268,6 +1268,7 @@ export class Gateway {
   private passkeys?: import('../autonomy/passkey.js').PasskeyManager;
   private pendingPolicyAcceptances = new Map<string, { versions: Record<string, string>; expiresAt: number }>();
   private stopLoginPoolSync?: () => void;
+  private stopTaskNeedsNotices?: () => void;
   private gitPassAutoSyncTimer?: AsyncInterval;
   /** Preserve every observed push while keeping one Git/GPG operation per
    *  organization in flight. A push arriving mid-sync queues one more refresh. */
@@ -1443,7 +1444,7 @@ export class Gateway {
     this.fanout = (await DurableEventFanout.create(deps.store, deps.bus));
     // A task's needs are written just after the event that changed them (src/platform/task-needs.ts):
     // pages that read it on the event read it again, so the list and the header never keep the old one.
-    deps.api?.taskNeeds.onChange((taskId, scope) => this.changes.publish({ area: 'task', organizationId: scope.organizationId, projectId: scope.projectId, taskId }));
+    this.stopTaskNeedsNotices = deps.api?.taskNeeds?.onChange((taskId, scope) => this.changes.publish({ area: 'task', organizationId: scope.organizationId, projectId: scope.projectId, taskId }));
     // A task landing or a branch moving changes its project's files (change-notices.ts):
     // one listener for the whole gateway, whichever process recorded the event.
     this.fanout.on((event, projectId) => {
@@ -2461,6 +2462,8 @@ export class Gateway {
           if (this.connectionTimer) clearInterval(this.connectionTimer);
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
+          this.stopTaskNeedsNotices?.();
+          this.stopTaskNeedsNotices = undefined;
           await this.gitPassAutoSyncTimer?.stop();
           await this.timingPoll?.stop();
           this.gitPassAutoSyncTimer = undefined;
@@ -8639,7 +8642,8 @@ export class Gateway {
           ...group,
           attempts: (await __asyncCollections.map(group.attempts, async (attempt) => ({
             ...attempt,
-            lastView: (await this.withApprovalRequests(attempt.lastView, attempt.id)),
+            // As the reader may read its needs: a viewer learns only that it needs someone.
+            lastView: attempt.lastView ? await this.needsForReader(token, (await this.withApprovalRequests(attempt.lastView, attempt.id))!) : attempt.lastView,
           }))),
         } : null);
       }

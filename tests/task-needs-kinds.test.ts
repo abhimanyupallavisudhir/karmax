@@ -13,7 +13,8 @@ import { ELICITATION_OPEN_FOR_MS, McpElicitations, type AskInput } from '../src/
 import { openRelayRequest, relayRequest, resolveRelayRequest, settleOnlineAsks, withdrawRelayRequest } from '../src/platform/relays.js';
 import { applyEnvironmentChange, recordEnvironmentChange, updateEnvironmentChange } from '../src/platform/environment-changes.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
-import { AuthorizationService } from '../src/platform/authorization.js';
+import { AuthorizationRequests } from '../src/platform/authorization-requests.js';
+import { AuthorizationService, organizationScope } from '../src/platform/authorization.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxApi } from '../src/platform/api.js';
 import { TaskNeedsWatch, coarseNeeds, openRequests } from '../src/platform/task-needs.js';
@@ -376,6 +377,144 @@ describe.each(storeBackends)('task needs of every request kind ($name)', ({ open
     for (const gone of await withdrawRepositoryAccessRequests(f.store, f.organization.id, f.task.id))
       await f.event(f.task.id, 'repository-access.approval-resolved', { requestId: gone.id, action: 'withdraw', reason: 'not needed' });
     await expectClosed(f, { ...expectation, id: withdrawn.id });
+  });
+
+  it('permission: open, put off then approved, denied, withdrawn', async () => {
+    const f = await fixture(open);
+    const requests = new PermissionRequests(f.store, f.organization.id);
+    const ask = async (reason: string) => {
+      const request = await requests.request({ taskId: f.task.id, projectId: f.project.id, role: 'developer', capabilities: ['task:read' as never],
+        audience: ['user:reviewer'], recipients: ['user:reviewer'], reason, requestedBy: 'user:owner' });
+      // As KarmaxApi.requestPermission announces it.
+      await f.event(f.task.id, 'permission.approval-requested', { requestId: request.id, recipients: ['reviewer'] });
+      return request;
+    };
+    const request = await ask('To read it');
+    const expectation = { kind: 'permission', id: request.id, recipient: 'reviewer' };
+    await expectOpen(f, expectation);
+    // Ignore (the gateway's dismiss route records permission.approval-dismissed).
+    await requests.dismiss(request.id, 'user:reviewer');
+    await f.event(f.task.id, 'permission.approval-dismissed', { requestId: request.id });
+    await expectClosed(f, expectation, true);
+    await requests.resolve(request.id, { action: 'approve', by: 'user:reviewer', alreadyAuthorized: true });
+    await f.event(f.task.id, 'permission.approval-resolved', { requestId: request.id, action: 'approve' });
+    await expectClosed(f, expectation);
+
+    const denied = await ask('To read it again');
+    await expectOpen(f, { ...expectation, id: denied.id });
+    await requests.resolve(denied.id, { action: 'deny', by: 'user:reviewer', alreadyAuthorized: true });
+    await f.event(f.task.id, 'permission.approval-resolved', { requestId: denied.id, action: 'deny' });
+    await expectClosed(f, { ...expectation, id: denied.id });
+
+    const withdrawn = await ask('Once more');
+    await expectOpen(f, { ...expectation, id: withdrawn.id });
+    await requests.withdraw(withdrawn.id, `task:${f.task.id}`, 'not needed');
+    await f.event(f.task.id, 'permission.approval-resolved', { requestId: withdrawn.id, action: 'withdraw' });
+    await expectClosed(f, { ...expectation, id: withdrawn.id });
+  });
+
+  it('authorization: open, put off then approved, denied, withdrawn', async () => {
+    const f = await fixture(open);
+    const requests = new AuthorizationRequests(f.store, f.organization.id);
+    const ask = async (reason: string) => {
+      const request = await requests.request({ projectId: f.project.id, target: { kind: 'task', taskId: f.task.id } as never,
+        authorization: { level: 'developer' } as never, capabilities: ['task:read' as never], missingCapabilities: ['task:read' as never],
+        audience: ['user:reviewer'], recipients: ['user:reviewer'], reason, requestedBy: 'user:owner' } as never);
+      await f.event(f.task.id, 'authorization.approval-requested', { requestId: request.id, recipients: ['reviewer'] });
+      return request;
+    };
+    const request = await ask('To run');
+    const expectation = { kind: 'authorization', id: request.id, recipient: 'reviewer' };
+    await expectOpen(f, expectation);
+    await requests.dismiss(request.id, 'user:reviewer');
+    await f.event(f.task.id, 'authorization.approval-dismissed', { requestId: request.id });
+    await expectClosed(f, expectation, true);
+    await requests.resolve(request.id, 'approve', 'user:reviewer');
+    await f.event(f.task.id, 'authorization.approval-resolved', { requestId: request.id, action: 'approve' });
+    await expectClosed(f, expectation);
+
+    const denied = await ask('To run again');
+    await expectOpen(f, { ...expectation, id: denied.id });
+    await requests.resolve(denied.id, 'deny', 'user:reviewer');
+    await f.event(f.task.id, 'authorization.approval-resolved', { requestId: denied.id, action: 'deny' });
+    await expectClosed(f, { ...expectation, id: denied.id });
+
+    const withdrawn = await ask('Once more');
+    await expectOpen(f, { ...expectation, id: withdrawn.id });
+    await requests.withdraw(withdrawn.id, `task:${f.task.id}`, 'not needed');
+    await f.event(f.task.id, 'authorization.approval-resolved', { requestId: withdrawn.id, action: 'withdraw' });
+    await expectClosed(f, { ...expectation, id: withdrawn.id });
+  });
+
+  it('spend: open, put off (Not now) through its Status item, then approved; denied; expired', async () => {
+    const f = await fixture(open);
+    await f.store.createCard({ id: 'card_team', provider: 'mock', scope: 'organization', scopeId: f.organization.id, label: 'Team',
+      cap: 100_000, available: 100_000, createdAt: Date.now() });
+    // The organization's owner with payment authority there (payment:write on the organization's card).
+    await f.authorization.grant('system:test', { principalId: 'user:owner', scopeKey: organizationScope(f.organization.id), profileId: 'superadmin' });
+    const tokens = new TokenAuthority(f.store);
+    const api = new KarmaxApi({ store: f.store, client: {} as never, taskQueue: 'test', tokens, authorization: f.authorization });
+    onTestFinished(() => api.taskNeeds.close());
+    const owner = (await tokens.mintPrincipal('user:owner', await f.authorization.capabilitiesAsync('user:owner', f.project.id, f.organization.id),
+      f.project.id, undefined, f.organization.id)).token;
+    const ask = async (amount: number) => {
+      const spend = await f.store.createPaymentSpendRequest({ organizationId: f.organization.id, projectId: f.project.id, taskId: f.task.id,
+        cardId: 'card_team', amount, status: 'pending_approval', merchant: 'shop.example' });
+      await f.event(f.task.id, 'spend.approval-requested', { requestId: spend.id, audience: ['user:owner'] });
+      return spend as { id: string };
+    };
+    const spend = await ask(500);
+    const expectation = { kind: 'spend', id: spend.id, recipient: 'owner' };
+    await expectOpen(f, expectation);
+    // "Not now" on its Needs-you item: the item's own dismissRoute (POST /api/tasks/:id/todos/spend:<id>/dismiss).
+    const item = (await api.listTodos(owner, f.task.id)).items.find((candidate) => candidate.id === `spend:${spend.id}`);
+    expect(item?.dismissRoute?.path).toMatch(new RegExp(`^/api/tasks/${f.task.id}/todos/.*/dismiss$`));
+    await api.dismissTodo(owner, f.task.id, `spend:${spend.id}`);
+    await expectClosed(f, expectation, true);
+    // Still decidable from its folded item: its buttons are there.
+    const folded = (await api.listTodos(owner, f.task.id)).items.find((candidate) => candidate.id === `spend:${spend.id}`);
+    expect(folded).toMatchObject({ done: false, mayDecide: true });
+    expect(folded?.actions?.map((action) => action.label)).toEqual(expect.arrayContaining(['Approve', 'Deny']));
+    // Approved from it (the payments route records spend.approval-resolved, whoever owns the card).
+    await f.store.updatePaymentSpendRequest(spend.id, { status: 'settled', resolvedBy: 'user:owner' } as never);
+    await f.event(f.task.id, 'spend.approval-resolved', { requestId: spend.id, action: 'approve' });
+    await expectClosed(f, expectation);
+
+    const denied = await ask(700);
+    await expectOpen(f, { ...expectation, id: denied.id });
+    await f.store.updatePaymentSpendRequest(denied.id, { status: 'denied', resolvedBy: 'user:owner' } as never);
+    await f.event(f.task.id, 'spend.approval-resolved', { requestId: denied.id, action: 'deny' });
+    await expectClosed(f, { ...expectation, id: denied.id });
+
+    const expired = await ask(900);
+    await expectOpen(f, { ...expectation, id: expired.id });
+    await f.store.updatePaymentSpendRequest(expired.id, { status: 'expired' } as never);
+    await f.event(f.task.id, 'spend.approval-resolved', { requestId: expired.id, action: 'expire' });
+    // An expired spend nobody decided is no ask at all: not even read as a closed one.
+    const after = await read(f);
+    expect(after.open).toEqual([]);
+    expect(after.needs).toBeUndefined();
+    expect(after.all.some((request) => request.id === expired.id)).toBe(false);
+    expect(await f.rows('owner')).toEqual([]);
+    await expectAgreement(f);
+  });
+
+  it('a project\'s account (sign in again): open, put off, declined', async () => {
+    const f = await fixture(open);
+    const service = new ServiceConnections(f.store, f.broker, () => { throw new Error('Composio used'); });
+    const now = Date.now();
+    // The project's own connected account (fixture state, not a request).
+    await f.store.kvSet(`${CONNECTION_PREFIX}conn_project_notion`, JSON.stringify({ id: 'conn_project_notion', organizationId: f.organization.id,
+      ownerProjectId: f.project.id, signedInBy: 'owner', toolkit: 'notion', label: 'Notion', projectIds: [f.project.id], status: 'active',
+      sessionId: 'session', createdAt: now, updatedAt: now }));
+    const card = await service.requestReconnect(f.organization.id, 'conn_project_notion', f.task.id, f.project.id, 'do', 'It lacks the pages scope');
+    expect(card).toMatchObject({ status: 'requested', ownerProjectId: f.project.id });
+    const expectation = { kind: 'project-account', id: card.id };
+    await expectOpen(f, expectation);
+    await service.dismiss(f.organization.id, card.id, 'user:owner');
+    await expectClosed(f, expectation, true);
+    await service.disconnect(f.organization.id, card.id, 'owner');
+    await expectClosed(f, expectation);
   });
 
   it('a Status step: kinds [step] while open, nothing once ticked done or dropped', async () => {

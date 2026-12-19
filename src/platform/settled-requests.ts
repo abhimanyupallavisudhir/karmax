@@ -87,9 +87,11 @@ export async function tasksWithOpenRequests(store: Store): Promise<Set<string>> 
  * for its answer rather than going to Review (software-dev EXPLICIT_ASKS);
  * its decision reaches the agent as a message. One put off (Ignore / Not now)
  * asks nobody and holds nothing; it stays decidable on the Status card.
+ * A failed read throws (strict), so the activity retries rather than reading
+ * it as none and sending a task with a request pending to Review.
  */
 export async function openTaskRequests(store: Store, organizationId: string, taskId: string): Promise<number> {
   // Imported when used: task-needs reads every request module, some of which import this one.
   const { openRequests } = await import('./task-needs.js');
-  return (await openRequests(store, organizationId, taskId)).length;
+  return (await openRequests(store, organizationId, taskId, { strict: true })).length;
 }

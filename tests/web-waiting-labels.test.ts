@@ -392,13 +392,6 @@ describe('waiting labels in task summaries', () => {
     })).toBe('');
   });
 
-  // #1592: a wait is never a second "Input requested" card: its agent's
-  // message (with its form) and its Status item are its places
-  // (tests/task-todos-asks.test.ts lists a wait said nowhere else).
-  it('draws no Input requested card for the wait', () => {
-    expect(app).not.toMatch(/function conversationInputRequest\(/);
-  });
-
   it('keeps ordinary and legacy merge-stage labels intact', () => {
     expect(stageLabel({ stage: 'do', state: {} })).toBe('Working');
     expect(stageLabel({ stage: 'do', status: 'active', waitingFor: { kind: 'human' }, state: {} })).toBe('Working');

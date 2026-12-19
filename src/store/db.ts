@@ -434,6 +434,9 @@ export interface ApprovalLedgerEntry {
   amount: number; currency: string; by?: string; counterpart?: string; note?: string; createdAt: number;
 }
 
+/** An approval row of For me as a needs read saw it (`Store.approvalRowsOf`). */
+export interface ApprovalRowSeen { id: string; seq: number; requestId?: string }
+
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
   transaction<T>(operation: () => Promise<T>): Promise<T> {
@@ -7470,9 +7473,12 @@ export class Store {
     return Boolean((await this.db.prepare(`SELECT 1 FROM events e
       WHERE e.taskId=? AND e.type IN (${APPROVAL_ASKS}) AND NOT ${TURN_ON_ASK}
         AND NOT (e.type='mcp.elicitation-requested' AND e.ts < ?)
-        AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId
-          AND (r.type IN (${APPROVAL_SILENCERS}) OR ${CONNECTION_STOPPED_ASKING}) AND r.seq > e.seq
-          AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
+        AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId AND r.seq > e.seq
+          AND (((r.type IN (${APPROVAL_SILENCERS}) OR ${CONNECTION_STOPPED_ASKING})
+              AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
+            -- A spend put off ("Not now") is its Status item's: the task's put-aside list, announced as ask.dismissed.
+            OR (r.type='ask.dismissed' AND e.type='spend.approval-requested'
+              AND json_extract(r.payload, '$.itemId') = ('spend:' || json_extract(e.payload, '$.requestId')))))
       LIMIT 1`).get(taskId, Date.now() - ELICITATION_OPEN_FOR_MS)));
   }
 
@@ -8504,10 +8510,17 @@ export class Store {
     return rows.map((row) => String(row.taskId));
   }
 
-  /** The newest event of a task (0 for none): what a needs read has seen. */
-  async lastTaskEventSeq(taskId: string): Promise<number> {
-    const row = (await this.db.prepare('SELECT MAX(seq) AS seq FROM events WHERE taskId=?').get(taskId)) as { seq?: number | string | null } | undefined;
-    return Number(row?.seq ?? 0);
+  /**
+   * A task's approval rows as they stand now (one per person, pointing at the
+   * newest ask it was raised for), with that ask's request: read before the
+   * task's requests are, so only these may be dropped by that read.
+   */
+  async approvalRowsOf(taskId: string): Promise<ApprovalRowSeen[]> {
+    const rows = (await this.db.prepare(`SELECT i.id AS id, i.eventSeq AS seq, json_extract(e.payload, '$.requestId') AS requestId FROM inbox i
+      LEFT JOIN events e ON e.seq = i.eventSeq
+      WHERE i.taskId=? AND i.kind='approval-requested' AND i.subject IS NULL`).all(taskId)) as
+      Array<{ id: string; seq: number | string; requestId?: string | null }>;
+    return rows.map((row) => ({ id: String(row.id), seq: Number(row.seq), requestId: row.requestId == null ? undefined : String(row.requestId) }));
   }
 
   /**
@@ -8517,19 +8530,19 @@ export class Store {
    * one person's for the task and points at the newest ask it was raised for
    * (`eventSeq`); it stands for that request and every earlier one. So a row
    * goes only when its own request is not among `openIds` (read from the
-   * records) and no open request was asked at or before it; and only a row
-   * last raised at or before `upTo`, the newest event when the records were
-   * read: a request asked meanwhile (whose ask raises or makes the row) is
-   * never dropped by a read that could not see it. The check is repeated in
-   * the delete itself. Returns how many rows it dropped (with their queued
-   * notifications).
+   * records) and no open request was asked at or before it.
+   *
+   * Only rows in `seen` go, as they were seen *before* the records were read
+   * (`approvalRowsOf`), and only if still pointing at the same ask (re-checked
+   * in the delete). A request's record is written before the event that asks
+   * it, and the row with or after that event, so a row seen before the read
+   * has its request's record visible to the read: commit order cannot hide an
+   * open request from it (on Postgres, sequence numbers may commit out of
+   * order). A row made or raised again meanwhile is not dropped by this read.
+   * Returns how many rows it dropped (with their queued notifications).
    */
-  async dischargeClosedRequestRows(taskId: string, openIds: readonly string[], upTo: number): Promise<number> {
-    const rows = (await this.db.prepare(`SELECT i.id AS id, i.eventSeq AS seq, json_extract(e.payload, '$.requestId') AS requestId FROM inbox i
-      LEFT JOIN events e ON e.seq = i.eventSeq
-      WHERE i.taskId=? AND i.kind='approval-requested' AND i.subject IS NULL AND i.eventSeq <= ?`).all(taskId, upTo)) as
-      Array<{ id: string; seq: number | string; requestId?: string | null }>;
-    if (!rows.length) return 0;
+  async dischargeClosedRequestRows(taskId: string, openIds: readonly string[], seen: readonly ApprovalRowSeen[]): Promise<number> {
+    if (!seen.length) return 0;
     const open = new Set(openIds);
     // When each open request was first asked: a row raised later stands for it too.
     let firstOpenAsk = Number.POSITIVE_INFINITY;
@@ -8540,13 +8553,13 @@ export class Store {
       firstOpenAsk = asks?.seq == null ? 0 : Number(asks.seq);
     }
     let dropped = 0;
-    for (const row of rows) {
-      if (row.requestId && open.has(String(row.requestId))) continue;
-      if (firstOpenAsk <= Number(row.seq)) continue;
-      // Re-checked as it is deleted: a row raised since the read (a newer eventSeq) stays.
-      const gone = (await this.db.prepare('DELETE FROM inbox WHERE id=? AND eventSeq <= ? RETURNING id').all(String(row.id), upTo)) as Array<{ id: string }>;
+    for (const row of seen) {
+      if (row.requestId && open.has(row.requestId)) continue;
+      if (firstOpenAsk <= row.seq) continue;
+      // Re-checked as it is deleted: a row raised again since it was seen (another eventSeq) stays.
+      const gone = (await this.db.prepare('DELETE FROM inbox WHERE id=? AND eventSeq = ? RETURNING id').all(row.id, row.seq)) as Array<{ id: string }>;
       if (!gone.length) continue;
-      (await deleteRows(this.db, 'delivery_outbox', 'inboxId', [String(row.id)]));
+      (await deleteRows(this.db, 'delivery_outbox', 'inboxId', [row.id]));
       dropped += 1;
     }
     return dropped;

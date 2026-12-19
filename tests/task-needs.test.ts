@@ -4,6 +4,7 @@ import { PermissionRequests } from '../src/platform/permission-requests.js';
 import { AuthorizationRequests } from '../src/platform/authorization-requests.js';
 import { TaskNeedsWatch, affectsNeeds, coarseNeeds } from '../src/platform/task-needs.js';
 import { requestAsks } from '../src/domain/task-asks.js';
+import { openTaskRequests } from '../src/platform/settled-requests.js';
 
 /**
  * What a task needs from people (wiki features/task-status § One label) is read
@@ -185,6 +186,76 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     expect(await f.rows()).toHaveLength(1);
     expect(await f.deliveries(row!.id)).toBe(queued);
     expect(b).toBeTruthy();
+  });
+
+  it('Postgres commit order: a row whose ask commits after the records were read is never dropped, whatever its seq', async () => {
+    const f = await fixture(open);
+    const requests = new PermissionRequests(f.store, f.organization.id);
+    const ask = async (reason: string, userId: string) => {
+      const request = await requests.request({ taskId: f.task.id, projectId: f.project.id, role: 'developer', capabilities: ['task:read' as any],
+        audience: [`user:${userId}`], recipients: [`user:${userId}`], reason, requestedBy: 'user:owner' });
+      await f.event(f.task.id, 'permission.approval-requested', { requestId: request.id, recipients: [userId] });
+      return request;
+    };
+    const a = await ask('A', 'reviewer');
+    await f.watch.refresh(f.task.id);
+    // B (asked of the owner) takes seq n; a later event takes n+1 and commits first. Until B's
+    // transaction commits, neither its record nor its row is visible: hidden here, restored below.
+    const b = await ask('B', 'owner');
+    await f.event(f.task.id, 'note.added', { text: 'commits before B' });
+    const db = (f.store as any).db;
+    const key = `permission:request:${f.organization.id}:${f.task.id}:${b.id}`;
+    const record = await f.store.kvGet(key);
+    const [row] = await db.prepare("SELECT * FROM inbox WHERE taskId=? AND userId='owner' AND kind='approval-requested'").all(f.task.id) as Array<Record<string, unknown>>;
+    expect(record && row).toBeTruthy();
+    await f.store.kvDelete(key);
+    await db.prepare('DELETE FROM inbox WHERE id=?').run(row!.id);
+    await requests.resolve(a.id, { action: 'approve', by: 'user:reviewer', alreadyAuthorized: true });
+    // B commits after the records were read (its seq is below the newest event's).
+    const steps = f.store.openStatusStepCount.bind(f.store);
+    (f.store as any).openStatusStepCount = async (taskId: string) => {
+      (f.store as any).openStatusStepCount = steps;
+      await f.store.kvSet(key, record!);
+      const columns = Object.keys(row!);
+      await db.prepare(`INSERT INTO inbox (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`).run(...columns.map((column) => row![column]));
+      return steps(taskId);
+    };
+    await f.watch.refresh(f.task.id);
+    expect(await f.rows(f.task.id, 'owner'), "B's row").toHaveLength(1);
+    expect(await f.rows(f.task.id, 'reviewer'), "A's row (A is closed)").toEqual([]);
+    await f.watch.refresh(f.task.id);
+    expect(await f.needs()).toMatchObject({ kinds: ['permission'], open: 1 });
+  });
+
+  it('a failed authorization read fails the needs read: nothing written, nothing dropped, retried', async () => {
+    const store = await open();
+    const f = await fixture(async () => store);
+    const watch = new TaskNeedsWatch(f.store, { retryMs: [20] });
+    const requests = new AuthorizationRequests(f.store, f.organization.id);
+    const request = await requests.request({ projectId: f.project.id, target: { kind: 'task', taskId: f.task.id } as any,
+      authorization: { level: 'developer' } as any, capabilities: ['task:read' as any], missingCapabilities: ['task:read' as any],
+      audience: ['user:reviewer'], recipients: ['user:reviewer'], reason: 'To run', requestedBy: 'user:owner' } as any);
+    await f.event(f.task.id, 'authorization.approval-requested', { requestId: request.id, recipients: ['reviewer'] });
+    await watch.refresh(f.task.id);
+    expect(await f.needs()).toMatchObject({ kinds: ['authorization'], open: 1 });
+    expect(await f.rows()).toHaveLength(1);
+    const get = f.store.kvGet.bind(f.store);
+    let failures = 1;
+    (f.store as any).kvGet = async (k: string) => {
+      if (k.startsWith('authorization:requests:') && failures > 0) { failures -= 1; throw new Error('connection reset'); }
+      return get(k);
+    };
+    await expect(watch.refresh(f.task.id)).rejects.toThrow('connection reset');
+    // The Do turn's count fails too (its activity retries), never reads 0.
+    failures = 1;
+    await expect(openTaskRequests(f.store, f.organization.id, f.task.id)).rejects.toThrow('connection reset');
+    expect(await f.needs()).toMatchObject({ kinds: ['authorization'], open: 1 });
+    expect(await f.rows()).toHaveLength(1);
+    // Decided meanwhile: the retry reads it.
+    await requests.resolve(request.id, 'approve', 'user:reviewer');
+    await expect.poll(async () => f.needs(), { timeout: 2_000, interval: 20 }).toBeUndefined();
+    expect(await f.rows()).toEqual([]);
+    watch.close();
   });
 
   it('a failed read writes nothing and drops nothing, and is retried', async () => {

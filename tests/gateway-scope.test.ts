@@ -475,6 +475,31 @@ describe('gateway request scope for bare-id routes', () => {
       forkOf: [parent.id], lastView: expect.objectContaining({ status: 'waiting', approvalRequests: 1 }) })]);
   });
 
+  it('a viewer reads only that a task needs someone, on its page and its attempts; one who may act reads the kinds', async () => {
+    const task = (await store.createTask({ projectId: mine, title: 'Read settings', workflow: 'software-dev',
+      workflowVersion: '1.9.0', params: { prompt: 'settings' }, createdBy: { kind: 'user', userId: 'a' } }));
+    (await store.saveView(task.id, { taskId: task.id, title: task.title, workflow: 'software-dev', stage: 'do', status: 'waiting',
+      waitingFor: { kind: 'timer', until: Date.now() + 60_000 }, messages: [], actions: [], state: {}, updatedAt: Date.now() } as any));
+    liveView = (await store.getTask(task.id))!.lastView;
+    const agent = (await tokens.mint({ taskId: task.id, profileId: 'do-default', role: 'do', principal: 'user:a', projectId: mine,
+      organizationId: acmeId, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
+    expect((await fetch(`${base}/api/agent/permission-requests`, { method: 'POST',
+      headers: { authorization: `Bearer ${agent}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ capabilities: ['settings:read'], audience: ['@creator'], reason: 'Read the billing settings.' }) })).status).toBe(200);
+    const viewer = (await tokens.mintPrincipal('user:v', ['task:read', 'project:read'], mine, 60_000, acmeId)).token;
+    const read = async (bearer: string) => {
+      const page = await (await fetch(`${base}/api/tasks/${task.id}`, { headers: { authorization: `Bearer ${bearer}` } })).json() as any;
+      const group = await (await fetch(`${base}/api/tasks/${task.id}/attempts`, { headers: { authorization: `Bearer ${bearer}` } })).json() as any;
+      return { page: page.needs, attempt: group.attempts.find((attempt: any) => attempt.id === task.id).lastView.needs };
+    };
+    const full = await read(token);
+    expect(full.page).toMatchObject({ kinds: ['permission'], open: 1 });
+    expect(full.attempt).toEqual(full.page);
+    const coarse = await read(viewer);
+    expect(coarse.page).toEqual({ kinds: [], open: 1, urgency: full.page.urgency });
+    expect(coarse.attempt).toEqual(coarse.page);
+  });
+
   it('refuses PATCH/DELETE/reorder /api/views/:id across a project and tenant boundary', async () => {
     const foreign = (await store.createView({ projectId: theirs, name: 'Theirs', query: {} as any }));
     const own = (await store.createView({ projectId: mine, name: 'Mine', query: {} as any }));

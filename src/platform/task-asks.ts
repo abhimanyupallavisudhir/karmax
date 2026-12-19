@@ -5,7 +5,8 @@ import { VaultItems, type CredentialAccessRequest } from '../autonomy/vault-item
 import { CONNECTION_PREFIX, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
 import { taskRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
-import type { RequestRecord } from '../domain/task-asks.js';
+import type { RequestRecord, AskDismissals } from '../domain/task-asks.js';
+import { askDismissalsKey, readAskDismissals } from '../domain/task-asks.js';
 import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_OPEN_FOR_MS, ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
@@ -131,20 +132,26 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       ...(r.decidedBy ? { decidedBy: r.decidedBy } : {}), ...(r.decidedAt ? { decidedAt: r.decidedAt } : {}),
       ...(r.status === 'declined' || r.status === 'cancelled' ? { declined: true } : {}), createdAt: r.createdAt }, { kind: 'elicitation', request: r });
   }
-  for (const request of await read(() => store.taskSpendRequests(taskId))) {
-    const asked = SPEND_ASKING.has(request.status);
+  // A spend has no record of its own for "Not now": it is the task's put-aside list (kv), read here
+  // so a put-off spend is closed in every reader at once, as every other kind's own record makes it.
+  const spends = await read(() => store.taskSpendRequests(taskId));
+  const spendsOff = spends.length ? await spendDismissals(store, taskId, strict) : {};
+  for (const request of spends) {
+    const off = SPEND_ASKING.has(request.status) ? spendsOff[`spend:${request.id}`] : undefined;
+    const asked = SPEND_ASKING.has(request.status) && !off;
     // A spend within its policy asked nobody: only one a person decided was an ask.
     const person = request.resolvedBy && !String(request.resolvedBy).startsWith('system');
-    if (!asked && !person) continue;
+    if (!asked && !off && !person) continue;
     // A person's card: whose it is, in the ask (wiki features/personal-items § Cards).
     const card = !lean && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
     const title = card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
       : spendAskTitle(request);
     await push({ kind: 'spend', id: request.id, title,
       ...(request.why ? { why: request.why } : {}),
-      state: asked ? 'open' : request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
-      ...(!asked && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
-      ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt }, { kind: 'spend', request });
+      state: asked ? 'open' : off || request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
+      ...(!asked && !off && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
+      ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt },
+    { kind: 'spend', request: off ? { ...request, dismissed: off } as typeof request : request });
   }
   // Browsing through another person's computer (wiki features/browsing-relay): its owner decides.
   for (const request of await read(() => relayRequests(store, { taskId }))) {
@@ -185,10 +192,16 @@ function putOffOf(raw: RawRequest): { by: string; at: number } | undefined {
   const pending = raw.kind === 'connection' || raw.kind === 'account' || raw.kind === 'project-account'
     ? OPEN_CONNECTION.includes((raw.request as ServiceConnection).status)
     : raw.kind === 'elicitation' ? request.status === 'open' && Number(request.createdAt ?? 0) > Date.now() - ELICITATION_OPEN_FOR_MS
-    : raw.kind === 'spend' ? false : request.status === 'pending';
+    : raw.kind === 'spend' ? SPEND_ASKING.has(String(request.status)) : request.status === 'pending';
   if (!pending || !request.dismissed) return undefined;
   const off = request.dismissed as { by?: unknown; at?: unknown };
   return { by: typeof off.by === 'string' ? off.by : '', at: typeof off.at === 'number' ? off.at : Number(request.createdAt ?? 0) };
+}
+
+/** The spends put aside ("Not now") on a task, by item id (`spend:<id>`). A failed read throws when strict. */
+async function spendDismissals(store: Store, taskId: string, strict: boolean): Promise<AskDismissals> {
+  const raw = strict ? await store.kvGet(askDismissalsKey(taskId)) : await store.kvGet(askDismissalsKey(taskId)).catch(() => undefined);
+  try { return readAskDismissals(raw ? JSON.parse(raw) : undefined).items; } catch { return {}; }
 }
 
 /** A task's app-connection requests (kv `connection:`, one scan of them all: a whole needs read with 2,000 of them took 7–9 ms p50 on Postgres). */

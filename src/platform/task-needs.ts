@@ -198,18 +198,18 @@ export class TaskNeedsWatch {
    * behind. Not serialised: call it through `refresh`.
    */
   private async apply(taskId: string): Promise<NeedsWrite> {
-    // Rows asked after this point are newer than what is read below: never dropped by this pass.
-    const upTo = await this.store.lastTaskEventSeq(taskId);
+    // Only rows seen before the records are read may be dropped by this pass (Store.dischargeClosedRequestRows).
+    const seen = await this.store.approvalRowsOf(taskId);
     const { needs, scope, open } = await computeTaskNeeds(this.store, taskId);
     if (!scope) {
       // Deleted: nothing of it should ask anyone.
       const changed = await this.store.setTaskNeeds(taskId, { projectId: '', organizationId: '' }, undefined);
       this.organizations.delete(taskId);
-      return { changed, dropped: await this.store.dischargeClosedRequestRows(taskId, [], upTo) };
+      return { changed, dropped: await this.store.dischargeClosedRequestRows(taskId, [], seen) };
     }
     this.organizations.set(taskId, scope.organizationId);
     const changed = await this.store.setTaskNeeds(taskId, scope, needs);
-    const dropped = await this.store.dischargeClosedRequestRows(taskId, open.filter((request) => !request.step).map((request) => request.id), upTo);
+    const dropped = await this.store.dischargeClosedRequestRows(taskId, open.filter((request) => !request.step).map((request) => request.id), seen);
     if (changed || dropped) for (const listener of this.listeners) {
       try { listener(taskId, scope); } catch { /* a listener's failure is its own */ }
     }

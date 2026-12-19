@@ -178,7 +178,9 @@ it('shows a running turn from its own start, and names the steps it has not read
       };
       const asked = { id: 'm0', role: 'user', text: 'Look through this paper.', ts: at(0), author: 'ada' } as unknown as Message;
       const silent = await ended('Silent', [asked]);
-      await page.locator('#ck-thread .input-request', { hasText: detail }).waitFor();
+      // The wait, said by no message, is its Needs-you item on the Status card (no card in the conversation).
+      await page.locator('.todo-item[data-todo-id="question:wait"]').first().waitFor();
+      expect(await page.locator('#ck-thread .input-request').count()).toBe(0);
       expect(await silent.evaluate((fold) => (fold as unknown as { open: boolean }).open)).toBe(true);
       expect(await silent.getByText('step w17', { exact: true }).isVisible()).toBe(true);
       if (shots) await page.screenshot({ path: path.join(shots, 'steps-silent.png') });
