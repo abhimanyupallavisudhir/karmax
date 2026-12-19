@@ -53,6 +53,7 @@ import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { AutonomyRoutes, autonomyRouteCapability } from './autonomy-routes.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
@@ -185,6 +186,7 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
+import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
@@ -409,6 +411,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/meta' || p === '/api/session' || p === '/api/cli/latest' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
+  if (autonomyRouteCapability(p)) return 'none';
+  if (/^\/api\/tasks\/[^/]+\/autonomy$/.test(p)) return 'task:read';
   const personBrowserRoute = personBrowserRouteCapability(p, read);
   if (personBrowserRoute) return personBrowserRoute as KnownCapability | 'none';
   if (p === '/api/settings/access') return url?.searchParams.get('projectId') ? 'project:read' : 'organization:read';
@@ -732,7 +736,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // The computer quote (wiki features/compute-routing § Quote): a read; raising a task's ceiling edits it.
   if (/^\/api\/(?:projects|tasks)\/[^/]+\/computer-route$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/computer-price$/.test(p)) return 'task:edit';
-  // Making a project run itself rewrites its Task defaults (wiki features/autonomy).
+  // Making a project run itself rewrites its Task defaults (wiki features/autonomous-projects).
   if (/^\/api\/projects\/[^/]+\/autonomy$/.test(p)) return read ? 'project:read' : 'project:settings:write';
   // A co-ordinator's default role text, for the task form (wiki features/coordinator § Role prompt).
   if (/^\/api\/projects\/[^/]+\/coordinator-role$/.test(p)) return 'project:read';
@@ -1288,7 +1292,10 @@ export class Gateway {
   /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
+  /** decide() and the Autonomy tables (wiki features/autonomy). */
+  autonomy!: Autonomy;
   private personBrowserRoutes!: PersonBrowserRoutes;
+  private autonomyRoutes!: AutonomyRoutes;
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers!: SignInHandovers;
   private desktopReleases!: DesktopReleases;
@@ -1448,7 +1455,19 @@ export class Gateway {
     this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
       message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
       request: (c, m) => routes!.hubEvents().request(c, m) });
-    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts,
+    this.autonomy = createAutonomy(deps.store, {
+      defaultFor: async (taskId) => {
+        const task = await deps.store.getTask(taskId);
+        return task && deps.api && 'taskAutonomyDefault' in deps.api ? deps.api.taskAutonomyDefault(task) : undefined;
+      },
+      budget: async (taskId, participant) => {
+      const task = await deps.store.taskMetadata(taskId);
+      const rails = this.deps.paymentRegistry ?? this.deps.payments;
+      if (!task || !rails) return undefined;
+      const { BudgetService } = await import('../autonomy/payments.js');
+      return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
+    } });
+    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
     this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
       taskComputer: (taskId, opts) => this.taskComputer(taskId, opts),
@@ -1456,6 +1475,8 @@ export class Gateway {
       tell: async (taskId, text) => deps.api && 'resumeAfterCredentialDecision' in deps.api ? deps.api.resumeAfterCredentialDecision(taskId, text) : undefined,
       relayOnline: (userId) => this.relayHub?.relayStatus(userId).online ?? false,
       organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId), consoleHosts: hosts });
+    this.autonomyRoutes = new AutonomyRoutes({ store: deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations(),
+      breaches: (userId) => this.personBrowser.personBreaches(userId) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers });
     if (deps.identity) {
@@ -3682,6 +3703,7 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
+      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
@@ -9111,6 +9133,19 @@ export class Gateway {
         if (!Object.hasOwn(b, 'authorizer')) return this.json(res, 400, { error: 'authorizer required: a list of selectors, or null' });
         return this.json(res, 200, await api.setTaskAuthorizer(token, authorizerMatch[1]!, b.authorizer));
       }
+      // How much its agents do without asking (wiki features/autonomy): fixed at first start, then only stricter.
+      const autonomyMatch = p.match(/^\/api\/tasks\/([^/]+)\/autonomy$/);
+      if (autonomyMatch && method === 'PUT') {
+        const b = await this.body(req);
+        const changed = await api.setTaskAutonomy(token, autonomyMatch[1]!, b?.autonomy);
+        await this.personBrowser.taskChanged(autonomyMatch[1]!);
+        return this.json(res, 200, changed);
+      }
+      if (autonomyMatch && method === 'GET') {
+        const task = await store.getTask(autonomyMatch[1]!);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        return this.json(res, 200, { autonomy: await api.taskAutonomy(task) });
+      }
       if (authorizerMatch && method === 'GET') {
         const task = await store.getTask(authorizerMatch[1]!);
         if (!task) return this.json(res, 404, { error: 'task not found' });
@@ -10802,7 +10837,7 @@ export class Gateway {
         const routeRequest = async (asking: string, c: ServiceConnection) => {
           // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
           if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
-          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomy).
+          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomous-projects).
           // Best effort: people are told of the request either way.
           if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
             await api.routeConnectionRequest(token, c).catch((error: unknown) =>
@@ -11081,7 +11116,7 @@ export class Gateway {
             } else if (callerTaskId && ['disconnect', 'dismiss'].includes(action) && method === 'POST' && !c.ownerId && c.taskId
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
-              // an autonomous project's Authorizer among them (wiki features/autonomy).
+              // an autonomous project's Authorizer among them (wiki features/autonomous-projects).
               if (action === 'disconnect') {
                 const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
                 if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
@@ -13240,7 +13275,7 @@ export class Gateway {
     catch (error) { console.warn(`[karmax] could not give ${projectId} its CEO:`, error instanceof Error ? error.message : error); }
   }
 
-  /** Set a just-created project up to run itself (wiki features/autonomy). The
+  /** Set a just-created project up to run itself (wiki features/autonomous-projects). The
    * project stays when that fails; the answer says why, for its creator to retry
    * from the project (POST /api/projects/:id/autonomy). */
   private async autonomous(token: string, projectId: string, scope: AutonomyScope): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
@@ -15455,7 +15490,7 @@ export class Gateway {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
     }
-    // An autonomous project's Authorizer decides it when it may (wiki features/autonomy).
+    // An autonomous project's Authorizer decides it when it may (wiki features/autonomous-projects).
     // Best effort: people are told of the request either way, so a failure to call
     // the Authorizer in never refuses the agent's request.
     if (raised && typeof this.deps.api?.routeCredentialRequest === 'function')

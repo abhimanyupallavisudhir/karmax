@@ -1718,6 +1718,15 @@ export class Store {
       CREATE TABLE IF NOT EXISTS task_tags (
         taskId TEXT NOT NULL, tagId TEXT NOT NULL, PRIMARY KEY (taskId, tagId)
       );
+      -- Autonomy (wiki features/autonomy): every change of a person's (later an organization's or
+      -- project's) table, \`before\` and \`after\` as JSON, for the change history and Undo (revert to
+      -- \`version - 1\` if nobody changed it since). \`by\`: who (user:<id>, or the task an agent acted in);
+      -- \`via\`: profile | card | api | migration | extension | undo. The table itself lives in kv (autonomy-table:…).
+      CREATE TABLE IF NOT EXISTS autonomy_changes (
+        scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, version INTEGER NOT NULL,
+        before TEXT, after TEXT NOT NULL, by TEXT NOT NULL, via TEXT NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (scope_kind, scope_id, version)
+      );
       CREATE TABLE IF NOT EXISTS saved_views (
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL,
         query TEXT NOT NULL, icon TEXT, ord INTEGER NOT NULL, createdAt INTEGER NOT NULL
@@ -14972,6 +14981,22 @@ export class Store {
       if (change) await this.db.prepare('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(key, JSON.stringify(state));
       return state;
     });
+  }
+
+  /** Record one change of an autonomy table (its new version), in the same order as the kv write that made it. */
+  async appendAutonomyChange(change: { scopeKind: string; scopeId: string; version: number; before?: string; after: string; by: string; via: string; at: number }): Promise<void> {
+    await this.db.prepare('INSERT INTO autonomy_changes (scope_kind, scope_id, version, before, after, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(change.scopeKind, change.scopeId, change.version, change.before ?? null, change.after, change.by, change.via, change.at);
+  }
+
+  /** An autonomy table's changes, newest first (or the one at `version`). */
+  async autonomyChanges(scopeKind: string, scopeId: string, options: { limit?: number; version?: number } = {}): Promise<Array<{ version: number; before?: string; after: string; by: string; via: string; at: number }>> {
+    const rows = (options.version !== undefined
+      ? await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? AND version=?').all(scopeKind, scopeId, options.version)
+      : await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? ORDER BY version DESC LIMIT ?')
+        .all(scopeKind, scopeId, Math.max(1, Math.min(options.limit ?? 50, 500)))) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({ version: Number(row.version), ...(row.before ? { before: String(row.before) } : {}), after: String(row.after),
+      by: String(row.by), via: String(row.via), at: Number(row.at) }));
   }
 
   async kvHas(k: string): Promise<boolean> { return !!(await this.db.prepare('SELECT 1 FROM kv WHERE k=?').get(k)); }
