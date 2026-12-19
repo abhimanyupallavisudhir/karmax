@@ -253,6 +253,19 @@ describe('paid-launch policies', () => {
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
+  it('says only paying and security changes ask everywhere, and the rest only on sensitive sites unless you ask first, as a new policy version (2026-12-18.3)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
+    const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(text).toContain('the step that pays');
+    expect(text).toContain('once per checkout');
+    expect(text).toContain('a payment you already approved as a spend for that task and site, at no more than its amount, counts as that approval');
+    expect(text).toContain('On other sites agents send, post, delete and upload without asking, and the log shows it, unless you choose “Actions on ordinary sites: Ask first”');
+    expect(text).toContain('Signing in or up is not a change to your account');
+    expect(text).not.toContain('sending, buying, deleting, changing account or security settings, posting publicly and uploading ask you');
+    expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
   it('says what the browser extension reads, keeps and asks first (2026-12-04.1)', () => {
     const privacy = policyDocument('privacy')!;
     const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
@@ -289,7 +302,7 @@ describe('paid-launch policies', () => {
     expect(phones).toContain('read your photos only for Camera backup');
     // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped; master shipped
     // 2026-12-17.1 (the browser extension's open sites) without them, so they need a version of their own.
-    expect(POLICY_VERSION).toBe('2026-12-18.2');
+    expect(POLICY_VERSION).toBe('2026-12-18.3');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {

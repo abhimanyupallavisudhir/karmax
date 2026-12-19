@@ -19,7 +19,7 @@ tavya
 ### Summary (132)
 
 ```
-Let your tavya agents work in your own browser: their own tab group, and they ask before sensitive sites, sending or buying.
+Your tavya agents work in your own browser, in their own tab group, and ask before sensitive sites, payments and account changes.
 ```
 
 ### Category and language
@@ -46,7 +46,7 @@ tavya agents do work for you: research, sign-ups, forms, orders, admin. Some of 
 
 • Sensitive sites ask first. Email, banking, payments, password managers, government, sign-in, tax and health sites each ask you, on the task in tavya, even under a site you allowed. Other sites are open to your agents unless you choose “Ask me first” or block them.
 
-• They ask before it matters. Sending a message, buying or paying, deleting, changing account or security settings, posting publicly and uploading a file wait for your “Allow once”.
+• They ask before it matters. Paying (the one step that places an order), changing a password, email, two-step sign-in or who has access, and closing an account wait for your “Allow once”. On sensitive sites, sending, posting, deleting and uploading ask too; on other sites only if you set “Actions on ordinary sites” to “Ask first”.
 
 • Visible, and one click stops it. Chrome shows its “started debugging this browser” bar while an agent works, the badge counts the agents' tabs, and Stop agents ends everything at once.
 

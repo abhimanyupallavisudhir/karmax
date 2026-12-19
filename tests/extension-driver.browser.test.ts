@@ -76,6 +76,33 @@ it('reads a form the same whatever its fields are named, so a page cannot break 
   }
 });
 
+it('tells a change-password form from a sign-up form, whatever their fields are named', async () => {
+  const form = (current: string, extra = '') => `<form method="post">${extra}
+    <label>${current} password <input type="password" name="pw0" autocomplete="${current === 'Current' ? 'current-password' : 'new-password'}"></label>
+    <label>New password <input type="password" name="pw1" autocomplete="new-password"></label>
+    <button>Save</button></form>`;
+  const shadows = ['labels', 'placeholder', 'type', 'name', 'id', 'elements', 'getAttribute'].map((name) => `<input type="hidden" name="${name}">`).join('');
+  for (const extra of ['', shadows]) {
+    await load(form('Current', extra));
+    expect((await describe(`document.querySelector('button')`)).form).toMatchObject({ hasPassword: true, passwordFields: 2, changesPassword: true });
+    await load(form('Choose a', extra));
+    expect((await describe(`document.querySelector('button')`)).form).toMatchObject({ hasPassword: true, passwordFields: 2, changesPassword: false });
+  }
+});
+
+it('reads the totals a checkout page shows (PAGE_TOTAL), even when the page names an element "body"', async () => {
+  const totals = async (lines: string, extra = '') => {
+    await page.setContent(`${extra}${lines.split('\n').map((line) => `<div>${line}</div>`).join('')}`);
+    return page.evaluate(`(${driver.PAGE_TOTAL.toString()})()`);
+  };
+  const amazon = 'Items: $25.98\nShipping &amp; handling: $0.00\nTotal before tax: $25.98\nEstimated tax: $1.89\nOrder total: $27.87';
+  for (const extra of ['', '<form name="body"></form><img name="body">']) expect(await totals(amazon, extra)).toEqual([{ currency: '$', value: 27.87 }]);
+  expect(await totals('Subtotal\n€10,00\nTotal\n€12,50')).toEqual([{ currency: '€', value: 12.5 }]);
+  expect(await totals('Amount due: USD 1,234.50')).toEqual([{ currency: 'USD', value: 1234.5 }]);
+  expect(await totals('Total 1.234,56 €')).toEqual([{ currency: '€', value: 1234.56 }]);
+  expect(await totals('Free shipping on orders over $25')).toEqual([]);
+});
+
 it('fills a field of a form whose fields shadow its properties', async () => {
   await load(MFA);
   await driver.fill(TAB, await node(`document.querySelector('[name=token]')`), '123456');

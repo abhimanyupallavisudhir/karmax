@@ -229,6 +229,16 @@
    "unique": ["(id)","externalId) WHERE externalId IS NOT NULL"],
    "checks": []
   },
+  "change_notices": {
+   "columns": {
+    "seq": {"notnull":true,"default":false,"type":"INTEGER"},
+    "origin": {"notnull":true,"default":false,"type":"TEXT"},
+    "notice": {"notnull":true,"default":false,"type":"TEXT"},
+    "at": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": [],
+   "checks": []
+  },
   "collaboration_requests": {
    "columns": {
     "id": {"notnull":true,"default":false,"type":"TEXT"},
@@ -2814,6 +2824,17 @@
     "noteAt": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)","(provider, \"externalId\") WHERE (\"externalId\" IS NOT NULL)"],
+   "checks": [],
+   "triggers": []
+  },
+  "change_notices": {
+   "columns": {
+    "seq": {"notnull":true,"default":true,"type":"BIGINT"},
+    "origin": {"notnull":true,"default":false,"type":"TEXT"},
+    "notice": {"notnull":true,"default":false,"type":"TEXT"},
+    "at": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(seq)"],
    "checks": [],
    "triggers": []
   },

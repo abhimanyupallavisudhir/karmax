@@ -65,7 +65,7 @@ function startHelper(): Helper | undefined {
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn(process.env.KARMAX_LOCK_PROBE_PYTHON ?? 'python3', ['-I', '-S', '-c', HELPER], { stdio: 'pipe' });
-  } catch { noPython = true; return undefined; }
+  } catch { withoutPython(); return undefined; }
   counts.helperStarts++;
   const started: Helper = { child, pending: new Map() };
   const fail = () => {
@@ -78,7 +78,7 @@ function startHelper(): Helper | undefined {
     started.pending.clear();
   };
   child.once('error', (error) => {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') noPython = true;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') withoutPython();
     fail();
   });
   child.once('exit', fail);
@@ -98,6 +98,13 @@ function startHelper(): Helper | undefined {
   child.stderr.resume();
   idle(started);
   return started;
+}
+
+/** No Python here: every later probe forks `flock`. Said once, so a release missing it is seen. */
+function withoutPython(): void {
+  if (noPython) return;
+  noPython = true;
+  console.warn('[lock-probe] python3 not found: lock probes fork `flock` each (about 3 ms of CPU apiece instead of 0.1 ms)');
 }
 
 /** A helper with nothing pending keeps neither the event loop nor the process alive. */

@@ -90,15 +90,19 @@ for attempt in $(seq 1 60); do
   [ "$attempt" -lt 60 ] || { echo 'sut-setup: pg_stat_statements could not be enabled' >&2; exit 1; }
   sleep 2
 done
+# The app's host port is one of 4505-4506 (deploy/compose.*.yml: two apps run
+# during a deploy drain): ask Compose which.
+app_url=''
 for attempt in $(seq 1 90); do
-  curl -fsS -o /dev/null http://127.0.0.1:4505/api/health/ready && break
+  [ -n "$app_url" ] || { address=$(dc port app 4505 2>/dev/null) && [ -n "$address" ] && app_url="http://$address"; }
+  [ -n "$app_url" ] && curl -fsS -o /dev/null "$app_url/api/health/ready" && break
   [ "$attempt" -lt 90 ] || { docker logs --tail 80 karmax-app-1; exit 1; }
   sleep 2
 done
 ls "$LOADTEST/probe" | grep -q . || { echo 'sut-setup: the probe wrote nothing' >&2; exit 1; }
 
 say 'First administrator'
-status=$(curl -sS -o /tmp/setup.json -w '%{http_code}' http://127.0.0.1:4505/api/setup \
+status=$(curl -sS -o /tmp/setup.json -w '%{http_code}' "$app_url/api/setup" \
   -H "host: $DOMAIN" -H "origin: https://$DOMAIN" -H 'x-forwarded-proto: https' -H 'content-type: application/json' \
   --data "$(python3 -c 'import json,sys; print(json.dumps({"name":"Load Admin","email":sys.argv[1],"password":sys.argv[2]}))' "$ADMIN_EMAIL" "$ADMIN_PASSWORD")")
 [ "$status" = 200 ] || [ "$status" = 201 ] || { echo "sut-setup: /api/setup → $status: $(cat /tmp/setup.json)" >&2; exit 1; }
@@ -108,7 +112,7 @@ sudo systemctl stop loadtest-collector 2>/dev/null || true
 sudo systemd-run --unit loadtest-collector --uid "$(id -u)" --gid "$(id -g)" --working-directory "$LOADTEST" \
   -E "LOADTEST_ADMIN_PASSWORD=$ADMIN_PASSWORD" \
   /opt/node/bin/node --experimental-strip-types --no-warnings "$LOADTEST/collector.ts" --out "$LOADTEST/samples.jsonl" \
-  --origin "https://$DOMAIN" --admin-email "$ADMIN_EMAIL" --every 5
+  --origin "https://$DOMAIN" --app "$app_url" --admin-email "$ADMIN_EMAIL" --every 5
 sleep 15
 grep -q '"kind":"postgres"' "$LOADTEST/samples.jsonl" || { echo 'sut-setup: the collector recorded no PostgreSQL sample' >&2; tail -5 "$LOADTEST/samples.jsonl" >&2; exit 1; }
 grep '"kind":"collector-error"' "$LOADTEST/samples.jsonl" | tail -5 || true
