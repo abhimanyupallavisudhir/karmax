@@ -127,10 +127,14 @@ async function people(store: Pick<Store, 'kvEntries'>): Promise<Set<string>> {
   return out;
 }
 
-/** Run it once (the marker holds its report); later boots return undefined. */
-export async function migrateAutonomyPhase1(store: Pick<Store, 'kvGet' | 'kvSet' | 'kvEntries' | 'listOrganizations'>, tables: AutonomyTables,
-  { owners = OWNER_BALANCED }: { owners?: string[] } = {}): Promise<AutonomyMigrationReport | undefined> {
-  if (await store.kvGet(AUTONOMY_MIGRATION_KEY)) return undefined;
+/**
+ * Run it once (the marker holds its report); later boots return undefined.
+ * `dryRun`: writes nothing and reports what it would do (src/scripts/autonomy-migration-report.ts).
+ */
+export async function migrateAutonomyPhase1(store: Pick<Store, 'kvGet' | 'kvSet' | 'kvEntries' | 'listOrganizations'>, tables: AutonomyTables | undefined,
+  { owners = OWNER_BALANCED, dryRun = false }: { owners?: string[]; dryRun?: boolean } = {}): Promise<AutonomyMigrationReport | undefined> {
+  if (!dryRun && await store.kvGet(AUTONOMY_MIGRATION_KEY)) return undefined;
+  if (!dryRun && !tables) throw new Error('the migration writes through the tables');
   const report: AutonomyMigrationReport = { at: Date.now(), people: 0, byPreset: {}, customized: 0, exceptions: 0, answeredByAuthorizer: 0, kept: 0, byOrganization: {} };
   for (const userId of await people(store)) {
     const scope = { kind: 'user' as const, id: userId };
@@ -142,7 +146,7 @@ export async function migrateAutonomyPhase1(store: Pick<Store, 'kvGet' | 'kvSet'
     const mapped = legacySettings(userId, raw, { owner, at: report.at });
     // The migration only ever writes what it computed (never loosening a table someone wrote meanwhile: kept above).
     // Only over no table at all: one written meanwhile (version ≥ 1) is the person's and is kept.
-    const written = await tables.change(scope, () => mapped.settings, { by: 'migration', via: 'migration', mayLoosen: true, force: true, expectVersion: 0 })
+    const written = dryRun || await tables!.change(scope, () => mapped.settings, { by: 'migration', via: 'migration', mayLoosen: true, force: true, expectVersion: 0 })
       .then(() => true, () => false);
     if (!written) { report.kept++; continue; }
     report.people++;
@@ -157,6 +161,6 @@ export async function migrateAutonomyPhase1(store: Pick<Store, 'kvGet' | 'kvSet'
       if (mapped.answeredByAuthorizer) counts.answeredByAuthorizer++;
     }
   }
-  await store.kvSet(AUTONOMY_MIGRATION_KEY, JSON.stringify(report));
+  if (!dryRun) await store.kvSet(AUTONOMY_MIGRATION_KEY, JSON.stringify(report));
   return report;
 }

@@ -315,8 +315,13 @@ describe.each(storeBackends)('the store ($name)', ({ open }) => {
       // Dee changed hers already (a table exists): kept.
       await autonomy.deps.tables.change({ kind: 'user', id: 'dee' }, (t) => ({ ...t, preset: 'full' }), { by: 'user:dee', via: 'profile', mayLoosen: true });
       if (org) await store.setOrganizationMembership(org.id, 'bea', 'member');
+      // A dry run (src/scripts/autonomy-migration-report.ts) writes nothing and counts what the run then does.
+      const dry = await migrateAutonomyPhase1(store, undefined, { dryRun: true });
+      expect(await store.kvGet(AUTONOMY_MIGRATION_KEY)).toBeUndefined();
+      expect(await store.kvGet('autonomy-table:user:bea')).toBeUndefined();
       const report = await migrateAutonomyPhase1(store, autonomy.deps.tables);
       expect(report).toMatchObject({ people: 3, kept: 1, answeredByAuthorizer: 1, byPreset: { careful: 1, balanced: 2 } });
+      expect({ ...dry, at: 0 }).toEqual({ ...report, at: 0 });
       if (org) expect(report!.byOrganization[org.id]).toMatchObject({ people: 1, byPreset: { careful: 1 }, answeredByAuthorizer: 1 });
       expect(JSON.parse((await store.kvGet(AUTONOMY_MIGRATION_KEY))!)).toMatchObject({ people: 3, byPreset: { careful: 1, balanced: 2 } });
       autonomy.deps.tables.forget();
