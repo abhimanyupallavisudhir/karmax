@@ -2873,6 +2873,8 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .git-identity-dialog { width: min(480px, calc(100vw - 28px)); }
 .git-identity-dialog textarea { width: 100%; resize: vertical; }
 @media (max-width: 560px) {
+  /* A phone's Profile uses the screen's width: its cards are ruled sections, not boxes inside the page's margin. */
+  .profile-page > .card { padding: 14px 0; border-width: 1px 0 0; border-radius: 0; background: none; }
   .profile-row-action { align-items: flex-start; }
   .profile-row-control { flex-wrap: wrap; }
   .profile-row-value { max-width: 100%; }

@@ -38045,7 +38045,8 @@ function wireAskShortcuts(root, onDone) {
         if (button.dataset.armed) return;
         button.dataset.armed = String(Date.now());
         button.classList.add('armed');
-        button.innerHTML = `Confirm${button.dataset.askConfirm ? ` · <span class="ask-always-preview">${esc(button.dataset.askConfirm)}</span>` : ''}`;
+        // “Switch to Delegated? · Confirm”, with what changes on the line below.
+        button.innerHTML = `<span>${esc(button.textContent.trim())}? · Confirm</span>${button.dataset.askConfirm ? `<span class="ask-always-preview">${esc(button.dataset.askConfirm)}</span>` : ''}`;
         placeAskMenu(button.closest('details'));
         return;
       }
@@ -41762,7 +41763,7 @@ async function hydrateProfileAutonomy() {
           .map(([cell, label]) => `<option value="${cell}"${cell === e.cell ? ' selected' : ''}>${label}</option>`).join('')}</select></span>
       <span class="setting-actions"><button type="button" class="icon-btn" data-exception-remove="${esc(e.id)}" aria-label="${esc(`Remove ${e.place.key}`)}" title="Remove: the table decides here again">×</button></span>
     </div>`).join('');
-  const addException = `<div class="setting-row autonomy-add"><span class="setting-label"><input class="autonomy-add-site" placeholder="Site, e.g. shop.example" aria-label="Site" /></span>
+  const addException = `<div class="setting-row autonomy-add"><span class="setting-label"><input class="autonomy-add-site" placeholder="Site" title="A site, e.g. shop.example" aria-label="Site" /></span>
       <span class="setting-value"><select class="personal-select autonomy-add-row" aria-label="What"><option value="*">Everything</option>${AUTONOMY_ROWS.map(([row, label]) => `<option value="${row}">${esc(label)}</option>`).join('')}</select>
         <select class="personal-select autonomy-add-cell" aria-label="Who decides">${[...AUTONOMY_CELLS, ['block', 'Blocked']].map(([cell, label]) => `<option value="${cell}"${cell === 'block' ? ' selected' : ''}>${label}</option>`).join('')}</select></span>
       <span class="setting-actions"><button type="button" class="btn sm" data-exception-add>Add</button></span></div>`;
@@ -41776,10 +41777,9 @@ async function hydrateProfileAutonomy() {
   const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task-agent:([^:]+)/.test(by) ? 'An agent for you' : by.startsWith('user:') ? 'Someone' : by;
   const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
       <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' ? `<button type="button" class="btn sm" data-autonomy-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
+  // No Burst brake switch yet: phase 3 makes the brake act, and shows it then (its stored field, burstBrake, stays).
   box.innerHTML = `<div class="setting-row"><span class="setting-label">Preset ${policyTip('How much agents do as you without asking, in every task. A task can be set stricter, never looser.')}</span>
       <span class="setting-value">${presets}</span><span class="setting-actions"></span></div>
-    <div class="setting-row"><span class="setting-label">Burst brake ${policyTip('Coming soon: pauses a task’s agents when they suddenly do much more than usual, until you let them go on.')}</span>
-      <span class="setting-value"><input type="checkbox" class="toggle" data-autonomy-brake aria-label="Burst brake" ${view.burstBrake ? 'checked' : ''}></span><span class="setting-actions"></span></div>
     ${view.breaches ? `<div class="setting-row"><span class="setting-label">Paused for acting without asking ${policyTip('An older tavya extension did something your settings ask about without asking. That task was paused in your browser until you let it go on. Update the extension.')}</span><span class="setting-value"><span class="chip failed">${esc(view.breaches)}</span></span><span class="setting-actions"></span></div>` : ''}
     <div class="autonomy-more">
       <details class="autonomy-customize"${view.customized ? ' open' : ''}><summary>Customize table</summary>${table}</details>
@@ -41793,7 +41793,6 @@ async function hydrateProfileAutonomy() {
   }));
   box.querySelectorAll('[data-autonomy-cell]').forEach((select) => select.addEventListener('change', () =>
     save({ cells: { ...Object.fromEntries(AUTONOMY_ROWS.map(([row]) => [row, view.table[row]])), [select.dataset.autonomyCell]: select.value } })));
-  box.querySelector('[data-autonomy-brake]')?.addEventListener('change', (event) => save({ burstBrake: event.currentTarget.checked }));
   box.querySelectorAll('[data-exception-remove]').forEach((button) => button.addEventListener('click', () => save({ removeExceptions: [button.dataset.exceptionRemove] }, 'Removed')));
   box.querySelectorAll('[data-exception-cell]').forEach((select) => select.addEventListener('change', () =>
     save({ exceptions: view.exceptions.map((e) => e.id === select.dataset.exceptionCell ? { ...e, cell: select.value } : e) })));

@@ -404,6 +404,17 @@ describe('decide() on the browser surface', () => {
     }
     const ported = verdict(balanced, { ...send, place: { kind: 'site', key: 'localhost:3000' } });
     expect(ported.verdict === 'ask' && ported.shortcuts.map((s) => s.kind)).toEqual(['here', 'kind', 'preset']);
+ 
+    // Balanced with an Authorizer, a Send at a sensitive place (email): all three, as web/ask-card-always.browser.test.cjs shows them.
+    const mail = verdict(settingsOf('balanced'), { row: 'sensitive', kind: 'send', place: { kind: 'site', key: 'mail.example' } }, { authorizer: 'av_1' });
+    expect(mail.verdict === 'ask' && mail.decider.kind).toBe('person');
+    expect(mail.verdict === 'ask' && mail.shortcuts.map((s) => [s.kind, s.label, s.preview])).toEqual([
+      ['here', 'Always allow this on mail.example', undefined], ['kind', 'Sensitive places: your Authorizer decides', undefined],
+      ['preset', 'Switch to Delegated', 'Sensitive places, Security, Lending access: Authorizer']]);
+    // Without one: “Always this kind” goes straight to Do, and Delegated's entry leads to choosing an Authorizer.
+    const own = verdict(settingsOf('balanced'), { row: 'sensitive', kind: 'send', place: { kind: 'site', key: 'mail.example' } });
+    expect(own.verdict === 'ask' && own.shortcuts.map((s) => [s.kind, s.label, s.preview])).toEqual([
+      ['here', 'Always allow this on mail.example', undefined], ['kind', 'Sensitive places: always allow', undefined], ['preset', 'Delegated needs an Authorizer · Choose…', undefined]]);
   });
 });
 
