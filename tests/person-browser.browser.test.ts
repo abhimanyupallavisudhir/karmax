@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { chromium, type BrowserContext, type Page, type Worker } from 'playwright';
+import { chromium, type BrowserContext, type Locator, type Page, type Worker } from 'playwright';
 import { bootHarness, type Harness } from './helpers/harness.js';
 import { IdentityService } from '../src/auth/identity.js';
 import { findFreePortFrom } from '../src/util/ports.js';
@@ -104,6 +104,22 @@ const shot = async (page: Page, name: string) => {
   // The popup is a 340-pixel-wide page: just it.
   if (page.url().startsWith('chrome-extension://')) await page.locator('body').screenshot({ path: path.join(SHOTS, `${name}.png`) });
   else await page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+};
+/** With KARMAX_SHOTS: `name`-desktop (1280 px) and `name`-phone (390 px) of what `target` finds, `prepare` run after each resize. */
+const shotBoth = async (page: Page, name: string, target: () => Locator | Page, prepare?: () => Promise<void>, options: { tall?: boolean } = {}) => {
+  if (!SHOTS) return;
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const before = page.viewportSize();
+  for (const [suffix, width, height] of [['desktop', 1280, 900], ['phone', 390, 844]] as const) {
+    await page.setViewportSize({ width, height: options.tall ? 1800 : height });
+    // Let the resized page settle first: a scroll it causes would close an open Always ▾.
+    await page.waitForTimeout(500);
+    if (prepare) await prepare();
+    await page.waitForTimeout(100);
+    const t = target();
+    await t.screenshot({ path: path.join(SHOTS, `${name}-${suffix}.png`) });
+  }
+  if (before) await page.setViewportSize(before);
 };
 /** The extension's own view of tabs, groups and debugger attachments (its service worker). */
 const inExtension = <T>(fn: string): Promise<T> => worker.evaluate(fn) as Promise<T>;
@@ -243,6 +259,26 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     expect(await item.locator('summary').innerText()).toBe('Always ▾');
     await item.locator('summary').click();
     expect((await item.getByRole('menuitem').allInnerTexts()).map((text) => text.split('\n')[0])).toEqual(['Always allow shop.example', 'Read and browse: always allow', 'Delegated needs an Authorizer · Choose…']);
+    if (SHOTS) {
+      // Scrolling closes an open Always ▾ (web/app.js): scroll first, then open it.
+      const openMenu = async (ask: Locator) => {
+        await ask.scrollIntoViewIfNeeded(); await page.waitForTimeout(150);
+        if (!(await ask.locator('details.ask-always').evaluate((d) => (d as unknown as { open: boolean }).open))) await ask.locator('summary').click();
+        await ask.getByRole('menuitem').first().waitFor(); await page.waitForTimeout(250);
+      };
+      await page.setViewportSize({ width: 1280, height: 900 }); await openMenu(item);
+      await page.screenshot({ path: path.join(SHOTS, 'status-card-always-menu-desktop.png') });
+      // On a phone the card is the Status tab (/status).
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(`${page.url().replace(/\/$/, '')}/status`);
+      // There an ask's buttons show once its item is open.
+      const row = page.locator('#status-tab li.todo-ov-item', { hasText: /shop\.example/ }).first();
+      await row.locator('[data-todo-toggle]').click();
+      const tabItem = row.locator('[data-ask-card]').first();
+      await tabItem.locator('summary').waitFor({ timeout: 15_000 });
+      await openMenu(tabItem);
+      await page.screenshot({ path: path.join(SHOTS, 'status-card-always-menu-phone.png') });
+    }
     await page.close();
   }
   await forYouCard(home, /shop\.example/).getByRole('button', { name: 'Allow once' }).waitFor({ timeout: 10_000 });
@@ -255,8 +291,16 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   // The next preset is never skipped: without an Authorizer, Delegated's entry leads to choosing one.
   expect((await menu.allInnerTexts()).map((text) => text.split('\n')[0])).toEqual(['Always allow shop.example', 'Read and browse: always allow', 'Delegated needs an Authorizer · Choose…']);
   expect(await menu.last().getAttribute('href')).toMatch(/\/profile#autonomy$/);
-  if (SHOTS) { await home.waitForTimeout(200); await shot(home, 'for-you-always-menu'); }
-  await forYouCard(home, /shop\.example/).locator('summary').click();
+  await shotBoth(home, 'for-you-always-menu', () => home, async () => {
+    // Scrolling closes an open Always ▾ (web/app.js): scroll first, then open it.
+    await forYouCard(home, /shop\.example/).scrollIntoViewIfNeeded(); await home.waitForTimeout(150);
+    // Opened afresh at this width (the menu is placed when it opens).
+    if (await forYouCard(home, /shop\.example/).locator('details.ask-always').evaluate((d) => (d as unknown as { open: boolean }).open)) await forYouCard(home, /shop\.example/).locator('summary').click();
+    await forYouCard(home, /shop\.example/).locator('summary').click();
+    await forYouCard(home, /shop\.example/).getByRole('menuitem').first().waitFor();
+  });
+  // Closed again (whether a resize above left it open or not).
+  if (await forYouCard(home, /shop\.example/).locator('details.ask-always').evaluate((d) => (d as unknown as { open: boolean }).open)) await forYouCard(home, /shop\.example/).locator('summary').click();
   const siteCard = await answerFromForYou(home, /shop\.example/, 'Allow once', 'for-you-site-card');
   expect((await api('GET', `/api/tasks/${task.id}/elicitations`)).find((c: any) => c.id === siteCard.id)).toMatchObject({ status: 'accepted', decidedBy: expect.stringContaining(userId) });
   expect(siteCard.message).toMatch(/Let agents use \*\*shop\.example\*\*/);
@@ -453,11 +497,15 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     await expect.poll(async () => (await api('GET', '/api/user/autonomy')).table.act).toBe('ask');
     expect((await api('GET', '/api/user/browser')).ordinaryActions).toBe('ask');
     if (SHOTS) {
-      await pane.scrollIntoViewIfNeeded(); await pane.screenshot({ path: path.join(SHOTS, 'profile-autonomy.png') });
       await pane.locator('details.autonomy-exceptions > summary').click();
       await pane.locator('details.autonomy-history > summary').click();
-      await page.waitForTimeout(200);
-      await pane.screenshot({ path: path.join(SHOTS, 'profile-autonomy-exceptions.png') });
+      // The whole Profile page, once the Saved · Undo toast has gone.
+      await page.locator('.toast').first().waitFor({ state: 'detached', timeout: 20_000 }).catch(() => {});
+      // The site box stays in its column, clear of the selects beside it.
+      const site = (await pane.locator('.autonomy-add-site').boundingBox())!, what = (await pane.locator('.autonomy-add-row').boundingBox())!;
+      expect(site.x + site.width).toBeLessThanOrEqual(what.x);
+      // The app scrolls inside its own column, so a tall viewport shows the whole pane.
+      await shotBoth(page, 'profile-autonomy', () => pane, async () => { await page.locator('.toast').waitFor({ state: 'detached' }).catch(() => {}); }, { tall: true });
     }
     await pane.locator('[data-autonomy-preset="balanced"]').click();
     await expect.poll(async () => (await api('GET', '/api/user/autonomy')).preset).toBe('balanced');
@@ -476,9 +524,10 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     expect(await select.inputValue()).toBe('same');
     expect(await select.locator('option').allInnerTexts()).toEqual(['Same as mine', 'Careful', 'Balanced', 'Delegated', 'Full']);
     if (SHOTS) {
-      await page.locator('#tf-body [data-row="authorizer"]').scrollIntoViewIfNeeded(); await page.waitForTimeout(200);
-      const a = (await page.locator('#tf-body [data-row="authorizer"]').boundingBox())!; const b = (await row.boundingBox())!;
-      await page.screenshot({ path: path.join(SHOTS, 'task-form-autonomy.png'), clip: { x: a.x - 8, y: a.y - 8, width: Math.max(a.width, b.width) + 16, height: b.y + b.height - a.y + 16 } });
+      await shotBoth(page, 'task-form-autonomy', () => page, async () => {
+        await row.scrollIntoViewIfNeeded();
+        await page.mouse.wheel(0, 120);
+      });
     }
     await page.close();
   }

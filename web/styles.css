@@ -7015,6 +7015,7 @@ a.ask-always-item { text-decoration: none; }
 .autonomy-table { display: grid; grid-template-columns: max-content max-content; gap: 4px 16px; align-items: center; padding: 6px 0 2px; }
 .autonomy-table select, .autonomy-exceptions select { padding: 3px 8px; }
 .autonomy-exceptions .setting-row { min-height: 0; }
+.autonomy-add-site { width: 100%; min-width: 0; box-sizing: border-box; } /* inside its 152-px label column, never over the selects beside it */
 .autonomy-customized { color: var(--ink-3); font-size: var(--fs-12h); margin-left: 6px; }
 .autonomy-pane details > summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-12h); padding: 4px 0; }
 .autonomy-pane .autonomy-more { display: flex; gap: 0 24px; flex-wrap: wrap; }

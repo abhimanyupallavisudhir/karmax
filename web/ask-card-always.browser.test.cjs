@@ -21,10 +21,10 @@ const card = (id, shortcuts) => ({ id, taskId: 't', organizationId: 'o', status:
   try {
     const project = { id: 'p', organizationId: 'o', name: 'Workspace', config: {} };
     const task = { id: 't', projectId: 'p', num: 1, title: 'Shop', workflow: 'software-dev', params: {}, tags: [], lastView: { stage: 'do', status: 'active' } };
-    const open = async (shortcuts) => {
+    const open = async (shortcuts, viewport = { width: 1280, height: 900 }) => {
       const view = { taskId: 't', stage: 'do', status: 'active', workflow: 'software-dev', pendingDecisions: 1, approvalRequests: 1, messages: [{ id: 'm0', role: 'user', text: 'Buy it', ts: T0, author: 'user:u' }],
         todos: { items: [], reviewsForYou: [] }, actions: [{ name: 'followUp', label: 'Send', enabled: true }] };
-      const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1280, height: 900 } });
+      const context = await browser.newContext({ serviceWorkers: 'block', viewport });
       const sent = [];
       await fakeConsole(context, { project, tasks: [task], async api(p, request) {
         if (request.method() !== 'GET') { sent.push({ path: p, body: request.postDataJSON() }); return { done: true, undo: 7, card: { status: 'accepted' } }; }
@@ -56,12 +56,33 @@ const card = (id, shortcuts) => ({ id, taskId: 't', organizationId: 'o', status:
       assert.equal((await item.innerText()).replace(/\s+/g, ' '), 'Confirm · Sensitive places, Security, Lending access: Authorizer');
       assert.equal(sent.length, 0);
       assert.equal(await ask.locator('details.ask-always').evaluate((d) => d.open), true);
-      if (shots) await page.screenshot({ path: `${shots}/ask-card-confirm.png` });
+      if (shots) await page.screenshot({ path: `${shots}/ask-card-confirm-desktop.png` });
       await new Promise((resolve) => setTimeout(resolve, 450));
       await item.click();
       await page.waitForFunction(() => true);
       assert.deepEqual(sent.filter((s) => s.path === '/api/autonomy/shortcut').map((s) => s.body), [{ card: 'el_1', task: 't', kind: 'preset' }]);
       assert.deepEqual(errors, []);
+      await context.close();
+    }
+    // A resize closes an open Always ▾: it was placed for the old size (as a scroll does).
+    {
+      const { page, context, errors, ask } = await open([{ kind: 'here', label: 'Always allow this on shop.example' }]);
+      await ask.locator('summary').click();
+      assert.equal(await ask.locator('details.ask-always').evaluate((d) => d.open), true);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForFunction(() => !document.querySelector('details.ask-always[open]'));
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    // With ASK_SCREENSHOTS: the same Confirm in place on a phone.
+    if (shots) {
+      const { page, context, ask } = await open([{ kind: 'here', label: 'Always allow this on shop.example' },
+        { kind: 'preset', label: 'Switch to Delegated', preview: 'Sensitive places, Security, Lending access: Authorizer' }], { width: 390, height: 844 });
+      await ask.scrollIntoViewIfNeeded();
+      await ask.locator('summary').click();
+      await ask.locator('[data-ask-shortcut="preset"]').click();
+      await page.waitForTimeout(200);
+      await page.screenshot({ path: `${shots}/ask-card-confirm-phone.png` });
       await context.close();
     }
     // A fast double-click only arms it: the confirming click must come after the preview could be read.

@@ -38023,6 +38023,8 @@ function placeAskMenu(details) {
 }
 // One open menu at a time; it closes when the page scrolls under it, or on a click elsewhere.
 globalThis.document?.addEventListener('scroll', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }), true);
+// A resize (a phone turned, a window narrowed) too: the menu was placed for the old size.
+globalThis.addEventListener?.('resize', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }));
 globalThis.document?.addEventListener('click', (event) => document.querySelectorAll('details.ask-always[open]').forEach((d) => { if (!d.contains(event.target)) d.open = false; }));
 /** How long after arming “Switch to <preset>” its confirming click is ignored. */
 const ASK_CONFIRM_MS = 400;
