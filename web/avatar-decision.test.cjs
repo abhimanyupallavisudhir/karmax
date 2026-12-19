@@ -81,7 +81,7 @@ test('a settled request shows the Authorizer’s chip when it decided, else who 
 
 test('every request card and list shows it, and open pages re-read when it is called in or its task ends', () => {
   for (const name of ['credentialRequestRows', 'permissionRequestRows', 'authorizationRequestRows', 'approvalBannerHtml', 'connectionRows',
-    'elicitationRouteChip', 'reviewActionBtn', 'statusTagsHtml', 'rowAskDecisionsHtml'])
+    'elicitationRouteChip', 'reviewActionBtn', 'statusTagsHtml', 'rowRequestsHtml'])
     assert.match(fn(name), /avatarDecisionHtml\(/, `${name} shows the Authorizer at work`);
   assert.match(app, /'avatar\.decision-called', 'avatar\.decision-missing'/);
   assert.ok(app.includes('|^avatar\\.decision-(?:called|missing)$/'), 'For me rows reload on them');

@@ -127,9 +127,13 @@ export const EXTRACT_MAX_BYTES = { pdf: 300 * 2 ** 20, office: 100 * 2 ** 20, im
 
 const within = (file: DeriveCandidate, max: number) => file.size === undefined || (file.size > 0 && file.size <= max);
 
-/** A PDF's text layer (poppler's pdftotext). */
+/**
+ * A PDF's text layer (poppler's pdftotext), and how many of its pages have none
+ * (`textless`, by OCR's own rule; version 2). A PDF with none needs no OCR: it
+ * gets no OCR job ({@link textOnEveryPage}).
+ */
 export const PDF_TEXT_DERIVER: DeriverSpec = {
-  name: 'pdf', version: 1, contents: true,
+  name: 'pdf', version: 2, contents: true,
   accepts: (file) => mediaKind(file.name) === 'pdf' && within(file, EXTRACT_MAX_BYTES.pdf),
 };
 
@@ -153,6 +157,14 @@ export const OCR_DERIVER: DeriverSpec = {
 };
 
 export const EXTRACTORS: readonly DeriverSpec[] = [TEXT_DERIVER, PDF_TEXT_DERIVER, OFFICE_TEXT_DERIVER, OCR_DERIVER];
+
+/**
+ * Whether a PDF extractor's record says every page has a text layer: OCR, which
+ * reads only the pages without one (the same rule), would read nothing, so the
+ * PDF gets no OCR job (ocrmypdf's --skip-text). A record that does not say
+ * (version 1, or none) is not known: OCR runs as it always has.
+ */
+export const textOnEveryPage = (meta: Record<string, unknown> | undefined): boolean => meta?.textless === 0 && typeof meta.pages === 'number' && meta.pages > 0;
 
 /** What the extractors are now: raising a version or adding one makes every indexed project look for what it has not extracted yet. */
 export const extractorsSignature = (registry: readonly DeriverSpec[] = EXTRACTORS): string =>

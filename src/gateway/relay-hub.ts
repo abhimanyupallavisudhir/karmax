@@ -450,6 +450,24 @@ export class RelayHub {
     }
   }
 
+  /**
+   * Someone pressed "I did it" on a step to turn this person's relay on (its
+   * tick, pramana#292): whether one of their computers is online now. If one
+   * is, their turn-on asks are settled as its arrival settles them, in the same
+   * queue: a press racing that arrival, or another press, finds nothing left to
+   * settle, so a task is woken once. Never settled on anyone's word.
+   */
+  async confirmOnline(owner: string): Promise<boolean> {
+    const conn = this.relay(owner, pickComputer(this.computers(owner))?.id);
+    if (!conn) return false;
+    // The queue logs and swallows its work's failures (presence work must not stop the
+    // hub); the press is told of its own, so a step left open never answers 200.
+    let failure: unknown;
+    await this.queue(() => this.returned(conn, true).catch((error) => { failure = error ?? new Error('settling failed'); throw error; }));
+    if (failure) throw failure;
+    return true;
+  }
+
   /** A relay came online: asks to turn it on tick themselves and wake their tasks; agents told of its drop hear it is back (the tasks told). */
   private async returned(conn: RelayConn, wasOnline: boolean): Promise<Set<string>> {
     const store = this.deps.store;

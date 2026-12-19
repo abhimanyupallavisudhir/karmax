@@ -70,13 +70,14 @@ function hosted(spec: typeof PDF_TEXT_DERIVER, op: (name: string) => ConversionO
 /** What the host may tell of an extraction: counts, and whether it was cut. */
 function facts(meta: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const key of ['chars', 'pages', 'ocrPages', 'skipped'] as const) if (typeof meta[key] === 'number' && Number.isFinite(meta[key])) out[key] = meta[key];
+  for (const key of ['chars', 'pages', 'textless', 'ocrPages', 'skipped'] as const) if (typeof meta[key] === 'number' && Number.isFinite(meta[key])) out[key] = meta[key];
   if (meta.truncated === true) out.truncated = true;
   if (meta.converted === 'docx' || meta.converted === 'xlsx' || meta.converted === 'pptx') out.converted = meta.converted;
   return out;
 }
 
-export const pdfTextDeriver = hosted(PDF_TEXT_DERIVER, () => 'pdf-text', (tools) => tools.text);
+// Version 2 records `textless` (pages with no text layer), which a host built before it cannot tell: its jobs wait for an updated one.
+export const pdfTextDeriver = hosted(PDF_TEXT_DERIVER, () => 'pdf-text', (tools) => (tools.textPages ? tools.text : undefined));
 export const officeTextDeriver = hosted(OFFICE_TEXT_DERIVER, () => 'office-text', (tools, name) => {
   // The binary formats (.doc, .xls, .ppt, .rtf) need LibreOffice first; OOXML and ODF only the host itself.
   const extension = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
