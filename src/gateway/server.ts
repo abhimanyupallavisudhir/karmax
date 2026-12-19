@@ -42,7 +42,7 @@ import { ArtifactUrls, artifactEdge } from './artifact-urls.js';
 import { signArtifactEdgeToken } from '../edge/artifact-edge-token.js';
 import { bufferSource, sendArtifact, type ArtifactSource } from './artifact-response.js';
 import { requestedRange } from '../edge/byte-range.js';
-import { TimingDelivery } from '../timing/delivery.js';
+import { carriesFirstText, TimingDelivery } from '../timing/delivery.js';
 import { timingEnabled, installationTiming, withTiming, toolFailed } from '../timing/index.js';
 import { probeConnection } from '../mcp/connections/probe.js';
 import { McpConnections, validateMcpSelection } from '../mcp/connections/store.js';
@@ -1742,8 +1742,7 @@ export class Gateway {
       if (!(await mayRead(projectId, ev.taskId).catch(() => false))) return;
       try {
         const payload = ev.payload as Record<string, unknown>;
-        const timingDeliveryId = (ev.type === 'agent.activity' && payload.kind === 'message' && payload.title
-          || ev.type === 'agent.output' && payload.source === 'assistant' && payload.text)
+        const timingDeliveryId = carriesFirstText(ev.type, payload)
           ? (await delivery.offer({ taskId: ev.taskId, turnId: typeof payload.turnId === 'string' ? payload.turnId : undefined,
             workflowRunId: typeof payload.workflowRunId === 'string' ? payload.workflowRunId : undefined,
             attempt: typeof payload.attempt === 'number' ? payload.attempt : undefined })) : undefined;

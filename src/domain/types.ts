@@ -1801,6 +1801,11 @@ export interface AgentActivity {
   bySubagent?: true;
   /** One line: `detail` is shown as its tooltip, not as Details (session-notice.ts). */
   compact?: true;
+  /** A message its agent was still showing when its turn ended without it
+   * (a lost world, a deploy, a Stop, a retry): its last streamed text, kept
+   * so what people read stays (src/domain/live-output.ts). Never an answer:
+   * its forms cannot be answered. */
+  interrupted?: true;
   /** A step the console offers beside it: turning on Long-running (session-notice.ts). */
   suggest?: 'long-running';
 }
