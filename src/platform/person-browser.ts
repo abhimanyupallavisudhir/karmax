@@ -572,7 +572,7 @@ export class PersonBrowser {
   private async sharingFor(owner: string, person: string | undefined, sharing: PersonalSharing): Promise<Pick<JudgeInput, 'sharing'>> {
     if (!person || person === owner) return {};
     const theirs = await this.tables.get({ kind: 'user', id: person });
-    return { sharing: { otherPerson: person, visible: sharingShows(sharing, owner, person), always: !!sharing.people?.[person], table: tableOf(theirs) } };
+    return { sharing: { otherPerson: person, visible: sharingShows(sharing, owner, person), always: !!sharing.people?.[person], settings: theirs } };
   }
 
   private async decide(context: Context, action: Omit<Action, 'surface' | 'owner'>, extra: Pick<JudgeInput, 'intent' | 'paused'> = {}, findIntent?: () => Promise<{ spend?: string } | undefined>): Promise<Verdict> {

@@ -396,6 +396,22 @@ describe('who may use whose browser', () => {
     expect(waiting).toMatchObject({ status: 'waiting' });
     expect((waiting as any).reason).toMatch(/Not done yet/);
   });
+  it('Jane’s task in Ada’s browser keeps Jane’s own blocks: a site Jane blocked is refused there', async () => {
+    const f = await fixture({ fresh: true });
+    await f.autonomy.deps.tables.change({ kind: 'user', id: 'ada' }, (t: any) => ({ ...t, preset: 'full', cells: {} }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+    await f.autonomy.deps.tables.change({ kind: 'user', id: 'jane' }, (t: any) => ({ ...t, preset: 'full', cells: {},
+      exceptions: [{ id: 'x_casino', rows: '*', place: { kind: 'site', key: 'casino.example' }, cell: 'block', at: 0, by: 'user:jane', via: 'profile' }] }),
+    { by: 'user:jane', via: 'profile', mayLoosen: true });
+    const janes = await f.task('jane');
+    const asked = f.run(janes.id, 'list_pages', { person: 'ada' });
+    await f.elicitations.answer(janes.id, (await f.card(janes.id)).id, 'ada', 'accept');
+    expect(await asked).toMatchObject({ status: 'done' });
+    expect(await f.run(janes.id, 'new_page', { url: 'https://news.example/' })).toMatchObject({ status: 'done' });
+    expect(await f.run(janes.id, 'new_page', { url: 'https://www.casino.example/' })).toMatchObject({ status: 'refused', code: 'blocked' });
+    // Ada's own task is not bound by Jane's rule.
+    expect(await f.run((await f.task('ada')).id, 'new_page', { url: 'https://www.casino.example/' })).toMatchObject({ status: 'done' });
+  });
+
   it('“Only my tasks” hides it from everyone else; “My tasks: ask” asks the owner too', async () => {
     const f = await fixture();
     await f.service.setSharing('ada', { visibility: 'private' });

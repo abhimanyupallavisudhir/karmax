@@ -64,8 +64,8 @@ export interface JudgeInput {
   settings: AutonomySettings;
   /** The task's own field and its creating tasks', row-wise strictest (absent: none stricter). */
   taskChain?: Table;
-  /** When someone else's task uses the owner's thing: that person's table (their own limits still apply), and whether Sharing lets it in. */
-  sharing?: { otherPerson: string; visible: boolean; always: boolean; table?: Table };
+  /** When someone else's task uses the owner's thing: that person's settings (their own limits — table, exceptions, blocks — still apply), and whether Sharing lets it in. */
+  sharing?: { otherPerson: string; visible: boolean; always: boolean; settings?: AutonomySettings };
   stopped?: boolean;
   /** The task's agents in this surface were paused (a policy breach, phase 3: the burst brake). */
   paused?: boolean;
@@ -105,8 +105,11 @@ export function judge(input: JudgeInput): Verdict {
   if (input.taskChain) cell = stricterCell(cell, input.taskChain[row]);
   if (input.sharing) {
     if (!input.sharing.visible) return { verdict: 'block', row, reason: 'not shared with this task', changedBy: `user:${owner}` };
-    // Their own table limits what their task does; Lending is the owner's alone (theirs is about lending their own things).
-    if (input.sharing.table && row !== 'lending') cell = stricterCell(cell, input.sharing.table[row]);
+    // Their own settings limit what their task does, cell by cell as they would judge it at home (their exceptions and blocks
+    // too); Lending is the owner's alone (theirs is about lending their own things).
+    const theirs = input.sharing.settings && row !== 'lending' ? cellAt(input.sharing.settings, row, action.place, action.kind) : undefined;
+    if (theirs === 'block') return { verdict: 'block', row, reason: `blocked ${placeName(action.place) ?? ''} by ${input.sharing.otherPerson}`.trim(), changedBy: `user:${input.sharing.otherPerson}` };
+    if (theirs) cell = stricterCell(cell, theirs);
     if (input.sharing.always && row === 'lending') return { verdict: 'allow', row, via: 'sharing' };
     // Do never lends to other people's tasks (Decisions 3).
     if (cell === 'do' && row === 'lending') cell = 'ask';

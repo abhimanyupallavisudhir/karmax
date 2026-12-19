@@ -198,6 +198,26 @@ describe('decide() on the browser surface', () => {
     } finally { await store.close(); }
   });
 
+  it('another person’s task in the owner’s browser: both people’s full settings judge it (their exceptions and blocks too), strictest wins', () => {
+    const owner = settingsOf('full');
+    const exception = (key: string, cell: 'block' | 'ask' | 'do', rows: Row[] | '*' = '*') =>
+      ({ id: `x_${key}`, rows, place: { kind: 'site' as const, key }, cell, at: 0, by: 'user:bea', via: 'profile' as const });
+    const theirs = settingsOf('full', { exceptions: [exception('casino.example', 'block'), exception('shop.example', 'ask', ['act'])] });
+    const lent = (place: string, row: Row, kind: any) => verdict(owner, { row, kind, place: { kind: 'site', key: place } },
+      { sharing: { otherPerson: 'bea', visible: true, always: true, settings: theirs } });
+    // Bea blocked it for her own agents: her task does not use it in Ada's browser either.
+    expect(lent('casino.example', 'read', 'open')).toMatchObject({ verdict: 'block' });
+    expect(lent('www.casino.example', 'act', 'send')).toMatchObject({ verdict: 'block' });
+    // Bea's agents ask her before acting on shop.example: in Ada's browser it asks too.
+    expect(lent('shop.example', 'act', 'send')).toMatchObject({ verdict: 'ask' });
+    expect(lent('shop.example', 'read', 'open')).toMatchObject({ verdict: 'allow' });
+    expect(lent('news.example', 'act', 'send')).toMatchObject({ verdict: 'allow' });
+    // And Ada's own stricter rule still wins over Bea's looser one.
+    const adaAsks = settingsOf('full', { exceptions: [exception('news.example', 'ask', ['act'])] });
+    expect(verdict(adaAsks, { row: 'act', kind: 'send', place: { kind: 'site', key: 'news.example' } },
+      { sharing: { otherPerson: 'bea', visible: true, always: true, settings: settingsOf('full') } })).toMatchObject({ verdict: 'ask' });
+  });
+
   it('one card per intent: a checkout’s approved card covers its Pay', () => {
     const balanced = settingsOf('balanced');
     const pay = { row: 'money' as const, kind: 'purchase' as const, place: { kind: 'site' as const, key: 'shop.example' }, intent: { key: 'checkout:shop.example', commits: true } };
@@ -248,7 +268,7 @@ describe('the migration never widens (property test)', () => {
   /** Who answered an action's card before (master's cardDecider): the approvals of the site's own rule key, exactly; payments the person's. */
   const cardDecider = (policy: LegacyBrowser, card: { kind: 'action'; site: string; consequence: string }) => {
     if (card.consequence === 'purchase') return 'person';
-    if (siteRule(policy, card.site).approvals === 'avatar') return 'avatar';
+    if (siteRule(policy as never, card.site).approvals === 'avatar') return 'avatar';
     const by = policy.answeredBy ?? 'me';
     if (by === 'me') return 'person';
     if (by === 'authorizer-except-sensitive' && sites && actionRowOf(card.site, { kind: card.consequence }) === 'sensitive') return 'person';
