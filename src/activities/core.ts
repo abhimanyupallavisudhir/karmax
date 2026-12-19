@@ -4956,6 +4956,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // absent when there's no client (unit tests) or the workflow doesn't define it
       // (the query throws → treated as "no new messages").
       // The query runs only once a follow-up has been journaled (LT-13).
+      let followUpQueryFailed = false;
       const pullFollowUps: ((fromIndex: number) => Promise<Message[]>) | undefined =
         deps.client && liveChannel
           ? gateFollowUps({
@@ -4965,8 +4966,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   const out = (await handle.query('pendingMessages', speaker, fromIndex)) as Message[] | undefined;
                   const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker, participantLabels([speaker, ...conversationAgentKeys([...said, ...out])])) : out;
                   return Array.isArray(pending) ? await materializeFileAttachments(world, pending) : [];
-                } catch {
-                  return []; // query not registered / workflow gone / transient — no injection
+                } catch (error) {
+                  // Query not registered, workflow gone, a transient error or a bug: no
+                  // injection this pull, said once per turn so a lasting cause is seen.
+                  if (!followUpQueryFailed) console.warn(`[follow-ups] ${args.taskId}: asking the workflow for follow-ups failed (asked again at later pulls):`,
+                    error instanceof Error ? error.message : error);
+                  followUpQueryFailed = true;
+                  return [];
                 }
               },
               cursor: () => store.latestEventSeq(),
