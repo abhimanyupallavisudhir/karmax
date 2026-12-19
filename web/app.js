@@ -8100,7 +8100,7 @@ function connectWs() {
         // rows of their own and never replace it. Each agent keeps its own text.
         if (ev.payload.source === 'assistant') {
           noteLiveOutput(ev);
-          if (!document.hidden) updateLiveBubble(); // else when shown (catchUp)
+          if (!document.hidden) scheduleLiveBubble(); // else when shown (catchUp)
         }
       } else if (ev.type === 'agent.activity' || ev.type === 'conversation.message' || ev.type === 'conversation.explanation') {
         // The completed message supersedes its agent's live text; a new or
@@ -14854,10 +14854,38 @@ function liveBubbleRole(v, live) {
 function liveBubblesHtml(v, lives) {
   if (lives.length < 2) {
     const live = lives[0];
-    return `<div class="msg agent ${live ? '' : 'hidden'}" id="live-bubble"><div class="role">${live ? esc(liveBubbleRole(v, live)) : ''}</div>${esc(live?.text || '')}</div>`;
+    return `<div class="msg agent ${live ? '' : 'hidden'}" id="live-bubble">${live ? liveBubbleInner(v, live) : ''}</div>`;
   }
-  return lives.map((live) => `<div class="msg agent live-bubble" data-live-turn="${esc(live.turnId)}"><div class="role">${esc(liveBubbleRole(v, live))}${
-    stopAgentButton({ key: live.speaker }, 'ck-stop live-stop', v)}</div><span class="live-text">${esc(live.text)}</span></div>`).join('');
+  return lives.map((live) => `<div class="msg agent live-bubble" data-live-turn="${esc(live.turnId)}">${
+    liveBubbleInner(v, live, stopAgentButton({ key: live.speaker }, 'ck-stop live-stop', v))}</div>`).join('');
+}
+// A live bubble is drawn as the message it becomes: Markdown, file links, a
+// copy button (pramana#231: drawn as plain text with no copy, a draft read
+// differently from the same words once said). Its forms show, never answerable
+// until the message is said.
+function liveBubbleInner(v, live, stop = '') {
+  return `<div class="msg-meta"><span class="role">${esc(liveBubbleRole(v, live))}</span><span class="msg-meta-gap"></span>${stop}${
+    messageCopyButton(live.text)}</div><div class="msg-text live-text${markdownEnabled() ? ' md' : ''}">${liveTextHtml(v, live)}</div>`;
+}
+function liveTextHtml(v, live) {
+  return renderAgentMessageBody(live.text, v, mathjaxEnabled(), { key: `live:${live.turnId}`, live: false });
+}
+// Patch a drawn bubble's text in place (its Stop keeps its listener); false
+// when it shows another speaker, or none, and must be drawn again.
+function paintLiveText(el, v, live) {
+  const text = el.querySelector('.live-text');
+  if (!text || el.querySelector('.role')?.textContent !== liveBubbleRole(v, live)) return false;
+  text.innerHTML = liveTextHtml(v, live);
+  const copy = el.querySelector('.msg-copy');
+  if (copy) copy.dataset.copyMsg = live.text;
+  if (mathjaxEnabled()) typesetMath(text);
+  return true;
+}
+// Streamed text arrives every 150 ms per agent: draw it at most once a frame.
+let liveBubbleFrame = 0;
+function scheduleLiveBubble() {
+  if (liveBubbleFrame) return;
+  liveBubbleFrame = requestAnimationFrame(() => { liveBubbleFrame = 0; updateLiveBubble(); });
 }
 
 // A task page reads the newest CONVERSATION_WINDOW messages of its conversation,
@@ -20303,7 +20331,8 @@ function messageFormStates(entries) {
       return;
     }
     const text = agentEntryText(entry);
-    if (!hasMessageForm(text)) return;
+    // An interrupted message was never said: its forms ask nothing (no request records them).
+    if (!hasMessageForm(text) || entry.activity?.interrupted) return;
     const state = { answered: new Set() };
     states.set(entry, state);
     const messageId = entry.message?.id || entry.messageId || '';
@@ -20573,7 +20602,9 @@ function renderConversationEntry(entry, v = S.view) {
   if (a.kind === 'message') {
     const asker = sharedConversation(v) && entry.formLive ? ` data-form-author="agent:${esc(entry.speaker || 'do')}"` : '';
     const mark = bookmarkMark(entry, v);
-    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${entry.inherited ? '' : statusBackLink(v, entry.messageId)}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
+    // Its turn ended before it did (pramana#231): kept as it was shown, never an answer.
+    const cut = a.interrupted ? tipChip('Interrupted', 'The agent stopped before finishing this message. It is kept as it was shown.', 'interrupted-mark') : '';
+    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${a.interrupted ? ' interrupted' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${cut}${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${entry.inherited ? '' : statusBackLink(v, entry.messageId)}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   // One line (a session not backed up): the rest in its tooltip, and the step
@@ -25401,7 +25432,7 @@ function updateLiveBubble() {
     // A turn started or ended: draw the bubbles again; else only their text changes.
     if (several.map((el) => el.dataset.liveTurn).join('\n') !== lives.map((live) => live.turnId).join('\n')) { scheduleTaskPageRender(); return; }
     const before = captureConversationScroll(thread);
-    several.forEach((el, i) => { el.querySelector('.live-text').textContent = lives[i].text; });
+    if (!several.every((el, i) => paintLiveText(el, S.view, lives[i]))) { scheduleTaskPageRender(); return; }
     restoreConversationScroll(thread, before);
     paintConversationEnd(thread, true);
     return;
@@ -25414,7 +25445,11 @@ function updateLiveBubble() {
   // hold their view fixed as text streams in (and ↓ says something arrived).
   const before = thread && captureConversationScroll(thread);
   b.classList.remove('hidden');
-  b.innerHTML = `<div class="role">${esc(liveBubbleRole(S.view, live))}</div>${esc(live.text)}`;
+  if (!paintLiveText(b, S.view, live)) {
+    b.innerHTML = liveBubbleInner(S.view, live);
+    wireMessageCopies(b);
+    if (mathjaxEnabled()) typesetMath(b);
+  }
   if (!thread) return;
   restoreConversationScroll(thread, before);
   paintConversationEnd(thread, true);

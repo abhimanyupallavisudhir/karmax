@@ -29,7 +29,12 @@ global.waitingText = (w) => `Waiting for ${w.kind}`;
 global.startingText = () => 'Starting agent';
 global.humanAudienceOptions = () => []; // nobody to mention by hand here
 global.S = { user: { id: 'user-1' }, liveOutput: {}, taskEvents: [] };
-for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'supersedesLiveOutput', 'liveBubbleRole', 'liveBubblesHtml',
+// The message renderer, as a marker: a bubble's text goes through it (pramana#231).
+global.renderAgentMessageBody = (text) => `<p>${esc(text)}</p>`;
+global.markdownEnabled = () => true;
+global.mathjaxEnabled = () => false;
+global.messageCopyButton = (text) => (text ? `<button class="msg-copy" data-copy-msg="${esc(text)}"></button>` : '');
+for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'supersedesLiveOutput', 'liveBubbleRole', 'liveBubblesHtml', 'liveBubbleInner', 'liveTextHtml', 'paintLiveText',
   'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml',
   'concurrentAgents', 'workingAgents', 'stoppableAgent', 'addressedAgent', 'composerStopTarget', 'composeRecipients', 'locateMentions', 'defaultRecipientFor', 'conversationPartnerOf', 'mentionableAgents', 'typedAgentMentions', 'leadsWithAgentMention', 'boxMentions', 'followupNewAgents', 'typedMentions', 'mentionPeople',
   'followupMentions', 'followupNewAgents', 'conversationAgents', 'recipientLabel', 'recipientChip', 'chippedText', 'composerStopHtml', 'conversationPresence', 'setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText', 'wireStopAgents', 'updateLiveBubble', 'patchLifecycleView']) eval(extractFn(fn));
@@ -39,13 +44,13 @@ const single = { taskId: 't', status: 'active', agentTurn: { turnId: 'turn-a', r
 S.liveOutput = { do: { text: 'Fixing the loop', turnId: 'turn-a', seq: 5, role: 'do' } };
 assert.deepStrictEqual(liveOutputsFor(single, 'do'), [liveOutputFor(single, 'do')]);
 assert.strictEqual(liveBubblesHtml(single, liveOutputsFor(single, 'do')),
-  '<div class="msg agent " id="live-bubble"><div class="role">agent · live</div>Fixing the loop</div>', 'the old single bubble, unchanged');
+  '<div class="msg agent " id="live-bubble"><div class="msg-meta"><span class="role">agent · live</span><span class="msg-meta-gap"></span><button class="msg-copy" data-copy-msg="Fixing the loop"></button></div><div class="msg-text live-text md"><p>Fixing the loop</p></div></div>', 'one bubble, drawn as the message it becomes, with copy');
 assert.strictEqual(liveBubblesHtml(single, []),
-  '<div class="msg agent hidden" id="live-bubble"><div class="role"></div></div>', 'the hidden placeholder, unchanged');
+  '<div class="msg agent hidden" id="live-bubble"></div>', 'the hidden placeholder');
 // A shared conversation whose agents have no turns of their own (flag off): the same one bubble, named.
 const sharedOff = { ...single, participants: [{ key: 'do', label: 'Agent', state: 'running' }, { key: 'agent-1', label: 'Agent 1', state: 'idle' }] };
 assert.strictEqual(liveBubblesHtml(sharedOff, liveOutputsFor(sharedOff, 'do')),
-  '<div class="msg agent " id="live-bubble"><div class="role">Agent 0 · live</div>Fixing the loop</div>');
+  '<div class="msg agent " id="live-bubble"><div class="msg-meta"><span class="role">Agent 0 · live</span><span class="msg-meta-gap"></span><button class="msg-copy" data-copy-msg="Fixing the loop"></button></div><div class="msg-text live-text md"><p>Fixing the loop</p></div></div>');
 assert.ok(!concurrentAgents(sharedOff));
 assert.strictEqual(stoppableAgent(sharedOff).key, 'do', 'the composer stops the working agent, as before');
 
@@ -68,7 +73,7 @@ S.taskEvents = [
 const lives = liveOutputsFor(both, 'do');
 assert.deepStrictEqual(lives.map((l) => [l.speaker, l.turnId]), [['agent-1', 'turn-b'], ['do', 'turn-a']], 'one per running turn, in start order');
 const html = liveBubblesHtml(both, lives);
-assert.deepStrictEqual([...html.matchAll(/data-live-turn="([^"]+)"><div class="role">([^<]+)<button[^>]*data-stop-agent="([^"]+)"/g)].map((m) => m.slice(1)),
+assert.deepStrictEqual([...html.matchAll(/data-live-turn="([^"]+)"><div class="msg-meta"><span class="role">([^<]+)<\/span><span class="msg-meta-gap"><\/span><button[^>]*data-stop-agent="([^"]+)"/g)].map((m) => m.slice(1)),
   [['turn-b', 'Agent 1 · live', 'agent-1'], ['turn-a', 'Agent 0 · live', 'do']], 'each labelled, each with its own Stop');
 assert.ok(html.includes('parser.ts: switching to a stream reader') && html.includes('Updating the render loop'));
 assert.ok(!html.includes('Done with the docs'), 'a turn that ended shows no live text');
@@ -89,15 +94,18 @@ global.scheduleTaskPageRender = () => { rendered++; };
 global.captureConversationScroll = () => null;
 global.restoreConversationScroll = () => {};
 global.paintConversationEnd = () => {};
-const bubble = (turnId) => { const text = { textContent: '' }; return { dataset: { liveTurn: turnId }, querySelector: () => text, text }; };
-let bubbles = [bubble('turn-b'), bubble('turn-a')];
+// Drawn bubbles: their role, text and copy button, patched in place (each keeps its Stop's listener).
+const bubble = (turnId, label) => { const text = { innerHTML: '' }, role = { textContent: label }, copy = { dataset: {} };
+  return { dataset: { liveTurn: turnId }, querySelector: (sel) => ({ '.live-text': text, '.role': role, '.msg-copy': copy })[sel], text, copy }; };
+let bubbles = [bubble('turn-b', 'Agent 1 · live'), bubble('turn-a', 'Agent 0 · live')];
 const thread = { dataset: { role: 'do' }, querySelectorAll: (sel) => (sel === '.live-bubble[data-live-turn]' ? bubbles : []) };
 global.document = { getElementById: (id) => (id === 'ck-thread' ? thread : null) };
 S.view = both;
 S.liveOutput['agent-1'] = { ...S.liveOutput['agent-1'], text: 'parser.ts: done', seq: 22 };
 updateLiveBubble();
 assert.strictEqual(rendered, 0);
-assert.deepStrictEqual(bubbles.map((b) => b.text.textContent), ['parser.ts: done', 'Updating the render loop'], 'text patched in place');
+assert.deepStrictEqual(bubbles.map((b) => b.text.innerHTML), ['<p>parser.ts: done</p>', '<p>Updating the render loop</p>'], 'text patched in place, rendered');
+assert.deepStrictEqual(bubbles.map((b) => b.copy.dataset.copyMsg), ['parser.ts: done', 'Updating the render loop'], 'copy takes the latest text');
 S.view = mainEnded;
 updateLiveBubble();
 assert.strictEqual(rendered, 1, 'a turn that ended takes its bubble away');
