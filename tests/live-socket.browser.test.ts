@@ -153,6 +153,7 @@ it('a background tab still counts and announces what asks for its person', async
       await loadInbox();
       connectWs();
       Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
       document.dispatchEvent(new Event('visibilitychange'));
     })()`);
     await expect.poll(() => sockets.length).toBe(1);
@@ -167,7 +168,12 @@ it('a background tab still counts and announces what asks for its person', async
     await expect.poll(() => ui.page.title()).toMatch(/^\(1\) /);
     expect(await ui.run('window.announced')).toEqual(['Reply to #7 — Pick the launch date']);
     // Only the inbox and For me's count were read (the title's number): the list waits until someone looks.
-    expect(ui.calls.slice(before).map((call) => call.path.split('?')[0])).toEqual(['/api/inbox', '/api/search']);
+    const after = ui.calls.slice(before);
+    expect(after.filter((call) => call.method === 'GET').map((call) => call.path.split('?')[0])).toEqual(['/api/inbox', '/api/search']);
+    // The one write is the alert's receipt (#1596): shown while the tab was hidden.
+    expect(after.filter((call) => call.method !== 'GET').map((call) => call.path)).toEqual(['/api/inbox/receipts']);
+    expect(after.find((call) => call.path === '/api/inbox/receipts')?.body).toMatchObject({
+      receipts: expect.arrayContaining([expect.objectContaining({ inboxId: 'i1', visible: false })]) });
     await expect.poll(() => ui.run('[...heldReads.keys()].sort()')).toEqual(['search']);
     expect(ui.errors).toEqual([]);
   } finally { await ui.close(); }

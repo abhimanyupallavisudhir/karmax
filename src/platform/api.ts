@@ -5952,7 +5952,7 @@ export class KarmaxApi {
    * carries on at its deadline anyway. Asked again, it is a new item. A
    * request's Ignore is its own route (the item's `dismissRoute`).
    */
-  async dismissTodo(token: string, taskId: string, itemId: string): Promise<TodoList> {
+  async dismissTodo(token: string, taskId: string, itemId: string): Promise<TodoList & { alreadyGone?: true }> {
     // A card item of its own: a Needs-you step is put aside for everyone (the
     // agent told on its next turn), anything else put away for this reader
     // alone — that needs only to read the task (wiki features/task-status § Dismiss).
@@ -5960,8 +5960,8 @@ export class KarmaxApi {
       const { task, caller } = await this.todoTask(token, taskId, false);
       const row = (await this.deps.store.todoRows(taskId)).find((candidate) => candidate.id === itemId);
       if (row?.section === 'you') await this.require(token, 'update_todo', { projectId: task.projectId, taskId });
-      await this.todos.dismissItem(taskId, task.projectId, caller, itemId);
-      return this.listTodos(token, taskId);
+      const { alreadyGone } = await this.todos.dismissItem(taskId, task.projectId, caller, itemId);
+      return { ...(await this.listTodos(token, taskId)), ...(alreadyGone ? { alreadyGone } : {}) };
     }
     const { task, caller } = await this.todoTask(token, taskId, true);
     const list = await this.listTodos(token, taskId);
@@ -6006,10 +6006,11 @@ export class KarmaxApi {
   }
 
   /** `POST /api/tasks/:id/status/seen` {ids, seen?}: mark items seen (or new again) for the caller — seen is per person. */
-  async markTodosSeen(token: string, taskId: string, ids: unknown, seen = true): Promise<TodoList> {
+  async markTodosSeen(token: string, taskId: string, ids: unknown, seen = true): Promise<TodoList & { alreadySeen?: string[]; alreadyGone?: string[] }> {
     const { caller } = await this.todoTask(token, taskId, false);
-    await this.todos.markSeen(taskId, caller, ids, seen);
-    return this.listTodos(token, taskId);
+    // Idempotent (wiki features/task-status § One click): items already so, or gone meanwhile, are named, not refused.
+    const { alreadySeen, alreadyGone } = await this.todos.markSeen(taskId, caller, ids, seen);
+    return { ...(await this.listTodos(token, taskId)), ...(alreadySeen.length ? { alreadySeen } : {}), ...(alreadyGone.length ? { alreadyGone } : {}) };
   }
 
   /** `PUT /api/tasks/:id/status/now` {text}: the card's "Now" line, standing while the task stays as it is now; '' clears it. */
@@ -6163,11 +6164,12 @@ export class KarmaxApi {
   }
 
   /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. Its saved attachments go with it. */
-  async deleteTodo(token: string, taskId: string, itemId: string): Promise<void> {
+  async deleteTodo(token: string, taskId: string, itemId: string): Promise<{ alreadyGone?: true }> {
     const { task, caller } = await this.todoTask(token, taskId, true);
     const before = await this.deps.store.todoRow(taskId, itemId);
-    await this.todos.remove(taskId, task.projectId, caller, itemId);
-    await releaseReviewArtifacts(this.deps.store, this.deps.objects, taskId, savedAttachmentIds(before));
+    const result = await this.todos.remove(taskId, task.projectId, caller, itemId);
+    if (!result.alreadyGone) await releaseReviewArtifacts(this.deps.store, this.deps.objects, taskId, savedAttachmentIds(before));
+    return result;
   }
 
   /**

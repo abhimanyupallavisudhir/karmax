@@ -122,6 +122,7 @@ import {
 } from '../domain/types.js';
 import { resourceDriver } from '../domain/resource-drivers.js';
 import { alertText, pushTag, tagTaskId, type AlertText } from '../domain/alert-text.js';
+import { ALERT_RECEIPTS_MS, type AlertReceipt, type AlertReceiptInput } from '../domain/alert-receipts.js';
 import {
   COMPUTE_MARKUP_MAX_PERCENT,
   COMPUTE_PACK,
@@ -526,6 +527,8 @@ export class Store {
   /** Whether a desktop app's device is connected now (main.ts: its live /ws
    * sockets). Unset: every desktop device is taken to be reachable. */
   desktopOnline?: (deviceId: string) => boolean;
+  /** Linked accounts whose open pages should read their linked asks again (#1596; main.ts: a personal `inbox` change notice). */
+  linkedAsksChanged?: (userIds: string[]) => void;
   private organizationEntitlementListeners = new Set<(organizationId: string) => unknown>();
   private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
@@ -1438,6 +1441,26 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_push_sends_user ON push_sends(userId, at);
       CREATE INDEX IF NOT EXISTS idx_push_sends_at ON push_sends(at);
+      -- What each alert did on each surface (wiki features/push-and-voice §
+      -- Alerts reach the person, once; #1596): an urgent ask asked ('inbox' 'asked'), drawn in a
+      -- page ('in-app'), sounded ('sound'), and each system notification ('popup'
+      -- from a page, 'push' from a push) shown, closed (after closeMs) or opened.
+      -- No ask text, no addresses: what metrics_report counts as asked vs shown.
+      -- Kept 30 days; erased with the person (userId is who saw it).
+      CREATE TABLE IF NOT EXISTS alert_receipts (
+        id TEXT PRIMARY KEY, userId TEXT NOT NULL, organizationId TEXT, inboxId TEXT NOT NULL, urgency TEXT,
+        surface TEXT NOT NULL, outcome TEXT NOT NULL, visible INTEGER, focused INTEGER, closeMs INTEGER, at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_alert_receipts_user ON alert_receipts(userId, at);
+      CREATE INDEX IF NOT EXISTS idx_alert_receipts_inbox ON alert_receipts(inboxId);
+      CREATE INDEX IF NOT EXISTS idx_alert_receipts_org ON alert_receipts(organizationId, at);
+      -- Accounts one person holds, linked for alerts (#1596): each one's high and
+      -- critical asks also alert the other (title and task link only). One row
+      -- each way; either side's unlink deletes both. Erased with either person.
+      CREATE TABLE IF NOT EXISTS account_links (
+        userId TEXT NOT NULL, linkedUserId TEXT NOT NULL, createdAt INTEGER NOT NULL,
+        PRIMARY KEY (userId, linkedUserId)
+      );
       CREATE TABLE IF NOT EXISTS organization_identity_policy (
         organizationId TEXT PRIMARY KEY, oidcProviderId TEXT, verifiedDomains TEXT NOT NULL,
         enforceSso INTEGER NOT NULL, scimTokenId TEXT, scimTokenHash TEXT, updatedAt INTEGER NOT NULL
@@ -1638,8 +1661,9 @@ export class Store {
         parentId TEXT, color TEXT, kind TEXT, description TEXT, createdAt INTEGER NOT NULL
       );
       -- A task's to-do list (wiki features/task-status): rows keyed by an id the
-      -- agent or the console picks. A deleted row stays (deletedAt) until the
-      -- agent was told of it (notice, by noticeBy); the agent's own changes need no notice.
+      -- agent or the console picks. A deleted row stays (deletedAt) until the agent's
+      -- next turn begins: told of it then (notice, by noticeBy) unless it is the agent's own,
+      -- and a repeat of the delete meanwhile is known for one (§ One click).
       -- \`text\` holds the item's title; \`body\` its markdown; \`position\` its place in its group.
       -- It is the task's Status card now (wiki features/task-status): \`section\` (you | answers |
       -- info | work; \`owner\` kept for older readers), the work's \`status\`, an Info
@@ -7008,23 +7032,31 @@ export class Store {
    * and push when they have a device subscribed.
    */
   private async queueDeliveries(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency,
-    at: number, options: { email?: boolean; delayMs?: number; ask?: string } = {}): Promise<void> {
+    at: number, options: { email?: boolean; delayMs?: number; ask?: string; test?: boolean } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
     // Only what this installation delivers: an email channel it lacks would only fail, retried for ever.
     if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email) && this.delivers('email')) channels.push('email');
     if (preferences.slack && this.delivers('slack')) channels.push('slack');
+    // A linked account's devices ring for this one's high and critical asks too (#1596): the push adapter adds them.
+    const linked = options.test || urgencyRank(urgency) < urgencyRank('high') ? [] : await this.linkedAccounts(userId);
+    const marks = [userId, ...linked].map(() => '?').join(',');
     if ((preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency])
-      && (await this.db.prepare('SELECT 1 FROM push_subscriptions WHERE userId=? LIMIT 1').get(userId))) channels.push('push');
+      && (await this.db.prepare(`SELECT 1 FROM push_subscriptions WHERE userId IN (${marks}) LIMIT 1`).get(userId, ...linked))) channels.push('push');
     const taskId = String(((await this.db.prepare('SELECT taskId FROM inbox WHERE id=?').get(inboxId)) as { taskId?: string } | undefined)?.taskId ?? '');
+    if (!options.test) (await this.recordAsked(inboxId, userId, preferences.organizationId, urgency, at));
+    // Their other accounts' open pages hear of it at once (GET /api/inbox/linked).
+    if (linked.length) this.linkedAsksChanged?.(linked);
     // Whether anything could have interrupted them, before a repeat is held back.
-    const interrupts = channels.some((channel) => channel !== 'browser' && channel !== 'push' && this.delivers(channel))
-      || (channels.includes('push') && (await this.reachablePushDevices(userId)) > 0);
+    let reachable = 0;
+    for (const account of channels.includes('push') ? [userId, ...linked] : []) reachable += await this.reachablePushDevices(account);
+    const interrupts = channels.some((channel) => channel !== 'browser' && channel !== 'push' && this.delivers(channel)) || reachable > 0;
     // When the rings go: the same ask once in RING_INTERVAL_MS, another after RING_FLOOR_MS, louder at once
     // (ringTime); a held ring waits in the outbox and goes when its hold ends, unless its ask is closed first
     // (its row, and so its deliveries, deleted). The inbox row itself updates at once (browser).
     let ringAt = at + (options.delayMs ?? 0);
-    if (interrupts && taskId) {
+    // A test rings when it is made (Profile's Test is never spaced, held or counted).
+    if (interrupts && taskId && !options.test) {
       const rank = urgencyRank(urgency);
       const last = (await this.db.prepare('SELECT at, urgency, ask FROM alert_rings WHERE userId=? AND taskId=?').get(userId, taskId)) as
         { at: number | string; urgency: number | string; ask?: string | null } | undefined;
@@ -7054,7 +7086,7 @@ export class Store {
     // A level the person wants to be interrupted for, and nothing that can: kept
     // (the first time) for the console's one-time tip (GET /api/inbox/unalerted).
     // Not for a notice that emails by itself (it may well have reached them).
-    if (options.email !== false && (preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency]) && !interrupts) {
+    if (options.email !== false && !options.test && (preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency]) && !interrupts) {
       const missed: MissedAlert = { at, urgency, organizationId: preferences.organizationId, inboxId, taskId };
       (await this.db.prepare('INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)')
         .run(missedAlertKey(preferences.organizationId, userId), JSON.stringify(missed)));
@@ -7212,10 +7244,175 @@ export class Store {
       .run(at, sendId, userId)).changes) > 0;
   }
 
+  // ── alert receipts and linked accounts (#1596, wiki features/push-and-voice) ──
+
+  /** Record what alerts did on a person's page or device (src/domain/alert-receipts.ts). Only about
+   * asks the person may know of: their own rows, or a linked account's high or critical ones; the
+   * level and organization come from the ask, never from the page. Older than 30 days goes. */
+  async recordAlertReceipts(userId: string, receipts: readonly AlertReceiptInput[], at = Date.now()): Promise<number> {
+    if (!receipts.length) return 0;
+    const accounts = [userId, ...(await this.linkedAccounts(userId))];
+    const known = new Map<string, { organizationId?: string; urgency?: string } | null>();
+    const about = async (inboxId: string) => {
+      if (known.has(inboxId)) return known.get(inboxId);
+      const marks = accounts.map(() => '?').join(',');
+      const row = ((await this.db.prepare(`SELECT organizationId, urgency, userId FROM inbox WHERE id=? AND userId IN (${marks})`).get(inboxId, ...accounts))
+        ?? (await this.db.prepare(`SELECT organizationId, urgency, userId FROM alert_receipts WHERE inboxId=? AND surface='inbox' AND userId IN (${marks}) LIMIT 1`)
+          .get(inboxId, ...accounts))) as { organizationId?: string | null; urgency?: string | number | null; userId: string } | undefined;
+      const urgency = row ? (typeof row.urgency === 'number' || /^\d+$/.test(String(row.urgency)) ? URGENCY_LEVELS[Number(row.urgency)] : String(row.urgency ?? '')) : undefined;
+      // A linked account's ask crosses over only when it is high or critical.
+      const value = !row || (row.userId !== userId && urgency !== 'high' && urgency !== 'critical') ? null
+        : { ...(row.organizationId ? { organizationId: String(row.organizationId) } : {}), ...(urgency ? { urgency } : {}) };
+      known.set(inboxId, value);
+      return value;
+    };
+    let recorded = 0;
+    await this.db.transaction(async () => {
+      (await this.db.prepare('DELETE FROM alert_receipts WHERE at<?').run(at - ALERT_RECEIPTS_MS));
+      for (const receipt of receipts) {
+        const ask = await about(receipt.inboxId);
+        if (!ask) continue;
+        (await this.db.prepare(`INSERT INTO alert_receipts (id, userId, organizationId, inboxId, urgency, surface, outcome, visible, focused, closeMs, at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(newId('receipt'), userId, ask.organizationId ?? null, receipt.inboxId, ask.urgency ?? null,
+          receipt.surface, receipt.outcome, receipt.visible == null ? null : receipt.visible ? 1 : 0, receipt.focused == null ? null : receipt.focused ? 1 : 0,
+          receipt.closeMs ?? null, at));
+        recorded++;
+      }
+    });
+    return recorded;
+  }
+
+  /** The server's own receipt: an urgent ask was asked (or asked again) of a person. */
+  private async recordAsked(inboxId: string, userId: string, organizationId: string, urgency: Urgency, at: number): Promise<void> {
+    if (urgency !== 'high' && urgency !== 'critical') return;
+    (await this.db.prepare(`INSERT INTO alert_receipts (id, userId, organizationId, inboxId, urgency, surface, outcome, at)
+      VALUES (?, ?, ?, ?, ?, 'inbox', 'asked', ?)`).run(newId('receipt'), userId, organizationId, inboxId, urgency, at));
+  }
+
+  /** What each push service answered for one ask, on this person's devices (Profile's Test). */
+  async pushSendsFor(userId: string, inboxId: string): Promise<Array<{ deviceId: string; label?: string; service: string; outcome: string; status?: number }>> {
+    return ((await this.db.prepare(`SELECT s.deviceId, d.label, s.service, s.outcome, s.status FROM push_sends s LEFT JOIN push_subscriptions d ON d.id=s.deviceId
+      WHERE s.userId=? AND s.inboxId=? AND s.kind='ring' ORDER BY s.at`).all(userId, inboxId)) as Array<Record<string, unknown>>)
+      .map((row) => ({ deviceId: String(row.deviceId), ...(row.label ? { label: String(row.label) } : {}), service: String(row.service), outcome: String(row.outcome),
+        ...(row.status != null ? { status: Number(row.status) } : {}) }));
+  }
+
+  /** A person's receipts about one ask (Profile's Test says what each surface did). */
+  async alertReceiptsFor(userId: string, inboxId: string): Promise<AlertReceipt[]> {
+    const rows = (await this.db.prepare('SELECT * FROM alert_receipts WHERE userId=? AND inboxId=? ORDER BY at, id').all(userId, inboxId)) as Array<Record<string, unknown>>;
+    return rows.map(rowToAlertReceipt);
+  }
+
+  /** An organization's receipts over [from, to) (metrics_report's `alerts`). */
+  async alertReceiptsBetween(organizationId: string, from: number, to: number): Promise<AlertReceipt[]> {
+    const rows = (await this.db.prepare(`SELECT * FROM alert_receipts WHERE inboxId IN
+      (SELECT inboxId FROM alert_receipts WHERE organizationId=? AND surface='inbox' AND at>=? AND at<?)`).all(organizationId, from, to)) as Array<Record<string, unknown>>;
+    return rows.map(rowToAlertReceipt);
+  }
+
+  /** The accounts linked with this one for alerts (account_links). */
+  async linkedAccounts(userId: string): Promise<string[]> {
+    return ((await this.db.prepare('SELECT linkedUserId FROM account_links WHERE userId=? ORDER BY createdAt').all(userId)) as Array<{ linkedUserId: string }>)
+      .map((row) => String(row.linkedUserId));
+  }
+
+  /** `fromUserId` asks the account with `email` to link (both signed in freshly: the gateway checks). The
+   * outgoing record is kept by email whether or not such an account exists, so the asker learns nothing
+   * from it; the request reaches `toUserId` only when there is one. Kept a day. */
+  async requestAccountLink(fromUserId: string, email: string, toUserId: string | undefined, at = Date.now()): Promise<void> {
+    if (fromUserId === toUserId) return;
+    const address = email.trim().toLowerCase();
+    (await this.kvSet(`account-link-sent:${fromUserId}:${address}`, JSON.stringify({ at })));
+    if (toUserId) (await this.kvSet(`account-link-request:${toUserId}:${fromUserId}`, JSON.stringify({ at, email: address })));
+  }
+
+  /** Link requests waiting on this person (incoming: who asked) and sent by them (outgoing: to which email), a day at most. */
+  async accountLinkRequests(userId: string, now = Date.now()): Promise<{ incoming: Array<{ userId: string; at: number }>; outgoing: Array<{ email: string; at: number }> }> {
+    const read = async (prefix: string) => (await this.kvEntries(prefix)).flatMap((entry) => {
+      const at = Number((JSON.parse(entry.value) as { at?: number }).at);
+      return Number.isFinite(at) && now - at < ACCOUNT_LINK_REQUEST_MS ? [{ key: entry.key.slice(prefix.length), at }] : [];
+    });
+    return { incoming: (await read(`account-link-request:${userId}:`)).map(({ key, at }) => ({ userId: key, at })),
+      outgoing: (await read(`account-link-sent:${userId}:`)).map(({ key, at }) => ({ email: key, at })) };
+  }
+
+  /** Withdraw a request this person sent to an email. */
+  async cancelAccountLinkRequest(fromUserId: string, email: string, toUserId?: string): Promise<void> {
+    (await this.kvDelete(`account-link-sent:${fromUserId}:${email.trim().toLowerCase()}`));
+    if (toUserId) (await this.kvDelete(`account-link-request:${toUserId}:${fromUserId}`));
+  }
+
+  /** `userId` accepts `fromUserId`'s request: linked both ways. False when there was no live request. */
+  async acceptAccountLink(userId: string, fromUserId: string, now = Date.now()): Promise<boolean> {
+    return this.db.transaction(async () => {
+      const raw = (await this.kvGet(`account-link-request:${userId}:${fromUserId}`));
+      const at = raw ? Number((JSON.parse(raw) as { at?: number }).at) : NaN;
+      if (!Number.isFinite(at) || now - at >= ACCOUNT_LINK_REQUEST_MS) return false;
+      for (const [a, b] of [[userId, fromUserId], [fromUserId, userId]])
+        (await this.db.prepare('INSERT INTO account_links (userId, linkedUserId, createdAt) VALUES (?, ?, ?) ON CONFLICT (userId, linkedUserId) DO NOTHING').run(a, b, now));
+      const email = (JSON.parse(raw!) as { email?: string }).email;
+      (await this.kvDelete(`account-link-request:${userId}:${fromUserId}`));
+      if (email) (await this.kvDelete(`account-link-sent:${fromUserId}:${email}`));
+      return true;
+    });
+  }
+
+  /** Unlink (either side), and drop requests between the two either way. */
+  async unlinkAccount(userId: string, otherUserId: string): Promise<void> {
+    await this.db.transaction(async () => {
+      (await this.db.prepare('DELETE FROM account_links WHERE (userId=? AND linkedUserId=?) OR (userId=? AND linkedUserId=?)').run(userId, otherUserId, otherUserId, userId));
+      for (const [a, b] of [[userId, otherUserId], [otherUserId, userId]]) (await this.kvDelete(`account-link-request:${a}:${b}`));
+    });
+  }
+
+  /** Linked accounts' open high and critical asks that alert this person too, newest first; none about
+   * a task this person has an unread ask of their own about (one alert per ask on a device). */
+  async linkedAsks(userId: string): Promise<InboxItem[]> {
+    const linked = await this.linkedAccounts(userId);
+    if (!linked.length) return [];
+    const rows = ((await this.db.prepare(`SELECT * FROM inbox WHERE userId IN (${linked.map(() => '?').join(',')}) AND unread=1 AND urgency>=?
+      AND kind<>'test' ORDER BY urgency DESC, createdAt DESC LIMIT 50`).all(...linked, urgencyRank('high'))) as Array<Record<string, unknown>>).map(rowToInbox);
+    const own = new Set(((await this.db.prepare('SELECT DISTINCT taskId FROM inbox WHERE userId=? AND unread=1').all(userId)) as Array<{ taskId: string }>).map((row) => String(row.taskId)));
+    const seen = new Set<string>();
+    return rows.filter((row) => !own.has(row.taskId) && !seen.has(row.taskId) && seen.add(row.taskId));
+  }
+
+  // ── Profile → Notifications → Test (#1596): a real ask of the person to themself ──
+
+  /** Make a test ask (inbox kind `test`) and queue its deliveries as any ask's; the person's earlier test goes. */
+  async createTestAsk(userId: string, organizationId: string, urgency: Urgency, at = Date.now()): Promise<InboxItem> {
+    return this.db.transaction(async () => {
+      const old = ((await this.db.prepare("SELECT id FROM inbox WHERE userId=? AND kind='test'").all(userId)) as Array<{ id: string }>).map((row) => String(row.id));
+      if (old.length) {
+        (await deleteRows(this.db, 'delivery_outbox', 'inboxId', old));
+        (await deleteRows(this.db, 'inbox', 'id', old));
+      }
+      const id = newId('inbox');
+      (await this.db.prepare(`INSERT INTO inbox (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, subject)
+        VALUES (?, ?, ?, ?, ?, 'test', ?, 1, 0, ?, ?)`).run(id, organizationId, userId, at * 1000, testAskTaskId(userId), urgencyRank(urgency), at,
+        JSON.stringify({ kind: 'test', urgency })));
+      (await this.queueDeliveries(id, userId, (await this.getDeliveryPreferences(userId, organizationId)), urgency, at, { email: false, test: true }));
+      return rowToInbox((await this.db.prepare('SELECT * FROM inbox WHERE id=?').get(id)) as Record<string, unknown>);
+    });
+  }
+
+  /** Test asks end TEST_ASK_MS after they were made, or once read; their notifications then close (pushClearsDue). */
+  async expireTestAsks(now = Date.now()): Promise<string[]> {
+    const rows = (await this.db.prepare("SELECT id, userId FROM inbox WHERE kind='test' AND (createdAt<? OR unread=0)").all(now - TEST_ASK_MS)) as Array<{ id: string; userId: string }>;
+    if (!rows.length) return [];
+    const ids = rows.map((row) => String(row.id));
+    await this.db.transaction(async () => {
+      (await deleteRows(this.db, 'delivery_outbox', 'inboxId', ids));
+      (await deleteRows(this.db, 'inbox', 'id', ids));
+    });
+    /** Whose pages should read their inbox again. */
+    return [...new Set(rows.map((row) => String(row.userId)))];
+  }
+
   /** Non-critical rings a person got since `since` (one per notification, however many devices took it): the daily cap. */
   async pushRingsSince(userId: string, since: number): Promise<number> {
     const row = (await this.db.prepare(`SELECT COUNT(*) n FROM (SELECT DISTINCT at, tag FROM push_sends WHERE userId=? AND at>=?
-      AND kind='ring' AND outcome='accepted' AND (urgency IS NULL OR urgency<>'critical')) rings`).get(userId, since)) as { n: number | string } | undefined;
+      AND kind='ring' AND test=0 AND outcome='accepted' AND (urgency IS NULL OR urgency<>'critical')) rings`).get(userId, since)) as { n: number | string } | undefined;
     return Number(row?.n ?? 0);
   }
 
@@ -7228,8 +7425,19 @@ export class Store {
 
   /** What a person's devices should still show: the tag of each task or notice with an unread Inbox row. */
   async openPushTags(userId: string): Promise<string[]> {
-    return ((await this.db.prepare('SELECT DISTINCT taskId FROM inbox WHERE userId=? AND unread=1').all(userId)) as Array<{ taskId: string }>)
-      .map((row) => pushTag(String(row.taskId)));
+    const own = ((await this.db.prepare('SELECT DISTINCT taskId FROM inbox WHERE userId=? AND unread=1').all(userId)) as Array<{ taskId: string }>)
+      .map((row) => String(row.taskId));
+    // A linked account's high and critical asks ring this person's devices too (#1596): theirs stay open as long.
+    const linked = (await this.linkedAsks(userId)).map((item) => item.taskId);
+    return [...new Set([...own, ...linked])].map(pushTag);
+  }
+
+  /** Whether a person (or, at high or critical, an account linked with theirs) still has something unread about a task. */
+  private async unreadAbout(userId: string, taskId: string): Promise<boolean> {
+    if ((await this.db.prepare('SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND unread=1 LIMIT 1').get(userId, taskId))) return true;
+    const linked = await this.linkedAccounts(userId);
+    return linked.length > 0 && !!(await this.db.prepare(`SELECT 1 FROM inbox WHERE userId IN (${linked.map(() => '?').join(',')}) AND taskId=?
+      AND unread=1 AND urgency>=? AND kind<>'test' LIMIT 1`).get(...linked, taskId, urgencyRank('high')));
   }
 
   /**
@@ -7254,8 +7462,7 @@ export class Store {
     for (const send of latest.values()) {
       const taskId = tagTaskId(send.tag);
       if (send.kind !== 'ring' || !taskId) continue;
-      const open = (await this.db.prepare('SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND unread=1 LIMIT 1').get(send.userId, taskId));
-      if (!open) due.push({ userId: send.userId, tag: send.tag, taskId, deviceIds: [...new Set(send.deviceIds)], urgency: send.urgency });
+      if (!(await this.unreadAbout(send.userId, taskId))) due.push({ userId: send.userId, tag: send.tag, taskId, deviceIds: [...new Set(send.deviceIds)], urgency: send.urgency });
     }
     return due;
   }
@@ -8375,13 +8582,12 @@ export class Store {
   }
 
   /** What people changed that the agent has not been told, cleared as it is
-   *  read: rows with a notice (deleted ones are then gone for good). */
+   *  read: rows with a notice. Deleted rows, told or quiet, are then gone for good. */
   async takeTodoNotices(taskId: string): Promise<TodoRow[]> {
     return this.db.transaction(async () => {
       (await this.db.lock(`task-todos:${taskId}`));
       const rows = (await this.todoRows(taskId, { deleted: true })).filter((row) => row.notice);
-      if (!rows.length) return rows;
-      (await this.db.prepare('UPDATE task_todos SET notice=NULL, noticeBy=NULL WHERE taskId=? AND notice IS NOT NULL').run(taskId));
+      if (rows.length) (await this.db.prepare('UPDATE task_todos SET notice=NULL, noticeBy=NULL WHERE taskId=? AND notice IS NOT NULL').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND deletedAt IS NOT NULL').run(taskId));
       return rows;
     });
@@ -15044,6 +15250,21 @@ function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow 
     createdBy: String(row.createdBy), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt),
     ...(row.deletedAt != null ? { deletedAt: Number(row.deletedAt) } : {}),
     ...(row.notice ? { notice: String(row.notice) as TodoChange } : {}), ...(row.noticeBy ? { noticeBy: String(row.noticeBy) } : {}) };
+}
+
+/** How long a link request waits for the other account (#1596). */
+const ACCOUNT_LINK_REQUEST_MS = 86_400_000;
+/** How long a Profile test ask stands before it ends by itself (#1596). */
+export const TEST_ASK_MS = 2 * 60_000;
+/** The task id a person's test ask stands on: no task's (its tag closes like any ask's). */
+export const testAskTaskId = (userId: string): string => `test:${userId}`;
+
+function rowToAlertReceipt(row: Record<string, unknown>): AlertReceipt {
+  return { id: String(row.id), userId: String(row.userId), inboxId: String(row.inboxId), at: Number(row.at),
+    surface: String(row.surface) as AlertReceipt['surface'], outcome: String(row.outcome) as AlertReceipt['outcome'],
+    ...(row.organizationId ? { organizationId: String(row.organizationId) } : {}), ...(row.urgency ? { urgency: String(row.urgency) } : {}),
+    ...(row.visible != null ? { visible: Boolean(Number(row.visible)) } : {}), ...(row.focused != null ? { focused: Boolean(Number(row.focused)) } : {}),
+    ...(row.closeMs != null ? { closeMs: Number(row.closeMs) } : {}) };
 }
 
 function rowToInbox(r: any): InboxItem {

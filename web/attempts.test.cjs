@@ -231,6 +231,8 @@ eval(extractFn('wireAttempts'));
   eval(extractFn('taskViewUrl'));
   eval(extractFn('adoptConversation'));
   global.CONVERSATION_WINDOW = 100;
+  global.statusClock = 0;
+  global.withStatusPending = (v) => v;
   const staleOpen = openTask('attempt-1', 'checkin', true);
   await openTask('attempt-1', 'checkin', true);
   oldView({ taskId: 'attempt-1', title: 'Stale' });

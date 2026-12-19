@@ -255,6 +255,60 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     await expect(f.api.dismissTodo(f.dev, f.task.id, 'build')).rejects.toThrow(/not finished yet/);
   });
 
+  it('answers a repeat as done, not refused: a mark of an item already seen or gone, a delete or put away of one already gone (task #1602)', async () => {
+    const f = await fixture(open);
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'q1', title: 'Which database?', section: 'answers', body: 'Postgres.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'q2', title: 'Which region?', section: 'answers', body: 'EU.' });
+    // The first ✓ writes; a second (a retry, a second click) writes nothing and says so.
+    const first = await f.api.markTodosSeen(f.owner, f.task.id, ['q1']);
+    expect(first.alreadySeen).toBeUndefined();
+    const seenAt = (await f.item(f.owner, 'q1'))?.seenAt;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const again = await f.api.markTodosSeen(f.owner, f.task.id, ['q1']);
+    expect(again.alreadySeen).toEqual(['q1']);
+    expect((await f.item(f.owner, 'q1'))?.seenAt).toBe(seenAt);
+    // Deleted by the agent while a stale card still showed it: ✓ all succeeds for the rest.
+    await f.api.deleteTodo(f.agentToken, f.task.id, 'q2');
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'q3', title: 'Which plan?', section: 'answers', body: 'Pro.' });
+    const all = await f.api.markTodosSeen(f.owner, f.task.id, ['q2', 'q3']);
+    expect(all).toMatchObject({ alreadyGone: ['q2'] });
+    expect(all.items.find((entry) => entry.id === 'q3')).toMatchObject({ seenAt: expect.any(Number) });
+    // Updated since the mark: ✓ writes again (it clears Updated), so it is not "already seen".
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'q1', title: 'Which database?', body: 'SQLite locally.' });
+    expect((await f.api.markTodosSeen(f.owner, f.task.id, ['q1'])).alreadySeen).toBeUndefined();
+    expect((await f.item(f.owner, 'q1'))?.updated).toBeUndefined();
+    // A second delete is done, not "no Status item" (the CEO's error of 18 Dec); the first is audited once.
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'step', title: 'Gone soon', section: 'info' });
+    expect(await f.api.deleteTodo(f.agentToken, f.task.id, 'step')).toEqual({});
+    expect(await f.api.deleteTodo(f.agentToken, f.task.id, 'step')).toEqual({ alreadyGone: true });
+    expect((await f.store.auditRecentByActionPrefix('todo.deleted', 100)).filter((entry) => entry.detail?.itemId === 'step')).toHaveLength(1);
+    // Put away, or put aside, after it was deleted: done too.
+    expect(await f.api.dismissTodo(f.owner, f.task.id, 'step')).toMatchObject({ alreadyGone: true });
+    // Still refused: what was never allowed (another's item, a question asked in the conversation).
+    await f.api.addTodo(f.owner, f.task.id, { id: 'mine', title: 'Mine', section: 'info' });
+    await expect(f.api.deleteTodo(f.agentToken, f.task.id, 'mine')).rejects.toThrow(/only whoever added/);
+    // update_status says so instead of failing.
+    const ops = apiOps(f.api, () => f.agentToken);
+    const card = await updateTodos((method, at, body) => ops.todoRequest(method, at, body), f.task.id, [{ id: 'step', delete: true }, { id: 'q3', delete: true }]);
+    expect(card.notes).toEqual(['step: already removed']);
+    expect(card.items.some((entry) => entry.id === 'q3')).toBe(false);
+    // An id that never was (a typo) is refused, not "already removed": the real item stays on the card.
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'deploy', title: 'Deploy', section: 'work' });
+    await expect(f.api.deleteTodo(f.agentToken, f.task.id, 'deplyo')).rejects.toThrow(/no Status item deplyo/);
+    await expect(updateTodos((method, at, body) => ops.todoRequest(method, at, body), f.task.id, [{ id: 'deplyo', delete: true }])).rejects.toThrow(/no Status item deplyo/);
+    expect((await f.api.listTodos(f.agentToken, f.task.id)).items.map((entry) => entry.id)).toContain('deploy');
+    // A deleted id is known for one until the agent's next turn begins; then it is gone for good, and a delete is refused again.
+    await f.api.deleteTodo(f.agentToken, f.task.id, 'deploy');
+    await f.api.takeTodoNotice(f.task.id);
+    await expect(f.api.deleteTodo(f.agentToken, f.task.id, 'deploy')).rejects.toThrow(/no Status item deploy/);
+    // An id deleted and added again in the same turn starts afresh.
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'again', title: 'First', section: 'info' });
+    await f.api.deleteTodo(f.agentToken, f.task.id, 'again');
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'again', title: 'Second', section: 'info' });
+    expect((await f.api.listTodos(f.agentToken, f.task.id)).items.find((entry) => entry.id === 'again')).toMatchObject({ title: 'Second' });
+  });
+
   it('keeps seen and put away through the agent\'s edits, unless the reader replied to the item since; a seen mark never takes back a put away', async () => {
     const f = await fixture(open);
     const later = () => new Promise((resolve) => setTimeout(resolve, 5));

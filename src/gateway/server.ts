@@ -9,6 +9,9 @@ import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitC
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { coordinatorRoleKind, ensureCeo, projectCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
+import { parseAlertReceipts } from '../domain/alert-receipts.js';
+import { inboxItemPath } from '../collaboration/delivery.js';
+import { FRESH_SIGN_IN_MS, withAccount } from '../domain/account-links.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
 import { REPOSITORY_ROUTE } from '../world/resource-repository.js';
@@ -73,7 +76,7 @@ import { pushTag } from '../domain/alert-text.js';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
-import type { RelaySignInState } from '../domain/browsing-relay.js';
+import { relayStoppedWhy, type RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
@@ -82,7 +85,7 @@ import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, s
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
-import { Store } from '../store/db.js';
+import { Store, TEST_ASK_MS } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
 import { ProjectTransfers, ProjectTransferError } from '../platform/project-transfer.js';
 import { AttachmentStore, AttachmentError, MAX_FILE_BYTES, MAX_IMAGE_BYTES } from '../store/attachments.js';
@@ -170,6 +173,7 @@ import { acknowledgePreviewShare, blockedPreviewPath, createReviewShare, current
   runningPreview, SHARED_APP_FRAMING, SHARED_LEASE_CREATOR, SHARED_PREVIEW_PAGE_CSP, sharedPreviewHtml, type SharedPreviewState, taskReviewShares,
   type ReviewShare } from './review-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
+import { CliLatest } from './cli-latest.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
   openCodeKeyModel, openCodeKeyModels, openCodeLoginModels, mergeModels,
@@ -363,6 +367,8 @@ export interface GatewayDeps {
   oauthMetadataFetch?: typeof fetch;
   /** The desktop apps' releases behind /download/desktop/ (default: GitHub, KARMAX_DESKTOP_RELEASES_REPO). */
   desktopReleases?: DesktopReleases;
+  /** Where `GET /api/cli/latest` reads the newest CLI release (npm; tests pass their own). */
+  cliLatest?: CliLatest;
   /** Model benchmarks for the model picker (default: the bundled snapshot,
    *  refreshed daily when ARTIFICIAL_ANALYSIS_API_KEY is set). */
   artificialAnalysis?: ArtificialAnalysis;
@@ -400,7 +406,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/projects\/[^/]+\/public-access$/.test(p)) return read ? 'project:settings:read' : 'project:settings:write';
   if (/^\/api\/tasks\/[^/]+\/conversation-share$/.test(p)) return 'task:conversation:share';
   if (p === MCP_CLIENT_METADATA_PATH && read) return 'none';
-  if (p === '/api/meta' || p === '/api/session' || p.startsWith('/api/health/')) return 'none';
+  if (p === '/api/meta' || p === '/api/session' || p === '/api/cli/latest' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
   const personBrowserRoute = personBrowserRouteCapability(p, read);
@@ -466,6 +472,10 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
     || p === '/api/push/open-tags' || p === '/api/push/events') return 'none';
   // The person's own sessions and work; the handler requires unscoped personal access.
   if (p === '/api/user/sign-out-everywhere') return 'none';
+  // A person's own alert state (#1596): the tip about a missed ask, what their alerts did, their test ask,
+  // their linked accounts' asks and links. The handlers take the human subject; nothing names an organization's data.
+  if (p === '/api/inbox/unalerted' || p === '/api/inbox/receipts' || p === '/api/inbox/linked' || p === '/api/user/alert-test'
+    || p === '/api/user/alert-receipts' || /^\/api\/user\/account-links(?:\/[^/]+(?:\/accept)?)?$/.test(p)) return 'none';
   if (p === '/api/invitations/accept') return 'none';
   if (p.startsWith('/api/inbox')) return read ? 'inbox:read' : 'inbox:write';
   if (p === '/api/organization-directory' && read) return 'none';
@@ -609,6 +619,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/payments/stripe/callback' || p === '/api/payments/stripe/webhook') return 'none';
   if (p === '/api/subscriptions/webhook' || p === '/api/subscriptions/paddle/webhook'
     || p === '/api/subscriptions/paddle/checkout-config') return 'none';
+  // A payment that was never charged: its task's own agent (a card never typed)
+  // or whoever manages its payments; the handler decides which (BudgetService.release).
+  if (/^\/api\/payments\/requests\/[^/]+\/release$/.test(p)) return 'task:read';
   if (p.startsWith('/api/cards') || p.startsWith('/api/payments')) return read ? 'payment:read' : 'payment:write';
   // Installation-wide outbound email is operator configuration (settings:write),
   // like the mailbox provider. The connected secret never leaves the vault.
@@ -1278,6 +1291,7 @@ export class Gateway {
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers!: SignInHandovers;
   private desktopReleases!: DesktopReleases;
+  private cliLatest!: CliLatest;
   /** Marks the remote MCP server's loopback `/api` calls as this gateway's own. */
   private loopbackSecret = crypto.randomBytes(24).toString('hex');
   private loopbackUrl?: string;
@@ -1418,6 +1432,7 @@ export class Gateway {
     this.appGrants = new AppGrants(deps.store, identity ? { sessions: {
       state: (id) => identity.sessionState(id), end: (id) => identity.endSession(id) } } : {});
     this.desktopReleases = deps.desktopReleases ?? new DesktopReleases({ repo: process.env.KARMAX_DESKTOP_RELEASES_REPO });
+    this.cliLatest = deps.cliLatest ?? new CliLatest();
     this.oauthRoutes = new OAuthRoutes({ store: deps.store, grants: this.appGrants, authorization: deps.authorization,
       oauth: new OAuthServer(deps.store, this.appGrants, { fetchMetadata: deps.oauthMetadataFetch }),
       hostLocal: () => this.hostLocal,
@@ -2931,6 +2946,8 @@ export class Gateway {
           preferences: (await this.deps.store.userPreferences(current.user.id)),
           // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
           ...(missedAlert ? { missedAlert } : {}),
+          // Accounts linked for alerts (Profile → Notifications), so the console reads their urgent asks.
+          linkedAccounts: (await this.deps.store.linkedAccounts(current.user.id)).length,
           emailDelivery: (await this.deps.identity.canSendEmail?.()) ?? false,
           sso: ssoSession(this.deps.identity),
           google: this.deps.identity.googleEnabled,
@@ -3446,6 +3463,8 @@ export class Gateway {
         return this.sendWebResponse(res, response);
       } catch (e) { return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) }); }
     }
+    // The newest tavya CLI, for CLIs to say when they are behind (public: the package is).
+    if (p === '/api/cli/latest' && method === 'GET') return this.json(res, 200, await this.cliLatest.answer());
     if (p === '/api/meta' && method === 'GET') {
       const consoleRevision = staticAssetRevision(path.join(this.deps.staticDir, 'app.js'));
       return this.json(res, 200, {
@@ -3612,6 +3631,9 @@ export class Gateway {
           scope: await writtenScope(requestedScope, authRecord, store),
           userId: callerIdentity.humanSubject?.userId, client: req.headers[CONSOLE_CLIENT_HEADER] });
         if (notice) this.publishChange(notice);
+        // A read or answer of one's ask is news to one's linked accounts' pages too (#1596: their alert goes).
+        if (notice?.personal && notice.area === 'inbox')
+          for (const linked of await store.linkedAccounts(notice.personal)) this.publishChange({ area: 'inbox', personal: linked });
         if (filesChangedByRequest({ method, path: p, status: res.statusCode })) {
           const scope = await writtenScope(requestedScope, authRecord, store);
           if (scope.projectId) await this.filesChanged([scope.projectId], req.headers[CONSOLE_CLIENT_HEADER]);
@@ -5817,11 +5839,25 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, (await store.markInbox(subject.userId, inboxItem[1]!, b.unread !== false)) ?? null);
       }
+      // What an alert did on this person's page or device (#1596, src/domain/alert-receipts.ts).
+      if (p === '/api/inbox/receipts' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        const receipts = parseAlertReceipts(await this.body(req).catch(() => ({})));
+        return this.json(res, 200, { recorded: await store.recordAlertReceipts(subject.userId, receipts) });
+      }
+      // The person's linked accounts' open high and critical asks (#1596): what to do, whose, and the task's link only.
+      if (p === '/api/inbox/linked' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        return this.json(res, 200, { asks: await this.linkedAskViews(subject.userId) });
+      }
       // The first urgent ask that could not interrupt this person, while still
       // nothing can: the console's one-time tip (wiki features/push-and-voice § Who an ask can alert).
       // Without organizationId: whichever of the person's organizations has one.
       if (p === '/api/inbox/unalerted') {
         const subject = requireHumanSubject(callerIdentity);
+        // Self-service (no inbox grant), so the organization named is checked here: one of the person's own.
+        if (requestedScope.organizationId && !(await store.hasOrganizationMembershipAsync(requestedScope.organizationId, subject.userId)))
+          return this.json(res, 404, { error: 'organization not found' });
         if (method === 'GET') return this.json(res, 200, { missed: await this.missedAlertView(subject.userId, requestedScope.organizationId) });
         if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
         if (method === 'DELETE') {
@@ -5879,7 +5915,81 @@ export class Gateway {
         return this.json(res, 200, await store.listPushSends(subject.userId, { limit: Number(url.searchParams.get('limit') ?? 50) || 50,
           ...(device ? { deviceId: device } : {}) }));
       }
-      // A test alert (Profile → Notifications, a level's Test): one at that level to each of the person's devices, now.
+      // Profile → Notifications → Test (#1596): a real ask of the person to themself, through the
+      // inbox, the outbox, the live notice and push like any other; it ends by itself (TEST_ASK_MS).
+      if (p === '/api/user/alert-test' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+        const urgency = b.urgency === undefined ? 'critical' : String(b.urgency);
+        if (!['low', 'normal', 'high', 'critical'].includes(urgency)) return this.json(res, 400, { error: 'urgency must be low, normal, high or critical' });
+        const organizationId = requestedScope.organizationId ?? (await store.listOrganizations(subject.userId))[0]?.id;
+        if (!organizationId) return this.json(res, 409, { error: 'Join or create an organization first.' });
+        // Self-service, so the organization named is checked here: a test ask goes only to one of the person's own.
+        if (!(await store.hasOrganizationMembershipAsync(organizationId, subject.userId))) return this.json(res, 404, { error: 'organization not found' });
+        const ask = await store.createTestAsk(subject.userId, organizationId, urgency as import('../domain/types.js').Urgency);
+        // Every page of theirs reads its inbox again, this one too (no `client`): the arrival is the real one.
+        this.publishChange({ area: 'inbox', personal: subject.userId, organizationId });
+        return this.json(res, 200, { ask, endsAt: ask.createdAt + TEST_ASK_MS });
+      }
+      // What a test (or any ask of theirs) did: each surface's receipts and what each push service answered.
+      if (p === '/api/user/alert-receipts' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        const ask = url.searchParams.get('ask') ?? '';
+        if (!/^[A-Za-z0-9_:-]{1,80}$/.test(ask)) return this.json(res, 400, { error: 'Pass ?ask=<inbox id>' });
+        return this.json(res, 200, { receipts: await store.alertReceiptsFor(subject.userId, ask), sends: await store.pushSendsFor(subject.userId, ask) });
+      }
+      // Accounts linked for alerts (#1596): linking needs a fresh sign-in to both accounts; either unlinks.
+      const accountLink = p.match(/^\/api\/user\/account-links(?:\/([^/]+)(?:\/(accept))?)?$/);
+      if (accountLink) {
+        const subject = requireHumanSubject(callerIdentity);
+        const [, rawOther, accept] = accountLink;
+        let other = rawOther;
+        try { other = rawOther === undefined ? undefined : decodeURIComponent(rawOther); } catch { return this.json(res, 400, { error: 'bad address' }); }
+        const fresh = await this.freshSignIn(req);
+        if (!other && method === 'GET') {
+          const requests = await store.accountLinkRequests(subject.userId);
+          const person = async (userId: string) => {
+            const user = await this.deps.identity?.userById(userId);
+            return { userId, name: user?.name ?? 'Unknown account', ...(user?.email ? { email: user.email } : {}) };
+          };
+          return this.json(res, 200, { fresh, freshForMs: fresh ? FRESH_SIGN_IN_MS : 0,
+            links: await Promise.all((await store.linkedAccounts(subject.userId)).map(person)),
+            incoming: await Promise.all(requests.incoming.map(async (request) => ({ ...(await person(request.userId)), at: request.at }))),
+            outgoing: requests.outgoing });
+        }
+        if (method === 'POST' && (!other || accept) && !fresh)
+          return this.json(res, 403, { error: 'Sign in again to link accounts.', code: 'fresh_sign_in' });
+        if (!other && method === 'POST') {
+          const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+          const email = typeof b.email === 'string' ? b.email.trim() : '';
+          if (!/^[^\s@]+@[^\s@]+$/.test(email) || email.length > 254) return this.json(res, 400, { error: 'Enter the other account\'s email.' });
+          const to = await this.deps.identity?.userByEmail(email);
+          if (to?.id === subject.userId) return this.json(res, 400, { error: 'That is this account.' });
+          await store.requestAccountLink(subject.userId, email, to?.id);
+          if (to) this.publishChange({ area: 'user', personal: to.id });
+          // The same answer whether or not the account exists: nothing to learn here.
+          return this.json(res, 200, { requested: email.toLowerCase() });
+        }
+        if (other && accept && method === 'POST') {
+          if (!(await store.acceptAccountLink(subject.userId, other))) return this.json(res, 404, { error: 'That request has ended. Ask again from the other account.' });
+          this.publishChange({ area: 'user', personal: other });
+          return this.json(res, 200, { linked: other });
+        }
+        if (other && !accept && method === 'DELETE') {
+          // Unlink, decline, or (an email) withdraw a request: never needs a fresh sign-in, it only takes away.
+          if (other.includes('@')) {
+            const email = other;
+            await store.cancelAccountLinkRequest(subject.userId, email, (await this.deps.identity?.userByEmail(email))?.id);
+          } else {
+            await store.unlinkAccount(subject.userId, other);
+            this.publishChange({ area: 'user', personal: other });
+            this.publishChange({ area: 'inbox', personal: other });
+          }
+          return this.json(res, 200, { ok: true });
+        }
+        return this.json(res, 405, { error: 'method not allowed' });
+      }
+      // A test alert (Profile → Notifications, a level's Test): one at that level to each of the person's devices, now, straight to the push services (the inbox, outbox and page are left out: /api/user/alert-test goes through them).
       if (p === '/api/user/push-test' && method === 'POST') {
         const subject = requireHumanSubject(callerIdentity);
         if (!this.deps.pushTest) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
@@ -5952,7 +6062,8 @@ export class Gateway {
         if (authRecord.organizationId || authRecord.projectId || authRecord.projectIds?.length)
           return this.json(res, 403, { error: 'Account erasure requires unscoped installation user:write authority.' });
         if (!this.deps.identity) return this.json(res, 503, { error: 'identity service unavailable' });
-        const service = new AccountErasureService(store, this.deps.identity, this.deps.broker);
+        const service = new AccountErasureService(store, this.deps.identity, this.deps.broker, undefined,
+          { fenced: async (id) => { await this.relayHub?.closeAccount(id); } });
         try {
           if (p === '/api/users/erasure-cases' && method === 'GET') return this.json(res, 200, await service.list());
           if (!erasureRoute) return this.json(res, 405, { error: 'method not allowed' });
@@ -8308,10 +8419,7 @@ export class Gateway {
           return this.json(res, added.created ? 201 : 200, added.item);
         }
         if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req)));
-        if (itemId && method === 'DELETE') {
-          await api.deleteTodo(token, taskId, itemId);
-          return this.json(res, 200, { ok: true });
-        }
+        if (itemId && method === 'DELETE') return this.json(res, 200, { ok: true, ...(await api.deleteTodo(token, taskId, itemId)) });
       }
       const bookmarksMatch = p.match(/^\/api\/tasks\/([^/]+)\/bookmarks(?:\/([^/]+))?$/);
       if (bookmarksMatch) {
@@ -8721,26 +8829,17 @@ export class Gateway {
         if (method === 'PUT') {
           const body = await this.body(req);
           await api.setTaskPaymentPolicy(token, task.id, body);
-          if (this.deps.paymentRegistry || this.deps.payments) {
-            const service = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
-            // The budget may be a pool (an Authorizer's, shared by its forks): what
-            // now fits anywhere in it is released, each task told of its own.
-            const family = (await store.paymentBudgetFamily(task.id)).taskIds;
-            for (const memberId of [task.id, ...family.filter((id) => id !== task.id)]) {
-              const member = memberId === task.id ? task : (await store.getTask(memberId));
-              if (!member) continue;
-              const results = await service.reconcileTask({ projectId: member.projectId, taskId: member.id });
-              const granted = results.filter(r => r.status === 'granted').map(r => r.requestId!);
-              if (member.id === task.id) released = granted;
-              if (granted.length) await api.signalTask(token, member.id, 'followUp',
-                `Payment requests ${granted.join(', ')} now fit the task budget and are ready. Continue using the same requests.`).catch(() => undefined);
-            }
-          }
+          released = await this.releaseFitting(token, task.id);
         }
         const policy = (await resolvePaymentPolicy(store, task.projectId, task.id));
         const cards = (await store.listCards(task.projectId)).filter(card => policy.cardIds.includes(card.id))
           .map(({ id, label, last4, status, currency }) => ({ id, label, last4, status, currency }));
-        return this.json(res, 200, { ...policy, cards,
+        // Cards chosen here that still cannot pay: usually a task it spends under limits its cards.
+        const rails = this.deps.paymentRegistry ?? this.deps.payments;
+        const excluded = rails ? (await new BudgetService(store, rails).excludedCards({ projectId: task.projectId, taskId: task.id }))
+          .map(({ card, blocked }) => ({ cardId: card.id, label: card.label, kind: blocked.kind, reason: blocked.reason,
+            ...(blocked.by ? { by: { id: blocked.by.id, num: blocked.by.num ?? undefined, title: blocked.by.title, projectId: blocked.by.projectId } } : {}) })) : [];
+        return this.json(res, 200, { ...policy, cards, excluded,
           canEdit: (!!task.params?.avatar || !['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? ''))
             && (await this.authz.check(token, 'payment:write', { projectId: task.projectId })).ok,
           // An Authorizer's budget is shared by its forks: what all of them spent.
@@ -10608,8 +10707,26 @@ export class Gateway {
         }));
       }
       const paymentTransactions = p.match(/^\/api\/organizations\/([^/]+)\/payments\/transactions$/);
-      if (paymentTransactions && method === 'GET')
-        return this.json(res, 200, (await store.listPaymentTransactions(paymentTransactions[1]!)));
+      if (paymentTransactions && method === 'GET') {
+        // A charge tavya recorded itself (an immediate rail) may be released as
+        // never charged by whoever POST …/release lets: the card's owner for a
+        // person's card, else payment:write over its task's project.
+        const rails = this.deps.paymentRegistry ?? this.deps.payments;
+        const userId = callerIdentity.humanSubject?.userId;
+        return this.json(res, 200, await __asyncCollections.map(await store.listPaymentTransactions(paymentTransactions[1]!), async (t: any) => {
+          if (t.status !== 'settled' || !t.spendRequestId || !t.cardId || !rails) return t;
+          const card = await store.getCard(t.cardId).catch(() => undefined) as import('../autonomy/payments.js').Card | undefined;
+          let immediate = false;
+          try {
+            const provider = card && ('forCard' in rails ? rails.forCard(card) : rails);
+            immediate = !!provider && provider.authorizationMode === 'immediate' && !!provider.restore;
+          } catch {}
+          if (!card || !immediate) return t;
+          const mayRelease = card.scope === 'user' ? !!userId && userId === card.scopeId
+            : !!t.projectId && (await this.authz.check(token, 'payment:write', { projectId: t.projectId, organizationId: paymentTransactions[1]! })).ok;
+          return mayRelease ? { ...t, mayRelease } : t;
+        }));
+      }
       // A spend's decision (approve | deny), and routing one on a person's card to its owner.
       const paymentResolve = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests\/([^/]+)\/(approve|deny)$/)
         ?? p.match(/^\/api\/payments\/requests\/()([^/]+)\/(approve|deny|route)$/);
@@ -10628,6 +10745,33 @@ export class Gateway {
         const body = decided.body.result ? { ...(decided.body.result as object), resumed: decided.body.resumed,
           ...(decided.body.alreadyResolved ? { alreadyResolved: true } : {}) } : decided.body;
         return this.json(res, decided.status, body);
+      }
+
+      // A granted payment that was never charged (declined, 3-D Secure failed,
+      // abandoned): released, so it stops counting as spent. Its own task's agent
+      // may only while its card was never typed; then the card's owner (a
+      // person's card) or whoever manages the task's payments.
+      const paymentRelease = p.match(/^\/api\/payments\/requests\/([^/]+)\/release$/);
+      if (paymentRelease && method === 'POST') {
+        const request = await store.getPaymentSpendRequest(paymentRelease[1]!);
+        const rails = this.deps.paymentRegistry ?? this.deps.payments;
+        const callerOrg = authRecord!.organizationId ?? requestedScope.organizationId;
+        if (!request || !rails || (callerOrg && request.organizationId !== callerOrg)) return this.json(res, 404, { error: 'spend request not found' });
+        const byRequester = authRecord!.taskId === request.taskId;
+        const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+        const may = byRequester || (card?.scope === 'user' ? callerIdentity.humanSubject?.userId === card.scopeId
+          : (await this.authz.check(token, 'payment:write', { projectId: request.projectId, organizationId: request.organizationId })).ok);
+        if (!may) return this.json(res, 403, { error: card?.scope === 'user' ? 'Only the card’s owner may say it was not charged.'
+          : 'Releasing a payment needs payment:write over its project.' });
+        const b = await this.body(req);
+        const { BudgetService } = await import('../autonomy/payments.js');
+        try {
+          const released = await new BudgetService(store, rails).release(request.id, { by: decidingPrincipal(authRecord!),
+            reason: String(b?.reason ?? ''), byRequester: byRequester && !(await this.authz.check(token, 'payment:write', { projectId: request.projectId })).ok });
+          // What waited on the budget may fit now (as a budget raise does).
+          if (released.status === 'reversed') await this.releaseFitting(token, request.taskId);
+          return this.json(res, 200, { requestId: released.id, status: released.status, reason: released.reason });
+        } catch (e) { return this.fail(res, e, req); }
       }
 
       // Application connections. Derive tenant/task identity from the verified
@@ -12057,7 +12201,13 @@ export class Gateway {
         const orgQuery = cardOrg ? `?organizationId=${encodeURIComponent(cardOrg)}` : '';
         const cardAction = async (card: import('../autonomy/payments.js').Card, method: string, action: string) =>
           await this.cardInOrganization(card, cardOrg ?? 'org_personal') && may(method, `/api/cards/${encodeURIComponent(card.id)}${action}${orgQuery}`);
-        return this.json(res, 200, (await __asyncCollections.map(listed, async ({ card, owner }) => {
+        // A task's agent also sees the cards its task chose that it cannot pay
+        // with, and why (a task it spends under limits its cards), never as payable.
+        const excluded = callerTask && rails ? (await new BudgetService(store, rails).excludedCards({ projectId: callerTask.projectId,
+          taskId: callerTask.id, organizationId: cardOrg, capabilities: authRecord!.caps, participant: authRecord!.participant }))
+          .map(({ card, blocked }) => ({ id: card.id, label: card.label, ...(card.last4 ? { last4: card.last4 } : {}),
+            currency: card.currency ?? 'usd', usable: false as const, why: blocked.reason })) : [];
+        return this.json(res, 200, [...(await __asyncCollections.map(listed, async ({ card, owner }) => {
           const spent = (await store.cardPaymentSpent(card.id));
           // An unregistered rail (a card left behind by a provider this
           // deployment no longer loads) still has a cap worth reporting.
@@ -12067,7 +12217,7 @@ export class Gateway {
           const { sharing, ...shown } = card as typeof card & { sharing?: unknown };
           return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces),
             mayRaiseLimit: await cardAction(card, 'POST', '/fund'), mayRevoke: await cardAction(card, 'DELETE', '') };
-        })));
+        })), ...excluded]);
       }
       if (p === '/api/cards' && method === 'POST') {
         if (!this.deps.paymentRegistry && !this.deps.payments)
@@ -14505,6 +14655,31 @@ export class Gateway {
    * Authorizer decide, to the Authorizer they chose (called for them). Called by the
    * asking task's own agent turn once; again, it changes nothing.
    */
+  /**
+   * After a task's budget grew (raised, or a payment released): what now fits
+   * anywhere in its budget's pool (an Authorizer's is shared by its forks) is
+   * granted, each task told of its own. Returns the task's own granted requests.
+   */
+  private async releaseFitting(token: string, taskId: string): Promise<string[]> {
+    const rails = this.deps.paymentRegistry ?? this.deps.payments;
+    const task = await this.deps.store.getTask(taskId);
+    if (!rails || !task) return [];
+    const { BudgetService } = await import('../autonomy/payments.js');
+    const service = new BudgetService(this.deps.store, rails);
+    let released: string[] = [];
+    const family = (await this.deps.store.paymentBudgetFamily(task.id)).taskIds;
+    for (const memberId of [task.id, ...family.filter((id) => id !== task.id)]) {
+      const member = memberId === task.id ? task : (await this.deps.store.getTask(memberId));
+      if (!member) continue;
+      const results = await service.reconcileTask({ projectId: member.projectId, taskId: member.id });
+      const granted = results.filter(r => r.status === 'granted').map(r => r.requestId!);
+      if (member.id === task.id) released = granted;
+      if (granted.length) await this.deps.api.signalTask(token, member.id, 'followUp',
+        `Payment requests ${granted.join(', ')} now fit the task budget and are ready. Continue using the same requests.`).catch(() => undefined);
+    }
+    return released;
+  }
+
   private async routeSpend(caller: ScopedToken, request: any): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the asking task routes its spend request' } };
@@ -14718,7 +14893,12 @@ export class Gateway {
     const settings = await relays.relaySettings(store, userId);
     const peopleNames = Object.fromEntries(await Promise.all(Object.keys(settings.sharing.people ?? {})
       .map(async (id) => [id, (await store.userDisplayName(id)) ?? 'Someone'] as const)));
-    return { relay: this.relayHub?.relayStatus(userId) ?? { online: false }, ...settings, peopleNames, log, requests: pending };
+    // The history of its connections, newest first, and while it is off, when it stopped and why (an old CLI: how to update).
+    const events = await relays.relayEvents(store, userId);
+    const relay = this.relayHub?.relayStatus(userId) ?? { online: false };
+    const stopped = relay.online ? undefined : relayStoppedWhy(events);
+    return { relay: { ...relay, ...(stopped ? { stopped } : {}) }, ...settings, peopleNames, log, requests: pending,
+      history: events.slice(-50).reverse() };
   }
 
   /**
@@ -16751,6 +16931,37 @@ export class Gateway {
    * it the browser's cookie died 14 days after sign-in however active the
    * person was, while the database row lived on (task #1551).
    */
+  /** Whether this request's browser session was signed in within FRESH_SIGN_IN_MS (#1596: linking accounts). */
+  private async freshSignIn(req: http.IncomingMessage): Promise<boolean> {
+    const current = await this.identitySession(req).catch(() => undefined);
+    const created = new Date((current?.session as { createdAt?: string | Date } | undefined)?.createdAt ?? NaN).getTime();
+    return Number.isFinite(created) && Date.now() - created < FRESH_SIGN_IN_MS;
+  }
+
+  /** Pages of these people read their inbox again (a linked account's ask came or went: #1596). */
+  inboxChanged(userIds: readonly string[]): void {
+    for (const userId of new Set(userIds)) this.publishChange({ area: 'inbox', personal: userId });
+  }
+
+  /** A person's linked accounts' open high and critical asks, as their alerts show them (#1596). */
+  private async linkedAskViews(userId: string) {
+    const { store } = this.deps;
+    const items = await store.linkedAsks(userId);
+    if (!items.length) return [];
+    const headers = await store.taskHeaders(items.map((item) => item.taskId));
+    const alerts = await store.inboxAlerts(items, await this.siteName);
+    const names = new Map<string, string>();
+    return Promise.all(items.map(async (item) => {
+      if (!names.has(item.userId)) names.set(item.userId, (await this.deps.identity?.userById(item.userId))?.name ?? 'your other account');
+      const header = headers.get(item.taskId);
+      const organization = await store.getOrganization(item.organizationId);
+      const project = header ? await store.getProject(header.projectId) : undefined;
+      return { id: item.id, accountId: item.userId, account: names.get(item.userId)!, urgency: item.urgency, createdAt: item.createdAt,
+        taskId: item.taskId, title: alerts.get(item.id)?.title ?? 'Needs you', tag: pushTag(item.taskId),
+        url: withAccount(inboxItemPath(item, header, organization, project), item.userId) };
+    }));
+  }
+
   private async identitySession(req: http.IncomingMessage) {
     if (!this.deps.identity) return undefined;
     const current = await this.deps.identity.session(requestHeaders(req.headers));

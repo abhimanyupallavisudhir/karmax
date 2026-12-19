@@ -528,6 +528,12 @@ export class IdentityService {
     return row ? { ...row, createdAt: new Date(row.createdAt) } : undefined;
   }
 
+  /** The account with this email (any case), if one exists. Callers must not tell the asker which (no enumeration). */
+  async userByEmail(email: string): Promise<IdentityUser | undefined> {
+    const row = await this.db.prepare('SELECT id FROM user WHERE lower(email)=lower(?)').get(email) as { id: string } | undefined;
+    return row ? this.userById(row.id) : undefined;
+  }
+
   /** Connect Better Auth's user lifecycle to the organization namespace. */
   connectOrganizationNames(lookup: () => Array<{ id: string; name: string }> | Promise<Array<{ id: string; name: string }>>): void {
     this.organizationNames = lookup;
