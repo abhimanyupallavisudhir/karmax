@@ -18,8 +18,6 @@ const esc = (s) =>
 // reloads once if that fails, and says so only if that fails too. Every
 // occurrence is counted on the server, with how the page got there.
 const CONSOLE_BUILD = '__CONSOLE_BUILD__';
-/** Whether the server stamped this script; then each request says which build it is (#1623: the gateway counts outdated tabs). */
-function stampedBuild() { return !CONSOLE_BUILD.startsWith('__'); }
 const STYLESHEET_HEAL_KEY = 'tavya:stylesheet-heal';
 // Raise it to make every browser forget what it kept of tavya once (POST
 // /api/console/cache-reset). 1: pages kept before they were sent never-keep.
@@ -580,10 +578,12 @@ function feedbackFetch(input, opts = {}) {
   const write = !ticket && !['GET', 'HEAD'].includes(String(opts.method || 'GET').toUpperCase());
   const slow = write ? setTimeout(() => { ticket = beginActionFeedback(null); }, SLOW_WRITE_MS) : 0;
   const settle = (ok) => { clearTimeout(slow); if (ticket) finishActionFeedback(ticket, ok); };
-  // Our own API hears which build this tab runs (#1623: outdated tabs are counted).
-  if (stampedBuild() && typeof input === 'string' && input.startsWith('/api/')) {
+  // Our own API hears which build this tab runs, once the server has stamped it
+  // (#1623: outdated tabs are counted). Self-contained: tests extract this alone.
+  const build = typeof CONSOLE_BUILD === 'string' && !CONSOLE_BUILD.startsWith('__') ? CONSOLE_BUILD : '';
+  if (build && typeof input === 'string' && input.startsWith('/api/')) {
     const headers = new Headers(opts.headers || {});
-    if (!headers.has('x-tavya-build')) headers.set('x-tavya-build', CONSOLE_BUILD);
+    if (!headers.has('x-tavya-build')) headers.set('x-tavya-build', build);
     opts = { ...opts, headers };
   }
   return fetch(input, opts).then(
@@ -8072,7 +8072,9 @@ function connectWs() {
   // Back after a drop: from the last event and notice this page had, with what
   // it shows, so the gateway sends what it missed as it would have sent it.
   const resuming = wsHadDropped && !!wsCursor.notices;
-  const query = [S.clientId && `client=${S.clientId}`, stampedBuild() && `build=${CONSOLE_BUILD}`, ...(resuming ? [`after=${wsCursor.seq}`, `notices=${encodeURIComponent(wsCursor.notices)}`,
+  // Which build this tab runs (#1623), once the server has stamped it.
+  const build = typeof CONSOLE_BUILD === 'string' && !CONSOLE_BUILD.startsWith('__') ? CONSOLE_BUILD : '';
+  const query = [S.clientId && `client=${S.clientId}`, build && `build=${build}`, ...(resuming ? [`after=${wsCursor.seq}`, `notices=${encodeURIComponent(wsCursor.notices)}`,
     `project=${encodeURIComponent(S.projectId || '')}`, `task=${encodeURIComponent(S.selected || '')}`] : [])].filter(Boolean).join('&');
   const ws = new WebSocket(`${proto}://${location.host}/ws${query ? `?${query}` : ''}`);
   // A drop before this page ever had a cursor: nothing can be resumed.
