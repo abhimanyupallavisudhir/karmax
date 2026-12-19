@@ -1062,6 +1062,8 @@
   "tests/task-history-api.test.ts": 1.8,
   "tests/task-history.test.ts": 19.5,
   "tests/task-messages.test.ts": 52.2,
+  "tests/task-needs-kinds.test.ts": 48.4,
+  "tests/task-needs.test.ts": 48.5,
   "tests/task-parameters-page.browser.test.ts": 31.1,
   "tests/task-parameters-ui.test.ts": 0,
   "tests/task-picker-ui.test.ts": 7.1,
