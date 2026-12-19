@@ -51,6 +51,15 @@ it('registers, shares, limits and removes a card of your own', async () => {
       await section.locator('.personal-row select[data-sharing="decides"]').selectOption('avatar');
       await expect.poll(async () => (await f.call('GET', '/api/user/cards')).body[0]?.sharing?.decides).toBe('avatar');
     });
+    await console.step('notes it for agents and limits its merchants (wiki features/payments § Card notes)', async () => {
+      await row.locator('.card-note-input').fill('Compute only');
+      await row.locator('.card-note-input').dispatchEvent('change');
+      await expect.poll(async () => (await f.call('GET', '/api/user/cards')).body[0]?.note).toBe('Compute only');
+      await row.locator('.card-lock-input').fill('hetzner.com, aws.amazon.com');
+      await row.locator('.card-lock-input').dispatchEvent('change');
+      await expect.poll(async () => (await f.call('GET', '/api/user/cards')).body[0]?.merchantLock).toEqual(['hetzner.com', 'aws.amazon.com']);
+      if (process.env.KARMAX_SCREENSHOT_DIR) await section.screenshot({ path: `${process.env.KARMAX_SCREENSHOT_DIR}/personal-card-note.png` });
+    });
     await console.step('raises its limit', async () => {
       await section.locator('.personal-row .personal-limit').fill('80');
       await section.locator('.personal-row .personal-limit').dispatchEvent('change');
@@ -61,5 +70,27 @@ it('registers, shares, limits and removes a card of your own', async () => {
       await section.locator('.personal-cards', { hasText: 'None yet.' }).waitFor();
     });
     expect(console.errors).toEqual([]);
+  } finally { await console.context.close(); }
+});
+
+it('notes an organization’s card and limits its merchants in Settings → Payments (wiki features/payments § Card notes)', async () => {
+  const card = await f.call('POST', `/api/cards?organizationId=${f.organization.id}`, { cookie: f.cookie }, { label: 'Company', cap: 25_000, provider: 'mock' });
+  expect(card.status, JSON.stringify(card.body)).toBe(200);
+  const console = await openConsole(browser, { ip: '192.0.2.82', viewport: { width: 1200, height: 900 } });
+  const { page } = console;
+  try {
+    await signIn(console.context, f.g.url, f.user.email, f.password);
+    await page.goto(`${f.g.url}/${f.organization.slug}/settings#settings-payments`);
+    const row = page.locator('.cards-list .queue-item', { hasText: 'Company' });
+    await row.locator('.card-note-input').waitFor();
+    await row.locator('.card-note-input').fill('Compute only');
+    await row.locator('.card-note-input').dispatchEvent('change');
+    await expect.poll(async () => (await f.g.store.getCard(card.body.id)).note).toBe('Compute only');
+    await row.locator('.card-lock-input').fill('hetzner.com, cloud.google.com');
+    await row.locator('.card-lock-input').dispatchEvent('change');
+    await expect.poll(async () => (await f.g.store.getCard(card.body.id)).merchantLock).toEqual(['hetzner.com', 'cloud.google.com']);
+    await page.locator('.cards-list .queue-item', { hasText: 'Company' }).locator('.card-lock-input:not([disabled])').waitFor();
+    expect(await page.locator('.cards-list .queue-item', { hasText: 'Company' }).locator('.card-note-input').inputValue()).toBe('Compute only');
+    if (process.env.KARMAX_SCREENSHOT_DIR) await page.waitForTimeout(4_000).then(() => page.locator('.cards-list').screenshot({ path: `${process.env.KARMAX_SCREENSHOT_DIR}/org-card-note.png` }));
   } finally { await console.context.close(); }
 });

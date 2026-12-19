@@ -10,6 +10,7 @@ import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
+import { fillReportOf } from '../domain/fill-reports.js';
 import { avatarDecision } from './avatar-decisions.js';
 import { relayRequests, type RelayRequest } from './relays.js';
 import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
@@ -58,7 +59,11 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const avatar = record.state === 'closed' ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
       { open: record.state === 'open', ...(record.decidedBy ? { by: record.decidedBy } : {}), ...(record.declined ? { declined: true } : {}) }).catch(() => undefined);
     const shown = avatar ? { ...record, avatarDecision: avatar } : record;
-    records.push(record.state === 'open' && decide ? { ...shown, ...(await decide(raw).catch(() => ({}))) } : shown);
+    // Decided, a payment may still offer its decider something: a settled one's Not charged (wiki features/payments § Payments that didn't go through).
+    const after = record.state === 'done' && raw.kind === 'spend' && decide
+      ? ((await decide(raw).catch(() => ({}))) as Pick<RequestRecord, 'afterActions'>).afterActions : undefined;
+    records.push(record.state === 'open' && decide ? { ...shown, ...(await decide(raw).catch(() => ({}))) }
+      : after?.length ? { ...shown, afterActions: after } : shown);
   };
 
   for (const request of await read(() => new PermissionRequests(store, organizationId).requests({ taskId }))) {
@@ -126,18 +131,30 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       ...(r.status === 'declined' || r.status === 'cancelled' ? { declined: true } : {}), createdAt: r.createdAt }, { kind: 'elicitation', request: r });
   }
   for (const request of await read(() => store.taskSpendRequests(taskId))) {
-    const asked = SPEND_ASKING.has(request.status);
+    // A payment its agent reported the merchant never charged asks whoever decides payments on the card to release it
+    // (wiki features/payments § Payments that didn't go through): open until they answer or put it aside.
+    const report = request.status === 'settled' ? await fillReportOf(store, request.id) : undefined;
+    const asked = SPEND_ASKING.has(request.status) || !!report;
     // A spend within its policy asked nobody: only one a person decided was an ask.
     const person = request.resolvedBy && !String(request.resolvedBy).startsWith('system');
     if (!asked && !person) continue;
     const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
     // A person's card: whose it is, in the ask (wiki features/personal-items § Cards).
     const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
-    const title = card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
+    // A card it may not use yet asks for the card too (wiki features/payments § Asking for a card).
+    const cardAsk = card && asked && request.status !== 'needs_funding' && !!(await store.kvGet(`spend-card-ask:${request.id}`).catch(() => undefined));
+    const title = report ? `Never charged: release ${amount}${card ? ` with “${card.label}”` : ''}?`
+      : cardAsk && card.scope !== 'user' ? `Let it use “${card.label}” to pay ${amount}`
+      : card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
       : request.status === 'needs_funding' ? `Fund the card for ${amount}` : `Approve ${amount}`;
+    // Whoever decides reads the card owner's note beside the agent's reason; a payment that
+    // the merchant never charged says so (reversed: released, wiki features/payments § Payments that didn't go through).
+    const why = [report ? `The agent reports: “${report.reason}”. It still counts until it is released; check the statement first.` : '',
+      card?.note ? `Card note: “${card.note}”` : '', request.status === 'reversed' ? String(request.reason ?? '') : '', request.why ?? '']
+      .filter(Boolean).join(' — ');
     await push({ kind: 'spend', id: request.id, title,
-      ...(request.why ? { why: request.why } : {}),
-      state: asked ? 'open' : request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
+      ...(why ? { why } : {}),
+      state: asked ? 'open' : ['expired', 'canceled', 'reversed'].includes(request.status) ? 'closed' : 'done',
       ...(!asked && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
       ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt }, { kind: 'spend', request });
   }

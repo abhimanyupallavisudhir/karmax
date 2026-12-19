@@ -23,6 +23,8 @@ export interface PersonalCardInput {
   details: CardDetails;
   sharing?: unknown;
   merchantLock?: string[];
+  /** Its owner's note to agents and approvers (advice; only the cap and the merchants are enforced). */
+  note?: string;
 }
 
 /** A person's card as they see it: what has been spent of its cap, and who it is always for. */
@@ -65,14 +67,17 @@ export class PersonalCards {
     if (!label) throw new ValidationError('a card needs a name');
     const card = await this.rail().provisionCard({ scope: 'user', scopeId: userId, label, cap: Number(input.cap),
       currency: input.currency, details: input.details, sharing: normalizeSharing(input.sharing),
-      ...(input.merchantLock?.length ? { merchantLock: input.merchantLock } : {}) });
+      ...(input.merchantLock?.length ? { merchantLock: input.merchantLock } : {}), ...(input.note ? { note: input.note, noteBy: `user:${userId}` } : {}) });
     return this.view(card);
   }
 
   /** Rename it, change its cap (the owner's budget for it) or how it is shared. */
-  async update(userId: string, id: string, patch: { label?: unknown; cap?: unknown; sharing?: unknown }): Promise<PersonalCardView> {
+  async update(userId: string, id: string, patch: { label?: unknown; cap?: unknown; sharing?: unknown;
+    /** Its note and merchants, already validated and judged (the gateway's editCardRules). */
+    rules?: { note?: string | null; noteBy?: string; merchantLock?: string[] | null } }): Promise<PersonalCardView> {
     const card = await this.own(userId, id);
-    const next: { label?: string; cap?: number; available?: number; sharing?: PersonalSharing } = {};
+    const next: { label?: string; cap?: number; available?: number; sharing?: PersonalSharing;
+      note?: string | null; noteBy?: string; merchantLock?: string[] | null } = { ...patch.rules };
     if (patch.label !== undefined) {
       const label = String(patch.label).trim();
       if (!label) throw new ValidationError('a card needs a name');

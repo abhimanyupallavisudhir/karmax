@@ -221,7 +221,10 @@
     "status": {"notnull":true,"default":true,"type":"TEXT"},
     "cardholderId": {"notnull":false,"default":false,"type":"TEXT"},
     "last4": {"notnull":false,"default":false,"type":"TEXT"},
-    "sharing": {"notnull":false,"default":false,"type":"TEXT"}
+    "sharing": {"notnull":false,"default":false,"type":"TEXT"},
+    "note": {"notnull":false,"default":false,"type":"TEXT"},
+    "noteBy": {"notnull":false,"default":false,"type":"TEXT"},
+    "noteAt": {"notnull":false,"default":false,"type":"INTEGER"}
    },
    "unique": ["(id)","externalId) WHERE externalId IS NOT NULL"],
    "checks": []
@@ -2805,7 +2808,10 @@
     "status": {"notnull":true,"default":true,"type":"TEXT"},
     "cardholderId": {"notnull":false,"default":false,"type":"TEXT"},
     "last4": {"notnull":false,"default":false,"type":"TEXT"},
-    "sharing": {"notnull":false,"default":false,"type":"TEXT"}
+    "sharing": {"notnull":false,"default":false,"type":"TEXT"},
+    "note": {"notnull":false,"default":false,"type":"TEXT"},
+    "noteBy": {"notnull":false,"default":false,"type":"TEXT"},
+    "noteAt": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)","(provider, \"externalId\") WHERE (\"externalId\" IS NOT NULL)"],
    "checks": [],
