@@ -561,7 +561,7 @@
   "tests/included-model-default.test.ts": 0.6,
   "tests/included-model.test.ts": 2.1,
   "tests/indexnow.test.ts": 0.3,
-  "tests/input-request-explanation.test.ts": 0,
+  "tests/wait-explanation.test.ts": 0,
   "tests/insights-usage.test.ts": 9.4,
   "tests/insights.test.ts": 1.5,
   "tests/install-workflow.test.ts": 32.1,

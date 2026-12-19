@@ -452,6 +452,32 @@ a { color: var(--accent); text-decoration: none; }
 }
 @media (prefers-reduced-motion: reduce) { .body, html.rail-collapsed .rail { transition: none; } }
 
+/* An outdated page (web/app.js `// ── Outdated console`): one compact chip at
+   the top until it is reloaded. In the sidebar's head the name gives way to it
+   (the mark stays home); folded, it sits beside the sidebar's button; on a
+   phone, in the bar, or in a task's top line where that bar gives way. */
+.outdated-slot { display: contents; }
+.outdated-slot:empty { display: none; }
+.outdated-chip {
+  flex: none; display: inline-flex; align-items: center; height: 24px; padding: 0 9px;
+  font: inherit; font-size: var(--fs-12); font-weight: 600; white-space: nowrap; line-height: 1; cursor: pointer;
+  color: var(--ink); background: color-mix(in srgb, var(--attention) 22%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--attention) 60%, transparent); border-radius: 12px;
+}
+.outdated-chip.compact { width: 34px; height: 34px; padding: 0; justify-content: center; border-radius: 9px; font-size: 16px; font-weight: 500; }
+.outdated-chip:hover { background: color-mix(in srgb, var(--attention) 34%, var(--surface)); }
+.outdated-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+html.console-outdated .rail-head .brand .wordmark { display: none; }
+.rail-head .outdated-chip { margin-right: auto; }
+.outdated-folded, .tp-outdated { display: none; }
+@media (min-width: 721px) {
+  html.rail-collapsed:not(:has(.tp-topline)) .outdated-folded:not(:empty) { display: block; position: fixed; top: 54px; left: 12px; z-index: 35; }
+  html.rail-collapsed .tp-outdated:not(:empty) { display: contents; }
+}
+@media (max-width: 720px) {
+  .tp-outdated:not(:empty) { display: contents; }
+}
+
 /* ── projects rail ──────────────────────────────────────────── */
 .rail {
   background: var(--rail-bg); border-right: 1px solid var(--line);
@@ -2002,20 +2028,17 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 /* The speaker's name never breaks; its recipients (.msg-to) shorten first. */
 .msg-meta > .role { flex-shrink: 0; white-space: nowrap; }
 .msg.user .role { color: var(--ink-3); font-weight: 500; }
-.msg.input-request { background: var(--accent-weak); border-color: color-mix(in srgb, var(--accent) 30%, var(--line)); border-inline-start: 3px solid var(--accent); }
-.msg.input-request .msg-meta { margin-bottom: 7px; }
-.msg.input-request .role { color: var(--accent); }
 /* The conversation pane and the public shared page read at body size. */
 .ck-thread > .thread, .shared-thread { gap: 22px; font-size: 16px; line-height: 1.6; }
-.ck-thread .msg.agent:not(.input-request, .review-info, #task-approval-requests), .shared-thread .msg.agent { align-self: stretch; max-width: none; padding: 0; border: 0; border-radius: 0; background: transparent; }
+.ck-thread .msg.agent:not(.review-info, #task-approval-requests), .shared-thread .msg.agent { align-self: stretch; max-width: none; padding: 0; border: 0; border-radius: 0; background: transparent; }
 .ck-thread .msg.user, .shared-thread .msg.user { max-width: min(85%, 600px); }
-.ck-thread .msg.input-request, .ck-thread .msg.agent.review-info, .ck-thread #task-approval-requests { align-self: stretch; max-width: none; padding: 14px 18px; border-radius: 12px; }
+.ck-thread .msg.agent.review-info, .ck-thread #task-approval-requests { align-self: stretch; max-width: none; padding: 14px 18px; border-radius: 12px; }
 .ck-thread .msg.system { font-size: var(--fs-13h); }
 .msg.system.note-line { padding-block: 2px; }
 .msg.system.note-line .msg-text p { margin: 0; }
-.ck-thread .msg.agent:not(.input-request) > .explain-tools, .shared-thread .explain-tools { margin-top: 4px; padding-top: 0; border-top: 0; }
+.ck-thread .msg.agent > .explain-tools, .shared-thread .explain-tools { margin-top: 4px; padding-top: 0; border-top: 0; }
 /* Another agent speaking in a shared conversation: a quiet rule, not a box. */
-.ck-thread .msg.agent.other-agent:not(.input-request) { padding-left: 16px; border-left: 2px solid color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.ck-thread .msg.agent.other-agent { padding-left: 16px; border-left: 2px solid color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .msg.review-info { padding: 7px 10px; font-size: var(--fs-12); }
 .ck-thread .msg.review-info, .ck-thread #task-approval-requests { font-size: var(--fs-14); line-height: 1.5; }
 @media (max-width: 700px) { .ck-thread { padding: 20px 16px 28px; } .ck-thread .msg.user { max-width: 88%; } }
@@ -5070,9 +5093,6 @@ html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: ligh
 .mcp-secret-row { margin:8px 0; }.mcp-secret-row input { min-width:0; }.mcp-message { min-height:20px; }.mcp-callback { max-width:520px; margin:15vh auto; padding:24px; }
 @media(max-width:540px) { .mcp-dialog { padding:16px; }.mcp-secret-row { flex-wrap:wrap; }.mcp-secret-row input { flex:1; min-width:120px; } }
 /* Resource decisions belong to the active input request in the conversation. */
-.input-request .resource-review-card { flex-direction: column; }
-.input-request .resource-review-card > div { width: 100%; min-width: 0; }
-.input-request .resource-review-card .inline-form { flex-wrap: wrap; }
 
 /* Names stay readable while long organization directories scroll independently. */
 .organization-combo { min-width: 0; max-width: 440px; }

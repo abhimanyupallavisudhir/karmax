@@ -426,7 +426,9 @@ export class EmptyReportError extends Error {
 export async function reportFromPerson(store: ReportsStore & { kvSet(key: string, value: string): Promise<void> | void }, input: { by: string;
   kind?: ReportKind;
   task?: { id: string; projectId: string; error?: string; stage?: string; failedAt?: number };
-  message?: string; where?: string; note?: string; organizationId?: string }): Promise<ReportReceipt> {
+  message?: string; where?: string; note?: string; organizationId?: string;
+  /** The console build it was sent from, and whether a newer one was already served (#1623). */
+  console?: { build: string; outdated: boolean } }): Promise<ReportReceipt> {
   const current = reporter;
   const projectId = current ? await current.destination() : undefined;
   if (!current || !projectId) throw new ReportsOffError();
@@ -457,7 +459,8 @@ export async function reportFromPerson(store: ReportsStore & { kvSet(key: string
   await current.report({ kind: eventKind, error: Object.assign(new Error(text), { name, stack: undefined }), where,
     ...(input.task ? { taskId: input.task.id, projectId: input.task.projectId } : {}),
     ...(input.organizationId ? { organizationId: input.organizationId } : {}),
-    detail: { reportedBy: input.by, ...(note ? { note: note.slice(0, 1_000) } : {}), ...(taskError ? {} : { inTheirWords: true }) },
+    detail: { reportedBy: input.by, ...(note ? { note: note.slice(0, 1_000) } : {}), ...(taskError ? {} : { inTheirWords: true }),
+      ...(input.console ? { console: input.console } : {}) },
     fingerprint, ...when });
   await current.flush();
   const receipt: ReportReceipt = { id: `rep_${crypto.randomBytes(8).toString('hex')}`, kind, at: Date.now(), by: input.by,
