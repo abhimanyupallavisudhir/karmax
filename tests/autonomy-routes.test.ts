@@ -24,7 +24,7 @@ beforeAll(async () => {
 afterAll(async () => { await f.g.close(); });
 
 /** An agent of a task acting for `userId`, allowed to edit tasks. */
-async function delegatedAgent(userId: string, params: Record<string, unknown> = { prompt: 'work' }) {
+async function delegatedAgent(userId: string, params: { prompt: string } & Record<string, unknown> = { prompt: 'work' }) {
   const task = await f.g.store.createTask({ projectId: f.site.id, title: 'Work', workflow: 'just-do', workflowVersion: '1',
     createdBy: { kind: 'user', userId }, params });
   const caps = ['task:read', 'task:edit'] as never[];

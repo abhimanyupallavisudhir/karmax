@@ -14647,7 +14647,7 @@ export class Store {
     const rows = (options.version !== undefined
       ? await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? AND version=?').all(scopeKind, scopeId, options.version)
       : await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? ORDER BY version DESC LIMIT ?')
-        .all(scopeKind, scopeId, Math.max(1, Math.min(options.limit ?? 50, 500)))) as any[];
+        .all(scopeKind, scopeId, Math.max(1, Math.min(options.limit ?? 50, 500)))) as Array<Record<string, unknown>>;
     return rows.map((row) => ({ version: Number(row.version), ...(row.before ? { before: String(row.before) } : {}), after: String(row.after),
       by: String(row.by), via: String(row.via), at: Number(row.at) }));
   }

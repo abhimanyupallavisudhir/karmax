@@ -205,6 +205,20 @@
    "unique": ["(id)"],
    "checks": []
   },
+  "autonomy_changes": {
+   "columns": {
+    "scope_kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "scope_id": {"notnull":true,"default":false,"type":"TEXT"},
+    "version": {"notnull":true,"default":false,"type":"INTEGER"},
+    "before": {"notnull":false,"default":false,"type":"TEXT"},
+    "after": {"notnull":true,"default":false,"type":"TEXT"},
+    "by": {"notnull":true,"default":false,"type":"TEXT"},
+    "via": {"notnull":true,"default":false,"type":"TEXT"},
+    "at": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": ["(scope_kind, scope_id, version)"],
+   "checks": []
+  },
   "cards": {
    "columns": {
     "id": {"notnull":true,"default":false,"type":"TEXT"},
@@ -2799,6 +2813,21 @@
     "createdAt": {"notnull":true,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)"],
+   "checks": [],
+   "triggers": []
+  },
+  "autonomy_changes": {
+   "columns": {
+    "scope_kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "scope_id": {"notnull":true,"default":false,"type":"TEXT"},
+    "version": {"notnull":true,"default":false,"type":"BIGINT"},
+    "before": {"notnull":false,"default":false,"type":"TEXT"},
+    "after": {"notnull":true,"default":false,"type":"TEXT"},
+    "by": {"notnull":true,"default":false,"type":"TEXT"},
+    "via": {"notnull":true,"default":false,"type":"TEXT"},
+    "at": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(scope_kind, scope_id, version)"],
    "checks": [],
    "triggers": []
   },

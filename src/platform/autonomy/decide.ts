@@ -177,7 +177,7 @@ export class Autonomy {
 
   /** Drop a task's cached chain (its field changed). */
   forgetTask(taskId?: string) { if (taskId) this.chains.delete(taskId); else this.chains.clear(); }
-  forgetAuthorizer(userId?: string) { if (userId) for (const key of [...this.authorizers.keys()]) { if (key.startsWith(`${userId}:`)) this.authorizers.delete(key); } else this.authorizers.clear(); }
+  forgetAuthorizer(userId?: string) { if (userId) for (const key of this.authorizers.keys()) { if (key.startsWith(`${userId}:`)) this.authorizers.delete(key); } else this.authorizers.clear(); }
 
   /** The task's field and every creating task's, row-wise strictest (undefined: none sets one). */
   async taskChain(taskId: string): Promise<Table | undefined> {
