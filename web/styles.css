@@ -6542,12 +6542,15 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 #profile-personal .relay-dot { flex: none; width: 8px; height: 8px; margin-left: 3px; border-radius: 50%; background: var(--line-strong); }
 #profile-personal .relay-log-table .relay-refused { color: var(--danger); }
 #profile-personal .relay-dot.on { background: var(--merged); box-shadow: 0 0 0 3px var(--merged-weak); }
-#profile-personal .relay-log { margin-top: 6px; }
-#profile-personal .relay-log > summary { cursor: pointer; font-size: var(--fs-12); color: var(--ink-2); padding: 4px 0; }
-#profile-personal .relay-log-table { width: 100%; border-collapse: collapse; font-size: var(--fs-12); table-layout: fixed; }
-#profile-personal .relay-log-table th { text-align: left; font-weight: 500; color: var(--ink-3); padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); }
-#profile-personal .relay-log-table td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#profile-personal :is(.relay-log, .relay-history) { margin-top: 6px; }
+#profile-personal .relay-note { margin: 2px 0 4px; font-size: var(--fs-12); overflow-wrap: anywhere; }
+#profile-personal .relay-update { color: var(--danger); }
+#profile-personal :is(.relay-log, .relay-history) > summary { cursor: pointer; font-size: var(--fs-12); color: var(--ink-2); padding: 4px 0; }
+#profile-personal :is(.relay-log-table, .relay-history-table) { width: 100%; border-collapse: collapse; font-size: var(--fs-12); table-layout: fixed; }
+#profile-personal :is(.relay-log-table, .relay-history-table) th { text-align: left; font-weight: 500; color: var(--ink-3); padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); }
+#profile-personal :is(.relay-log-table, .relay-history-table) td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #profile-personal .relay-log-table th:first-child { width: 46%; }
+#profile-personal .relay-history-table th:first-child { width: 28%; }
 #profile-personal .relay-log-table .relay-host { font-family: var(--mono, ui-monospace, monospace); }
 @media (prefers-reduced-motion: no-preference) { #profile-personal .relay-dot.on { transition: box-shadow .3s; } }
 /* Password managers linked live (Profile → Personal and the Passwords page) */

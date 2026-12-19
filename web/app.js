@@ -36074,6 +36074,25 @@ function relayLogRows(log) {
       <td class="setting-muted${!row.connections && row.refused ? ' relay-refused' : ''}" title="${esc(what)}">${esc(!row.connections && row.refused ? 'Refused' : formatBytes(row.bytes))}</td><td class="setting-muted">${esc(when)}</td></tr>`;
   }).join('');
 }
+// The history of the person's relays (connects and closes, kept 30 days), so a
+// stop can be explained after the fact: who ended it and why, in plain words.
+function relayHistoryWhat(e) {
+  if (e.event === 'online') return `On${e.networkChanged ? ' · another network' : ''}`;
+  if (e.event === 'lost') return 'Not back after tavya restarted';
+  if (e.closer === 'network' || e.reason === 'heartbeat') return 'Stopped answering (asleep or offline)';
+  if (e.closer === 'tavya') return { restarting: 'tavya restarted', replaced: 'Replaced by a newer one', reconnected: 'Reconnected', 'turned-off': 'Turned off from tavya' }[e.reason]
+    || (String(e.reason || '').startsWith('sign-in') ? 'Sign-in ended' : 'Closed by tavya');
+  return e.reason === 'turned off' ? 'Turned off' : e.reason === 'reconnecting' ? 'Reconnected' : 'Closed';
+}
+function relayHistoryRows(history) {
+  return history.map((e) => {
+    const when = new Date(e.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    // A flap kept as one row: how many times, and since when.
+    const first = e.count > 1 && e.first ? `${e.count} times since ${new Date(e.first).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : '';
+    const detail = [first, e.version, e.kind === 'service' ? 'installed' : '', e.code ? `code ${e.code}` : '', e.up != null ? `up ${insDuration(e.up * 1000)}` : ''].filter(Boolean).join(' · ');
+    return `<tr><td class="setting-muted">${esc(when)}</td><td title="${esc(e.label)}">${esc(e.label)}</td><td title="${esc(detail)}">${esc(relayHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
+  }).join('');
+}
 async function hydratePersonalRelay(card) {
   const box = card?.querySelector('.personal-relay');
   if (!box) return;
@@ -36086,19 +36105,28 @@ async function hydratePersonalRelay(card) {
   // Several computers (an installed one on an always-on machine, a laptop): each task stays on the one it began with.
   const computers = r.computers?.length ? r.computers : [{ label: r.label || 'A computer', version: r.version, service: false }];
   const computersTip = computers.map((c) => `${c.label}${c.service ? ' — always on (installed)' : ''}${c.version ? ` · ${c.version}` : ''}`).join('\n');
+  const turnOn = desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay';
+  const stopped = !r.online && r.stopped
+    ? `Stopped ${new Date(r.stopped.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}. ${r.stopped.why}` : '';
   const status = r.online
     ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(computersTip)}">${esc(computers.map((c) => c.label).join(', '))}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
-    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted" title="Laptops sleep with the lid shut. To keep agents’ browsing going, run tavya relay --install on a computer that stays on.">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
+    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted" title="Laptops sleep with the lid shut. To keep agents’ browsing going, run tavya relay --install on a computer that stays on.">${esc(turnOn)}</span></span>`;
+  // A relay that cannot reconnect by itself (tavya CLI before 1.4.15) stops at tavya's next restart: say so, with the command that fixes it.
+  const updates = [...new Set((r.online ? computers.map((c) => c.update) : [r.stopped?.update]).filter(Boolean))];
   box.innerHTML = `<div class="setting-row personal-row">
       <span class="setting-label">${status}</span>
       <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
       <span class="setting-actions"></span></div>
+    ${stopped ? `<div class="relay-note setting-muted">${esc(stopped)}</div>` : ''}
+    ${updates.map((text) => `<div class="relay-note relay-update" role="note">${esc(text)}</div>`).join('')}
     ${(view.requests || []).map((q) => `<div class="setting-row personal-row" data-relay-request="${esc(q.id)}">
       <span class="setting-label"><span class="personal-what"><span class="personal-name">${esc(`${q.requester ? `${q.requester}’s` : 'A'} task ${q.taskNum != null ? `#${q.taskNum}` : ''} asks to browse through it`)}</span>${q.why ? `<span class="personal-sites setting-muted" title="${esc(q.why)}">${esc(q.why)}</span>` : ''}</span></span>
       <span class="setting-value"></span>
       <span class="setting-actions"><button class="btn sm primary" type="button" data-relay-allow>Allow</button><button class="btn sm" type="button" data-relay-allow="always" title="${esc(`${q.requester || 'Their'} tasks use it from now on, without asking`)}">Always</button><button class="btn sm ghost" type="button" data-relay-deny>Decline</button></span></div>`).join('')}
     ${view.log?.length ? `<details class="relay-log"><summary>Log · ${view.log.length} ${view.log.length === 1 ? 'site' : 'sites'}</summary>
-      <table class="relay-log-table"><thead><tr><th>Site</th><th>Task</th><th>Data</th><th>Last</th></tr></thead><tbody>${relayLogRows(view.log)}</tbody></table></details>` : ''}`;
+      <table class="relay-log-table"><thead><tr><th>Site</th><th>Task</th><th>Data</th><th>Last</th></tr></thead><tbody>${relayLogRows(view.log)}</tbody></table></details>` : ''}
+    ${view.history?.length ? `<details class="relay-history"><summary>History</summary>
+      <table class="relay-history-table"><thead><tr><th>When</th><th>Computer</th><th>What</th></tr></thead><tbody>${relayHistoryRows(view.history)}</tbody></table></details>` : ''}`;
   const refresh = () => hydratePersonalRelay(card);
   const save = async (sharing, control) => {
     if (control) control.disabled = true;
