@@ -42,6 +42,7 @@ vm.runInContext(
     extractFunction('pendingCancellationView'),
     extractFunction('waitingLabel'),
     extractFunction('accountWaitReason'),
+    extractFunction('machineWhy'),
     extractFunction('waitingText'),
     extractFunction('waitDeadline'),
     extractConst('WORK_STATUS'),
@@ -266,8 +267,25 @@ describe('waiting labels in task summaries', () => {
     const retry = { kind: 'retry', detail: 'Retry 5 of 5', until };
     expect(waitingText(retry)).toBe(`Retrying at ${waitDeadline(until)}`);
     expect(waitingText({ kind: 'retry' })).toBe('Retrying');
-    // A full provider limit says what it waits for.
-    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine', detail: 'Hetzner refused…', until }))
+    // A full provider limit says what it waits for, and why in a few words (pramana#231).
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine',
+      detail: "Hetzner refused a 8-CPU, 16 GB server: tavya's Hetzner account has no 8 CPUs free. tavya waits until there is room, or runs the task elsewhere.", until }))
+      .toBe(`Waiting for a machine · Hetzner at its CPU limit, trying at ${waitDeadline(until)}`);
+    // Refused, with room elsewhere: where it moves, within the minute (core.ts movingTo).
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine',
+      detail: "Hetzner refused a 8-CPU, 16 GB server: tavya's Hetzner account has no 8 CPUs free. tavya waits until there is room, or runs the task elsewhere. Moving to Google Cloud." }))
+      .toBe('Waiting for a machine · Hetzner at its CPU limit · moving to Google Cloud');
+    // A provider's limit and a max price are two facts: the price limits only the others.
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine', ahead: 2,
+      detail: "Every computer this task can use at up to $0.357/h is full (Hetzner (tavya's): Hetzner refused a new server: the Hetzner account's limit on public IP addresses, counted across all its projects, is full; this project has 3 servers; Agent37 (tavya's): All 4 of tavya's Agent37 machines are in use). Waiting for one to free up, or run on AWS (tavya's) at $0.61/h." }))
+      .toBe('Waiting for a machine · Hetzner, Agent37 full; others above max $0.357/h · 2 ahead');
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine',
+      detail: "Every computer this task can use at up to $0.357/h is full (Hetzner (tavya's): Hetzner refused a new server: the Hetzner account's limit on public IP addresses, counted across all its projects, is full; this project has 3 servers). Waiting for one to free up, or run on AWS (tavya's) at $0.61/h." }))
+      .toBe('Waiting for a machine · Hetzner at its IP limit; others above max $0.357/h');
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine',
+      detail: 'No computer this task can use costs up to $0.2/h. Waiting for one, or run on Fly.io (tavya\'s) at $0.3/h.' }))
+      .toBe('Waiting for a machine · all above max $0.2/h');
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine', until }))
       .toBe(`Waiting for a machine, trying at ${waitDeadline(until)}`);
     for (const stage of ['setup', 'do', 'review', 'merge'])
       expect(stageLabel({ stage, status: 'waiting', state: {}, waitingFor: retry })).toBe(waitingText(retry));

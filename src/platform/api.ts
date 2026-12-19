@@ -90,7 +90,7 @@ import { MANAGED_COMPUTE } from '../world/connections.js';
 import { taskProvider } from '../world/task-provider.js';
 import { ANY_PROVIDER, applyComputer, assertInFlightComputerEdit, computerOf, computerResizable, describeMachine, isAnyProvider, isComputerless, machineShape, normalizeComputer, sameMachine,
   type ComputerSpec, type MachineShape, worldMachine, LOCAL_WORLD_KINDS, NO_COMPUTER, runsOnHost,
-  MAX_PRICE_BY_PARAM, maxPriceSetter, withoutMaxPrice, type MaxPriceSetter } from '../domain/computer.js';
+  MAX_PRICE_BY_PARAM, maxPriceSetter, ownMaxPrice, withoutMaxPrice, type MaxPriceSetter } from '../domain/computer.js';
 import { resolveParamsLayers, assembleTaskInput, projectSettingsFor, globalSettingsFor, effectiveRepos, ValueMap } from './params.js';
 import { splitSharedSettings } from '../domain/shared-settings.js';
 import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSetting, coordinatorRolePrompt, rolePromptMarkerFor,
@@ -187,7 +187,7 @@ import { CEO_PRINCIPAL, ensureCeo, projectCeo, retiredCeoKey, startCeo, untouche
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
-import { assertAgentSpec, childComputer, childPriceBy, inheritedComputer, subTaskParams, colonAgentKeys } from './agent-params.js';
+import { assertAgentSpec, childComputer, childPriceBy, subTaskParams, colonAgentKeys } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
 import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkedAgent, forkSourceRole, inheritForkAgent, type AgentChoice, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
 import { EndedRunError } from './ended-run.js';
@@ -732,6 +732,21 @@ export interface TaskParamsView {
 /** What a fork at a message says about where it starts: the reply it follows,
  * the messages it leaves out to start at a turn's end, and its files. */
 export interface ForkNote { after?: string; skipped?: string[]; files?: ForkWorldSource['files'] }
+
+/** Whether a task's Retry is offered, and whether its wait or stop is one a
+ * price may end (waiting for a machine, or stopped for its max price). */
+function machineRetry(lastView: TaskRecord['lastView']): { retryAvailable: boolean; forMachine: boolean } {
+  const view = lastView as (typeof lastView & { error?: string; actions?: Array<{ name: string; enabled?: boolean }> }) | undefined;
+  const waitsForMachine = view?.waitingFor?.kind === 'retry';
+  const retryAvailable = waitsForMachine || Boolean(view?.actions?.some((action) => action.name === 'retry' && action.enabled !== false));
+  const forMachine = waitsForMachine
+    || [view?.waitingFor?.detail, view?.waitingFor?.summary, view?.error].some((said) => priceMayFreeMachine(String(said ?? '')));
+  return { retryAvailable, forMachine };
+}
+const waitsForMachinePrice = (lastView: TaskRecord['lastView']) => {
+  const { retryAvailable, forMachine } = machineRetry(lastView);
+  return retryAvailable && forMachine;
+};
 
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
@@ -1744,9 +1759,45 @@ export class KarmaxApi {
       if (!pool || pool.organizationId !== input.organizationId) throw new Error('runner pool does not belong to this organization');
       if (provider && pool.provider !== provider) throw new Error('runner pool provider must match the execution provider');
     }
-    if (project) (await this.deps.store.setProjectExecutionPolicy(project.id, policy));
-    else (await this.deps.store.setOrganizationExecutionPolicy(input.organizationId, policy as OrganizationExecutionPolicy));
+    await this.savingTaskDefaults(input.organizationId, project?.id, async () => {
+      if (project) (await this.deps.store.setProjectExecutionPolicy(project.id, policy));
+      else (await this.deps.store.setOrganizationExecutionPolicy(input.organizationId, policy as OrganizationExecutionPolicy));
+    });
     return (await this.getExecutionPolicy(token, input));
+  }
+
+  /**
+   * Save a project's or organization's Task defaults (`save`), then let a
+   * Task-default max price removed or raised take effect now: the tasks it
+   * held (none of their own) try for a machine again at once. Their next try
+   * would otherwise come up to CAPACITY_WAIT_MS's 5 minutes later, or never
+   * for one stopped for its price. Every save of Task defaults goes through
+   * here (setExecutionPolicy; the gateway's settings routes).
+   */
+  async savingTaskDefaults<T>(organizationId: string, projectId: string | undefined, save: () => Promise<T>): Promise<{ saved: T; retried: number }> {
+    const projects = projectId ? [projectId] : (await this.deps.store.listOrganizationProjects(organizationId)).map((each) => each.id);
+    const priceOf = async (id: string) => (await this.deps.store.effectiveProjectConfig(id)).maxPriceMicrosPerHour;
+    const before = new Map<string, number | undefined>();
+    for (const id of projects) before.set(id, await priceOf(id));
+    const saved = await save();
+    let retried = 0;
+    for (const [id, was] of before) {
+      const now = await priceOf(id);
+      if (was != null && (now == null || now > was)) retried += await this.retryUnderDefaultPrice(id);
+    }
+    return { saved, retried };
+  }
+
+  /** Ask a project's tasks held by its Task-default max price (none of their
+   * own) to try for a machine again now. The system's own nudge, like the
+   * compute waker's: it changes nothing but when the next try is. */
+  private async retryUnderDefaultPrice(projectId: string): Promise<number> {
+    let retried = 0;
+    for (const task of await this.deps.store.tasksMaybeWaitingForMachine(projectId)) {
+      if (ownMaxPrice(task.params) != null || !waitsForMachinePrice(task.lastView)) continue;
+      if (await this.workflowHandle(task.id, task).then((handle) => handle.signal(SIG.retry)).then(() => true, () => false)) retried++;
+    }
+    return retried;
   }
 
   private async require(token: string, tool: string, scope?: { projectId?: string; taskId?: string; organizationId?: string }) {
@@ -2148,19 +2199,20 @@ export class KarmaxApi {
         [MAX_PRICE_BY_PARAM]: priceBy ?? null }));
       return { maxPriceMicrosPerHour, applied: ['computer'], retried: false, retryAvailable: false };
     }
-    const { applied } = await this.updateParams(token, taskId, { computer: next as ValueMap[string] }, { priceAsGiven: true });
-    // Waiting for a machine, or stopped for want of one (no machine for a day,
-    // in any release's words, or a price below every computer that fits): try
-    // again now, at the new price. Any other stop keeps its Retry for a person:
-    // a price does not fix it.
-    const view = task.lastView as (typeof task.lastView & { error?: string; actions?: Array<{ name: string; enabled?: boolean }> }) | undefined;
-    const waitsForMachine = view?.waitingFor?.kind === 'retry';
-    const retryAvailable = waitsForMachine || Boolean(view?.actions?.some((action) => action.name === 'retry' && action.enabled !== false));
-    const forMachine = waitsForMachine
-      || [view?.waitingFor?.detail, view?.waitingFor?.summary, view?.error].some((said) => priceMayFreeMachine(String(said ?? '')));
+    const { applied } = await this.updateParams(token, taskId, { computer: next as ValueMap[string] }, { priceAsGiven: true, noRetry: true });
+    return { maxPriceMicrosPerHour, applied, ...(await this.retryForMachine(token, task)) };
+  }
+
+  /** Waiting for a machine, or stopped for want of one (no machine for a day,
+   * in any release's words, or a price below every computer that fits): try
+   * again now, after its max price changed. Any other stop keeps its Retry for
+   * a person: a price does not fix it. `retried` says whether it is trying
+   * now; else `retryAvailable` whether its Retry would. */
+  private async retryForMachine(token: string, task: TaskRecord): Promise<{ retried: boolean; retryAvailable: boolean }> {
+    const { retryAvailable, forMachine } = machineRetry(task.lastView);
     const retried = retryAvailable && forMachine
-      && (await this.signalTask(token, taskId, 'retry').then(() => true, () => false));
-    return { maxPriceMicrosPerHour, applied, retried, retryAvailable };
+      && (await this.signalTask(token, task.id, 'retry').then(() => true, () => false));
+    return { retried, retryAvailable };
   }
 
   /** Whether a task with these params runs without a computer: its own
@@ -2609,9 +2661,7 @@ export class KarmaxApi {
       /** Who the task is for when the platform makes it on their behalf: an automation's
        * sponsor, a CEO draft's person, a trigger's continuation of its source. Its pull
        * requests merge as them, so it is never taken from a request. */
-      createdBy?: PrincipalRef;
-      /** A copy's source (continueTask): its max price and who set it, kept by the copy. */
-      maxPriceFrom?: { price?: number; setter?: MaxPriceSetter } } = {},
+      createdBy?: PrincipalRef; } = {},
   ): Promise<TaskRecord & { authorizationGap?: AuthorizationGap & { participant?: string };
     authorizationRequest?: { id: string; audience: string[] } }> {
     // `agent_do` is `agent:do` (Gemini cannot write a key with a colon).
@@ -2822,7 +2872,7 @@ export class KarmaxApi {
     const quote = readQuote(args.computerQuote);
     if (!args.draft && quote)
       (await assertQuote(this.routeDeps(), project, applyComputer(await this.deps.store.effectiveProjectConfig(project), ownComputer), quote));
-    const priceBy = maxPriceSetter(internal.maxPriceFrom, ownComputer?.maxPriceMicrosPerHour, await this.priceSetter(caller));
+    const priceBy = maxPriceSetter(undefined, ownComputer?.maxPriceMicrosPerHour, await this.priceSetter(caller));
 
     // A title given is manual: nothing renames it. Without one the task is
     // named automatically, as the console's title field showed it.
@@ -4072,7 +4122,7 @@ export class KarmaxApi {
       workflow: 'software-dev',
       workflowVersion: parent.workflowVersion ?? '1.0.0',
       params: { ...params, ...(computer ? { computer } : {}), prompt, draft: true,
-        ...withPriceBy(childPriceBy(parent.params, computer, await this.priceSetter(caller))) },
+        ...withPriceBy(childPriceBy(computer, await this.priceSetter(caller))) },
       parentTaskId,
       createdBy: ownAgent ? parentAgent : (await this.taskCreator(caller, parent.projectId)) ?? parentAgent,
       ...(ownAgent ? {} : await this.creationVia(caller)),
@@ -7304,11 +7354,12 @@ export class KarmaxApi {
     if (group.committedAttemptId) throw new ConflictError('no more attempts can be added after an attempt enters Merge');
     const { archived: _archived, draft: _draft, triggers: _triggers, triggerState: _triggerState,
       repeatable: _repeatable, runOf: _runOf, ...workflowParams } = source.params;
-    // A max price goes with it only when someone is recorded as setting it
-    // (with who): one nobody is (from before `_maxPriceBy`) may be a quote
-    // the console saved or a resize re-priced, and stranded pramana #231's
-    // third attempt behind its first one's $0.357/h (2026-12-13).
-    if (!workflowParams[MAX_PRICE_BY_PARAM] && workflowParams.computer) {
+    // A max price never goes with it (owner, 2026-12-18): it is a limit only
+    // on the attempt someone set it on, and a copy nobody chose stranded
+    // pramana #231's third attempt behind its first one's $0.357/h
+    // (2026-12-13). Whoever wants one sets it on the new attempt.
+    delete workflowParams[MAX_PRICE_BY_PARAM];
+    if (workflowParams.computer) {
       const computer = withoutMaxPrice(workflowParams.computer);
       if (computer) workflowParams.computer = computer;
       else delete workflowParams.computer;
@@ -12616,6 +12667,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const { resumeFrom: _previous, ...agent } = (helper ?? params[field] ?? {}) as Partial<AgentSpec>;
     params[field] = { ...agent, resumeFrom: { taskId, role: agentKey } };
     params.prompt = input.text;
+    // A max price is a limit only on the task someone set it on (owner,
+    // 2026-12-18): the new task has none of its own until someone sets one.
+    const computer = withoutMaxPrice(params.computer);
+    if (computer) params.computer = computer as unknown as ValueMap[string];
+    else delete params.computer;
     const previous = (await endedTaskGrants(this.deps.store, this.deps.authorization, source, agentKey));
     const continued = await this.createTask(token, {
       projectId: source.projectId,
@@ -12627,9 +12683,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       credentialGrants: previous.credentialGrants,
       credentialPolicies: previous.credentialPolicies,
       permissionGrants: previous.permissionGrants,
-    }, undefined, { maxPriceFrom: { price: inheritedComputer(source.params)?.maxPriceMicrosPerHour,
-      setter: source.params?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined },
-      ...(triggered && source.createdBy ? { createdBy: source.createdBy } : {}) });
+    }, undefined, triggered && source.createdBy ? { createdBy: source.createdBy } : {});
     if (holdsKeys) (await this.deps.store.moveKeyedRuns(taskId, continued.id));
     return continued;
   }
@@ -13549,7 +13603,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * re-derive the window.
    */
   async updateParams(token: string, taskId: string, patch: Record<string, unknown>,
-    options: { acceptAttenuation?: boolean | string[]; replace?: boolean; priceAsGiven?: boolean } = {}): Promise<{ applied: string[]; note?: string }> {
+    options: { acceptAttenuation?: boolean | string[]; replace?: boolean; priceAsGiven?: boolean; noRetry?: boolean } = {}): Promise<{ applied: string[]; note?: string }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const caller = (await this.require(token, 'edit_task', { projectId: task.projectId, taskId }));
@@ -13690,6 +13744,12 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       // recorded learns the size it was made at, so the sweep can see the change.
       if (computerBefore) {
         (await this.deps.store.patchTaskParams(taskId, { computer: patch.computer, [MAX_PRICE_BY_PARAM]: priceBy ?? null }));
+        // A max price removed or raised takes effect now: a task waiting for a
+        // machine under the old one tries again at once (pramana #231).
+        const priceAfter = project ? (await this.deps.store.effectiveTaskConfig(project, taskId)).maxPriceMicrosPerHour : undefined;
+        const priceBefore = computerBefore.maxPriceMicrosPerHour;
+        if (!options.noRetry && priceBefore != null && (priceAfter == null || priceAfter > priceBefore))
+          await this.retryForMachine(token, task);
         const world = (await this.deps.store.currentWorld(taskId));
         if (world && !world.meta?.computer && !LOCAL_WORLD_KINDS.includes(world.kind))
           (await this.deps.store.updateWorldMeta(world, { computer: machineShape(computerBefore) }).catch(() => undefined));

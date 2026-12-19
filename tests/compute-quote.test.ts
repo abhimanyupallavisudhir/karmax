@@ -247,8 +247,10 @@ describe('the ceiling', () => {
     worlds.register(fakeProvider('aws', aws));
     const core = makeCoreActivities({ store: f.store, worlds, adapters: new Map(), profiles: new ProfileResolver(f.store, 'mock'),
       contentDir: path.join(f.dir, 'content'), providerConnections: f.connections, runners: new RunnerPoolService(f.store, f.connections) } as any);
-    const task = async (title: string, computer?: Record<string, unknown>) => (await f.store.createTask({ projectId: project.id, title,
-      workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: title, ...(computer ? { computer } : {}) } as any })).id;
+    // A max price here is one a person typed (`_maxPriceBy`), unless `unset`: one only tavya worked out.
+    const task = async (title: string, computer?: Record<string, unknown>, unset = false) => (await f.store.createTask({ projectId: project.id, title,
+      workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: title, ...(computer ? { computer } : {}),
+        ...(computer?.maxPriceMicrosPerHour != null && !unset ? { _maxPriceBy: { by: 'user:owner', label: 'Owner', at: 1 } } : {}) } as any })).id;
     return { ...f, project, core, hetzner, aws, task };
   }
 
@@ -261,11 +263,38 @@ describe('the ceiling', () => {
     expect(failure.message).toMatch(/run on AWS \(tavya's\) at \$[\d.]+\/h\.$/);
     expect(a.aws.made).toEqual([]);
     // The fix: the ceiling at AWS's price (what POST …/computer-price does).
-    await a.store.patchTaskParams(taskId, { computer: { maxPriceMicrosPerHour: parseHourlyPrice(failure.message.slice(failure.message.indexOf('run on'))) } });
+    await a.store.patchTaskParams(taskId, { computer: { maxPriceMicrosPerHour: parseHourlyPrice(failure.message.slice(failure.message.indexOf('run on'))) },
+      _maxPriceBy: { by: 'user:owner', label: 'Owner', at: 2 } });
     expect((await a.core.createWorld({ taskId, base: 'main', kind: ANY_PROVIDER })).kind).toBe('aws');
     // Without a ceiling, today's behaviour: it falls over to AWS.
     const free = await a.task('Uncapped');
     expect((await a.core.createWorld({ taskId: free, base: 'main', kind: ANY_PROVIDER })).kind).toBe('aws');
+  });
+
+  // pramana #231 (2026-12-18): it waited for Hetzner under a max price after its owner removed it by hand.
+  // The price is read when a machine is chosen, so removing it lets the next try run where there is room;
+  // a price it started with, or one nobody set, holds nothing back.
+  it('runs where there is room as soon as its max price is removed, and never under one nobody set (pramana #231)', async () => {
+    const a = await activities();
+    a.hetzner.full = 'Hetzner refused a 2-CPU, 4 GB server: tavya\'s Hetzner account has no 2 CPUs free.';
+    const capped = await a.task('Capped', { maxPriceMicrosPerHour: charge('hetzner') });
+    // It started with that price: the record of its start holds it too.
+    await a.store.claimTaskStart(capped, { computer: { maxPriceMicrosPerHour: charge('hetzner') } }, 'run' as never);
+    expect(await a.core.createWorld({ taskId: capped, base: 'main', kind: ANY_PROVIDER }).catch((error) => error)).toMatchObject({ type: 'world-capacity' });
+    expect(a.aws.made).toEqual([]);
+    // Its owner removes it in Parameters: the next try runs on AWS, the start record notwithstanding.
+    await a.store.patchTaskParams(capped, { computer: null, _maxPriceBy: null });
+    expect((await a.core.createWorld({ taskId: capped, base: 'main', kind: ANY_PROVIDER })).kind).toBe('aws');
+    // A price only tavya worked out (the form's quote, a re-price): no limit at all.
+    const quoted = await a.task('Quoted', { maxPriceMicrosPerHour: charge('hetzner') }, true);
+    expect((await a.core.createWorld({ taskId: quoted, base: 'main', kind: ANY_PROVIDER })).kind).toBe('aws');
+    // A Task default is someone's too: it holds every task without its own, read as it is now.
+    const { saveProjectComputer } = await import('../src/platform/computer-settings.js');
+    await saveProjectComputer(a.store, (await a.store.getProject(a.project.id))!, { maxPriceMicrosPerHour: charge('hetzner') }, { hosted: true });
+    const defaulted = await a.task('Defaulted');
+    expect(await a.core.createWorld({ taskId: defaulted, base: 'main', kind: ANY_PROVIDER }).catch((error) => error)).toMatchObject({ type: 'world-capacity' });
+    await saveProjectComputer(a.store, (await a.store.getProject(a.project.id))!, {}, { hosted: true });
+    expect((await a.core.createWorld({ taskId: defaulted, base: 'main', kind: ANY_PROVIDER })).kind).toBe('aws');
   });
 
   it('stops a new world whose max price is below every computer that fits, for a person, instead of waiting a day', async () => {
@@ -290,7 +319,7 @@ describe('the ceiling', () => {
         + `Run on AWS (tavya's) at ${hourlyPrice(charge('aws'))} to start it, or change its Computer.` });
     expect(isComputerChoiceEscalation(failure.message)).toBe(true);
     expect(a.aws.made).toEqual([]);
-    await a.store.patchTaskParams(taskId, { computer: { provider: 'aws', maxPriceMicrosPerHour: charge('aws') } });
+    await a.store.patchTaskParams(taskId, { computer: { provider: 'aws', maxPriceMicrosPerHour: charge('aws') }, _maxPriceBy: { by: 'user:owner', label: 'Owner', at: 2 } });
     expect((await a.core.createWorld({ taskId, base: 'main', kind: 'aws' })).kind).toBe('aws');
   });
 
@@ -299,7 +328,8 @@ describe('the ceiling', () => {
     const f = await fixture();
     const project = await f.store.createProject('Any', { worldProvider: 'any' }, f.organization.id);
     const task = await f.store.createTask({ projectId: project.id, title: 'Restored', workflow: 'software-dev',
-      workflowVersion: '1.27.0', params: { prompt: 'x', computer } as any });
+      workflowVersion: '1.27.0', params: { prompt: 'x', computer,
+        ...(computer.maxPriceMicrosPerHour != null ? { _maxPriceBy: { by: 'user:owner', label: 'Owner', at: 1 } } : {}) } as any });
     await f.store.saveWorldCheckpoint({ id: 'checkpoint-1', worldId: task.id, generation: 1, projectId: project.id,
       runnerPoolId: 'local', environmentDigest: 'test', repos: [], createdAt: Date.now() });
     const view = (provider: string, managed: boolean) => ({ provider, enabled: true, credentialConfigured: true, status: 'ready',
@@ -358,7 +388,7 @@ describe('the API', () => {
     await seedProfiles(store, 'mock');
     tokens = new TokenAuthority();
     const worlds = new WorldRegistry();
-    const client = { workflow: { getHandle: () => ({ query: async () => [], signal: async (...args: unknown[]) => { signals.push(args); },
+    const client = { workflow: { getHandle: (id: string) => ({ query: async () => [], signal: async (...args: unknown[]) => { signals.push([...args, id]); },
       executeUpdate: async () => ({ applied: [] }) }), start: async () => ({}) } } as any;
     connections = new WorldProviderConnectionService(store, new CredentialBroker(new Vault(path.join(dir, 'vault'))), probes);
     api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: dir, providerConnections: connections });
@@ -464,6 +494,86 @@ describe('the API', () => {
     // A cheaper computer than shown starts silently.
     await expect(assertQuote({ store: f.store, providerConnections: f.connections }, p, config,
       { provider: 'aws', priceMicrosPerHour: charge('aws') })).resolves.toBeUndefined();
+  });
+
+  // pramana #231: its owner removed its max price in Parameters, and it went on waiting.
+  it('tries a waiting task again at once when its max price is removed or raised in Parameters, not when lowered', async () => {
+    const p = await project();
+    const created = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer: { cpu: 2, maxPriceMicrosPerHour: 50_000 } } });
+    expect(created.status).toBe(200);
+    const id = created.body.id;
+    expect((await store.effectiveTaskConfig(p.id, id)).maxPriceMicrosPerHour).toBe(50_000);
+    const waiting = () => store.saveView(id, { taskId: id, status: 'waiting', stage: 'setup', updatedAt: Date.now(),
+      waitingFor: { kind: 'retry', summary: 'Waiting for a machine' } } as any);
+    await waiting();
+    // A person who may edit and retry it, as in Parameters.
+    const editor = (await tokens.mintPrincipal('user:editor', ['*'], p.id)).token;
+    signals.length = 0;
+    await api.updateParams(editor, id, { computer: { cpu: 2, maxPriceMicrosPerHour: 40_000 } });
+    expect(signals.some((args) => args[0] === 'retry')).toBe(false);
+    await api.updateParams(editor, id, { computer: { cpu: 2, maxPriceMicrosPerHour: 90_000 } });
+    expect(signals.filter((args) => args[0] === 'retry')).toHaveLength(1);
+    signals.length = 0;
+    await waiting();
+    // Removed as Parameters removes it (a resize alone keeps it): null.
+    await api.updateParams(editor, id, { computer: { cpu: 2, maxPriceMicrosPerHour: null } });
+    expect((await store.effectiveTaskConfig(p.id, id)).maxPriceMicrosPerHour).toBeUndefined();
+    expect(signals.filter((args) => args[0] === 'retry')).toHaveLength(1);
+    // A task not waiting for a machine is left alone: its next machine reads the price then.
+    await store.saveView(id, { taskId: id, status: 'running', stage: 'do', updatedAt: Date.now() } as any);
+    signals.length = 0;
+    await api.updateParams(editor, id, { computer: { cpu: 2, maxPriceMicrosPerHour: 90_000 } });
+    await api.updateParams(editor, id, { computer: { cpu: 2, maxPriceMicrosPerHour: null } });
+    expect(signals.some((args) => args[0] === 'retry')).toBe(false);
+  });
+
+  // A Task default read live is read at a waiting task's next try, which comes
+  // up to 5 minutes later (CAPACITY_WAIT_MS): saving it tries the tasks it held at once.
+  it('tries the waiting tasks a Task-default max price held again at once when it is removed or raised, not when lowered', async () => {
+    const p = await project();
+    const organizationId = p.organizationId!;
+    const make = async (computer: object) => (await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer } })).body.id as string;
+    const held = await make({ cpu: 2 });
+    const own = await make({ cpu: 2, maxPriceMicrosPerHour: 40_000 });
+    const running = await make({ cpu: 2 });
+    const stopped = await make({ cpu: 2 });
+    const views = async () => {
+      for (const id of [held, own]) await store.saveView(id, { taskId: id, status: 'waiting', stage: 'setup', updatedAt: Date.now(),
+        waitingFor: { kind: 'retry', summary: 'Waiting for a machine' } } as any);
+      await store.saveView(running, { taskId: running, status: 'running', stage: 'do', updatedAt: Date.now() } as any);
+      // Stopped for its price, Retry offered: a raised default frees it too.
+      await store.saveView(stopped, { taskId: stopped, status: 'blocked', stage: 'setup', updatedAt: Date.now(),
+        actions: [{ name: 'retry', kind: 'signal', label: 'Retry', enabled: true }],
+        error: "This task's max price, $0.05/h, is below every computer that can take it: the cheapest is AWS (tavya's) at $0.19/h. Run on AWS (tavya's) at $0.19/h to start now." } as any);
+    };
+    const retried = () => signals.filter((args) => args[0] === 'retry').map((args) => args.at(-1)).sort();
+    const saveProject = (computer: object | null) => json('PATCH', `/api/settings/project/${p.id}/__common__`, { values: { computer } });
+    expect((await saveProject({ provider: 'any', maxPriceMicrosPerHour: 50_000 })).status).toBe(200);
+    expect((await store.effectiveTaskConfig(p.id, held)).maxPriceMicrosPerHour).toBe(50_000);
+    await views();
+    signals.length = 0;
+    // Lowered: nothing it held can run now that could not before.
+    await saveProject({ provider: 'any', maxPriceMicrosPerHour: 30_000 });
+    expect(retried()).toEqual([]);
+    // Raised, then removed: those it held try again at once; one with its own price, or not waiting, is left alone.
+    await saveProject({ provider: 'any', maxPriceMicrosPerHour: 60_000 });
+    expect(retried()).toEqual([held, stopped].sort());
+    signals.length = 0;
+    await saveProject({ provider: 'any' });
+    expect((await store.effectiveTaskConfig(p.id, held)).maxPriceMicrosPerHour).toBeUndefined();
+    expect(retried()).toEqual([held, stopped].sort());
+    // The organization's default, through its settings and through the API (set_execution_policy).
+    signals.length = 0;
+    await json('PATCH', `/api/organizations/${organizationId}/settings/__common__`, { values: { computer: { maxPriceMicrosPerHour: 20_000 } } });
+    expect((await store.effectiveTaskConfig(p.id, held)).maxPriceMicrosPerHour).toBe(20_000);
+    expect(retried()).toEqual([]);
+    await json('PATCH', `/api/organizations/${organizationId}/settings/__common__`, { values: { computer: {} } });
+    expect(retried()).toEqual([held, stopped].sort());
+    const admin = (await tokens.mintPrincipal('user:admin', ['*'], undefined, 60_000, organizationId)).token;
+    await api.setExecutionPolicy(admin, { organizationId, policy: { maxPriceMicrosPerHour: 20_000 } });
+    signals.length = 0;
+    await api.setExecutionPolicy(admin, { organizationId, policy: { maxPriceMicrosPerHour: null as unknown as undefined } });
+    expect(retried()).toEqual([held, stopped].sort());
   });
 
   it('raises a waiting task\'s ceiling and tries again at once; a resize keeps it as set', async () => {

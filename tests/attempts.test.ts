@@ -309,10 +309,10 @@ describe('multiple task attempts', () => {
     await world.destroy();
   });
   // pramana #231 (2026-12-13): attempt 3, made from attempt 1 and run at Any,
-  // waited for Hetzner under attempt 1's $0.357/h, a price nobody chose (the
-  // re-quote of a disk resize before #1302). A new attempt keeps a max price
-  // someone is recorded as setting, with who; never one nobody is.
-  it('carries a max price someone set into a new attempt, never one nobody is recorded as setting', async () => {
+  // waited for Hetzner under attempt 1's $0.357/h, a price nobody chose. A max
+  // price limits only the task someone set it on (owner, 2026-12-18): a new
+  // attempt keeps the computer's size and never the price, whoever set it.
+  it('never carries a max price into a new attempt, whoever set it', async () => {
     const store = (await Store.create(':memory:'));
     (await store.claimPersonalOrganization('test'));
     const project = (await store.createProject('Acme'));
@@ -332,8 +332,8 @@ describe('multiple task attempts', () => {
 
     const setter = { by: 'user:test', label: 'Ann', at: 1 };
     const chosen = await create({ computer: { diskGb: 250, maxPriceMicrosPerHour: 547_000 }, _maxPriceBy: setter });
-    const kept = await api.addAttempt(token, chosen.id);
-    expect(kept.params.computer).toEqual({ diskGb: 250, maxPriceMicrosPerHour: 547_000 });
-    expect(kept.params._maxPriceBy).toEqual(setter);
+    const copy = await api.addAttempt(token, chosen.id);
+    expect(copy.params.computer).toEqual({ diskGb: 250 });
+    expect(copy.params._maxPriceBy).toBeUndefined();
   });
 });

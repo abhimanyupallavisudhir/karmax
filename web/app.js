@@ -599,6 +599,11 @@ function isSeries(params) {
   return !!params?.repeatable && !params?.draft;
 }
 
+// The task's own max price (its Computer's), not a Task default's.
+function taskOwnMaxPrice(taskId) {
+  const price = taskRecord(taskId)?.params?.computer?.maxPriceMicrosPerHour;
+  return typeof price === 'number' ? price : null;
+}
 function taskRecord(id) {
   return (S.attemptGroup?.attempts || []).find((t) => t.id === id)
     || (S.tasks || []).find((t) => t.id === id)
@@ -1547,6 +1552,7 @@ function installInfoDotTips() {
 // "Run on <provider> at $X/h": raise a waiting task's price ceiling to what
 // the computer with room costs, and try again now. Delegated: the wait notice re-renders.
 function computerPriceToast(saved, price) {
+  if (price == null) return saved?.retried ? 'No max price: trying now' : saved?.retryAvailable ? 'Max price removed. Press Retry to run it' : 'Max price removed';
   if (saved?.retried) return `Up to ${price}: trying now`;
   if (saved?.retryAvailable) return `Up to ${price} saved. Press Retry to run it`;
   return `Up to ${price} saved`;
@@ -1557,10 +1563,11 @@ function installComputerPriceFix() {
     if (!button) return;
     ev.preventDefault();
     button.disabled = true;
-    const price = hourlyPrice(Number(button.dataset.computerPrice));
+    const none = button.dataset.computerPrice === 'none';
+    const price = none ? null : hourlyPrice(Number(button.dataset.computerPrice));
     try {
       const saved = await api(`/api/tasks/${encodeURIComponent(button.dataset.task)}/computer-price`, { method: 'POST',
-        body: JSON.stringify({ maxPriceMicrosPerHour: Number(button.dataset.computerPrice) }) });
+        body: JSON.stringify({ maxPriceMicrosPerHour: none ? null : Number(button.dataset.computerPrice) }) });
       // Say what happened: trying now, or saved and Retry is the next step (pramana #230).
       toast(computerPriceToast(saved, price));
       if (saved?.retried) {
@@ -6323,6 +6330,10 @@ function setupFixes(text, projectId, taskId) {
   const dearer = /\brun on (.+?) at \$(\d+(?:\.\d+)?)\/h\b/i.exec(raw);
   // Or the cheapest one that fits, which then waits for its room: "allow $0.35/h to wait for Hetzner (tavya's)".
   const cheaper = /\ballow \$(\d+(?:\.\d+)?)\/h to wait for (.+?)\.?$/i.exec(raw);
+  // The task's own max price holds it back: removing it lets Any pick any computer now
+  // (a Task default stays, so then it is not offered).
+  const remove = taskId && /\bup to \$\d/.test(raw) && taskOwnMaxPrice(taskId) != null
+    ? [{ label: 'Remove max price', title: 'No limit on what an hour of its computer may cost; try now', action: { computerPrice: null, taskId } }] : [];
   if ((dearer || cheaper) && taskId) {
     const bare = (name) => name.replace(/ \([^)]*\)$/, '');
     return [
@@ -6330,8 +6341,10 @@ function setupFixes(text, projectId, taskId) {
         action: { computerPrice: Math.round(Number(dearer[2]) * 1e6), taskId } }] : []),
       ...(cheaper ? [{ label: `Allow $${cheaper[1]}/h`, title: `Let it cost up to $${cheaper[1]} an hour of credits: it waits for ${bare(cheaper[2])} to have room`,
         action: { computerPrice: Math.round(Number(cheaper[1]) * 1e6), taskId } }] : []),
+      ...remove,
     ];
   }
+  if (remove.length) return remove;
   // Never bought a plan, or spent this month's credits: more on the plan, or one's own account
   // (a generation refused for its price: only more credits). The message names the
   // organization's own Plan & billing, which is where to add them.
@@ -6392,6 +6405,14 @@ function setupFixes(text, projectId, taskId) {
  * person where to change something takes them there. */
 const INSTALLATION_PLACES = { 'Sign-in apps': 'sign-in-apps', 'Host capacity': 'capacity', 'Managed compute': 'compute', 'Phone apps': 'phone-apps', Composio: 'composio', Email: 'email', GitHub: 'github', 'Service limits': 'limits', 'Error reports': 'errors', 'Early access': 'early-access' };
 function namedPlaces(text, projectId, taskId) {
+  // A provider's own page, only where the message names the step it is for:
+  // a button saying "Open hetzner.com" told nobody what to do there (pramana#231).
+  const url = String.raw`(https:\/\/[^\s)"'<>]+[^\s)"'<>.,;:])`;
+  const providerSteps = [
+    [new RegExp(String.raw`[Aa]dd a payment method at ${url}`), 'Add a payment method'],
+    [new RegExp(String.raw`[Uu]pgrade \w+ at ${url}`), 'Upgrade plan'],
+    [new RegExp(String.raw`ask Hetzner to raise the limit \(Hetzner Console \u2192 Limits: ${url}\)`), 'Ask Hetzner to raise it'],
+  ];
   const settings = globalRoute('organization');
   const project = projectId ? projectRoute(projectId, 'settings') : '';
   const places = [
@@ -6417,14 +6438,9 @@ function namedPlaces(text, projectId, taskId) {
   const found = [];
   for (const [pattern, label, href] of places)
     if (href && pattern.test(text) && !found.some((place) => place.href === href || place.href.split('#')[0] === href)) found.push({ label, href });
-  // A provider's own page the message gives (its billing, its limits), in a new tab.
-  for (const address of String(text).match(/https:\/\/[^\s)"'<>]+[^\s)"'<>.,;:]/g) || []) {
-    let url;
-    try { url = new URL(address); } catch { continue; }
-    // Not tavya's own places (linked above by name), nor a provider's documentation.
-    if (url.origin === location.origin || /^#(?:settings|project|installation)-/.test(url.hash) || url.hostname.startsWith('docs.')
-      || found.some((place) => place.href === url.href)) continue;
-    found.push({ label: `Open ${url.hostname.replace(/^(?:www|app|console|dashboard)\./, '')}`, href: url.href, external: true });
+  for (const [pattern, label] of providerSteps) {
+    const step = pattern.exec(text);
+    if (step && !found.some((place) => place.href === step[1])) found.push({ label, href: step[1], external: true });
   }
   return found.slice(0, 2);
 }
@@ -6435,6 +6451,8 @@ function setupFixHtml(text, projectId, taskId) {
 function fixesHtml(fixes, ghost = false) {
   return fixes.map((fix, index) => fix.action?.computerPrice != null
     ? ` <button type="button" class="btn sm setup-fix${index || ghost ? ' ghost' : ''}" data-computer-price="${esc(fix.action.computerPrice)}" data-task="${esc(fix.action.taskId)}"${fix.title ? ` title="${esc(fix.title)}"` : ''}>${esc(fix.label)}</button>`
+    : fix.action && 'computerPrice' in fix.action
+    ? ` <button type="button" class="btn sm setup-fix${index || ghost ? ' ghost' : ''}" data-computer-price="none" data-task="${esc(fix.action.taskId)}"${fix.title ? ` title="${esc(fix.title)}"` : ''}>${esc(fix.label)}</button>`
     : ` <a class="btn sm setup-fix${index || ghost ? ' ghost' : ''}" ${fix.external
     ? 'target="_blank" rel="noopener"' : 'data-spa'} href="${esc(fix.href)}"${fix.title ? ` title="${esc(fix.title)}"` : ''}>${esc(fix.label)}</a>`).join('');
 }
@@ -10950,8 +10968,61 @@ function statusHtml(label, tone, options) {
   const t = glyphs[tone] ? tone : 'working';
   return `<span class="status ${t}${className ? ` ${className}` : ''}"${title ? ` title="${esc(title)}"` : ''}><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">${glyphs[t]}</svg><span class="status-label">${esc(label)}</span></span>`;
 }
-// What a wait for a machine leaves out of its one line: what is full, where,
-// and its place. Shown on hover, never as a second line.
+// Why it waits for a machine, in a few words: which limit, which computers
+// refused. The whole message is the line's tooltip (waitTitle).
+function machineWhy(detail) {
+  const text = String(detail || '').replace(/\s+/g, ' ').trim().replace(/^Waiting for a machine:?\s*/i, '');
+  if (!text) return '';
+  const short = (said) => (said.length > 64 ? `${said.slice(0, 63).trimEnd()}…` : said);
+  // Which of a provider's limits it met, from what it said: two facts kept
+  // apart from a max price, which limits only the others (owner, 2026-12-18).
+  const limitOf = (said) => (/\bCPUs?\b|\bcores?\b/.test(said) ? 'at its CPU limit'
+    : /\bpublic IP/.test(said) ? 'at its IP limit'
+    : /\bdisks?\b|\bvolumes?\b/.test(said) ? 'at its disk limit'
+    : /\bmachines?\b|\bservers?\b|\binstances?\b|\bsandbox/.test(said) ? 'at its machine limit' : 'full');
+  // A refused wake that moves at once says where to (core.ts movingTo).
+  const moving = /\bMoving to ([^.]+)\.\s*$/.exec(text)?.[1];
+  const then = moving ? ` · moving to ${moving}` : '';
+  // The router's: every computer within its max price is full, each named "Name (whose): why";
+  // with a max price, dearer ones would have room.
+  const every = /^Every computer this task can use(?: at up to (\$[\d.]+\/h))? is full \((.*)\)\./.exec(text);
+  if (every) {
+    const name = String.raw`[A-Z][\w.]*(?: [A-Z][\w.]*)*(?: \([^)]*\))?: `;
+    const full = new Map();
+    for (const [, who, said] of `; ${every[2]}`.matchAll(new RegExp(String.raw`; ([A-Z][\w.]*(?: [A-Z][\w.]*)*)(?: \([^)]*\))?: (.*?)(?=; ${name}|$)`, 'g')))
+      if (!full.has(who)) full.set(who, limitOf(said));
+    // One provider: which of its limits; several: their names (the tooltip has each one's why).
+    const which = full.size === 1 ? [...full].map(([who, limit]) => `${who} ${limit}`)[0] : full.size ? `${[...full.keys()].join(', ')} full` : 'all full';
+    return short(`${which}${every[1] ? `; others above max ${every[1]}` : ''}${then}`);
+  }
+  const none = /^No computer this task can use costs up to (\$[\d.]+\/h)/.exec(text);
+  if (none) return `all above max ${none[1]}`;
+  const first = text.split(/(?<=[.!?]) /)[0].replace(/\.$/, '');
+  // An account's budget (account-room.ts): whose, and what of it is in use.
+  const account = /(?:'s|organization's) ([\w.]+(?: Cloud)?) (?:computers|account)\b/.exec(first)?.[1];
+  const own = /own limit, which counts machines/.test(first) ? ' (its own limit)' : '';
+  const using = /using (\d+) of (?:their|its) (\d+) CPUs/.exec(first);
+  if (account && using) return short(`${account}: ${using[1]} of ${using[2]} CPUs in use${own}`);
+  const all = /^All (\d+) of /.exec(first) ?? /runs as many machines as it allows \((\d+)/.exec(first);
+  if (account && all) return short(`${account}: all ${all[1]} machines in use${own}`);
+  const disks = /disks take (\d+) of (?:their|its) (\d+) GB/.exec(first);
+  if (account && disks) return short(`${account}: ${disks[1]} of ${disks[2]} GB disk taken${own}`);
+  const ahead = /^(A task is|\d+ tasks are) waiting ahead/.exec(first);
+  if (account && ahead) return `${ahead[1] === 'A task is' ? '1 task' : ahead[1].replace(/ are$/, '')} ahead for ${account}`;
+  if (account && /uses its share of/.test(first)) return `${account}: its share in use while others wait`;
+  // The organization's or a runner pool's own limit (machine-wait.ts).
+  const org = /^All (\d+) computers this organization may run at once are in use/.exec(first);
+  if (org) return `all ${org[1]} computers in use`;
+  const pool = /^All (\d+) machines of (.+) are in use$/.exec(first);
+  if (pool) return short(`${pool[2]}: all ${pool[1]} in use`);
+  const poolFull = /^(.+) has no CPU or memory free for this machine$/.exec(first);
+  if (poolFull) return short(`${poolFull[1]}: no CPU or memory free`);
+  if (/^Waiting for room in its runner pool$/.test(first)) return 'runner pool full';
+  // A provider's own refusal: "Hetzner refused a …: <why>".
+  const refused = /^([\w.]+(?: Cloud)?) refused [^:]+: (.+)$/.exec(first);
+  if (refused) return short(`${refused[1]} ${limitOf(refused[2])}${then}`);
+  return short(first.replace(/; (?:waiting|\S+ waits)\b.*$/i, ''));
+}
 function waitTitle(v) {
   const w = v?.waitingFor;
   return v?.status === 'waiting' && w?.kind === 'retry' && w.summary === 'Waiting for a machine' && typeof w.detail === 'string' ? w.detail.trim() : '';
@@ -21223,8 +21294,10 @@ function waitingText(w) {
   }
   // A full provider limit: what it waits for, and when it tries again; a
   // queued machine, its place in the queue (what is full is its tooltip, waitTitle).
-  if (w?.kind === 'retry' && typeof w.summary === 'string' && w.summary.trim())
-    return `${w.summary.trim().slice(0, 48)}${w.ahead > 0 ? ` · ${w.ahead} ahead` : ''}${Number.isFinite(w.until) ? `, trying at ${waitDeadline(w.until)}` : ''}`;
+  if (w?.kind === 'retry' && typeof w.summary === 'string' && w.summary.trim()) {
+    const why = w.summary === 'Waiting for a machine' ? machineWhy(w.detail) : '';
+    return `${w.summary.trim().slice(0, 48)}${why ? ` · ${why}` : ''}${w.ahead > 0 ? ` · ${w.ahead} ahead` : ''}${Number.isFinite(w.until) ? `, trying at ${waitDeadline(w.until)}` : ''}`;
+  }
   if (w?.kind === 'retry') return Number.isFinite(w.until) ? `Retrying at ${waitDeadline(w.until)}` : 'Retrying';
   if (w?.kind === 'account') {
     const who = w.provider ? ACCOUNT_PROVIDER_LABELS[w.provider] || w.provider : '';
@@ -21280,7 +21353,9 @@ function conversationWaitNotice(v) {
   if (w?.kind === 'agentSlot' && w.summary === 'Restoring its computer' && liveSetup(v)) return '';
   // A wait for a machine is one line; what is full and where is its tooltip.
   const machine = waitTitle(v);
-  if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${setupFixHtml(machine, v.projectId, v.taskId)}</div>`;
+  // Only fixes one click makes, that end the wait (a price), never a place to go.
+  if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${
+    fixesHtml(setupFixes(machine, v.projectId, v.taskId).filter((fix) => fix.action))}</div>`;
   if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) {
     const said = esc(waitingText(w));
     const name = w.repairTask?.num != null ? `#${w.repairTask.num}` : '';
@@ -35887,7 +35962,7 @@ function stripeIssueHtml(scope) {
 // Spend, card and payment states, said in words.
 const PAYMENT_STATUS_LABELS = { pending_approval: 'Awaiting approval', needs_funding: 'Needs funds', authorized: 'Authorized',
   consumed: 'Spent', granted: 'Approved', denied: 'Denied', canceled: 'Canceled', cancelled: 'Canceled', inactive: 'Inactive',
-  active: 'Active', succeeded: 'Paid', failed: 'Failed', pending: 'Pending', expired: 'Expired', refunded: 'Refunded' };
+  active: 'Active', succeeded: 'Paid', failed: 'Failed', pending: 'Pending', expired: 'Expired', refunded: 'Refunded', reversed: 'Not charged' };
 const PAYMENT_PROVIDER_LABELS = { stripe: 'Stripe Issuing', 'vault-card': 'Saved card', mock: 'Test funds' };
 // A card's Raise limit and Revoke, shown only where the server says its route lets the reader (fail-closed).
 // Raising a limit only mirrors one set with the bank, so only a saved card has it.
@@ -36644,8 +36719,17 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
       box.querySelector('.pay-requests').innerHTML = pending.length ? pending.map(spendRequestRow).join('')
         : '<div class="setting-muted">No pending requests</div>';
       box.querySelector('.pay-transactions').innerHTML = transactions.length ? `<details class="settings-disclosure compact"><summary><b>Payment activity</b><span>${transactions.length}</span></summary>${transactions.slice(0, 50).map((t) =>
-        `<div class="queue-item"><div style="flex:1"><b>${esc(money(t.amount, t.currency))}</b> ${t.merchant ? `at ${esc(t.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(t.status))}</span><div class="task-sub">${esc(PAYMENT_PROVIDER_LABELS[t.provider] || t.provider)} · ${new Date(t.createdAt).toLocaleString()}</div></div></div>`).join('')}</details>`
+        `<div class="queue-item"><div style="flex:1"><b>${esc(money(t.amount, t.currency))}</b> ${t.merchant ? `at ${esc(t.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(t.status))}</span><div class="task-sub">${esc(PAYMENT_PROVIDER_LABELS[t.provider] || t.provider)} · ${new Date(t.createdAt).toLocaleString()}</div></div>${t.mayRelease ? `<button class="btn sm" type="button" data-payrelease="${esc(t.spendRequestId)}" title="The merchant never took it (declined, 3-D Secure failed): stop counting it as spent">Not charged</button>` : ''}</div>`).join('')}</details>`
         : '<div class="setting-muted">No payments yet</div>';
+      box.querySelectorAll('[data-payrelease]').forEach((b) => b.addEventListener('click', async () => {
+        const reason = await promptText('Why was it not charged?', '3-D Secure failed');
+        if (!reason?.trim()) return;
+        try {
+          await api(`/api/payments/requests/${encodeURIComponent(b.dataset.payrelease)}/release?organizationId=${encodeURIComponent(organizationId)}`, { method: 'POST', body: JSON.stringify({ reason }) });
+          toast('Released');
+          renderLedger();
+        } catch (e) { toast(e.message, true); }
+      }));
       box.querySelectorAll('[data-payapprove],[data-paydeny]').forEach((b) => b.addEventListener('click', async () => {
         const id = b.dataset.payapprove || b.dataset.paydeny;
         const op = b.dataset.payapprove ? 'approve' : 'deny';
@@ -47006,7 +47090,7 @@ function taskPaymentsHtml(id, liveKey) {
       <select class="payment-currency" aria-label="Budget currency" title="Only payments in this currency count toward the budget; others ask for approval." hidden disabled><option value="usd">USD</option></select>
       <input id="${id}-budget" class="payment-budget" type="number" min="0" step="0.01" placeholder="Unlimited" disabled>
       ${live ? '<span class="payment-spent" role="status" title="Includes payments reserved for checkout">Loading spent…</span>' : ''}</div>
-    ${live ? '<button class="btn sm payment-save" type="button" disabled>Save payments</button>' : ''}
+    ${live ? '<div class="payment-excluded" role="status" hidden></div><button class="btn sm payment-save" type="button" disabled>Save payments</button>' : ''}
     <span class="payment-error" role="status"></span>
   </div>`;
 }
@@ -47062,13 +47146,35 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
       box.refreshSpent = () => api(`/api/tasks/${encodeURIComponent(taskId)}/payments`)
         .then(({ spent, currency }) => { box.querySelector('.payment-spent').textContent = `${money(spent, currency)} spent`; }).catch(() => {});
     }
+    // Chosen cards that still cannot pay: a task this one spends under limits its cards (or its authority does).
+    let excluded = live?.excluded || [];
+    const excludedBox = box.querySelector('.payment-excluded');
+    function paintExcluded() {
+      if (!excludedBox) return;
+      const shown = excluded.filter(e => selected.has(e.cardId));
+      excludedBox.hidden = !shown.length;
+      excludedBox.innerHTML = shown.map(e => `<div class="payment-excluded-row" title="${esc(e.reason)}">⚠ <b>${esc(e.label)}</b> can’t pay${e.by ? `: <a href="${esc(taskUrl(e.by.id, { num: e.by.num, projectId: e.by.projectId }))}">#${esc(String(e.by.num ?? e.by.id))}</a> limits cards` : ''}${e.kind === 'ancestor-cards' ? ` <button class="btn xs" type="button" data-allow-in="${esc(e.by.id)}" data-allow-card="${esc(e.cardId)}">Allow there</button>` : ''}</div>`).join('');
+      excludedBox.querySelectorAll('[data-allow-in]').forEach(button => button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const target = `/api/tasks/${encodeURIComponent(button.dataset.allowIn)}/payments`;
+          const above = await api(target);
+          await api(target, { method: 'PUT', body: JSON.stringify({ cardIds: [...new Set([...(above.cardIds || []), button.dataset.allowCard])], budget: above.budget, currency: above.currency }) });
+          excluded = (await api(`/api/tasks/${encodeURIComponent(taskId)}/payments`)).excluded || [];
+          paint();
+          toast('Card allowed');
+        } catch (e) { button.disabled = false; toast(e.message, true); }
+      });
+    }
     function expand(open) { menu.hidden = !open; input.setAttribute('aria-expanded', String(open)); active = -1; input.removeAttribute('aria-activedescendant'); }
     function paint() {
       box.dataset.policy = JSON.stringify({ cardIds: [...selected] });
       box.querySelector('.mcp-chips').innerHTML = [...selected].map(id => {
         const name = cards.find(c => c.id === id)?.label || 'Unavailable card';
-        return `<span class="mcp-chip"><span>${esc(name)}</span><button type="button" data-remove="${esc(id)}" aria-label="Remove ${esc(name)}">×</button></span>`;
+        const out = excluded.find(e => e.cardId === id);
+        return `<span class="mcp-chip${out ? ' excluded' : ''}"${out ? ` title="${esc(out.reason)}"` : ''}><span>${out ? '⚠ ' : ''}${esc(name)}</span><button type="button" data-remove="${esc(id)}" aria-label="Remove ${esc(name)}">×</button></span>`;
       }).join('');
+      paintExcluded();
       box.querySelectorAll('[data-remove]').forEach(button => button.onclick = () => { selected.delete(button.dataset.remove); change(); input.focus(); });
       const filtered = cards.filter(c => c.label.toLowerCase().includes(input.value.toLowerCase()));
       options.innerHTML = filtered.map((c, i) => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${i}" aria-selected="${selected.has(c.id)}" data-card="${esc(c.id)}"><span>${esc(c.label)}${c.last4 ? `<small>•••• ${esc(c.last4)}</small>` : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button></div>`).join('') || '<span class="payment-empty">No matching cards</span>';
@@ -47122,6 +47228,8 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
           const result = await api(`/api/tasks/${encodeURIComponent(taskId)}/payments`, { method: 'PUT', body: JSON.stringify(policy) });
           delete S.paymentEdits?.[taskId];
           box.querySelector('.payment-spent').textContent = `${money(result.spent, result.currency)} spent`;
+          excluded = result.excluded || [];
+          paint();
           // The box already shows what was saved; don't repaint it for that.
           const rec = taskRecord(taskId);
           if (rec) rec.params = { ...rec.params, paymentPolicy: policy };
