@@ -20,6 +20,7 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { TaskNeedsWatch, coarseNeeds, openRequests } from '../src/platform/task-needs.js';
 import { taskRequests } from '../src/platform/task-asks.js';
 import { openTaskRequests } from '../src/platform/settled-requests.js';
+import { fillReportKey } from '../src/domain/fill-reports.js';
 import type { Store } from '../src/store/db.js';
 import type { TodoRow } from '../src/domain/todos.js';
 
@@ -478,6 +479,22 @@ describe.each(storeBackends)('task needs of every request kind ($name)', ({ open
     // Approved from it (the payments route records spend.approval-resolved, whoever owns the card).
     await f.store.updatePaymentSpendRequest(spend.id, { status: 'settled', resolvedBy: 'user:owner' } as never);
     await f.event(f.task.id, 'spend.approval-resolved', { requestId: spend.id, action: 'approve' });
+    await expectClosed(f, expectation);
+
+    // Reported never charged (wiki features/payments § Payments that didn't go through): the settled payment asks
+    // again. Its approval's earlier "Not now" does not put the new question off; a new Not now does, and leaves
+    // Not charged on its folded item; Charged closes it.
+    await f.store.kvSet(fillReportKey(spend.id), JSON.stringify({ reason: '3-D Secure failed', at: Date.now(), by: `task:${f.task.id}` }));
+    await f.event(f.task.id, 'spend.fill-reported', { requestId: spend.id, reason: '3-D Secure failed' });
+    await api.announceFillReport({ id: spend.id, taskId: f.task.id, organizationId: f.organization.id, amount: 500, currency: 'usd', merchant: 'shop.example' },
+      { id: 'card_team', scope: 'organization', scopeId: f.organization.id, label: 'Team' }, '3-D Secure failed');
+    await expectOpen(f, expectation);
+    await api.dismissTodo(owner, f.task.id, `spend:${spend.id}`);
+    await expectClosed(f, expectation, true);
+    const reported = (await api.listTodos(owner, f.task.id)).items.find((candidate) => candidate.id === `spend:${spend.id}`);
+    expect(reported?.actions?.map((action) => action.label)).toEqual(expect.arrayContaining(['Not charged', 'Charged']));
+    await f.store.kvDelete(fillReportKey(spend.id));
+    await f.event(f.task.id, 'spend.approval-resolved', { requestId: spend.id, status: 'kept' });
     await expectClosed(f, expectation);
 
     const denied = await ask(700);

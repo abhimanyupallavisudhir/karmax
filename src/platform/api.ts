@@ -8965,6 +8965,13 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const store = this.deps.store;
     const task = await store.getTask(request.taskId);
     if (!task) return [];
+    // A new question about the payment: a "Not now" on its approval earlier does not put this one off too.
+    const { kvUpdate } = await import('../scheduling/state.js');
+    await kvUpdate<AskDismissalState>(store, askDismissalsKey(task.id), (previous) => {
+      const state = readAskDismissals(previous);
+      delete state.items[`spend:${request.id}`];
+      return state;
+    });
     const audience = card.scope === 'user' && card.scopeId ? [`user:${card.scopeId}`]
       : (await this.authz.holders(request.organizationId, [{ capabilities: ['payment:write'], projectId: card.scope === 'project' ? card.scopeId : task.projectId }]))
         .filter((principal) => principal.startsWith('user:'));
