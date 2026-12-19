@@ -252,7 +252,7 @@ it('shoots the store screenshots', async () => {
   let page = await taskPage('Order a box of A4');
   await save(page, '2-allow-site');
   // Allowed in one click from the Status card: the ask's one place on the task page.
-  await page.locator(`#task-status .todo-item[data-todo-id="elicitation:${siteCard.id}"] [data-todo-action]`, { hasText: 'Allow site' }).click();
+  await page.locator(`#task-status .todo-item[data-todo-id="elicitation:${siteCard.id}"] [data-todo-action]`, { hasText: 'Allow once' }).click();
   await expect.poll(async () => (await api('GET', `/api/tasks/${task.id}/elicitations`)).find((c: any) => c.id === siteCard.id)?.status, { timeout: 10_000 }).toBe('accepted');
   await page.close();
   await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(0);

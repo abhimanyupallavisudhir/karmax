@@ -22524,8 +22524,19 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
 // question or a failure opens in the Status tab instead.
 function statusCardActionsHtml(item) {
   if (S.publicView || !askDecidable(item) || item.form || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
-  return `<span class="todo-ask-actions">${item.actions.map((action, index) =>
-    askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}</span>`;
+  return `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${item.actions.map((action, index) =>
+    askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}${statusAskAlways(item)}</span>`;
+}
+// A browser ask decide() raised is the one ask card wherever it is answered: its
+// Always ▾ (the person's shortcuts) beside Allow once · Deny, and the link to
+// choose an Authorizer when there was none (wiki features/autonomy § Cards).
+function statusAskCardAttrs(item) {
+  if (!item.shortcuts?.length && !item.noAuthorizer) return '';
+  const body = item.shortcuts?.[0]?.route?.body || {};
+  return ` data-ask-card="${esc(body.card || item.requestId || '')}" data-ask-task="${esc(body.task || S.view?.taskId || '')}"`;
+}
+function statusAskAlways(item) {
+  return askAlwaysHtml(item.shortcuts) + (item.noAuthorizer ? `<span class="ask-note">${askNoAuthorizerHtml()}</span>` : '');
 }
 
 // A section's fold key, per task: which "N seen" lists and the Archive are open.
@@ -23209,6 +23220,8 @@ function wireTodos() {
     plus.addEventListener('click', () => openStatusTab(view(), null, { add: true }));
   }
   wireStatusReplyField(card);
+  // Always ▾ on a browser ask: its own listeners (the menu's buttons are wired once each).
+  wireAskShortcuts(card, () => refreshTask('todos'));
   if (!card || card.todoWired) return;
   card.todoWired = true;
   card.addEventListener('change', (event) => {
@@ -23405,6 +23418,7 @@ function statusTabItemHtml(v, item, state) {
         ? `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" disabled title="${esc(action.tip || '')}">${esc(action.label)}</button>${action.tip ? policyTip(action.tip) : ''}`
         : askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
+    const askAct = act && item.actions?.length && statusAskCardAttrs(item) ? `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${act}${statusAskAlways(item)}</span>` : act;
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     // The question (or failure) the task waits on now can be passed to someone who can answer it (it was the Input requested card's).
     const escalate = statusEscalatable(v, item) && !readOnly
@@ -23424,7 +23438,7 @@ function statusTabItemHtml(v, item, state) {
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? statusItemBodyHtml(v, item) : ''}${statusAttachmentsHtml(v, item)}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
-      <div class="todo-detail-foot">${picker}${act}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
+      <div class="todo-detail-foot">${picker}${askAct}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
   const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
@@ -23540,6 +23554,7 @@ function paintStatusTab() {
   next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
   while (list.children.length > next.length) list.lastElementChild.remove();
   carryReply();
+  wireAskShortcuts(list, () => refreshTask('todos'));
   // The foot is drawn again only when what it shows changed (its resource rows load on their own).
   const foot = host.querySelector('#status-foot');
   const footHtml = statusFootHtml(v);
@@ -37894,18 +37909,24 @@ const ASK_ALLOW_TIP = { site: 'This task may use this site until it ends.', shar
   action: 'Only this action, this once.', resume: 'This task’s agents work in your browser again.' };
 const ASK_SHORTCUT_TIP = { here: 'From now on agents do this here without asking. Undo right after, or change it in Profile → Autonomy.',
   kind: 'Changes this row of your Autonomy for every task.', preset: 'Switches your Autonomy preset for every task.' };
-/** model: { attrs, compact, title (html), why, note, noAuthorizer, buttons: [{label, primary, tip, attr}], shortcuts, waitingOn, chips } */
-function askCard(m) {
+/** Always ▾ and its menu: a person's shortcuts on an ask card (empty without any). */
+function askAlwaysHtml(shortcuts) {
   // A preset switch is confirmed in place (its first click shows what changes); Delegated without an Authorizer leads to choosing one.
   const item = (s) => s.needsAuthorizer
     ? `<a role="menuitem" class="ask-always-item" href="${esc(profileRoute())}#autonomy" data-spa title="${esc(conceptText('avatar'))}">${esc(s.label)}</a>`
     : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
       s.preview && s.kind !== 'preset' ? `<span class="ask-always-preview">${esc(s.preview)}</span>` : ''}</button>`;
-  const always = m.shortcuts?.length ? `<details class="ask-always"><summary class="btn sm" title="Allow this from now on">Always ▾</summary><div class="ask-always-menu" role="menu">${
-    m.shortcuts.map(item).join('')}</div></details>` : '';
+  return shortcuts?.length ? `<details class="ask-always"><summary class="btn sm" title="Allow this from now on">Always ▾</summary><div class="ask-always-menu" role="menu">${
+    shortcuts.map(item).join('')}</div></details>` : '';
+}
+/** A card no Authorizer decides because the person has none: the link to choose one. */
+function askNoAuthorizerHtml() { return `No Authorizer here · <a href="${esc(profileRoute())}#autonomy" data-spa>Choose one</a>`; }
+/** model: { attrs, compact, title (html), why, note, noAuthorizer, buttons: [{label, primary, tip, attr}], shortcuts, waitingOn, chips } */
+function askCard(m) {
+  const always = askAlwaysHtml(m.shortcuts);
   const buttons = (m.buttons || []).map((b) => `<button type="button" class="btn sm${b.primary ? ' primary' : ''}" ${b.attr}${b.tip ? ` title="${esc(b.tip)}"` : ''}>${esc(b.label)}</button>`).join('');
   const actions = buttons ? `${buttons}${always}` : `<span class="task-sub">Waiting on ${esc(m.waitingOn || 'its owner')}</span>`;
-  const note = m.note ? `<div class="ask-note">${m.noAuthorizer ? `No Authorizer here · <a href="${esc(profileRoute())}#autonomy" data-spa>Choose one</a>` : esc(m.note)}</div>` : '';
+  const note = m.note ? `<div class="ask-note">${m.noAuthorizer ? askNoAuthorizerHtml() : esc(m.note)}</div>` : '';
   const why = m.why ? `<div class="ask-why" title="The agent’s own words">“${esc(m.why)}”</div>` : '';
   if (m.compact) return `<div class="row-decision ask-card" ${m.attrs}><span class="row-ask-q">${m.title}${m.chips || ''}${why}${note}</span><span class="row-ask-actions">${actions}</span></div>`;
   return `<div class="approval-request elicitation browser-ask ask-card" ${m.attrs}>

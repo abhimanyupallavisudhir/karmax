@@ -174,7 +174,8 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     const organization = (await h.store.getOrganization(project.organizationId ?? 'org_personal'))!;
     const address = route ?? `/${organization.slug || slug(organization.name)}/${slug(project.name)}/tasks/${task.num}`;
     await page.goto(`${url}${address}`);
-    const target = route ? page.locator('[data-personal="browser"]') : page.locator('.browser-ask').first();
+    // The task page's ask is on its Status card (Needs you): the ask's one place there (#1592).
+    const target = route ? page.locator('[data-personal="browser"]') : page.locator('#task-status .todo-item:has([data-todo-action])').first();
     await target.waitFor();
     await target.scrollIntoViewIfNeeded();
     await page.waitForTimeout(300);
@@ -230,6 +231,20 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).toMatch(/Needs you: approval[\s\S]*high/);
   // Its card is on the row, the task page's own card (Allow once · Deny · Always ▾), and is answered there in one click.
   await consoleShot('card-site');
+  // On the task page too it is the one ask card: Allow once · Deny · Always ▾ on its Status item.
+  {
+    const page = await context.newPage();
+    const slug = (text: string) => text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+    const organization = (await h.store.getOrganization(project.organizationId ?? 'org_personal'))!;
+    await page.goto(`${url}/${organization.slug || slug(organization.name)}/${slug(project.name)}/tasks/${task.num}`);
+    const item = page.locator('#task-status .todo-item', { hasText: /shop\.example/ }).locator('[data-ask-card]');
+    await item.locator('summary').waitFor({ timeout: 15_000 });
+    expect(await item.locator(':scope > button').allInnerTexts()).toEqual(['Allow once', 'Deny']);
+    expect(await item.locator('summary').innerText()).toBe('Always ▾');
+    await item.locator('summary').click();
+    expect((await item.getByRole('menuitem').allInnerTexts()).map((text) => text.split('\n')[0])).toEqual(['Always allow shop.example', 'Read and browse: always allow', 'Delegated needs an Authorizer · Choose…']);
+    await page.close();
+  }
   await forYouCard(home, /shop\.example/).getByRole('button', { name: 'Allow once' }).waitFor({ timeout: 10_000 });
   expect(await forYouCard(home, /shop\.example/).locator(':scope .row-ask-actions > button').allInnerTexts()).toEqual(['Allow once', 'Deny']);
   expect(await forYouCard(home, /shop\.example/).locator('summary').innerText()).toBe('Always ▾');
