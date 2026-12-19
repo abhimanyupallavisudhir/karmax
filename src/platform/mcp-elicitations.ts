@@ -41,6 +41,8 @@ export const ELICITATION_WAIT_MS = 120_000;
 const ANSWER_KEPT_MS = 24 * 3600_000;
 /** An open card nobody answered in this long asks nobody any more. */
 const OPEN_FOR_MS = 7 * 24 * 3600_000;
+/** How long an MCP question stays open unanswered before it expires. */
+export const ELICITATION_OPEN_FOR_MS = OPEN_FOR_MS;
 /** At most this many open cards per task: a server (or a loop) cannot flood a person. */
 const OPEN_PER_TASK = 10;
 

@@ -763,6 +763,13 @@ async function main() {
     metricsNudge.unref();
   });
   startupJobs.push(async () => { void metricsTimer.run(); });
+  // What each task waits on from people, read again from its requests' records (wiki features/task-status § One label):
+  // a request an older build closed without an event (#1566's) leaves For me, and every list says what its page says.
+  startupJobs.push(async () => {
+    const repaired = await api.taskNeeds.repair();
+    for (const [organizationId, counts] of Object.entries(repaired))
+      console.log(`  • Task needs: ${counts.tasks} task(s) read again, ${counts.rowsDropped} closed request row(s) dropped from For me in ${organizationId}`);
+  });
   // Delegations that lapsed only by the old 30-day clock are re-made from their
   // tasks' recorded grants; the tasks that stopped on them in the last week
   // are retried (#1078/#1080, wiki incidents/lessons), older ones wait for

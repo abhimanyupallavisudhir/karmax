@@ -80,11 +80,12 @@ import { RelayHub } from './relay-hub.js';
 import { relayStoppedWhy, type RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
+import { coarseNeeds } from '../platform/task-needs.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference } from '../platform/task-ref.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store, TEST_ASK_MS } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -260,7 +261,6 @@ import { AuthorizationRequests } from '../platform/authorization-requests.js';
 import { AutomationTips, type TipPlace } from '../platform/automation-tips.js';
 import { isTipEvent, isTipKind, isTipLink, TIP_EVENTS, TIP_KINDS, type TipLink } from '../domain/automation-tips.js';
 import { agentOnlyRoute, organizationJudgeReaching, projectJudge } from '../platform/judge.js';
-import { RepositoryAccessRequests } from '../integrations/repository-access.js';
 import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
   resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
@@ -845,7 +845,7 @@ function capabilityForRequest(method: string, p: string, url?: URL): string | un
 
 type DownloadableProvider = 'claude' | 'codex';
 /** Pending decisions per task: those that still notify, and all of them. */
-type ApprovalCounts = Map<string, { notify: number; pending: number }>;
+type ApprovalCounts = Map<string, TaskNeeds>;
 /** Opens the calling task's page on one of `domains`, origin-verified. */
 type TaskPageOpener = (domains: string[]) => Promise<{ session: import('../autonomy/cdp.js').CdpSession; origin: string }>;
 
@@ -1310,6 +1310,7 @@ export class Gateway {
   private passkeys?: import('../autonomy/passkey.js').PasskeyManager;
   private pendingPolicyAcceptances = new Map<string, { versions: Record<string, string>; expiresAt: number }>();
   private stopLoginPoolSync?: () => void;
+  private stopTaskNeedsNotices?: () => void;
   private gitPassAutoSyncTimer?: AsyncInterval;
   /** Preserve every observed push while keeping one Git/GPG operation per
    *  organization in flight. A push arriving mid-sync queues one more refresh. */
@@ -1498,6 +1499,9 @@ export class Gateway {
     this.reviewActions = new ReviewActionRunner(deps.worlds, deps.store, deps.runners, deps.worldAccess, deps.resources,
       (taskId) => this.taskSecrets(taskId));
     this.fanout = (await DurableEventFanout.create(deps.store, deps.bus));
+    // A task's needs are written just after the event that changed them (src/platform/task-needs.ts):
+    // pages that read it on the event read it again, so the list and the header never keep the old one.
+    this.stopTaskNeedsNotices = deps.api?.taskNeeds?.onChange?.((taskId, scope) => this.changes.publish({ area: 'task', organizationId: scope.organizationId, projectId: scope.projectId, taskId }));
     // A task landing or a branch moving changes its project's files (change-notices.ts):
     // one listener for the whole gateway, whichever process recorded the event.
     this.fanout.on((event, projectId) => {
@@ -1954,37 +1958,17 @@ export class Gateway {
       .finally(() => { this.connectionSweep = undefined; });
   }
 
-  /** Read each organization request ledger once per response, not once per row.
-   * Task list projections must never hydrate every task's transcript again.
-   * `notify` leaves out decisions dismissed from the inbox; `pending` keeps them,
-   * because a dismissed decision still blocks its agent. */
+  /** What each task of an organization waits on from people: its task_needs rows (src/platform/task-needs.ts), read from the requests' records, once per response. */
   private async approvalCounts(organizationId: string): Promise<ApprovalCounts> {
-    const counts: ApprovalCounts = new Map();
-    const add = (taskId: string | undefined, dismissed = false) => {
-      if (!taskId) return;
-      const count = counts.get(taskId) ?? { notify: 0, pending: 0 };
-      count.pending += 1;
-      if (!dismissed) count.notify += 1;
-      counts.set(taskId, count);
-    };
-    for (const request of (await new VaultItems(this.deps.store, this.deps.broker, undefined, organizationId)
-      .requests({ status: 'pending' }))) add(request.taskId, !!request.dismissed);
-    for (const request of (await new PermissionRequests(this.deps.store, organizationId).requests({ status: 'pending' })))
-      add(request.taskId, !!request.dismissed);
-    for (const request of (await new AuthorizationRequests(this.deps.store, organizationId).requests({ status: 'pending' })))
-      if (request.target.kind === 'task') add(request.target.taskId, !!request.dismissed);
-    for (const connection of (await this.connections()?.all()) ?? [])
-      if (['requested', 'connecting'].includes(connection.status)) add(connection.taskId, !!connection.dismissed);
-    if (this.deps.githubApp) for (const request of (await new RepositoryAccessRequests({ store: this.deps.store, githubApp: this.deps.githubApp })
-      .requests(organizationId, { status: 'pending' }))) add(request.taskId, !!request.dismissed);
-    // MCP servers' open questions (wiki features/mcp-elicitation).
-    for (const { value } of (await this.deps.store.kvEntries(ELICITATION_PREFIX))) {
-      try {
-        const r = JSON.parse(value) as McpElicitation;
-        if (r.organizationId === organizationId && r.status === 'open') add(r.taskId, !!r.dismissed);
-      } catch { /* unreadable: skipped */ }
-    }
-    return counts;
+    await this.deps.api?.taskNeeds?.settled?.({ organizationId });
+    return this.deps.store.taskNeedsIn({ organizationId });
+  }
+
+  /** approvalCounts as a project's reader may read them: the kinds only for whoever may act on its tasks (task:edit). */
+  private async readerApprovalCounts(token: string, projectId: string, organizationId: string): Promise<ApprovalCounts> {
+    const counts = await this.approvalCounts(organizationId);
+    if (!counts.size || (await this.deps.api.mayActOnProjectTasks(token, projectId))) return counts;
+    return new Map([...counts].map(([taskId, needs]) => [taskId, coarseNeeds(needs)]));
   }
 
   /** A list row says what it waits for now — a machine, or why a model login is not given yet — as the task's page does (KarmaxApi.withLiveWait). */
@@ -1995,9 +1979,12 @@ export class Gateway {
   private async withApprovalRequests(view: TaskView | undefined, taskId: string,
     counts?: ApprovalCounts): Promise<TaskView | undefined> {
     if (!view) return view;
+    // One task's page: its own needs and its sub-tasks' and forks', by id.
     if (!counts) {
-      const organizationId = (await this.deps.store.taskAttribution(taskId))?.organizationId;
-      counts = organizationId ? (await this.approvalCounts(organizationId)) : new Map();
+      const ids = [taskId, ...[...(view.subTaskSummaries ?? []), ...(view.forkSummaries ?? []),
+        ...(view.forkSourceSummaries ?? [])].map((summary) => summary.id)];
+      await this.deps.api?.taskNeeds?.settled?.(ids);
+      counts = await this.deps.store.taskNeedsFor(ids);
     }
     // A task that is done or cancelled waits on nobody (settleTaskRequests):
     // whatever it asked for is no longer an approval anyone owes it.
@@ -2005,15 +1992,29 @@ export class Gateway {
     const count = asking(view.status) ? counts.get(taskId) : undefined;
     // Sub-task and fork lineage panels flag a task's approval exactly as its list row does.
     const flag = <T extends ChildTaskSummary>(summary: T): T => {
-      const approvalRequests = asking(summary.lastView?.status) ? counts.get(summary.id)?.notify : undefined;
-      return approvalRequests && summary.lastView ? { ...summary, lastView: { ...summary.lastView, approvalRequests } } : summary;
+      const needs = asking(summary.lastView?.status) ? counts.get(summary.id) : undefined;
+      return needs && summary.lastView ? { ...summary, lastView: { ...summary.lastView, needs, ...(needs.open ? { approvalRequests: needs.open } : {}) } } : summary;
     };
     const subTaskSummaries = view.subTaskSummaries?.map(flag);
     const forkSummaries = view.forkSummaries?.map(flag);
     const forkSourceSummaries = view.forkSourceSummaries?.map(flag);
     return { ...view, ...(subTaskSummaries ? { subTaskSummaries } : {}), ...(forkSummaries ? { forkSummaries } : {}),
       ...(forkSourceSummaries ? { forkSourceSummaries } : {}),
-      approvalRequests: count?.notify || undefined, pendingDecisions: count?.pending || undefined };
+      approvalRequests: count?.open || undefined, pendingDecisions: count?.open || undefined, needs: count };
+  }
+
+  /** A task view's needs (its own, its sub-tasks' and forks') as the reader may read them (KarmaxApi.needsForReader). */
+  private async needsForReader(token: string, view: TaskView): Promise<TaskView> {
+    if (!view.needs && !view.subTaskSummaries?.some((s) => s.lastView?.needs) && !view.forkSummaries?.some((s) => s.lastView?.needs)
+      && !view.forkSourceSummaries?.some((s) => s.lastView?.needs)) return view;
+    const own = await this.deps.api.needsForReader(token, view.taskId, view.needs);
+    if (own === view.needs) return view;
+    const coarse = <T extends ChildTaskSummary>(summary: T): T => summary.lastView?.needs
+      ? { ...summary, lastView: { ...summary.lastView, needs: coarseNeeds(summary.lastView.needs), approvalRequests: summary.lastView.needs.open ? 1 : undefined } } : summary;
+    return { ...view, needs: own, approvalRequests: own?.open || undefined, pendingDecisions: own?.open || undefined,
+      ...(view.subTaskSummaries ? { subTaskSummaries: view.subTaskSummaries.map(coarse) } : {}),
+      ...(view.forkSummaries ? { forkSummaries: view.forkSummaries.map(coarse) } : {}),
+      ...(view.forkSourceSummaries ? { forkSourceSummaries: view.forkSourceSummaries.map(coarse) } : {}) };
   }
 
   private async credentialRequestView(request: CredentialAccessRequest, organizationId: string, readerUserId?: string): Promise<CredentialAccessRequest> {
@@ -2536,6 +2537,8 @@ export class Gateway {
           if (this.connectionTimer) clearInterval(this.connectionTimer);
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
+          this.stopTaskNeedsNotices?.();
+          this.stopTaskNeedsNotices = undefined;
           await this.gitPassAutoSyncTimer?.stop();
           await this.timingPoll?.stop();
           this.gitPassAutoSyncTimer = undefined;
@@ -8268,7 +8271,7 @@ export class Gateway {
               includeArchived: url.searchParams.get('includeArchived') === '1', limit, offset,
             });
             const organizationId = (await store.getProject(projectId))?.organizationId;
-            const counts: ApprovalCounts = organizationId ? (await this.approvalCounts(organizationId)) : new Map();
+            const counts: ApprovalCounts = organizationId ? (await this.readerApprovalCounts(token, projectId, organizationId)) : new Map();
             const waits = await machineWaits(store).catch(() => new Map<string, MachineWait>());
             return this.json(res, 200, { ...result, tasks: (await __asyncCollections.map(result.tasks, async task => ({ ...task,
               lastView: (await this.withApprovalRequests(await this.liveWait(task.id, task.lastView, waits), task.id, counts)) }))) });
@@ -8299,7 +8302,7 @@ export class Gateway {
           // request into thousands of synchronous SQLite reads. Drawer-only fields
           // (including stageTransitions) are resolved by the single-task endpoint.
           const organizationId = (await store.getProject(projectId))?.organizationId;
-          const approvalCounts: ApprovalCounts = organizationId ? (await this.approvalCounts(organizationId)) : new Map();
+          const approvalCounts: ApprovalCounts = organizationId ? (await this.readerApprovalCounts(token, projectId, organizationId)) : new Map();
           const waits = await machineWaits(store).catch(() => new Map<string, MachineWait>());
           const listed = (await __asyncCollections.map(page, async (t) => ({
             ...t,
@@ -8764,7 +8767,7 @@ export class Gateway {
         if (!view) return this.json(res, 200, null);
         // Mirror the record's sequential number onto the view (the workflow only
         // knows the opaque id) so the drawer can show `#num` + a permalink.
-        const projected = (await this.withApprovalRequests(view, viewMatch[1]!))!;
+        const projected = await this.needsForReader(token, (await this.withApprovalRequests(view, viewMatch[1]!))!);
         const numbered = rec?.num != null ? { ...projected, num: rec.num } : projected;
         // `messages=N`: the console's task page reads the newest N messages, and
         // nothing of them when `known` names the revision it holds (wiki
@@ -8821,7 +8824,8 @@ export class Gateway {
           ...group,
           attempts: (await __asyncCollections.map(group.attempts, async (attempt) => ({
             ...attempt,
-            lastView: (await this.withApprovalRequests(attempt.lastView, attempt.id)),
+            // As the reader may read its needs: a viewer learns only that it needs someone.
+            lastView: attempt.lastView ? await this.needsForReader(token, (await this.withApprovalRequests(attempt.lastView, attempt.id))!) : attempt.lastView,
           }))),
         } : null);
       }
@@ -14659,8 +14663,10 @@ export class Gateway {
       resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
         : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);
     }
-    if (owner) (await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
-      payload: { requestId: request.id, status: result.status, by: principal, ownerUserId: owner } }));
+    // Every card's decision is recorded, an organization's or a project's too: its ask leaves For me with it
+    // (#1566 recorded none, and its row stayed "Needs you: approval" after the owner approved).
+    (await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
+      payload: { requestId: request.id, status: result.status, by: principal, ...(owner ? { ownerUserId: owner } : {}) } }));
     // Its buttons are settled now (withSpendResolutions): every open page re-reads.
     await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
     return { status: 200, body: { result, resumed } };
@@ -14869,6 +14875,12 @@ export class Gateway {
       const cardAsk = this.deps.paymentRegistry || this.deps.payments
         ? await new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!).cardAskOf(request.id) : undefined;
       const routed = await this.deps.api!.routeSpendByAuthorizer(request, card, { cardAsk: cardAsk?.why });
+      // A task without an Authorizer field: everyone who may approve it is asked, never no one.
+      if (!routed) {
+        const audience = await this.deps.api!.announceSpend(request, card, undefined, await this.deps.api!.spendDeciders(request, card), [],
+          cardAsk ? { cardAsk: cardAsk.why } : {});
+        return { status: 200, body: { routed: audience.length > 0, audience } };
+      }
       // "Approve all I hold" within an approval budget someone set (wiki features/approval-budgets):
       // approved at once as its person; refused, it is announced and waits for them. Never a card
       // ask: letting a task use a card it wasn't given is a decision, not a standing approval.

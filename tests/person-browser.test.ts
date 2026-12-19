@@ -534,6 +534,12 @@ describe('sites and actions', () => {
     expect(await f.run(own.id, 'click', { uid: '17' })).toMatchObject({ status: 'done' });
     expect(await rows()).toEqual(['new_page  done', 'take_snapshot  done', 'click  done', 'click Place order approved']);
   });
+  it('keeps rows written in the same millisecond in the order they were written', async () => {
+    const f = await fixture();
+    const actions = ['new_page', 'take_snapshot', 'click', 'fill', 'navigate_page', 'press_key', 'hover', 'wait_for'];
+    for (const action of actions) await f.service.append('ada', { ts: 1_000, taskId: 't', site: 'example.com', action, outcome: 'done' } as never);
+    expect((await f.service.log('ada')).reverse().map((e) => e.action)).toEqual(actions);
+  });
   it('on a site where the person chose so, their Authorizer decides actions — never sites or sharing', async () => {
     const f = await fixture({ authorizer: true });
     const own = await f.task('ada');

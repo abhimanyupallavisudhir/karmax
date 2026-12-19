@@ -82,13 +82,16 @@ it('bookmarks a message, steps through bookmarks (reading what is not loaded), a
     // it already was — the message box ends the thread since #1301.)
     await page.locator('#ck-thread').evaluate((el) => { el.scrollTop = el.scrollHeight; });
     await page.locator('#ck-thread').click({ position: { x: 5, y: 5 } });
-    await page.keyboard.press('Shift+B');
-    await expect.poll(() => count.innerText()).toMatch(/^2 \/ 3$|^3 \/ 3$/);
-    // Wherever it started, stepping back lands on a11 within two steps.
-    if ((await count.innerText()) === '3 / 3') await page.keyboard.press('Shift+B');
-    await expect.poll(() => count.innerText()).toBe('2 / 3');
-    expect(await inView('a245')).toBe(true);
-    await page.keyboard.press('Shift+B');
+    // Wherever it started (a249 and a245 may both be in view at the end), stepping back
+    // lands on a11 within three steps, through a245 when it was not in view yet.
+    let seen = '';
+    for (let press = 0; press < 3 && seen !== '1 / 3'; press++) {
+      const before = seen;
+      await page.keyboard.press('Shift+B');
+      await expect.poll(() => count.innerText()).not.toBe(before || '3');
+      seen = await count.innerText();
+      if (seen === '2 / 3') expect(await inView('a245')).toBe(true);
+    }
     await row('a11').waitFor();
     await expect.poll(() => count.innerText()).toBe('1 / 3');
     await expect.poll(() => inView('a11')).toBe(true);

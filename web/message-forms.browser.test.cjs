@@ -94,10 +94,17 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
         { id: 'a1', role: 'agent', author: 'do', text: 'Sign-in apps is still not live on tavya.io.', ts: T0 + 1000 },
         { id: 'n2', role: 'user', text: '(Resumed: your 8-minute pause is over.)', ts: T0 + 2000 },
       ];
-      // In the wait only (as #1060's escalation was): asked, live, saved where it says.
+      // In the wait only (as #1060's escalation was): asked, live, saved where it
+      // says — on its Status item, its one place (#1592: no "Input requested"
+      // card repeats it in the conversation), shown on opening the task.
+      const source = googleClientAsk.match(/```form\n([\s\S]*?)\n```/)[1];
+      const todos = { items: [{ id: 'form:wait:0', kind: 'question', owner: 'you', section: 'you', title: 'Google OAuth client for tavya', form: source,
+        body: googleClientAsk.replace(/```form\n[\s\S]*?\n```/, '').trim(), wait: true, done: false, mayDecide: true, createdAt: 0 }] };
       const { context, page, errors, sent } = await open(before(), 'light',
-        { view: { participants, waitingFor: { kind: 'human', audience: ['@creator'], detail: googleClientAsk } } });
-      const form = page.locator('#ck-thread form.ask-form.live');
+        { view: { participants, todos, waitingFor: { kind: 'human', audience: ['@creator'], detail: googleClientAsk } } });
+      assert.equal(await page.locator('#ck-thread form.ask-form').count(), 0, 'not repeated in the conversation');
+      await page.locator('#task-status [data-todo-open="form:wait:0"]').click();
+      const form = page.locator('#status-tab form.ask-form.live');
       assert.equal(await form.locator('.ask-title').innerText(), 'Google OAuth client for tavya');
       assert.match(await form.locator('.ask-note').innerText(), /Saved to Sign-in apps, not into the conversation/);
       assert.equal(await form.getByLabel('Client ID').getAttribute('placeholder'), '….apps.googleusercontent.com');
@@ -107,14 +114,15 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       await form.getByLabel('Client ID').fill('2442-x.apps.googleusercontent.com');
       await form.getByLabel('Client secret').fill('GOCSPX-secret');
       await form.locator('.ask-submit').click();
-      await page.waitForFunction(() => !document.querySelector('#ck-thread form.ask-form.live'));
+      for (let i = 0; i < 80 && sent.length < 2; i++) await page.waitForTimeout(100);
       // The server saves it from the form as the agent wrote it, checked against its own list.
       assert.deepEqual(sent.map((s) => [s.path, s.body]), [
         ['/api/message-forms/save', { form: googleClientAsk.match(/```form\n([\s\S]*?)\n```/)[1],
           values: { clientId: '2442-x.apps.googleusercontent.com', clientSecret: 'GOCSPX-secret' } }],
-        ['/api/tasks/t/messages', { text: '- Client ID: 2442-x.apps.googleusercontent.com\n- Client secret: saved\n\nSaved to Sign-in apps.', to: ['agent:do'] }],
+        // Answered on its Status item, the answer quotes the question it answers.
+        ['/api/tasks/t/messages', { text: '> Re: Question · form:wait:0\n\n- Client ID: 2442-x.apps.googleusercontent.com\n- Client secret: saved\n\nSaved to Sign-in apps.', to: ['agent:do'] }],
       ], 'saved first, then the answer to the agent');
-      assert.ok(!(await page.locator('#ck-thread').innerText()).includes('GOCSPX'), 'the secret is on no page');
+      assert.ok(!(await page.locator('#main').innerText()).includes('GOCSPX'), 'the secret is on no page');
       if (shots) await page.screenshot({ path: `${shots}/form-escalation-saved.png` });
       assert.deepEqual(errors, []);
       await context.close();
@@ -125,7 +133,7 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       const replaced = await open([...before(), asked], 'light', { view: { participants,
         waitingFor: { kind: 'human', audience: ['@creator'], detail: "Let #5's agent view and edit global settings? — To save the Google OAuth client." } } });
       assert.equal(await replaced.page.locator('#ck-thread .msg.agent:not(.input-request) form.ask-form.live').count(), 1, 'the question stays, still answerable');
-      assert.equal(await replaced.page.locator('#ck-thread .msg.input-request').count(), 1, 'beside the ask that replaced it');
+      assert.equal(await replaced.page.locator('#ck-thread .msg.input-request').count(), 0, 'the ask that replaced it is its Status item, not a second card');
       if (shots) { await replaced.page.locator('#ck-thread .msg.agent:not(.input-request) form.ask-form').scrollIntoViewIfNeeded(); await replaced.page.screenshot({ path: `${shots}/form-escalation-replaced.png` }); }
       assert.deepEqual(replaced.errors, []);
       await replaced.context.close();
@@ -143,7 +151,8 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
     // ── with Markdown rendering off, a form is still a form: it is a control, not formatting ──
     {
       const refusedPlain = 'Or:\n\n```form-refused\nForm not shown: save POST /api/organizations/o/members isn\'t an allowed settings route.\n{"fields":[{"name":"who"}]}\n```';
-      const { context, page, errors, sent } = await open([{ id: 'a1', role: 'agent', text: refusedPlain, ts: T0 }], 'light',
+      const { context, page, errors, sent } = await open([{ id: 'a1', role: 'agent', text: refusedPlain, ts: T0 },
+        { id: 'a2', role: 'agent', author: 'do', to: ['@creator'], text: googleClientAsk, ts: T0 + 1 }], 'light',
         { markdown: false, view: { waitingFor: { kind: 'human', audience: ['@creator'], detail: googleClientAsk } } });
       // A form the server refused says why, as with Markdown on.
       assert.equal(await page.locator('#ck-thread details.ask-form-problem summary').innerText(), "Form not shown: save POST /api/organizations/o/members isn't an allowed settings route.");
@@ -151,7 +160,7 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       await form.waitFor();
       assert.equal(await form.locator('.ask-title').innerText(), 'Google OAuth client for tavya');
       assert.match(await form.locator('.ask-note').innerText(), /Saved to Sign-in apps, not into the conversation/);
-      const text = await page.locator('#ck-thread .input-request').innerText();
+      const text = await page.locator('#ck-thread .msg.agent', { has: page.locator('form.ask-form.live') }).innerText();
       assert.ok(text.includes('Sign-in apps is live on tavya.io.') && text.includes("After you save, I'll ask admin_docs #6"), 'the rest of the message stays plain text');
       assert.ok(!text.includes('"fields"'), 'the form is not shown as its source');
       if (shots) await page.screenshot({ path: `${shots}/form-plain-text.png` });

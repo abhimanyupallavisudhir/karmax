@@ -70,10 +70,13 @@ describe('gateway request scope for bare-id routes', () => {
         start: async () => ({}),
       },
     } as any;
-    const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, contentDir: home, worlds: new WorldRegistry() });
+    // One bus for both, fed every recorded event, as main.ts wires them: the API's task needs watch hears each request.
+    const bus = new KarmaxBus();
+    store.onEventRecorded((event) => bus.emit(event));
+    const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, contentDir: home, worlds: new WorldRegistry(), bus });
     gateway = (await Gateway.create({
       api, store, tokens,
-      bus: new KarmaxBus(),
+      bus,
       contributions: new ContributionRegistry(),
       overlays: new Overlays(),
       authorization: (await AuthorizationService.create(store)),
@@ -340,10 +343,10 @@ describe('gateway request scope for bare-id routes', () => {
     );
     expect(dismissed.status).toBe(200);
     expect(await dismissed.json()).toMatchObject({ status: 'pending', dismissed: { by: 'user:a' } });
-    // Dismissal silences the notification; the agent still waits on the decision.
+    // Dismissal ("Not now") takes it off the task's count and label (#1592); the agent still waits on its record.
     const afterDismissal = await (await fetch(viewUrl, { headers })).json();
     expect(afterDismissal).not.toHaveProperty('approvalRequests');
-    expect(afterDismissal).toMatchObject({ pendingDecisions: 1 });
+    expect(afterDismissal).not.toHaveProperty('pendingDecisions');
     expect((await new PermissionRequests(store, (await store.getProject(mine))!.organizationId!).requests({ taskId: task.id })))
       .toEqual([expect.objectContaining({ status: 'pending', dismissed: expect.any(Object) })]);
 
@@ -416,7 +419,7 @@ describe('gateway request scope for bare-id routes', () => {
     expect(await dismissed.json()).toMatchObject({ status: 'pending', dismissed: { by: 'user:a' } });
     const after = await (await fetch(viewUrl, { headers })).json();
     expect(after).not.toHaveProperty('approvalRequests');
-    expect(after).toMatchObject({ pendingDecisions: 1 });
+    expect(after).not.toHaveProperty('pendingDecisions');
     expect((await store.eventsOfType(task.id, 'credential.approval-dismissed'))).toHaveLength(1);
 
     // Done, it waits on nobody: nothing about it asks for approval any more.
@@ -470,6 +473,31 @@ describe('gateway request scope for bare-id routes', () => {
     const forkView = (await (await fetch(`${base}/api/tasks/${grandchild.id}`, { headers: auth() })).json()) as any;
     expect(forkView.forkSourceSummaries).toEqual([expect.objectContaining({ id: parent.id }), expect.objectContaining({ id: child.id,
       forkOf: [parent.id], lastView: expect.objectContaining({ status: 'waiting', approvalRequests: 1 }) })]);
+  });
+
+  it('a viewer reads only that a task needs someone, on its page and its attempts; one who may act reads the kinds', async () => {
+    const task = (await store.createTask({ projectId: mine, title: 'Read settings', workflow: 'software-dev',
+      workflowVersion: '1.9.0', params: { prompt: 'settings' }, createdBy: { kind: 'user', userId: 'a' } }));
+    (await store.saveView(task.id, { taskId: task.id, title: task.title, workflow: 'software-dev', stage: 'do', status: 'waiting',
+      waitingFor: { kind: 'timer', until: Date.now() + 60_000 }, messages: [], actions: [], state: {}, updatedAt: Date.now() } as any));
+    liveView = (await store.getTask(task.id))!.lastView;
+    const agent = (await tokens.mint({ taskId: task.id, profileId: 'do-default', role: 'do', principal: 'user:a', projectId: mine,
+      organizationId: acmeId, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
+    expect((await fetch(`${base}/api/agent/permission-requests`, { method: 'POST',
+      headers: { authorization: `Bearer ${agent}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ capabilities: ['settings:read'], audience: ['@creator'], reason: 'Read the billing settings.' }) })).status).toBe(200);
+    const viewer = (await tokens.mintPrincipal('user:v', ['task:read', 'project:read'], mine, 60_000, acmeId)).token;
+    const read = async (bearer: string) => {
+      const page = await (await fetch(`${base}/api/tasks/${task.id}`, { headers: { authorization: `Bearer ${bearer}` } })).json() as any;
+      const group = await (await fetch(`${base}/api/tasks/${task.id}/attempts`, { headers: { authorization: `Bearer ${bearer}` } })).json() as any;
+      return { page: page.needs, attempt: group.attempts.find((attempt: any) => attempt.id === task.id).lastView.needs };
+    };
+    const full = await read(token);
+    expect(full.page).toMatchObject({ kinds: ['permission'], open: 1 });
+    expect(full.attempt).toEqual(full.page);
+    const coarse = await read(viewer);
+    expect(coarse.page).toEqual({ kinds: [], open: 1, urgency: full.page.urgency });
+    expect(coarse.attempt).toEqual(coarse.page);
   });
 
   it('refuses PATCH/DELETE/reorder /api/views/:id across a project and tenant boundary', async () => {

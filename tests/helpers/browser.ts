@@ -132,9 +132,12 @@ export async function hostedGateway(extra: (fixture: { store: Store; broker: Cre
   const broker = new CredentialBroker(new Vault(path.join(directory, 'vault')));
   const authorization = await AuthorizationService.create(store);
   const client = { workflow: { getHandle: () => ({ query: async () => [] }) } } as any;
-  const api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: directory, authorization, hosted: true });
+  // One bus for both, fed every recorded event, as main.ts wires them (the API's task needs watch hears each request).
+  const bus = new KarmaxBus();
+  store.onEventRecorded((event) => bus.emit(event));
+  const api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: directory, authorization, hosted: true, bus });
   const gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, identity, hosted: true,
-    broker, email: mailer as any, taskQueue: 'test', staticDir: path.resolve('web'), bus: new KarmaxBus(),
+    broker, email: mailer as any, taskQueue: 'test', staticDir: path.resolve('web'), bus,
     contributions: new ContributionRegistry(), overlays: new Overlays(),
     agentInfo: { provider: 'mock', reason: 'hosted browser journey' }, ...(await extra({ store, broker, directory, url })) });
   const server = await gateway.listen(port);

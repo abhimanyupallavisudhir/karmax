@@ -1,6 +1,7 @@
 import { afterAll, expect, it } from 'vitest';
 import { closeConsoleBrowser, consolePage } from './helpers/console-page.js';
 import { MANIFESTS } from '../src/contrib/manifests.js';
+import { conversationAsks } from '../src/domain/task-asks.js';
 
 afterAll(closeConsoleBrowser);
 
@@ -17,9 +18,11 @@ const view = {
   actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }, { name: 'followUp', kind: 'signal', label: 'Send follow-up', roles: ['do'], enabled: true }],
   waitingFor: { kind: 'human', audience: ['@creator'], reason: 'merge', summary: 'Open the pull request on GitHub',
     detail: `[Open the pull request on acme/widgets](${compare})\n\nTo skip this step next time, [save a GitHub token](/profile#github-token).` },
-};
+} as Record<string, unknown>;
+// Its Needs-you item, as the server lists the hold (KarmaxApi.listTodos: the wait said by no message).
+view.todos = { items: conversationAsks(view as never).map((ask) => ({ ...ask, section: 'you', owner: 'you', mayDecide: true, open: true })) };
 
-it('shows the upstream pull-request ask as working links in the conversation', async () => {
+it('shows the upstream pull-request ask as working links on its Needs-you item', async () => {
   const ui = await consolePage({ api: (call) => {
     const path = call.path.split('?')[0]!;
     if (path === '/api/tasks/fixture') return view;
@@ -37,6 +40,10 @@ it('shows the upstream pull-request ask as working links in the conversation', a
       S.meta = { workflows: [] };
       await openTask('fixture', 'checkin');
     })()`);
+    // Said by no message, the ask is its Needs-you item, shown as the task opens; opened, its links.
+    const item = ui.page.locator('.todo-item[data-todo-id="question:wait"]').first();
+    await item.waitFor();
+    await item.locator('[data-todo-open="question:wait"]').click();
     const open = ui.page.locator('a', { hasText: 'Open the pull request on acme/widgets' }).first();
     await open.waitFor();
     expect(await open.getAttribute('href')).toBe(compare);
@@ -45,6 +52,7 @@ it('shows the upstream pull-request ask as working links in the conversation', a
     expect(await token.getAttribute('href')).toBe('/profile#github-token');
     expect(await ui.page.locator('body').innerText()).not.toContain('](');
     // Confirm here means "it is open now, look again", not a merge authorization.
+    expect(await ui.page.locator('.input-request').count()).toBe(0);
     expect(await ui.page.locator('.actions').innerText()).toContain('I opened it');
     expect(await ui.page.locator('.actions').innerText()).not.toContain('Authorize GitHub merge');
     await ui.page.setViewportSize({ width: 1100, height: 700 });

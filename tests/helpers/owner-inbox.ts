@@ -84,7 +84,8 @@ export async function seedOwnerInbox(g: HostedGateway, options: { organizations?
   // …and, newest, a critical ask from a task another task's agent made, to its @creator (as #1456's were).
   const coordinator = ceos[0]!;
   const asking = await task(tavya.id, 'Publish the browser extension on the Chrome Web Store', {}, { kind: 'task-agent', taskId: coordinator, role: 'do' });
-  await view(asking.id, asking.title, 'do', 'waiting', { kind: 'human' }, minutes(2));
+  // Its wait carries the ask's urgency, as escalate_to_human's does (agent-wait.ts).
+  await view(asking.id, asking.title, 'do', 'waiting', { kind: 'human', urgency: 'critical' }, minutes(2));
   await store.appendEvent({ taskId: asking.id, type: 'task.escalated', ts: minutes(2),
     payload: { audience: ['@creator'], detail: 'Google texted a 6-digit code: reply with it now', urgency: 'critical' } });
 

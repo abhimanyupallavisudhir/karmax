@@ -89,7 +89,8 @@ describe('a file attached again', () => {
       if (String(payload).includes('"review.updated"')) heard++;
     }));
     page.on('pageerror', (error) => errors.push(error.message));
-    await page.goto(`${running.url}/personal/papers/tasks/${task.num}`);
+    // A finished task's review files are in its Status tab's Review section.
+    await page.goto(`${running.url}/personal/papers/tasks/${task.num}/status`);
     await page.getByRole('button', { name: PAPER.label }).waitFor();
   }, 60_000);
 

@@ -135,7 +135,7 @@ test('an Avatar saved without running rests as ✦ Avatar, with Fork instead of 
   assert.equal(context.restingAvatar({ params: { avatar: { callableBy: ['@project'] }, draft: true }, lastView: {} }), false);
   assert.equal(context.restingAvatar({ params: { draft: true } }), false);
   const row = fn('taskRow');
-  assert.match(row, /avatar \? `\$\{avatarChip\(\)\}\$\{approvalPillSlot\(`avatar:\$\{t\.id\}`\)\}` : statusHtml\('Draft', 'draft'\)/);
+  assert.match(row, /avatar \? `\$\{avatarChip\(\)\}\$\{approvalPillSlot\(`avatar:\$\{t\.id\}`\)\}\$\{needs\}` : statusHtml\('Draft', 'draft'\) \+ needs/);
   assert.match(row, /data-fork-avatar="\$\{t\.id\}">\$\{ICON\.fork\}Fork<\/button>/);
 });
 

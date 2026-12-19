@@ -46,7 +46,7 @@ function setup(api) {
     statusPeekHtml: () => '', taskActions: () => '', narrowViewport: () => false, messageDraft: () => ({ text: '', images: [], files: [] }), SEND_KEYS: 'meta+Enter', fmtKeys: String,
   });
   vm.runInContext(`${freshness}\n${tabs}\n${wire}`, context);
-  for (const name of ['composerHtml', 'transcriptMessagesOf', 'heldRuns', 'conversationGaps', 'loadRunTurns', 'uncoveredSpans', 'readingTranscript', 'humanWaitDetail', 'conversationTextKey', 'conversationInputRequest', 'safeHref', 'contentKey', 'conversationError', 'reviewActionBtn', 'conversationReviewInfo', 'conversationFullscreenButton', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'answersForm', 'messageFormStates', 'formAnswerRef', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'composerRecipient', 'followupHint', 'conversationAgents', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane', 'messageOrigin', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead', 'liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveBubblesHtml', 'formEntryKey', 'formContext', 'askClosedHtml', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'formAnswerRef', 'formAnswerRefHtml', 'renderConversationEntry', 'presenceDetail', 'waitTitle', 'conversationWaitNotice', 'setupOwnsError', 'setupRunState', 'setupEnded', 'setupStep', 'liveSetup']) {
+  for (const name of ['composerHtml', 'transcriptMessagesOf', 'heldRuns', 'conversationGaps', 'loadRunTurns', 'uncoveredSpans', 'readingTranscript', 'humanWaitDetail', 'conversationTextKey', 'safeHref', 'contentKey', 'conversationError', 'reviewActionBtn', 'isReviewTile', 'reviewTileKind', 'reviewTile', 'reviewInfoCaption', 'reviewInfoActionsHtml', 'reviewInfoFrameHtml', 'conversationReviewInfo', 'conversationFullscreenButton', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'answersForm', 'messageFormStates', 'formAnswerRef', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'composerRecipient', 'followupHint', 'conversationAgents', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane', 'messageOrigin', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead', 'liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveBubblesHtml', 'formEntryKey', 'formContext', 'askClosedHtml', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'formAnswerRef', 'formAnswerRefHtml', 'renderConversationEntry', 'presenceDetail', 'waitTitle', 'conversationWaitNotice', 'setupOwnsError', 'setupRunState', 'setupEnded', 'setupStep', 'liveSetup']) {
     vm.runInContext(extract(name), context);
   }
   context.checkinTab = (v) => context.conversationPane(v, { role: 'do' });
@@ -57,21 +57,19 @@ const reviewView = { taskId: 'task', stage: 'review', status: 'waiting', updated
   waitingFor: { kind: 'human', detail: '1 staged project resource candidate must be Adopted or Discarded before this proposal can continue.' },
   actions: [{ name: 'followUp', enabled: true }] };
 
-test('resource controls close the conversation, or ride the current Input requested message', () => {
+// #1592: no "Input requested" card repeats the agent's message: in Review the
+// resources to save close the conversation in its Review card, waiting or not.
+test('resource controls close the conversation in the Review card', () => {
   const { context } = setup();
   const conversation = context.taskTabBody(reviewView, 'checkin');
-  assert.match(conversation, /class="msg agent input-request"[\s\S]*id="review-resources"/);
+  assert.match(conversation, /class="msg agent review-info"[\s\S]*id="review-resources"/);
+  assert.doesNotMatch(conversation, /input-request|Input requested/);
   assert.equal((conversation.match(/id="review-resources"/g) || []).length, 1, 'the resources show once');
   assert.match(conversation, /id="review-resource-inventory"/, 'the ignored-output scan reports in the review block');
   assert.doesNotMatch(context.taskTabBody(reviewView, 'parameters'), /review-resources/);
   assert.doesNotMatch(context.taskTabBody({ ...reviewView, stage: 'do' }, 'checkin'), /review-resources|review-resource-inventory/);
   const unasked = context.taskTabBody({ ...reviewView, waitingFor: null }, 'checkin');
-  assert.match(unasked, /class="msg agent review-info"[\s\S]*id="review-resources"/, 'without an input request the review block carries them');
-  const old = { type: 'input-request', request: { text: 'An older request' } };
-  context.conversationEntries = () => [old];
-  const history = context.taskTabBody(reviewView, 'checkin');
-  assert.equal((history.match(/id="review-resources"/g) || []).length, 1);
-  assert.equal(old.resourceReview, undefined, 'history entries are not mutated');
+  assert.match(unasked, /class="msg agent review-info"[\s\S]*id="review-resources"/, 'without a wait the review block carries them too');
   assert.match(src, /wireResourceReview\(v\);[^\n]*\n  if \(tab === 'checkin'\) \{\n    wireReviewActions\(v\);\n    wireResourceInventory\(v\);/);
 });
 

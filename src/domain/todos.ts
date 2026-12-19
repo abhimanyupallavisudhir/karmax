@@ -131,7 +131,8 @@ export interface TodoRoute { method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: 
 /** `disabled`: shown, not usable yet; `tip` says why. */
 /** One “Always ▾” entry of a card (src/domain/autonomy.ts ShortcutKind), with its route. */
 export interface AskShortcut { kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true; route: TodoRoute }
-export interface TodoAction { label: string; route: TodoRoute; primary?: boolean; tip?: string; disabled?: boolean;
+/** An answer on an item: a call through its request's own route, or (`href`) a page elsewhere it opens, as Stripe's to fund a card. */
+export interface TodoAction { label: string; route?: TodoRoute; href?: string; primary?: boolean; tip?: string; disabled?: boolean;
   /** Ask the person why first (this is the box's placeholder): their words go as the body's `reason`. */
   reason?: string }
 

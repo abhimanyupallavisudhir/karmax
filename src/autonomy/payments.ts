@@ -225,6 +225,8 @@ export interface PaymentProvider {
   /** Start (or report) connecting funding to this provider. */
   connect(ctx?: PaymentConnectionContext): Promise<ConnectResult>;
   balance(organizationId: string): Promise<PaymentBalance>;
+  /** Where to add money, from what is stored alone (no call to the provider): a page that lists a spend reads it. */
+  fundingUrl?(organizationId: string): Promise<string | undefined>;
   revoke(cardId: string): Promise<void>;
   /** Resolve the secret half so it can be typed into a checkout. Only rails that
    * move real money implement this; its presence is what makes a card fillable. */
@@ -710,8 +712,14 @@ export class StripeIssuingProvider implements PaymentProvider {
     const value = await this.request('GET', '/v1/balance', connection.accountId);
     const currency = String(((await this.store!.getSettings(`organization:${organizationId}`, 'payments')) as any)?.currency ?? 'usd');
     const amount = Number(value.issuing?.available?.find((entry: any) => entry.currency === currency)?.amount ?? 0);
-    return { available: amount, currency,
-      fundingUrl: `https://dashboard.stripe.com${connection.livemode ? '' : '/test'}/connect/accounts/${connection.accountId}/issuing/balance` };
+    return { available: amount, currency, fundingUrl: StripeIssuingProvider.topUpPage(connection) };
+  }
+  async fundingUrl(organizationId: string): Promise<string | undefined> {
+    return StripeIssuingProvider.topUpPage(await this.connection(organizationId));
+  }
+  /** Stripe's Issuing top-up page of a connected account. */
+  private static topUpPage(connection: { livemode?: boolean; accountId: string }): string {
+    return `https://dashboard.stripe.com${connection.livemode ? '' : '/test'}/connect/accounts/${connection.accountId}/issuing/balance`;
   }
   async revoke(cardId: string): Promise<void> {
     const card = (await this.store?.getCard(cardId)) as Card | undefined;
@@ -1048,6 +1056,16 @@ export class BudgetService {
 
   private provider(card: Card): PaymentProvider {
     return this.rails instanceof PaymentRegistry ? this.rails.forCard(card) : this.rails;
+  }
+
+  /** Where to add money for a spend waiting on funding (Stripe's top-up page), as request_spend answered it: an organization's or project's card only. */
+  async fundingUrl(request: { status: string; cardId?: string | null; organizationId: string }): Promise<string | undefined> {
+    if (request.status !== 'needs_funding' || !request.cardId) return undefined;
+    const card = (await this.store.getCard(request.cardId)) as Card | undefined;
+    if (!card || card.scope === 'user') return undefined;
+    // Built from the stored connection: a Status or For me read never calls the provider.
+    const provider = this.provider(card);
+    return provider.fundingUrl ? provider.fundingUrl(request.organizationId).catch(() => undefined) : undefined;
   }
 
   async policy(projectId: string, taskId?: string): Promise<PaymentPolicy> {

@@ -177,4 +177,25 @@ describe('approval budgets through the gateway', () => {
     // Beyond what it has left: not asked; the request falls back to everyone who can.
     expect(await route(1500, 'Past its $10')).toMatchObject({ asked: [], fallback: true });
   });
+
+  // #1592: 10 of 11 over-budget spends in 30 days waited on an agent Authorizer
+  // that could not approve them, and were told to nobody. The fallback asks
+  // everyone who can; approving it on the organization's card clears every
+  // row it made (#1566 kept "Needs you: approval" after the approval).
+  it('a spend its Authorizer cannot approve asks everyone who can, and its approval clears their rows', async () => {
+    const avatar = await store.createTask({ projectId: shop.id, title: 'Clerk', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: 'never pays', avatar: { callableBy: ['user:dev'] }, _authorization: { capabilities: ['task:read'] } }, createdBy: { kind: 'user', userId: 'owner' } });
+    await store.numberTask(avatar.id);
+    const task = await running('dev', [`authorizer:${avatar.id}`]);
+    const asked = await spend(task.id, 1500, 'Past every budget');
+    await call(await agent(task.id, 'dev'), 'POST', `/api/payments/requests/${asked.requestId}/route`, {});
+    expect(JSON.parse((await store.kvGet(`spend-authorizer-route:${asked.requestId}`))!)).toMatchObject({ asked: [], fallback: true });
+    const rows = async (userId: string) => (await store.listInbox(userId, org)).filter((item) => item.taskId === task.id && item.kind === 'approval-requested');
+    expect(await rows('admin')).toHaveLength(1);
+    expect(await rows('owner')).toHaveLength(1);
+    expect(await rows('dev')).toEqual([]);
+    expect((await call(await person('admin'), 'POST', `/api/payments/requests/${asked.requestId}/approve`, {})).status).toBe(200);
+    expect(await rows('admin')).toEqual([]);
+    expect(await rows('owner')).toEqual([]);
+  });
 });

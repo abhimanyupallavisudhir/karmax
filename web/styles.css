@@ -1384,6 +1384,9 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 .todo-item input[type=checkbox] { flex: none; width: 14px; height: 14px; margin: 2px 0 0; accent-color: var(--merged); cursor: pointer; }
 .todo-text { flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
 .todo-text:hover { color: var(--accent); }
+/* A one-click request's buttons, on their own line under its title. */
+.todo-item:has(> .todo-ask-actions) { flex-wrap: wrap; }
+.todo-ask-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; padding: 2px 0 2px 21px; }
 .todo-item.done .todo-text { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .todo-item.muted .todo-text, .todo-ov-item.muted .todo-ov-title { color: var(--ink-3); }
 .todo-h-tools { display: inline-flex; gap: 2px; }
@@ -1478,6 +1481,10 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 .status-now[data-tone="done"] .status-pulse, .status-peek[data-tone="done"] .status-pulse { background: var(--merged); }
 .status-now[data-tone="blocked"] .status-pulse, .status-peek[data-tone="blocked"] .status-pulse { background: var(--danger); }
 @keyframes status-pulse { 0% { transform: scale(.6); opacity: .9; } 100% { transform: scale(1.6); opacity: 0; } }
+/* A request no message asks, shown on opening its task (revealSilentAsk). */
+.todo-item.status-reveal { animation: status-reveal 2.4s ease-out; border-radius: 6px; }
+@keyframes status-reveal { 0%, 35% { background: color-mix(in srgb, var(--attention) 22%, transparent); } 100% { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .todo-item.status-reveal { animation-duration: .01s; } }
 @media (prefers-reduced-motion: reduce) { .status-pulse::after { animation: none !important; } }
 .status-sec + .status-sec { margin-top: 7px; }
 .status-sh { display: flex; align-items: center; justify-content: space-between; margin: 0 0 1px; color: var(--ink-3); font-size: var(--fs-11); font-weight: 600; letter-spacing: .02em; }
@@ -1595,7 +1602,7 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-foot:empty, .status-foot[hidden] { display: none; }
 .status-foot { display: grid; gap: 8px; margin: 0 8px 12px; padding: 10px 12px 12px; border-top: 1px solid var(--line); }
 .status-foot-head { color: var(--ink-3); font-size: var(--fs-11); font-weight: 600; letter-spacing: .02em; }
-.status-foot-caption { color: var(--ink); font-size: var(--fs-13); line-height: 1.5; }
+.status-foot-caption { color: var(--ink); font-size: var(--fs-13); line-height: 1.5; white-space: pre-line; }
 .status-foot .review-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .status-foot .rail-widgets { padding: 0; border: 0; }
 .status-foot .todo-alldone { margin-top: 0; }

@@ -435,12 +435,30 @@ export interface RequestRecord {
   noAuthorizer?: boolean;
   /** The Authorizer called in to decide it (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
+  /** A step its person takes, not a decision (turning their computer's relay on): it reads as a step. */
+  step?: true;
+  /** Put off (Ignore / Not now) while still pending: asks nobody, folded on the Status card with its answers. */
+  putOff?: { by: string; at: number };
 }
 
-/** A request as a "You" item: open while it waits, done once decided; withdrawn or ignored ones are closed (not listed). */
+/**
+ * A request as a "You" item: open while it waits, done once decided; withdrawn
+ * or expired ones are closed (not listed). One put off (Ignore / Not now) while
+ * still pending folds with the answered ones and keeps its answers: whoever
+ * put it off can still decide it there.
+ */
 export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
-  return requests.filter((request) => request.state !== 'closed').map((request) => {
+  return requests.filter((request) => request.state !== 'closed' || request.putOff).map((request) => {
     const open = request.state === 'open';
+    const off = request.putOff;
+    if (off) return {
+      id: `${request.kind}:${request.id}`, kind: request.kind, requestId: request.id,
+      title: askTitle(request.title) || DECISION_KINDS[request.kind].label,
+      ...(request.why ? { body: request.why } : {}),
+      done: false, dismissed: { by: off.by, at: off.at }, createdAt: request.createdAt,
+      ...(request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),
+      ...(request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
+    };
     return {
       id: `${request.kind}:${request.id}`, kind: request.kind, requestId: request.id,
       title: askTitle(request.title) || DECISION_KINDS[request.kind].label,

@@ -726,6 +726,8 @@ export interface EvalResult {
    *  that ticks itself (turning on their computer's browsing relay) has "I did
    *  it" instead of Done, its `how`, and `ignore`, the call that puts it aside. */
   statusSteps?: Record<string, StatusStep[]>;
+  /** What each listed task waits on from people (task_needs): its row says it as its header does. */
+  needs?: Record<string, import('./types.js').TaskNeeds>;
   total: number;
 }
 
@@ -778,6 +780,7 @@ export function pageOfResult(result: EvalResult, page: { limit?: number; offset?
     ...(result.runCounts ? { runCounts: only(result.runCounts) } : {}),
     ...(result.statusUnseen ? { statusUnseen: only(result.statusUnseen) } : {}),
     ...(result.statusSteps ? { statusSteps: only(result.statusSteps) } : {}),
+    ...(result.needs ? { needs: only(result.needs) } : {}),
   };
 }
 

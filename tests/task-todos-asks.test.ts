@@ -275,7 +275,7 @@ describe('every kind of decision in the catalogue reaches the to-do list', () =>
       await seedEveryKind(f, kind);
       const read = async (user: string) => (await f.api.listTodos(await f.tokenFor(user), f.task.id)).items.find((item) => item.kind === kind);
       const decider = await read('user:owner');
-      answers[kind] = { owner: decider?.actions?.map((action) => `${action.label} ${action.route.method} ${action.route.path.replace(f.task.id, ':task')} ${JSON.stringify(action.route.body ?? {})}`),
+      answers[kind] = { owner: decider?.actions?.map((action) => `${action.label} ${action.route?.method} ${action.route?.path.replace(f.task.id, ':task')} ${JSON.stringify(action.route?.body ?? {})}`),
         dev: (await read('user:dev'))?.actions };
     }
     expect(answers).toEqual({
@@ -425,11 +425,12 @@ describe('connection requests: one "You" item per app', () => {
       why: 'To read invoices', createdAt: 1, updatedAt: 1 });
     const service = await connections(f);
     await service.dismiss('org_personal', 'conn_gmail', 'user:owner');
-    expect(await items(f)).toEqual([]);
+    // Put off, it asks nobody and no longer holds the agent's turn; it stays on the card, folded, still decidable.
+    expect((await items(f)).map((item) => [item.id, item.done, !!item.dismissed, item.mayDecide])).toEqual([['connection:conn_gmail', false, true, true]]);
     const again = await service.request('org_personal', 'gmail', f.task.id, 'do', 'To read this month\'s invoices');
     expect(again).toMatchObject({ id: 'conn_gmail', why: 'To read this month\'s invoices' });
     expect(again.dismissed).toBeUndefined();
-    expect((await items(f)).map((item) => [item.id, item.done])).toEqual([['connection:conn_gmail', false]]);
+    expect((await items(f)).map((item) => [item.id, item.done, !!item.dismissed])).toEqual([['connection:conn_gmail', false, false]]);
   });
 });
 
