@@ -1,6 +1,6 @@
 export interface SiteCategoryInfo { label: string; domains?: string[]; suffixes?: string[]; words?: string[] }
 export interface SensitiveSites { categories: Record<string, SiteCategoryInfo>; movedSessions?: { domains: string[]; categories: string[]; refused?: { reason: string; domains?: string[]; patterns?: string[] } } }
-export interface SitePolicyRule { access: 'allowed' | 'blocked'; approvals?: 'me' | 'avatar'; downloads?: boolean; uploads?: boolean; by?: string; at?: number }
+export interface SitePolicyRule { access: 'allowed' | 'blocked' | 'ask'; approvals?: 'me' | 'avatar'; downloads?: boolean; uploads?: boolean; by?: string; at?: number }
 export interface SitePolicy { sites?: Record<string, SitePolicyRule>; otherSites?: 'ask' | 'allow'; ordinaryActions?: 'ask' | 'allow' }
 export interface SiteAccess { access: 'allowed' | 'blocked' | 'ask'; site: string; rule?: string; category?: string; label?: string; why?: string }
 export function approxSite(host: string): string;

@@ -1111,6 +1111,23 @@ describe.each(storeBackends)('old extensions never bypass a stricter table ($nam
     expect((await f.card(careful.id)).request.message).toBe('Click **“Send”** on **example.com** in your browser? It sends a message.');
   });
 
+  it('a per-site Ask under an allowed parent reaches the broadcast: an old extension does not open the subdomain on its own', async () => {
+    const f = await fixture({ open, fresh: true });
+    const exception = (key: string, cell: string) => ({ id: `x_${key}`, rows: ['read'], place: { kind: 'site', key }, cell, kinds: ['open'], at: 0, by: 'user:ada', via: 'profile' });
+    await f.autonomy.deps.tables.change({ kind: 'user', id: 'ada' }, (t: any) => ({ ...t, preset: 'balanced', cells: { read: 'ask' },
+      exceptions: [exception('example.com', 'do'), exception('sub.example.com', 'ask')] }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+    const own = await f.task('ada');
+    expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'done' });
+    const policy = await f.service.policyFor(f.browser);
+    const local = (url: string) => siteAccess(sites, policy, url, { consoleHosts: ['tavya.io'], siteOf: approxSite }).access;
+    expect(local('https://example.com/')).toBe('allowed');
+    expect(local('https://www.example.com/')).toBe('allowed');
+    // The extension's own check must not let it in: it asks the server (whose decide() asks the person).
+    expect(local('https://sub.example.com/')).not.toBe('allowed');
+    expect(local('https://deep.sub.example.com/')).not.toBe('allowed');
+    expect(local('https://other.example/')).not.toBe('allowed');
+  });
+
   it('(a) a stricter task attaches to a browser holding a looser policy and acts at once: it asks', async () => {
     const f = await fixture({ open, fresh: true });
     await table(f, 'full');

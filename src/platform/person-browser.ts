@@ -379,7 +379,9 @@ export class PersonBrowser {
     for (const key of keys) {
       if (out[key]) continue;
       const where = this.sitePlaceOfKey(key);
-      if (!where.place || !(await allowedForAll({ row: where.row, place: where.place, kind: 'open' }, where.site))) continue;
+      if (!where.place) continue;
+      // Not open to every attached task: said, so a shorter allowed key does not reach it (the longest key decides a host).
+      if (!(await allowedForAll({ row: where.row, place: where.place, kind: 'open' }, where.site))) { out[key] = { access: 'ask' }; continue; }
       out[key] = { access: 'allowed', ...(await allowedForAll({ row: where.row === 'sensitive' ? 'sensitive' : 'act', place: where.place, kind: 'download' })) ? { downloads: true } : {} };
     }
     // Sites nobody named: open everywhere only if every attached task may, and no exception reads stricter somewhere.
