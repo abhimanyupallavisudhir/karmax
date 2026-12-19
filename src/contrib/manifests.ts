@@ -544,7 +544,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       { key: 'review', label: 'Review' },
       { key: 'done', label: 'Done' },
     ],
-    params: [promptField(), agentField('do', 'Agent'), baseField(), computerField(), reposField(), confirmerField()],
+    params: [promptField(), agentField('do', 'Agent'), baseField(), computerField(), reposField(), autonomyField(), confirmerField()],
   },
   {
     name: 'script-exec',

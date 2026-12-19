@@ -24,10 +24,10 @@ beforeAll(async () => {
 afterAll(async () => { await f.g.close(); });
 
 /** An agent of a task acting for `userId`, allowed to edit tasks. */
-async function delegatedAgent(userId: string, params: { prompt: string } & Record<string, unknown> = { prompt: 'work' }) {
+async function delegatedAgent(userId: string, params: { prompt: string } & Record<string, unknown> = { prompt: 'work' }, extra: string[] = []) {
   const task = await f.g.store.createTask({ projectId: f.site.id, title: 'Work', workflow: 'just-do', workflowVersion: '1',
     createdBy: { kind: 'user', userId }, params });
-  const caps = ['task:read', 'task:edit'] as never[];
+  const caps = ['task:read', 'task:edit', ...extra] as never[];
   const person = (await f.g.tokens.mintPrincipal(`user:${userId}`, caps, f.site.id, 60_000, f.organization.id)).token;
   const delegation = (await f.g.tokens.delegateHuman(person, { taskId: task.id, projectId: f.site.id, organizationId: f.organization.id }))!;
   const bearer = (await f.g.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `user:${userId}`, projectId: f.site.id,
@@ -138,6 +138,40 @@ describe('a task’s Autonomy field', () => {
     const audits = await f.g.store.auditRecentByActionPrefix('task.autonomy.set');
     expect(audits.map((row: any) => [row.detail.taskId, row.detail.before, row.detail.autonomy])).toEqual(expect.arrayContaining([
       [task.id, 'balanced', 'careful'], [draft.id, 'same', 'careful']]));
+  });
+
+  it('an agent editing a draft never loosens the value in force: not by null, by a full replace, nor past Task defaults', async () => {
+    const { bearer } = await delegatedAgent(f.user.id, { prompt: 'work' }, ['task:create', 'task:conversation:read']);
+    const patch = (taskId: string, body: Record<string, unknown>) => f.call('PATCH', `/api/tasks/${taskId}/params`, { bearer }, body);
+    const draftWith = async (params: Record<string, unknown>) => (await f.g.store.createTask({ projectId: f.site.id, title: 'Later', workflow: 'just-do',
+      workflowVersion: '1.7.0', createdBy: { kind: 'user', userId: f.user.id }, params: { prompt: 'x', draft: true, ...params } }));
+    const autonomyOf = async (taskId: string) => (await f.call('GET', `/api/tasks/${taskId}/autonomy`)).body.autonomy;
+    // Its own Careful: null would drop it (back to Same as mine), a full replace without it too.
+    const careful = await draftWith({ autonomy: 'careful' });
+    expect((await patch(careful.id, { params: { autonomy: null } })).status).toBe(403);
+    expect(await autonomyOf(careful.id)).toBe('careful');
+    const replaced = await patch(careful.id, { params: { prompt: 'y', draft: true }, replace: true });
+    expect(replaced.status, JSON.stringify(replaced.body)).toBe(200);
+    expect(await autonomyOf(careful.id)).toBe('careful');
+    // Task defaults say Careful and the draft names none: Full would loosen what is in force; Careful and Same-as-defaults are fine.
+    await f.g.store.setSettings(f.site.id, '__common__', { ...(await f.g.store.getSettings(f.site.id, '__common__')), autonomy: 'careful' });
+    const inherits = await draftWith({});
+    expect(await autonomyOf(inherits.id)).toBe('careful');
+    expect((await patch(inherits.id, { params: { autonomy: 'full' } })).status).toBe(403);
+    expect((await patch(inherits.id, { params: { autonomy: 'same' } })).status).toBe(403);
+    expect((await patch(inherits.id, { params: { autonomy: 'careful' } })).status).toBe(200);
+    expect(await autonomyOf(inherits.id)).toBe('careful');
+    // Nor at creation: an agent's new task names Task defaults' or stricter.
+    const create = (autonomy: string) => f.call('POST', `/api/projects/${f.site.id}/tasks`, { bearer },
+      { title: 'Child', workflow: 'just-do', draft: true, params: { prompt: 'x', autonomy } });
+    const looser = await create('full');
+    expect(looser.status).toBe(403);
+    expect(looser.body.error).toMatch(/looser than Task defaults/);
+    const made = await create('careful');
+    expect(made.status, JSON.stringify(made.body)).toBe(200);
+    // The person may.
+    expect((await f.call('PATCH', `/api/tasks/${inherits.id}/params`, { cookie: f.cookie }, { params: { autonomy: 'full' } })).status).toBe(200);
+    await f.g.store.setSettings(f.site.id, '__common__', { ...(await f.g.store.getSettings(f.site.id, '__common__')), autonomy: undefined });
   });
 });
 

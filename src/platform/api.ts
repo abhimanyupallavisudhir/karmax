@@ -2750,6 +2750,12 @@ export class KarmaxApi {
     // How much its agents do without asking (wiki features/autonomy): a preset or `same`.
     if (args.params?.[TASK_AUTONOMY_FIELD] !== undefined && args.params[TASK_AUTONOMY_FIELD] !== null && !isTaskAutonomy(args.params[TASK_AUTONOMY_FIELD]))
       throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
+    // An agent may name one only as strict as Task defaults' or stricter (a person may choose any).
+    if (caller.kind === 'agent' && isTaskAutonomy(args.params?.[TASK_AUTONOMY_FIELD])) {
+      const defaults = (await this.resolveTaskParams(manifest, project, {}).catch(() => ({} as Record<string, unknown>)))[TASK_AUTONOMY_FIELD];
+      if (isTaskAutonomy(defaults) && !taskAutonomyTighter(defaults, args.params![TASK_AUTONOMY_FIELD] as TaskAutonomy))
+        throw new CapabilityError('Only a person can give a task an Autonomy looser than Task defaults; an agent may only make it stricter.');
+    }
     const judge = args.params ? (await this.assertJudgeSetting(project, args.params)) : undefined;
     if (judge && !args.draft) throw new ValidationError('The project’s Authorizer is saved without running: create it with draft: true');
     if (judge && (args.attempts ?? 1) > 1) throw new ValidationError('The project’s Authorizer has no alternate attempts');
@@ -6838,13 +6844,20 @@ export class KarmaxApi {
     if (params[AUTHORIZER_FIELD] !== undefined && params[AUTHORIZER_FIELD] !== null
       && !isDeepStrictEqual(params[AUTHORIZER_FIELD], task.params?.[AUTHORIZER_FIELD]))
       params = { ...params, [AUTHORIZER_FIELD]: await this.assertAuthorizerSetting(token, caller, params[AUTHORIZER_FIELD], task) };
-    // Autonomy (wiki features/autonomy): a preset or `same`; an agent may only make it stricter.
-    if (params[TASK_AUTONOMY_FIELD] !== undefined && params[TASK_AUTONOMY_FIELD] !== null) {
+    // Autonomy (wiki features/autonomy): a preset or `same`. A full replace that does not name it keeps it.
+    if (opts.replace && !Object.hasOwn(params, TASK_AUTONOMY_FIELD) && task.params?.[TASK_AUTONOMY_FIELD] !== undefined)
+      params[TASK_AUTONOMY_FIELD] = task.params[TASK_AUTONOMY_FIELD];
+    if (Object.hasOwn(params, TASK_AUTONOMY_FIELD) && !isDeepStrictEqual(params[TASK_AUTONOMY_FIELD], task.params?.[TASK_AUTONOMY_FIELD])) {
       const next = params[TASK_AUTONOMY_FIELD];
-      if (!isTaskAutonomy(next)) throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
-      const before = task.params?.[TASK_AUTONOMY_FIELD];
-      if (caller.kind === 'agent' && !taskAutonomyTighter(isTaskAutonomy(before) ? before : undefined, next))
-        throw new CapabilityError('Only a person can loosen a task’s Autonomy; an agent may only make it stricter.');
+      if (next !== null && next !== undefined && !isTaskAutonomy(next)) throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
+      // An agent may only make it stricter than the value in force (its own, else Task defaults'); clearing it
+      // falls back to Task defaults, judged the same way.
+      if (caller.kind === 'agent') {
+        const defaults = await this.taskAutonomyDefault(task).catch(() => undefined);
+        const after: TaskAutonomy = isTaskAutonomy(next) ? next : isTaskAutonomy(defaults) ? defaults : 'same';
+        if (!taskAutonomyTighter(await this.taskAutonomy(task), after))
+          throw new CapabilityError('Only a person can loosen a task’s Autonomy; an agent may only make it stricter.');
+      }
     }
     // Platform metadata is written by the platform only, exactly as at creation
     // (PL-2) — a legacy task with no stored `_authorization` would otherwise
