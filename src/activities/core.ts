@@ -95,7 +95,7 @@ import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from 
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn, type RunTurnDeps } from '../agent/runtime.js';
 import { AgentMadeNoProgress, ProviderKeepsFailing, providerTraceOf, sameContext, type ProviderTrace } from '../agent/no-progress.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
-import { FOLLOW_UP_QUERY_DEADLINE_MS, gateFollowUps } from './follow-up-gate.js';
+import { gateFollowUps } from './follow-up-gate.js';
 import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
 import { acquireAgentSlot, awaitAgentResources, AgentResourcesUnavailableError } from './agent-slots.js';
 import { assemblePrompt } from '../agent/prompt.js';
@@ -4956,18 +4956,23 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // absent when there's no client (unit tests) or the workflow doesn't define it
       // (the query throws → treated as "no new messages").
       // The query runs only once a follow-up has been journaled (LT-13).
+      let followUpQueryFailed = false;
       const pullFollowUps: ((fromIndex: number) => Promise<Message[]>) | undefined =
         deps.client && liveChannel
           ? gateFollowUps({
               query: async (fromIndex: number) => {
                 try {
                   const handle = deps.client!.workflow.getHandle(args.taskId);
-                  const out = (await deps.client!.withDeadline(Date.now() + FOLLOW_UP_QUERY_DEADLINE_MS,
-                    () => handle.query('pendingMessages', speaker, fromIndex))) as Message[] | undefined;
+                  const out = (await handle.query('pendingMessages', speaker, fromIndex)) as Message[] | undefined;
                   const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker, participantLabels([speaker, ...conversationAgentKeys([...said, ...out])])) : out;
                   return Array.isArray(pending) ? await materializeFileAttachments(world, pending) : [];
-                } catch {
-                  return []; // query not registered / workflow gone / transient — no injection
+                } catch (error) {
+                  // Query not registered, workflow gone, a transient error or a bug: no
+                  // injection this pull, said once per turn so a lasting cause is seen.
+                  if (!followUpQueryFailed) console.warn(`[follow-ups] ${args.taskId}: asking the workflow for follow-ups failed (asked again at later pulls):`,
+                    error instanceof Error ? error.message : error);
+                  followUpQueryFailed = true;
+                  return [];
                 }
               },
               cursor: () => store.latestEventSeq(),
