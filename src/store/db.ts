@@ -1,3 +1,4 @@
+import { creatorChain, type CreatorLink } from '../domain/creator-chain.js';
 import { notPullRequestSql, pullRequestOf, type PullRequestOf } from '../domain/pull-requests.js';
 
 /** A task as a list row or a notification names it. */
@@ -7804,8 +7805,9 @@ export class Store {
     const record = parse(closures);
     let creator: { kind?: string; taskId?: string } = {};
     try { creator = head.createdBy ? JSON.parse(head.createdBy) : {}; } catch { /* none */ }
-    const answeringTasks = [head.parentTaskId ?? undefined, creator.kind === 'task-agent' ? creator.taskId : undefined]
-      .filter((id): id is string => !!id && id !== taskId);
+    // Its parent and the tasks above it by who created it (any of them may be asked: ASK_CREATOR_CHAIN).
+    const answeringTasks = [head.parentTaskId ?? undefined, ...(await creatorChain({ id: taskId, createdBy: creator as CreatorLink['createdBy'] },
+      (id) => this.taskMetadataAsync(id))).map((above) => above.id)].filter((id): id is string => !!id && id !== taskId);
     const openFrom = readAsksOpenFrom(record);
     const asks = withDismissals(conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
       { closed: readAskClosures(record), answeringTasks, ...(openFrom !== undefined ? { openFrom } : {}) }),

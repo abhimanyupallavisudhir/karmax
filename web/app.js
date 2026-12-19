@@ -23973,6 +23973,13 @@ function paramSourcePlace(source, rec) {
 // tap, on a phone) says it with a link there.
 function paramSourceHtml(f, v, rec, editable) {
   const e = paramEffective(v, f.name);
+  // A Responder copied from the task whose agent created this one, when it named none (wiki features/collaboration-model § Questions).
+  const from = f.name === 'responder' && rec?.params?._responderFrom;
+  if (from && (!e || e.source === 'task' || e.source === 'start') && !(editable && S.paramEditDrafts?.[v.taskId]?.dirtyNames?.includes(f.name))) {
+    const source = v.creator?.task?.id === from ? v.creator.task : null;
+    const tip = `Copied from ${source ? numberedTaskTitle(source) : 'the task'}, whose agent created this one`;
+    return `<button type="button" class="pf-src" data-source="inherited" data-link-label="Open" data-href="${esc(taskUrl(from, source || undefined))}" title="${esc(tip)}">${esc(source?.num != null ? `from #${source.num}` : 'inherited')}</button>`;
+  }
   if (!e || e.source === 'task' || !PARAM_SOURCE_LABEL[e.source]) return '';
   // An edit made here is the task's own at once, before the next read says so.
   if (editable && S.paramEditDrafts?.[v.taskId]?.dirtyNames?.includes(f.name)) return '';
@@ -23986,7 +23993,7 @@ globalThis.document?.addEventListener('click', (event) => {
   const mark = event.target?.closest?.('.pf-src');
   if (!mark) return;
   event.preventDefault();
-  toast(mark.title, false, { label: 'Task defaults', href: mark.dataset.href });
+  toast(mark.title, false, { label: mark.dataset.linkLabel || 'Task defaults', href: mark.dataset.href });
 });
 // The value a field has in the task's run: its recorded value, the view's
 // for the branches it names, else (before the run's values load) its own or
