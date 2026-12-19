@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { Connection } from '@temporalio/client';
+import { retriesEndingAtClose } from './client.js';
 import { findFreePortFrom, findFreePorts, isPortFree, waitForPort } from '../util/ports.js';
 import { withTimeout } from '../util/timeout.js';
 import { trackProcess, processArgv, processStartTick } from '../util/processes.js';
@@ -153,12 +154,14 @@ export function createServerHealthProbe(address: string, namespace: string) {
   let stopped = false;
   let connection: Connection | undefined;
   let connecting: Promise<Connection | undefined> | undefined;
+  // A check that timed out may still be retrying when the probe closes.
+  const retries = retriesEndingAtClose();
   return {
     async check(): Promise<boolean> {
       if (stopped) return false;
       try {
-        connecting ??= Connection.connect({ address, connectTimeout: HEALTH_TIMEOUT_MS }).then(async conn => {
-          if (stopped) { await conn.close().catch(() => {}); return undefined; }
+        connecting ??= Connection.connect({ address, connectTimeout: HEALTH_TIMEOUT_MS, interceptors: [retries.interceptor] }).then(async conn => {
+          if (stopped) { await retries.close(conn).catch(() => {}); return undefined; }
           connection = conn;
           return conn;
         }).catch(error => { connecting = undefined; throw error; });
@@ -174,7 +177,7 @@ export function createServerHealthProbe(address: string, namespace: string) {
       stopped = true;
       const conn = connection;
       connection = undefined;
-      if (conn) await conn.close().catch(() => {});
+      if (conn) await retries.close(conn).catch(() => {});
     },
   };
 }
