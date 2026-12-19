@@ -266,6 +266,117 @@ describe.each(storeBackends)('inbox ($name)', ({ name, open }) => {
     expect((await f.inbox()).map((item) => item.kind)).toEqual(['review-requested']);
   });
 
+  it('keeps a pending request’s row beside a newer question, and boot lists again one an older build replaced (pramana#292)', async () => {
+    const f = (await fixture(open));
+    try {
+      const card = async (requestId: string) => {
+        // The card's own record (open), as McpElicitations keeps it.
+        (await f.store.kvSet(`mcp-elicitation:${f.task.id}:${requestId}`, JSON.stringify({ id: requestId, taskId: f.task.id,
+          organizationId: f.organization.id, status: 'open', request: { mode: 'form', message: 'Continue?' }, source: { kind: 'browser', label: 'Browser' }, createdAt: Date.now() })));
+        (await f.store.appendEvent({ taskId: f.task.id, type: 'mcp.elicitation-requested', ts: Date.now(),
+          payload: { requestId, recipients: ['reviewer'], urgency: 'high' } }));
+      };
+      (await card('el_1'));
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'task.escalated', ts: Date.now(), payload: { audience: ['user:reviewer'], detail: 'Which one?' } }));
+      expect((await f.inbox()).map((item) => item.kind).sort()).toEqual(['approval-requested', 'escalated']);
+      expect([...(await f.store.attentionAsks('reviewer', f.organization.id)).keys()]).toEqual([f.task.id]);
+
+      // As an older build left it: the question replaced the card's row.
+      (await (f.store as any).deleteInbox("taskId=? AND kind='approval-requested'", [f.task.id]));
+      const done = (await f.other('Shipped', { status: 'done', stage: 'done' }));
+      (await f.store.appendEvent({ taskId: done.task.id, type: 'mcp.elicitation-requested', ts: Date.now(), payload: { requestId: 'el_done', recipients: ['reviewer'] } }));
+      (await (f.store as any).deleteInbox('taskId=?', [done.task.id]));
+      (await card('el_2'));
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'mcp.elicitation-resolved', ts: Date.now(), payload: { requestId: 'el_2', action: 'accept' } }));
+      (await (f.store as any).deleteInbox("taskId=? AND kind='approval-requested'", [f.task.id]));
+      expect((await f.store.restoreRequestRows())).toBe(1);
+      const restored = (await f.inbox()).find((item) => item.kind === 'approval-requested')!;
+      expect(restored).toMatchObject({ taskId: f.task.id, unread: true, actionable: true, urgency: 'high' });
+      // Quietly: nobody is notified again.
+      const deliveries = (await (f.store as any).db.prepare('SELECT COUNT(*) n FROM delivery_outbox WHERE inboxId=?').get(restored.id)) as { n: number | string };
+      expect(Number(deliveries.n)).toBe(0);
+      // Idempotent, and part of every boot.
+      (await f.store.pruneStaleInbox());
+      expect((await f.inbox()).filter((item) => item.kind === 'approval-requested')).toEqual([restored]);
+      expect((await f.store.restoreRequestRows())).toBe(0);
+
+    } finally { (await f.store.close()); }
+  });
+
+  // Each request kind's own record decides whether boot lists it again: closed
+  // without its closing event (an organization card's spend, #1566; an app connection
+  // on a failed task), it is not; the same record open, it is.
+  const REQUEST_KINDS: Array<{ kind: string; event: string; asks: Record<string, unknown>;
+    record: (f: Awaited<ReturnType<typeof fixture>>, taskId: string, id: string, open: boolean) => Promise<string> }> = [
+    { kind: 'permission', event: 'permission.approval-requested', asks: { recipients: ['reviewer'] }, record: async (f, taskId, id, open) => {
+      (await f.store.kvSet(`permission:request:${f.organization.id}:${taskId}:${id}`, JSON.stringify({ id, taskId, capabilities: ['project:settings:write'],
+        reason: 'Previews', status: open ? 'pending' : 'approved', createdAt: Date.now() }))); return id; } },
+    { kind: 'credential', event: 'credential.approval-requested', asks: { audience: ['user:reviewer'] }, record: async (f, taskId, id, open) => {
+      const key = `vault:requests:${f.organization.id}`;
+      const all = JSON.parse((await f.store.kvGet(key)) ?? '[]');
+      (await f.store.kvSet(key, JSON.stringify([...all, { id, taskId, mode: 'use', name: 'GitHub', status: open ? 'pending' : 'approved', createdAt: Date.now() }]))); return id; } },
+    { kind: 'authorization', event: 'authorization.approval-requested', asks: { recipients: ['reviewer'] }, record: async (f, taskId, id, open) => {
+      const key = `authorization:requests:${f.organization.id}`;
+      const all = JSON.parse((await f.store.kvGet(key)) ?? '[]');
+      (await f.store.kvSet(key, JSON.stringify([...all, { id, target: { kind: 'task', taskId }, authorization: { level: 'maintainer' }, reason: 'Ship',
+        status: open ? 'pending' : 'approved', createdAt: Date.now() }]))); return id; } },
+    { kind: 'repository-access', event: 'repository-access.approval-requested', asks: { recipients: ['reviewer'] }, record: async (f, taskId, id, open) => {
+      (await f.store.kvSet(`repository-access:request:${f.organization.id}:${taskId}:${id}`, JSON.stringify({ id, organizationId: f.organization.id, taskId,
+        login: 'bot', slug: 'acme/app', status: open ? 'pending' : 'approved', createdAt: Date.now() }))); return id; } },
+    { kind: 'connection', event: 'connection.requested', asks: { audience: ['user:reviewer'] }, record: async (f, taskId, id, open) => {
+      (await f.store.kvSet(`service-connection:${id}`, JSON.stringify({ id, taskId, organizationId: f.organization.id, toolkit: 'gmail', label: 'Gmail',
+        status: open ? 'requested' : 'failed', createdAt: Date.now(), updatedAt: Date.now() }))); return id; } },
+    { kind: 'elicitation', event: 'mcp.elicitation-requested', asks: { recipients: ['reviewer'] }, record: async (f, taskId, id, open) => {
+      (await f.store.kvSet(`mcp-elicitation:${taskId}:${id}`, JSON.stringify({ id, taskId, organizationId: f.organization.id, status: open ? 'open' : 'expired',
+        request: { mode: 'form', message: 'Continue?' }, source: { kind: 'browser', label: 'Browser' }, createdAt: Date.now() }))); return id; } },
+    { kind: 'spend', event: 'spend.approval-requested', asks: { audience: ['user:reviewer'] }, record: async (f, taskId, _id, open) =>
+      (await f.store.createPaymentSpendRequest({ organizationId: f.organization.id, projectId: f.project.id, taskId, amount: 500,
+        status: open ? 'pending_approval' : 'settled' })).id },
+    { kind: 'relay', event: 'relay.approval-requested', asks: { audience: ['user:reviewer'] }, record: async (f, taskId, id, open) => {
+      (await f.store.kvSet(`relay:request:${id}`, JSON.stringify({ id, taskId, organizationId: f.organization.id, owner: 'reviewer', requester: 'owner',
+        want: 'use', status: open ? 'pending' : 'withdrawn', createdAt: Date.now() }))); return id; } },
+    { kind: 'environment', event: 'environment.approval-requested', asks: { audience: ['user:reviewer'] }, record: async (f, taskId, id, open) => {
+      (await f.store.kvSet(`environment-change:${taskId}:${id}`, JSON.stringify({ id, taskId, organizationId: f.organization.id, projectId: f.project.id,
+        via: 'approval', change: { setup: ['apt-get install -y jq'] }, before: {}, checks: [], status: open ? 'pending' : 'applied', createdAt: Date.now() }))); return id; } },
+  ];
+  for (const { kind, event, asks, record } of REQUEST_KINDS) {
+    it(`boot lists again a ${kind} request only while its own record is open`, async () => {
+      const f = (await fixture(open));
+      try {
+        const ask = async (open: boolean, failed = false) => {
+          const { task } = (await f.other(`${kind} ${open}`, failed ? { status: 'failed', stage: 'do' } : { status: 'waiting', stage: 'do' }));
+          const requestId = (await record(f, task.id, `req_${kind}_${open}_${failed}`, open));
+          (await f.store.appendEvent({ taskId: task.id, type: event, ts: Date.now(), payload: { requestId, ...asks } }));
+          // As an older build left it, or a request closed without its closing event: no row now.
+          (await (f.store as any).deleteInbox('taskId=?', [task.id]));
+          return task.id;
+        };
+        (await ask(false));
+        expect((await f.store.restoreRequestRows())).toBe(0);
+        // A failed task is left alone, open or not.
+        (await ask(true, true));
+        expect((await f.store.restoreRequestRows())).toBe(0);
+        const taskId = (await ask(true));
+        expect((await f.store.restoreRequestRows())).toBe(1);
+        expect((await f.inbox()).filter((item) => item.taskId === taskId).map((item) => item.kind)).toEqual(['approval-requested']);
+      } finally { (await f.store.close()); }
+    });
+  }
+
+  it('keeps a relay approval (no `want`) as a pending approval, through boot', async () => {
+    const f = (await fixture(open));
+    try {
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'relay.approval-requested', ts: Date.now(),
+        payload: { requestId: 'rrq_allow', ownerUserId: 'reviewer', audience: ['user:reviewer'] } }));
+      expect((await f.inbox()).map((item) => item.kind)).toEqual(['approval-requested']);
+      // Its task waits on a person: the approval stands for that hold, as for any request.
+      (await f.view(humanWait('do')));
+      expect((await f.inbox('owner'))).toEqual([]);
+      (await f.store.pruneStaleInbox());
+      expect((await f.inbox()).map((item) => item.kind)).toEqual(['approval-requested']);
+    } finally { (await f.store.close()); }
+  });
+
   it('drops an approval ask only once every request on the task is resolved', async () => {
     const f = (await fixture(open));
     const request = async (requestId: string) => (await f.store.appendEvent({ taskId: f.task.id,
