@@ -13287,7 +13287,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The main column reads like the task it describes: the prompt, the agent
   // that does it, who answers its questions, who reviews it, the computer it
   // runs on, then its branches and when it starts.
-  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
+  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'authorizer' ? 1.5 : f.name === 'autonomy' ? 1.6 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
   const agentFields = restFields.filter((f) => agentRank(f) < 3).sort((a, b) => agentRank(a) - agentRank(b));
   // "Allow several branches" does nothing for a task without repositories.
   const otherFields = restFields.filter((f) => agentRank(f) === 3 && (f.name !== 'multiPr' || worksInRepositories(projectId, inherited)));
@@ -23904,7 +23904,7 @@ function paramsSection(v) {
   };
   // The task form's order: the prompt, its agents, then where it runs.
   const rank = (f) => (f.bind === 'prompt' ? -1 : f.type === 'agent' && !f.calledAgent ? 0 : f.type === 'responder' ? 1
-    : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
+    : f.type === 'authorizer' ? 1.5 : f.name === 'autonomy' ? 1.6 : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
   const agentFields = fields.filter((f) => rank(f) < 4 && f.type !== 'coordinator').sort((a, b) => rank(a) - rank(b));
   // A run started without repositories ignores "Allow several branches" (worksInRepositories).
   const startedRepos = paramEffective(v, 'repos');

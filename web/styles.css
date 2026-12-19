@@ -7007,3 +7007,4 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .autonomy-pane details > summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-12h); padding: 4px 0; }
 .autonomy-pane .autonomy-more { display: flex; gap: 0 24px; flex-wrap: wrap; }
 .autonomy-pane .autonomy-more > details[open] { flex-basis: 100%; }
+[data-row="autonomy"] select { max-width: 240px; } /* Autonomy [Same as mine ▾]: one short choice */

@@ -435,11 +435,34 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     await act.selectOption('ask');
     await expect.poll(async () => (await api('GET', '/api/user/autonomy')).table.act).toBe('ask');
     expect((await api('GET', '/api/user/browser')).ordinaryActions).toBe('ask');
-    if (SHOTS) { await pane.scrollIntoViewIfNeeded(); await pane.screenshot({ path: path.join(SHOTS, 'profile-autonomy.png') }); }
+    if (SHOTS) {
+      await pane.scrollIntoViewIfNeeded(); await pane.screenshot({ path: path.join(SHOTS, 'profile-autonomy.png') });
+      await pane.locator('details.autonomy-exceptions > summary').click();
+      await pane.locator('details.autonomy-history > summary').click();
+      await page.waitForTimeout(200);
+      await pane.screenshot({ path: path.join(SHOTS, 'profile-autonomy-exceptions.png') });
+    }
     await pane.locator('[data-autonomy-preset="balanced"]').click();
     await expect.poll(async () => (await api('GET', '/api/user/autonomy')).preset).toBe('balanced');
     const mine = page.locator('[data-personal="avatars"]');
     await expect.poll(async () => mine.evaluate((section) => { const r = section.getBoundingClientRect(); return r.height > 0; })).toBe(true);
+    await page.close();
+  }
+  // The task form: Autonomy [Same as mine ▾] beside the Authorizer.
+  {
+    const page = await context.newPage();
+    await page.goto(`${url}/`);
+    await page.locator('#expand-task').click();
+    const row = page.locator('#tf-body [data-row="autonomy"]');
+    await row.waitFor();
+    const select = row.locator('select');
+    expect(await select.inputValue()).toBe('same');
+    expect(await select.locator('option').allInnerTexts()).toEqual(['Same as mine', 'Careful', 'Balanced', 'Delegated', 'Full']);
+    if (SHOTS) {
+      await page.locator('#tf-body [data-row="authorizer"]').scrollIntoViewIfNeeded(); await page.waitForTimeout(200);
+      const a = (await page.locator('#tf-body [data-row="authorizer"]').boundingBox())!; const b = (await row.boundingBox())!;
+      await page.screenshot({ path: path.join(SHOTS, 'task-form-autonomy.png'), clip: { x: a.x - 8, y: a.y - 8, width: Math.max(a.width, b.width) + 16, height: b.y + b.height - a.y + 16 } });
+    }
     await page.close();
   }
 

@@ -43,7 +43,11 @@ type Body = (req: http.IncomingMessage) => Promise<any>;
 /** One line for a change in the history ("Preset: Balanced → Delegated", "Exception: shop.example · Money · Do"). */
 export function changeSummary(before: AutonomySettings | undefined, after: AutonomySettings): string {
   const parts: string[] = [];
-  if (!before) return `Preset: ${PRESET_LABELS[after.preset]}`;
+  // A person's first table: what it changed from its preset as is, else the preset itself.
+  if (!before) {
+    const changed = changeSummary({ ...after, cells: {}, exceptions: [] }, after);
+    return changed === 'No change' ? `Preset: ${PRESET_LABELS[after.preset]}` : changed;
+  }
   if (before.preset !== after.preset) parts.push(`Preset: ${PRESET_LABELS[before.preset]} → ${PRESET_LABELS[after.preset]}`);
   const diff = tableDiff(tableOf(before), tableOf(after));
   if (diff !== 'Nothing changes' && before.preset === after.preset) parts.push(diff);
