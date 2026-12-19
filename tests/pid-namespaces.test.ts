@@ -128,9 +128,11 @@ withNamespaces('processes of two pid namespaces on one data volume', () => {
     await liveness.probeForeignAnchors();
     // The pid means nothing here: by pid alone, the live owner would look dead or be a stranger.
     expect(liveness.ownerAlive({ owner: other.pid, ownerNs: other.ns })).toBe(true);
+    expect(liveness.foreignProcessesLive()).toBe(true);
     await stop(other.child);
     await liveness.probeForeignAnchors();
     expect(liveness.ownerAlive({ owner: other.pid, ownerNs: other.ns })).toBe(false);
+    expect(liveness.foreignProcessesLive()).toBe(false);
     // Its anchor was removed by the probe that found it free; it stays dead.
     expect(fs.readdirSync(LIVE).filter((name) => name.startsWith(`${other.ns}-`))).toEqual([]);
     expect(liveness.ownerAlive({ owner: other.pid, ownerNs: other.ns })).toBe(false);
@@ -174,6 +176,21 @@ withNamespaces('processes of two pid namespaces on one data volume', () => {
     } finally { fs.chmodSync(LIVE, 0o755); }
     await liveness.probeForeignAnchors();
     expect(liveness.ownerAlive({ owner: other.pid, ownerNs: other.ns })).toBe(false);
+  });
+
+  // CEO review of the follow-up PR: unsure must be busy here too, or a caller
+  // (the trigger scheduler) runs work the draining app may still be doing.
+  it('says another namespace uses the home when the anchor directory cannot be read', async () => {
+    const other = await otherContainer();
+    await stop(other.child);
+    await liveness.probeForeignAnchors();
+    expect(liveness.foreignProcessesLive()).toBe(false);
+    fs.chmodSync(LIVE, 0o000);
+    try { expect(liveness.foreignProcessesLive()).toBe(true); }
+    finally { fs.chmodSync(LIVE, 0o755); }
+    expect(liveness.foreignProcessesLive()).toBe(false);
+    // A home whose anchor directory was never made has no other process.
+    expect(liveness.foreignProcessesLive(fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-no-live-')))).toBe(false);
   });
 
   it('sees a world pinned in its own container, where /proc/locks hides it', async () => {
