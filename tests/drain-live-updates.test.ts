@@ -25,11 +25,13 @@ import { storeBackends } from './helpers/store-backends.js';
 
 let port = 47_310;
 /** One app's gateway on the shared store (its own bus, notices and relay, as a separate process has). */
-async function app(store: Store, tokens: TokenAuthority) {
+async function app(store: Store, tokens: TokenAuthority, options: { beside?: () => boolean; ready?: () => boolean } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-drain-live-'));
+  fs.writeFileSync(path.join(home, 'index.html'), '<!doctype html><title>tavya</title>');
   const gateway = await Gateway.create({ store, tokens, bus: new KarmaxBus(), contributions: new ContributionRegistry(), overlays: new Overlays(),
     client: {} as any, api: new KarmaxApi({ store, tokens, client: {} as any, taskQueue: 'test' }), taskQueue: 'test', staticDir: home,
-    agentInfo: { provider: 'mock', reason: 'test' }, worlds: new WorldRegistry(), shareChangeNotices: true });
+    agentInfo: { provider: 'mock', reason: 'test' }, worlds: new WorldRegistry(), shareChangeNotices: true,
+    besideAnotherApp: options.beside ?? (() => true), ...(options.ready ? { runtimeReady: options.ready } : {}) });
   const running = await gateway.listen(port);
   port = running.port + 1;
   return { gateway, base: running.internalUrl, async close() { await running.close(); fs.rmSync(home, { recursive: true, force: true }); } };
@@ -81,5 +83,74 @@ describe.each(storeBackends)('a draining app\'s turn, watched on the new app ($n
       await serving.close();
       await store.close();
     }
+  }, 30_000);
+});
+
+/** Calls the relay makes to the store, counted. */
+function counted(store: Store) {
+  const calls = { append: 0, latest: 0, after: 0, prune: 0 };
+  const wrap = <K extends 'appendChangeNotice' | 'latestChangeNoticeSeq' | 'changeNoticesAfter' | 'pruneChangeNotices'>(name: K, key: keyof typeof calls) => {
+    const original = (store[name] as (...args: any[]) => any).bind(store);
+    (store as any)[name] = (...args: any[]) => { calls[key]++; return original(...args); };
+  };
+  wrap('appendChangeNotice', 'append'); wrap('latestChangeNoticeSeq', 'latest'); wrap('changeNoticesAfter', 'after'); wrap('pruneChangeNotices', 'prune');
+  return calls;
+}
+
+describe.each(storeBackends)('one app alone ($name)', ({ open }) => {
+  it('relays no change notice: no write, no read of change_notices, until another app runs beside it', async () => {
+    const store = await open();
+    const tokens = new TokenAuthority(store);
+    const calls = counted(store);
+    let beside = false;
+    const only = await app(store, tokens, { beside: () => beside });
+    try {
+      const organization = await store.createOrganization({ name: 'Team', ownerUserId: 'ana' });
+      const project = await store.createProject('App', {}, organization.id);
+      const task = await store.createTask({ projectId: project.id, title: 'Ship it', workflow: 'just-do', workflowVersion: '1.0.0',
+        params: {} as any, createdBy: { kind: 'user', userId: 'ana' } });
+      const { token, record } = await tokens.mintPrincipal('user:ana', ['*'], undefined, 3_600_000, organization.id);
+      await store.putScopedToken(crypto.createHash('sha256').update(token).digest('hex'), record.id, { ...record,
+        actor: { kind: 'autonomous', principal: 'user:ana' }, humanSubject: { kind: 'user', userId: 'ana', presence: 'delegated' } } as any,
+      record.expiresAt);
+      const write = async (text: string) => expect((await fetch(`${only.base}/api/tasks/${task.id}/status/now`, { method: 'PUT',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ text }) })).status).toBe(200);
+      for (let i = 0; i < 5; i++) await write(`step ${i}`);
+      await new Promise((resolve) => setTimeout(resolve, 1_500)); // three of the relay's passes
+      expect(calls).toEqual({ append: 0, latest: 0, after: 0, prune: 0 });
+      expect(await store.latestChangeNoticeSeq()).toBe(0);
+      // A drain begins: from now on it shares what it writes and reads the other's.
+      beside = true;
+      await expect.poll(() => calls.after, { timeout: 5_000 }).toBeGreaterThan(0);
+      await write('beside another');
+      await expect.poll(() => store.latestChangeNoticeSeq(), { timeout: 5_000 }).toBeGreaterThan(0);
+    } finally { await only.close(); await store.close(); }
+  }, 30_000);
+});
+
+describe.each(storeBackends)('what the edge\'s health check hears ($name)', ({ open }) => {
+  it('one app alone serves while it boots, as before the drain; beside another only once ready, and not after its hand-off', async () => {
+    const store = await open();
+    const tokens = new TokenAuthority(store);
+    let ready = false;
+    let beside = false;
+    const one = await app(store, tokens, { beside: () => beside, ready: () => ready });
+    const serving = async () => (await fetch(`${one.base}/api/health/serving`)).status;
+    try {
+      // Alone and booting: the edge sends it everything, and it answers as it always did.
+      expect(await serving()).toBe(200);
+      expect((await fetch(`${one.base}/`)).status).toBe(200);
+      expect((await fetch(`${one.base}/api/meta`)).status).toBe(503);
+      // Booting beside a draining app: the edge keeps sending requests to that one.
+      beside = true;
+      expect(await serving()).toBe(503);
+      ready = true;
+      expect(await serving()).toBe(200);
+      // Its own drain handed off to a new release: no more requests.
+      one.gateway.handOff();
+      expect(await serving()).toBe(503);
+      beside = false;
+      expect(await serving()).toBe(503);
+    } finally { await one.close(); await store.close(); }
   }, 30_000);
 });

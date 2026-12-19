@@ -5,12 +5,14 @@
  * reports their results and failures; and how long a workflow cached on it
  * waits before another worker takes its next task (the sticky queue's fallback).
  */
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { Context } from '@temporalio/activity';
 import { NativeConnection, Worker, bundleWorkflowCode, type WorkflowBundle } from '@temporalio/worker';
 import { startDevServer } from '../src/temporal/dev-server.js';
 import { makeClient } from '../src/temporal/client.js';
+import { makeWorker } from '../src/temporal/worker.js';
+import { TASK_QUEUE } from '../src/temporal/config.js';
 
 let server: Awaited<ReturnType<typeof startDevServer>>;
 let client: Awaited<ReturnType<typeof makeClient>>;
@@ -66,3 +68,69 @@ for (const fail of [false, true]) it(`a stopped worker heartbeats its running ac
     await fresh.run;
   }
 }, 120_000);
+
+describe('the end of a drain never runs an activity twice', () => {
+  // tavya's own worker (src/temporal/worker.ts, its drain interceptor), with an
+  // activity that does not heartbeat and stops itself on no signal: at the
+  // drain's end its code goes on, so it must not be failed (and retried on the
+  // new worker) while it runs: only once the process exits, which every stop
+  // path bounds well inside RETRY_AFTER_EXIT.
+  const attempts: { attempt: number; worker: string; start: number; end?: number }[] = [];
+  let release = () => {};
+  const activities = (worker: string) => ({
+    async work(ms: number) {
+      const record = { attempt: Context.current().info.attempt, worker, start: Date.now() } as (typeof attempts)[number];
+      attempts.push(record);
+      // On the new worker the work is quick; on the old one it ends at `ms` or when the test says.
+      if (worker === 'old') await new Promise<void>((resolve) => { const timer = setTimeout(resolve, ms); release = () => { clearTimeout(timer); resolve(); }; });
+      record.end = Date.now();
+      return `${worker} attempt ${record.attempt}`;
+    },
+  });
+  const tavyaWorker = async (name: string) => {
+    const w = await makeWorker({ address: server.address, namespace: server.namespace }, {}, {
+      workflowBundle: bundle, shutdownGraceTime: '45 minutes', activities: activities(name) });
+    return { w, run: w.run() };
+  };
+  const running = async () => expect.poll(() => attempts.filter((a) => a.worker === 'old' && !a.end).length, { timeout: 20_000 }).toBe(1);
+
+  it('lets one running at the drain\'s end finish there', async () => {
+    attempts.length = 0;
+    const old = await tavyaWorker('old');
+    const handle = await client.client.workflow.start('drainWork', { taskQueue: TASK_QUEUE, workflowId: 'drain-work-finishes', args: [8_000] });
+    await running();
+    await old.w.drain();
+    const fresh = await tavyaWorker('new');
+    try {
+      old.w.endDrain();
+      expect(await handle.result()).toBe('old attempt 1');
+      expect(attempts.map((a) => `${a.worker}#${a.attempt}`)).toEqual(['old#1']);
+      await old.run;
+    } finally { fresh.w.shutdown(); await fresh.run; }
+  }, 120_000);
+
+  it('retries one still running as the process exits only after it can have stopped', async () => {
+    attempts.length = 0;
+    const old = await tavyaWorker('old');
+    const handle = await client.client.workflow.start('drainWork', { taskQueue: TASK_QUEUE, workflowId: 'drain-work-abandoned', args: [600_000] });
+    await running();
+    await old.w.drain();
+    const fresh = await tavyaWorker('new');
+    try {
+      old.w.endDrain();
+      // Its code still runs: nothing has failed it, and no other attempt started.
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      expect(attempts.map((a) => `${a.worker}#${a.attempt}`)).toEqual(['old#1']);
+      // The process exits: what still runs is abandoned (src/temporal/worker-pool.ts stop()).
+      const abandoned = Date.now();
+      old.w.abandonActivities();
+      await expect.poll(() => attempts.length, { timeout: 60_000 }).toBe(2);
+      const retry = attempts[1]!;
+      expect(retry.worker).toBe('new');
+      console.log(`[drain semantics] abandoned activity retried ${retry.start - abandoned} ms later`);
+      // Every stop path exits within 4.5 s of abandoning; the retry waits RETRY_AFTER_EXIT.
+      expect(retry.start - abandoned).toBeGreaterThan(14_000);
+      expect(await handle.result()).toBe('new attempt 2');
+    } finally { release(); await old.run; fresh.w.shutdown(); await fresh.run; }
+  }, 120_000);
+});

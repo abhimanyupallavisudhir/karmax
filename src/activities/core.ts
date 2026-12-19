@@ -5925,6 +5925,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (outage !== undefined) await rememberStopped('provider', outage, providerTraceOf(turnError));
         throw diagnosed;
       } finally {
+        turnDrain.dispose();
         stopDiskWatch?.();
         stopComputeWatch?.();
         // The proxy token dies with the turn (wiki features/model-gateways).
@@ -6906,6 +6907,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (handover.signal.aborted && !ctx.cancellationSignal.aborted) throw handover.signal.reason;
         throw error;
       } finally {
+        handover.dispose();
         clearInterval(beat); if (diskWatch) clearInterval(diskWatch);
         if (holdId) (await store.closeComputeHold(holdId).catch(() => undefined));
       }

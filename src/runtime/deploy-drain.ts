@@ -57,8 +57,21 @@ export interface DrainHooks {
 
 /** The longest drain accepted: inside the worker's 45-minute shutdown grace (src/temporal/worker-pool.ts). */
 export const MAX_DRAIN_MINUTES = 40;
-/** How long a drain's end waits for its worker to report what it stopped before exiting anyway. */
-const END_WAIT_MS = 50_000;
+/**
+ * The drain's time bounds. A stop (SIGTERM) gives the container `stop_grace_period`
+ * (60 s, deploy/compose.*.yml) before SIGKILL; a drain's end must exit inside it:
+ *
+ * - its start (stopping the background, then the worker's polling) answers
+ *   within `START_BUDGET_MS`, inside the 30 s deploy/karmax waits for an answer,
+ *   or the drain fails and the app stops as before;
+ * - its end waits for the worker at most `END_WAIT_MS` (the worker process
+ *   itself gives up after `DRAIN_END_WAIT_MS` and is dead 3 s later), and not
+ *   at all for a worker that never started draining;
+ * - then shutdown exits within `SHUTDOWN_BACKSTOP_MS` (src/main.ts).
+ */
+export const START_BUDGET_MS = 25_000;
+export const END_WAIT_MS = 35_000;
+export const SHUTDOWN_BACKSTOP_MS = 4_500;
 
 export class DeployDrain {
   phase: DrainPhase = 'serving';
@@ -66,6 +79,8 @@ export class DeployDrain {
   private watch?: NodeJS.Timeout;
   private lock?: () => void;
   private ended?: Promise<void>;
+  /** The worker stopped polling: its end is worth waiting for. */
+  private workerDraining = false;
   /** Resolves at the hand-off: until then this app still serves people. */
   private handedOff!: () => void;
   private readonly handOver = new Promise<void>((resolve) => { this.handedOff = resolve; });
@@ -133,8 +148,20 @@ export class DeployDrain {
     // Others now judge this process's records by its anchor (src/util/process-liveness.ts).
     holdProcessAnchor(this.home);
     try {
-      await this.hooks.stopBackground();
-      const { inFlight } = await this.hooks.drainWorker();
+      let budget: NodeJS.Timeout | undefined;
+      const { inFlight } = await Promise.race([
+        (async () => {
+          await this.hooks.stopBackground();
+          if (this.phase !== 'draining') throw new Error('stopped while starting');
+          const drained = await this.hooks.drainWorker();
+          this.workerDraining = true;
+          return drained;
+        })(),
+        new Promise<never>((_, reject) => {
+          budget = setTimeout(() => reject(new Error(`not ready to drain within ${START_BUDGET_MS / 1000} s`)), START_BUDGET_MS);
+        }),
+      ]).finally(() => clearTimeout(budget));
+      if (this.phase !== 'draining') return;
       this.hooks.releaseLocks();
       const deadlineAt = this.now() + window * 60_000;
       this.write({ phase: 'draining', at: this.now(), inFlight, deadlineAt });
@@ -146,6 +173,7 @@ export class DeployDrain {
       void this.hooks.workerDone().then(() => this.handOver).then(() => this.end('done'));
     } catch (error) {
       // A drain that fails ends like a stop: what runs is retried on the new release.
+      if (this.phase !== 'draining') return;
       this.hooks.log(`drain failed: ${error instanceof Error ? error.message : String(error)}`);
       void this.end('failed');
     }
@@ -170,10 +198,13 @@ export class DeployDrain {
       this.stop();
       this.write({ phase: 'ending', at: this.now(), reason });
       this.hooks.log(`drain ending (${reason})`);
-      this.hooks.endWorkerDrain();
-      let waited: NodeJS.Timeout | undefined;
-      await Promise.race([this.hooks.workerDone(), new Promise<void>((resolve) => { waited = setTimeout(resolve, END_WAIT_MS); })]);
-      if (waited) clearTimeout(waited);
+      // A worker that never stopped polling has no drain to end: shutdown stops it.
+      if (this.workerDraining) {
+        this.hooks.endWorkerDrain();
+        let waited: NodeJS.Timeout | undefined;
+        await Promise.race([this.hooks.workerDone(), new Promise<void>((resolve) => { waited = setTimeout(resolve, END_WAIT_MS); })]);
+        if (waited) clearTimeout(waited);
+      }
       await this.hooks.exit(`drain-${reason}`);
     })();
   }

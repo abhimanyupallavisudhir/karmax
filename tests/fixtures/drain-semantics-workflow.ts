@@ -17,3 +17,9 @@ export async function drainProbe(ms: number, fail: boolean): Promise<{ beat: str
   await condition(() => go);
   return { beat, after: await acts.where() };
 }
+
+/** tests/temporal-drain-semantics.test.ts: work that does not heartbeat, running at a drain's end. */
+const work = proxyActivities<{ work(ms: number): Promise<string> }>({
+  startToCloseTimeout: '5 minutes', retry: { maximumAttempts: 3, initialInterval: '1 second' } });
+
+export async function drainWork(ms: number): Promise<string> { return work.work(ms); }

@@ -452,7 +452,7 @@ describe('deploy-repository-edge', () => {
     expect(run.status).toBe(0);
     expect(run.env).toBe(`KARMAX_DOMAIN=tavya.io\nKARMAX_RESOURCE_EDGE_URL=${url}\n`);
     expect(run.calls).toEqual(['run --rm --no-deps -T -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID app npm run --silent deploy-repository-edge token=cf-token',
-      'up -d --remove-orphans token=cf-token', 'ready']);
+      'up -d --no-build app token=cf-token', 'ready']);
   });
 
   it('leaves the app running when the URL is unchanged', () => {
@@ -616,7 +616,7 @@ describe('deploy-agent-mail-edge', () => {
     expect(run.env).toBe(`${seed}KARMAX_AGENT_MAIL_DOMAIN=mail.tavyausercontent.com\n`);
     expect(run.calls).toEqual([
       'run --rm --no-deps -T -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID -e KARMAX_AGENT_MAIL_DOMAIN=mail.tavyausercontent.com app npm run --silent deploy-agent-mail-edge token=cf-token',
-      'up -d --remove-orphans token=cf-token', 'ready']);
+      'up -d --no-build app token=cf-token', 'ready']);
     // Repeating it (a changed Worker) leaves the app running.
     expect(deployMail(run.env, 'mail.tavyausercontent.com', 'tavya-agent-mail').calls).toHaveLength(1);
   });

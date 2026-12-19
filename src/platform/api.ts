@@ -893,6 +893,8 @@ export class KarmaxApi {
     this.armer = { arm: () => undefined, disarm: () => undefined, ...(validation ? { validationErrors: validation } : {}) };
   }
   private draining = false;
+  /** Whether this app drains beside a new release. */
+  isDraining(): boolean { return this.draining; }
 
   setTriggerArmer(armer: TriggerArmer) {
     if (this.draining) return;

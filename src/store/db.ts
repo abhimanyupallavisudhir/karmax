@@ -9630,8 +9630,6 @@ export class Store {
     return row ? { seq: row.seq, type: row.type, taskId: row.taskId, ts: row.ts, payload: JSON.parse(row.payload) } : undefined;
   }
 
-  /** Current durable event cursor without materializing or parsing the event
-   * log: the newest final event, so a reader starting here misses nothing. */
   /** Record a change notice `origin` published, for the other gateways (`ChangeNoticeRelay`). */
   async appendChangeNotice(origin: string, notice: string, now = Date.now()): Promise<void> {
     await this.db.prepare('INSERT INTO change_notices (origin, notice, at) VALUES (?, ?, ?)').run(origin, notice, now);
@@ -9650,6 +9648,8 @@ export class Store {
     return Number((await this.db.prepare('DELETE FROM change_notices WHERE at < ?').run(before)).changes ?? 0);
   }
 
+  /** Current durable event cursor without materializing or parsing the event
+   * log: the newest final event, so a reader starting here misses nothing. */
   async latestEventSeq(): Promise<number> {
     const final = await this.eventWatermark();
     return Number(((await this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE seq <= ?').get(Math.max(final, 0))) as

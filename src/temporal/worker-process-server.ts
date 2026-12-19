@@ -17,8 +17,12 @@ export interface WorkerProcessRuntime {
 }
 
 /** How long a drain's end waits for its activities to stop and report before
- * the process exits (an agent turn stops its harness first). */
-export const DRAIN_END_WAIT_MS = 45_000;
+ * the process exits (an agent turn stops its harness first); what still runs
+ * is abandoned then. With the 3 s kill deadline after it, inside the
+ * gateway's own wait (`END_WAIT_MS`, src/runtime/deploy-drain.ts). */
+export const DRAIN_END_WAIT_MS = 30_000;
+/** The worker process kills itself this long after it starts stopping. */
+export const STOP_DEADLINE_MS = 3_000;
 
 /** A separate event loop enforces parent lifetime even if provider parsing
  * wedges the activity thread. PID start time prevents mistaking a recycled PID
@@ -93,7 +97,7 @@ export function serveWorkerProcess(create: () => Promise<WorkerProcessRuntime>, 
     await runtime?.close();
   })();
   const deadline = () => {
-    const timer = setTimeout(() => process.kill(process.pid, 'SIGKILL'), options.stopTimeoutMs ?? 3_000);
+    const timer = setTimeout(() => process.kill(process.pid, 'SIGKILL'), options.stopTimeoutMs ?? STOP_DEADLINE_MS);
     timer.unref();
   };
   // A deploy drain (wiki planned/deploy-drain): polling stopped, activities

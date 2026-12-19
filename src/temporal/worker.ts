@@ -7,12 +7,7 @@ import { TASK_QUEUE, TemporalConn } from './config.js';
 import { buildActivities, ActivityDeps } from '../activities/index.js';
 import { memoryBudget, separateWorkerMode, type HeapUsage, type MemoryBudget } from '../runtime/memory-budget.js';
 import { rememberTaskFailure } from '../platform/error-reports.js';
-import { activityDrain, inWorkerDrain, WorkerDrain } from './drain-signals.js';
-
-/** Activities that stop themselves on their drain signal (an agent turn stops
- * its harness first); the worker fails them only if they have not within this. */
-const SELF_DRAINING = new Set(['runAgentTurn', 'awaitJobs']);
-const SELF_DRAIN_BACKSTOP_MS = 60_000;
+import { drainFailure, inWorkerDrain, RETRY_AFTER_EXIT, WorkerDrain } from './drain-signals.js';
 
 export interface WorkerHandle {
   run(): Promise<void>;
@@ -24,9 +19,11 @@ export interface WorkerHandle {
   endDrain(): void;
   /** Activities running on this worker now. */
   inFlight(): number;
-  /** Fail, as retryable, every running activity that does not heartbeat, so
-   * Temporal retries it on the next worker now. Only for a worker about to
-   * exit: the abandoned work still runs here until the process ends. */
+  /** Fail, as retryable, every running activity that does not heartbeat (at a
+   * drain's end: every one still running), so Temporal retries it on the next
+   * worker soon instead of at its timeout. Only for a worker about to exit:
+   * the abandoned work still runs here until the process ends, so its retry
+   * waits `RETRY_AFTER_EXIT`, longer than any stop path takes to exit. */
   abandonActivities(): void;
   /** Cached workflows, and the heap of the thread they run in (RT-35). */
   status(): Promise<WorkerStatus>;
@@ -80,6 +77,8 @@ export interface WorkerOpts {
   /** Tests only: leave a patch inactive (false) as a run begun before it
    *  shipped would have it; replay is unaffected (it reads the history). */
   patchActivationCallback?: WorkerOptions['patchActivationCallback'];
+  /** Tests only: run these activities instead of tavya's (`buildActivities`). */
+  activities?: WorkerOptions['activities'];
 }
 
 let runtimeInstalled = false;
@@ -153,8 +152,8 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
   const source = opts.workflowBundle
     ? { workflowBundle: opts.workflowBundle }
     : { workflowsPath: fileURLToPath(new URL('../workflows/index.ts', import.meta.url)) };
-  /** Running activities without a heartbeat, by how to abandon them. */
-  const running = new Set<(error: Error) => void>();
+  /** Running activities, by how to abandon them. */
+  const running = new Set<{ abandon: (error: Error) => void; heartbeats: boolean }>();
   /** Activities this worker is running now. */
   let inFlight = 0;
   /** This worker's deploy drain, as its activities see it (drain-signals.ts). */
@@ -164,7 +163,7 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
     namespace: conn.namespace,
     taskQueue: TASK_QUEUE,
     ...source,
-    activities: buildActivities(deps),
+    activities: opts.activities ?? buildActivities(deps),
     maxCachedWorkflows: cacheLimit,
     ...(opts.patchActivationCallback ? { patchActivationCallback: opts.patchActivationCallback } : {}),
     maxConcurrentWorkflowTaskExecutions: workflowTaskConcurrency(),
@@ -201,30 +200,22 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
         } catch { /* never the activity's problem */ }
         throw error;
       };
-      // A deploy drain (wiki planned/deploy-drain) ends this activity with a
-      // retryable failure the new worker picks up at once: an agent turn and a
-      // job watch stop themselves cleanly on their own drain signal; anything
-      // else (and they, a minute late) is failed here.
-      // Work a long-poll brought after the drain began runs on the new worker instead.
+      // A deploy drain (wiki planned/deploy-drain): work a long-poll brought
+      // after the drain began never starts here; it runs on the new worker a
+      // second later. What runs already is never failed while its code runs:
+      // an agent turn and a job watch stop themselves on their own drain
+      // signal (src/temporal/drain-signals.ts); the rest finish, or are
+      // abandoned as the process exits (abandonActivities).
       if (workerDrain.state !== 'serving') throw workerDrain.handover.signal.reason;
-      const drain = activityDrain(false);
-      const selfDraining = SELF_DRAINING.has(Context.current().info.activityType);
-      const drained = new Promise<never>((_, reject) => drain.signal.addEventListener('abort', () => {
-        if (!selfDraining) reject(drain.signal.reason);
-        else setTimeout(() => reject(drain.signal.reason), SELF_DRAIN_BACKSTOP_MS).unref();
-      }, { once: true }));
-      drained.catch(() => undefined);
+      // A heartbeating activity of a dead worker is retried at its heartbeat
+      // timeout; one that does not heartbeat only at its start-to-close.
+      let abandon!: (error: Error) => void;
+      const abandoned = new Promise<never>((_, reject) => { abandon = reject; });
+      const entry = { abandon, heartbeats: !!Context.current().info.heartbeatTimeoutMs };
+      running.add(entry);
       inFlight++;
-      try {
-        // A heartbeating activity of a dead worker is retried at its heartbeat
-        // timeout; one that does not heartbeat only at its start-to-close.
-        if (Context.current().info.heartbeatTimeoutMs) return await Promise.race([next(input).catch(failed), drained]);
-        let abandon!: (error: Error) => void;
-        const abandoned = new Promise<never>((_, reject) => { abandon = reject; });
-        running.add(abandon);
-        try { return await Promise.race([next(input).catch(failed), abandoned, drained]); }
-        finally { running.delete(abandon); }
-      } finally { inFlight--; }
+      try { return await Promise.race([next(input).catch(failed), abandoned]); }
+      finally { running.delete(entry); inFlight--; }
     }) } })] },
   });
 
@@ -260,9 +251,16 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
     abandonActivities() {
       // A deploy killed the worker holding task #826's GitHub check: Temporal
       // retried it after its 5-minute start-to-close, and the task's Confirm
-      // waited for it all that time.
-      for (const abandon of running) abandon(ApplicationFailure.retryable(
-        'The worker stopped (a restart or deploy) before this finished; it runs again on the next one.', 'WorkerStopped'));
+      // waited for it all that time. At a drain's end, heartbeating work goes
+      // too (a turn still stopping its harness), as caused by the deploy.
+      const ended = workerDrain.state === 'ended';
+      for (const { abandon, heartbeats } of running) {
+        if (heartbeats && !ended) continue;
+        abandon(ended
+          ? drainFailure('tavya was updated to a new release; this work stopped with the old release and runs again on the new one.', RETRY_AFTER_EXIT)
+          : ApplicationFailure.create({ type: 'WorkerStopped', nonRetryable: false, nextRetryDelay: RETRY_AFTER_EXIT,
+            message: 'The worker stopped (a restart or deploy) before this finished; it runs again on the next one.' }));
+      }
     },
     async status() {
       return { cachedWorkflows: worker.getStatus().numCachedWorkflows, cacheLimit,

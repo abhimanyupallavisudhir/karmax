@@ -146,7 +146,7 @@ for (const [name, install, said] of [
 
 it('starts the new release beside the drainer, then hands off and takes the usual name', () => {
   const result = run('start_drain 6 6 && up_beside_drainer && hand_off', { minutes: '30' });
-  expect(result.calls).toMatch(/dc up -d --remove-orphans postgresql temporal\ndc up -d --no-deps --no-recreate --scale app=2 app\ndc up -d --no-deps caddy/);
+  expect(result.calls).toMatch(/dc up -d --no-build --remove-orphans postgresql temporal\ndc up -d --no-build --no-deps --no-recreate --scale app=2 app\ndc up -d --no-build --no-deps caddy/);
   expect(result.calls).toMatch(/docker exec -u 0 old sh -c [\s\S]* sh handoff \{\}/);
   expect(result.calls).toContain('docker rename new karmax-app-1');
 });
@@ -178,9 +178,31 @@ it('drains the app when `karmax up` replaces it for an edited .turnkey.env, on t
   expect(result.drainer).toBe('old');
   expect(result.calls).toContain('docker rename old karmax-app-draining');
   // The new app starts beside the drainer, then people are handed over to it.
-  expect(result.calls).toMatch(/dc up -d --no-deps --no-recreate --scale app=2 app\ndc up -d --no-deps caddy\nwait_ready/);
+  expect(result.calls).toMatch(/dc up -d --no-build --no-deps --no-recreate --scale app=2 app\ndc up -d --no-build --no-deps caddy\nwait_ready/);
   expect(result.calls).toMatch(/wait_ready[\s\S]*sh handoff \{\}/);
-  expect(result.calls).not.toContain('dc up -d --remove-orphans\n');
+  expect(result.calls).not.toContain('dc up -d --no-build --remove-orphans\n');
+});
+
+// An edge command or seal-secrets changes only the app's settings: it restarts the app alone, as before
+// the drain (`dc up app`), and nothing else whose configuration may have drifted.
+it('restarts the app alone for a command that changed only its settings, draining it beside the rest', () => {
+  const drained = run('up_stack --app', { minutes: '30', wanted: 'config' });
+  expect(drained.drainer).toBe('old');
+  expect(drained.calls).toContain('dc up -d --no-build --no-deps --no-recreate --scale app=2 app');
+  expect(drained.calls).not.toMatch(/dc up [^\n]*(postgresql|temporal|caddy|--remove-orphans)/);
+  const off = run('up_stack --app', { wanted: 'config' });
+  expect(off.drainer).toBe('');
+  expect(off.calls).toMatch(/dc up -d --no-build app\n?$/m);
+  expect(off.calls).not.toMatch(/dc up [^\n]*(postgresql|temporal|caddy|--remove-orphans)/);
+});
+
+it('never builds while it replaces the app: `up` and `update` build first', () => {
+  for (const fn of ['up_stack', 'up_beside_drainer']) {
+    const body = operator.slice(operator.indexOf(`\n${fn}() {`), operator.indexOf('\n}\n', operator.indexOf(`\n${fn}() {`)));
+    const ups = body.split('\n').filter((line) => /\bdc up\b/.test(line.replace(/#.*/, '')));
+    expect(ups.length, fn).toBeGreaterThan(0);
+    for (const line of ups) expect(line, fn).toContain('--no-build');
+  }
 });
 
 it('drains the app when `karmax up` replaces it for a new image', () => {
@@ -192,7 +214,7 @@ it('leaves an unchanged app alone: `karmax up` neither drains nor restarts it', 
   expect(result.status, result.stderr).toBe(0);
   expect(result.drainer).toBe('');
   expect(result.calls).not.toContain('docker exec');
-  expect(result.calls).toContain('dc up -d --remove-orphans\n');
+  expect(result.calls).toContain('dc up -d --no-build --remove-orphans\n');
 });
 
 it('drains the app at `restart`, which replaces it although nothing Compose sees changed', () => {
@@ -200,7 +222,7 @@ it('drains the app at `restart`, which replaces it although nothing Compose sees
 touch "$ENV_FILE"; cmd_restart`, { minutes: '30' });
   expect(result.status, result.stderr).toBe(0);
   expect(result.drainer).toBe('old');
-  expect(result.calls).toMatch(/dc up -d --no-deps --no-recreate --scale app=2 app\ndc up -d --no-deps caddy\nwait_ready/);
+  expect(result.calls).toMatch(/dc up -d --no-build --no-deps --no-recreate --scale app=2 app\ndc up -d --no-build --no-deps caddy\nwait_ready/);
   // Switch off: today's restart, said so.
   const off = run(`need_docker() { :; }; require_sealed_secrets_open() { :; }; wait_ready() { :; }; touch "$ENV_FILE"; cmd_restart`);
   expect(off.stdout).toContain('No drain (KARMAX_DEPLOY_DRAIN_MINUTES is off)');
@@ -219,15 +241,15 @@ touch "$ENV_FILE"; cmd_restart app`, { minutes: '30' });
 it('keeps an earlier drainer finishing its turns when `up` leaves the app as it is', () => {
   const result = run(up, { minutes: '30', draining: true });
   expect(result.calls).not.toContain('docker stop');
-  expect(result.calls).toContain('dc up -d --no-deps --no-recreate --scale app=2 app');
-  expect(result.calls).not.toContain('dc up -d --remove-orphans\n');
+  expect(result.calls).toContain('dc up -d --no-build --no-deps --no-recreate --scale app=2 app');
+  expect(result.calls).not.toContain('dc up -d --no-build --remove-orphans\n');
 });
 
 it('says the running turns stop when `up` replaces the app with the switch off', () => {
   const result = run(up, { wanted: 'config' });
   expect(result.drainer).toBe('');
   expect(result.stdout).toContain('No drain (KARMAX_DEPLOY_DRAIN_MINUTES is off)');
-  expect(result.calls).toContain('dc up -d --remove-orphans\n');
+  expect(result.calls).toContain('dc up -d --no-build --remove-orphans\n');
 });
 
 it('does not drain into an app whose release this checkout does not know (its data epoch is unknown)', () => {
@@ -249,7 +271,7 @@ it('drains only between releases that judge each other\'s processes alike', () =
     expect(result.drainer).toBe('');
     expect(result.calls).not.toContain('docker exec -u 0 old');
     // Stopped as before: compose recreates the app in place, no second app beside it.
-    expect(result.calls).toContain('dc up -d --remove-orphans\n');
+    expect(result.calls).toContain('dc up -d --no-build --remove-orphans\n');
     expect(result.calls).not.toContain('--scale app=2');
     expect(result.stdout).toContain(`liveness rules ${oldLiveness || 'none'} -> ${newLiveness || 'none'}`);
   }
@@ -269,7 +291,7 @@ it('replaces the app only through up_stack, apart from the stops that must not d
   }
   expect(found).toEqual({
     // The one path that may replace the app, draining it.
-    'up_stack: dc up': 2, 'up_beside_drainer: dc up': 3,
+    'up_stack: dc up': 3, 'up_beside_drainer: dc up': 3,
     // A failed update's drain has ended: back to the previous release, or stopped across data epochs.
     'cmd_update: dc up': 1, 'cmd_update: dc stop': 1,
     // A restore replaces the data under the app: everything stops first.
@@ -283,4 +305,15 @@ it('replaces the app only through up_stack, apart from the stops that must not d
     // `down` (in the command switch after usage) stops everything, as asked.
     'usage: dc down': 1,
   });
+});
+
+// A backup copies the snapshot the live app wrote: with a drainer beside it, `compose cp app:` could
+// copy from the drainer (the lower container number), which never wrote it.
+it('copies a backup from the live app, never the drainer', () => {
+  const beside = run('app_cp /tmp/snapshot "$ROOT_DIR/out"', { draining: true });
+  expect(beside.calls).toContain('docker cp old:/tmp/snapshot');
+  expect(beside.calls).not.toContain('dc cp');
+  expect(run('app_cp /tmp/snapshot "$ROOT_DIR/out"').calls).toContain('dc cp app:/tmp/snapshot');
+  // Every copy out of the app goes through app_cp.
+  expect(operator.match(/\bdc cp "app:/g)).toHaveLength(1);
 });

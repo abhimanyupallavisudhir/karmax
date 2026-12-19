@@ -58,6 +58,8 @@ import { spawnReplacementProcess, worldLandedInCheckout } from './util/live-rest
 import { EntitlementQueueReconciler } from './platform/entitlement-queue-reconciler.js';
 import { beginRuntimeLifecycle, endRuntimeLifecycle } from './util/runtime-lifecycle.js';
 import type { WorldHandle } from './world/types.js';
+import { DeployDrain, SHUTDOWN_BACKSTOP_MS } from './runtime/deploy-drain.js';
+import { foreignProcessesLive } from './util/process-liveness.js';
 import type { DeliveryChannel, KarmaxEvent } from './domain/types.js';
 
 /** Bytes of agent conversation records one hourly run moves to the object store. */
@@ -534,6 +536,7 @@ async function main() {
   const remoteAccess = new RemoteAccessController({ port: () => gatewayPort });
   const gateway = (await Gateway.create({
     runtimeReady: () => startupReady && !workerManager.failure,
+    besideAnotherApp: () => api.isDraining() || foreignProcessesLive(),
     workerStoreMetrics: () => workerManager instanceof WorkerProcessManager ? workerManager.storeMetrics : undefined,
     memory: () => ({ heap: workerManager.heap, separate: workerManager instanceof WorkerProcessManager }),
     api,
@@ -1183,7 +1186,6 @@ async function main() {
     ]);
     await withTimeout(Promise.resolve(entitlementQueues.stop()), 3500).catch(() => {});
     projectGithubAccess.stop();
-    await eventRelay?.stop();
     await loops;
   })();
 
@@ -1209,7 +1211,7 @@ async function main() {
     // Backstop: never let a hung dependency (e.g. a slow worker drain) block exit.
     // Must beat tsx-watch's 5s force-kill: a SIGKILLed worker dies mid-activity,
     // orphaning agent subprocesses (and karmax's own merges trigger tsx reloads).
-    setTimeout(exit, 4500).unref();
+    setTimeout(exit, SHUTDOWN_BACKSTOP_MS).unref();
     // Bound every step so one wedged call can't strand the whole shutdown. The
     // worker itself resolves within ~3s (shutdownGraceTime/shutdownForceTime).
     const step = (p: Promise<unknown>) => withTimeout(Promise.resolve(p), 3500).catch(() => {});
@@ -1221,6 +1223,8 @@ async function main() {
     await step(closeGateway());
     await step(workerManager.stop());
     await maintenanceDrain;
+    // After the worker, as ever: what its last activities record still reaches this process's listeners.
+    await eventRelay?.stop();
     await stallWatch?.stop();
     await step(closeClient());
     await step(identity.close());
@@ -1235,9 +1239,9 @@ async function main() {
   // A deploy drain (wiki planned/deploy-drain): deploy/karmax asks through
   // files in this container; a stop while draining ends the drain at once.
   const drainControl = process.env.KARMAX_DRAIN_CONTROL?.trim();
-  const { DeployDrain } = await import('./runtime/deploy-drain.js');
   const deployDrain = drainControl ? new DeployDrain(drainControl, p.home, {
-    stopBackground: async () => { api.setDraining(); await stopBackground(); },
+    // The worker's events too: the new app relays them from now on, and acts on them once.
+    stopBackground: async () => { api.setDraining(); await stopBackground(); await eventRelay?.stop(); },
     drainWorker: async () => {
       if (workerManager instanceof WorkerProcessManager) return workerManager.drain();
       await workerManager.drain();
@@ -1295,7 +1299,8 @@ async function main() {
   // drain already-started work before closing its store/client dependencies.
   let nextStartupJob = 0;
   startupMaintenance = Promise.allSettled(Array.from({ length: 2 }, async () => {
-    while (!shuttingDown && nextStartupJob < startupJobs.length) {
+    // A drain stops taking boot jobs too (stopBackground waits for the one running).
+    while (!shuttingDown && !backgroundStopped && nextStartupJob < startupJobs.length) {
       const job = startupJobs[nextStartupJob++]!;
       try { await job(); }
       catch (error) { console.warn('  • Startup maintenance failed:', error); }

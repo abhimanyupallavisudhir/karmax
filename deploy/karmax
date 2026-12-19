@@ -713,7 +713,7 @@ cmd_deploy_repository_edge() {
   fi
   mv "$staged" "$ENV_FILE"
   note 'Restarting the app with it…'
-  up_stack && wait_ready || die 'Karmax failed its readiness check after enabling the edge'
+  up_stack --app && wait_ready || die 'Karmax failed its readiness check after enabling the edge'
   hand_off
   note 'Sandboxes now save resources through the edge.'
 }
@@ -748,7 +748,7 @@ cmd_deploy_agent_mail_edge() {
   fi
   mv "$staged" "$ENV_FILE"
   note 'Restarting the app with it…'
-  up_stack && wait_ready || die 'Karmax failed its readiness check after enabling agent mail'
+  up_stack --app && wait_ready || die 'Karmax failed its readiness check after enabling agent mail'
   hand_off
   note "Organizations without their own mail provider now get addresses on $domain."
 }
@@ -778,7 +778,7 @@ cmd_deploy_artifact_edge() {
   fi
   mv "$staged" "$ENV_FILE"
   note 'Restarting the app with it…'
-  up_stack && wait_ready || die 'Karmax failed its readiness check after enabling the artifact edge'
+  up_stack --app && wait_ready || die 'Karmax failed its readiness check after enabling the artifact edge'
   hand_off
   note 'Saved Review files are now served from the edge.'
 }
@@ -821,7 +821,7 @@ cmd_backup() {
   # are not all taken at one instant; without this flag every automated update
   # fails before it can pull the commit that would fix the updater.
   app_exec npm run backup -- --allow-running "$temporary"
-  dc cp "app:$temporary" "$staging/control-plane"
+  app_cp "$temporary" "$staging/control-plane"
   app_exec rm -rf "$temporary"
   note 'Dumping Karmax and Temporal PostgreSQL data…'
   dc exec -T postgresql pg_dump -U temporal -Fc karmax > "$staging/karmax.dump"
@@ -856,7 +856,7 @@ cmd_backup_candidate() {
     app_exec rm -rf "$temporary" >/dev/null 2>&1 || true
     return 1
   fi
-  if ! dc cp "app:$temporary" "$destination/control-plane"; then
+  if ! app_cp "$temporary" "$destination/control-plane"; then
     rm -rf "$destination"
     app_exec rm -rf "$temporary" >/dev/null 2>&1 || true
     return 1
@@ -1091,6 +1091,12 @@ app_exec() {
   live=$(live_app_id) || die 'the app is not running'
   docker exec -i "$live" "$@"
 }
+# `compose cp app:PATH DEST`, from the live app as app_exec runs in it, never the drainer.
+app_cp() {
+  if [ -z "$(docker ps -q --filter "name=^/$(drainer_name)$" 2>/dev/null)" ]; then dc cp "app:$1" "$2"; return; fi
+  live=$(live_app_id) || die 'the app is not running'
+  docker cp "$live:$1" "$2"
+}
 
 # What a container uses now, in MiB (the page cache it can drop not counted).
 container_mb() {
@@ -1213,12 +1219,16 @@ start_drain() {
 # The new release beside the drainer: every other service as usual, then a
 # second app container (Compose keeps the old one, which it would otherwise
 # stop), then Caddy, whose health check finds whichever app serves.
+# With `--app` (up_stack's), only the second app: its dependencies already
+# serve the drainer, and the command changed the app's settings alone.
 up_beside_drainer() {
-  others=$(dc config --services | grep -vx -e app -e caddy | tr '\n' ' ')
-  # shellcheck disable=SC2086
-  dc up -d --remove-orphans $others \
-    && dc up -d --no-deps --no-recreate --scale app=2 app \
-    && dc up -d --no-deps caddy
+  if [ -z "${1:-}" ]; then
+    others=$(dc config --services | grep -vx -e app -e caddy | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    dc up -d --no-build --remove-orphans $others || return
+  fi
+  dc up -d --no-build --no-deps --no-recreate --scale app=2 app || return
+  [ -n "${1:-}" ] || dc up -d --no-build --no-deps caddy
 }
 
 # The new release serves: people move over from the drainer, and the live app
@@ -1287,13 +1297,17 @@ app_replaced() {
 # - it does not: the app stays, and so does a drainer still finishing its turns
 #   (a plain `up` would scale the app back to one container and stop it).
 # Options: --epochs RUNNING TARGET (the update knows them; else the live app's
-# image and the checkout say), --force (new secret files: replace it anyway).
+# image and the checkout say), --force (new secret files: replace it anyway),
+# --app (only the app and what it depends on, as `up app`: a command that
+# changed only the app's settings recreates nothing else whose configuration
+# drifted). Never builds: `up` and `update` build their images first.
 # Sets DRAINER; the caller hands off once the app is ready.
 up_stack() {
-  up_force='' up_from='' up_to=''
+  up_force='' up_from='' up_to='' up_app=''
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --force) up_force=1; shift ;;
+      --app) up_app=1; shift ;;
       --epochs) up_from=$2 up_to=$3; shift 3 ;;
       *) die "up_stack: unknown option $1" ;;
     esac
@@ -1305,9 +1319,10 @@ up_stack() {
     [ -n "$up_to" ] || up_to=$(data_epoch HEAD) || up_to=unknown
     start_drain "$up_from" "$up_to"
   fi
-  if [ -n "$DRAINER" ]; then up_beside_drainer
+  if [ -n "$DRAINER" ]; then up_beside_drainer "$up_app"
   elif [ -n "$up_force" ]; then dc up -d --force-recreate --no-build app
-  else dc up -d --remove-orphans
+  elif [ -n "$up_app" ]; then dc up -d --no-build app
+  else dc up -d --no-build --remove-orphans
   fi
 }
 
@@ -1705,7 +1720,7 @@ cmd_seal_secrets() {
     die 'a vault key rotation is unfinished; finish it with ./deploy/karmax rotate-vault-key first'
   fi
   # The app must already have the access key, so its next start can unseal.
-  { up_stack && wait_ready; } || die 'the app is not ready; fix that before sealing its secrets'
+  { up_stack --app && wait_ready; } || die 'the app is not ready; fix that before sealing its secrets'
   hand_off
   sealed=''
   for pair in $SEALED_SECRETS; do

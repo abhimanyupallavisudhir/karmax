@@ -274,6 +274,12 @@ export interface GatewayDeps {
    * database (`ChangeNoticeRelay`): on by default on PostgreSQL, where two apps
    * can serve one installation (wiki planned/deploy-drain). */
   shareChangeNotices?: boolean;
+  /** Another app of this installation runs beside this one: a deploy drain,
+   * with this one draining or booting beside the drainer (wiki
+   * planned/deploy-drain). Only then do change notices travel between them,
+   * and does the edge wait for this app to be ready before sending it requests.
+   * Default: never (one app). */
+  besideAnotherApp?: () => boolean;
   /** The separate activity process's Store transaction timings, if any. */
   workerStoreMetrics?: () => import('../store/transaction-metrics.js').StoreMetricsSnapshot | undefined;
   /** The worker's memory for /api/metrics (RT-35): its child's last report,
@@ -2308,7 +2314,7 @@ export class Gateway {
 
   async listen(preferredPort = DEFAULT_GATEWAY_PORT): Promise<{ url: string; internalUrl: string; port: number; close: () => Promise<void> }> {
     if (this.deps.shareChangeNotices ?? this.deps.store.db.dialect === 'postgres') {
-      this.noticeRelay = new ChangeNoticeRelay(this.deps.store, this.changes);
+      this.noticeRelay = new ChangeNoticeRelay(this.deps.store, this.changes, { active: () => this.deps.besideAnotherApp?.() ?? false });
       await this.noticeRelay.start();
     }
     const port = await findFreePortFrom(preferredPort);
@@ -2787,7 +2793,7 @@ export class Gateway {
     // the reviewer's authenticated application cookies.
     if (onPreviewOrigin && this.requestIsShareHost(req)) return this.serveSharePage(req, res, url);
     if (onPreviewOrigin) return this.serveLeasedPreview(req, res, url);
-    if (p.startsWith('/api/') && p !== '/api/health/live' && this.deps.runtimeReady?.() === false)
+    if (p.startsWith('/api/') && p !== '/api/health/live' && p !== '/api/health/serving' && this.deps.runtimeReady?.() === false)
       return this.json(res, 503, { ok: false, error: 'runtime is not ready', ts: Date.now() });
     if (previewOrigin && !onPreviewOrigin && p.startsWith('/preview/')) {
       const leaseId = p.match(/^\/preview\/([^/]+)/)?.[1];
@@ -3495,10 +3501,13 @@ export class Gateway {
     const revisionField = revision ? { revision } : {};
     if (p === '/api/health/live' && method === 'GET') return this.json(res, 200, { ok: true, ...revisionField, ts: Date.now() });
     // Whether the edge should send this app new requests (deploy/Caddyfile's
-    // health check): ready to serve, and not handed off to a new release
-    // beside it. Reads no database, so a database blip never empties the edge.
+    // health check): not handed off to a new release beside it, and, while
+    // another app runs beside this one (a drain), ready. One app alone always
+    // says yes, so the edge treats it as before the drain existed: while it
+    // boots or its worker fails, /api/* answers 503 and every page still
+    // serves. Reads no database, so a database blip never empties the edge.
     if (p === '/api/health/serving' && method === 'GET') {
-      const serving = this.deps.runtimeReady?.() !== false && !this.handedOff;
+      const serving = !this.handedOff && (this.deps.runtimeReady?.() !== false || !(this.deps.besideAnotherApp?.() ?? false));
       return this.json(res, serving ? 200 : 503, { ok: serving, ...(this.handedOff ? { handedOff: true } : {}), ...revisionField, ts: Date.now() });
     }
     if (p === '/api/health/ready' && method === 'GET') {

@@ -25,6 +25,10 @@ const LOOKBACK_SEQ = 20;
  * update, made through the old gateway, must still reach those browsers. So
  * each gateway records what it publishes in `change_notices`, and publishes,
  * on its own sockets, what the others recorded: within `intervalMs`.
+ *
+ * Only while another app runs beside this one (`active`: a drain, either
+ * side): one app alone has no one to tell, so it neither writes nor reads the
+ * table, and its database sees no more than before the drain existed.
  */
 export class ChangeNoticeRelay {
   readonly origin = randomUUID();
@@ -32,25 +36,40 @@ export class ChangeNoticeRelay {
   private seen = new Set<number>();
   private poll?: AsyncInterval;
   private lastPrune = 0;
+  /** Relaying now: another app runs beside this one. */
+  private on = false;
 
   constructor(private store: NoticeStore, private changes: ChangeNotices,
-    private options: { intervalMs?: number; now?: () => number } = {}) {}
+    private options: { intervalMs?: number; now?: () => number; active?: () => boolean } = {}) {}
 
   /** Record a notice this gateway published, for the others. Best effort: a lost one is a page that re-reads later. */
   share(notice: ChangeNotice): void {
+    if (!this.on) return;
     void this.store.appendChangeNotice(this.origin, JSON.stringify(notice)).catch(() => undefined);
   }
 
   async start(): Promise<void> {
-    this.cursor = await this.store.latestChangeNoticeSeq();
+    await this.follow();
     this.poll = new AsyncInterval(() => this.pass(), this.options.intervalMs ?? 500,
       (error) => console.warn('[change notices] relay failed (the next pass retries):', error instanceof Error ? error.message : String(error)));
     this.poll.unref();
     void this.poll.run();
   }
 
+  /** Whether to relay now; on turning on, read from the newest notice on. */
+  private async follow(): Promise<boolean> {
+    if (!(this.options.active?.() ?? true)) { this.on = false; return false; }
+    if (!this.on) {
+      this.cursor = await this.store.latestChangeNoticeSeq();
+      this.seen.clear();
+      this.on = true;
+    }
+    return true;
+  }
+
   /** One read of what the other gateways published since the last. */
   async pass(): Promise<void> {
+    if (!(await this.follow())) return;
     const rows = await this.store.changeNoticesAfter(Math.max(0, this.cursor - LOOKBACK_SEQ), 1_000);
     for (const row of rows) {
       if (this.seen.has(row.seq)) continue;
