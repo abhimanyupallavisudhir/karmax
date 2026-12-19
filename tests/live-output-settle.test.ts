@@ -174,6 +174,30 @@ describe.each(storeBackends)('what an agent showed stays ($name)', ({ open }) =>
   });
 });
 
+describe.each(storeBackends)('putting back a lost message ($name)', ({ open }) => {
+  it('keeps text found only in a session once, as the interrupted message of the attempt that said it', async () => {
+    const store = await open();
+    try {
+      const project = await store.createProject('Restore');
+      const { id: taskId } = await store.createTask({ projectId: project.id, title: 'T', workflow: 'just-do', workflowVersion: '1.0.0', params: {} as any });
+      await store.appendEvent(turnEvent(taskId, 'started', 1));
+      await store.appendEvent(turnEvent(taskId, 'failed', 1));
+      await store.appendEvent(turnEvent(taskId, 'started', 2));
+      await store.appendEvent(message(taskId, 'That critique is spot-on', 2));
+      await store.appendEvent(turnEvent(taskId, 'completed', 2));
+      const lost = { text: ANSWER, source: 'assistant', role: 'do', turnId: TURN, attempt: 1 };
+      const at = { id: 'interrupted:prt_answer', ts: 1797656121005 };
+      const seq = await store.keepInterruptedText(taskId, lost, at);
+      expect(seq).toBeGreaterThan(0);
+      expect(await store.keepInterruptedText(taskId, lost, at)).toBeUndefined();
+      const kept = await interrupted(store, taskId);
+      expect(kept.map((event) => [event.payload.id, event.payload.attempt, event.payload.title])).toEqual([['interrupted:prt_answer', 1, ANSWER]]);
+      // The attempt that completed carries its own answer: nothing is added to it.
+      expect(await store.keepInterruptedText(taskId, { ...lost, text: 'That critique is spot-on', attempt: 2 }, { id: 'interrupted:other', ts: 1 })).toBeUndefined();
+    } finally { await store.close(); }
+  });
+});
+
 describe('unsettledDraft', () => {
   const base = { text: ANSWER, source: 'assistant', role: 'do', turnId: TURN, attempt: 1 };
   it('leaves a draft that names no turn as it was', () => {

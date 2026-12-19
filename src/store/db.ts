@@ -9594,7 +9594,7 @@ export class Store {
    *  an interrupted message (`agent.activity` of kind `message`, `interrupted:
    *  true`, at the time it was last shown) unless its own turn and attempt
    *  carry it: the attempt completed (its answer is the turn's result), or a
-   *  completed message of that attempt begins with its text. A settled draft is
+   *  completed message of that attempt holds its whole text. A settled draft is
    *  deleted, so it is never kept twice. Callers hold the task's lock. */
   async settleLiveOutput(taskId: string, speaker: string | undefined, which: (draft: LiveDraft) => boolean = () => true): Promise<number> {
     const rows = (await this.db.prepare(`SELECT seq, ts, payload FROM events WHERE taskId = ? AND type = 'agent.output'
@@ -9604,13 +9604,27 @@ export class Store {
       const draft = JSON.parse(row.payload) as LiveDraft;
       if (speaker !== undefined && liveSpeaker(draft) !== speaker) continue;
       if (!which(draft)) continue;
-      const kept = unsettledDraft(draft, await this.attemptActivities(taskId, draft));
-      if (!kept) continue;
-      (await this.appendEvent({ taskId, type: 'agent.activity', ts: Number(row.ts), payload: { id: `interrupted:${row.seq}`, ...kept } }));
+      // One that names no turn (written before drafts did) cannot be placed: left as before.
+      if (typeof draft.turnId !== 'string' || draft.attempt == null) continue;
+      if ((await this.keepInterruptedText(taskId, draft, { id: `interrupted:${row.seq}`, ts: Number(row.ts) })) !== undefined) settled++;
       (await this.db.prepare('DELETE FROM events WHERE seq = ?').run(row.seq));
-      settled++;
     }
     return settled;
+  }
+
+  /** Keep `draft` as an interrupted message with step id `at.id` at time
+   *  `at.ts`, unless its own attempt carries it (unsettledDraft) or that step
+   *  exists already: its seq, else undefined. settleLiveOutput's write, and
+   *  the operator's for text found only in a session (restore-interrupted-message). */
+  async keepInterruptedText(taskId: string, draft: LiveDraft, at: { id: string; ts: number }): Promise<number | undefined> {
+    return this.db.transaction(async () => {
+      (await this.lockTask(taskId));
+      if (draft.turnId != null && draft.attempt != null && (await this.db.prepare('SELECT 1 FROM agent_steps WHERE taskId = ? AND turn = ? AND step = ?')
+        .get(taskId, stepKey(this.db.dialect, `${draft.turnId}/${draft.attempt}`), stepKey(this.db.dialect, at.id)))) return undefined;
+      const kept = unsettledDraft(draft, await this.attemptActivities(taskId, draft));
+      if (!kept) return undefined;
+      return this.appendEvent({ taskId, type: 'agent.activity', ts: at.ts, payload: { id: at.id, ...kept } });
+    });
   }
 
   /** The turn markers and messages one attempt of a draft's turn recorded. */
