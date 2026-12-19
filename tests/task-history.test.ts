@@ -43,6 +43,25 @@ describe.each(storeBackends)('task history index ($name)', ({ name, open }) => {
     await store.close();
   });
 
+  // The interrupted copy is emptied once its attempt completes the message after all: the conversation has it.
+  it('drops an interrupted message its attempt completed after all', async () => {
+    const store = await open();
+    const f = await fixture(store);
+    const t = await f.task();
+    const text = 'The Kosala kingdom c. 900 BCE';
+    await f.step(t.id, T, 'turn', { kind: 'turn', phase: 'started', title: 'Agent started working' });
+    await store.appendLiveOutput({ taskId: t.id, type: 'agent.output', ts: T + 1_000,
+      payload: { text, source: 'assistant', role: 'do', turnId: 'turn-1', attempt: 1 } });
+    await f.step(t.id, T + 2_000, 'turn', { kind: 'turn', phase: 'failed', title: 'Agent turn failed' });
+    await indexTaskHistory(store, t.id, none, { creator: 'user:owner' });
+    expect((await searchTaskHistory(store, [{ taskId: t.id }], 'Kosala')).hits.map((hit) => hit.who)).toEqual(['interrupted']);
+    await f.step(t.id, T + 3_000, 'msg-1', { kind: 'message', title: text });
+    await indexTaskHistory(store, t.id, none, { creator: 'user:owner' });
+    const rows = await store.db.prepare("SELECT who, text FROM task_history WHERE taskId = ? AND who = 'interrupted'").all(t.id);
+    expect(rows).toEqual([]);
+    await store.close();
+  });
+
   it('indexes messages and the latest phase of each step, leaving out replies the conversation already has', async () => {
     const store = await open();
     const f = await fixture(store);

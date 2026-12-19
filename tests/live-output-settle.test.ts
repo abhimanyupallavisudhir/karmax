@@ -73,6 +73,19 @@ describe.each(storeBackends)('what an agent showed stays ($name)', ({ open }) =>
     } finally { await store.close(); }
   });
 
+  // An event written before jsonText, or imported, may hold spaced JSON: its message is still found by its kind.
+  it('finds a completed message whatever its JSON spacing', async () => {
+    const { store, taskId } = await fixture();
+    try {
+      await store.appendEvent(turnEvent(taskId, 'started', 1));
+      await store.appendLiveOutput(draft(taskId, ANSWER, 1));
+      await store.db.prepare('INSERT INTO events (taskId, type, ts, payload) VALUES (?, ?, ?, ?)')
+        .run(taskId, 'agent.activity', Date.now(), JSON.stringify(message(taskId, ANSWER, 1).payload, null, 1));
+      await store.appendEvent(turnEvent(taskId, 'failed', 1));
+      expect(await interrupted(store, taskId)).toHaveLength(0);
+    } finally { await store.close(); }
+  });
+
   it('keeps it when a deploy or restart cut the attempt and the next one starts', async () => {
     const { store, taskId } = await fixture();
     try {

@@ -9672,7 +9672,7 @@ export class Store {
       WHERE s.taskId = ? AND s.turn = ? AND s.step = ?`).get(taskId, turn, 'turn')) as { payload: string } | undefined;
     if (marker && (JSON.parse(marker.payload) as { phase?: unknown }).phase === 'completed') return { completed: true, messages: [], kept: [] };
     const rows = (await this.db.prepare(`SELECT s.step, e.payload FROM agent_steps s JOIN events e ON e.seq = s.last
-      WHERE s.taskId = ? AND s.turn = ? AND e.payload LIKE '%"kind":"message"%' ORDER BY s.first`).all(taskId, turn)) as { step: string; payload: string }[];
+      WHERE s.taskId = ? AND s.turn = ? AND json_extract(e.payload, '$.kind') = 'message' ORDER BY s.first`).all(taskId, turn)) as { step: string; payload: string }[];
     const messages: string[] = [];
     const kept: { step: string; title: string }[] = [];
     for (const row of rows) {
