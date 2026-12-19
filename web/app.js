@@ -22390,8 +22390,17 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${statusAttachClip(item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
+    ${statusAttachClip(item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') : ''}
   </li>`;
+}
+// A request decided in one click (Allow/Deny, Approve/Deny) carries its
+// buttons on the card itself, as on its For you row: the task page's one place
+// for it, where the conversation's card was (#1592). One with a form, a
+// question or a failure opens in the Status tab instead.
+function statusCardActionsHtml(item) {
+  if (S.publicView || !askDecidable(item) || item.form || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
+  return `<span class="todo-ask-actions">${item.actions.map((action, index) =>
+    askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}</span>`;
 }
 
 // A section's fold key, per task: which "N seen" lists and the Archive are open.
@@ -22429,7 +22438,8 @@ function statusSection(v) {
   const archive = archived.length ? `<button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${archiveOpen}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button>
     ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(row).join('')}</ul>` : ''}` : '';
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
+    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments,
+    (item.actions || []).map((action) => [action.label, !!action.disabled, action.href])]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button>${S.publicView ? '' : '<button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button>'}</span></div>
     ${statusNowHtml(v, 'card')}
@@ -22955,6 +22965,8 @@ function wireTodos() {
       scheduleTaskPageRender();
     } else if (await statusReplyClick(view(), target, 'card')) {
       // Reply, its box's Send and ✕, and Show (statusReplyClick).
+    } else if (target.dataset.todoAction !== undefined) {
+      await answerTodo(view(), (view().todos?.items || []).find((item) => item.id === target.dataset.todoOf), Number(target.dataset.todoAction), target);
     } else if (target.dataset.todoOpen) {
       openStatusTab(view(), target.dataset.todoOpen);
     } else if (target.dataset.statusAttOpen) {

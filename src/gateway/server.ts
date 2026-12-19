@@ -1444,7 +1444,7 @@ export class Gateway {
     this.fanout = (await DurableEventFanout.create(deps.store, deps.bus));
     // A task's needs are written just after the event that changed them (src/platform/task-needs.ts):
     // pages that read it on the event read it again, so the list and the header never keep the old one.
-    this.stopTaskNeedsNotices = deps.api?.taskNeeds?.onChange((taskId, scope) => this.changes.publish({ area: 'task', organizationId: scope.organizationId, projectId: scope.projectId, taskId }));
+    this.stopTaskNeedsNotices = deps.api?.taskNeeds?.onChange?.((taskId, scope) => this.changes.publish({ area: 'task', organizationId: scope.organizationId, projectId: scope.projectId, taskId }));
     // A task landing or a branch moving changes its project's files (change-notices.ts):
     // one listener for the whole gateway, whichever process recorded the event.
     this.fanout.on((event, projectId) => {
@@ -1903,7 +1903,7 @@ export class Gateway {
 
   /** What each task of an organization waits on from people: its task_needs rows (src/platform/task-needs.ts), read from the requests' records, once per response. */
   private async approvalCounts(organizationId: string): Promise<ApprovalCounts> {
-    await this.deps.api?.taskNeeds?.settled({ organizationId });
+    await this.deps.api?.taskNeeds?.settled?.({ organizationId });
     return this.deps.store.taskNeedsIn({ organizationId });
   }
 
@@ -1926,7 +1926,7 @@ export class Gateway {
     if (!counts) {
       const ids = [taskId, ...[...(view.subTaskSummaries ?? []), ...(view.forkSummaries ?? []),
         ...(view.forkSourceSummaries ?? [])].map((summary) => summary.id)];
-      await this.deps.api?.taskNeeds?.settled(ids);
+      await this.deps.api?.taskNeeds?.settled?.(ids);
       counts = await this.deps.store.taskNeedsFor(ids);
     }
     // A task that is done or cancelled waits on nobody (settleTaskRequests):

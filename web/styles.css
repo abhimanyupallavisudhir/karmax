@@ -1378,6 +1378,9 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 .todo-item input[type=checkbox] { flex: none; width: 14px; height: 14px; margin: 2px 0 0; accent-color: var(--merged); cursor: pointer; }
 .todo-text { flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
 .todo-text:hover { color: var(--accent); }
+/* A one-click request's buttons, on their own line under its title. */
+.todo-item:has(> .todo-ask-actions) { flex-wrap: wrap; }
+.todo-ask-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; padding: 2px 0 2px 21px; }
 .todo-item.done .todo-text { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .todo-item.muted .todo-text, .todo-ov-item.muted .todo-ov-title { color: var(--ink-3); }
 .todo-h-tools { display: inline-flex; gap: 2px; }
