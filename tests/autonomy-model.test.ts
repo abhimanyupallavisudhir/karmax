@@ -397,6 +397,13 @@ describe('decide() on the browser surface', () => {
     expect(tableOf(applyShortcut(balanced, { row: 'money' }, 'kind', { authorizerChosen: true, by: 'user:ada', at })).money).toBe('do');
     const lent = verdict(balanced, { row: 'lending', kind: 'share' }, { sharing: { otherPerson: 'bea', visible: true, always: false } });
     expect(lent.verdict === 'ask' && lent.shortcuts).toEqual([]);
+    // “Always here” only for a site an exception can name (siteKeyProblem): never a button the route then refuses.
+    for (const key of ['intranet', 'localhost', 'shop.test', 'router.invalid']) {
+      const unnamed = verdict(balanced, { ...send, place: { kind: 'site', key } });
+      expect(unnamed.verdict === 'ask' && unnamed.shortcuts.map((s) => s.kind)).toEqual(['kind', 'preset']);
+    }
+    const ported = verdict(balanced, { ...send, place: { kind: 'site', key: 'localhost:3000' } });
+    expect(ported.verdict === 'ask' && ported.shortcuts.map((s) => s.kind)).toEqual(['here', 'kind', 'preset']);
   });
 });
 

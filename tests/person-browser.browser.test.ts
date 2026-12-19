@@ -30,19 +30,19 @@ const previousGateway = process.env.KARMAX_GATEWAY_URL;
 const requests: string[] = [];
 
 const PAGES: Record<string, string> = {
-  'shop.test/': `<!doctype html><title>Shop</title><h1>Shop</h1><p>secret-page-text-7Q</p>
+  'shop.example/': `<!doctype html><title>Shop</title><h1>Shop</h1><p>secret-page-text-7Q</p>
     <button onclick="document.title='Added'">Add to cart</button>
     <form action="/order" method="post"><input type="hidden" name="method" value="card"><input type="hidden" name="action" value="buy"><button>Place order</button></form>
-    <a href="http://blocked.test:PORT/">Partner</a> <a href="http://mybank.test:PORT/">My bank</a>
-    <button onclick="setTimeout(() => { location.href = 'http://mycreditunion.test:PORT/'; }, 2500)">Sign in later</button> <a href="/invoice.bin" download>Invoice</a> <a href="/terms" target="_blank">Terms</a>
+    <a href="http://blocked.example:PORT/">Partner</a> <a href="http://mybank.example:PORT/">My bank</a>
+    <button onclick="setTimeout(() => { location.href = 'http://mycreditunion.example:PORT/'; }, 2500)">Sign in later</button> <a href="/invoice.bin" download>Invoice</a> <a href="/terms" target="_blank">Terms</a>
     <label>Note <input id="note" aria-label="Note"></label>`,
-  'shop.test/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
-  'shop.test/terms': '<!doctype html><title>Terms</title><h1>Terms</h1>',
-  'news.test/': '<!doctype html><title>News</title><h1>news</h1>',
-  'blocked.test/': '<!doctype html><title>Blocked</title><h1>should never load in an agent tab</h1>',
-  'mybank.test/': '<!doctype html><title>Bank</title><h1>bank</h1>',
-  'mycreditunion.test/': '<!doctype html><title>Credit union</title><h1>credit union</h1>',
-  'mine.test/': '<!doctype html><title>Mine</title><textarea aria-label="Draft"></textarea>',
+  'shop.example/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
+  'shop.example/terms': '<!doctype html><title>Terms</title><h1>Terms</h1>',
+  'news.example/': '<!doctype html><title>News</title><h1>news</h1>',
+  'blocked.example/': '<!doctype html><title>Blocked</title><h1>should never load in an agent tab</h1>',
+  'mybank.example/': '<!doctype html><title>Bank</title><h1>bank</h1>',
+  'mycreditunion.example/': '<!doctype html><title>Credit union</title><h1>credit union</h1>',
+  'mine.example/': '<!doctype html><title>Mine</title><textarea aria-label="Draft"></textarea>',
 };
 
 beforeAll(async () => {
@@ -74,7 +74,7 @@ beforeAll(async () => {
   context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: true, viewport: { width: 1200, height: 800 }, locale: 'en-US',
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
     args: ['--no-sandbox', `--disable-extensions-except=${EXTENSION}`, `--load-extension=${EXTENSION}`,
-      '--host-resolver-rules=MAP *.test 127.0.0.1'] });
+      '--host-resolver-rules=MAP *.example 127.0.0.1'] });
   context.setDefaultTimeout(15_000);
   worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
   const [name, value] = cookie.split('=');
@@ -147,12 +147,12 @@ it('signs the extension in through tavya’s consent page, and its socket connec
 it('an agent works in its own tab group, asks for a site, a consequential click and nothing else; refuses blocked sites; stops', async () => {
   // The person's own tab, with something typed in it: it must stay exactly as it is.
   const mine = await context.newPage();
-  await mine.goto(`http://mine.test:${sitePort}/`);
+  await mine.goto(`http://mine.example:${sitePort}/`);
   await mine.locator('textarea').fill('my private draft');
   const repo = await h.makeRepo(newId('browser'));
   const project = await h.store.createProject(newId('Browser'), { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
   await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
-  const shop = `http://shop.test:${sitePort}/`;
+  const shop = `http://shop.example:${sitePort}/`;
   const tool = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
   // Ada's Autonomy asks before opening a site (Read and browse: Ask me; Balanced opens sites freely): this journey is about the cards.
   await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask' } });
@@ -230,28 +230,28 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).toMatch(/Needs you: approval[\s\S]*high/);
   // Its card is on the row, the task page's own card (Allow once · Deny · Always ▾), and is answered there in one click.
   await consoleShot('card-site');
-  await forYouCard(home, /shop\.test/).getByRole('button', { name: 'Allow once' }).waitFor({ timeout: 10_000 });
-  expect(await forYouCard(home, /shop\.test/).locator(':scope .row-ask-actions > button').allInnerTexts()).toEqual(['Allow once', 'Deny']);
-  expect(await forYouCard(home, /shop\.test/).locator('summary').innerText()).toBe('Always ▾');
+  await forYouCard(home, /shop\.example/).getByRole('button', { name: 'Allow once' }).waitFor({ timeout: 10_000 });
+  expect(await forYouCard(home, /shop\.example/).locator(':scope .row-ask-actions > button').allInnerTexts()).toEqual(['Allow once', 'Deny']);
+  expect(await forYouCard(home, /shop\.example/).locator('summary').innerText()).toBe('Always ▾');
   // Always ▾ opens on the row (above its link) with the person's shortcuts; closed again, the row answers Allow once.
-  await forYouCard(home, /shop\.test/).locator('summary').click();
-  const menu = forYouCard(home, /shop\.test/).getByRole('menuitem');
+  await forYouCard(home, /shop\.example/).locator('summary').click();
+  const menu = forYouCard(home, /shop\.example/).getByRole('menuitem');
   await menu.first().waitFor();
   // The next preset is never skipped: without an Authorizer, Delegated's entry leads to choosing one.
-  expect((await menu.allInnerTexts()).map((text) => text.split('\n')[0])).toEqual(['Always allow shop.test', 'Read and browse: always allow', 'Delegated needs an Authorizer · Choose…']);
+  expect((await menu.allInnerTexts()).map((text) => text.split('\n')[0])).toEqual(['Always allow shop.example', 'Read and browse: always allow', 'Delegated needs an Authorizer · Choose…']);
   expect(await menu.last().getAttribute('href')).toMatch(/\/profile#autonomy$/);
   if (SHOTS) { await home.waitForTimeout(200); await shot(home, 'for-you-always-menu'); }
-  await forYouCard(home, /shop\.test/).locator('summary').click();
-  const siteCard = await answerFromForYou(home, /shop\.test/, 'Allow once', 'for-you-site-card');
+  await forYouCard(home, /shop\.example/).locator('summary').click();
+  const siteCard = await answerFromForYou(home, /shop\.example/, 'Allow once', 'for-you-site-card');
   expect((await api('GET', `/api/tasks/${task.id}/elicitations`)).find((c: any) => c.id === siteCard.id)).toMatchObject({ status: 'accepted', decidedBy: expect.stringContaining(userId) });
-  expect(siteCard.message).toMatch(/Let agents use \*\*shop\.test\*\*/);
+  expect(siteCard.message).toMatch(/Let agents use \*\*shop\.example\*\*/);
   await expect.poll(asking, { timeout: 5_000 }).toEqual([]);
   await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).not.toMatch(/Needs you: approval/);
   await home.close();
   let [opened, snapshot] = await turn();
   expect(opened).toMatchObject({ status: 'done', page_id: 1, title: 'Shop' });
   expect(snapshot.status).toBe('done');
-  expect(snapshot.snapshot).toMatch(/<untrusted-data source="page of shop\.test in Ada’s browser">/);
+  expect(snapshot.snapshot).toMatch(/<untrusted-data source="page of shop\.example in Ada’s browser">/);
   expect(snapshot.snapshot).toContain('secret-page-text-7Q');
   const uid = (name: string) => snapshot.snapshot.match(new RegExp(`uid=(\\d+) (?:button|link|textbox) "${name}"`))?.[1];
   for (const name of ['Add to cart', 'Place order', 'Partner', 'Invoice', 'Terms', 'Note']) expect(uid(name), name).toBeTruthy();
@@ -283,7 +283,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   const besideTab = (await inExtension<any[]>('chrome.tabs.query({ active: true, lastFocusedWindow: true })'))[0];
   expect(besideTab.openerTabId, 'Chrome names the agent’s tab the opener').toBeDefined();
   await beside.waitForTimeout(1500);
-  await beside.goto(`http://news.test:${sitePort}/`);
+  await beside.goto(`http://news.example:${sitePort}/`);
   expect(await beside.title()).toBe('News');
   expect(await agentTab('News')).toEqual(['News', 2]);
   expect((await inExtension<any>(`chrome.storage.session.get('agents')`)).agents.tabs[besideTab.id]).toBeUndefined();
@@ -307,60 +307,60 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   let [refused] = await turn(order);
   await declined;
   expect(refused).toMatchObject({ status: 'refused', code: 'declined' });
-  expect(requests.filter((r) => r.startsWith('POST shop.test/order'))).toEqual([]);
+  expect(requests.filter((r) => r.startsWith('POST shop.example/order'))).toEqual([]);
   // Approved from For you on the phone: the click happens, once.
   const approved = answerFromForYou(phone, /Place order/, 'Allow once', 'for-you-action-card-phone');
   const [done] = await turn(order);
   const card = await approved;
   await phone.close();
-  expect(card.message).toMatch(/Click \*\*“Place order”\*\* on \*\*shop\.test\*\* in your browser\? It buys or pays/);
+  expect(card.message).toMatch(/Click \*\*“Place order”\*\* on \*\*shop\.example\*\* in your browser\? It buys or pays/);
   expect(done).toMatchObject({ status: 'done', title: 'Ordered' });
-  expect(requests.filter((r) => r.startsWith('POST shop.test/order'))).toHaveLength(1);
+  expect(requests.filter((r) => r.startsWith('POST shop.example/order'))).toHaveLength(1);
 
   // 4. A site the person blocked: refused before any tab opens; a link to it does not load it.
-  await api('PUT', '/api/user/browser/sites/blocked.test', { access: 'blocked' });
+  await api('PUT', '/api/user/browser/sites/blocked.example', { access: 'blocked' });
   const before = requests.length;
-  const [blocked] = await turn(tool({ action: 'new_page', url: `http://blocked.test:${sitePort}/` }));
+  const [blocked] = await turn(tool({ action: 'new_page', url: `http://blocked.example:${sitePort}/` }));
   expect(blocked).toMatchObject({ status: 'refused', code: 'blocked' });
   const [, linked] = await turn(`${tool({ action: 'navigate_page', type: 'back' })}\n${tool({ action: 'take_snapshot' })}`);
   const partner = linked.snapshot.match(/uid=(\d+) link "Partner"/)?.[1];
   const [followed] = await turn(tool({ action: 'click', uid: partner }));
   expect(followed).toMatchObject({ status: 'refused', code: 'blocked' });
-  expect(requests.slice(before).filter((r) => r.includes('blocked.test'))).toEqual([]);
+  expect(requests.slice(before).filter((r) => r.includes('blocked.example'))).toEqual([]);
 
   // 5. A sensitive site (banking) starts blocked: the agent may only ask, and the card says what it is.
-  const bank = answer(/mybank\.test/, 'decline');
-  const [sensitive] = await turn(tool({ action: 'new_page', url: `http://mybank.test:${sitePort}/` }));
+  const bank = answer(/mybank\.example/, 'decline');
+  const [sensitive] = await turn(tool({ action: 'new_page', url: `http://mybank.example:${sitePort}/` }));
   expect((await bank).message).toMatch(/banking site/);
   expect(sensitive).toMatchObject({ status: 'refused', code: 'declined' });
-  expect(requests.filter((r) => r.includes('mybank.test'))).toEqual([]);
+  expect(requests.filter((r) => r.includes('mybank.example'))).toEqual([]);
 
   // 5b. Sensitive sites are asked about wherever the agent meets one, even under a site the person allowed (#9: Google
   // went on from an allowed google.com to accounts.google.com). A link to one stops on its way; allowed, it goes on.
   const [, shopAgain] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
-  const toBank = answer(/mybank\.test/, 'accept');
+  const toBank = answer(/mybank\.example/, 'accept');
   const [banked] = await turn(tool({ action: 'click', uid: shopAgain.snapshot.match(/uid=(\d+) link "My bank"/)?.[1] }));
-  expect((await toBank).message).toMatch(/\*\*mybank\.test\*\* in your browser\? It is a banking site/);
-  expect(banked).toMatchObject({ status: 'done', title: 'Bank', note: expect.stringMatching(/^Done; the page then went to mybank\.test/) });
+  expect((await toBank).message).toMatch(/\*\*mybank\.example\*\* in your browser\? It is a banking site/);
+  expect(banked).toMatchObject({ status: 'done', title: 'Bank', note: expect.stringMatching(/^Done; the page then went to mybank\.example/) });
   // A page that goes to one by itself after the agent's click returned: the next call (a reload, as in #9) asks, then goes on.
   const [, bankPage] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
   const [later] = await turn(tool({ action: 'click', uid: bankPage.snapshot.match(/uid=(\d+) button "Sign in later"/)?.[1] }));
   expect(later).toMatchObject({ status: 'done', title: 'Shop' });
   // It went there 2.5 s later, and was stopped on its way: nothing reached the site.
   await new Promise((resolve) => setTimeout(resolve, 3500));
-  expect(requests.filter((r) => r.includes('mycreditunion.test'))).toEqual([]);
-  const toUnion = answer(/mycreditunion\.test/, 'accept');
+  expect(requests.filter((r) => r.includes('mycreditunion.example'))).toEqual([]);
+  const toUnion = answer(/mycreditunion\.example/, 'accept');
   const [reloaded] = await turn(tool({ action: 'navigate_page', type: 'reload' }));
   expect((await toUnion).message).toMatch(/It is a banking site/);
   expect(reloaded).toMatchObject({ status: 'done', title: 'Credit union' });
-  expect(requests.filter((r) => r.includes('mycreditunion.test') && !r.includes('favicon'))).toEqual(['GET mycreditunion.test/']);
+  expect(requests.filter((r) => r.includes('mycreditunion.example') && !r.includes('favicon'))).toEqual(['GET mycreditunion.example/']);
   // Once the person declines one, the agent is told so, never that it is impossible.
-  const union = answer(/mycreditunion\.test/, 'decline');
-  await api('PUT', '/api/user/browser/sites/mycreditunion.test', { access: 'ask' });
+  const union = answer(/mycreditunion\.example/, 'decline');
+  await api('PUT', '/api/user/browser/sites/mycreditunion.example', { access: 'ask' });
   const [declinedSite] = await turn(tool({ action: 'navigate_page', type: 'reload' }));
   await union;
   expect(declinedSite).toMatchObject({ status: 'refused', code: 'declined' });
-  expect(declinedSite.reason).toMatch(/^Ada said no to mycreditunion\.test\./);
+  expect(declinedSite.reason).toMatch(/^Ada said no to mycreditunion\.example\./);
 
   // 6. Downloads are Act (wiki planned/autonomy § Decisions 7): with Act on Ask me, a download from an agent's page is stopped.
   await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask', act: 'ask' } });
@@ -412,10 +412,10 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
 
   // The person's own tab: never attached, never grouped, exactly as they left it.
   expect(await mine.locator('textarea').inputValue()).toBe('my private draft');
-  expect(mine.url()).toBe(`http://mine.test:${sitePort}/`);
+  expect(mine.url()).toBe(`http://mine.example:${sitePort}/`);
   const mineId = (await inExtension<any[]>('chrome.tabs.query({})')).filter((t) => t.windowId !== agentTabs[0].windowId).map((t) => t.id);
   expect((await extensionAttached()).filter((id) => mineId.includes(id))).toEqual([]);
-  expect(requests.filter((r) => r.includes('mine.test') && !r.includes('favicon'))).toEqual(['GET mine.test/']);
+  expect(requests.filter((r) => r.includes('mine.example') && !r.includes('favicon'))).toEqual(['GET mine.example/']);
 
   await consoleShot('profile-browser', '/profile');
 
@@ -470,8 +470,8 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
 
   // The log: which task did what where, never what the page said.
   const log = (await api('GET', '/api/user/browser')).log;
-  expect(log.some((e: any) => e.taskId === task.id && e.site === 'shop.test' && e.action === 'click' && e.kind === 'purchase' && e.outcome === 'approved')).toBe(true);
-  expect(log.some((e: any) => e.site === 'blocked.test' && e.outcome === 'refused')).toBe(true);
+  expect(log.some((e: any) => e.taskId === task.id && e.site === 'shop.example' && e.action === 'click' && e.kind === 'purchase' && e.outcome === 'approved')).toBe(true);
+  expect(log.some((e: any) => e.site === 'blocked.example' && e.outcome === 'refused')).toBe(true);
   expect(JSON.stringify(log)).not.toContain('secret-page-text-7Q');
   const local = await inExtension<{ log: unknown[] }>(`chrome.storage.local.get('log')`);
   expect(JSON.stringify(local.log)).not.toContain('secret-page-text-7Q');

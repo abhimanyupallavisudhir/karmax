@@ -24,6 +24,7 @@
 import {
   cellAt, looserCell, nextPreset, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, ROW_LABELS, ROWS, strictestTable, strictness, tableOf, taskTable,
   type ActionKind, type AutonomySettings, type Cell, type Place, type Preset, type Row, type Table, type TaskAutonomy,
+  siteKeyProblem,
 } from '../../domain/autonomy.js';
 import type { AutonomyTables } from './tables.js';
 import { pageAmount } from './intents.js';
@@ -153,7 +154,8 @@ export function shortcutsFor(settings: AutonomySettings, action: Action, authori
   if (input?.sharing) return [];
   if (input?.taskChain && strictness(input.taskChain[action.row]) > 0) return [];
   const out: Shortcut[] = [];
-  if (action.place) out.push({ kind: 'here', label: action.kind === 'open' ? `Always allow ${action.place.key}` : `Always allow this on ${action.place.key}` });
+  // Only a place an exception can name (siteKeyProblem): never a button its route then refuses.
+  if (action.place && !(action.place.kind === 'site' && siteKeyProblem(action.place.key))) out.push({ kind: 'here', label: action.kind === 'open' ? `Always allow ${action.place.key}` : `Always allow this on ${action.place.key}` });
   const table = tableOf(settings);
   const looser = looserCell(action.row, table[action.row], authorizerChosen);
   if (looser) out.push({ kind: 'kind', label: `${ROW_LABELS[action.row]}: ${looser === 'do' ? 'always allow' : 'your Authorizer decides'}` });
