@@ -50,11 +50,15 @@ backup_checksums() (
 )
 
 # The checksums are signed by the same installation key (DB-10). $1 is the
-# app invocation: `exec -T app` for the live app, `run --rm --no-deps -T app`
-# for a validated candidate.
+# app invocation: `live` for the live app, `run --rm --no-deps -T app` for a
+# validated candidate.
 sign_checksums() (
   destination=$1; shift
-  dc "$@" npm run --silent backup -- --sign-checksums < "$destination/SHA256SUMS" > "$destination/SHA256SUMS.sig"
+  if [ "$1" = live ]; then
+    app_exec npm run --silent backup -- --sign-checksums < "$destination/SHA256SUMS" > "$destination/SHA256SUMS.sig"
+  else
+    dc "$@" npm run --silent backup -- --sign-checksums < "$destination/SHA256SUMS" > "$destination/SHA256SUMS.sig"
+  fi
 )
 
 # Every deployment secret except the vault key (SS-2): the vault's data keys
@@ -381,7 +385,7 @@ wait_ready() {
   # installation boots for minutes (2026-11-08), and counting attempts made
   # the wait depend on how long each `docker exec` took.
   deadline=$(( $(date +%s) + ${KARMAX_READY_TIMEOUT_SECONDS:-600} ))
-  until dc exec -T app node -e "fetch('http://127.0.0.1:4505/api/health/ready',{signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1; do
+  until app_exec node -e "fetch('http://127.0.0.1:4505/api/health/ready',{signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
       dc ps
       dc logs --tail=100 app temporal >&2 || true
@@ -465,12 +469,14 @@ cmd_up() {
   if release_image=$(recorded_release_image); then
     note "Starting PostgreSQL, Temporal, Karmax ($release_image), and Caddy…"
     use_release_image "$release_image" || die 'could not build PostgreSQL and Caddy'
-    dc up -d --remove-orphans
   else
     note 'Building and starting PostgreSQL, Temporal, Karmax, and Caddy…'
-    dc up -d --build --remove-orphans
+    build_images || die 'could not build the images'
   fi
+  # A changed .turnkey.env or image replaces the running app: it drains first.
+  up_stack || die 'could not start the stack'
   wait_ready || die 'Karmax failed its readiness check'
+  hand_off
   wait_edge_serving || die 'Caddy failed to start'
   print_finish
 }
@@ -554,7 +560,7 @@ cmd_doctor() {
   report_app_role
   # Names the store; an S3 one must accept a write, read-back and delete.
   objects_ok=1
-  dc exec -T app npm run --silent object-store-check < /dev/null || objects_ok=''
+  app_exec npm run --silent object-store-check < /dev/null || objects_ok=''
   # Off-host PostgreSQL backups: no WAL waiting longer than 10 minutes, and a
   # base backup within the interval (deploy/postgres/pg-backup.sh status).
   backups_ok=1
@@ -607,8 +613,8 @@ cmd_configure_backups() {
   fi
   mv "$staged" "$ENV_FILE"
   note 'Restarting PostgreSQL with WAL archiving to the bucket, and starting base backups…'
-  dc up -d --remove-orphans
-  wait_ready || die 'Karmax failed its readiness check after enabling backups'
+  up_stack && wait_ready || die 'Karmax failed its readiness check after enabling backups'
+  hand_off
   note 'The first base backup is starting now (./deploy/karmax logs pg-backup); doctor passes once it is in the bucket.'
 }
 
@@ -707,7 +713,8 @@ cmd_deploy_repository_edge() {
   fi
   mv "$staged" "$ENV_FILE"
   note 'Restarting the app with it…'
-  dc up -d --no-build app && wait_ready || die 'Karmax failed its readiness check after enabling the edge'
+  up_stack --app && wait_ready || die 'Karmax failed its readiness check after enabling the edge'
+  hand_off
   note 'Sandboxes now save resources through the edge.'
 }
 
@@ -741,7 +748,8 @@ cmd_deploy_agent_mail_edge() {
   fi
   mv "$staged" "$ENV_FILE"
   note 'Restarting the app with it…'
-  dc up -d --no-build app && wait_ready || die 'Karmax failed its readiness check after enabling agent mail'
+  up_stack --app && wait_ready || die 'Karmax failed its readiness check after enabling agent mail'
+  hand_off
   note "Organizations without their own mail provider now get addresses on $domain."
 }
 
@@ -770,7 +778,8 @@ cmd_deploy_artifact_edge() {
   fi
   mv "$staged" "$ENV_FILE"
   note 'Restarting the app with it…'
-  dc up -d --no-build app && wait_ready || die 'Karmax failed its readiness check after enabling the artifact edge'
+  up_stack --app && wait_ready || die 'Karmax failed its readiness check after enabling the artifact edge'
+  hand_off
   note 'Saved Review files are now served from the edge.'
 }
 
@@ -811,16 +820,16 @@ cmd_backup() {
   # createBackup requires callers to acknowledge that those component snapshots
   # are not all taken at one instant; without this flag every automated update
   # fails before it can pull the commit that would fix the updater.
-  dc exec -T app npm run backup -- --allow-running "$temporary"
-  dc cp "app:$temporary" "$staging/control-plane"
-  dc exec -T app rm -rf "$temporary"
+  app_exec npm run backup -- --allow-running "$temporary"
+  app_cp "$temporary" "$staging/control-plane"
+  app_exec rm -rf "$temporary"
   note 'Dumping Karmax and Temporal PostgreSQL data…'
   dc exec -T postgresql pg_dump -U temporal -Fc karmax > "$staging/karmax.dump"
   dc exec -T postgresql pg_dump -U temporal -Fc temporal > "$staging/temporal.dump"
   dc exec -T postgresql pg_dump -U temporal -Fc temporal_visibility > "$staging/temporal-visibility.dump"
   copy_deployment_secrets "$staging/deployment-secrets"
   backup_checksums "$staging"
-  sign_checksums "$staging" exec -T app
+  sign_checksums "$staging" live
   chmod -R go-rwx "$staging"
   mv "$staging" "$destination"
   trap - EXIT
@@ -844,15 +853,15 @@ cmd_backup_candidate() {
   note 'Taking an online Karmax snapshot with the validated candidate…'
   if ! dc run --rm --no-deps app npm run backup -- --allow-running "$temporary"; then
     rm -rf "$destination"
-    dc exec -T app rm -rf "$temporary" >/dev/null 2>&1 || true
+    app_exec rm -rf "$temporary" >/dev/null 2>&1 || true
     return 1
   fi
-  if ! dc cp "app:$temporary" "$destination/control-plane"; then
+  if ! app_cp "$temporary" "$destination/control-plane"; then
     rm -rf "$destination"
-    dc exec -T app rm -rf "$temporary" >/dev/null 2>&1 || true
+    app_exec rm -rf "$temporary" >/dev/null 2>&1 || true
     return 1
   fi
-  if ! dc exec -T app rm -rf "$temporary"; then rm -rf "$destination"; return 1; fi
+  if ! app_exec rm -rf "$temporary"; then rm -rf "$destination"; return 1; fi
   note 'Dumping PostgreSQL data…'
   # The first deployment of PostgreSQL support still has all authoritative
   # application state in the SQLite files captured above; its karmax database
@@ -1052,6 +1061,289 @@ data_epoch() {
   printf '%s\n' "$epoch"
 }
 
+# ── Deploy drain (wiki planned/deploy-drain) ────────────────────────────────
+# With KARMAX_DEPLOY_DRAIN_MINUTES (in .turnkey.env; 0 or unset: off) an update
+# does not stop the running app: it asks it to drain (stop taking work, keep
+# its running agent turns, and their tool calls, up to that many minutes),
+# starts the new release beside it, and hands people over once the new one is
+# ready. The old app exits when its last turn is done, or ends what still runs
+# at the deadline (retried at once on the new release). The update waits for
+# none of it, and any failure to drain stops the old app as before.
+
+drainer_name() { printf '%s-app-draining\n' "${COMPOSE_PROJECT_NAME:-karmax}"; }
+
+# The live release's app container: the one Compose runs that is not draining.
+# (`compose exec app` would pick the drainer, the lower container number.)
+live_app_id() {
+  for id in $(dc ps -q app 2>/dev/null); do
+    case "$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)" in
+      "/$(drainer_name)") ;;
+      *) printf '%s\n' "$id"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Run a command in the live app, stdin attached, no TTY: by Compose, unless a
+# drainer runs beside it. No live app: fails (returns 1) as a failed `dc exec`
+# would, so a caller's cleanup still runs.
+app_exec() {
+  if [ -z "$(docker ps -q --filter "name=^/$(drainer_name)$" 2>/dev/null)" ]; then dc exec -T app "$@"; return; fi
+  live=$(live_app_id) || { echo 'karmax: the app is not running' >&2; return 1; }
+  docker exec -i "$live" "$@"
+}
+# `compose cp app:PATH DEST`, from the live app as app_exec runs in it, never the drainer;
+# no live app: fails (returns 1), so cmd_backup_candidate removes its partial backup.
+app_cp() {
+  if [ -z "$(docker ps -q --filter "name=^/$(drainer_name)$" 2>/dev/null)" ]; then dc cp "app:$1" "$2"; return; fi
+  live=$(live_app_id) || { echo 'karmax: the app is not running' >&2; return 1; }
+  docker cp "$live:$1" "$2"
+}
+
+# What a container uses now, in MiB (the page cache it can drop not counted).
+container_mb() {
+  docker stats --no-stream --format '{{.MemUsage}}' "$1" | awk '{
+    value = $1; unit = $1; sub(/[A-Za-z]+$/, "", value); sub(/^[0-9.]+/, "", unit)
+    factor = unit == "GiB" ? 1024 : unit == "MiB" ? 1 : unit == "KiB" ? 1 / 1024 : unit == "B" ? 1 / 1048576 : 0
+    if (!factor) exit 1
+    printf "%d\n", value * factor }'
+}
+
+# The host's available memory, in MiB.
+host_available_mb() { awk '/^MemAvailable:/ { printf "%d\n", $2 / 1024 }' /proc/meminfo; }
+
+# The drainer's phase, as it writes it in its own container.
+# The liveness rules a container or image follows (its io.tavya.liveness label), empty when it has none.
+liveness_rules() {
+  docker inspect -f '{{index .Config.Labels "io.tavya.liveness"}}' "$1" 2>/dev/null | sed -n 's/^\([0-9][0-9]*\)$/\1/p'
+}
+
+drain_phase() {
+  docker exec "$1" sh -c 'cat "$KARMAX_DRAIN_CONTROL/state.json" 2>/dev/null' 2>/dev/null \
+    | sed -n 's/.*"phase":"\([a-z-]*\)".*/\1/p'
+}
+
+# Write a request into the app's own drain control directory, as root: the app
+# accepts only those (src/runtime/deploy-drain.ts). An app from before the drain
+# has no such directory, and refuses.
+drain_request() {
+  docker exec -u 0 "$1" sh -c 'd=${KARMAX_DRAIN_CONTROL:-}; [ -n "$d" ] && [ -d "$d" ] || exit 3
+    printf "%s\n" "$2" > "$d/.$1" && mv "$d/.$1" "$d/$1"' sh "$2" "$3"
+}
+
+# A drain an earlier update started ends now: what its turns still do stops,
+# and resumes on the release this update brings up. A finished one is removed.
+end_earlier_drains() {
+  for id in $(docker ps -aq --filter "name=^/$(drainer_name)$"); do
+    if [ "$(docker inspect -f '{{.State.Running}}' "$id")" = true ]; then
+      note "Ending the previous release's drain: its turns resume on the next release…"
+      docker stop -t 60 "$id" >/dev/null || true
+    fi
+    docker rm -f "$id" >/dev/null 2>&1 || true
+  done
+}
+
+# Never below what it uses now and half again, nor below 512 MiB more: a
+# drainer stopped for memory loses its turns, as a deploy without a drain does.
+limit_drainer_memory() {
+  cap=$(( $2 * 3 / 2 )); [ "$cap" -ge $(( $2 + 512 )) ] || cap=$(( $2 + 512 ))
+  current=$(( $(docker inspect -f '{{.HostConfig.Memory}}' "$1") / 1048576 ))
+  if [ "$current" -gt 0 ] && [ "$cap" -ge "$current" ]; then return 0; fi
+  if docker update --memory "${cap}m" --memory-swap "${cap}m" "$1" >/dev/null 2>&1; then
+    note "The draining release may use ${cap} MiB (it uses $2 MiB; its cap was ${current} MiB)."
+  else
+    note "Could not lower the draining release's memory cap; it keeps ${current} MiB."
+  fi
+}
+
+# Ask the live app to drain. $1 and $2: the previous and target data epochs.
+# Sets DRAINER when it drains; otherwise `up` stops it, as before.
+start_drain() {
+  DRAINER=''
+  minutes=$(env_value KARMAX_DEPLOY_DRAIN_MINUTES)
+  case "$minutes" in ''|*[!0-9]*) minutes=0 ;; esac
+  if [ "$minutes" -le 0 ]; then
+    live_app_id >/dev/null && note 'No drain (KARMAX_DEPLOY_DRAIN_MINUTES is off): running agent turns stop, and resume on the new app.'
+    return 0
+  fi
+  if [ "$1" = unknown ] || [ "$2" = unknown ]; then
+    note "No drain: the running release's data epoch is unknown here; it stops as before."
+    return 0
+  fi
+  if [ "$1" != "$2" ]; then
+    note "No drain across data epochs $1 -> $2: the previous release could not run on the new data; it stops as before."
+    return 0
+  fi
+  old=$(live_app_id) || return 0
+  # Both releases judge each other's records on the shared volume (agent
+  # records, work profiles, slot leases, anchors): only by the same rules, or
+  # each takes the other's for orphans (io.tavya.liveness, src/util/process-liveness.ts).
+  old_rules=$(liveness_rules "$old"); new_rules=$(liveness_rules "$(app_image)")
+  if [ -z "$old_rules" ] || [ "$old_rules" != "$new_rules" ]; then
+    note "No drain: the two releases judge each other's processes differently (liveness rules ${old_rules:-none} -> ${new_rules:-none}); it stops as before."
+    return 0
+  fi
+  if ! use=$(container_mb "$old") || [ -z "$use" ]; then note 'No drain: could not read what the app uses; it stops as before.'; return 0; fi
+  available=$(host_available_mb)
+  floor=$(env_value KARMAX_DEPLOY_DRAIN_MIN_FREE_MB)
+  case "$floor" in ''|*[!0-9]*) floor=1536 ;; esac
+  # The new release boots beside the drainer: about as much again, and a margin.
+  if [ "${available:-0}" -lt $(( use + floor )) ]; then
+    note "No drain: ${available:-?} MiB free, and the new release needs about $(( use + floor )) MiB beside the old one; it stops as before."
+    return 0
+  fi
+  if ! drain_request "$old" drain "{\"minutes\":$minutes}" 2>/dev/null; then
+    note 'The previous release cannot drain (it predates draining); it stops as before.'
+    return 0
+  fi
+  waited=0
+  while :; do
+    phase=$(drain_phase "$old")
+    [ "$phase" = draining ] && break
+    waited=$(( waited + 1 ))
+    if [ "$phase" = refused ] || [ "$waited" -gt 30 ]; then
+      note "The previous release did not drain (${phase:-no answer}); it stops as before."
+      return 0
+    fi
+    sleep 1
+  done
+  # Out of Compose's way: not restarted when it exits, named apart, smaller.
+  docker update --restart=no "$old" >/dev/null 2>&1 || note "Could not turn off the draining release's restart policy."
+  if ! docker rename "$old" "$(drainer_name)"; then
+    note 'Could not set the draining release aside; it stops as before.'
+    return 0
+  fi
+  limit_drainer_memory "$old" "$use"
+  DRAINER=$old
+  note "The previous release drains its running turns for up to $minutes min beside this one."
+}
+
+# The new release beside the drainer: every other service as usual, then a
+# second app container (Compose keeps the old one, which it would otherwise
+# stop), then Caddy, whose health check finds whichever app serves.
+# With `--app` (up_stack's), only the second app: its dependencies already
+# serve the drainer, and the command changed the app's settings alone.
+up_beside_drainer() {
+  if [ -z "${1:-}" ]; then
+    others=$(dc config --services | grep -vx -e app -e caddy | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    dc up -d --no-build --remove-orphans $others || return
+  fi
+  dc up -d --no-build --no-deps --no-recreate --scale app=2 app || return
+  [ -n "${1:-}" ] || dc up -d --no-build --no-deps caddy
+}
+
+# The new release serves: people move over from the drainer, and the live app
+# takes the usual container name (Compose numbers a scaled container anew).
+hand_off() {
+  if [ -n "${DRAINER:-}" ]; then
+    drain_request "$DRAINER" handoff '{}' >/dev/null 2>&1 \
+      || note 'Could not tell the draining release to hand off; it does by itself within 10 minutes.'
+  fi
+  live=$(live_app_id) || return 0
+  usual="${COMPOSE_PROJECT_NAME:-karmax}-app-1"
+  [ "$(docker inspect -f '{{.Name}}' "$live")" = "/$usual" ] || docker rename "$live" "$usual" 2>/dev/null || true
+}
+
+# A failed update ends the drain now: its turns resume on whatever runs next.
+end_drain_now() {
+  [ -n "${DRAINER:-}" ] || return 0
+  docker stop -t 60 "$DRAINER" >/dev/null 2>&1 || true
+  docker rm -f "$DRAINER" >/dev/null 2>&1 || true
+  DRAINER=''
+}
+
+# Every app container but the drainer, running or not: one that failed to start
+# beside it, replaced while the drainer keeps its turns.
+remove_live_apps() {
+  for id in $(dc ps -aq app 2>/dev/null); do
+    [ "$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)" = "/$(drainer_name)" ] || docker rm -f "$id" >/dev/null 2>&1 || true
+  done
+}
+
+# The drainer still running, as Compose lists the app's containers.
+running_drainer() {
+  for id in $(dc ps -q app 2>/dev/null); do
+    [ "$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)" != "/$(drainer_name)" ] || { printf '%s\n' "$id"; return 0; }
+  done
+}
+
+# The data epoch of the release the live app runs (its image's revision);
+# fails when this checkout does not know that revision.
+live_epoch() {
+  live=$(live_app_id) || return 1
+  revision=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$live" 2>/dev/null) || return 1
+  [ -n "$revision" ] && git -C "$ROOT_DIR" cat-file -e "$revision^{commit}" 2>/dev/null || return 1
+  data_epoch "$revision"
+}
+
+# Whether bringing the stack up replaces the live app. Compose recreates a
+# container whose configuration hash (environment, mounts, limits…) or image
+# changed: `karmax up` after an edit of .turnkey.env does, on the same image
+# (2026-12-18: KARMAX_DERIVER=on restarted 5 running turns on tavya.io). What
+# cannot be read counts as replaced, so it drains rather than kills.
+app_replaced() {
+  live=$(live_app_id) || return 1
+  want=$(dc config --hash app 2>/dev/null | awk '$1 == "app" { print $2 }')
+  have=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$live" 2>/dev/null) || return 0
+  [ -n "$want" ] && [ "$want" = "$have" ] || return 0
+  app_image_id=$(docker image inspect -f '{{.Id}}' "$(app_image)" 2>/dev/null) || return 0
+  [ "$app_image_id" != "$(docker inspect -f '{{.Image}}' "$live" 2>/dev/null)" ]
+}
+
+# Bring the stack up as .turnkey.env and the checkout say. Every `up` that may
+# replace the running app goes through here (tests/deploy-drain-script.test.ts
+# holds the script to it), so none ends its running turns without the drain:
+# - it replaces the app: an earlier drain ends, and this one drains the app
+#   (start_drain: when the switch is on, and only within one data epoch);
+# - it does not: the app stays, and so does a drainer still finishing its turns
+#   (a plain `up` would scale the app back to one container and stop it).
+# Options: --epochs RUNNING TARGET (the update knows them; else the live app's
+# image and the checkout say), --force (new secret files: replace it anyway),
+# --app (only the app and what it depends on, as `up app`: a command that
+# changed only the app's settings recreates nothing else whose configuration
+# drifted). Never builds: `up` and `update` build their images first.
+# Sets DRAINER; the caller hands off once the app is ready.
+up_stack() {
+  up_force='' up_from='' up_to='' up_app=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --force) up_force=1; shift ;;
+      --app) up_app=1; shift ;;
+      --epochs) up_from=$2 up_to=$3; shift 3 ;;
+      *) die "up_stack: unknown option $1" ;;
+    esac
+  done
+  DRAINER=$(running_drainer)
+  if live_app_id >/dev/null && { [ -n "$up_force" ] || app_replaced; }; then
+    end_earlier_drains
+    [ -n "$up_from" ] || up_from=$(live_epoch) || up_from=unknown
+    [ -n "$up_to" ] || up_to=$(data_epoch HEAD) || up_to=unknown
+    start_drain "$up_from" "$up_to"
+  fi
+  if [ -n "$DRAINER" ]; then up_beside_drainer "$up_app"
+  elif [ -n "$up_force" ]; then dc up -d --force-recreate --no-build app
+  elif [ -n "$up_app" ]; then dc up -d --no-build app
+  else dc up -d --no-build --remove-orphans
+  fi
+}
+
+# A new app container on the same release and settings: what the app reads at
+# boot outside Compose ($KARMAX_HOME/karmax.env) changed. Drains like any
+# replacement; never `docker restart`, which ends every running turn.
+cmd_restart() {
+  need_docker
+  [ -f "$ENV_FILE" ] || die 'this instance is not configured'
+  # Another service restarts in place; the app is replaced through the drain.
+  if [ -n "${1:-}" ] && [ "$1" != app ]; then dc restart "$1"; return; fi
+  require_sealed_secrets_open
+  live_app_id >/dev/null || die 'the app is not running; start it with ./deploy/karmax up'
+  note 'Replacing the app container…'
+  up_stack --force && wait_ready || die 'Karmax failed its readiness check after the restart'
+  hand_off
+  note 'Restarted.'
+}
+
 cmd_update() {
   need_docker
   [ -f "$ENV_FILE" ] || die 'this instance is not configured'
@@ -1239,9 +1531,13 @@ cmd_update() {
   # certificate or DNS) does not gate the release.
   edge_before=0
   if edge_answers; then edge_before=1; fi
+  # A drain an earlier update left running ends now; this update's own starts
+  # if the switch is on (wiki planned/deploy-drain), and otherwise `up` stops
+  # the running app as ever (up_stack).
   app_ready=0
-  if dc up -d --remove-orphans && wait_ready; then
+  if up_stack --epochs "$previous_epoch" "$target_epoch" && wait_ready; then
     app_ready=1
+    hand_off
     if [ "$edge_before" = 0 ] || wait_edge; then
       cleanup_migration
       migration_backup=''
@@ -1258,6 +1554,8 @@ cmd_update() {
   # Reverting only code across an incompatible boundary would hide or overwrite
   # data. Preserve the candidate/data and stop serving instead; recovery must
   # repair forward or explicitly restore a coordinated pre-update backup.
+  # The release failed: the drain ends now, and its turns resume on what runs next.
+  end_drain_now
   if [ "$previous_epoch" != "$target_epoch" ]; then
     # A healthy app behind a broken edge keeps working its tasks; stopping it
     # would only add to the outage.
@@ -1297,10 +1595,10 @@ cmd_rotate_postgres_password() {
   mv "$staged" "$ENV_FILE"
   # PostgreSQL keeps running: the password is not part of its container's
   # configuration (compose.turnkey.yml, postgres_password), so Compose
-  # recreates only what signs in with it.
+  # recreates only what signs in with it (the app drains if it is among them).
   note 'Password changed. Restarting Temporal and the backups with it…'
-  dc up -d --no-build --remove-orphans
-  wait_ready || die 'Karmax failed its readiness check after the password change'
+  up_stack && wait_ready || die 'Karmax failed its readiness check after the password change'
+  hand_off
   report_app_role
   note 'PostgreSQL password rotated.'
 }
@@ -1354,7 +1652,7 @@ cmd_rotate_vault_key() {
     die "the app did not become ready on the new vault key. The previous key still opens the vault: mv $previous $current and start it (./deploy/karmax up), or fix the start and run this again"
   fi
   note 'Removing the previous key from the vault…'
-  dc exec -T app npm run --silent vault-key -- prune || die 'could not prune the previous key; the vault opens with the new key, and running this again finishes'
+  app_exec npm run --silent vault-key -- prune || die 'could not prune the previous key; the vault opens with the new key, and running this again finishes'
   retired="$SECRETS_DIR/vault_key.retired-$(date -u +%Y%m%dT%H%M%SZ)"
   mv "$previous" "$retired" || die "could not retire $previous"
   note 'Vault key rotated.'
@@ -1424,7 +1722,8 @@ cmd_seal_secrets() {
     die 'a vault key rotation is unfinished; finish it with ./deploy/karmax rotate-vault-key first'
   fi
   # The app must already have the access key, so its next start can unseal.
-  dc up -d --no-build app && wait_ready || die 'the app is not ready; fix that before sealing its secrets'
+  { up_stack --app && wait_ready; } || die 'the app is not ready; fix that before sealing its secrets'
+  hand_off
   sealed=''
   for pair in $SEALED_SECRETS; do
     file="$SECRETS_DIR/${pair%%:*}" name=${pair#*:}
@@ -1443,11 +1742,16 @@ cmd_seal_secrets() {
   done
   [ -n "$sealed" ] || { note 'Nothing to seal.'; return 0; }
   note 'Restarting the app on the sealed secrets…'
-  if ! { dc up -d --force-recreate --no-build app && wait_ready; }; then
+  if ! { up_stack --force && wait_ready; }; then
+    # The drainer still runs on the plain secrets: it keeps its turns while the
+    # app restarts on them too.
     for secret in $sealed; do mv "$SECRETS_DIR/$secret.unsealed" "$SECRETS_DIR/$secret"; done
-    dc up -d --force-recreate --no-build app || true
+    if [ -n "$DRAINER" ]; then remove_live_apps; up_beside_drainer || true
+    else dc up -d --force-recreate --no-build app || true
+    fi
     die 'the app did not start on the sealed secrets; the plain ones are back and the app restarted on them. See ./deploy/karmax logs'
   fi
+  hand_off
   for secret in $sealed; do rm -f "$SECRETS_DIR/$secret.unsealed"; done
   note "Sealed:$sealed. This disk no longer holds them in the clear."
   note 'Keep your off-host copy of vault_key: if the KMS key or its access is lost, nothing else opens the vault.'
@@ -1460,8 +1764,9 @@ Usage: ./deploy/karmax COMMAND
   up DOMAIN [PREVIEW-DOMAIN]  Configure or start the complete HTTPS stack
   doctor                       Validate configuration, containers, DNS, and HTTPS
   status                       Show service health
+  restart [SERVICE]            Restart one service in place (e.g. deriver); the app (the default)
+                               gets a new container, draining its running turns when the drain is on
   logs [SERVICE]               Follow logs (app by default)
-  restart SERVICE              Restart one service in place (e.g. deriver)
   backup [DIRECTORY]           Snapshot Karmax, object data and Temporal (never the vault key)
   prune-backups                Drop automatic snapshots past their retention
   prune-images                 Remove release images older than the running and rollback ones
@@ -1502,12 +1807,12 @@ case "$command" in
   doctor) cmd_doctor "$@" ;;
   status) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc ps ;;
   logs) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc logs -f --tail=200 "${1:-app}" ;;
-  restart) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; [ -n "${1:-}" ] || die 'usage: restart SERVICE'; dc restart "$1" ;;
   backup) cmd_backup "$@" ;;
   prune-backups) prune_backups ;;
   prune-images) need_docker; prune_release_images ;;
   restore) cmd_restore "$@" ;;
   update) cmd_update "$@" ;;
+  restart) cmd_restart "$@" ;;
   rotate-postgres-password) cmd_rotate_postgres_password "$@" ;;
   rotate-vault-key) cmd_rotate_vault_key "$@" ;;
   seal-secrets) cmd_seal_secrets "$@" ;;

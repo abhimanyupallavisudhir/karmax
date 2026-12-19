@@ -1034,6 +1034,24 @@ async function applyRoute() {
   // An address from before Memory was named (/…/wiki): the same page, its query and #entry kept.
   const memory = memoryAddress(`${location.pathname}${location.search}${location.hash}`);
   if (memory) return go(memory, { replace: true });
+  // An alert for a linked account (#1596: `?as=<its user id>`): this page is signed in to another
+  // account, so it says whose it is instead of switching accounts behind the person's back.
+  const as = new URLSearchParams(location.search).get('as');
+  if (as && S.user?.id && !S.publicView) {
+    const clean = new URL(location.href);
+    clean.searchParams.delete('as');
+    if (as === S.user.id) return go(`${clean.pathname}${clean.search}${clean.hash}`, { replace: true });
+    closeTaskDom();
+    S.otherAccount = { userId: as, url: clean.href, name: S.linkedAsks?.find((ask) => ask.linked?.accountId === as)?.linked.account };
+    S.tab = 'other-account';
+    renderRail();
+    renderMain();
+    if (!S.otherAccount.name) api('/api/user/account-links').then((links) => {
+      const account = links.links?.find((link) => link.userId === as);
+      if (account && S.tab === 'other-account' && S.otherAccount?.userId === as) { S.otherAccount.name = account.name; renderMain(); }
+    }, () => {});
+    return;
+  }
   const r = parseRoute(currentPath());
   S.storeOpen = r.storeKey || null;
   const renamed = renamedOrganizationPath(r);
@@ -5365,7 +5383,7 @@ function resumeAfterLimit() {
 // Why a request failed, in words; `exact` is what a report of it says.
 function failedResponse(res, body) {
   if (res.status !== 429) return Object.assign(new Error(body?.error || plainError(`HTTP ${res.status}`)),
-    { status: res.status, ...(body?.error ? {} : { exact: `HTTP ${res.status}` }) });
+    { status: res.status, ...(body?.code ? { code: body.code } : {}), ...(body?.error ? {} : { exact: `HTTP ${res.status}` }) });
   const error = rateLimitError(res, body);
   if (error.code === 'network_limit') holdRequests(error.retryAfterMs);
   return error;
@@ -6891,6 +6909,8 @@ async function boot() {
   // Account email (confirmation, password reset) only when the installation can send it.
   S.emailDelivery = session.emailDelivery === true;
   S.missedAlert = session.missedAlert || null;
+  // Accounts linked to this one (Profile → Notifications): their urgent asks alert here too.
+  S.linkedAccounts = session.linkedAccounts || 0;
   // Preferences that follow the person to every device (GET|PATCH /api/user/preferences).
   if (session.preferences) S.preferences = session.preferences;
   S.sso = session.sso || null;
@@ -7190,14 +7210,26 @@ async function loadInbox(changed) {
   const read = changed && all.every((id) => parts.has(id)) ? all.filter((id) => changed.has(id)) : all;
   const mine = new Map(read.map((id) => [id, (epochs.get(id) || 0) + 1]));
   for (const [id, epoch] of mine) epochs.set(id, epoch);
-  const inboxes = await Promise.all(read.map((id) => api(`/api/inbox?organizationId=${encodeURIComponent(id)}`)));
-  const fresh = read.filter((id, index) => epochs.get(id) === mine.get(id) && (parts.set(id, inboxes[index]), true));
-  if (read.length && !fresh.length) return;
+  // Each organization on its own (#1596): one refused or failed read keeps that
+  // organization's last snapshot and never silences the others' alerts.
+  const [settled, linked] = await Promise.all([
+    Promise.allSettled(read.map((id) => api(`/api/inbox?organizationId=${encodeURIComponent(id)}`))),
+    S.linkedAccounts ? api('/api/inbox/linked').then((answer) => answer.asks || [], () => null) : Promise.resolve([]),
+  ]);
+  const fresh = read.filter((id, index) => settled[index].status === 'fulfilled' && epochs.get(id) === mine.get(id)
+    && (parts.set(id, settled[index].value), true));
+  const linkedChanged = linked !== null && JSON.stringify(linked.map((ask) => ask.id)) !== JSON.stringify((S.linkedAsks || []).map((ask) => ask.id));
+  if (linked !== null) S.linkedAsks = linked.map(linkedInboxItem);
+  if (read.length && !fresh.length && !linkedChanged) {
+    const failed = settled.find((result) => result.status === 'rejected');
+    if (failed && !S.linkedAccounts) throw failed.reason;
+    return;
+  }
   const seen = S.announcedInbox;
   const before = S.inboxState;
   S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
-  S.announcedInbox = new Map(S.inbox.map((item) => [item.id, { rank: urgencyRank(item.urgency), at: Number(item.createdAt || 0) }]));
+  S.announcedInbox = new Map([...S.inbox, ...S.linkedAsks || []].map((item) => [item.id, { rank: urgencyRank(item.urgency), at: Number(item.createdAt || 0) }]));
   // What arrives about the task in front of the person is read as it arrives,
   // and is not announced to someone already looking at it…
   const arrived = inboxArrivals(seen, S.inbox);
@@ -7206,7 +7238,8 @@ async function loadInbox(changed) {
   // critical ask still sounds and shows as that level says (#1456: the owner,
   // on the task's page, heard nothing when its agent asked critically).
   const here = arrived.filter((item) => !item.unread && urgencyRank(item.urgency) >= urgencyRank('high'));
-  const arrivals = [...inboxArrivals(seen, S.inbox), ...here];
+  // A linked account's urgent ask alerts here as this account's own would (#1596).
+  const arrivals = [...inboxArrivals(seen, S.inbox), ...here, ...inboxArrivals(seen, S.linkedAsks || [])];
   announceInbox(arrivals, new Set(here.map((item) => item.id)));
   checkMissedAlert(arrivals).catch(() => {});
   updateBell();
@@ -7216,6 +7249,11 @@ async function loadInbox(changed) {
   // marks what is new and holds the For me view, so it follows the inbox too.
   if (S.tab === 'inbox' && !S.selected) scheduleHomeRefresh();
   else if (before !== undefined && before !== S.inboxState) refreshListQuietly();
+}
+// A linked account's ask as an alert draws it (GET /api/inbox/linked): what to do, whose, and its page.
+function linkedInboxItem(ask) {
+  return { id: ask.id, urgency: ask.urgency, unread: true, kind: 'linked', taskId: ask.taskId, createdAt: ask.createdAt, url: ask.url,
+    linked: { account: ask.account, accountId: ask.accountId }, alert: { title: ask.title, body: `For ${ask.account}`, tag: ask.tag } };
 }
 // What the lists draw from the inbox: which asks exist and which are unread.
 function inboxState(items) {
@@ -7928,7 +7966,7 @@ function applyChangeNotice(notice) {
   // or a preference that follows me (a dismissed recommendation).
   if (notice.own) {
     if (notice.area === 'inbox') scheduleInboxReload(notice);
-    else if (notice.area === 'user') readPreferences();
+    else if (notice.area === 'user') { readPreferences(); readAccountLinks(); }
     // Something of mine that belongs to no organization yet: one I just made.
     else scheduleStructureReload(notice);
     return;
@@ -9407,6 +9445,7 @@ function renderMain() {
   else if (S.tab === 'profile') content = profileView();
   else if (S.tab === 'settings') content = settingsView(proj);
   else if (S.tab === 'global') content = globalSettingsView();
+  else if (S.tab === 'other-account') content = otherAccountView();
 
   // Background refreshes (a WebSocket event fires renderMain while a task runs)
   // must not blow away whatever the user is mid-typing in #main. Snapshot the
@@ -9417,6 +9456,7 @@ function renderMain() {
   // Project tabs are real <a> links; installLinkRouter() handles the plain click.
   $('#project-local-checkout')?.addEventListener('click', () => openProjectCheckout(proj));
   if (isTaskListTab() && !(S.publicView && S.tab === 'home')) wireTasksView();
+  if (S.tab === 'other-account') wireOtherAccountView();
   if (S.tab === 'queue') wireQueueView();
   if (S.tab === 'wiki') wireWikiView(proj);
   if (S.tab === 'files') wireFilesView(proj);
@@ -10727,11 +10767,13 @@ function wireRowAsks(root = $('#main')) {
       const row = button.closest('[data-ask]');
       const action = rowDecisions.get(taskId)?.asks?.find((item) => item.id === row.dataset.ask)?.actions?.[Number(button.dataset.askAct)];
       if (!action?.route?.path) return failed(row);
+      const reason = action.reason ? await promptText(action.reason) : undefined;
+      if (action.reason && !reason?.trim()) return;
       button.disabled = true;
       const feedback = beginActionFeedback(button);
       let ok = false;
       try {
-        await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify(action.route.body ?? {}) });
+        await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify({ ...action.route.body, ...(reason ? { reason: reason.trim() } : {}) }) });
         ok = true;
         toast(answeredText(action));
         await done(undefined, row);
@@ -22819,15 +22861,19 @@ async function dismissTodo(v, item) {
 function answeredText(action) {
   const label = String(action?.label || '');
   return /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
-    : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : 'Allowed';
+    : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^Not charged\b/.test(label) ? 'Released'
+    : /^Charged\b/.test(label) ? 'Kept' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
 }
 // A request answered on its item (its `actions`): the request's own route.
 async function answerTodo(v, item, index, button) {
   const action = item?.actions?.[index];
   if (!action?.route?.path) return;
+  // An answer that needs a reason asks for it first (a payment's Not charged: what happened).
+  const reason = action.reason ? await promptText(action.reason) : undefined;
+  if (action.reason && !reason?.trim()) return;
   if (button) button.disabled = true;
   try {
-    await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify(action.route.body ?? {}) });
+    await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify({ ...action.route.body, ...(reason ? { reason: reason.trim() } : {}) }) });
     todoPatchLocal(v, item.id, { done: true, doneByLabel: 'You', doneAt: Date.now() });
     toast(answeredText(action));
   } catch (e) { toast(e.message, true); if (button) button.disabled = false; }
@@ -23207,7 +23253,8 @@ function statusTabItemHtml(v, item, state) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
     // A question's answer is its Reply (below), like any item's.
-    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
+    // A decided item may still offer its decider something (a settled payment's Not charged, wiki features/payments § Payments that didn't go through).
+    const act = derived && (!todoClosed(item) || (item.done && item.actions?.length)) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
       // Decided right here, through the request's own routes.
       ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
         // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).
@@ -36130,6 +36177,24 @@ function cardActionsHtml(card) {
     ? `<button class="btn sm" data-fund="${esc(card.id)}" data-currency="${esc(card.currency || 'usd')}" title="Match the limit you set with your bank">Raise limit</button>` : '')
     + (card.mayRevoke === true ? `<button class="btn sm danger" data-revoke="${esc(card.id)}">Revoke</button>` : '');
 }
+// A card's own rules (wiki features/payments § Card notes): its owner's note to agents and approvers
+// (advice) and "Only these merchants" (enforced), in one compact line under the card. Editable where
+// the reader may edit the card; a change saves at once. Only a person may loosen either.
+const CARD_RULES_TIP = 'Only the limit and the merchants are enforced. The note is advice: agents follow it, and approvers refuse a payment that goes against it.';
+function cardRulesHtml(card, attr, editable) {
+  const lock = (card.merchantLock || []).join(', ');
+  if (!editable) return card.note || lock
+    ? `<div class="card-rules task-sub">${card.note ? `<span class="card-note-text" title="Note to agents and approvers">“${esc(card.note)}”</span>` : ''}${lock ? `<span title="Only these merchants">${esc(lock)} only</span>` : ''}</div>` : '';
+  return `<div class="card-rules"><input class="card-note-input" ${attr} maxlength="500" value="${esc(card.note || '')}" placeholder="Note to agents, e.g. Compute only" aria-label="${esc(`Note on ${card.label}`)}" title="Note to agents and approvers">`
+    + `<input class="card-lock-input" ${attr} value="${esc(lock)}" placeholder="Any merchant" aria-label="${esc(`Only these merchants for ${card.label}`)}" title="Only these merchants, e.g. hetzner.com, aws.amazon.com">${policyTip(CARD_RULES_TIP)}</div>`;
+}
+// Save a card's note or merchants as its inputs change; `patch(id, body)` writes it.
+function wireCardRules(box, attrName, patch) {
+  box.querySelectorAll(`.card-note-input[${attrName}]`).forEach((input) => input.addEventListener('change', () =>
+    patch(input.getAttribute(attrName), { note: input.value }, input)));
+  box.querySelectorAll(`.card-lock-input[${attrName}]`).forEach((input) => input.addEventListener('change', () =>
+    patch(input.getAttribute(attrName), { merchantLock: input.value }, input)));
+}
 function paymentStatusLabel(status) {
   const raw = String(status || '');
   if (PAYMENT_STATUS_LABELS[raw]) return PAYMENT_STATUS_LABELS[raw];
@@ -36147,7 +36212,7 @@ function personalCardRow(card) {
   return `<div class="setting-row personal-row" ${attr}>
     <span class="setting-label">💳<span class="personal-what"><span class="personal-name" title="${esc(card.label)}">${esc(card.label)}</span><span class="personal-sites setting-muted" title="${esc(left)}">${card.last4 ? `•••• ${esc(card.last4)} · ` : ''}${esc(`${money(card.remaining, currency)} left`)}</span></span></span>
     <span class="setting-value"><input class="personal-select personal-limit" type="number" min="0.01" step="${currencyDigits(currency) ? (1 / 10 ** currencyDigits(currency)).toFixed(currencyDigits(currency)) : '1'}" ${attr}
-      value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}</span>
+      value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}${cardRulesHtml(card, attr, true)}</span>
     <span class="setting-actions"><button type="button" class="btn sm icon-btn danger" ${attr} data-pc-delete aria-label="Remove ${esc(card.label)}" title="Remove">×</button></span>
   </div>`;
 }
@@ -36174,6 +36239,7 @@ async function hydratePersonalCards(card) {
     delete people[button.dataset.unshare];
     void save(button.dataset.pc, { sharing: { people } }, button);
   }));
+  wireCardRules(box, 'data-pc', (id, body, control) => save(id, body, control));
   box.querySelectorAll('.personal-limit').forEach((input) => input.addEventListener('change', () => {
     const cap = toMinorUnits(input.value, own(input.dataset.pc)?.currency || 'usd');
     if (!(cap > 0)) { toast('The limit must be more than zero', true); input.value = fromMinorUnits(own(input.dataset.pc)?.cap || 0, own(input.dataset.pc)?.currency || 'usd'); return; }
@@ -36330,7 +36396,7 @@ function paymentsCard(scope) {
       <label class="form-row">Postal code<input class="card-postal" autocomplete="billing postal-code" /></label></div>
       <label class="form-row">Country<input class="card-country" placeholder="US" maxlength="2" autocomplete="billing country" /></label>
       </fieldset>
-      <details class="payment-restrictions"><summary>Merchant restrictions</summary><label class="form-row">Allowed domains<input class="card-merchants" placeholder="example.com, shop.example.com" /></label></details>
+      <details class="payment-restrictions"><summary>Note and merchants ${policyTip(CARD_RULES_TIP)}</summary><label class="form-row">Note to agents<input class="card-note" maxlength="500" placeholder="e.g. Compute only" /></label><label class="form-row">Only these merchants<input class="card-merchants" placeholder="Any; e.g. hetzner.com, aws.amazon.com" /></label></details>
     </div>
     <button class="btn primary" data-addcard="${scope}">Add card</button>
     </details>
@@ -36830,9 +36896,16 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
     const list = box.querySelector('.cards-list');
     list.innerHTML = cards.length
       ? cards.map((c) => `<div class="queue-item"><div style="flex:1"><b>${esc(c.label)}</b> ${c.last4 ? `<span class="mono">•••• ${esc(c.last4)}</span>` : ''}${c.status && c.status !== 'active' ? ` <span class="chip">${esc(paymentStatusLabel(c.status))}</span>` : ''}
-          <div class="task-sub">${esc(money(c.remaining ?? c.available, c.currency))} of ${esc(money(c.cap, c.currency))} left${c.merchantLock?.length ? ` · ${c.merchantLock.map(esc).join(', ')} only` : ''}</div></div>
+          <div class="task-sub">${esc(money(c.remaining ?? c.available, c.currency))} of ${esc(money(c.cap, c.currency))} left</div>
+          ${c.status === 'canceled' ? '' : cardRulesHtml(c, `data-card-rules="${esc(c.id)}"`, c.mayEdit === true)}</div>
         ${cardActionsHtml(c)}</div>`).join('')
       : '<div class="setting-muted">No cards</div>';
+    wireCardRules(list, 'data-card-rules', async (id, body, control) => {
+      control.disabled = true;
+      try { await api(`/api/cards/${encodeURIComponent(id)}${orgQ ? `?${orgQ}` : ''}`, { method: 'PATCH', body: JSON.stringify(body) }); toast('Saved'); }
+      catch (e) { toast(plainError(e.message), true); }
+      finally { control.disabled = false; renderCards(); }
+    });
     list.querySelectorAll('[data-fund]').forEach((b) => b.addEventListener('click', async () => {
       const currency = b.dataset.currency || 'usd';
       const amt = await promptText(`Raise this card’s limit by how much (${currency.toUpperCase()})? Raise it with your bank first — ${siteName()} only mirrors the figure.`);
@@ -36865,6 +36938,7 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
         label: field('.card-label') || 'Card',
         cap: Math.round(Number(field('.card-cap') || 0) * 100),
         merchantLock: field('.card-merchants').split(',').map((value) => value.trim()).filter(Boolean),
+        note: field('.card-note') || undefined,
         details: {
           number: field('.card-number'),
           cvc: field('.card-cvc'),
@@ -36874,7 +36948,7 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
         },
       });
       // Clear the secret half from the DOM as soon as it has been vaulted.
-      for (const name of ['.card-label', '.card-cap', '.card-merchants', '.card-number', '.card-expiry',
+      for (const name of ['.card-label', '.card-cap', '.card-merchants', '.card-note', '.card-number', '.card-expiry',
         '.card-cvc', '.card-line1', '.card-city', '.card-postal', '.card-country'])
         box.querySelector(name).value = '';
       toast('Card added');
@@ -37970,7 +38044,7 @@ async function hydratePersonalBrowser(card) {
     try { await api(path, init); if (done) toast(done); } catch (error) { toast(plainError(error.message), true); }
     await refresh();
   };
-  view = { browsers: [], sites: {}, log: [], sharing: {}, otherSites: 'allow', answeredBy: 'me', authorizerDecisions: [], ...view };
+  view = { browsers: [], sites: {}, log: [], sharing: {}, otherSites: 'allow', ordinaryActions: 'allow', answeredBy: 'me', authorizerDecisions: [], ...view };
   const browsers = view.browsers.map((b) => `<div class="setting-row personal-row">
       <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.browser)}</span><span class="personal-sites setting-muted">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
       <span class="setting-value"></span>
@@ -38007,7 +38081,7 @@ async function hydratePersonalBrowser(card) {
   const answeredBy = `<div class="setting-row"><span class="setting-label">Browser requests answered by ${policyTip('Who answers agents’ requests to use your browser, a site, or an action there. Payments always come to you.')}</span>
       <span class="setting-value"><select class="personal-select" data-answered-by aria-label="Browser requests answered by">${BROWSER_ANSWERED_BY.map(([value, label]) =>
         `<option value="${value}"${view.answeredBy === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>${view.answeredBy !== 'me' && !view.authorizerChosen
-        ? ' <span class="chip" title="Choose one under My Authorizer; until then requests come to you.">No Authorizer chosen</span>' : ''}</span><span class="setting-actions"></span></div>
+        ? ' <button type="button" class="chip chip-link" data-choose-authorizer title="Requests come to you until you choose one. Choose one under My Authorizer.">No Authorizer chosen</button>' : ''}</span><span class="setting-actions"></span></div>
       ${decisions || view.answeredBy !== 'me' ? `<details class="browser-log browser-authorizer-decisions"><summary>Decided by your Authorizer</summary>${decisions || '<div class="queue-empty">Nothing yet.</div>'}</details>` : ''}`;
   // Sign-ins the person gave tasks from the extension (wiki features/browser-extension § Sign-in handover).
   const signIns = (view.signIns || []).map((g) => {
@@ -38034,6 +38108,8 @@ async function hydratePersonalBrowser(card) {
       ${answeredBy}
       <div class="setting-row"><span class="setting-label">Other sites ${policyTip('Email, banking, payment, password and government sites always ask first.')}</span>
         <span class="setting-value"><select class="personal-select" data-other-sites aria-label="Other sites"><option value="allow"${view.otherSites === 'allow' ? ' selected' : ''}>Allow</option><option value="ask"${view.otherSites === 'ask' ? ' selected' : ''}>Ask me first</option></select></span><span class="setting-actions"></span></div>
+      <div class="setting-row"><span class="setting-label">Actions on ordinary sites ${policyTip('Sending, posting, deleting and uploading. Payments and security changes always ask first, and so does everything on email, banking and other sensitive sites.')}</span>
+        <span class="setting-value"><select class="personal-select" data-ordinary-actions aria-label="Actions on ordinary sites"><option value="allow"${view.ordinaryActions !== 'ask' ? ' selected' : ''}>Don’t ask</option><option value="ask"${view.ordinaryActions === 'ask' ? ' selected' : ''}>Ask first</option></select></span><span class="setting-actions"></span></div>
       ${siteRows}
       ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
       <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>`;
@@ -38054,6 +38130,17 @@ async function hydratePersonalBrowser(card) {
     send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ answeredBy: event.currentTarget.value }) }, 'Saved'));
   box.querySelector('[data-other-sites]')?.addEventListener('change', (event) =>
     send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ otherSites: event.currentTarget.value }) }, 'Saved'));
+  box.querySelector('[data-ordinary-actions]')?.addEventListener('change', (event) =>
+    send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ ordinaryActions: event.currentTarget.value }) }, 'Saved'));
+  // “No Authorizer chosen”: one click to choosing one, under My Authorizer on this page.
+  box.querySelector('[data-choose-authorizer]')?.addEventListener('click', () => {
+    const section = document.querySelector('#profile-personal [data-personal="avatars"]');
+    if (!section) return;
+    section.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    section.classList.add('flash');
+    setTimeout(() => section.classList.remove('flash'), 1600);
+    section.querySelector('select')?.focus({ preventScroll: true });
+  });
   const putSite = (site, rule) => send(`/api/user/browser/sites/${encodeURIComponent(site)}`, { method: 'PUT', body: JSON.stringify(rule) }, 'Saved');
   box.querySelectorAll('[data-site-access]').forEach((select) => select.addEventListener('change', () =>
     putSite(select.dataset.site, { ...view.sites[select.dataset.site], access: select.value })));
@@ -39477,10 +39564,13 @@ function inboxRowLabel(item) {
     const days = Math.max(0, Math.ceil((item.subject.expiresAt - Date.now()) / 86_400_000));
     return `Sign-in expires ${days ? `in ${days} day${days === 1 ? '' : 's'}` : 'today'} — renew it`;
   }
+  if (item.linked) return `for ${item.linked.account}`;
+  if (item.kind === 'test') return 'test';
   return item.kind === 'update' ? (item.task?.status || 'update') : item.kind.replaceAll('-', ' ');
 }
 // What a row is about, for rows that are not a task's (resource asks, logins).
 function inboxTitle(item, fallback = item.kind) {
+  if (item.linked || item.subject?.kind === 'test') return item.alert?.title || fallback;
   if (item.subject?.kind === 'credential') return `${item.subject.provider}:${item.subject.account}`;
   if (item.subject?.kind === 'storage') return `Storage · ${formatBytes(item.subject.retainedBytes)} of ${formatBytes(item.subject.quotaBytes)}`;
   if (item.subject?.kind === 'compute') return `${siteName()} credits · $${(item.subject.usedMicros / 1e6).toFixed(2)} of $${(item.subject.creditMicros / 1e6).toFixed(2)}`;
@@ -40279,6 +40369,23 @@ async function forgetPushDevice() {
     await subscription.unsubscribe();
   } catch {}
 }
+// A linked account's ask opened here (`?as=`): whose it is, and its address to open in that account's window.
+function otherAccountView() {
+  const other = S.otherAccount || {};
+  const name = other.name || 'your other account';
+  return `<div class="card other-account">
+    <div class="section-h">Open in your ${esc(name)} window</div>
+    <p class="setting-muted">This ask is for ${esc(name)}; this window is signed in as ${esc(S.user?.name || S.user?.email || 'you')}.</p>
+    <div class="other-account-link"><input readonly id="other-account-url" aria-label="Link" value="${esc(other.url || '')}"/><button class="btn sm primary" id="other-account-copy" type="button">Copy link</button></div>
+  </div>`;
+}
+function wireOtherAccountView() {
+  $('#other-account-copy')?.addEventListener('click', async () => {
+    const input = $('#other-account-url');
+    try { await navigator.clipboard.writeText(input.value); toast('Link copied'); }
+    catch { input.select(); toast('Select the link and copy it', true); }
+  });
+}
 // A tapped push opens its page in this console, in place (web/service-worker.js; the app's own listener below).
 function openPushedUrl(path) {
   try {
@@ -40773,6 +40880,62 @@ async function wirePushDevices() {
   await paint().catch((error) => toast(error.message, true));
 }
 
+// ── Linked accounts (#1596, wiki features/push-and-voice § Alerts reach the person, once) ─
+// Someone with two tavya accounts hears the other's high and critical asks here
+// (its title and task link only). Linking takes a fresh sign-in to both: one
+// asks by email, the other accepts; either unlinks. A request one cannot make
+// yet (an old sign-in) offers "Sign in again" in place, which keeps this session.
+function accountLinksHtml(state) {
+  const row = (label, value, actions) => `<div class="setting-row account-link"><span class="setting-label">${label}</span><span class="setting-value setting-muted">${value}</span><span class="setting-actions">${actions}</span></div>`;
+  const who = (person) => `<span${person.email ? ` title="${esc(person.email)}"` : ''}>${esc(person.name)}</span>`;
+  return `<div class="setting-row"><span class="setting-label nowrap">Linked accounts ${policyTip('Your other tavya accounts. Their high and critical asks alert here too, with just the title and a link.')}</span>
+      <span class="setting-value"></span>
+      <span class="setting-actions"><button class="btn sm" type="button" id="account-link-add">Link</button></span></div>
+    ${state.links.map((person) => row(who(person), 'Linked', `<button type="button" class="btn sm" data-account-unlink="${esc(person.userId)}">Unlink</button>`)).join('')}
+    ${state.incoming.map((person) => row(who(person), 'Wants to link', `<button type="button" class="btn sm primary" data-account-accept="${esc(person.userId)}">Link</button><button type="button" class="btn sm" data-account-unlink="${esc(person.userId)}">Decline</button>`)).join('')}
+    ${state.outgoing.map((request) => row(esc(request.email), 'Waiting for that account to accept', `<button type="button" class="btn sm" data-account-unlink="${esc(request.email)}">Withdraw</button>`)).join('')}
+    <form class="setting-row" id="account-link-form" hidden><span class="setting-label"><input type="email" id="account-link-email" required placeholder="Other account’s email" aria-label="Other account’s email" autocomplete="off"/></span>
+      <span class="setting-value"></span><span class="setting-actions"><button class="btn sm primary" type="submit">Ask</button></span></form>`;
+}
+function readAccountLinks() {
+  const slot = $('#account-links');
+  return api('/api/user/account-links').then((answer) => {
+    const state = { links: answer?.links || [], incoming: answer?.incoming || [], outgoing: answer?.outgoing || [] };
+    S.linkedAccounts = state.links.length;
+    if (!slot?.isConnected) return;
+    slot.innerHTML = accountLinksHtml(state);
+    wireAccountLinks(slot);
+  }, () => {});
+}
+function wireAccountLinks(slot) {
+  // An action that needs a fresh sign-in: sign in again here (this session stays), then do it.
+  const act = async (call) => {
+    try { await call(); }
+    catch (error) {
+      if (error.code !== 'fresh_sign_in') return toast(error.message, true);
+      return signInAgain('Sign in again to link accounts.');
+    }
+    await readAccountLinks();
+  };
+  slot.querySelector('#account-link-add')?.addEventListener('click', () => {
+    const form = slot.querySelector('#account-link-form');
+    form.hidden = !form.hidden;
+    if (!form.hidden) slot.querySelector('#account-link-email').focus();
+  });
+  slot.querySelector('#account-link-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const email = slot.querySelector('#account-link-email').value.trim();
+    act(async () => {
+      await api('/api/user/account-links', { method: 'POST', body: JSON.stringify({ email }) });
+      toast(`Asked ${email}. Sign in to it and accept under Profile → Notifications.`);
+    });
+  });
+  slot.querySelectorAll('[data-account-accept]').forEach((button) => button.addEventListener('click', () =>
+    act(() => api(`/api/user/account-links/${encodeURIComponent(button.dataset.accountAccept)}/accept`, { method: 'POST' }))));
+  slot.querySelectorAll('[data-account-unlink]').forEach((button) => button.addEventListener('click', () =>
+    act(() => api(`/api/user/account-links/${encodeURIComponent(button.dataset.accountUnlink)}`, { method: 'DELETE' }))));
+}
+
 // ── notification behaviour, per urgency ─────────────────────────────────────
 // Browser alerts are local to this device; email preferences are stored on the server.
 const NOTIFY_BEHAVIOURS = [
@@ -40825,16 +40988,38 @@ function inboxArrivals(previous, items) {
 function announceInbox(items, here = new Set()) {
   const prefs = notifyPrefs();
   let sounded = false;
+  const receipts = [];
+  const state = pageAlertState();
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
     const behaviour = prefs[item.urgency] || prefs.normal;
-    if (behaviour.notify && !here.has(item.id)) showSystemNotification(item);
+    if (behaviour.notify && !here.has(item.id)) showSystemNotification(item).then((shown) => { if (!shown) alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'failed', ...state }]); });
     // On the page itself the in-app alert stands in for the system popup (high's default is the popup alone).
-    if (behaviour.visual || (behaviour.notify && here.has(item.id))) { if (here.has(item.id)) alertsHere.add(item.id); showVisualNotification(item); }
+    if (behaviour.visual || (behaviour.notify && here.has(item.id))) {
+      if (here.has(item.id)) alertsHere.add(item.id);
+      showVisualNotification(item);
+      receipts.push({ inboxId: item.id, surface: 'in-app', outcome: 'shown', ...state });
+    }
     // One sound per batch. `items` is urgency-ordered, so the first level that
     // asks for a sound is the loudest one that arrived — five asks landing
     // together are a single event to the person hearing it.
-    if (behaviour.sound && !sounded) { playNotificationSound(item.urgency); sounded = true; }
+    if (behaviour.sound && !sounded) {
+      sounded = true;
+      receipts.push({ inboxId: item.id, surface: 'sound', outcome: playNotificationSound(item.urgency) ? 'shown' : 'failed', ...state });
+    }
   }
+  alertReceipts(receipts);
+}
+// Whether the person could see this page when an alert came (receipts, #1596).
+function pageAlertState() {
+  return { visible: typeof document !== 'undefined' && document.visibilityState === 'visible',
+    focused: typeof document !== 'undefined' && typeof document.hasFocus === 'function' && document.hasFocus() };
+}
+// What this page did with each ask, for the person's own record and metrics_report
+// (src/domain/alert-receipts.ts). Only urgent asks are counted; a failure to report is nobody's problem.
+function alertReceipts(receipts) {
+  const sent = receipts.filter((receipt) => receipt.inboxId && !String(receipt.inboxId).startsWith('test-local-'));
+  if (!sent.length || S.publicView) return;
+  api('/api/inbox/receipts', { method: 'POST', body: JSON.stringify({ receipts: sent }) }).catch(() => {});
 }
 // Alerts mirror the inbox: each leaves when its ask is read or resolved, however
 // that happens. Every inbox change ends in updateBell, which calls this.
@@ -40842,7 +41027,8 @@ const systemNotifications = new Map();
 // In-app alerts of urgent asks that arrived about the task on screen: read at once, shown all the same.
 const alertsHere = new Set();
 function syncNotificationAlerts() {
-  const live = new Set(S.inbox.filter((item) => item.unread || alertsHere.has(item.id)).map((item) => item.id));
+  const live = new Set([...S.inbox.filter((item) => item.unread || alertsHere.has(item.id)), ...(S.linkedAsks || [])].map((item) => item.id));
+  closeWorkerPopups(live);
   for (const id of alertsHere) if (!S.inbox.some((item) => item.id === id)) alertsHere.delete(id);
   document.querySelectorAll('#notification-alerts > .notification-alert').forEach((alert) => {
     if (!live.has(alert.dataset.id)) alert.remove();
@@ -40855,7 +41041,7 @@ function syncNotificationAlerts() {
 // the server on the first inbox read and whenever a task's last unread row goes.
 let pushTagsUnread = null;
 function resyncPushNotifications() {
-  const unread = new Set(S.inbox.filter((item) => item.unread && item.taskId).map((item) => item.taskId));
+  const unread = new Set([...S.inbox, ...S.linkedAsks || []].filter((item) => item.unread && item.taskId).map((item) => item.taskId));
   const gone = !pushTagsUnread || [...pushTagsUnread].some((taskId) => !unread.has(taskId));
   pushTagsUnread = unread;
   if (gone && typeof navigator !== 'undefined' && typeof Notification !== 'undefined' && Notification.permission === 'granted')
@@ -40900,22 +41086,56 @@ function notificationSoundPrefs() {
     duration: [0.35, 1, 3, 5].includes(stored?.duration) ? stored.duration : 0.35 };
 }
 
-function showSystemNotification(item) {
+// The page's own popup for an ask. Shown through the service worker's registration
+// (#1596): a page's `new Notification` is a separate notification from a push
+// whatever its tag (Chrome keeps the two apart), so every ask put up two identical
+// popups, and on Linux the desktop closed one at once. Through the worker the
+// popup and the push share the tag `tavya:<task>` and replace each other: one per
+// task. The worker reports how each ends (web/service-worker.js). The desktop and
+// phone apps, and a browser without the worker, keep the page's own Notification.
+// Resolves whether a popup was put up.
+async function showSystemNotification(item) {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
+  // The same words and tag as its push (item.alert, src/domain/alert-text.ts): one per task, saying what is wanted.
+  const number = item.task?.num != null ? `#${item.task.num} · ` : '';
+  const title = item.alert?.title || inboxTitle(item, '') || siteName();
+  const options = {
+    body: item.alert ? item.alert.body : `${number}${inboxRowLabel(item)}`,
+    silent: true, // Sound is controlled separately by this browser’s per-level preference.
+    tag: item.alert?.tag || item.id,                 // a task's next ask replaces its popup
+    requireInteraction: item.urgency === 'critical', // critical waits to be dismissed
+  };
+  const registration = !desktopShell() && !nativeApp() && typeof navigator !== 'undefined'
+    ? await navigator.serviceWorker?.getRegistration?.().catch(() => null) : null;
+  if (registration?.showNotification) {
+    try {
+      const route = inboxItemRoute(item);
+      await registration.showNotification(title, { ...options, icon: '/brand/icon-192.png',
+        data: { url: route ? new URL(route, location.origin).href : `${location.origin}/inbox`, ask: item.id, surface: 'popup', shownAt: Date.now() } });
+      workerPopups.add(item.id);
+      alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'shown', ...pageAlertState() }]);
+      return true;
+    } catch { /* no worker popups here (a permission race): the page's own below */ }
+  }
   try {
-    // The same words and tag as its push (item.alert, src/domain/alert-text.ts): one per task, saying what is wanted.
-    const number = item.task?.num != null ? `#${item.task.num} · ` : '';
-    const notification = new Notification(item.alert?.title || inboxTitle(item, '') || siteName(), {
-      body: item.alert ? item.alert.body : `${number}${inboxRowLabel(item)}`,
-      silent: true, // Sound is controlled separately by this browser’s per-level preference.
-      tag: item.alert?.tag || item.id,                 // a task's next ask replaces its popup
-      requireInteraction: item.urgency === 'critical', // critical waits to be dismissed
-    });
+    const notification = new Notification(title, options);
     notification.onclick = () => { window.focus(); notification.close(); openInboxItem(liveInboxItem(item)); };
     notification.onclose = () => { if (systemNotifications.get(item.id) === notification) systemNotifications.delete(item.id); };
     systemNotifications.set(item.id, notification);
+    alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'shown', ...pageAlertState() }]);
     return true;
   } catch { return false; }
+}
+// The popups this page put up through the worker: each goes when its ask is read or answered.
+const workerPopups = new Set();
+function closeWorkerPopups(live) {
+  const gone = [...workerPopups].filter((id) => !live.has(id));
+  if (!gone.length) return;
+  for (const id of gone) workerPopups.delete(id);
+  navigator.serviceWorker?.getRegistration?.().then(async (registration) => {
+    for (const notification of await registration?.getNotifications?.() || [])
+      if (gone.includes(notification.data?.ask)) notification.close();
+  }).catch(() => {});
 }
 // Unlock audio during a real gesture, before a background arrival needs it.
 function unlockNotificationAudio() {
@@ -40936,6 +41156,8 @@ function playNotificationSound(urgency = 'normal') {
   if (!Ctx) return false;
   try {
     const ctx = S.audio || (S.audio = new Ctx());
+    // A page nobody has touched yet may not sound (the browser's autoplay rule): reported, not assumed.
+    const audible = ctx.state !== 'suspended';
     ctx.resume?.()?.catch?.(() => {});
     const { tone, duration } = notificationSoundPrefs();
     const offsets = duration === 0.35 ? (urgency === 'critical' ? [0, 0.18] : [0])
@@ -40952,12 +41174,12 @@ function playNotificationSound(urgency = 'normal') {
       oscillator.start(at);
       oscillator.stop(at + 0.16);
     }
-    return true;
+    return audible;
   } catch { return false; }
 }
 
 async function openInboxItem(item) {
-  if (!item?.task && !item?.subject) return;
+  if (!item?.task && !item?.subject && !item?.linked) return;
   markInboxItemRead(item);
   const route = inboxItemRoute(item);
   if (route) return go(route);
@@ -40967,7 +41189,7 @@ async function openInboxItem(item) {
 // its task. Update the badge locally and let the PATCH finish behind the
 // navigation; restore unread state if it fails.
 function markInboxItemRead(item) {
-  if (!item?.unread) return;
+  if (!item?.unread || item.linked) return;
   markInboxItemReadLocally(item);
   api(`/api/inbox/${item.id}?organizationId=${encodeURIComponent(item.organizationId)}`, { method: 'PATCH', body: JSON.stringify({ unread: false }) })
     .catch(() => { item.unread = true; updateBell(); });
@@ -40975,6 +41197,9 @@ function markInboxItemRead(item) {
 
 // Where an inbox item opens — null when it is about nothing reachable.
 function inboxItemRoute(item) {
+  // A linked account's ask opens its own page (marked `?as=`: this account cannot see it, #1596).
+  if (item?.linked) return item.url || null;
+  if (item?.subject?.kind === 'test') return `${profileRoute()}#notifications`;
   if (item?.subject?.kind === 'credential') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-agents`;
   if (item?.subject?.kind === 'storage') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-storage`;
   if (item?.subject?.kind === 'compute' || item?.subject?.kind === 'billing') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-plan`;
@@ -41580,6 +41805,7 @@ function notificationsCard() {
       </div>` : ''}
       ${pushSupported() ? '<div id="push-devices" class="setting-rows"></div>'
         : homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>` : ''}
+      <div id="account-links" class="setting-rows"></div>
     </div>
     ${permissionNote}
   </div>`;
@@ -41611,6 +41837,7 @@ function wireNotificationsCard() {
     finally { box.disabled = false; }
   });
   wirePushDevices();
+  readAccountLinks();
   for (const id of ['notify-tone', 'notify-duration']) $('#' + id)?.addEventListener('change', () => {
     try { localStorage.setItem('karmax-notify-sound', JSON.stringify({ tone: $('#notify-tone').value, duration: Number($('#notify-duration').value) })); } catch {}
   });
@@ -41643,35 +41870,53 @@ function wireNotificationsCard() {
     if (box.checked && behaviour === 'notify' && typeof Notification !== 'undefined' && Notification.permission === 'default')
       Notification.requestPermission?.().then(() => renderMain()).catch(() => {});
   }));
+  // Test (#1596): a real ask of the person to themself, at that level. It reaches this page, their
+  // other pages and their devices the way any ask does (inbox, outbox, live notice, push), and the
+  // toast then says what each surface did, from the receipts they sent back.
   $('#main').querySelectorAll('[data-notify-test]').forEach((button) => button.addEventListener('click', async () => {
     const level = button.dataset.notifyTest;
-    const behaviour = notifyPrefs()[level];
-    if (behaviour.visual) showVisualNotification({ id: `test-${level}`, urgency: level, kind: 'escalated', task: { title: `Test ${level} notification` } });
-    if (behaviour.sound) playNotificationSound(level);
-    const shown = behaviour.notify && showSystemNotification({ id: `test-${level}`, urgency: level,
-      kind: 'escalated', task: { title: `Test ${level} notification` } });
-    // Pushed at this level: every device of theirs rings too, and says what its push service did
-    // (#1494: FCM took two alerts that neither device showed). Its popup here replaces the one above (same tag).
-    let sent = [];
-    if ($('#main').querySelector(`[data-notify="${level}:push"]`)?.checked) {
-      button.disabled = true;
-      try { sent = (await api('/api/user/push-test', { method: 'POST', body: JSON.stringify({ urgency: level }) })).sent; }
-      catch (error) { if (error.status !== 409) return toast(error.message, true); }
-      finally { button.disabled = false; }
+    button.disabled = true;
+    try {
+      const { ask } = await api(`/api/user/alert-test?organizationId=${encodeURIComponent(S.organizationId || '')}`, { method: 'POST', body: JSON.stringify({ urgency: level }) });
+      const report = await alertTestReport(ask.id, notifyPrefs()[level], level);
+      toast(report.text, report.bad);
       wirePushDevices().catch(() => {});
-    }
-    const failed = sent.filter((send) => send.outcome !== 'accepted');
-    const here = behaviour.notify || behaviour.sound || behaviour.visual;
-    toast(failed.length ? `Not sent to ${failed.map((send) => `${send.label || 'a device'} (${pushOutcomeText(send)})`).join(', ')}.`
-      : behaviour.notify && !shown && !sent.length ? 'Allow notifications in this browser to see the popup.'
-      : sent.length ? `Sent a ${level} notification${here ? ' here and' : ''} to ${sent.length} device${sent.length === 1 ? '' : 's'}.`
-      : here ? `Sent a ${level} notification.` : `${level} notifications are silent.`,
-    failed.length > 0 || (behaviour.notify && !shown && !sent.length));
+    } catch (error) { toast(error.message, true); }
+    finally { button.disabled = false; }
   }));
   $('#notify-permission')?.addEventListener('click', async () => {
     try { await Notification.requestPermission(); } catch {}
     renderMain();
   });
+}
+
+// What a test ask did (Profile → Notifications → Test): waits until this page's surfaces and the
+// devices' push services have answered (a few seconds at most), then says so in one line.
+async function alertTestReport(askId, behaviour, level, waitMs = 6000) {
+  const wanted = ['visual', 'sound', 'notify'].filter((key) => behaviour?.[key]);
+  const surface = { visual: 'in-app', sound: 'sound', notify: 'popup' };
+  const started = Date.now();
+  let answer = { receipts: [], sends: [] };
+  for (;;) {
+    answer = await api(`/api/user/alert-receipts?ask=${encodeURIComponent(askId)}`).catch(() => answer);
+    const elapsed = Date.now() - started;
+    const reported = wanted.every((key) => answer.receipts.some((receipt) => receipt.surface === surface[key]));
+    // Push services answer within a second or two of the ask; a person without devices has none to wait for.
+    if (reported && (answer.sends.length || elapsed > 2500) || elapsed > waitMs) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  const did = (key) => answer.receipts.find((receipt) => receipt.surface === surface[key] && ['shown', 'opened', 'closed'].includes(receipt.outcome));
+  const shown = wanted.filter(did).map((key) => ({ visual: 'banner', sound: 'sound', notify: 'popup' })[key]);
+  const missing = wanted.filter((key) => !did(key)).map((key) => ({ visual: 'no banner', sound: 'no sound (click the page first)', notify: typeof Notification !== 'undefined' && Notification.permission !== 'granted' ? 'no popup (notifications aren’t allowed here)' : 'no popup' })[key]);
+  const taken = answer.sends.filter((send) => send.outcome === 'accepted');
+  const failed = answer.sends.filter((send) => send.outcome !== 'accepted');
+  const parts = [];
+  if (shown.length) parts.push(`here: ${shown.join(', ')}`);
+  if (taken.length) parts.push(`${taken.length} device${taken.length === 1 ? '' : 's'}`);
+  const text = [parts.length ? `Shown ${parts.join('; ')}.` : wanted.length ? 'Nothing showed.' : `${level} notifications are silent here.`,
+    missing.length ? `${missing.join(', ')[0].toUpperCase()}${missing.join(', ').slice(1)}.` : '',
+    failed.length ? `Not sent to ${failed.map((send) => `${send.label || 'a device'} (${pushOutcomeText(send)})`).join(', ')}.` : ''].filter(Boolean).join(' ');
+  return { text, bad: missing.length > 0 || failed.length > 0, answer };
 }
 
 // Profile → Plans & billing: each organization one belongs to on one line (its
@@ -46653,6 +46898,22 @@ function renderAuth(intent) {
     } catch (error) { $('#social-err').textContent = plainError(error); }
   });
   $('#forgot-open')?.addEventListener('click', (e) => { e.preventDefault(); renderForgotPassword(); });
+}
+
+// A fresh sign-in for an action that asks for one (linking accounts): the sign-in form over this
+// page, whose address stays, so signing in comes straight back here. Nothing is signed out first
+// (signing out would forget this browser's push device); Back returns without signing in.
+function signInAgain(note) {
+  renderAuth('signin');
+  $('#email').value = S.user?.email || '';
+  $('#login-err').textContent = note;
+  const back = $('#login-home');
+  if (back) {
+    back.textContent = '← Back';
+    back.replaceWith(back.cloneNode(true));
+    $('#login-home').addEventListener('click', plainClick(() => boot().catch(bootFailed)));
+  }
+  $('#pw').focus();
 }
 
 // Request a password-reset email. Better Auth mails a link back to /reset-password

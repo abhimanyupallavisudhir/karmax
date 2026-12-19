@@ -1,3 +1,4 @@
+import { summarizeAlertReceipts, type AlertSummary } from '../domain/alert-receipts.js';
 import type { Store } from '../store/db.js';
 import {
   boundedDim, branchCiRun, CI_CLASSES, MODEL_FAILURE_EVENT, modelFailureDim, parseModelFailureDim, DAY_MS, HOUR_MS, landedShare, METRICS_PERIODS, normalizeThresholds, periodOf, ratioRose, rateRose,
@@ -969,6 +970,9 @@ export interface MetricsReport {
     byModel: Array<{ model: string; usd: number; turns: number }>; byRole: Array<{ role: string; usd: number; turns: number }>;
     basis: string };
   attention: { touches: Compared; perLanded: Compared; avoidableShare: Compared; approvalWaitHours: Compared; reviewFallThroughs: Compared };
+  /** Urgent asks against what showed them (#1596, src/domain/alert-receipts.ts): this period and the one before,
+   * for the whole organization (receipts belong to no project). Receipts are kept 30 days. */
+  alerts: Record<'high' | 'critical', { now: AlertSummary; prev: AlertSummary }>;
   daily: { from: string; series: MetricSeries };
   weekly: { from: string; series: MetricSeries };
   incidents: Array<{ id: string; rule: string; label: string; scope: string; projectId?: string; openedAt: string; closedAt?: string;
@@ -992,6 +996,15 @@ function modelFailures(rows: ReadonlyArray<{ day: number; metric: string; dim: s
 
 const isoDay = (day: number) => new Date(day * DAY_MS).toISOString().slice(0, 10);
 const iso = (ts: number) => new Date(ts).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+
+async function alertsBetween(store: Store, organizationId: string, previousFrom: number, from: number, end: number): Promise<MetricsReport['alerts']> {
+  const rows = await store.alertReceiptsBetween(organizationId, previousFrom, end);
+  // An ask belongs to the period it was asked in, with every receipt about it, whenever those came.
+  const askedAt = new Map(rows.filter((row) => row.surface === 'inbox' && row.outcome === 'asked').map((row) => [row.inboxId, row.at]));
+  const now = summarizeAlertReceipts(rows.filter((row) => (askedAt.get(row.inboxId) ?? 0) >= from));
+  const prev = summarizeAlertReceipts(rows.filter((row) => (askedAt.get(row.inboxId) ?? end) < from));
+  return { high: { now: now.high, prev: prev.high }, critical: { now: now.critical, prev: prev.critical } };
+}
 
 export async function metricsReport(store: Store, organizationId: string, options: {
   days?: number; projectId?: string; now?: number; incidents?: 'open' | 'all' | 'none'; coverageFrom?: number;
@@ -1223,6 +1236,7 @@ export async function metricsReport(store: Store, organizationId: string, option
       approvalWaitHours: compared(hours(approvalWait(now7)), hours(approvalWait(prev7)), 1),
       reviewFallThroughs: compared(fallThroughs(now7), fallThroughs(prev7)),
     },
+    alerts: await alertsBetween(store, organizationId, previousFrom, from, end),
     daily: { from: isoDay(today - seriesDays + 1), series: series(today - seriesDays + 1, seriesDays, 1) },
     weekly: { from: isoDay(weeklyFirst), series: series(weeklyFirst, weeks, 7) },
     incidents: await Promise.all(visible.map(async (incident) => ({

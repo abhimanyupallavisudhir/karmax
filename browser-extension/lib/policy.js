@@ -105,3 +105,32 @@ export function refusedSignIn(sites, host) {
     || (refused.patterns ?? []).some((pattern) => new RegExp(pattern).test(name));
   return hit ? String(refused.reason) : undefined;
 }
+
+/**
+ * Which kind of request a consequential action (classify.js's verdict, on `site` as the
+ * page's verdict named it) is: `money`, `security`, `sensitive` (sending, posting, deleting
+ * or uploading on a sensitive site: email, banking, sign-in… — sites.json's categories), or
+ * `ordinary`; undefined for none. Only classification: `actionAsks` decides.
+ */
+export function actionRow(sites, verdict, site, siteOf = approxSite) {
+  if (!verdict) return undefined;
+  if (verdict.kind === 'purchase') return 'money';
+  if (verdict.kind === 'account') return 'security';
+  const host = String(site ?? '').replace(/:\d+$/, '');
+  return host && sensitive(sites, host, siteOf) ? 'sensitive' : 'ordinary';
+}
+
+/**
+ * Does it ask the person first? (wiki features/browser-extension § Consequential actions.)
+ * Money and security always do, and so does the sensitive row. An ordinary action asks only
+ * when the person chose “Actions on ordinary sites: Ask first” (`policy.ordinaryActions:
+ * 'ask'`; a policy that does not say, from an older tavya, asks). An upload the person
+ * allowed for the site never asks.
+ */
+export function actionAsks(sites, policy, verdict, site, siteOf = approxSite) {
+  const row = actionRow(sites, verdict, site, siteOf);
+  if (!row) return false;
+  if (verdict.kind === 'upload' && site && siteRule(policy, site).uploads) return false;
+  if (row !== 'ordinary') return true;
+  return policy?.ordinaryActions !== 'allow';
+}

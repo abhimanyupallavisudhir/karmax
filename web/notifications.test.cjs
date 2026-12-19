@@ -6,7 +6,7 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
 
 function extractFn(name) {
-  const start = src.search(new RegExp(`^function ${name}\\(`, 'm'));
+  const start = src.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));
   if (start < 0) throw new Error(`${name} not found`);
   let parens = 0;
   let open = -1;
@@ -100,6 +100,15 @@ for (const type of ['task.escalated', 'credential.approval-resolved', 'review.re
 ok(!inboxEventChanges({ type: 'agent.output' }), 'streaming tokens do not reload the inbox');
 
 // ── what announcing does ────────────────────────────────────────────────────
+(async () => {
+// The page's popup resolves once shown (through the service worker where there is one: none here).
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+global.desktopShell = () => false;
+global.inboxItemRoute = () => null;
+global.pageAlertState = () => ({ visible: true, focused: true });
+global.systemNotifications = new Map();
+const receipts = [];
+global.alertReceipts = (list) => receipts.push(...list);
 global.showVisualNotification = () => {};
 const shown = [];
 const blips = [];                                   // one entry per tone actually started
@@ -122,6 +131,7 @@ const audioContext = () => ({
 global.window = { focus: () => {}, AudioContext: function () { return audioContext(); } };
 
 announceInbox([item('a', 'critical'), item('b', 'high'), item('c', 'low')]);
+await settle();
 ok(shown.map((n) => n.title).join(',') === 'Task a,Task b', 'critical and high pop up; low does not');
 ok(shown[0].requireInteraction === true && shown[1].requireInteraction === false,
   'only a critical popup waits to be dismissed');
@@ -130,11 +140,11 @@ ok(shown[0].silent === true, 'native sound cannot override the sound preference'
 ok(!/CRITICAL|HIGH/.test(shown[0].body), 'a popup does not shout its level');
 ok(shown[0].tag === 'a', 'without the server\'s words a popup is tagged with its ask');
 shown.length = 0;
-showSystemNotification({ ...item('w', 'high'), alert: { title: 'Approve SSH key use for #9', body: 'Deploy the site', tag: 'tavya:task_9' } });
+await showSystemNotification({ ...item('w', 'high'), alert: { title: 'Approve SSH key use for #9', body: 'Deploy the site', tag: 'tavya:task_9' } });
 ok(shown[0].title === 'Approve SSH key use for #9' && shown[0].body === 'Deploy the site' && shown[0].tag === 'tavya:task_9',
   'a popup says what its push says, one per task');
 shown.length = 0;
-showSystemNotification({ id: 'z', urgency: 'critical', kind: 'escalated' });
+await showSystemNotification({ id: 'z', urgency: 'critical', kind: 'escalated' });
 ok(shown[0].title === 'tavya', 'an ask with no task title falls back to the product name, spelled right');
 ok(blips.length === 2 && blips.every((tone) => tone === 880),
   `one sound per batch, at the loudest level that arrived (got ${blips.join(',')})`);
@@ -148,10 +158,11 @@ announceInbox([item('e', 'high')]);
 ok(blips.join(',') === '660', 'a high ask plays one lower blip');
 setNotifyPref('high', 'sound', false);
 
+await settle();
 shown.length = 0;
 blips.length = 0;
 global.Notification.permission = 'denied';
-ok(showSystemNotification(item('a', 'critical')) === false, 'without permission nothing is shown');
+ok(await showSystemNotification(item('a', 'critical')) === false, 'without permission nothing is shown');
 ok(shown.length === 0, 'and no popup is constructed');
 
 // A browser with no Notification API at all must not throw on the way past.
@@ -217,5 +228,9 @@ ok(inboxRowLabel(lapsing) === 'Sign-in expires in 2 days — renew it', 'an expi
 ok(inboxRowLabel({ ...lapsing, subject: { ...lapsing.subject, reason: 'signed-out' } }) === 'Signed out — sign in again',
   'a lapsed sign-in says to sign in again');
 
+// What the page reports (#1596): the box, the sound and each popup it put up, never a test-local id.
+ok(receipts.some((r) => r.inboxId === 'a' && r.surface === 'popup' && r.outcome === 'shown'), 'a popup it put up is reported');
+ok(receipts.some((r) => r.surface === 'sound' && r.outcome === 'shown') && receipts.some((r) => r.surface === 'in-app'), 'and the sound and the box');
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
+})().catch((error) => { console.error(error); process.exit(1); });

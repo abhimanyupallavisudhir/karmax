@@ -34,7 +34,7 @@ function browser() {
     S: state, Map, Set, URGENCY_LEVELS: ['low', 'normal', 'high', 'critical'],
     location: { protocol: 'https:', host: 'example.test' },
     WebSocket: function () { this.close = () => {}; },
-    api: async () => { if (response instanceof Error) throw response; return response; },
+    api: async (url) => { const answer = typeof response === 'function' ? response(url) : response; if (answer instanceof Error) throw answer; return answer; },
     announceInbox: (items, here = new Set()) => alerts.push(...items.map((item) => ({ ...item, here: here.has(item.id) }))),
     updateBell() {}, refreshForMeCounts() {}, bgRenderMain() {}, scheduleHomeRefresh() {}, async checkMissedAlert() {},
     // The task on screen, in front of the person: its asks are read as they arrive.
@@ -45,7 +45,7 @@ function browser() {
   });
   // Module-level state connectWs reads: reconnect backoff and the vault-approvals repaint hook.
   vm.runInContext('let inboxRefreshTimer; let wsHadDropped = false; let wsRetryMs = 1500; let refreshVaultRequests = null; let wsReplaying = false; const wsCursor = { seq: 0, notices: \'\' };\n' +
-    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'noteNoticeCursor', 'addTaskEvent', 'stepKey', 'stepTurn', 'isCrossProjectList']
+    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'linkedInboxItem', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'noteNoticeCursor', 'addTaskEvent', 'stepKey', 'stepTurn', 'isCrossProjectList']
       .map(extractFn).join('\n'), ctx);
   return { ctx, state, alerts, timers, reloads, respond: (value) => { response = value; } };
 }
@@ -123,6 +123,39 @@ test('failed fetch preserves arrivals and inbox instead of replaying the backlog
   b.respond([ask('old'), ask('new')]);
   await b.ctx.loadInbox();
   assert.deepEqual(b.alerts.map((item) => item.id), ['new']);
+});
+
+// #1596: one organization's read refused (or failing) kept every other organization's asks from alerting.
+test('a failed read for one organization keeps its last snapshot and never silences the others', async () => {
+  const b = browser();
+  b.state.organizations = [{ id: 'org' }, { id: 'other' }];
+  const rows = { org: [ask('o1')], other: [ask('x1')] };
+  b.respond((url) => /organizationId=other/.test(url) ? rows.other : rows.org);
+  await b.ctx.loadInbox();
+  assert.deepEqual(b.state.inbox.map((item) => item.id), ['o1', 'x1']);
+  // 'other' refuses its read; 'org' has a critical ask.
+  b.respond((url) => /organizationId=other/.test(url) ? Object.assign(new Error('forbidden'), { status: 403 }) : [ask('o1'), ask('o2', 'critical')]);
+  await b.ctx.loadInbox();
+  assert.deepEqual(b.alerts.map((item) => item.id), ['o2'], 'the other organization\'s failure does not silence this one');
+  assert.deepEqual(b.state.inbox.map((item) => item.id).sort(), ['o1', 'o2', 'x1'], 'and its asks stay as last read');
+  // It reads again: what arrived meanwhile is announced, what was there is not.
+  b.respond((url) => /organizationId=other/.test(url) ? [ask('x1'), ask('x2', 'critical')] : [ask('o1'), ask('o2', 'critical')]);
+  await b.ctx.loadInbox();
+  assert.deepEqual(b.alerts.map((item) => item.id), ['o2', 'x2']);
+});
+
+// #1596: a linked account's high and critical asks alert here like this account's own, once each.
+test('a linked account\'s urgent asks arrive with the inbox, announced once', async () => {
+  const b = browser();
+  b.state.linkedAccounts = 1;
+  const linked = [];
+  b.respond((url) => url === '/api/inbox/linked' ? { asks: linked } : [ask('o1')]);
+  await b.ctx.loadInbox();
+  linked.push({ id: 'l1', accountId: 'u2', account: 'Nisada', urgency: 'critical', createdAt: 2, taskId: 't9', title: 'Verify the domain', tag: 'tavya:t9', url: '/p/s/tasks/9?as=u2' });
+  await b.ctx.loadInbox();
+  assert.deepEqual(b.alerts.map((item) => [item.id, item.alert.title, item.alert.body, item.linked.account]), [['l1', 'Verify the domain', 'For Nisada', 'Nisada']]);
+  await b.ctx.loadInbox();
+  assert.equal(b.alerts.length, 1, 'announced once');
 });
 
 test('review checkpoint refreshes the selected task without clearing streaming output or notifying the inbox', () => {
@@ -208,7 +241,7 @@ test('an arrival in another organization still notifies after a route switch', a
   assert.deepEqual(b.alerts.map(item => item.id), ['new']);
 });
 
-test('one failed organization request preserves the complete previous count', async () => {
+test('one failed organization request keeps that organization\'s previous rows in the count', async () => {
   const b = browser();
   b.state.organizations = [{ id: 'org' }, { id: 'other' }];
   b.ctx.api = async url => [ask(url)];
@@ -217,8 +250,13 @@ test('one failed organization request preserves the complete previous count', as
     if (url.endsWith('other')) throw new Error('offline');
     return [];
   };
+  await b.ctx.loadInbox();
+  // 'org' read as empty; 'other' could not be read, so its row stays (#1596: never a partial count, never a silenced organization).
+  assert.deepEqual(b.state.inbox.map((item) => item.id), ['/api/inbox?organizationId=other']);
+  // Every organization failing is the read failing.
+  b.ctx.api = async () => { throw new Error('offline'); };
   await assert.rejects(b.ctx.loadInbox(), /offline/);
-  assert.equal(b.state.inbox.length, 2);
+  assert.equal(b.state.inbox.length, 1);
 });
 
 test('opening a notification marks it read in its own organization before navigating', async () => {

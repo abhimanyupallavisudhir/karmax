@@ -1124,6 +1124,10 @@ a.git-repo-name:hover { color:var(--accent); }
 .chip.blocked, .chip.failed { background: var(--danger-weak); color: var(--danger); border-color: transparent; }
 .chip.done { background: var(--merged-weak); color: var(--merged); border-color: transparent; }
 .chip.approval-needed { background: var(--working-weak); color: var(--working); border-color: transparent; }
+/* A chip that takes you where it is fixed (Profile → Browser's “No Authorizer chosen” → My Authorizer). */
+button.chip.chip-link { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
+button.chip.chip-link:hover, button.chip.chip-link:focus-visible { color: var(--accent); border-color: var(--accent); }
+.personal-section.flash { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; transition: outline-color .6s; }
 /* A step under way (a pull request approved, landing): a pulsing dot says it is moving. */
 .chip.live::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 5px; vertical-align: 1px;
   border-radius: 50%; background: currentColor; animation: pulse 1.4s ease-in-out infinite; }
@@ -6526,6 +6530,13 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 #profile-personal .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 #profile-personal .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }
 #profile-personal .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
+/* A card's note and "Only these merchants" (wiki features/payments § Card notes): one compact line. */
+.card-rules { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; flex-basis: 100%; min-width: 0; }
+.card-rules input { font-size: var(--fs-12); padding: 2px 6px; min-width: 0; }
+.card-rules .card-note-input { flex: 2 1 12rem; max-width: 22rem; }
+.card-rules .card-lock-input { flex: 1 1 9rem; max-width: 16rem; }
+.card-rules.task-sub { gap: 8px; margin-top: 2px; }
+.card-rules .card-note-text { font-style: italic; overflow-wrap: anywhere; }
 /* Profile → Personal → Browser, and the cards a person's browser raises: the agents' gold is their Chrome tab group's. */
 #profile-personal .personal-browser .presence-dot { display: inline-block; margin-right: 8px; flex: none; }
 #profile-personal .personal-browser .presence-dot.on { background: var(--merged); }
@@ -6966,3 +6977,8 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .shot-brand { display: flex; flex: none; align-items: center; gap: 7px; margin-left: auto; color: var(--ink); }
 .shot-brand img { width: 20px; height: 20px; border-radius: 6px; }
 .shot-brand span { font-size: 15px; font-weight: 680; letter-spacing: -0.035em; font-variation-settings: "opsz" 32; }
+
+/* A linked account's ask opened in the other account's window (#1596). */
+.other-account { max-width:560px; margin:32px auto; }
+.other-account-link { display:flex; gap:8px; margin-top:12px; }
+.other-account-link input { flex:1; min-width:0; }
