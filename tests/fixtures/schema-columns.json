@@ -939,7 +939,8 @@
     "done": {"notnull":true,"default":false,"type":"INTEGER"},
     "fed": {"notnull":true,"default":false,"type":"INTEGER"},
     "read": {"notnull":true,"default":false,"type":"INTEGER"},
-    "updatedAt": {"notnull":true,"default":false,"type":"INTEGER"}
+    "updatedAt": {"notnull":true,"default":false,"type":"INTEGER"},
+    "cursors": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(projectId)"],
    "checks": []

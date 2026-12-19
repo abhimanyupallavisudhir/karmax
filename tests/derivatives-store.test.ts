@@ -3,8 +3,8 @@ import type { Store } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
 import {
-  BACKFILL_QUEUED_MAX, DERIVE_DOWN, DERIVE_TABLES, claimDeriveJob, completeDeriveJob, deriveJobs, deriveQueueStats, derivedObjectKeys, derivedRecords,
-  claimMoreDeriveJobs, deferDeriveJob, enqueueDerivations, failDeriveJob, refsOfHolder, releaseDerivedRefs, renewDeriveClaim, renewDeriveClaims,
+  BACKFILL_QUEUED_MAX, DERIVE_DOWN, DERIVE_TABLES, backfillRoom, claimDeriveJob, completeDeriveJob, deriveJobs, deriveQueueStats, derivedObjectKeys, derivedRecords,
+  claimMoreDeriveJobs, deferDeriveJob, dropTextLayerOcr, enqueueDerivations, failDeriveJob, refsOfHolder, releaseDerivedRefs, renewDeriveClaim, renewDeriveClaims,
 } from '../src/store/derivatives.js';
 import {
   DERIVE_PRIORITY, DERIVERS, EXTRACTORS, MEDIA_DERIVER, OCR_DERIVER, OFFICE_TEXT_DERIVER, PDF_TEXT_DERIVER, TEXT_DERIVER, derivedObjectKey, derivedSource,
@@ -86,7 +86,7 @@ describe('the text extractors (C5b)', () => {
     expect(EXTRACTORS.every((extractor) => extractor.contents && DERIVERS.includes(extractor))).toBe(true);
     expect(DERIVERS.filter((deriver) => deriver.background)).toEqual([OCR_DERIVER]);
     expect(DERIVERS.filter((deriver) => deriver.first)).toEqual([TEXT_DERIVER]);
-    expect(extractorsSignature()).toBe('text1,pdf1,office1,ocr1');
+    expect(extractorsSignature()).toBe('text1,pdf2,office1,ocr1');
   });
 });
 
@@ -205,6 +205,79 @@ describe.each(storeBackends)('derivation queue ($name)', ({ name, open }) => {
     expect(await enqueueDerivations(store.db, organizationId, pdfs, { priority: DERIVE_PRIORITY.backfill, queuedMax: 20, registry: [PDF_TEXT_DERIVER] })).toBe(20);
     expect(await enqueueDerivations(store.db, organizationId, pdfs, { priority: DERIVE_PRIORITY.backfill, queuedMax: 20, registry: [MEDIA_DERIVER] })).toBe(20);
     expect(await deriveQueueStats(store.db, organizationId, 'media')).toMatchObject({ backfill: 20 });
+    await store.close();
+  });
+
+  it('counts each extractor\'s room for backfill on its own, and no further than the room: a backlog of any size reads as full', async () => {
+    const store = await open();
+    const { project, organizationId } = await withData(store);
+    const scans = Array.from({ length: 40 }, (_, n) => sighting(project.id, n + 1, `scan${n + 1}.png`));
+    const docs = Array.from({ length: 4 }, (_, n) => sighting(project.id, 100 + n, `doc${n}.pdf`));
+    await enqueueDerivations(store.db, organizationId, scans, { priority: DERIVE_PRIORITY.backfill, registry: [OCR_DERIVER] });
+    await enqueueDerivations(store.db, organizationId, docs, { priority: DERIVE_PRIORITY.backfill, registry: [PDF_TEXT_DERIVER] });
+    // Written jobs take no backfill room, nor do another organization's.
+    await enqueueDerivations(store.db, organizationId, [sighting(project.id, 200, 'note.md')], { priority: DERIVE_PRIORITY.write, registry: [TEXT_DERIVER] });
+    await enqueueDerivations(store.db, 'org_other', docs, { priority: DERIVE_PRIORITY.backfill, registry: [OFFICE_TEXT_DERIVER, PDF_TEXT_DERIVER] });
+    const names = EXTRACTORS.map((extractor) => extractor.name);
+    expect(Object.fromEntries(await backfillRoom(store.db, organizationId, names, 10))).toEqual({ text: 10, pdf: 6, office: 10, ocr: 0 });
+    expect(Object.fromEntries(await backfillRoom(store.db, organizationId, ['ocr'], 50))).toEqual({ ocr: 10 });
+    expect((await backfillRoom(store.db, organizationId, [], 10)).size).toBe(0);
+    await store.close();
+  });
+
+  it('gives a PDF whose every page has a text layer no OCR job: not queued, dropped when its layer is read, and swept by the migration (which keeps the rest)', async () => {
+    const store = await open();
+    const { project, organizationId } = await withData(store);
+    const db = store.db;
+    const ocr = { registry: [OCR_DERIVER] };
+    const pdfRecord = async (organization: string, n: number, version: number, meta: Record<string, unknown>) =>
+      db.prepare(`INSERT INTO derived_files (organizationId, source, deriver, deriverVersion, objects, meta, bytes, createdAt) VALUES (?, ?, 'pdf', ?, '[]', ?, 0, 1)`)
+        .run(organization, `d-${hex(n)}`, version, JSON.stringify(meta));
+    const queuedOcr = async (organization = organizationId) => (await db.prepare(`SELECT name, state FROM derive_jobs WHERE organizationId = ? AND deriver = 'ocr' ORDER BY name`)
+      .all(organization) as Array<{ name: string; state: string }>).map((row) => `${row.name}:${row.state}`);
+    const counted = async (organization = organizationId) => Number((await db.prepare('SELECT queued FROM derive_queues WHERE organizationId = ?').get(organization) as any)?.queued ?? 0);
+
+    // Queued as an older release queued them (OCR for every PDF), before any record said which pages have text.
+    const files = ['all-text.pdf', 'mixed.pdf', 'old-record.pdf', 'no-record.pdf', 'scan.png', 'running.pdf'];
+    await enqueueDerivations(db, organizationId, files.map((file, n) => sighting(project.id, n + 1, file)), { ...ocr, priority: DERIVE_PRIORITY.backfill, now: 10 });
+    await enqueueDerivations(db, 'org_other', [sighting(project.id, 1, 'all-text.pdf')], { ...ocr, priority: DERIVE_PRIORITY.backfill, now: 10 });
+    // What the PDF extractor found: every page with text (version 2 says so), one page without, a version 1 record (says nothing of pages).
+    await pdfRecord(organizationId, 1, 2, { pages: 2, textless: 0, chars: 900 });
+    await pdfRecord(organizationId, 2, 2, { pages: 3, textless: 1, chars: 700 });
+    await pdfRecord(organizationId, 3, 1, { pages: 1, chars: 400 });
+    await pdfRecord(organizationId, 6, 2, { pages: 1, textless: 0, chars: 300 });
+    // running.pdf's OCR job is already running: it finishes as it would have.
+    await db.prepare(`UPDATE derive_jobs SET state = 'running', claimToken = 't', claimedUntil = 99999999999999 WHERE organizationId = ? AND name = 'running.pdf' AND deriver = 'ocr'`)
+      .run(organizationId);
+    await db.prepare('UPDATE derive_queues SET queued = queued - 1 WHERE organizationId = ?').run(organizationId);
+    expect(await counted()).toBe(5);
+
+    // The migration drops only the queued OCR job of the PDF known to have text on every page, here; another organization's record is its own.
+    expect(Object.fromEntries(await dropTextLayerOcr(db, 20))).toEqual({ [organizationId]: 1 });
+    expect(await queuedOcr()).toEqual(['mixed.pdf:queued', 'no-record.pdf:queued', 'old-record.pdf:queued', 'running.pdf:running', 'scan.png:queued']);
+    expect(await queuedOcr('org_other')).toEqual(['all-text.pdf:queued']);
+    expect(await counted()).toBe(4);
+    // Run again, it finds nothing more.
+    expect((await dropTextLayerOcr(db, 30)).size).toBe(0);
+
+    // Seen again (a walk, the feed, a write): nothing queued for it, nor raised to write priority; the mixed one keeps its job.
+    expect(await enqueueDerivations(db, organizationId, [sighting(project.id, 1, 'all-text.pdf')], { ...ocr, priority: DERIVE_PRIORITY.write, now: 40 })).toBe(0);
+    expect(await queuedOcr()).not.toContain('all-text.pdf:queued');
+    // Both extractors queued for a new PDF; its text layer, read first, has text on every page: its OCR job goes with that record, in one transaction.
+    await enqueueDerivations(db, organizationId, [sighting(project.id, 7, 'new.pdf')], { registry: [PDF_TEXT_DERIVER, OCR_DERIVER], priority: DERIVE_PRIORITY.write, now: 50 });
+    expect(await queuedOcr()).toContain('new.pdf:queued');
+    const before = await counted();
+    const layer = (await claimDeriveJob(db, 60, 60_000, ['pdf']))!;
+    expect(layer).toMatchObject({ deriver: 'pdf', name: 'new.pdf' });
+    expect(await completeDeriveJob(db, layer, { objects: [], meta: { pages: 4, textless: 0, chars: 2000 }, bytes: 0 }, undefined, 70)).toBe(true);
+    expect(await queuedOcr()).not.toContain('new.pdf:queued');
+    expect(await counted()).toBe(before - 2);
+    // A layer with a page to OCR leaves its OCR job queued.
+    await enqueueDerivations(db, organizationId, [sighting(project.id, 8, 'half.pdf')], { registry: [PDF_TEXT_DERIVER, OCR_DERIVER], priority: DERIVE_PRIORITY.write, now: 80 });
+    const half = (await claimDeriveJob(db, 90, 60_000, ['pdf']))!;
+    expect(await completeDeriveJob(db, half, { objects: [], meta: { pages: 4, textless: 2, chars: 900 }, bytes: 0 }, undefined, 100)).toBe(true);
+    expect(await queuedOcr()).toContain('half.pdf:queued');
+    expect(Number((await db.prepare('SELECT COUNT(*) AS n FROM derive_jobs WHERE organizationId = ? AND state = \'queued\'').get(organizationId) as any).n)).toBe(await counted());
     await store.close();
   });
 

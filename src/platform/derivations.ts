@@ -2,11 +2,12 @@ import { Readable } from 'node:stream';
 import type { Store } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
 import {
-  BACKFILL_QUEUED_MAX, DERIVE_LEASE_MS, claimDeriveJob, claimMoreDeriveJobs, completeDeriveJob, deferDeriveJob, deriveJobs, derivedRecords, dropDeriveJob, enqueueDerivations,
-  failDeriveJob, holdersWithPrefix, refsOfHolder, releaseDerivedRefs, renewDeriveClaims, type DeriveJob, type DerivedRecord,
+  BACKFILL_QUEUED_MAX, DERIVE_LEASE_MS, claimDeriveJob, claimMoreDeriveJobs, completeDeriveJob, deferDeriveJob, deriveJobs, derivedRecords, dropDeriveJob, dropTextLayerOcr,
+  enqueueDerivations, failDeriveJob, holdersWithPrefix, refsOfHolder, releaseDerivedRefs, renewDeriveClaims, textLayerPdfs, type DeriveJob, type DerivedRecord,
 } from '../store/derivatives.js';
 import {
-  DERIVERS, DERIVE_PRIORITY, DeriveOutdated, DeriveRefusal, DeriveUnavailable, MEDIA_DERIVER, MEDIA_VARIANTS, derivedObjectKey, derivedSource, type DeriverSpec, type MediaMeta,
+  DERIVERS, DERIVE_PRIORITY, DeriveOutdated, DeriveRefusal, DeriveUnavailable, MEDIA_DERIVER, MEDIA_VARIANTS, OCR_DERIVER, PDF_TEXT_DERIVER, derivedObjectKey, derivedSource,
+  mediaKind, type DeriverSpec, type MediaMeta,
 } from '../domain/derivatives.js';
 import { entryContent, FileNotFoundError, type FileEntry, type FileNode, type FileReadOptions, type OpenedFile, type ProjectFiles } from '../world/project-files.js';
 import type { Converters } from '../world/derive/converters.js';
@@ -59,12 +60,18 @@ export const LISTING_LOOKUP_MAX = 5_000;
 export const OUTDATED_RETRY_MS = 5 * 60_000;
 /** How long a converter host that did not answer is left alone before its jobs are tried again. */
 export const CONVERTERS_DOWN_MS = 30_000;
+/** How long an OCR job of a PDF waits, when it comes up, for that PDF's text layer to be read first (it may need no OCR). */
+export const PDF_FIRST_MS = 60_000;
+/** The same, while that text layer is being read (it takes seconds). */
+export const PDF_READING_MS = 5_000;
 /** A sample of a content's blobs: enough that a prune removing any of the content is noticed. */
 const SAMPLE_BLOBS = 8;
 
 export class Derivations {
   private readonly organizations = new Map<string, Promise<string | undefined>>();
   private running = false;
+  /** Whether this process swept the queue's OCR jobs of PDFs with a text layer on every page (once, at the first start). */
+  private swept = false;
   private loops: Promise<void>[] = [];
   private readonly waiting = new Set<() => void>();
   /** Wake idle workers: something was just queued. */
@@ -186,7 +193,23 @@ export class Derivations {
     this.running = true;
     if (this.stopping.signal.aborted) this.stopping = new AbortController();
     const concurrency = Math.max(1, this.deps.concurrency ?? 2);
+    if (!this.swept) {
+      this.swept = true;
+      void this.sweepTextLayerOcr().catch((error) => this.deps.log?.(`derivations: sweeping OCR of PDFs with text: ${message(error)}`));
+    }
     for (let at = 0; at < concurrency; at++) this.loops.push(this.loop());
+  }
+
+  /**
+   * The migration of PDF extractor version 2, at each start (idempotent):
+   * queued OCR jobs of PDFs whose every page has a text layer go, as a release
+   * that knew no better may have queued them. Returns how many, and says so.
+   */
+  async sweepTextLayerOcr(): Promise<number> {
+    const dropped = await dropTextLayerOcr(this.deps.store.db, this.now());
+    const total = [...dropped.values()].reduce((sum, n) => sum + n, 0);
+    if (total) this.deps.log?.(`derivations: dropped ${total} queued OCR jobs of PDFs with a text layer on every page (${[...dropped].map(([organization, n]) => `${organization} ${n}`).join(', ')})`);
+    return total;
   }
 
   /** Stop: never waits for the queue, nor for a conversion in flight (it hangs up; its job runs again later, nothing counted). */
@@ -261,6 +284,23 @@ export class Derivations {
     return here.then((yes) => yes || textWanted(this.deps.store, job).catch(() => false));
   }
 
+  /**
+   * Before OCR opens a PDF: `text` when its PDF record says every page has a
+   * text layer; a wait in ms while its PDF job is still to run (the two were
+   * queued together, and OCR claims in its own slot, so it can come first):
+   * PDF_FIRST_MS while that job is queued, PDF_READING_MS while it runs; else
+   * `run` (unknown: no record that says, that job failed, or this server
+   * cannot read text layers now: an outdated converter host, which OCR then
+   * finds out for itself).
+   */
+  private async pdfFirst(job: DeriveJob): Promise<'text' | 'run' | number> {
+    const db = this.deps.store.db;
+    if ((await textLayerPdfs(db, job.organizationId, [job])).size) return 'text';
+    const pdf = (await deriveJobs(db, job.organizationId, [job.source], PDF_TEXT_DERIVER.name)).get(job.source);
+    if (!pdf || pdf.state === 'failed' || !this.runnable().includes(PDF_TEXT_DERIVER.name)) return 'run';
+    return pdf.state === 'running' ? PDF_READING_MS : PDF_FIRST_MS;
+  }
+
   /** One job: its file opened by `open`, derived, its objects stored and its record (and text) written; or why not. */
   private async runJob(job: DeriveJob, implementation: Deriver | undefined, open: <T>(consume: (file: OpenedFile) => Promise<T>) => Promise<T | undefined>,
     contents = new Map<string, Promise<boolean>>(), failures?: string[]): Promise<void> {
@@ -270,6 +310,13 @@ export class Derivations {
       if (!implementation) throw new Error(`no deriver ${job.deriver} on this server`);
       // Names only here (Search inside files): nothing is read and nothing recorded, so a sighting where contents are on queues it again.
       if (implementation.contents && !(await this.contentsAllowed(job, contents))) { await dropDeriveJob(this.deps.store.db, job); return; }
+      if (job.deriver === OCR_DERIVER.name && mediaKind(job.name) === 'pdf') {
+        const first = await this.pdfFirst(job);
+        // Every page has a text layer: OCR would read none of them, so it never opens the file (and is not queued again: its PDF record says why).
+        if (first === 'text') { await dropDeriveJob(this.deps.store.db, job); return; }
+        // Its text layer is still to be read: OCR waits for it (that read may find it needs no OCR), counting nothing against the file.
+        if (typeof first === 'number') { await deferDeriveJob(this.deps.store.db, job, this.now() + first, this.now()); return; }
+      }
       const converters = this.deps.converters;
       if (implementation.converters && !converters) throw new DeriveUnavailable('no converter host');
       const result = await open(async (file) => {
@@ -285,7 +332,9 @@ export class Derivations {
         bytes += object.data.length;
       }
       const ref = holder ? { holder: holder.repository, sample: sample(holder.content) } : job.source.startsWith('g-') ? { holder: gitHolder(job.projectId, job.place), sample: [] } : undefined;
-      await completeDeriveJob(this.deps.store.db, job, { objects: output.objects.map((object) => ({ variant: object.variant, bytes: object.data.length, type: object.type })),
+      // Recorded as the version that made it: a job queued by an older one is not queued again for this one.
+      await completeDeriveJob(this.deps.store.db, { ...job, deriverVersion: Math.max(job.deriverVersion, implementation.version) },
+        { objects: output.objects.map((object) => ({ variant: object.variant, bytes: object.data.length, type: object.type })),
         ...(output.meta ? { meta: output.meta } : {}), bytes }, ref, this.now(), output.text,
         // Asked again as it is saved: Names only chosen while it ran keeps nothing.
         implementation.contents ? () => textWanted(this.deps.store, job) : undefined);

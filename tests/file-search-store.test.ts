@@ -4,7 +4,7 @@ import { storeBackends } from './helpers/store-backends.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
 import {
   CANDIDATES_MAX, SCAN_MAX, FILE_SEARCH_DOWN, Folders, applyChanges, explainSearch, countPlace, indexedPlace, migrateFileSearch, migrateTextQueue, notePlace,
-  putEntries, putFileText, putFolderListing, revertTextQueue, searchIndex, sharedTrigrams, sweepGone, trigramsOn, updatePlace, type IndexHit, type SearchArea, type SearchCursor,
+  putEntries, putFileText, putFolderListing, revertTextQueue, searchIndex, deriveFeed, feedPlaces, feedsToRun, restartFeed, updateFeed, sharedTrigrams, sweepGone, trigramsOn, updatePlace, type IndexHit, type SearchArea, type SearchCursor,
 } from '../src/store/file-search.js';
 import { deriveJobs, deriveQueueStats, derivedRecords } from '../src/store/derivatives.js';
 import { EXTRACTORS } from '../src/domain/derivatives.js';
@@ -375,6 +375,66 @@ describe.each(storeBackends)('file search store ($name)', ({ name, open }) => {
     // A file whose name matches is a name result, once.
     expect((await find(store, projectId, 'guide', { contents: true, organizationId })).hits.map((hit) => hit.tier)).toEqual(['prefix', 'substring']);
     expect((await find(store, projectId, 'quantum', { organizationId })).hits).toEqual([]);
+    await store.close();
+  });
+  it('keeps each extractor\'s place in a feed, stamped with its row: what a release that knows only the shared place does to the row never makes an extractor skip a file', async () => {
+    const store = await open();
+    const db = store.db;
+    const { projectId } = await project(store);
+    const names = ['text', 'pdf', 'office', 'ocr'];
+    const at = (modified: number, entry: string) => ({ modified, entry });
+    const places = async () => { const feed = (await deriveFeed(db, projectId))!; return { state: feed.cursorsState, places: Object.fromEntries(await feedPlaces(db, feed, names)) }; };
+    const write = async (fields: any) => { const read = (await deriveFeed(db, projectId))!; expect(await updateFeed(db, projectId, { fed: 1, read: 1, done: false, ...fields }, read)).toBe(true); };
+    // What a release before the column does (src/store/file-search.ts before #1600): its restartFeed, noteFeeds and updateFeed leave `cursors` alone.
+    const older = {
+      restart: (now: number) => db.prepare("UPDATE file_text_feeds SET modified = -1, entry = '', done = 0, fed = 0, read = 0, updatedAt = ? WHERE projectId = ?").run(now, projectId),
+      move: (modified: number, entry: string, done: boolean, now: number) =>
+        db.prepare('UPDATE file_text_feeds SET modified = ?, entry = ?, done = ?, read = read + 1, updatedAt = ? WHERE projectId = ?').run(modified, entry, done ? 1 : 0, now, projectId),
+    };
+    await restartFeed(db, projectId, 'sig', 1);
+
+    // This release: plain text, PDF and Office through, OCR held at the start (the shared place).
+    await write({ modified: -1, entry: '', cursors: { text: 'done', pdf: 'done', office: 'done' }, updatedAt: 2 });
+    expect(await places()).toEqual({ state: 'current', places: { text: 'done', pdf: 'done', office: 'done', ocr: at(-1, '') } });
+    // A step that read the row before something changed it writes nothing (restarted meanwhile, or moved by another server).
+    const before = (await deriveFeed(db, projectId))!;
+    await restartFeed(db, projectId, 'sig', 3);
+    expect(await updateFeed(db, projectId, { modified: 9, entry: 'fe_9', done: false, fed: 5, read: 5, updatedAt: 4 }, before)).toBe(false);
+    expect((await deriveFeed(db, projectId))!).toMatchObject({ modified: -1, entry: '', fed: 0, updatedAt: 3 });
+
+    // The older release restarts it (contents turned on again): every extractor from the start.
+    await write({ modified: -1, entry: '', cursors: { text: 'done', pdf: 'done', office: 'done' }, updatedAt: 5 });
+    await older.restart(6);
+    expect(await places()).toEqual({ state: 'stale', places: { text: at(-1, ''), pdf: at(-1, ''), office: at(-1, ''), ocr: at(-1, '') } });
+
+    // It moves the shared place on (it queued that range for every extractor): each extractor goes to the earlier of its own place and the new one;
+    // OCR, at the old shared place (not named in `cursors`), keeps it; one ahead comes back.
+    await write({ modified: 100, entry: 'fe_m', cursors: { text: 'done', pdf: at(300, 'fe_q') }, updatedAt: 7 });
+    await older.move(200, 'fe_a', false, 8);
+    expect(await places()).toEqual({ state: 'stale', places: { text: at(200, 'fe_a'), pdf: at(200, 'fe_a'), office: at(100, 'fe_m'), ocr: at(100, 'fe_m') } });
+    // Same time, entries ordered as the index orders them.
+    await write({ modified: 100, entry: 'fe_b', cursors: { ocr: at(100, 'fe_a') }, updatedAt: 9 });
+    await older.move(100, 'fe_c', false, 10);
+    expect((await places()).places).toEqual({ text: at(100, 'fe_b'), pdf: at(100, 'fe_b'), office: at(100, 'fe_b'), ocr: at(100, 'fe_a') });
+
+    // It ends the feed while OCR is behind: still to run (this release never ends one with `cursors`), OCR from its own place, the others done.
+    await write({ modified: 100, entry: 'fe_m', cursors: { text: 'done', pdf: 'done', office: 'done' }, updatedAt: 11 });
+    await older.move(999, 'fe_z', true, 12);
+    expect((await feedsToRun(db)).map((feed) => feed.projectId)).toEqual([projectId]);
+    expect(await places()).toEqual({ state: 'stale', places: { text: 'done', pdf: 'done', office: 'done', ocr: at(100, 'fe_m') } });
+
+    // Unreadable (cut short, a value of the wrong shape, no stamp): every extractor from the start; what was made is not queued again.
+    for (const bad of ['{"ocr": [5, "fe_a"', '{"@": [1, "", 0, 1, 1, 1], "ocr": 7}', '{"ocr": [5, "fe_a"]}']) {
+      await db.prepare('UPDATE file_text_feeds SET cursors = ? WHERE projectId = ?').run(bad, projectId);
+      expect(await places()).toEqual({ state: 'unreadable', places: { text: at(-1, ''), pdf: at(-1, ''), office: at(-1, ''), ocr: at(-1, '') } });
+      expect((await feedsToRun(db)).map((feed) => feed.projectId)).toEqual([projectId]);
+    }
+
+    // Ended by this release: no `cursors`, nothing more to run.
+    const read = (await deriveFeed(db, projectId))!;
+    expect(await updateFeed(db, projectId, { modified: 999, entry: 'fe_z', done: true, fed: 1, read: 1, updatedAt: 13 }, read)).toBe(true);
+    expect((await deriveFeed(db, projectId))!.cursors).toBeUndefined();
+    expect(await feedsToRun(db)).toEqual([]);
     await store.close();
   });
 });

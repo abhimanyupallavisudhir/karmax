@@ -110,6 +110,76 @@ describe('post-push deployment to the public instance', () => {
     expect(script).toContain('after $attempt polls');
   });
 
+  // Run 50443835141 (2026-12-19): a dispatch of 17b0ddd97 reached staging after
+  // the newer e3f177f7 was already there. The updater rightly skipped it and
+  // reported success, the smoke check then demanded 17b0ddd97 and failed, and
+  // the verdict overwrote 17b0ddd97's earlier deploy/staging success.
+  describe('a deploy the environment already superseded', () => {
+    type Step = { id?: string; name?: string; if?: string; uses?: string; run?: string };
+    const steps = deploy.steps as Step[];
+    const requested = 'a'.repeat(40);
+    const newer = 'b'.repeat(40);
+    const runDeploy = (head: string, contains: boolean) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-superseded-'));
+      try {
+        const bin = path.join(root, 'bin');
+        fs.mkdirSync(bin);
+        // The host, as the deploy step reaches it: the updater has finished.
+        fs.writeFileSync(path.join(bin, 'ssh'), [
+          '#!/bin/sh',
+          'for last; do :; done',
+          'case "$last" in',
+          '  *"karmax-runner start"*) cat >/dev/null; echo "Detached deployment." ;;',
+          "  *\"/status'\"*) echo success ;;",
+          '  *"tail -n 100"*) echo "update log" ;;',
+          '  *"rev-parse"*) echo "$FAKE_HEAD" ;;',
+          '  *"merge-base --is-ancestor"*) [ "$FAKE_CONTAINS" = 1 ] ;;',
+          '  *) echo "unexpected ssh: $last" >&2; exit 9 ;;',
+          'esac', ''].join('\n'), { mode: 0o755 });
+        const output = path.join(root, 'output');
+        const summary = path.join(root, 'summary');
+        const result = spawnSync('bash', ['-e', '-c', steps.find((step) => step.id === 'deploy')!.run!], {
+          encoding: 'utf8', cwd: root,
+          env: { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}`, DEPLOY_SHA: requested, RUN_KEY: '1-1',
+            DEPLOY_ENVIRONMENT: 'staging', TARGET: 'deploy@host', SSH_KEY: 'key', KNOWN_HOSTS: 'host', GH_TOKEN: 'token',
+            ACTOR: 'bot', RELEASE_IMAGE: `img@sha256:${'0'.repeat(64)}`, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary,
+            FAKE_HEAD: head, FAKE_CONTAINS: contains ? '1' : '0' } });
+        const read = (file: string) => fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+        return { status: result.status, stderr: result.stderr, stdout: result.stdout, output: read(output), summary: read(summary) };
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    };
+
+    it('is told apart from a deploy of its own revision, and from a host on a diverged one', () => {
+      const deployed = runDeploy(requested, true);
+      expect(deployed.status, deployed.stderr).toBe(0);
+      expect(deployed.output).not.toContain('superseded=');
+
+      const superseded = runDeploy(newer, true);
+      expect(superseded.status, superseded.stderr).toBe(0);
+      expect(superseded.output).toContain(`superseded=${newer}`);
+      expect(superseded.stdout).toContain('::notice title=Superseded::');
+      expect(superseded.summary).toContain(newer);
+
+      // Neither the commit nor a descendant of it: the host is not what any deploy left.
+      const diverged = runDeploy(newer, false);
+      expect(diverged.status).not.toBe(0);
+      expect(diverged.stderr).toContain(newer);
+      expect(runDeploy('not a sha', true).status).not.toBe(0);
+    });
+
+    it('smoke-checks, records and canaries nothing, so the commit keeps the verdict it earned', () => {
+      const after = steps.slice(steps.findIndex((step) => step.id === 'deploy') + 1);
+      const gated = after.filter((step) => step.if?.includes('steps.deploy') || step.id === 'due');
+      for (const id of ['edge', 'smoke', 'due']) expect(gated.map((step) => step.id)).toContain(id);
+      for (const step of gated) expect(step.if, step.id ?? step.uses ?? step.name).toContain("steps.deploy.outputs.superseded == ''");
+      const record = steps.find((step) => step.name === 'Record the verdict on the commit')!;
+      expect(record.if).toContain("steps.deploy.outputs.superseded == ''");
+      // The canary's later steps follow its due output, which a superseded deploy never sets.
+      for (const name of ["Install the canary's browser driver", 'Canary'])
+        expect(steps.find((step) => step.name === name)!.if).toContain("steps.due.outputs.due == 'true'");
+    });
+  });
+
   it('accepts only a successful push from this repository and checks ancestry before executing candidate code', () => {
     expect(deploy.if).toContain("workflow_run.event == 'push'");
     expect(deploy.if).toContain('workflow_run.head_repository.full_name == github.repository');
@@ -135,7 +205,7 @@ describe('post-push deployment to the public instance', () => {
     expect(at('deploy')).toBeLessThan(at('edge'));
     expect(at('edge')).toBeLessThan(at('smoke'));
     // Staging runs no Workers of its own; a failed app deploy skips it.
-    expect(edge.if).toBe("${{ env.DEPLOY_ENVIRONMENT == 'production' }}");
+    expect(edge.if).toBe("${{ env.DEPLOY_ENVIRONMENT == 'production' && steps.deploy.outputs.superseded == '' }}");
     // A production-environment secret, never a repository one, reaching the host on stdin: never argv, never a file there.
     expect(edge.env?.CLOUDFLARE_API_TOKEN).toBe('${{ secrets.CLOUDFLARE_WORKERS_DEPLOY_TOKEN }}');
     expect(edge.run).toMatch(/printf '%s\\n' "\$CLOUDFLARE_API_TOKEN" \| ssh -o StrictHostKeyChecking=yes/);
@@ -155,7 +225,7 @@ describe('post-push deployment to the public instance', () => {
     type Step = { id?: string; if?: string; uses?: string; run?: string; env?: Record<string, string> };
     const steps = deploy.steps as Step[];
     const afterEdge = steps.slice(steps.findIndex((step) => step.id === 'edge') + 1, steps.findIndex((step) => step.id === 'smoke') + 1);
-    for (const step of afterEdge) expect(step.if, step.uses ?? step.id).toBe("${{ !cancelled() && steps.deploy.outcome == 'success' }}");
+    for (const step of afterEdge) expect(step.if, step.uses ?? step.id).toBe("${{ !cancelled() && steps.deploy.outcome == 'success' && steps.deploy.outputs.superseded == '' }}");
     const verdict = steps.find((step) => step.run?.includes('context="deploy/$DEPLOY_ENVIRONMENT"'))!;
     expect(verdict.env?.EDGE).toBe('${{ steps.edge.outcome }}');
     const decide = (deployed: string, smoked: string, edge: string) => execFileSync('bash', ['-c',
@@ -442,7 +512,7 @@ describe('build once, staging, promotion', () => {
     const names = deploy.steps.map((candidate: any) => candidate.name ?? candidate.uses);
     const due = step('Is a canary due?');
     const canary = step('Canary');
-    expect(due.if).toBe("${{ env.DEPLOY_ENVIRONMENT == 'staging' }}");
+    expect(due.if).toBe("${{ env.DEPLOY_ENVIRONMENT == 'staging' && steps.deploy.outputs.superseded == '' }}");
     expect(due.env.CANARY_MODE).toBe("${{ inputs.canary || 'due' }}");
     expect(canary.if).toBe("${{ steps.due.outputs.due == 'true' }}");
     // After the smoke check and its verdict: a failed smoke check skips it (no always()).

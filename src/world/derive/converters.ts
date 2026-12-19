@@ -44,7 +44,9 @@ import { DeriveOutdated, DeriveRefusal, DeriveUnavailable } from '../../domain/d
 
 export interface ConverterTools { vips: boolean; pdf: boolean; office: boolean; video: boolean;
   /** pdftotext (a PDF's text layer) and tesseract (OCR): a host built before C5b has neither. */
-  text?: boolean; ocr?: boolean }
+  text?: boolean; ocr?: boolean;
+  /** pdf-text tells how many pages have no text layer (`textless`); a host built before it does not say. */
+  textPages?: boolean }
 /** What a conversion sends back: only these, each at most its limit (text: 512 Ki characters of UTF-8, with room). */
 export const OUTPUT_VARIANTS = { thumb: 16 * 2 ** 20, preview: 256 * 2 ** 20, text: 4 * 2 ** 20 } as const;
 export type OutputVariant = keyof typeof OUTPUT_VARIANTS;
