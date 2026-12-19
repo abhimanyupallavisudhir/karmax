@@ -11,6 +11,12 @@ export const FOLLOW_UP_BACKSTOP_MS = 30_000;
 /** With wake marks, the journal is read again at least this often anyway:
  * a writer this process does not hear from (another replica) is seen within it. */
 export const FOLLOW_UP_JOURNAL_RECHECK_MS = 5_000;
+/** How long one follow-up query may take. A query Temporal hands to a worker
+ * as it stops polling (a deploy drain, a restart) is never answered: one
+ * waited 30-40 s, holding the turn that asked still for that long (wiki
+ * planned/deploy-drain). Answered queries take milliseconds; one that runs out
+ * is "no news yet", and a journaled follow-up is asked for at the next pull. */
+export const FOLLOW_UP_QUERY_DEADLINE_MS = 10_000;
 
 /**
  * Gate a running turn's follow-up pulls (SPEC §5.6, LT-13). Streaming adapters

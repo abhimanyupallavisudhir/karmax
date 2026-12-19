@@ -95,7 +95,7 @@ import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from 
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn, type RunTurnDeps } from '../agent/runtime.js';
 import { AgentMadeNoProgress, ProviderKeepsFailing, providerTraceOf, sameContext, type ProviderTrace } from '../agent/no-progress.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
-import { gateFollowUps } from './follow-up-gate.js';
+import { FOLLOW_UP_QUERY_DEADLINE_MS, gateFollowUps } from './follow-up-gate.js';
 import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
 import { acquireAgentSlot, awaitAgentResources, AgentResourcesUnavailableError } from './agent-slots.js';
 import { assemblePrompt } from '../agent/prompt.js';
@@ -4962,7 +4962,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               query: async (fromIndex: number) => {
                 try {
                   const handle = deps.client!.workflow.getHandle(args.taskId);
-                  const out = (await handle.query('pendingMessages', speaker, fromIndex)) as Message[] | undefined;
+                  const out = (await deps.client!.withDeadline(Date.now() + FOLLOW_UP_QUERY_DEADLINE_MS,
+                    () => handle.query('pendingMessages', speaker, fromIndex))) as Message[] | undefined;
                   const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker, participantLabels([speaker, ...conversationAgentKeys([...said, ...out])])) : out;
                   return Array.isArray(pending) ? await materializeFileAttachments(world, pending) : [];
                 } catch {
