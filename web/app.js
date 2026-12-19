@@ -5891,7 +5891,7 @@ function wireTexToggles(root) {
 // A message body: Markdown when enabled, otherwise the previous plain-escaped
 // text (the .msg-text pre-wrap handles its newlines). The caller adds the `md`
 // class so the two whitespace models don't collide.
-function renderMessageBody(text, math = mathjaxEnabled(), render = {}) {
+function renderMessageBody(text, math = mathjaxEnabled(), render) {
   return markdownEnabled() ? renderMarkdown(text, { math }, render) : esc(text);
 }
 
@@ -6001,14 +6001,14 @@ function wireMessageCopies(root = document) {
 // Text still streaming is drawn uncached (`cached: false`): each of its
 // versions is drawn once, and would push the conversation's out.
 function renderMarkdown(src, opts = {}, { cached = true } = {}) {
-  if (!cached) return markdownHtml(src, opts);
   const cache = renderMarkdown.cache ||= new Map();
-  const key = JSON.stringify([src, opts]);
-  const hit = cache.get(key);
+  const key = cached ? JSON.stringify([src, opts]) : '';
+  const hit = cached ? cache.get(key) : undefined;
   if (hit !== undefined) { cache.delete(key); cache.set(key, hit); return hit; }
-  const html = markdownHtml(src, opts);
+  // Absolute links may name a page of this console (installLinkRouter opens those in place).
+  const html = highlightFences(globalThis.KarmaxMarkdown.renderMarkdown(src, opts).replace(/<a href="((?:\/|https?:)[^"]*)"/g, '<a href="$1" data-app-link'));
   const size = key.length + html.length;
-  if (size <= 64_000) {
+  if (cached && size <= 64_000) {
     cache.set(key, html);
     renderMarkdown.chars = (renderMarkdown.chars || 0) + size;
     while (cache.size > 1000 || renderMarkdown.chars > 8_000_000) {
@@ -6018,10 +6018,6 @@ function renderMarkdown(src, opts = {}, { cached = true } = {}) {
     }
   }
   return html;
-}
-function markdownHtml(src, opts) {
-  // Absolute links may name a page of this console (installLinkRouter opens those in place).
-  return highlightFences(globalThis.KarmaxMarkdown.renderMarkdown(src, opts).replace(/<a href="((?:\/|https?:)[^"]*)"/g, '<a href="$1" data-app-link'));
 }
 function ensureMathJax() {
   return globalThis.KarmaxMarkdown.ensureMathJax();
@@ -6137,8 +6133,8 @@ function typesetMath(root) {
   return ensureMathJax().then(() => {
     if (!scope.isConnected || !enabled() || !window.MathJax || !window.MathJax.typesetPromise) return;
     // Text still streaming is typeset only when it pauses (typesetLiveMath).
-    const live = !!scope.closest('.live-text');
-    const pending = [...scope.querySelectorAll('.md-math')].filter((node) => !node.dataset.typeset && (live || !node.closest('.live-text')));
+    const live = !!scope.closest?.('.live-text');
+    const pending = [...scope.querySelectorAll('.md-math')].filter((node) => !node.dataset.typeset && (live || !node.closest?.('.live-text')));
     if (!pending.length) return;
     pending.forEach((node) => { node.dataset.typeset = '1'; });
     return window.MathJax.typesetPromise(pending).catch(() => {
@@ -20138,7 +20134,7 @@ function renderWaitDetail(text, v = S.view, math = mathjaxEnabled(), form = null
   return html + esc(String(text).slice(at));
 }
 
-function renderAgentMessageBody(text, v = S.view, math = mathjaxEnabled(), form = null, render = {}) {
+function renderAgentMessageBody(text, v = S.view, math = mathjaxEnabled(), form = null, render) {
   return withMessageForms(markdownEnabled() ? annotateWorldFileLinks(renderMessageBody(text, math, render), v) : plainWithFormBlocks(text, v), form, v);
 }
 

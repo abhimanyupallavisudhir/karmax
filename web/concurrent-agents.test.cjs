@@ -34,7 +34,7 @@ global.renderAgentMessageBody = (text) => `<p>${esc(text)}</p>`;
 global.markdownEnabled = () => true;
 global.mathjaxEnabled = () => false;
 global.messageCopyButton = (text) => (text ? `<button class="msg-copy" data-copy-msg="${esc(text)}"></button>` : '');
-for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'supersedesLiveOutput', 'liveBubbleRole', 'liveBubblesHtml', 'liveBubbleInner', 'liveTextHtml', 'paintLiveText',
+for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'supersedesLiveOutput', 'liveBubbleRole', 'liveBubblesHtml', 'liveBubbleInner', 'liveTextHtml', 'paintLiveText', 'typesetLiveMath',
   'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml',
   'concurrentAgents', 'workingAgents', 'stoppableAgent', 'addressedAgent', 'composerStopTarget', 'composeRecipients', 'locateMentions', 'defaultRecipientFor', 'conversationPartnerOf', 'mentionableAgents', 'typedAgentMentions', 'leadsWithAgentMention', 'boxMentions', 'followupNewAgents', 'typedMentions', 'mentionPeople',
   'followupMentions', 'followupNewAgents', 'conversationAgents', 'recipientLabel', 'recipientChip', 'chippedText', 'composerStopHtml', 'conversationPresence', 'setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText', 'wireStopAgents', 'updateLiveBubble', 'patchLifecycleView']) eval(extractFn(fn));

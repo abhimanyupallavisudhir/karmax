@@ -69,7 +69,7 @@ let bubble, thread;
 global.document.getElementById = (id) => (id === 'live-bubble' ? bubble : id === 'ck-thread' ? thread : null);
 eval(extractFn('updateLiveBubble'));
 for (const name of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'liveBubbleRole', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf',
-  'liveBubbleInner', 'liveTextHtml', 'paintLiveText']) eval(extractFn(name));
+  'liveBubbleInner', 'liveTextHtml', 'paintLiveText', 'typesetLiveMath']) eval(extractFn(name));
 global.renderAgentMessageBody = (text) => text;
 global.markdownEnabled = () => true;
 global.mathjaxEnabled = () => false;
