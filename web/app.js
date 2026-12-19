@@ -23265,10 +23265,13 @@ function paintStatusTab() {
     foot.innerHTML = footHtml;
     foot.hidden = !footHtml;
     const actions = foot.querySelector('.status-review-actions');
-    if (actions) { wireReviewActions(v, actions, foot.querySelector('.review-action-out')); loadReviewThumbnails(v, actions); }
+    if (actions) wireReviewActions(v, actions, foot.querySelector('.review-action-out'));
     const resources = foot.querySelector('[data-status-resources]');
     if (resources) wireResourceReview(v, false, resources);
   }
+  // A tile loads again on every paint once its file was attached again (same HTML, new copy).
+  const tiles = foot.querySelector('.status-review-actions');
+  if (tiles) loadReviewThumbnails(v, tiles);
   // One row is reached by Tab (roving): the focused one, else the first.
   const rowEls = [...list.querySelectorAll('.todo-ov-item')];
   const current = rowEls.find((row) => row.dataset.todoId === state.focus) || rowEls[0];
