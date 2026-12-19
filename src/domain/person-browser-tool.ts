@@ -11,7 +11,7 @@ export const PERSON_BROWSER_CONSEQUENCES = ['send', 'purchase', 'delete', 'accou
 
 export const PERSON_BROWSER_DESCRIPTION =
   'Work in a person’s own browser — the one they use every day, signed in to their sites — through their tavya extension, in a tab group of this task’s own. '
-  + 'Use it only when the work needs their sign-ins or their browser; otherwise use your own browser (the chrome-devtools tools). '
+  + 'Use it when the person asks for their browser ("in my browser") or the work needs their sign-ins; otherwise use your own browser (the chrome-devtools tools). '
   + 'Actions and arguments are the chrome-devtools tools’: list_pages, new_page {url}, navigate_page {url | type: back|forward|reload}, close_page, '
   + 'take_snapshot (an accessibility tree with uids), click {uid, dbl_click?}, fill {uid, value} or {elements: [{uid, value}]}, type_text {text?, key? e.g. "Enter", "Control+A"}, '
   + 'take_screenshot {file_path?, full_page?} (saved as a PNG in your world: look at it with your file reader), list_console_messages, wait_for {text, timeout_ms?}, '
