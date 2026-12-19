@@ -199,7 +199,10 @@ test('a request put off (Ignore / Not now) folds but keeps its answers: still de
   assert.equal(vm.runInContext('todoClosed(putOff)', ctx), true, 'it folds with the answered ones');
   assert.equal(ctx.askDecidable(putOff), true, 'and keeps its Approve');
   assert.equal(ctx.askDecidable({ ...putOff, mayDecide: false }), false);
-  assert.equal(ctx.askDecidable({ ...open, done: true }), false, 'decided: nothing left to answer');
+  assert.equal(ctx.askDecidable({ ...open, done: true, actions: [] }), false, 'decided: nothing left to answer');
+  // A settled payment still offers its decider Not charged (wiki features/payments § Payments that didn't go through).
+  const notCharged = [{ label: 'Not charged', route: { method: 'POST', path: '/api/payments/requests/r1/release' } }];
+  assert.equal(ctx.askDecidable({ ...open, kind: 'spend', id: 'spend:r1', done: true, actions: notCharged }), true);
   // A question put aside is not reopened by this: it has no answers of its own.
   assert.equal(ctx.askDecidable({ id: 'question:m1', kind: 'question', done: false, dismissed: { by: 'user:owner', at: 1 } }), false);
 });
