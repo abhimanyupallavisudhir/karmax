@@ -90,7 +90,8 @@ export class PersonBrowserRoutes {
         let settings = await service.settings(connection.userId);
         if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`);
         const name = (await store.userDisplayName(connection.userId)) ?? '';
-        this.deps.hub.send(connection, { type: 'welcome', user: { id: connection.userId, name }, policy: service.policyFor(settings), consoleHosts: this.deps.consoleHosts() });
+        void settings;
+        await service.welcome(connection, { id: connection.userId, name });
       },
       message: async (connection: BrowserConnection, message: Record<string, unknown>) => {
         const by = `user:${connection.userId}`;

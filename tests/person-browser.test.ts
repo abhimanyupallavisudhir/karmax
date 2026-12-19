@@ -6,7 +6,8 @@ import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
-import { PersonBrowser, access, cardDecider, normalizeSite, organizationSettingKey, totalsFit } from '../src/platform/person-browser.js';
+import { PersonBrowser, access, normalizeSite, organizationSettingKey, siteOkKey, totalsFit } from '../src/platform/person-browser.js';
+import { createAutonomy } from '../src/platform/autonomy/index.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { ORDINARY_ACTIONS_MIGRATION_KEY, OTHER_SITES_MIGRATION_KEY, pinOrdinaryActionsForExistingPeople, pinOtherSitesForExistingPeople } from '../src/platform/person-browser-migration.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
@@ -277,6 +278,7 @@ describe('the extension', () => {
 // ── the service, with a stand-in for the extension's socket ───────────────
 const dirs: string[] = [];
 const stores: Store[] = [];
+const legacyWrite = (store: Store, userId: string, value: Record<string, unknown>) => store.kvSet(`person-browser:settings:${userId}`, JSON.stringify({ sharing: {}, ...value }));
 /** Calls a test left waiting on a card: settled before their store closes. */
 const inflight: Promise<unknown>[] = [];
 afterEach(async () => {
@@ -288,7 +290,7 @@ afterEach(async () => {
 type Reply = { ok: true; data: Record<string, unknown> } | ({ ok: false; error: string; code?: string } & Record<string, unknown>);
 /** `fresh`: Ada never chose “Other sites” or “Actions on ordinary sites” (Allow and Don't ask, the defaults); else she chose
  *  “Ask me first” and “Ask first”, as people who used their browser before the defaults changed were pinned, so sites and actions raise cards. */
-async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean } = {}) {
+async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean; authorizer?: boolean } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'person-browser-'));
   dirs.push(home);
   const store = await (options.open ?? (() => Store.create(':memory:')))();
@@ -303,17 +305,33 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   const sent: Array<{ userId: string; name: string; args: Record<string, unknown>; approved?: unknown }> = [];
   const broadcasts: Array<{ userId: string; message: any }> = [];
   let respond: (command: { name: string; args: Record<string, unknown>; approved?: any }) => Reply = () => ({ ok: true, data: { page_id: 1, url: 'https://shop.example.com/', title: 'Shop', site: 'example.com' } });
+  // One browser of Ada's, speaking the decide protocol: it acknowledges each policy at once (`acks`), unless a test says not to.
+  const browser: any = { userId: 'ada', grantId: 'g1', device: { id: 'd', browser: 'Chrome', version: '1.2.0' }, pages: new Set<string>(), attached: new Map(),
+    learned: new Set<string>(), decides: true, policy: { version: 0, json: '', acked: 0, waiters: [] } };
+  const control = { acks: true };
   const hub = {
-    online: (userId: string) => online.has(userId) ? [{ grantId: 'g1' } as any] : [],
+    online: (userId: string) => online.has(userId) ? [browser] : [],
+    pick: (userId: string) => online.has(userId) ? browser : undefined,
     command: async (userId: string, command: any) => { sent.push({ userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
+    commandOn: async (connection: any, command: any) => { sent.push({ userId: connection.userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
+    pushPolicy: (connection: any, policy: any, type = 'policy') => {
+      const json = JSON.stringify(policy);
+      if (type === 'policy' && json === connection.policy.json) return connection.policy.version;
+      connection.policy.version++; connection.policy.json = json;
+      broadcasts.push({ userId: connection.userId, message: { type, policy: { ...policy, policyVersion: connection.policy.version } } });
+      if (control.acks) connection.policy.acked = connection.policy.version;
+      return connection.policy.version;
+    },
+    policyHeld: async (connection: any) => connection.policy.acked >= connection.policy.version,
     broadcast: (userId: string, message: any) => broadcasts.push({ userId, message }),
     send: () => {},
   } as any;
+  const autonomy = createAutonomy(store, { authorizer: async (userId) => options.authorizer && userId === 'ada' ? 'avatar_1' : undefined });
   const avatarCalls: string[] = [];
   let service!: PersonBrowser;
   const elicitations = new McpElicitations({ store, broker, waitMs: 400, pollMs: 20,
     decided: (record, action, by) => service.decided(record, action, by) });
-  service = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'],
+  service = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'], autonomy, ackWaitMs: 30,
     avatar: () => ({ judge: async () => 'avatar_1', call: async (record) => { avatarCalls.push(record.request.message); return true; } }) });
   if (!options.fresh) { await service.setOtherSites('ada', 'ask'); await service.setOrdinaryActions('ada', 'ask'); }
   const task = (userId: string | undefined) => store.createTask({ projectId: project.id, title: 'Shop for me', workflow: 'just-do', workflowVersion: '1',
@@ -332,7 +350,7 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
     }
     throw new Error('no card');
   };
-  return { store, org, project, service, elicitations, hub, online, sent, broadcasts, avatarCalls, task, run, card,
+  return { store, org, project, service, elicitations, hub, online, sent, broadcasts, avatarCalls, task, run, card, browser, control, autonomy,
     respondWith: (fn: typeof respond) => { respond = fn; } };
 }
 
@@ -389,7 +407,7 @@ describe('who may use whose browser', () => {
 });
 
 describe('sites and actions', () => {
-  it('asks for a new site before anything is sent; allowed, it stays allowed for every agent', async () => {
+  it('asks for a new site before anything is sent; Allow once lets this task use it until it ends, other tasks ask', async () => {
     const f = await fixture();
     const own = await f.task('ada');
     const opening = f.run(own.id, 'new_page', { url: 'https://shop.example.com/' });
@@ -398,10 +416,13 @@ describe('sites and actions', () => {
     expect(f.sent).toEqual([]);
     await f.elicitations.answer(own.id, shown.id, 'ada', 'accept');
     expect(await opening).toMatchObject({ status: 'done', page_id: 1 });
-    expect((await f.service.settings('ada')).sites['example.com']).toMatchObject({ access: 'allowed', by: 'user:ada' });
+    // For this task (not a rule for every agent: that is Always ▾).
+    expect((await f.service.settings('ada')).sites['example.com']).toBeUndefined();
+    expect(await f.store.kvGet(siteOkKey('ada', own.id, 'example.com'))).toBeTruthy();
     // The extension heard first: its policy is sent before the command.
     expect(f.broadcasts.at(-1)?.message).toMatchObject({ type: 'policy', policy: { sites: { 'example.com': { access: 'allowed' } } } });
-    expect(await f.run((await f.task('ada')).id, 'new_page', { url: 'https://www.example.com/' })).toMatchObject({ status: 'done' });
+    expect(await f.run(own.id, 'new_page', { url: 'https://www.example.com/' })).toMatchObject({ status: 'done' });
+    expect(await f.run((await f.task('ada')).id, 'new_page', { url: 'https://www.example.com/' })).toMatchObject({ status: 'waiting' });
   });
   it('a site the person blocked is refused without a card; a sensitive one says what it is', async () => {
     const f = await fixture();
@@ -455,7 +476,7 @@ describe('sites and actions', () => {
     expect(await rows()).toEqual(['new_page  done', 'take_snapshot  done', 'click  done', 'click Place order approved']);
   });
   it('on a site where the person chose so, their Authorizer decides actions — never sites or sharing', async () => {
-    const f = await fixture();
+    const f = await fixture({ authorizer: true });
     const own = await f.task('ada');
     await f.service.setSite('ada', 'example.com', { access: 'allowed', approvals: 'avatar' }, 'user:ada');
     f.respondWith(() => ({ ok: false, error: 'asks', code: 'needs_approval', kind: 'send', label: 'Send', site: 'example.com' }));
@@ -464,9 +485,10 @@ describe('sites and actions', () => {
     expect(f.avatarCalls).toEqual(['Click **“Send”** on **example.com** in your browser? It sends a message.']);
     const record = (await f.elicitations.records(own.id))[0]!;
     expect(record.route).toEqual({ avatar: 'avatar_1' });
-    // With “Browser requests answered by: You”, a site's card and the browser's own stay the person's.
-    expect(cardDecider(await f.service.settings('ada'), { kind: 'site', site: 'example.org', sensitive: false })).toBe('person');
-    expect(cardDecider(await f.service.settings('ada'), { kind: 'share' })).toBe('person');
+    // Its sites' cards stay the person's: the Authorizer was given that site's actions only.
+    const other = await f.task('ada');
+    expect(await f.run(other.id, 'new_page', { url: 'https://example.org/' })).toMatchObject({ status: 'waiting' });
+    expect((await f.elicitations.records(other.id))[0]!.route).toBeUndefined();
   });
   it('an agent acting for the person may block, never allow', async () => {
     const f = await fixture();
@@ -508,7 +530,7 @@ describe('sensitive sites ask the person (personal-website #9)', () => {
     await f.service.setSite('ada', 'google.com', { access: 'allowed' }, 'user:ada');
     // One tab: where it is, and a navigation tavya stopped on its way (as the extension's Fetch pause does).
     const tab: { url: string; stopped?: { url: string; method: string } } = { url: PLAYGROUND };
-    let policy: any = f.service.policyFor(await f.service.settings('ada'));
+    let policy: any = await f.service.policyFor(f.browser);
     const verdict = (url: string) => {
       policy = f.broadcasts.at(-1)?.message.policy ?? policy;
       return siteAccess(sites, policy, url, { consoleHosts: ['tavya.io'], siteOf: approxSite });
@@ -541,7 +563,7 @@ describe('sensitive sites ask the person (personal-website #9)', () => {
           tab.stopped = { url, method };
           if (!late) { tab.stopped = undefined; return refusal(url, true, method); }
         } else tab.url = url;
-        return { ok: true, data: { page_id: 1, url: tab.url, site: verdict(tab.url).site, clicked: 'Authorize APIs' } };
+        return { ok: true, data: { page_id: 1, url: tab.url, site: verdict(tab.url).site, clicked: 'Continue' } };
       }
       return { ok: true, data: { page_id: 1, url: tab.url, site: verdict(tab.url).site, snapshot: 'uid=1 button "Continue"' } };
     }) as any);
@@ -560,8 +582,8 @@ describe('sensitive sites ask the person (personal-website #9)', () => {
     const reloading = f.run(f.own.id, 'navigate_page', { type: 'reload' });
     await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
     expect(await reloading).toMatchObject({ status: 'done', url: SIGN_IN, site: 'accounts.google.com' });
-    expect((await f.service.settings('ada')).sites['accounts.google.com']).toMatchObject({ access: 'allowed', by: 'user:ada' });
-    // From now on it is allowed without asking: the snapshot reads the sign-in page.
+    expect(await f.store.kvGet(siteOkKey('ada', f.own.id, 'accounts.google.com'))).toBeTruthy();
+    // From now on it is allowed for this task without asking: the snapshot reads the sign-in page.
     expect(await f.run(f.own.id, 'take_snapshot')).toMatchObject({ status: 'done', url: SIGN_IN });
     expect((await f.elicitations.records(f.own.id)).length).toBe(1);
   });
@@ -599,10 +621,12 @@ describe('sensitive sites ask the person (personal-website #9)', () => {
     expect(f.sent).toEqual([]);
     await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
     expect(await opening).toMatchObject({ status: 'done', url: SIGN_IN });
-    // The person takes it back ("ask" again): a reload there asks again.
-    await f.service.setSite('ada', 'accounts.google.com', { access: 'ask' }, 'user:ada');
-    const reloading = f.run(f.own.id, 'navigate_page', { type: 'reload' });
-    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    // Allow once is this task's alone: another task reloading there asks again.
+    const other = await f.task('ada');
+    const reloading = f.run(other.id, 'navigate_page', { type: 'reload' });
+    const card = await f.card(other.id);
+    expect(card.request.message).toBe('Let agents use **accounts.google.com** in your browser? It is a sign-in and account security site: agents could act as you there.');
+    await f.elicitations.answer(other.id, card.id, 'ada', 'accept');
     expect(await reloading).toMatchObject({ status: 'done', url: SIGN_IN });
   });
   it('an extension that still calls sensitive sites blocked: tavya asks all the same', async () => {
@@ -642,7 +666,7 @@ describe.each(storeBackends)('who answers browser requests ($name)', ({ open }) 
   /** A page whose button asks first (`kind`), done once approved. */
   const asking = (kind: string, site = 'example.com') => (command: { approved?: unknown }) => command.approved
     ? { ok: true as const, data: { page_id: 1, site, clicked: 'Go' } }
-    : { ok: false as const, error: 'asks', code: 'needs_approval', kind, label: kind === 'purchase' ? 'Place order' : 'Send', site };
+    : { ok: false as const, error: 'asks', code: 'needs_approval', kind, label: kind === 'purchase' ? 'Place order' : kind === 'account' ? 'Change password' : 'Send', site };
 
   it('by default the person answers every card, exactly as before, and the Authorizer can answer none', async () => {
     const f = await fixture({ open });
@@ -667,121 +691,99 @@ describe.each(storeBackends)('who answers browser requests ($name)', ({ open }) 
     expect(await f.service.authorizerDecisions('ada')).toEqual([]);
   });
 
-  it('“every site”: the browser, site and action cards go to the Authorizer, who answers them; each decision is listed', async () => {
-    const f = await fixture({ open });
-    await f.service.setAnsweredBy('ada', 'authorizer');
-    // Another person's task asks for the browser itself.
+  const preset = (f: { autonomy: any }, name: string, cells: Record<string, string> = {}) =>
+    f.autonomy.deps.tables.change({ kind: 'user', id: 'ada' }, (t: any) => ({ ...t, preset: name, cells }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+
+  it('Delegated: the browser, sensitive sites and security go to the Authorizer, who answers them; each decision is listed', async () => {
+    const f = await fixture({ open, authorizer: true });
+    await preset(f, 'delegated', { read: 'ask' });
+    // Another person's task asks for the browser itself (Lending).
     const janes = await f.task('jane');
     const using = f.run(janes.id, 'list_pages', { person: 'ada' });
     const share = await f.card(janes.id);
     expect(routed(share)).toEqual(['avatar', 'Authorizer']);
     await f.elicitations.answer(janes.id, share.id, authorizer, 'accept');
     expect(await using).toMatchObject({ status: 'done' });
-    // A bank: every site means every site.
+    // A bank (Sensitive places).
     const own = await f.task('ada');
     const opening = f.run(own.id, 'new_page', { url: 'https://www.chase.com/' });
     const bank = await f.card(own.id);
     expect(routed(bank)).toEqual(['avatar', 'Authorizer']);
+    // Always ▾ is the person's alone: an Authorizer's card offers none.
+    expect(bank.autonomy?.shortcuts).toEqual([]);
     await f.elicitations.answer(own.id, bank.id, authorizer, 'accept');
     expect(await opening).toMatchObject({ status: 'done' });
-    expect((await f.service.settings('ada')).sites['chase.com']).toMatchObject({ access: 'allowed', by: 'avatar:avatar_1' });
-    // An action, declined: the agent hears it was the Authorizer.
-    f.respondWith(asking('send'));
+    // A security change, declined: the agent hears it was the Authorizer.
+    f.respondWith(asking('account'));
     const clicking = f.run(own.id, 'click', { uid: '3' });
-    const send = await f.card(own.id);
-    expect(routed(send)).toEqual(['avatar', 'Authorizer']);
-    await f.elicitations.answer(own.id, send.id, authorizer, 'decline');
+    const change = await f.card(own.id);
+    expect(routed(change)).toEqual(['avatar', 'Authorizer']);
+    await f.elicitations.answer(own.id, change.id, authorizer, 'decline');
     expect(await clicking).toMatchObject({ status: 'refused', code: 'declined', reason: expect.stringMatching(/^Ada’s Authorizer said no\./) });
     expect(f.avatarCalls).toEqual([`Let Jane’s task #${janes.num} use your browser?`,
       'Let agents use **chase.com** in your browser? It is a banking site: agents could act as you there.',
-      'Click **“Send”** on **example.com** in your browser? It sends a message.']);
-    // Who, when, what, in which task: newest first.
+      'Click **“Change password”** on **example.com** in your browser? It changes account or security settings.']);
     const listed = await f.service.authorizerDecisions('ada');
-    expect(listed.map((d) => [d.kind, d.site, d.answer, d.taskId, d.taskNum, d.avatarId, d.question])).toEqual([
-      ['action', 'example.com', 'declined', own.id, own.num, 'avatar_1', 'Click “Send” on example.com in your browser? It sends a message.'],
-      ['site', 'chase.com', 'allowed', own.id, own.num, 'avatar_1', 'Let agents use chase.com in your browser? It is a banking site: agents could act as you there.'],
-      ['share', '', 'allowed', janes.id, janes.num, 'avatar_1', `Let Jane’s task #${janes.num} use your browser?`]]);
+    expect(listed.map((d) => [d.kind, d.site, d.answer, d.taskId, d.avatarId])).toEqual([
+      ['action', 'example.com', 'declined', own.id, 'avatar_1'], ['site', 'chase.com', 'allowed', own.id, 'avatar_1'], ['share', '', 'allowed', janes.id, 'avatar_1']]);
     expect(listed.every((d) => d.ts > 0 && d.projectId === f.project.id && d.organizationId === f.org)).toBe(true);
-    // The person's own answers are theirs, not listed as the Authorizer's.
-    const jane2 = await f.task('jane');
-    void f.run(jane2.id, 'list_pages', { person: 'ada' });
-    await f.elicitations.answer(jane2.id, (await f.card(jane2.id)).id, 'ada', 'accept');
-    expect(await f.service.authorizerDecisions('ada')).toHaveLength(3);
   });
 
-  it('“except sensitive sites”: a bank or sign-in site stays with the person; an ordinary site goes to the Authorizer', async () => {
+  it('an Authorizer cell with no Authorizer chosen asks the person, and the card says so', async () => {
     const f = await fixture({ open });
-    await f.service.setAnsweredBy('ada', 'authorizer-except-sensitive');
-    const bank = await f.task('ada');
-    void f.run(bank.id, 'new_page', { url: 'https://www.chase.com/' });
-    expect(routed(await f.card(bank.id))).toEqual(['ask', 'person']);
-    // An action on a sign-in site the person allowed: still theirs.
-    await f.service.setSite('ada', 'accounts.google.com', { access: 'allowed' }, 'user:ada');
-    f.respondWith(asking('account', 'accounts.google.com'));
-    const signIn = await f.task('ada');
-    void f.run(signIn.id, 'click', { uid: '4' });
-    expect(routed(await f.card(signIn.id))).toEqual(['ask', 'person']);
-    const shop = await f.task('ada');
-    void f.run(shop.id, 'new_page', { url: 'https://shop.example.com/' });
-    expect(routed(await f.card(shop.id))).toEqual(['avatar', 'Authorizer']);
-    f.respondWith(asking('send'));
-    const post = await f.task('ada');
-    void f.run(post.id, 'click', { uid: '5' });
-    expect(routed(await f.card(post.id))).toEqual(['avatar', 'Authorizer']);
-    expect(f.avatarCalls).toHaveLength(2);
+    await preset(f, 'delegated');
+    const own = await f.task('ada');
+    void f.run(own.id, 'new_page', { url: 'https://www.chase.com/' });
+    const bank = await f.card(own.id);
+    expect(routed(bank)).toEqual(['ask', 'person']);
+    expect(bank.autonomy).toMatchObject({ row: 'sensitive', noAuthorizer: true, note: 'No Authorizer here · Choose one' });
   });
 
-  it('spending stays with the person in every mode, even on a site whose actions they gave the Authorizer', async () => {
-    const f = await fixture({ open });
+  it('Money is the person’s in every preset but Full, even on a site whose actions they gave the Authorizer', async () => {
+    const f = await fixture({ open, authorizer: true });
     await f.service.setSite('ada', 'example.com', { access: 'allowed', approvals: 'avatar' }, 'user:ada');
     f.respondWith(asking('purchase'));
-    for (const mode of ['me', 'authorizer-except-sensitive', 'authorizer'] as const) {
-      await f.service.setAnsweredBy('ada', mode);
+    for (const name of ['careful', 'balanced', 'delegated'] as const) {
+      await preset(f, name);
       const own = await f.task('ada');
       void f.run(own.id, 'click', { uid: '7' });
       const buying = await f.card(own.id);
-      expect([mode, buying.request.message, ...routed(buying)]).toEqual([mode, 'Click **“Place order”** on **example.com** in your browser? It buys or pays.', 'ask', 'person']);
+      expect([name, buying.request.message, ...routed(buying)]).toEqual([name, 'Click **“Place order”** on **example.com** in your browser? It buys or pays.', 'ask', 'person']);
       await expect(f.elicitations.answer(own.id, buying.id, authorizer, 'accept')).rejects.toThrow(/Only Ada/);
-      // A payment card's field is spending too (the extension calls it a purchase).
-      expect(cardDecider(await f.service.settings('ada'), { kind: 'action', site: 'example.com', consequence: 'purchase' })).toBe('person');
     }
     expect(f.avatarCalls).toEqual([]);
   });
 
-  it('switching back to You takes effect at once for new cards; a card already asked keeps its route', async () => {
-    const f = await fixture({ open });
-    f.respondWith(asking('send'));
-    // Asked of the person, then the setting changes: the agent's repeat finds the same card, still theirs.
+  it('a card keeps the route it was asked with; new cards follow the table at once', async () => {
+    const f = await fixture({ open, authorizer: true });
+    f.respondWith(asking('account'));
     const before = await f.task('ada');
     expect(await f.run(before.id, 'click', { uid: '1' })).toMatchObject({ status: 'waiting' });
-    await f.service.setAnsweredBy('ada', 'authorizer');
+    await preset(f, 'delegated');
     expect(await f.run(before.id, 'click', { uid: '1' })).toMatchObject({ status: 'waiting' });
-    const kept = (await f.elicitations.records(before.id)).filter((r) => r.status === 'open');
-    expect(kept.map(routed)).toEqual([['ask', 'person']]);
-    // Routed to the Authorizer, then back to You: new cards are the person's at once …
+    expect((await f.elicitations.records(before.id)).filter((r) => r.status === 'open').map(routed)).toEqual([['ask', 'person']]);
     const pending = await f.task('ada');
     expect(await f.run(pending.id, 'click', { uid: '2' })).toMatchObject({ status: 'waiting' });
     const routedCard = (await f.elicitations.records(pending.id))[0]!;
     expect(routed(routedCard)).toEqual(['avatar', 'Authorizer']);
-    await f.service.setAnsweredBy('ada', 'me');
+    await preset(f, 'balanced');
     const after = await f.task('ada');
     expect(await f.run(after.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
     expect((await f.elicitations.records(after.id)).map(routed)).toEqual([['ask', 'person']]);
-    expect(f.avatarCalls).toHaveLength(1);
-    // … and the one already routed is not moved (as with a task's Authorizer, #1432): the Authorizer, or Ada, may still answer it.
     expect((await f.elicitations.answer(pending.id, routedCard.id, authorizer, 'accept')).status).toBe('accepted');
   });
 
-  it('an agent acting for the person may take it back towards them, never widen it', async () => {
+  it('the old “answered by” stays readable and maps onto the table; an agent may only take it back', async () => {
     const f = await fixture({ open });
+    expect((await f.service.settings('ada')).answeredBy).toBeUndefined();
     await expect(f.service.setAnsweredBy('ada', 'authorizer', { narrowOnly: true })).rejects.toThrow(/Only the person/);
     await expect(f.service.setAnsweredBy('ada', 'everyone')).rejects.toThrow(/answeredBy must be one of me, authorizer-except-sensitive, authorizer/);
     await f.service.setAnsweredBy('ada', 'authorizer');
-    await f.service.setAnsweredBy('ada', 'authorizer-except-sensitive', { narrowOnly: true });
-    await expect(f.service.setAnsweredBy('ada', 'authorizer', { narrowOnly: true })).rejects.toThrow(/Only the person/);
+    expect(await f.autonomy.effectiveTable('ada')).toMatchObject({ act: 'authorizer', sensitive: 'authorizer', security: 'ask', money: 'ask' });
+    expect((await f.service.settings('ada')).answeredBy).toBe('authorizer');
     await f.service.setAnsweredBy('ada', 'me', { narrowOnly: true });
     expect((await f.service.settings('ada')).answeredBy).toBeUndefined();
-    // The extension hears nothing new: who answers is tavya's, not the browser's.
+    expect(await f.autonomy.effectiveTable('ada')).toMatchObject({ act: 'ask', sensitive: 'ask' });
     expect(f.broadcasts.at(-1)?.message.policy).not.toHaveProperty('answeredBy');
   });
 });
@@ -796,7 +798,7 @@ describe.each(storeBackends)('other sites: allowed by default ($name)', ({ open 
   it('a fresh person’s agents open an ordinary site without a card, and the extension is told so', async () => {
     const f = await fixture({ open, fresh: true });
     expect((await f.service.settings('ada')).otherSites).toBe('allow');
-    expect(f.service.policyFor(await f.service.settings('ada'))).toMatchObject({ otherSites: 'allow' });
+    expect(await f.service.policyFor(f.browser)).toMatchObject({ otherSites: 'allow' });
     const own = await f.task('ada');
     expect(await f.run(own.id, 'new_page', { url: 'https://shop.example.com/' })).toMatchObject({ status: 'done', page_id: 1 });
     expect(await f.elicitations.records(own.id)).toEqual([]);
@@ -838,16 +840,17 @@ describe.each(storeBackends)('other sites: allowed by default ($name)', ({ open 
   it('people who used their browser before stay on “Ask me first”; a stored choice is kept; an account that asked gets Allow; once', async () => {
     const store = await open();
     stores.push(store);
-    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [] });
+    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store) });
     // Ada signed an extension in; Bo's task used Cy's browser (a grant); Di has activity only; Ed chose Allow; Flo chose Ask; Gus never touched it.
     await store.kvSet('app-grant:g1', JSON.stringify({ id: 'g1', kind: 'browser', userId: 'ada' }));
     await store.kvSet('app-grant:g2', JSON.stringify({ id: 'g2', kind: 'cli', userId: 'gus' }));
     await store.kvSet('person-browser:grant:cy:task_1', JSON.stringify({ by: 'user:cy', at: 1 }));
     await store.kvSet('person-browser:log:di:000000000000001-x', JSON.stringify({ ts: 1, taskId: 't', site: 'example.com', action: 'new_page', outcome: 'done' }));
-    await service.setOtherSites('ed', 'allow');
+    // (Before Autonomy these were the stored browser settings themselves.)
+    await legacyWrite(store, 'ed', { otherSites: 'allow' });
     // Flo answered a site's card before the change: her record was written whole, with the old default.
     await store.kvSet('person-browser:settings:flo', JSON.stringify({ sharing: {}, otherSites: 'ask', sites: { 'example.com': { access: 'allowed', by: 'user:flo', at: 1 } } }));
-    await service.setOtherSites('owner', 'ask');
+    await legacyWrite(store, 'owner', { otherSites: 'ask' });
     const report = await pinOtherSitesForExistingPeople(store, { allowFor: ['owner'] });
     expect(report).toMatchObject({ pinned: 3, kept: { ask: 1, allow: 1 }, allowed: 1 });
     expect(Object.fromEntries(await Promise.all(['ada', 'cy', 'di', 'ed', 'flo', 'gus', 'owner']
@@ -1007,14 +1010,14 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
   it('migration: people who used their browser stay on Ask first, the owner gets Don’t ask, a stored choice is kept; counted per organization; once', async () => {
     const store = await open();
     stores.push(store);
-    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [] });
+    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store) });
     const firm = (await store.createOrganization({ name: 'Firm', ownerUserId: 'owner' })).id;
     const other = (await store.createOrganization({ name: 'Other', ownerUserId: 'cy' })).id;
     for (const user of ['ada', 'di']) await store.setOrganizationMembership(firm, user, 'member');
     await store.kvSet('app-grant:g1', JSON.stringify({ id: 'g1', kind: 'browser', userId: 'ada' }));
     await store.kvSet('person-browser:grant:cy:task_1', JSON.stringify({ by: 'user:cy', at: 1 }));
-    await service.setOrdinaryActions('di', 'allow');
-    await service.setOtherSites('owner', 'allow');
+    await legacyWrite(store, 'di', { otherSites: 'allow', ordinaryActions: 'allow' });
+    await legacyWrite(store, 'owner', { otherSites: 'allow' });
     const report = await pinOrdinaryActionsForExistingPeople(store, { allowFor: ['owner'] });
     expect(report).toMatchObject({ pinned: 2, kept: 1, allowed: 1 });
     expect(report!.byOrganization[firm]).toEqual({ pinned: 1, kept: 1, allowed: 1 });

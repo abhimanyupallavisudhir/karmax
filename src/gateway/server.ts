@@ -184,6 +184,7 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
+import { createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
@@ -1288,6 +1289,8 @@ export class Gateway {
   /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
+  /** decide() and the Autonomy tables (wiki features/autonomy). */
+  autonomy!: Autonomy;
   private personBrowserRoutes!: PersonBrowserRoutes;
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers!: SignInHandovers;
@@ -1447,7 +1450,15 @@ export class Gateway {
     this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
       message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
       request: (c, m) => routes!.hubEvents().request(c, m) });
-    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts,
+    this.autonomy = createAutonomy(deps.store, { budget: async (taskId) => {
+      const task = await deps.store.taskMetadata(taskId);
+      const rails = this.deps.paymentRegistry ?? this.deps.payments;
+      if (!task || !rails) return undefined;
+      const { BudgetService } = await import('../autonomy/payments.js');
+      const policy = await new BudgetService(deps.store, rails).participantPolicy(task.projectId, taskId);
+      return { remaining: policy.budget === null || policy.budget === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, policy.budget - policy.spent), currency: policy.currency };
+    } });
+    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
     this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
       taskComputer: (taskId, opts) => this.taskComputer(taskId, opts),

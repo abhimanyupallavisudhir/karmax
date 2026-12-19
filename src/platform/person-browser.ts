@@ -21,11 +21,11 @@
  */
 import { getDomain } from 'tldts';
 import type { Store } from '../store/db.js';
-import type { BrowserHub, BrowserResult } from '../gateway/browser-hub.js';
-import type { McpElicitation, McpElicitations } from './mcp-elicitations.js';
+import type { BrowserConnection, BrowserHub, BrowserResult } from '../gateway/browser-hub.js';
+import type { AutonomyCard, McpElicitation, McpElicitations } from './mcp-elicitations.js';
 import type { ElicitAction } from '../mcp/elicitation.js';
-import { actionAsks, sensitive, siteAccess, siteRule, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
-import { CONSEQUENCES, RULES, judgeReported, reportedWhy } from '../../browser-extension/lib/classify.js';
+import { actionRow, siteAccess, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
+import { CONSEQUENCES, RULES, classifyAction, judgeReported, reportedWhy } from '../../browser-extension/lib/classify.js';
 import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
 import { DEFAULT_SHARING, normalizeSharing, possessive, sharingShows, type PersonalSharing } from '../domain/personal-items.js';
 import { untrustedBlock } from '../domain/untrusted.js';
@@ -33,6 +33,11 @@ import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
 import { readAvatarCall } from './avatar-decisions.js';
 import { PERSON_BROWSER_ACTIONS } from '../domain/person-browser-tool.js';
+import { PRESETS, tableOf, type ActionKind, type AutonomySettings, type Cell, type Place, type Row } from '../domain/autonomy.js';
+import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/decide.js';
+import { LooseningRefused } from './autonomy/tables.js';
+import { approvedIntent, openCheckout } from './autonomy/intents.js';
+import { legacySettings } from './autonomy/migration.js';
 
 export const PERSON_BROWSER_FLAG = 'person-browser';
 export const BROWSER_CLIENT_ID = 'tavya-browser';
@@ -51,45 +56,45 @@ const deviceKey = (grantId: string) => `person-browser:device:${grantId}`;
 export const organizationSettingKey = (organizationId: string) => `person-browser:organization:${organizationId}`;
 /** The Authorizer's decisions on a person's browser cards, newest last by key. */
 const decisionPrefix = (userId: string) => `person-browser:authorizer:${userId}:`;
+/** A site card answered Allow once: this task may use the site until it ends (decide()'s intent step). */
+export const siteOkKey = (owner: string, taskId: string, site: string) => `person-browser:site-ok:${owner}:${taskId}:${site}`;
+/** A task's agents paused in a person's browser (a policy breach; phase 3's burst brake): one ask to resume. */
+export const pausedKey = (owner: string, taskId: string) => `autonomy:paused:browser:${owner}:${taskId}`;
+/** Policy breaches counted (planned/autonomy § Old extensions (b)), per organization and in all. */
+export const breachKey = (organizationId?: string) => organizationId ? `autonomy:breaches:${organizationId}` : 'autonomy:breaches';
 const LOG_KEPT = 500;
 /** How long one command may take in the browser (a page load, wait_for's longest wait). */
 const COMMAND_MS = 75_000;
+/** How long a command waits for a browser to confirm a newer, stricter policy before what it does is judged ask. */
+const ACK_WAIT_MS = 3_000;
+/** A task stays attached to a browser this long after its last command (its pages keep it attached anyway). */
+const ATTACHED_MS = 30 * 60_000;
+/** Commands that may act (the rest only read): while a browser's policy is unconfirmed, they ask. */
+const ACTING = new Set(['new_page', 'navigate_page', 'click', 'fill', 'type_text', 'upload_file']);
 
 /**
- * Who answers agents' requests in a person's browser (to use it, a site, an
- * action): `me` (default), `authorizer-except-sensitive` (their Authorizer,
- * but sites.json's sensitive categories stay theirs: email, banking, payments,
- * password managers, government, sign-in, tax, health), `authorizer` (every site).
- * Spending is theirs whatever it says. Only the person widens it.
+ * Who answered agents' requests in a person's browser before Autonomy (wiki
+ * features/autonomy): kept readable for older clients, derived from the table
+ * (`sensitive: authorizer` → `authorizer`, `act: authorizer` → except sensitive).
  */
 export const BROWSER_ANSWERERS = ['me', 'authorizer-except-sensitive', 'authorizer'] as const;
 export type BrowserAnsweredBy = typeof BROWSER_ANSWERERS[number];
 
 export interface BrowserSettings {
   sharing: PersonalSharing;
-  /** Who answers its cards (absent: `me`). The per-site `approvals: 'avatar'` still gives that site's actions to the Authorizer. */
+  /** Derived from the Autonomy table for older clients (wiki features/autonomy § Old fields). */
   answeredBy?: BrowserAnsweredBy;
-  /** Sites nobody decided on: allow (default since 2026-12-17; person-browser-migration.ts kept earlier users on ask), or ask first.
-   *  Sensitive sites ask either way, until allowed per site. */
+  /** Read: Do → allow, else ask (derived). */
   otherSites: 'ask' | 'allow';
-  /** Sending, posting, deleting and uploading on ordinary sites: run without a card (default since 2026-12-18;
-   *  person-browser-migration.ts kept earlier users on ask), or ask first. Money and security changes ask either
-   *  way, and these four on sensitive sites. A plain per-person value: one migration maps it. */
+  /** Act: Do → allow, else ask (derived). */
   ordinaryActions: 'ask' | 'allow';
+  /** The table's site exceptions as the old per-site rules (derived). */
   sites: Record<string, SitePolicyRule>;
   /** One click stopped every agent in every one of their browsers. */
   stopped?: { by: string; at: number };
 }
-const DEFAULT_SETTINGS: BrowserSettings = { sharing: { ...DEFAULT_SHARING }, otherSites: 'allow', ordinaryActions: 'allow', sites: {} };
-/** A payment card's approval covers the rest of that checkout (its other card fields, its Pay) for this long. */
-const CHECKOUT_MS = 15 * 60_000;
-/** A spend the person approved covers one click that pays on its site within this long of being asked. */
-const SPEND_COVERS_MS = 2 * 60 * 60_000;
-/** …when the page's total is at most this much above it. */
-const SPEND_MARGIN = 1.1;
-/** An intent the person already approved in a task on a site (today only `checkout`: one card per checkout). */
-const intentKey = (owner: string, taskId: string, site: string, intent: 'checkout') => `person-browser:intent:${owner}:${taskId}:${site}:${intent}`;
-const spendUsedKey = (spendId: string) => `person-browser:spend-used:${spendId}`;
+/** What is stored per person: sharing and Stop (sites and who answers are the Autonomy table's now). */
+type StoredBrowser = { sharing: PersonalSharing; stopped?: { by: string; at: number } } & Record<string, unknown>;
 
 /** One decision the person's Authorizer made on a card of their browser: who, when, what, in which task. */
 export interface BrowserAuthorizerDecision {
@@ -111,7 +116,7 @@ export interface BrowserLogEntry {
   target?: string;
   /** The spend the person approved that this payment used instead of a card (its id). */
   spend?: string;
-  outcome: 'done' | 'approved' | 'asked' | 'refused' | 'failed' | 'declined';
+  outcome: 'done' | 'approved' | 'asked' | 'refused' | 'failed' | 'declined' | 'breach';
 }
 
 /** What the agent is told. */
@@ -127,58 +132,111 @@ export interface PersonBrowserDeps {
   avatar?(token: string, taskId: string, account: { ownerId: string; label: string }): { judge(): Promise<string | undefined>; call(record: McpElicitation): Promise<boolean> };
   /** tavya's own hosts: never open to agents. */
   consoleHosts(): string[];
+  /** decide() and the tables (wiki features/autonomy). */
+  autonomy: Autonomy;
+  /** Tests: how long a command waits for a stricter policy's acknowledgement (default 3 s). */
+  ackWaitMs?: number;
 }
 
 /** The public suffix list's registrable domain; the host for anything else. */
 export const siteOf = (host: string) => getDomain(host, { allowPrivateDomains: true }) ?? host;
 
+/** The old site check (sites.json, a per-site policy): the extension's, and the server's for texts. */
 export function access(settings: Pick<BrowserSettings, 'sites' | 'otherSites'>, url: string, consoleHosts: string[]): SiteAccess {
   return siteAccess(sites, settings, url, { consoleHosts, siteOf });
+}
+
+/** The old fields an older client reads, from a person's table. */
+export function legacyFields(settings: AutonomySettings): Pick<BrowserSettings, 'otherSites' | 'ordinaryActions' | 'answeredBy' | 'sites'> {
+  const table = tableOf(settings);
+  const out: Record<string, SitePolicyRule> = {};
+  for (const exception of settings.exceptions) {
+    if (exception.place.kind !== 'site' || exception.place.key === '*') continue;
+    const key = exception.place.key;
+    const rule = (out[key] ??= { access: 'ask' } as unknown as SitePolicyRule) as SitePolicyRule & Record<string, unknown>;
+    rule.by = exception.by; rule.at = exception.at;
+    const covers = (row: Row) => exception.rows === '*' || exception.rows.includes(row);
+    const kinds = exception.kinds;
+    if (exception.cell === 'block') { rule.access = 'blocked'; continue; }
+    if (rule.access === 'blocked') continue;
+    if (exception.cell === 'do' && (covers('read') || covers('sensitive')) && (!kinds || kinds.includes('open'))) rule.access = 'allowed';
+    if (exception.cell === 'do' && covers('act') && (!kinds || kinds.includes('download'))) rule.downloads = true;
+    if (exception.cell === 'do' && covers('act') && (!kinds || kinds.includes('upload'))) rule.uploads = true;
+    if (exception.cell === 'authorizer') rule.approvals = 'avatar';
+  }
+  // The old shape has no per-site "ask": a site that is neither allowed nor blocked is left out (an older reader would take it as blocked).
+  for (const [key, rule] of Object.entries(out)) if ((rule.access as string) === 'ask') delete out[key];
+  return { otherSites: table.read === 'do' ? 'allow' : 'ask', ordinaryActions: table.act === 'do' ? 'allow' : 'ask',
+    answeredBy: table.sensitive === 'authorizer' ? 'authorizer' : table.act === 'authorizer' ? 'authorizer-except-sensitive' : 'me', sites: out };
 }
 
 class Refused extends Error {
   constructor(readonly code: string, message: string, readonly extra: Record<string, unknown> = {}) { super(message); }
 }
 
-export class PersonBrowser {
-  constructor(private deps: PersonBrowserDeps) {}
+/** Where a URL is, for decide(): its row (a sensitive site's, or reading), its place, and the site key cards name. */
+export interface SitePlace { blank?: true; row: Row; site: string; place?: Place & { category?: string; specific?: string }; category?: string; label?: string }
 
-  // ── settings ─────────────────────────────────────────────────────────────
-  async settings(userId: string): Promise<BrowserSettings> {
-    const raw = await this.deps.store.kvGet(settingsKey(userId));
-    if (!raw) return structuredClone(DEFAULT_SETTINGS);
-    try {
-      const value = JSON.parse(raw) as Partial<BrowserSettings>;
-      return { sharing: normalizeSharing(value.sharing), otherSites: value.otherSites === 'ask' ? 'ask' : 'allow',
-        ordinaryActions: value.ordinaryActions === 'ask' ? 'ask' : 'allow', sites: value.sites ?? {},
-        ...(value.answeredBy && value.answeredBy !== 'me' && BROWSER_ANSWERERS.includes(value.answeredBy) ? { answeredBy: value.answeredBy } : {}),
-        ...(value.stopped ? { stopped: value.stopped } : {}) };
-    } catch { return structuredClone(DEFAULT_SETTINGS); }
+export class PersonBrowser {
+  constructor(private deps: PersonBrowserDeps) {
+    // A table that changes reaches every browser of its person at once (a stricter one asks until acknowledged).
+    deps.autonomy.deps.tables.onChange((scope) => { if (scope.kind === 'user') void this.pushPolicies(scope.id); });
   }
 
-  private async change(userId: string, edit: (settings: BrowserSettings) => void): Promise<BrowserSettings> {
+  private get tables() { return this.deps.autonomy.deps.tables; }
+
+  // ── settings ─────────────────────────────────────────────────────────────
+  private async stored(userId: string): Promise<StoredBrowser> {
+    const raw = await this.deps.store.kvGet(settingsKey(userId));
+    if (!raw) return { sharing: { ...DEFAULT_SHARING } };
+    try {
+      const value = JSON.parse(raw) as Partial<StoredBrowser>;
+      return { ...value, sharing: normalizeSharing(value.sharing), ...(value.stopped ? { stopped: value.stopped } : {}) } as StoredBrowser;
+    } catch { return { sharing: { ...DEFAULT_SHARING } }; }
+  }
+
+  /** A person's browser settings: sharing and Stop as stored; sites and the rest from their Autonomy table. */
+  async settings(userId: string): Promise<BrowserSettings> {
+    const stored = await this.stored(userId);
+    const legacy = legacyFields(await this.tables.get({ kind: 'user', id: userId }));
+    return { sharing: stored.sharing, ...legacy, ...(legacy.answeredBy === 'me' ? { answeredBy: undefined } : {}), ...(stored.stopped ? { stopped: stored.stopped } : {}) };
+  }
+
+  /** The stored browser record as it was before Autonomy (for the migration and the read path's fallback). */
+  async legacy(userId: string): Promise<Record<string, unknown> | undefined> {
+    const raw = await this.deps.store.kvGet(settingsKey(userId));
+    try { return raw ? JSON.parse(raw) : undefined; } catch { return { otherSites: 'ask', ordinaryActions: 'ask' }; }
+  }
+
+  private async change(userId: string, edit: (settings: StoredBrowser) => void): Promise<BrowserSettings> {
     const key = settingsKey(userId);
     for (let attempt = 0; attempt < 5; attempt++) {
       const raw = await this.deps.store.kvGet(key);
-      const settings = await this.settings(userId);
-      edit(settings);
-      if (await this.deps.store.kvCompareAndSet(key, raw, JSON.stringify(settings))) {
-        this.deps.hub.broadcast(userId, { type: 'policy', policy: this.policyFor(settings) });
-        return settings;
+      const stored = await this.stored(userId);
+      edit(stored);
+      if (await this.deps.store.kvCompareAndSet(key, raw, JSON.stringify(stored))) {
+        await this.pushPolicies(userId);
+        return this.settings(userId);
       }
     }
     throw new Error('Your browser settings changed meanwhile; try again');
   }
 
-  /** What an extension enforces: the sites, other sites, and whether agents are stopped. */
-  policyFor(settings: BrowserSettings) {
-    return { sites: settings.sites, otherSites: settings.otherSites, ordinaryActions: settings.ordinaryActions, stopped: !!settings.stopped };
+  /** Change the person's table (`mayLoosen`: their own session; else only tighter, LooseningRefused). */
+  private async changeTable(userId: string, edit: (settings: AutonomySettings) => void, who: { by: string; mayLoosen: boolean; via?: string }): Promise<BrowserSettings> {
+    try {
+      await this.tables.change({ kind: 'user', id: userId }, (settings) => { edit(settings); }, { by: who.by, via: who.via ?? 'api', mayLoosen: who.mayLoosen });
+    } catch (error) {
+      if (error instanceof LooseningRefused) throw new ValidationError(error.message);
+      throw error;
+    }
+    return this.settings(userId);
   }
 
   /**
-   * A site's rule, set by the person (their session, CLI, or their extension).
-   * `access: 'ask'` forgets the rule. `by`: who, for the log of who allowed what.
-   * An agent acting for them may only block (`narrowOnly`).
+   * A site's rule, as older clients and the extension's popup set it: mapped onto the table's
+   * exceptions for that site (the same mapping as the migration's). `access: 'ask'` forgets the
+   * site's rules. An agent acting for the person may only tighten (`narrowOnly`).
    */
   async setSite(userId: string, siteInput: string, rule: Omit<Partial<SitePolicyRule>, 'access'> & { access: 'allowed' | 'blocked' | 'ask' }, by: string,
     { narrowOnly = false }: { narrowOnly?: boolean } = {}): Promise<BrowserSettings> {
@@ -187,49 +245,62 @@ export class PersonBrowser {
       throw new ValidationError(`${site} is tavya itself: agents never use it`);
     if (!['allowed', 'blocked', 'ask'].includes(rule.access)) throw new ValidationError('access must be allowed, blocked or ask');
     if (rule.approvals !== undefined && rule.approvals !== 'me' && rule.approvals !== 'avatar') throw new ValidationError('approvals must be me or avatar');
-    return this.change(userId, (settings) => {
-      const prior = settings.sites[site];
-      if (narrowOnly) {
-        const widens = rule.access === 'allowed' && prior?.access !== 'allowed'
-          || (rule.approvals === 'avatar' && prior?.approvals !== 'avatar') || (rule.downloads && !prior?.downloads) || (rule.uploads && !prior?.uploads)
-          || (rule.access === 'ask' && prior?.access === 'blocked');
-        if (widens) throw new ValidationError('Only the person can allow a site, or let it do more');
-      }
-      if (rule.access === 'ask') { delete settings.sites[site]; return; }
-      settings.sites[site] = { access: rule.access, ...(rule.approvals === 'avatar' ? { approvals: 'avatar' } : {}),
-        ...(rule.downloads ?? prior?.downloads ? { downloads: true } : {}), ...(rule.uploads ?? prior?.uploads ? { uploads: true } : {}), by, at: Date.now() };
-      if (rule.downloads === false) delete settings.sites[site]!.downloads;
-      if (rule.uploads === false) delete settings.sites[site]!.uploads;
-    });
+    try {
+      return await this.changeTable(userId, (settings) => {
+        const prior = legacyFields(settings).sites[site];
+        const merged = { access: rule.access, approvals: rule.approvals ?? prior?.approvals, downloads: rule.downloads ?? prior?.downloads, uploads: rule.uploads ?? prior?.uploads };
+        settings.exceptions = settings.exceptions.filter((exception) => !(exception.place.kind === 'site' && exception.place.key === site));
+        if (rule.access === 'ask') return;
+        const mapped = legacySettings(userId, { sites: { [site]: merged as never } }, { table: tableOf(settings) }).settings.exceptions;
+        for (const exception of mapped) settings.exceptions.push({ ...exception, id: `site_${Math.random().toString(36).slice(2, 10)}`, by, via: 'extension' });
+      }, { by, mayLoosen: !narrowOnly });
+    } catch (error) {
+      if (error instanceof ValidationError && narrowOnly) throw new ValidationError('Only the person can allow a site, or let it do more');
+      throw error;
+    }
   }
 
+  /** Read: Do (`allow`) or Ask me (`ask`). An agent acting for them may only choose ask. */
   async setOtherSites(userId: string, value: 'ask' | 'allow', { narrowOnly = false } = {}): Promise<BrowserSettings> {
     if (value !== 'ask' && value !== 'allow') throw new ValidationError('otherSites must be ask or allow');
     if (narrowOnly && value === 'allow') throw new ValidationError('Only the person can allow sites they have not decided on');
-    return this.change(userId, (settings) => { settings.otherSites = value; });
+    return this.setCell(userId, 'read', value === 'allow' ? 'do' : 'ask', { by: `user:${userId}`, mayLoosen: !narrowOnly });
   }
 
-  /** Sending, posting, deleting and uploading on ordinary sites: `allow` (no card) or `ask`. An agent acting for them may only choose ask. */
+  /** Act: Do (`allow`) or Ask me (`ask`). An agent acting for them may only choose ask. */
   async setOrdinaryActions(userId: string, value: unknown, { narrowOnly = false } = {}): Promise<BrowserSettings> {
     if (value !== 'ask' && value !== 'allow') throw new ValidationError('ordinaryActions must be ask or allow');
     if (narrowOnly && value === 'allow') throw new ValidationError('Only the person can let agents act on ordinary sites without asking');
-    return this.change(userId, (settings) => { settings.ordinaryActions = value; });
+    return this.setCell(userId, 'act', value === 'allow' ? 'do' : 'ask', { by: `user:${userId}`, mayLoosen: !narrowOnly });
   }
 
   /**
-   * Who answers the person's browser cards from now on (`BROWSER_ANSWERERS`).
-   * Cards already asked keep their route. An agent acting for them may only
-   * narrow it (`narrowOnly`): back towards `me`.
+   * The old “answered by” setting, mapped onto the table: `me` takes every row their Authorizer
+   * decided back to Ask me; `authorizer-except-sensitive` lets it decide Act, `authorizer` Act and
+   * Sensitive (where those asked). An agent acting for them may only take it back (`narrowOnly`).
    */
   async setAnsweredBy(userId: string, value: unknown, { narrowOnly = false }: { narrowOnly?: boolean } = {}): Promise<BrowserSettings> {
     const next = BROWSER_ANSWERERS.find((choice) => choice === value);
     if (!next) throw new ValidationError(`answeredBy must be one of ${BROWSER_ANSWERERS.join(', ')}`);
-    return this.change(userId, (settings) => {
-      const prior = settings.answeredBy ?? 'me';
-      if (narrowOnly && BROWSER_ANSWERERS.indexOf(next) > BROWSER_ANSWERERS.indexOf(prior))
-        throw new ValidationError('Only the person can let their Authorizer answer more of their browser’s requests');
-      if (next === 'me') delete settings.answeredBy; else settings.answeredBy = next;
-    });
+    if (narrowOnly && next !== 'me') throw new ValidationError('Only the person can let their Authorizer answer more of their browser’s requests');
+    try {
+      return await this.changeTable(userId, (settings) => {
+        const table = tableOf(settings);
+        const set = (row: Row, cell: Cell) => { if (cell === PRESETS[settings.preset][row]) delete settings.cells[row]; else settings.cells[row] = cell; };
+        if (next === 'me') { for (const row of ['act', 'sensitive', 'security'] as Row[]) if (table[row] === 'authorizer') set(row, 'ask'); return; }
+        if (table.act === 'ask') set('act', 'authorizer');
+        if (next === 'authorizer' && table.sensitive === 'ask') set('sensitive', 'authorizer');
+      }, { by: `user:${userId}`, mayLoosen: !narrowOnly });
+    } catch (error) {
+      if (error instanceof ValidationError && narrowOnly) throw new ValidationError('Only the person can let their Authorizer answer more of their browser’s requests');
+      throw error;
+    }
+  }
+
+  private setCell(userId: string, row: Row, cell: Cell, who: { by: string; mayLoosen: boolean }) {
+    return this.changeTable(userId, (settings) => {
+      if (cell === PRESETS[settings.preset][row]) delete settings.cells[row]; else settings.cells[row] = cell;
+    }, who);
   }
 
   async setSharing(userId: string, sharing: unknown): Promise<BrowserSettings> {
@@ -243,6 +314,73 @@ export class PersonBrowser {
 
   async organizationEnabled(organizationId: string): Promise<boolean> {
     return (await this.deps.store.kvGet(organizationSettingKey(organizationId))) !== 'disabled';
+  }
+
+  // ── what each browser holds ──────────────────────────────────────────────
+  /**
+   * The policy a browser holds (wiki features/autonomy § Old extensions): the strictest of what
+   * decide() says for every task attached to it, in the old shape every extension reads, and
+   * `ask` wherever that shape cannot say what the table does. Every consequential action asks the
+   * server (`ordinaryActions: 'ask'`, no uploads), so its verdict is decide()'s; sites open and
+   * downloads run locally only where decide() allows them for every attached task.
+   */
+  async policyFor(connection: Pick<BrowserConnection, 'userId' | 'attached' | 'learned' | 'pages'>): Promise<Record<string, unknown>> {
+    const owner = connection.userId;
+    const stored = await this.stored(owner);
+    const settings = await this.tables.get({ kind: 'user', id: owner });
+    const now = Date.now();
+    for (const [taskId, info] of connection.attached)
+      if (now - info.at > ATTACHED_MS && ![...connection.pages].some((page) => page.startsWith(`${taskId}:`))) connection.attached.delete(taskId);
+    const judges = connection.attached.size ? [...connection.attached].map(([taskId, info]) => ({ taskId, ...info }))
+      : [{ taskId: '', organizationId: '', projectId: '', person: owner }];
+    const allowedForAll = async (action: Omit<Action, 'what' | 'outward' | 'surface'>, site?: string) => {
+      for (const task of judges) {
+        const full: Action = { surface: 'browser', what: '', outward: false, ...action, owner: { kind: 'user', userId: owner } };
+        const sharing = await this.sharingFor(owner, task.person, stored.sharing);
+        let verdict = await this.deps.autonomy.decide(this.actor(task, owner), full, sharing);
+        // A site this task was let use (Allow once): decide()'s intent step.
+        if (verdict.verdict === 'ask' && verdict.cause === 'cell' && site && task.taskId && action.kind === 'open'
+          && await this.deps.store.kvGet(siteOkKey(owner, task.taskId, site)))
+          verdict = await this.deps.autonomy.decide(this.actor(task, owner), full, { ...sharing, intent: {} });
+        if (verdict.verdict !== 'allow') return false;
+      }
+      return true;
+    };
+    const out: Record<string, SitePolicyRule> = {};
+    const keys = new Set<string>(connection.learned);
+    for (const exception of settings.exceptions) {
+      if (exception.place.kind !== 'site' || exception.place.key === '*') continue;
+      if (exception.cell === 'block') out[exception.place.key] = { access: 'blocked' };
+      else keys.add(exception.place.key);
+    }
+    for (const key of keys) {
+      if (out[key]) continue;
+      const where = this.sitePlaceOfKey(key);
+      if (!where.place || !(await allowedForAll({ row: where.row, place: where.place, kind: 'open' }, where.site))) continue;
+      out[key] = { access: 'allowed', ...(await allowedForAll({ row: where.row === 'sensitive' ? 'sensitive' : 'act', place: where.place, kind: 'download' })) ? { downloads: true } : {} };
+    }
+    // Sites nobody named: open everywhere only if every attached task may, and no exception reads stricter somewhere.
+    const nowhere: Place = { kind: 'site', key: 'tavya-unnamed.invalid' };
+    const readTighter = settings.exceptions.some((e) => e.place.kind === 'site' && (e.rows === '*' || e.rows.includes('read')) && e.cell !== 'do');
+    const otherSites = !readTighter && (await allowedForAll({ row: 'read', place: nowhere, kind: 'open' })) ? 'allow' : 'ask';
+    const downloadTighter = settings.exceptions.some((e) => e.place.kind === 'site' && e.place.key !== '*' && (e.rows === '*' || e.rows.includes('act')) && e.cell !== 'do');
+    const downloads = !downloadTighter && (await allowedForAll({ row: 'act', place: nowhere, kind: 'download' }));
+    return { sites: out, otherSites, ordinaryActions: 'ask', stopped: !!stored.stopped, decide: 1, ...(downloads ? { downloads: 'allow' } : {}) };
+  }
+
+  /** Bring one browser's policy up to date (pushed when it changed); its version. */
+  async syncPolicy(connection: BrowserConnection): Promise<number> {
+    return this.deps.hub.pushPolicy(connection, await this.policyFor(connection));
+  }
+
+  /** A newly connected extension: who, its policy, tavya's own hosts. */
+  async welcome(connection: BrowserConnection, user: { id: string; name: string }): Promise<void> {
+    this.deps.hub.pushPolicy(connection, await this.policyFor(connection), 'welcome', { user, consoleHosts: this.deps.consoleHosts() });
+  }
+
+  /** Every browser of a person gets its policy again (a table, Stop or sharing changed). */
+  async pushPolicies(userId: string): Promise<void> {
+    for (const connection of this.deps.hub.online(userId)) await this.syncPolicy(connection).catch(() => undefined);
   }
 
   // ── devices and the log ──────────────────────────────────────────────────
@@ -280,10 +418,13 @@ export class PersonBrowser {
     for (const row of rows.sort((a, b) => b.key.localeCompare(a.key)).slice(LOG_KEPT)) await this.deps.store.kvDelete(row.key);
   }
 
+  /** Policy breaches counted so far (an organization's, or all). */
+  async breaches(organizationId?: string): Promise<number> { return Number(await this.deps.store.kvGet(breachKey(organizationId))) || 0; }
+
   // ── an agent's command ───────────────────────────────────────────────────
   /**
    * `person_browser` for a task (`taskId`, its agent `role`, `token` for the Authorizer's call):
-   * checks who and where, asks the person when needed, and runs `action` in their browser.
+   * checks who and where with decide(), asks when it says so, and runs `action` in their browser.
    */
   async run(input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<BrowserAnswer> {
     const { store } = this.deps;
@@ -303,18 +444,20 @@ export class PersonBrowser {
     if (!(await store.hasOrganizationMembershipAsync(organizationId, owner))) return refused('no_person', 'That person is not a member of this organization.');
     const ownerName = (await store.userDisplayName(owner)) ?? 'The person';
     const label = `${possessive(ownerName)} browser`;
-    const context = { task, organizationId, person, owner, ownerName, label, input };
+    const context: Context = { task, organizationId, person, owner, ownerName, label, input };
     try {
-      let settings = await this.settings(owner);
-      await this.mayUse(context, settings);
+      const stored = await this.stored(owner);
+      await this.mayUse(context, stored);
       if (named && named !== person) await store.kvSet(taskOwnerKey(task.id), owner);
-      if (settings.stopped) throw new Refused('stopped', `${ownerName} stopped agents in their browser. Don’t retry: tell them, or pause until they let agents back in from the tavya extension.`);
-      if (!this.deps.hub.online(owner).length) throw new Refused('offline', `${possessive(ownerName)} browser isn’t connected to tavya (its tavya extension is signed out, or the browser is closed). Use your own browser (chrome-devtools), or pause and try again later.`);
+      if (stored.stopped) throw new Refused('stopped', `${ownerName} stopped agents in their browser. Don’t retry: tell them, or pause until they let agents back in from the tavya extension.`);
+      await this.resumed(context);
       const args = await this.commandArgs(action, input.args);
-      // A page to open: the site must be allowed before anything is sent.
-      if ((action === 'new_page' && args.url && args.url !== 'about:blank') || (action === 'navigate_page' && args.url)) {
-        settings = await this.siteAllowed(context, String(args.url), settings);
-      }
+      const connection = this.deps.hub.pick(owner, task.id, typeof args.page_id === 'number' ? args.page_id : undefined);
+      if (!connection) throw new Refused('offline', `${possessive(ownerName)} browser isn’t connected to tavya (its tavya extension is signed out, or the browser is closed). Use your own browser (chrome-devtools), or pause and try again later.`);
+      context.connection = connection;
+      connection.attached.set(task.id, { organizationId, projectId: task.projectId, ...(person ? { person } : {}), at: Date.now() });
+      // A page to open: decide() first, before anything is sent.
+      if ((action === 'new_page' && args.url && args.url !== 'about:blank') || (action === 'navigate_page' && args.url)) await this.siteAllowed(context, String(args.url));
       let approved: Record<string, unknown> | undefined;
       // Sent without a card: what it was (logged as done, with its kind), and the spend that stood for one.
       let unasked: { kind?: Consequence; label: string; spend?: string } | undefined;
@@ -322,22 +465,27 @@ export class PersonBrowser {
       let command: { name: string; args: Record<string, unknown> } = { name: action, args };
       let went: string | undefined;
       for (let round = 0; round < 4; round++) {
-        const result = await this.deps.hub.command(owner, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
+        // The browser holds this task's policy before it acts: a stricter one it has not confirmed makes this ask (a stale policy is never looser).
+        await this.syncPolicy(connection);
+        if (!approved && ACTING.has(command.name) && !(await this.deps.hub.policyHeld(connection, this.deps.ackWaitMs ?? ACK_WAIT_MS)))
+          await this.askStale(context, command.name);
+        const result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
           name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
         if (result.ok) {
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
+          const breach = !approved && !unasked ? await this.audit(context, command, result.data, where) : undefined;
+          if (breach) return answer({ ...result.data, note: breach }, ownerName);
           if (unasked) await this.record(context, where, unasked.spend ? 'approved' : 'done', unasked.kind, unasked.label, unasked.spend);
           else await this.record(context, where, approved ? 'approved' : 'done', approved?.kind as Consequence | undefined, approved ? String(approved.label) : undefined);
           return answer({ ...result.data, ...(went ? { note: went } : {}) }, ownerName);
         }
         let code = String(result.code ?? 'failed');
-        // The extension decides from the same policy (browser-extension/lib/policy.js), but one
-        // published before sensitive sites were asked about refuses them as blocked: tavya's own
-        // verdict decides, so only a site the person blocked (or tavya itself) is refused.
-        if (code === 'blocked' && typeof result.url === 'string' && access(settings, result.url, this.deps.consoleHosts()).access !== 'blocked') code = 'needs_site';
+        // An extension published before sensitive sites were asked about refuses them as blocked: decide() says
+        // whether it is (only a person's block, or tavya itself, refuses).
+        if (code === 'blocked' && typeof result.url === 'string' && (await this.siteVerdict(context, result.url)).verdict.verdict !== 'block') code = 'needs_site';
         if (code === 'needs_site') {
           const url = String(result.url ?? '');
-          settings = await this.siteAllowed(context, url, settings);
+          await this.siteAllowed(context, url);
           // Refused before anything happened (opening a page, or acting on one that was on its way
           // there): sent again, it happens now.
           if (command.name === 'new_page' || command.name === 'navigate_page' || result.acted === false) continue;
@@ -354,20 +502,25 @@ export class PersonBrowser {
         }
         if (code === 'needs_approval') {
           const reported = { kind: String(result.kind) as Consequence, label: String(result.label ?? ''), site: String(result.site ?? '') };
-          const judged = await this.judgeAction(context, reported, result, settings);
-          if (judged.ask) {
-            await this.approve(context, action, reported, settings);
+          const judged = await this.judgeAction(context, reported, result);
+          if (judged.verdict.verdict === 'block') {
+            await this.record(context, reported.site, 'refused', judged.kind, reported.label);
+            throw new Refused('blocked', blockedText({ access: 'blocked', site: reported.site, rule: judged.verdict.reason.replace(/^blocked /, '') }, ownerName), { site: reported.site });
+          }
+          if (judged.verdict.verdict === 'ask') {
+            await this.approve(context, action, reported, judged.verdict, judged.place);
             // A payment card's fields approved: the rest of this checkout (its Pay) is the same card's.
-            if (judged.kind === 'purchase' && !judged.commits)
-              await store.kvSet(intentKey(owner, task.id, reported.site, 'checkout'), JSON.stringify({ at: Date.now() }));
-          } else unasked = { ...(judged.kind ? { kind: judged.kind } : {}), label: reported.label, ...(judged.spend ? { spend: judged.spend } : {}) };
+            if (judged.kind === 'purchase' && !judged.commits) await openCheckout(store, owner, task.id, reported.site);
+          } else unasked = { ...(judged.kind ? { kind: judged.kind } : {}), label: reported.label, ...(judged.verdict.spend ? { spend: judged.verdict.spend } : {}) };
           // The extension gets exactly what it reported: it re-checks the same verdict.
           approved = reported;
           continue;
         }
         await this.record(context, String(result.site ?? ''), code === 'blocked' ? 'refused' : 'failed');
-        const blocked = code === 'blocked' && typeof result.url === 'string' ? access(settings, result.url, this.deps.consoleHosts()) : undefined;
-        throw new Refused(code, blocked ? blockedText(blocked, ownerName) : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes']));
+        const blocked = code === 'blocked' && typeof result.url === 'string' ? await this.siteVerdict(context, result.url) : undefined;
+        throw new Refused(code, blocked ? blockedText({ access: 'blocked', site: blocked.where.site, category: blocked.where.category,
+          rule: blocked.verdict.verdict === 'block' ? blocked.verdict.reason.replace(/^blocked /, '') : undefined }, ownerName)
+          : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes']));
       }
       throw new Refused('failed', 'The browser kept asking; try again.');
     } catch (error) {
@@ -377,103 +530,194 @@ export class PersonBrowser {
     }
   }
 
-  /** May this task use the owner's browser at all? Their own task as its sharing says; anyone else's asks them. */
-  private async mayUse(context: Context, settings: BrowserSettings): Promise<void> {
+  private actor(task: { taskId: string; organizationId: string; projectId: string; person?: string }, owner: string): Actor {
+    return { taskId: task.taskId, ...(task.person ? { personUserId: task.person } : {}), organizationId: task.organizationId, projectId: task.projectId,
+      principal: task.taskId ? `task:${task.taskId}` : `user:${owner}` };
+  }
+
+  /** When someone else's task uses the owner's browser: their own table still limits it (decide() reads it), and it was let in. */
+  private async sharingFor(owner: string, person: string | undefined, sharing: PersonalSharing): Promise<Pick<JudgeInput, 'sharing'>> {
+    if (!person || person === owner) return {};
+    const theirs = await this.tables.get({ kind: 'user', id: person });
+    return { sharing: { otherPerson: person, visible: sharingShows(sharing, owner, person), always: !!sharing.people?.[person], table: tableOf(theirs) } };
+  }
+
+  private async decide(context: Context, action: Omit<Action, 'surface' | 'owner'>, extra: Pick<JudgeInput, 'intent' | 'paused'> = {}, findIntent?: () => Promise<{ spend?: string } | undefined>): Promise<Verdict> {
+    const { task, organizationId, person, owner } = context;
+    const actor = this.actor({ taskId: task.id, organizationId, projectId: task.projectId, ...(person ? { person } : {}) }, owner);
+    const sharing = await this.sharingFor(owner, person, (await this.stored(owner)).sharing);
+    const stale = !!context.connection && context.connection.policy.acked < context.connection.policy.version && ACTING.has(context.input.action);
+    const full: Action = { surface: 'browser', owner: { kind: 'user', userId: owner }, ...action, ...(stale ? { stale: true } : {}) };
+    const verdict = await this.deps.autonomy.decide(actor, full, { ...sharing, ...extra });
+    // decide()'s intent step: only an ask looks for an intent already approved.
+    if (verdict.verdict === 'ask' && verdict.cause === 'cell' && findIntent) {
+      const intent = await findIntent();
+      if (intent) return this.deps.autonomy.decide(actor, full, { ...sharing, ...extra, intent });
+    }
+    return verdict;
+  }
+
+  /** May this task use the owner's browser at all? Their own task as its sharing says; anyone else's: decide() (Lending, through Sharing). */
+  private async mayUse(context: Context, stored: StoredBrowser): Promise<void> {
     const { person, owner, task } = context;
     const own = person === owner;
-    if (!own && !sharingShows(settings.sharing, owner, person))
+    if (!own && !sharingShows(stored.sharing, owner, person))
       throw new Refused('no_person', `${possessive(context.ownerName)} browser is not available to this task.`);
-    if (own && settings.sharing.ownTasks === 'allow') return;
-    if (!own && person && settings.sharing.people?.[person]) return;
+    if (own && stored.sharing.ownTasks === 'allow') return;
     if (await this.deps.store.kvGet(grantKey(owner, task.id))) return;
     const requester = person ? (await this.deps.store.userDisplayName(person)) ?? 'Someone' : 'Someone';
     const message = own ? `Let your task #${task.num ?? task.id} use your browser?`
       : `Let ${possessive(requester)} task #${task.num ?? task.id} use your browser?`;
-    await this.ask(context, 'share', message, {}, cardDecider(settings, { kind: 'share' }));
+    // Their own task under "My tasks: ask" asks them (Sharing, phase 2 makes it an exception); another person's task: Lending.
+    const verdict: Verdict = own ? { verdict: 'ask', row: 'lending', decider: { kind: 'person', userId: owner }, card: { what: message }, shortcuts: [], cause: 'cell' }
+      : await this.decide(context, { row: 'lending', kind: 'share', what: message, outward: false });
+    if (verdict.verdict === 'block') throw new Refused('no_person', `${possessive(context.ownerName)} browser is not available to this task.`);
+    if (verdict.verdict === 'allow') return;
+    await this.ask(context, 'share', message, {}, verdict);
     await this.deps.store.kvSet(grantKey(owner, task.id), JSON.stringify({ by: `user:${owner}`, at: Date.now() }));
   }
 
-  /** The site of `url` is allowed (asking the person when they have not decided); refused if blocked. */
-  private async siteAllowed(context: Context, url: string, settings: BrowserSettings): Promise<BrowserSettings> {
-    const verdict = access(settings, url, this.deps.consoleHosts());
-    if (verdict.access === 'allowed') return settings;
-    if (verdict.access === 'blocked') {
-      await this.record(context, verdict.site, 'refused');
-      throw new Refused('blocked', verdict.site ? blockedText(verdict, context.ownerName) : `Not a web page: ${verdict.why ?? url}.`, { site: verdict.site });
+  /** A task paused in this browser (a breach): one card to the person; their Resume lets it go on. */
+  private async resumed(context: Context): Promise<void> {
+    const raw = await this.deps.store.kvGet(pausedKey(context.owner, context.task.id));
+    if (!raw) return;
+    const paused = JSON.parse(raw) as { what?: string; at: number };
+    const verdict = await this.decide(context, { row: 'act', what: 'Resume', outward: false }, { paused: true });
+    if (verdict.verdict !== 'ask') return;
+    await this.ask(context, 'resume', `Let task #${context.task.num ?? context.task.id} go on in your browser? It was paused: it ${paused.what ?? 'did something your settings ask about'} without asking first.`, {}, verdict);
+    await this.deps.store.kvDelete(pausedKey(context.owner, context.task.id));
+  }
+
+  /** Where a URL is, for decide(). */
+  sitePlace(url: string): SitePlace {
+    if (url === 'about:blank') return { blank: true, row: 'read', site: '' };
+    const old = access({ sites: {}, otherSites: 'allow' }, url, this.deps.consoleHosts());
+    if (old.category === 'tavya') return { row: 'read', site: old.site, place: { kind: 'site', key: old.site, category: 'tavya' }, category: 'tavya', label: 'tavya' };
+    if (old.access === 'blocked') return { row: 'read', site: '', place: { kind: 'site', key: url.slice(0, 100), category: 'not-web' }, category: 'not-web' };
+    let host = '';
+    let port = '';
+    try { const parsed = new URL(url); host = parsed.hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, ''); port = parsed.port; } catch { /* checked above */ }
+    const key = port && (/^[\d.]+$/.test(host) || host === 'localhost' || host.includes(':')) ? `${host}:${port}` : host;
+    if (old.category) return { row: 'sensitive', site: old.site, place: { kind: 'site', key, category: old.category, specific: old.site }, category: old.category, ...(old.label ? { label: old.label } : {}) };
+    return { row: 'read', site: old.site, place: { kind: 'site', key } };
+  }
+
+  /** The place of a site key (a rule's or a learned one), as sitePlace sees its own host. */
+  private sitePlaceOfKey(key: string): SitePlace {
+    return this.sitePlace(`https://${key.replace(/:\d+$/, '')}${/:\d+$/.test(key) ? key.match(/:\d+$/)![0] : ''}/`);
+  }
+
+  private async siteVerdict(context: Context, url: string): Promise<{ where: SitePlace; verdict: Verdict }> {
+    const where = this.sitePlace(url);
+    if (where.blank) return { where, verdict: { verdict: 'allow', row: 'read', via: 'table' } };
+    const verdict = await this.decide(context, { row: where.row, kind: 'open', place: where.place!, what: `Use ${where.site}`, outward: false }, {},
+      async () => (await this.deps.store.kvGet(siteOkKey(context.owner, context.task.id, where.site))) ? {} : undefined);
+    return { where, verdict };
+  }
+
+  /** The site of `url` may be used now (asking when decide() says so); refused if blocked. Learned for the browser's policy. */
+  private async siteAllowed(context: Context, url: string): Promise<void> {
+    const { where, verdict } = await this.siteVerdict(context, url);
+    if (verdict.verdict === 'allow') { if (where.site) context.connection?.learned.add(where.site); return; }
+    if (verdict.verdict === 'block') {
+      await this.record(context, where.site, 'refused');
+      throw new Refused('blocked', where.site || where.category === 'tavya' ? blockedText({ access: 'blocked', site: where.site, category: where.category,
+        rule: verdict.reason.replace(/^blocked /, '') || where.site }, context.ownerName) : `Not a web page: ${verdict.reason}.`, { site: where.site });
     }
-    // Not decided yet, a sensitive site (sign-in, email, banking…) included: they decide on a card.
-    const warning = verdict.category ? ` It is ${article(verdict.label!)} ${verdict.label!.toLowerCase()} site: agents could act as you there.` : '';
-    const by = await this.ask(context, 'site', `Let agents use **${verdict.site}** in your browser?${warning}`, { site: verdict.site },
-      cardDecider(settings, { kind: 'site', site: verdict.site, sensitive: !!verdict.category }), verdict.site);
-    // Allowed from now on, for every agent in their browser, by whoever answered (the person, or the Authorizer their setting sent it to).
-    return this.setSite(context.owner, verdict.site, { access: 'allowed' }, by);
+    // Not decided yet, a sensitive site (sign-in, email, banking…) included: a card.
+    const warning = where.category && where.label ? ` It is ${article(where.label)} ${where.label.toLowerCase()} site: agents could act as you there.` : '';
+    await this.ask(context, 'site', `Let agents use **${where.site}** in your browser?${warning}`, { site: where.site }, verdict, where.site, { ...where.place!, key: where.site });
+    // Allow once: this task may use it until it ends (decided() stores it for an answer that comes later too).
+    await this.deps.store.kvSet(siteOkKey(context.owner, context.task.id, where.site), JSON.stringify({ at: Date.now() }));
+    context.connection?.learned.add(where.site);
   }
 
   /**
-   * Does what the extension reported ask the person (policy.js `actionAsks`, as the extension
-   * applies it)? An extension with these rules (`RULES`) judged it already; an older one's
-   * verdict is judged again by them, so it stops asking for what no longer asks. A payment
-   * asks once per checkout: after its card fields were approved (15 minutes), or when the
-   * person approved a spend on that site for this task (`coveringSpend`), the click that pays
-   * runs without a second card.
+   * What the extension reported, judged by decide(): its classification (an extension with these rules,
+   * `RULES`, judged it already; an older one's is judged again), the row #1597's `actionRow` names
+   * (money, security, sensitive, ordinary = act), and the intent step (one card per checkout, a spend
+   * that stands for the card).
    */
-  private async judgeAction(context: Context, reported: { kind: Consequence; label: string; site: string }, result: Record<string, unknown>,
-    settings: BrowserSettings): Promise<{ ask: boolean; kind?: Consequence; commits?: boolean; spend?: string }> {
+  private async judgeAction(context: Context, reported: { kind: Consequence; label: string; site: string }, result: Record<string, unknown>):
+    Promise<{ verdict: Verdict; kind?: Consequence; commits?: boolean; place?: Place }> {
     const why = reportedWhy(result.error);
     const current = result.rules === RULES;
     const verdict = current ? { kind: reported.kind, label: reported.label, why } : judgeReported({ kind: reported.kind, label: reported.label, why });
-    if (!actionAsks(sites, this.policyFor(settings), verdict, reported.site, siteOf)) return { ask: false, ...(verdict ? { kind: verdict.kind } : {}) };
-    if (verdict!.kind !== 'purchase') return { ask: true, kind: verdict!.kind };
+    if (!verdict) return { verdict: { verdict: 'allow', row: 'act', via: 'table' } };
+    const row = actionRowOf(reported.site, verdict);
     const commits = why !== 'a payment card field';
-    const { store } = this.deps;
-    const checkout = intentKey(context.owner, context.task.id, reported.site, 'checkout');
-    const open = await store.kvGet(checkout);
-    if (open && Date.now() - Number(JSON.parse(open).at ?? 0) < CHECKOUT_MS) {
-      if (commits) await store.kvDelete(checkout);
-      return { ask: false, kind: 'purchase' };
-    }
-    // Only an extension that reads the page's total can show a spend covers it.
-    const spend = commits && current && Array.isArray(result.totals) ? await this.coveringSpend(context, reported.site, result.totals as PageTotal[]) : undefined;
-    return spend ? { ask: false, kind: 'purchase', spend } : { ask: true, kind: 'purchase', commits };
+    const where = reported.site ? this.sitePlaceOfKey(reported.site) : undefined;
+    const place: Place & { category?: string } = { kind: 'site', key: reported.site, ...(where?.category && where.category !== 'tavya' && where.category !== 'not-web' ? { category: where.category } : {}) };
+    const intent = row === 'money' ? { key: `checkout:${reported.site}`, commits, ...(Array.isArray(result.totals) ? { totals: result.totals as unknown[] } : {}), site: reported.site, current } : undefined;
+    const judged = await this.decide(context, { row, kind: verdict.kind as ActionKind, place, what: reported.label, outward: true, ...(intent ? { intent } : {}) }, {},
+      row === 'money' ? () => approvedIntent(this.deps.store, context.owner, context.task.id, { site: reported.site, commits, ...(intent?.totals ? { totals: intent.totals } : {}), current }) : undefined);
+    return { verdict: judged, kind: verdict.kind as Consequence, ...(verdict.kind === 'purchase' ? { commits } : {}), place };
   }
 
   /**
-   * A spend the browser's person approved themselves (not their Authorizer, not automatically)
-   * for this task, on this registrable site, asked within 2 hours and not used by a click yet,
-   * when the page shows a total that does not pass its amount by more than 10% (in its
-   * currency; no total shown asks): used now, once. Its id, else undefined.
+   * After the fact (an audit, not a gate): a command that ran without an approval, which decide()
+   * would not have allowed, is a policy breach — logged, counted, and this task's agents paused in
+   * the browser (the burst brake's path: one ask to resume). An extension speaking the decide
+   * protocol says what it did (`did`); an older one's click names its target, classified again.
    */
-  private async coveringSpend(context: Context, site: string, totals: PageTotal[]): Promise<string | undefined> {
-    const { store } = this.deps;
-    const here = registrable(site);
-    if (!here) return undefined;
-    const spends = await store.taskSpendRequests(context.task.id);
-    for (const spend of spends.reverse()) {
-      if (!['approved', 'authorized', 'settled'].includes(spend.status) || spend.resolvedBy !== `user:${context.owner}`) continue;
-      if (Date.now() - spend.createdAt > SPEND_COVERS_MS || registrable(spend.merchant ?? '') !== here) continue;
-      if (!totalsFit(totals, spend)) return undefined;
-      if (!(await store.kvCompareAndSet(spendUsedKey(spend.id), undefined, JSON.stringify({ taskId: context.task.id, at: Date.now() })))) continue;
-      return spend.id;
+  private async audit(context: Context, command: { name: string; args: Record<string, unknown> }, data: Record<string, unknown>, site: string): Promise<string | undefined> {
+    let what: { kind: string; label: string; site: string } | undefined;
+    const did = data.did as { kind?: unknown; label?: unknown; site?: unknown } | undefined;
+    if (did && typeof did.kind === 'string') what = { kind: did.kind, label: String(did.label ?? ''), site: String(did.site ?? site) };
+    else if (command.name === 'upload_file') what = { kind: 'upload', label: String(command.args.name ?? 'a file'), site };
+    else if (command.name === 'click' && typeof data.clicked === 'string') {
+      const verdict = classifyAction('click', { tag: 'button', label: data.clicked }, command.args.consequence as string | undefined);
+      if (verdict) what = { kind: verdict.kind, label: data.clicked, site };
     }
-    return undefined;
+    if (!what || !(what.kind in CONSEQUENCES)) return undefined;
+    const row = actionRowOf(what.site, { kind: what.kind });
+    const verdict = await this.decide(context, { row, kind: what.kind as ActionKind, place: { kind: 'site', key: what.site }, what: what.label, outward: true });
+    if (verdict.verdict === 'allow') return undefined;
+    await this.breach(context, `${CONSEQUENCES[what.kind as Consequence].replace(/^it /, '')} (“${what.label.slice(0, 60)}” on ${what.site})`, what);
+    return `${possessive(context.ownerName)} tavya extension did this without asking first, which their settings require: this task is paused in their browser until they let it go on (they get one card).`;
   }
 
-  /** A consequential action: the person (or the Authorizer their setting names) agrees first. */
-  private async approve(context: Context, action: string, what: { kind: Consequence; label: string; site: string }, settings: BrowserSettings): Promise<void> {
+  private async breach(context: Context, what: string, detail: Record<string, unknown>): Promise<void> {
+    const { store } = this.deps;
+    await store.kvSet(pausedKey(context.owner, context.task.id), JSON.stringify({ what, at: Date.now() }));
+    for (const key of [breachKey(context.organizationId), breachKey()]) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const raw = await store.kvGet(key);
+        if (await store.kvCompareAndSet(key, raw, String((Number(raw) || 0) + 1))) break;
+      }
+    }
+    await store.appendAudit({ principalId: `task:${context.task.id}`, action: 'autonomy.policy-breach', scopeKey: `organization:${context.organizationId}`,
+      detail: { owner: context.owner, taskId: context.task.id, ...detail, extension: context.connection?.device.version ?? '' } }).catch(() => undefined);
+    await this.record(context, String(detail.site ?? ''), 'breach', detail.kind as Consequence, String(detail.label ?? ''));
+  }
+
+  /** A consequential action decide() asks about: the card names what, where and what it does. */
+  private async approve(context: Context, action: string, what: { kind: Consequence; label: string; site: string }, verdict: Extract<Verdict, { verdict: 'ask' }>, place?: Place): Promise<void> {
     const verb = action === 'type_text' ? 'Press' : action === 'upload_file' ? 'Upload' : action === 'fill' ? 'Fill' : 'Click';
     const thing = action === 'upload_file' ? `**${what.label}** to` : `**“${what.label}”** on`;
     const message = `${verb} ${thing} **${what.site}** in your browser? It ${CONSEQUENCES[what.kind]}.`;
-    await this.ask(context, 'action', message, what, cardDecider(settings, { kind: 'action', site: what.site, consequence: what.kind }), what.site);
+    await this.ask(context, 'action', message, what, verdict, what.site, place);
   }
 
-  /** A card on the task; returns who accepted it, else throws (declined) or `Waiting` (not answered yet). */
-  private async ask(context: Context, kind: 'share' | 'site' | 'action', message: string, args: Record<string, unknown>,
-    decider: 'person' | 'avatar', site = ''): Promise<string> {
+  /** A command sent while the browser has not confirmed its newer, stricter policy: it asks (CEO condition (a)). */
+  private async askStale(context: Context, name: string): Promise<void> {
+    const verdict = await this.decide(context, { row: 'act', what: name, outward: true });
+    if (verdict.verdict !== 'ask') return;
+    await this.ask(context, 'action', `Let task #${context.task.num ?? context.task.id} go on in your browser (${name.replace(/_/g, ' ')})? Your browser hasn’t confirmed your latest settings yet.`, { kind: 'stale', label: name }, verdict);
+  }
+
+  /** A card on the task, routed as decide() said; returns who accepted it, else throws (declined) or `Waiting` (not answered yet). */
+  private async ask(context: Context, kind: 'share' | 'site' | 'action' | 'resume', message: string, args: Record<string, unknown>,
+    verdict: Extract<Verdict, { verdict: 'ask' }>, site = '', place?: Place): Promise<string> {
     const elicitations = this.deps.elicitations();
     if (!elicitations) throw new Refused('unavailable', 'tavya cannot ask the person here (no vault).');
     const { task, owner, organizationId, input } = context;
     const target = kind === 'action' ? String(args.label ?? '') || undefined : undefined;
+    const toAuthorizer = verdict.decider.kind === 'authorizer';
     await this.record(context, site, 'asked', kind === 'action' ? args.kind as Consequence : undefined, target);
+    const autonomy: AutonomyCard = { row: verdict.row, ...(args.kind && typeof args.kind === 'string' ? { kind: args.kind } : kind === 'site' ? { kind: 'open' } : {}),
+      ...(place ? { place: { kind: place.kind, key: place.key } } : {}), ...verdict.card, shortcuts: toAuthorizer ? [] : verdict.shortcuts,
+      ...(verdict.noAuthorizer ? { noAuthorizer: true } : {}) };
     const outcome = await elicitations.ask({
       organizationId, projectId: task.projectId, taskId: task.id, role: input.role,
       source: { kind: 'browser', connectionId: `browser-${kind}:${owner}`, label: context.label, server: site || 'your browser',
@@ -481,8 +725,9 @@ export class PersonBrowser {
       deciders: { userId: owner }, tool: 'person_browser', args: { kind, ...args },
       params: { mode: 'form', message, requestedSchema: { type: 'object', properties: {} } },
       // The route is the card's own from now on: a later change of the setting never moves it.
-      policy: decider === 'avatar' ? 'avatar' : 'ask',
-      ...(decider === 'avatar' && this.deps.avatar ? { avatar: this.deps.avatar(input.token, task.id, { ownerId: owner, label: context.label }) } : {}),
+      policy: toAuthorizer ? 'avatar' : 'ask',
+      ...(toAuthorizer && this.deps.avatar ? { avatar: this.deps.avatar(input.token, task.id, { ownerId: owner, label: context.label }) } : {}),
+      autonomy,
       ...(input.signal ? { signal: input.signal } : {}),
     });
     if ('waiting' in outcome) throw new Waiting(outcome.waiting.id, outcome.waiting.text);
@@ -494,19 +739,19 @@ export class PersonBrowser {
   }
 
   /**
-   * What an answer grants, once it is recorded (McpElicitations' `decided`):
-   * a site allowed, a task let in. The person's own answer, or the Authorizer's
-   * on a card routed to it (McpElicitations checked that it was), which is
-   * also listed for the person (`authorizerDecisions`).
+   * What an answer grants, once it is recorded (McpElicitations' `decided`): a site for this task,
+   * a task let in, a paused task resumed. The person's own answer, or the Authorizer's on a card
+   * routed to it (McpElicitations checked that it was), which is also listed for the person.
    */
   async decided(record: McpElicitation, action: ElicitAction, by: string): Promise<void> {
     if (record.source.kind !== 'browser') return;
-    const [kind, owner] = record.source.connectionId.replace(/^browser-/, '').split(':') as ['share' | 'site' | 'action', string];
+    const [kind, owner] = record.source.connectionId.replace(/^browser-/, '').split(':') as ['share' | 'site' | 'action' | 'resume', string];
     const authorizer = by.startsWith('avatar:') && record.policy === 'avatar' && record.route?.avatar === by.slice('avatar:'.length);
-    if (authorizer && action !== 'cancel') await this.noteDecision(owner, kind, record, action === 'accept' ? 'allowed' : 'declined', by.slice('avatar:'.length));
+    if (authorizer && action !== 'cancel' && kind !== 'resume') await this.noteDecision(owner, kind, record, action === 'accept' ? 'allowed' : 'declined', by.slice('avatar:'.length));
     if (action !== 'accept' || (by !== `user:${owner}` && !authorizer)) return;
-    if (kind === 'site') await this.setSite(owner, record.source.server, { access: 'allowed' }, by);
+    if (kind === 'site') await this.deps.store.kvSet(siteOkKey(owner, record.taskId, record.source.server), JSON.stringify({ by, at: Date.now() }));
     if (kind === 'share') await this.deps.store.kvSet(grantKey(owner, record.taskId), JSON.stringify({ by, at: Date.now() }));
+    if (kind === 'resume' && by === `user:${owner}`) await this.deps.store.kvDelete(pausedKey(owner, record.taskId));
   }
 
   private async noteDecision(owner: string, kind: BrowserAuthorizerDecision['kind'], record: McpElicitation, answer: BrowserAuthorizerDecision['answer'], avatarId: string) {
@@ -555,60 +800,20 @@ export class PersonBrowser {
   }
 }
 
-/**
- * Who answers a card of a person's browser, by their setting: the person, or
- * their Authorizer. Spending (a purchase, a payment card's field) is always
- * the person's; a site where they let their Authorizer approve actions
- * (`approvals: 'avatar'`) gives it that site's other actions whatever the
- * setting; `authorizer-except-sensitive` keeps sensitive sites (sites.json's
- * categories) with the person.
- */
-export function cardDecider(settings: Pick<BrowserSettings, 'answeredBy' | 'sites'>,
-  card: { kind: 'share' } | { kind: 'site'; site: string; sensitive: boolean } | { kind: 'action'; site: string; consequence: Consequence }): 'person' | 'avatar' {
-  if (card.kind === 'action' && card.consequence === 'purchase') return 'person';
-  if (card.kind === 'action' && siteRule(settings, card.site).approvals === 'avatar') return 'avatar';
-  const by = settings.answeredBy ?? 'me';
-  if (by === 'me') return 'person';
-  if (by === 'authorizer-except-sensitive' && card.kind !== 'share'
-    && (card.kind === 'site' ? card.sensitive : !!sensitive(sites, card.site.replace(/:\d+$/, ''), siteOf))) return 'person';
-  return 'avatar';
+/** #1597's `actionRow` (money, security, sensitive, ordinary) as a table row: ordinary is Act. */
+export function actionRowOf(site: string, verdict: { kind: string }): Row {
+  const row = actionRow(sites, verdict, site, siteOf);
+  return row === 'ordinary' || !row ? 'act' : row;
 }
 
 type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organizationId: string; person?: string; owner: string; ownerName: string; label: string;
-  input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal } };
+  input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal };
+  /** The browser it runs in (once picked). */
+  connection?: BrowserConnection };
 
 class Waiting extends Error { constructor(readonly card: string, message: string) { super(message); } }
 
-/** A total a checkout page shows, as the extension read it (driver.js PAGE_TOTAL). */
-type PageTotal = { currency?: unknown; value?: unknown };
-const DOLLARS = ['usd', 'cad', 'aud', 'nzd', 'sgd', 'hkd', 'mxn'];
-const SYMBOLS: Record<string, string[]> = { '$': DOLLARS, 'us$': ['usd'], 'ca$': ['cad'], 'au$': ['aud'], 'nz$': ['nzd'], 's$': ['sgd'], 'hk$': ['hkd'], 'mx$': ['mxn'], 'r$': ['brl'],
-  '€': ['eur'], '£': ['gbp'], '₹': ['inr'], '¥': ['jpy', 'cny'] };
-const NO_MINOR_UNITS = ['jpy', 'krw'];
-/**
- * The page shows a total, and every total it shows is in the spend's currency and passes its
- * amount by at most 10%. No total read (a page that hides it, a label the extension misses) is
- * an unknown amount: it does not fit, so the card asks.
- */
-export function totalsFit(totals: PageTotal[], spend: { amount: number; currency: string }): boolean {
-  if (!totals.length) return false;
-  const currency = spend.currency.toLowerCase();
-  for (const total of totals) {
-    const written = String(total.currency ?? '').trim().toLowerCase();
-    const means = SYMBOLS[written] ?? [written];
-    const value = Number(total.value);
-    if (!means.includes(currency) || !Number.isFinite(value)) return false;
-    if (Math.round(value * (NO_MINOR_UNITS.includes(currency) ? 1 : 100)) > spend.amount * SPEND_MARGIN) return false;
-  }
-  return true;
-}
-/** The registrable domain of a site key, host or URL (a merchant as an agent wrote it); '' for a name that is none. */
-function registrable(value: string): string {
-  let host = String(value ?? '').trim().toLowerCase();
-  if (/^[a-z]+:\/\//.test(host)) { try { host = new URL(host).hostname; } catch { return ''; } }
-  host = host.replace(/[/:].*$/, '').replace(/\.$/, '');
-  return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) ? siteOf(host) : '';
-}
+export { totalsFit } from './autonomy/intents.js';
 
 const refused = (code: string, reason: string, extra: Record<string, unknown> = {}): BrowserAnswer => ({ status: 'refused', code, reason, ...extra });
 const pick = (from: Record<string, unknown>, keys: string[]) => Object.fromEntries(keys.filter((key) => from[key] !== undefined).map((key) => [key, from[key]]));
