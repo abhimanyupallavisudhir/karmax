@@ -33,6 +33,13 @@ serveWorkerProcess(async () => ({
       if (mode === 'reject-refresh') throw new Error('bundle rejected');
     },
     async stop() { if (mode === 'failed-stop') throw new Error('drain failed'); },
+    // A deploy drain with one activity that finishes 50 ms after polling stops.
+    ...(mode === 'drain' ? (() => {
+      let done;
+      const finished = new Promise(resolve => { done = resolve; });
+      return { async drain() { setTimeout(done, 50); }, idle: () => finished, inFlight: () => 1, endDrain() { done(); } };
+    })() : {}),
+    ...(mode === 'drain-crash' ? { async drain() { setTimeout(() => process.exit(3), 50); }, idle: () => new Promise(() => {}), inFlight: () => 1 } : {}),
     ...(mode === 'cache-status' ? { status: () => ({ workflowCache: { cached: 3, limit: 250, shrinks: 1 },
       workflows: { usedBytes: 10, limitBytes: 20 } }) } : {}),
   },

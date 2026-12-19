@@ -83,6 +83,26 @@ test('reports a failed child drain instead of treating its exit as clean', async
   expect(worker.failure).toBeInstanceOf(Error);
 });
 
+test('a drained child that exits by itself once its activities are done is no failure', async () => {
+  const failed = vi.fn();
+  const worker = manager('drain', { onFailure: failed });
+  await worker.start();
+  expect(await worker.drain()).toEqual({ inFlight: 1 });
+  await worker.exitedPromise;
+  expect(worker.failure).toBeUndefined();
+  expect(failed).not.toHaveBeenCalled();
+});
+
+test('a drained child that crashes is still a failure', async () => {
+  const failed = vi.fn();
+  const worker = manager('drain-crash', { onFailure: failed });
+  await worker.start();
+  await worker.drain();
+  await worker.exitedPromise;
+  expect(worker.failure?.message).toMatch(/exited before completing/);
+  expect(failed).toHaveBeenCalledTimes(1);
+});
+
 test('contains a frozen child while the parent event loop keeps progressing', async () => {
   const failed = vi.fn();
   const worker = manager('frozen', { requestTimeoutMs: 300, onFailure: failed });
