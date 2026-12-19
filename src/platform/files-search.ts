@@ -845,6 +845,9 @@ export class FilesIndexer {
     room: ReadonlyMap<string, number>): Promise<{ read: number; fed: number; places: Map<string, FeedCursor> }> {
     const db = this.deps.store.db;
     const rows = await feedCandidates(db, projectId, from, FEED_ROWS);
+    // Each job carries the version its place's index was read at (a walk's, else the indexed one), so it opens
+    // that commit or snapshot (a Git mirror that holds it asks origin nothing) rather than whatever the tip is then.
+    const versions = new Map((await indexedPlaces(db, projectId)).map((place) => [place.place, place.walkVersion ?? place.version ?? '']));
     const taken = new Map<string, DeriveSighting[]>(extractors.map((extractor) => [extractor.name, []]));
     const places = new Map<string, FeedCursor>(extractors.map((extractor) => [extractor.name, from]));
     const full = new Set<string>();
@@ -867,7 +870,7 @@ export class FilesIndexer {
           const sightings = taken.get(extractor.name)!;
           // Its queue is full: it stays before this file, and reads it when it has room again.
           if (sightings.length >= room.get(extractor.name)!) { full.add(extractor.name); continue; }
-          sightings.push({ source: row.source!, projectId, place: row.place, path: row.folder ? `${row.folder}/${row.name}` : row.name, version: '', ...file });
+          sightings.push({ source: row.source!, projectId, place: row.place, path: row.folder ? `${row.folder}/${row.name}` : row.name, version: versions.get(row.place) ?? '', ...file });
         }
         places.set(extractor.name, { modified: row.modified, entry: row.id });
       }

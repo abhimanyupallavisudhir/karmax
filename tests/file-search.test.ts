@@ -397,6 +397,13 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     const queuedPaper = String((await db.prepare("SELECT path FROM derive_jobs WHERE deriver = 'pdf' ORDER BY path LIMIT 1").get() as any).path);
     expect(await jobsFor(queuedPaper)).toEqual(['pdf']);
     expect(await jobsFor('inbox/scan-0.png')).toEqual([]);
+    // Each carries the version its place was indexed at (a data place's revision, a repository's commit), so it opens
+    // that snapshot or commit, never whatever is newest when it runs.
+    const indexed = new Map((await db.prepare('SELECT place, version FROM file_index_places WHERE projectId = ?').all(f.project.id) as any[]).map((row) => [row.place, row.version]));
+    const fed = await db.prepare("SELECT place, version FROM derive_jobs WHERE priority = 1 AND path NOT LIKE 'seed-%'").all() as any[];
+    expect(fed.length).toBe(7);
+    expect(fed.every((job) => job.version && job.version === indexed.get(job.place))).toBe(true);
+    expect(indexed.get(f.data.id)).toMatch(/^revision_/);
     // Plain text and PDF each stopped at its own room, at different places; OCR is still at the start.
     const split = placesOf(await feed());
     expect(split.office).toBe('done');

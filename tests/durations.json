@@ -485,6 +485,7 @@
   "tests/generation-providers-ui.test.ts": 1.5,
   "tests/git-broker.test.ts": 147.1,
   "tests/git-credential.test.ts": 0.1,
+  "tests/git-mirror-cache.test.ts": 1.9,
   "tests/git-pass-age.test.ts": 30.5,
   "tests/git-pass-browser.test.ts": 54,
   "tests/git-pass-connector.test.ts": 18.5,

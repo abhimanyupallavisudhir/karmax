@@ -1096,7 +1096,8 @@ describe('cloud Git broker', () => {
       for (const world of worlds) await f.destroy(world);
     });
 
-    it.each(['0', '1'])('keeps the cache within KARMAX_GIT_MIRROR_MAX_BYTES=%s', async (limit) => {
+    // `0` keeps no cache; any other size is a soft bound: the only mirror, just used, stays past it (src/world/git-mirror.ts).
+    it.each([['0', 0], ['1', 1]] as const)('keeps the cache within KARMAX_GIT_MIRROR_MAX_BYTES=%s', async (limit, kept) => {
       const previous = process.env.KARMAX_GIT_MIRROR_MAX_BYTES;
       process.env.KARMAX_GIT_MIRROR_MAX_BYTES = limit;
       try {
@@ -1104,7 +1105,7 @@ describe('cloud Git broker', () => {
         const world = await f.world(`bounded-${limit}`);
         await f.commit(world, 'bounded.txt');
         expect(await brokerPushBranches(world, f.env)).toEqual({ pushed: ['source'], skipped: [] });
-        expect(mirrors().filter((name) => name.endsWith('.git'))).toEqual([]);
+        expect(mirrors().filter((name) => name.endsWith('.git'))).toHaveLength(kept);
         await f.destroy(world);
       } finally {
         if (previous === undefined) delete process.env.KARMAX_GIT_MIRROR_MAX_BYTES;
@@ -1122,8 +1123,9 @@ describe('cloud Git broker', () => {
       // the mirror's use lock shared for as long as it lives.
       const release = await acquireFileLock(path.join(process.env.KARMAX_HOME!, 'cache', 'git-mirrors',
         busyMirror!.replace(/\.git$/, '.use')), { shared: true });
-      const previous = process.env.KARMAX_GIT_MIRROR_MAX_BYTES;
-      process.env.KARMAX_GIT_MIRROR_MAX_BYTES = '1';
+      // Short of free disk: the floor removes every mirror not in use, however recent.
+      const previous = process.env.KARMAX_GIT_MIRROR_MIN_FREE_BYTES;
+      process.env.KARMAX_GIT_MIRROR_MIN_FREE_BYTES = String(Number.MAX_SAFE_INTEGER);
       try {
         const idle = await cloudFixture('idle');
         const idleWorld = await idle.world('idle-task');
@@ -1137,8 +1139,8 @@ describe('cloud Git broker', () => {
         await idle.destroy(idleWorld);
       } finally {
         release?.();
-        if (previous === undefined) delete process.env.KARMAX_GIT_MIRROR_MAX_BYTES;
-        else process.env.KARMAX_GIT_MIRROR_MAX_BYTES = previous;
+        if (previous === undefined) delete process.env.KARMAX_GIT_MIRROR_MIN_FREE_BYTES;
+        else process.env.KARMAX_GIT_MIRROR_MIN_FREE_BYTES = previous;
       }
       await busy.destroy(busyWorld);
     });
