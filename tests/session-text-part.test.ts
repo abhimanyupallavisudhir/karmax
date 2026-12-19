@@ -3,7 +3,7 @@ import { sessionTextPart } from '../src/agent/session-text-part.js';
 
 /**
  * pramana#231: the only full copy of a message whose draft was lost is the
- * host's OpenCode session export, 320 MB of JSON (over 1 GB a day later). Its
+ * host's OpenCode session export, 320 MB of JSON. Its
  * text part is found as the export streams, never parsed whole. The fixture
  * keeps the real export's layout: pretty-printed, a text part's keys in the
  * order `opencode export` wrote #231's (type, text, time, id, sessionID,
