@@ -65,6 +65,7 @@ import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor, type RestartCause, type RestartFailure } from '../domain/turn-admission.js';
 import { attemptRestart, recordAttemptFailure } from './attempt-process.js';
+import { activityDrain } from '../temporal/drain-signals.js';
 import { hostStats, hostMemoryTight } from './agent-slots.js';
 import { Store, type ViewPublicationOrder } from '../store/db.js';
 import { WorldRegistry } from '../world/registry.js';
@@ -3933,6 +3934,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // cut, host slept, heartbeat timeout) RESUMES the interrupted session from
       // heartbeat details instead of replaying the whole turn from scratch.
       let signal: AbortSignal | undefined;
+      const turnDrain = activityDrain(true);
       let legacyAgentTurnId: string | undefined;
       let turnSessionKey: string | undefined;
       let resumedActivityAttempt = false;
@@ -3948,7 +3950,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       try {
         const actx = activityContext.current();
         activityAttempt = actx.info.attempt;
-        signal = actx.cancellationSignal;
+        // A deploy drain (wiki planned/deploy-drain) stops this turn like a
+        // cancel, with a retryable failure instead: at once while it has not
+        // started its harness yet, else at the drain's end.
+        signal = AbortSignal.any([actx.cancellationSignal, turnDrain.signal]);
         heartbeat = () => actx.heartbeat(hbSession ? { session: hbSession } : undefined);
         // v1 workflows cannot add the new agentTurnId argument without changing
         // their recorded activity command. Derive a stable compatibility id from
@@ -4813,9 +4818,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const paymentCards = ((await paymentService?.cards(paymentCtx)) ?? []).map((card) => ({ ...card, owner: paymentOwners.get(card.id) }));
       // This agent's own cards and budget: the task's, narrowed by its authority.
       const paymentPolicy = (await paymentService?.participantPolicy(args.task.projectId, args.taskId, paymentParticipant));
-      const paymentExcluded = ((await paymentService?.excludedCards(paymentCtx)) ?? []).map(({ card, blocked }) => ({ label: card.label, why: blocked.reason }));
+      // And those it may ask for (wiki features/payments § Asking for a card), and those chosen for it that it can't even ask for.
+      const paymentAsks = ((await paymentService?.describeRequestable(paymentCtx)) ?? []).map(({ card, owner, why }) => ({ ...card, owner, why }));
+      const paymentExcluded = ((await paymentService?.excludedCards(paymentCtx)) ?? [])
+        .filter(({ card }) => !paymentAsks.some((asked) => asked.id === card.id)).map(({ card, blocked }) => ({ label: card.label, why: blocked.reason }));
       const paymentContext = paymentPromptContext(paymentCards, paymentPolicy,
-        paymentCards.length && paymentPolicy ? paymentPolicy.spent : 0, paymentPolicy?.own ? 'Your budget' : 'Task budget', paymentExcluded);
+        paymentCards.length && paymentPolicy ? paymentPolicy.spent : 0, paymentPolicy?.own ? 'Your budget' : 'Task budget', paymentAsks, paymentExcluded);
       // The machine as recorded now (the workflow's copy of the handle predates a
       // size learned later), and the one the task's Computer asks for.
       let promptWorld = args.worldHandle;
@@ -5454,6 +5462,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             .catch((error: unknown) => { console.warn(`[isolation] ${args.taskId}: ${error instanceof Error ? error.message : String(error)}`); return undefined; })
           : undefined;
         let priorUsage: AdapterTurn['usage'];
+        // The harness starts now: a deploy drain lets it finish (up to the drain's end).
+        turnDrain.draining();
         const turnInput: TurnInput = {
           profile,
           // A called-in agent of a concurrent task works in its own checkout
@@ -5638,9 +5648,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   }, fill.requestId);
                   const card = request.cardId ? (await store.getCard(request.cardId)) : undefined;
                   if (!card) throw new Error('secure fill requires a reserved card');
-                  if (!(await new BudgetService(store, deps.paymentRegistry ?? deps.payments!).cards({
+                  // Its card may be one granted to this payment alone (a card ask answered "once").
+                  if (!(await new BudgetService(store, deps.paymentRegistry ?? deps.payments!).reachesFor({
                     projectId: args.task.projectId, taskId: args.taskId, capabilities: effective, participant,
-                  })).some(c => c.id === card.id)) throw new Error('card is no longer selected for this task');
+                  }, card.id, request.id))) throw new Error('card is no longer selected for this task');
                   // Any rail that can resolve a card's secret half is fillable; the
                   // mock rail deliberately cannot, because it moves no real money.
                   const provider = deps.paymentRegistry?.forCard(card as any);
@@ -5919,6 +5930,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (outage !== undefined) await rememberStopped('provider', outage, providerTraceOf(turnError));
         throw diagnosed;
       } finally {
+        turnDrain.dispose();
         stopDiskWatch?.();
         stopComputeWatch?.();
         // The proxy token dies with the turn (wiki features/model-gateways).
@@ -6811,7 +6823,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
      * task gets a message or is cancelled. */
     async awaitJobs(handle: WorldHandleRef, jobs: string[], untilMs: number): Promise<{ finished: boolean; summary: string; disk?: boolean }> {
       const ctx = activityContext.current();
-      const signal = ctx.cancellationSignal;
+      // A deploy drain hands the watch to the new worker at once: it re-reads the jobs' files there.
+      const handover = activityDrain(true);
+      const signal = AbortSignal.any([ctx.cancellationSignal, handover.signal]);
       const beat = setInterval(() => ctx.heartbeat(), 5_000);
       let diskWatch: ReturnType<typeof setInterval> | undefined;
       let holdId: string | undefined;
@@ -6893,7 +6907,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           signal.removeEventListener('abort', abort);
           if (signal.aborted || diskAlert) await Promise.resolve(waiter.kill()).catch(() => undefined);
         }
+      } catch (error) {
+        // Stopped for the drain, not cancelled: run again on the new worker.
+        if (handover.signal.aborted && !ctx.cancellationSignal.aborted) throw handover.signal.reason;
+        throw error;
       } finally {
+        handover.dispose();
         clearInterval(beat); if (diskWatch) clearInterval(diskWatch);
         if (holdId) (await store.closeComputeHold(holdId).catch(() => undefined));
       }

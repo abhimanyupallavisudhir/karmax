@@ -37,6 +37,7 @@ export function inboxItemPath(item: InboxItem, task: DeliveryEnvelope['task'],
   organization?: LinkOrganization, project?: LinkProject): string {
   const kind = (item.subject as { kind?: string } | undefined)?.kind;
   if (kind === 'service-limit') return '/installation#installation-limits';
+  if (kind === 'test') return '/profile#notifications';
   const org = organization ? organizationPath(organization) : '';
   const settings = { credential: 'settings-agents', storage: 'settings-storage', compute: 'settings-plan' }[kind ?? ''];
   if (settings) return org ? `${org}/settings#${settings}` : '/inbox';

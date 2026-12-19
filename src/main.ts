@@ -58,11 +58,16 @@ import { spawnReplacementProcess, worldLandedInCheckout } from './util/live-rest
 import { EntitlementQueueReconciler } from './platform/entitlement-queue-reconciler.js';
 import { beginRuntimeLifecycle, endRuntimeLifecycle } from './util/runtime-lifecycle.js';
 import type { WorldHandle } from './world/types.js';
+import { DeployDrain, SHUTDOWN_BACKSTOP_MS } from './runtime/deploy-drain.js';
+import { foreignProcessesLive, probeForeignAnchors } from './util/process-liveness.js';
 import type { DeliveryChannel, KarmaxEvent } from './domain/types.js';
 
 /** Bytes of agent conversation records one hourly run moves to the object store. */
 const HISTORY_ARCHIVE_RUN_BYTES = 8 * 1024 ** 3;
 const VERSION = '1.0.0';
+/** Database connections the gateway of an app draining beside its successor keeps,
+ * once people are on the successor (wiki planned/deploy-drain). */
+const DRAINING_GATEWAY_POOL_SIZE = 4;
 
 /**
  * Keep a stray rejection from taking the whole app down.
@@ -437,7 +442,12 @@ async function main() {
   const delivery = new DeliveryDispatcher(store, deliveryAdapters, async (id) => {
     const user = await identity.userById(id);
     return user ? { id: user.id, name: user.name, email: user.email } : undefined;
-  }, undefined, () => pushDelivery.sweepClears());
+  }, undefined, async () => {
+    // Profile tests end by themselves (#1596); their notifications close with the sweep below.
+    const ended = await store.expireTestAsks();
+    if (ended.length) gateway.inboxChanged(ended);
+    return pushDelivery.sweepClears();
+  });
   // Hosted-plan billing is deliberately a different provider and ledger from
   // the agent card registry above. Self-hosted installs construct the service so
   // status calls can report "unmetered", but it never contacts Stripe there.
@@ -531,6 +541,7 @@ async function main() {
   const remoteAccess = new RemoteAccessController({ port: () => gatewayPort });
   const gateway = (await Gateway.create({
     runtimeReady: () => startupReady && !workerManager.failure,
+    besideAnotherApp: () => api.isDraining() || foreignProcessesLive(),
     workerStoreMetrics: () => workerManager instanceof WorkerProcessManager ? workerManager.storeMetrics : undefined,
     memory: () => ({ heap: workerManager.heap, separate: workerManager instanceof WorkerProcessManager }),
     api,
@@ -591,7 +602,13 @@ async function main() {
     ],
     remoteAccess,
   }));
+  // A linked account's urgent ask reaches this person's open pages at once (#1596).
+  store.linkedAsksChanged = (userIds) => gateway.inboxChanged(userIds);
   const preferred = process.env.KARMAX_PORT ? Number(process.env.KARMAX_PORT) : undefined;
+  // Before the edge's first health check: an anchor nobody probed counts as a
+  // live app beside this one, so a lone app replaced in place would answer
+  // /api/health/serving 503 from its predecessor's stale anchor while it boots.
+  await probeForeignAnchors();
   const { url, internalUrl, port, close: closeGateway } = await gateway.listen(preferred);
   gatewayPort = port;
 
@@ -620,8 +637,8 @@ async function main() {
   // dogfooding boot's sweep SIGKILLed prod's in-flight agents, including the
   // very agent that booted it).
   const { reapOrphans } = await import('./agent/custody.js');
-  const { probeForeignAnchors } = await import('./util/process-liveness.js');
-  // Another container's records are judged by its anchors: probe them first.
+  // Another container's records are judged by its anchors: probe them again
+  // (the worker's start may have outlasted the probes above).
   await probeForeignAnchors();
   const orphans = reapOrphans();
   if (orphans.reaped) console.log(`  • Reaped ${orphans.reaped} orphaned agent process tree(s) from a prior run`);
@@ -753,16 +770,18 @@ async function main() {
   startupJobs.push(() => managedStorageTimer.run());
   // Older agent conversation records move to the object store (wiki
   // features/agent-history-archive): only to a store off this host, a few GB per run.
+  let historyTimer: AsyncInterval | undefined;
   if (process.env.KARMAX_OBJECT_STORE === 's3') {
     const { historyArchiveDays } = await import('./agent/history-archive.js');
-    const historyTimer = new AsyncInterval(async () => {
+    historyTimer = new AsyncInterval(async () => {
       const result = await histories.run({ days: historyArchiveDays(), maxBytes: HISTORY_ARCHIVE_RUN_BYTES });
       if (result.archived.sessions || result.failed.length)
         console.log(`  • Agent conversation records: moved ${result.archived.sessions} session(s), ${result.archived.bytes} bytes `
           + `(${result.archived.storedBytes} stored) to the object store${result.failed.length ? `; ${result.failed.length} failed, first: ${result.failed[0]!.error}` : ''}`);
     }, 3600_000);
     historyTimer.unref();
-    startupJobs.push(() => historyTimer.run());
+    const archive = historyTimer;
+    startupJobs.push(() => archive.run());
   }
   // Everything but tavya's computers is charged at cost from this release's
   // first boot on (task #1484): recorded once, said at every boot.
@@ -1157,6 +1176,30 @@ async function main() {
     }
   });
 
+  // Every loop, scheduler, sweep, relay and singleton role of this process:
+  // stopped by a shutdown, and by a deploy drain, which keeps only requests and
+  // the worker's running activities (wiki planned/deploy-drain).
+  let backgroundStopped: Promise<unknown> | undefined;
+  const stopBackground = () => backgroundStopped ??= (async () => {
+    clearInterval(orphanSweep);
+    stepCountStop.abort();
+    attentionStop.abort();
+    metricsStop.abort();
+    const loops = Promise.allSettled([
+      startupMaintenance, stepCountTimer.stop(), attentionTimer.stop(), metricsTimer.stop(),
+      retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
+      subscriptionSeatTimer.stop(),
+      reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
+      managedStorageTimer.stop(), historyTimer?.stop(), computeNoticeTimer.stop(), billingNoticeTimer.stop(),
+      computeTopUpTimer.stop(), coordinatorRevival.stop(),
+      triggerScheduler.stop(), fileEvents.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
+      derivations.stop().finally(() => converters?.close()),
+    ]);
+    await withTimeout(Promise.resolve(entitlementQueues.stop()), 3500).catch(() => {});
+    projectGithubAccess.stop();
+    await loops;
+  })();
+
   let shuttingDown = false;
   let replacementStarted = false;
   const shutdown = async (restart = false, reason = 'shutdown') => {
@@ -1179,32 +1222,20 @@ async function main() {
     // Backstop: never let a hung dependency (e.g. a slow worker drain) block exit.
     // Must beat tsx-watch's 5s force-kill: a SIGKILLed worker dies mid-activity,
     // orphaning agent subprocesses (and karmax's own merges trigger tsx reloads).
-    setTimeout(exit, 4500).unref();
+    setTimeout(exit, SHUTDOWN_BACKSTOP_MS).unref();
     // Bound every step so one wedged call can't strand the whole shutdown. The
     // worker itself resolves within ~3s (shutdownGraceTime/shutdownForceTime).
     const step = (p: Promise<unknown>) => withTimeout(Promise.resolve(p), 3500).catch(() => {});
     serverWatch.stop(); // don't respawn Temporal out from under a shutdown
-    clearInterval(orphanSweep);
     // Stop admission immediately. Drain alongside the worker so a slow external
     // service cannot consume the worker's shutdown grace period. The existing
     // process-exit backstop bounds shutdown; do not close Store under these jobs.
-    stepCountStop.abort();
-    attentionStop.abort();
-    metricsStop.abort();
-    const maintenanceDrain = Promise.allSettled([
-      startupMaintenance, stepCountTimer.stop(), attentionTimer.stop(), metricsTimer.stop(),
-      retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
-      subscriptionSeatTimer.stop(),
-      reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
-      triggerScheduler.stop(), fileEvents.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
-      derivations.stop().finally(() => converters?.close()),
-    ]);
-    await step(entitlementQueues.stop());
-    projectGithubAccess.stop();
+    const maintenanceDrain = stopBackground();
     await step(closeGateway());
     await step(workerManager.stop());
-    await eventRelay?.stop();
     await maintenanceDrain;
+    // After the worker, as ever: what its last activities record still reaches this process's listeners.
+    await eventRelay?.stop();
     await stallWatch?.stop();
     await step(closeClient());
     await step(identity.close());
@@ -1216,8 +1247,35 @@ async function main() {
     }
     exit();
   };
-  process.on('SIGINT', () => { void shutdown(false, 'SIGINT'); });
-  process.on('SIGTERM', () => { void shutdown(false, 'SIGTERM'); });
+  // A deploy drain (wiki planned/deploy-drain): deploy/karmax asks through
+  // files in this container; a stop while draining ends the drain at once.
+  const drainControl = process.env.KARMAX_DRAIN_CONTROL?.trim();
+  const deployDrain = drainControl ? new DeployDrain(drainControl, p.home, {
+    // The worker's events too: the new app relays them from now on, and acts on them once.
+    stopBackground: async () => { api.setDraining(); await stopBackground(); await eventRelay?.stop(); },
+    drainWorker: async () => {
+      if (workerManager instanceof WorkerProcessManager) return workerManager.drain();
+      await workerManager.drain();
+      return { inFlight: workerManager.inFlight() };
+    },
+    endWorkerDrain: () => workerManager.endDrain(),
+    workerDone: () => workerManager instanceof WorkerProcessManager ? workerManager.exitedPromise : workerManager.idle(),
+    releaseLocks: () => { releaseWorker(); instance.release(); },
+    handOff: () => {
+      gateway.handOff();
+      // People are on the new release now: this app's requests are its own turns' tool calls.
+      store.limitConnections(DRAINING_GATEWAY_POOL_SIZE);
+    },
+    exit: (reason) => shutdown(false, reason),
+    log: (line) => console.log(`  • Deploy drain: ${line}`),
+  }) : undefined;
+  deployDrain?.start();
+  const stopSignal = (signal: string) => {
+    if (deployDrain?.draining()) { void deployDrain.end(signal); return; }
+    void shutdown(false, signal);
+  };
+  process.on('SIGINT', () => stopSignal('SIGINT'));
+  process.on('SIGTERM', () => stopSignal('SIGTERM'));
 
   // `npm start` intentionally has no source watcher. When Karmax merges a task
   // into the very checkout this process loaded, hand off to an identical fresh
@@ -1230,7 +1288,7 @@ async function main() {
   bus.onAny((event) => { void restartAfterLiveSourceMerge(event).catch((error) =>
     console.warn(`  • Could not check whether task ${event.taskId} changed the live checkout:`, error)); });
   async function restartAfterLiveSourceMerge(event: KarmaxEvent): Promise<void> {
-    if (sourceRestartScheduled || process.env.npm_lifecycle_event === 'dev'
+    if (sourceRestartScheduled || deployDrain?.draining() || process.env.npm_lifecycle_event === 'dev'
       || event.type !== 'view.updated'
       || (event.payload as { status?: string } | undefined)?.status !== 'done') return;
     const landed = await store.hasMergedTaskEvent(event.taskId);
@@ -1252,7 +1310,8 @@ async function main() {
   // drain already-started work before closing its store/client dependencies.
   let nextStartupJob = 0;
   startupMaintenance = Promise.allSettled(Array.from({ length: 2 }, async () => {
-    while (!shuttingDown && nextStartupJob < startupJobs.length) {
+    // A drain stops taking boot jobs too (stopBackground waits for the one running).
+    while (!shuttingDown && !backgroundStopped && nextStartupJob < startupJobs.length) {
       const job = startupJobs[nextStartupJob++]!;
       try { await job(); }
       catch (error) { console.warn('  • Startup maintenance failed:', error); }

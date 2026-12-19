@@ -16,7 +16,7 @@ import {
 } from './platform-request.js';
 import os from 'node:os';
 import { BRAND } from '../domain/brand.js';
-import { LIST_PAYMENTS_DESCRIPTION } from '../domain/payment-tools.js';
+import { LIST_PAYMENTS_DESCRIPTION, REPORT_PAYMENT_FAILED_DESCRIPTION } from '../domain/payment-tools.js';
 import { publicErrorMessage } from '../domain/public-error.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { type FormerMemoryTool, MEMORY_PATH_DESCRIPTION, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, formerNameDescription } from '../domain/memory-tools.js';
@@ -1054,6 +1054,8 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   }, async a => wrap(async () => (await ops.platformRequest('POST', `/api/connections/${encodeURIComponent(a.connectionId)}/execute`, { tool: a.tool, arguments: a.arguments }))));
   server.registerTool('list_payments', { description: LIST_PAYMENTS_DESCRIPTION, inputSchema: {} },
     async () => wrap(async () => (await ops.platformRequest('GET', '/api/cards'))));
+  server.registerTool('report_payment_failed', { description: REPORT_PAYMENT_FAILED_DESCRIPTION, inputSchema: { request_id: z.string(), reason: z.string() } },
+    async (a) => wrap(async () => (await ops.platformRequest('POST', `/api/payments/requests/${encodeURIComponent(a.request_id)}/failed`, { reason: a.reason }))));
   server.registerTool(
     'list_credentials',
     {

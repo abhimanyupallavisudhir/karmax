@@ -100,18 +100,18 @@ async function family() {
 }
 
 describe('a card a task chose that a task it spends under excludes', () => {
-  it('is refused by request_spend naming that task, by name and by id', async () => {
+  it('is asked for by request_spend naming it (wiki features/payments § Asking for a card), saying which task excludes it, by name and by id', async () => {
     const { added, parent, ctx } = await family();
     expect((await budget().cards(ctx)).map((c) => c.label)).toEqual(['abhimanyu']);
     const ref = `#${parent.num ?? parent.id}`;
     for (const args of [{ cardName: 'abhimanyu-8390' }, { cardId: added.id }]) {
-      const refused = await budget().request(ctx, { amount: 16_500, merchant: 'shop.example.com', why: 'filing fee', ...args });
-      expect(refused.status).toBe('denied');
-      expect(refused.reason).toContain(`task ${ref} ("Company formation"), which this task spends under, allows only “abhimanyu”`);
-      expect(refused.reason).toContain('add “abhimanyu-8390” to its cards too');
+      const asked = await budget().request(ctx, { amount: 16_500, merchant: 'shop.example.com', why: 'filing fee', ...args });
+      // Never another card in its place, never a silent refusal: whoever decides the card is asked.
+      expect(asked).toMatchObject({ status: 'needs_approval', cardAsk: true, cardId: added.id });
+      expect(asked.reason).toContain(`task ${ref} ("Company formation"), which this task spends under, allows only “abhimanyu”`);
     }
     // A name no card has still says so plainly.
-    expect((await budget().request(ctx, { amount: 100, cardName: 'nope', why: 'x' })).reason).toBe('Card name must identify one permitted card');
+    expect((await budget().request(ctx, { amount: 100, cardName: 'nope', why: 'x' })).reason).toMatch(/^No card named “nope” is one this task may use or ask for/);
     // Once the parent allows it too, it pays.
     await store.patchTaskParams(parent.id, { paymentPolicy: { cardIds: [added.id], budget: null, currency: 'usd' } });
     expect((await budget().request(ctx, { amount: 100, cardName: 'abhimanyu-8390', merchant: 'shop.example.com', why: 'x' })).status).toBe('granted');
@@ -123,12 +123,12 @@ describe('a card a task chose that a task it spends under excludes', () => {
     expect(listed.map((c: any) => [c.label, c.usable ?? true])).toEqual([['abhimanyu', true], ['abhimanyu-8390', false]]);
     expect(listed[1].why).toMatch(new RegExp(`task #${parent.num ?? parent.id} .*allows only “abhimanyu”`));
     const excluded = (await budget().excludedCards({ projectId: shop.id, taskId: child.id })).map(({ card, blocked }) => ({ label: card.label, why: blocked.reason }));
-    expect(paymentPromptContext([{ label: 'abhimanyu', id: 'x' }], { cardIds: ['x'], budget: null, currency: 'usd' }, 0, 'Task budget', excluded))
+    expect(paymentPromptContext([{ label: 'abhimanyu', id: 'x' }], { cardIds: ['x'], budget: null, currency: 'usd' }, 0, 'Task budget', [], excluded))
       .toContain('Chosen for this task but not usable: “abhimanyu-8390” (task #');
     // How to release a payment never charged: in the payment context, not request_spend's description,
     // which would push tools past Antigravity's tool budget (tests/acp-agent.test.ts).
     expect(paymentPromptContext([{ label: 'abhimanyu', id: 'x' }], { cardIds: ['x'], budget: null, currency: 'usd' }, 0))
-      .toContain('/api/payments/requests/<request_id>/release');
+      .toContain('report_payment_failed(request_id, reason)');
   });
 
   it('is shown on the task’s payments (the task form) with the task that excludes it', async () => {
@@ -182,7 +182,7 @@ describe('a granted payment that was never charged', () => {
     expect(await row(await person('owner'))).toMatchObject({ status: 'settled', mayRelease: true });
     const refused = await call(await agent(child.id), 'POST', `/api/payments/requests/${id}/release`, { reason: '3-D Secure failed' });
     expect(refused.status).toBe(403);
-    expect(refused.body.error).toMatch(/only the bank knows.*Not charged/);
+    expect(refused.body.error).toMatch(/only the bank knows.*report_payment_failed/);
     expect(await store.paymentSpent(child.id, false, 'usd')).toBe(16_500);
     // Another member without payment:write cannot either.
     expect((await call(await person('jane'), 'POST', `/api/payments/requests/${id}/release`, { reason: 'x' })).status).toBe(403);

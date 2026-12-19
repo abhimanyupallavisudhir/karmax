@@ -383,6 +383,7 @@ release their execution lease when finished.
 ```bash
 ./deploy/karmax doctor              # Compose, secrets, containers, memory caps, database role, DNS/HTTPS
 ./deploy/karmax status
+./deploy/karmax restart             # a new app container (re-reads .turnkey.env), draining its turns; refuses a stopped app
 ./deploy/karmax logs                # or: logs temporal
 ./deploy/karmax backup              # deploy/backups/manual-<UTC timestamp>
 ./deploy/karmax prune-backups       # drop automatic snapshots past retention
@@ -396,6 +397,36 @@ release their execution lease when finished.
 ./deploy/karmax configure-backups … # stream PostgreSQL off-host continuously (below)
 ./deploy/karmax pg-restore …        # point-in-time restore of those into a scratch volume
 ```
+
+**Running agent turns survive a replaced app** when `KARMAX_DEPLOY_DRAIN_MINUTES`
+in `.turnkey.env` is set (e.g. `30`; unset or `0`: off). Whatever replaces the
+app container — `update` to a new release, `up` after an edit of `.turnkey.env`
+or a new image, `restart`, the `deploy-*-edge` commands, `configure-backups`,
+`rotate-postgres-password`, `seal-secrets` — asks the running app to drain: it
+stops taking work and keeps its running turns, for up to that many minutes,
+beside the new app, which serves everything else. An `up` that changes nothing
+leaves the app, and a drain still finishing, alone. There is no drain across a
+data epoch, when memory is short, or for an app that predates draining; then,
+as with the switch off, the app stops and its turns resume on the new one.
+`rotate-vault-key` and `restore` always stop the app: it must not write under a
+key being retired, or over data being restored. Design and measurements: wiki
+`planned/deploy-drain`. Never `docker restart` or `docker compose up` the app by
+hand: neither drains.
+
+`restart` (and `restart app`) always makes a new app container, as `up
+--force-recreate app`, even when nothing Compose sees changed, so it re-reads
+`.turnkey.env` and the secret files; it refuses an app that is not running
+(start it with `up`). `restart SERVICE` for any other service restarts that
+container in place. The `deploy-*-edge` commands and `seal-secrets` replace
+the app alone, as `up app` does; `up`, `update`, `configure-backups` and
+`rotate-postgres-password` bring up the whole stack. None of them builds: `up`
+and `update` build their images first.
+
+Shutdown takes at most about 40 s, inside the app's 60 s `stop_grace_period`:
+a drain answers within 25 s or fails (and the app stops as before), its end
+waits at most 35 s for its activities, and shutdown exits 4.5 s later. Work
+still running when the app exits is retried on the next app 15 s later, after
+the old process can no longer run it.
 
 A backup includes PostgreSQL dumps of Karmax metadata, identity, and Temporal,
 plus a consistent online snapshot of the encrypted credential vault,
@@ -908,12 +939,16 @@ container.
 
 The Linux deployment runs Caddy on the host network so IPv6 connections keep
 their real peer addresses (Docker's userland proxy would present every IPv6
-client as one bridge address). The app publishes port 4505 on host loopback
-only, and `KARMAX_TRUSTED_PROXY_IP=gateway` makes it believe Caddy's overwritten,
+client as one bridge address). The app publishes one port of 4505-4506 on host
+loopback only (two apps run during a deploy drain, and Docker cannot move a
+running container's port, so after a drained deploy the app may stay on 4506):
+reach it from the host through Caddy's loopback site, `http://127.0.0.1:4504`,
+which always goes to the app that serves, or ask `docker compose port app 4505`.
+`KARMAX_TRUSTED_PROXY_IP=gateway` makes the app believe Caddy's overwritten,
 single-address X-Forwarded-For only from its own bridge gateway, where host
-connections to that port arrive from. No subnet is pinned, so an update never
+connections to those ports arrive from. No subnet is pinned, so an update never
 rebuilds the Compose network. Host-local processes are trusted at this boundary.
-Never expose port 4505 publicly or trust an entire proxy subnet. Other installs
+Never expose ports 4504-4506 publicly or trust an entire proxy subnet. Other installs
 ignore forwarded headers unless `KARMAX_TRUSTED_PROXY_IP` names an exact proxy
 address. The gateway groups IPv6 clients by /64 for login lockout and hosted
 request budgets; Caddy also enforces its per-address edge budgets. These budgets
