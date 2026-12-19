@@ -79,6 +79,9 @@ eval(extractFn('fetchTaskView'));
 eval(extractFn('taskViewUrl'));
 eval(extractFn('adoptConversation'));
 global.CONVERSATION_WINDOW = 100;
+// The Status card's One click overlay (not under test here).
+global.statusClock = 0;
+global.withStatusPending = (v) => v;
 
 (async () => {
   // A response from project A must not populate project B after navigation.

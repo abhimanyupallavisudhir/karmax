@@ -364,7 +364,10 @@ describe('the routes', () => {
     expect((await call('PATCH', `/${id}`, { done: 'yes' })).status).toBe(400);
     expect((await call('PATCH', `/${id}`, { done: false }, await f.tokenFor('user:viewer'))).status).toBe(403);
     expect(await call('DELETE', `/${id}`)).toEqual({ status: 200, body: { ok: true } });
-    expect((await call('DELETE', `/${id}`)).status).toBe(404);
+    // A second delete is done, and says so (task #1602): not 404.
+    expect(await call('DELETE', `/${id}`)).toEqual({ status: 200, body: { ok: true, alreadyGone: true } });
+    // An id that never was is not found.
+    expect(await call('DELETE', '/no-such-item')).toMatchObject({ status: 404, body: { error: expect.stringMatching(/no Status item no-such-item/) } });
     expect(await call('GET', '')).toMatchObject({ body: { items: [] } });
   });
 });

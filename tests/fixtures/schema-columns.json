@@ -1,6 +1,15 @@
 {
  "epoch": 6,
  "store": {
+  "account_links": {
+   "columns": {
+    "userId": {"notnull":true,"default":false,"type":"TEXT"},
+    "linkedUserId": {"notnull":true,"default":false,"type":"TEXT"},
+    "createdAt": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": ["(userId, linkedUserId)"],
+   "checks": []
+  },
   "agent_history_archives": {
    "columns": {
     "id": {"notnull":true,"default":false,"type":"TEXT"},
@@ -63,6 +72,23 @@
     "participant": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(taskId, turn)"],
+   "checks": []
+  },
+  "alert_receipts": {
+   "columns": {
+    "id": {"notnull":true,"default":false,"type":"TEXT"},
+    "userId": {"notnull":true,"default":false,"type":"TEXT"},
+    "organizationId": {"notnull":false,"default":false,"type":"TEXT"},
+    "inboxId": {"notnull":true,"default":false,"type":"TEXT"},
+    "urgency": {"notnull":false,"default":false,"type":"TEXT"},
+    "surface": {"notnull":true,"default":false,"type":"TEXT"},
+    "outcome": {"notnull":true,"default":false,"type":"TEXT"},
+    "visible": {"notnull":false,"default":false,"type":"INTEGER"},
+    "focused": {"notnull":false,"default":false,"type":"INTEGER"},
+    "closeMs": {"notnull":false,"default":false,"type":"INTEGER"},
+    "at": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": ["(id)"],
    "checks": []
   },
   "alert_rings": {
@@ -195,7 +221,10 @@
     "status": {"notnull":true,"default":true,"type":"TEXT"},
     "cardholderId": {"notnull":false,"default":false,"type":"TEXT"},
     "last4": {"notnull":false,"default":false,"type":"TEXT"},
-    "sharing": {"notnull":false,"default":false,"type":"TEXT"}
+    "sharing": {"notnull":false,"default":false,"type":"TEXT"},
+    "note": {"notnull":false,"default":false,"type":"TEXT"},
+    "noteBy": {"notnull":false,"default":false,"type":"TEXT"},
+    "noteAt": {"notnull":false,"default":false,"type":"INTEGER"}
    },
    "unique": ["(id)","externalId) WHERE externalId IS NOT NULL"],
    "checks": []
@@ -2543,6 +2572,16 @@
    "checks": [],
    "triggers": []
   },
+  "account_links": {
+   "columns": {
+    "userId": {"notnull":true,"default":false,"type":"TEXT"},
+    "linkedUserId": {"notnull":true,"default":false,"type":"TEXT"},
+    "createdAt": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(\"userId\", \"linkedUserId\")"],
+   "checks": [],
+   "triggers": []
+  },
   "agent_history_archives": {
    "columns": {
     "id": {"notnull":true,"default":false,"type":"TEXT"},
@@ -2609,6 +2648,24 @@
     "participant": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(\"taskId\", turn)"],
+   "checks": [],
+   "triggers": []
+  },
+  "alert_receipts": {
+   "columns": {
+    "id": {"notnull":true,"default":false,"type":"TEXT"},
+    "userId": {"notnull":true,"default":false,"type":"TEXT"},
+    "organizationId": {"notnull":false,"default":false,"type":"TEXT"},
+    "inboxId": {"notnull":true,"default":false,"type":"TEXT"},
+    "urgency": {"notnull":false,"default":false,"type":"TEXT"},
+    "surface": {"notnull":true,"default":false,"type":"TEXT"},
+    "outcome": {"notnull":true,"default":false,"type":"TEXT"},
+    "visible": {"notnull":false,"default":false,"type":"BIGINT"},
+    "focused": {"notnull":false,"default":false,"type":"BIGINT"},
+    "closeMs": {"notnull":false,"default":false,"type":"BIGINT"},
+    "at": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(id)"],
    "checks": [],
    "triggers": []
   },
@@ -2751,7 +2808,10 @@
     "status": {"notnull":true,"default":true,"type":"TEXT"},
     "cardholderId": {"notnull":false,"default":false,"type":"TEXT"},
     "last4": {"notnull":false,"default":false,"type":"TEXT"},
-    "sharing": {"notnull":false,"default":false,"type":"TEXT"}
+    "sharing": {"notnull":false,"default":false,"type":"TEXT"},
+    "note": {"notnull":false,"default":false,"type":"TEXT"},
+    "noteBy": {"notnull":false,"default":false,"type":"TEXT"},
+    "noteAt": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)","(provider, \"externalId\") WHERE (\"externalId\" IS NOT NULL)"],
    "checks": [],

@@ -231,7 +231,11 @@ export class Derivations {
     const background = !!job && !!this.registry.find((spec) => spec.name === job!.deriver)?.background;
     if (backgroundRoom && !background) this.backgroundRunning--;
     if (!job) return false;
-    try { return await this.runClaimed(job); } finally { if (background) this.backgroundRunning--; }
+    try {
+      // Stopped while this claim was in flight: handed back as it was (no try counted), so nothing starts once stop() is called.
+      if (this.stopping.signal.aborted) { await deferDeriveJob(this.deps.store.db, job, this.now(), this.now()).catch(() => undefined); return false; }
+      return await this.runClaimed(job);
+    } finally { if (background) this.backgroundRunning--; }
   }
 
   private async runClaimed(job: DeriveJob): Promise<boolean> {
