@@ -6537,9 +6537,10 @@ function toast(msg, err = false, action) {
     // Removed after the click, so a link it was still opens.
     btn.addEventListener('click', () => { setTimeout(() => t.remove()); action.fn?.(); });
     t.appendChild(btn);
-  } else if (err) {
+  }
+  if (err) {
     // An error is often a form's only feedback and may need reading twice, so it
-    // dwells longer than a "Saved" and can be dismissed by hand.
+    // dwells longer than a "Saved" and can be dismissed by hand, whatever it offers (Reload, Report).
     const close = document.createElement('button');
     close.className = 'toast-dismiss';
     close.type = 'button';
@@ -6549,7 +6550,7 @@ function toast(msg, err = false, action) {
     t.appendChild(close);
   }
   $('#toasts').appendChild(t);
-  setTimeout(() => t.remove(), action ? 6500 : err ? 9000 : 3200);
+  setTimeout(() => t.remove(), err ? 9000 : action ? 6500 : 3200);
 }
 
 // A request that failed where nothing caught it (a handler without its own
