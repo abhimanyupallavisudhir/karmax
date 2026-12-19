@@ -496,6 +496,39 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect([...calls.entries()].filter(([, n]) => n > 1).map(([key]) => key)).toEqual(`inbox/memo-5.md` === passed ? [] : [`text ${memo5}`]);
   }, 180_000);
 
+  it('a feed held by its organization\'s full queue goes on in the organization its project moved to (the organization a held feed is counted against is read again within minutes)', async () => {
+    const f = await fixture(postgres);
+    await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'off' });
+    await f.resources.importFiles(f.data.id, Array.from({ length: 2 }, (_, i) => ({ path: `moved/scan-${i}.png`, data: Buffer.from(`png ${i}`) })));
+    await f.search(f.maintainer, 'x');
+    await f.settle();
+    const db = f.store.db;
+    const { OCR_DERIVER, DERIVE_PRIORITY, derivedSource } = await import('../src/domain/derivatives.js');
+    const { enqueueDerivations } = await import('../src/store/derivatives.js');
+    let ahead = 0;
+    const clock = () => Date.now() + ahead;
+    const indexer = (f.gateway as any).filesSearch().indexer;
+    indexer.deps.feedQueuedMax = 1;
+    indexer.deps.now = clock;
+    await enqueueDerivations(db, f.organizationId, [{ source: derivedSource('git', crypto.createHash('sha1').update('seed').digest('hex'))!, projectId: f.project.id,
+      place: f.data.id, path: 'seed.png', version: '', name: 'seed.png', size: 10 }], { priority: DERIVE_PRIORITY.backfill, registry: [OCR_DERIVER], now: clock() });
+    const ocrFor = async (organizationId: string) => Number((await db.prepare("SELECT COUNT(*) AS n FROM derive_jobs WHERE deriver = 'ocr' AND organizationId = ? AND path LIKE 'moved/%'")
+      .get(organizationId) as any).n);
+    await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'auto' });
+    await indexer.runUntilIdle();
+    expect(await ocrFor(f.organizationId)).toBe(0);
+    // The project moves to an organization with room for OCR. Within the cache's minutes its held feed may still count against the old one...
+    await db.prepare('UPDATE projects SET organizationId = ? WHERE id = ?').run('org_moved_to', f.project.id);
+    ahead += 61_000;
+    await indexer.runUntilIdle();
+    expect(await ocrFor('org_moved_to')).toBe(0);
+    // ... after them, it reads the project again and goes on there, a queue's worth at a time.
+    ahead += 10 * 60_000;
+    await indexer.runUntilIdle();
+    expect(await ocrFor('org_moved_to')).toBe(1);
+    expect(await ocrFor(f.organizationId)).toBe(0);
+  }, 180_000);
+
   it('finds files by their text, with the match marked, as the project chooses (names only, automatic, everything)', async () => {
     const f = await fixture(postgres);
     await f.search(f.maintainer, 'x');

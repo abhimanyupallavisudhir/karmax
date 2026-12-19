@@ -325,12 +325,13 @@ backfill jobs, OCR 326–18,718 each; 75 project feeds in three of them), on Pos
 
 | the room check, organization with ocr 18,718 / pdf 3,389 / office 1,485 / text 34 queued (p50 / p95, 2,000 runs) | PostgreSQL | SQLite |
 |---|---|---|
-| before: one `COUNT(*) … GROUP BY deriver` over every queued backfill job | 7.094 / 8.572 ms | 2.056 / 2.364 ms |
-| after: `backfillRoom`, each extractor counted up to 1,000 | 1.089 / 1.308 ms | 0.323 / 0.41 ms |
-| after, OCR held (not counted) | 0.827 / 0.998 ms | 0.22 / 0.319 ms |
+| before: one `COUNT(*) … GROUP BY deriver` over every queued backfill job | 7.549 / 8.729 ms | 1.931 / 2.029 ms |
+| after: `backfillRoom`, each extractor counted up to 1,000 | 1.149 / 1.393 ms | 0.304 / 0.346 ms |
+| after, OCR held (not counted) | 0.867 / 1.137 ms | 0.225 / 0.263 ms |
 
 - **Held feeds, a minute, steady state** (the indexer run every 2 s, the old retry's pace: an upper bound): 0 feed writes,
-  3 room counts (one per organization per 60 s), 0 project reads, 60 pages of `file_text_feeds` read (≤ 50 rows each). Before:
+  3 room counts (one per organization per 60 s), 60 pages of `file_text_feeds` read (≤ 50 rows each), and no project
+  reads but in the tenth minute: 75, as each held feed reads its project's organization again after 10 minutes. Before:
   ~600 feed writes and ~600 GROUP BY counts (20 held feeds rewritten and recounted every 2 s).
 - After the first minute every feed was held by OCR alone or, in the organization whose PDF and Office queues were over
   1,000 too, by those three; plain text went on in all 75.

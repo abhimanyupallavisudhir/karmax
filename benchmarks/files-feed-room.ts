@@ -8,7 +8,7 @@
  *    backfill job of the organization's extractors, room = max − the largest) and after (`backfillRoom`: each
  *    extractor counted only up to the max), with all four extractors looked at and with OCR held (not looked at).
  * 2. Feed touches: the indexer run every 2 s (the old retry's pace: an upper bound on the new one's wakes) for
- *    10 simulated minutes; statements counted that write a feed row, count room, read a page of feeds, and read a project.
+ *    12 simulated minutes (a held feed reads its project again after 10); statements counted that write a feed row, count room, read a page of feeds, and read a project.
  *
  * Usage: npx tsx benchmarks/files-feed-room.ts [--postgres <url> | --sqlite] [--runs 2000] [--out <file.json>] */
 import crypto from 'node:crypto';
@@ -106,7 +106,7 @@ const prepare = db.prepare.bind(db);
 let clock = Date.now();
 const indexer = new FilesIndexer({ store, activity: { layout: async () => ({ checkouts: [], mounts: [] }) as never }, now: () => clock });
 const perMinute: Array<typeof statements> = [];
-for (let minute = 0; minute < 10; minute++) {
+for (let minute = 0; minute < 12; minute++) {
   const start = { ...statements };
   for (let tick = 0; tick < 30; tick++) { await indexer.runUntilIdle(); clock += 2_000; }
   perMinute.push({ feedWrites: statements.feedWrites - start.feedWrites, roomCounts: statements.roomCounts - start.roomCounts, feedReads: statements.feedReads - start.feedReads,

@@ -334,6 +334,8 @@ const FEED_RETRY_MS = 2_000;
 const FEED_RETRY_MAX_MS = 60_000;
 /** Feeds read at a time while looking for one with an extractor that has room. */
 const FEED_PAGE = 50;
+/** How long a held feed trusts its project's organization as last read (a project moved to another organization is counted against its new one after this). */
+const FEED_ORGANIZATION_MS = 10 * 60_000;
 /** Whether some text extractor wants a file (by its name and size). */
 const extractable = (name: string, size: number | undefined) => EXTRACTORS.some((extractor) => extractor.accepts({ name, ...(size !== undefined ? { size } : {}) }));
 const nameOfPath = (path: string) => path.slice(path.lastIndexOf('/') + 1);
@@ -396,8 +398,8 @@ export class FilesIndexer {
   /** The earliest hold among the feeds this run passed over: when to look again. */
   private feedHeldUntil: number | undefined;
   private feedRetry: ReturnType<typeof setTimeout> | undefined;
-  /** Each feed's organization, as last read: a held feed is passed over without a query (one served reads it again). */
-  private readonly feedOrganizations = new Map<string, string>();
+  /** Each feed's organization, as last read: a held feed is passed over without a query for FEED_ORGANIZATION_MS (one served reads it again). */
+  private readonly feedOrganizations = new Map<string, { organizationId: string; at: number }>();
   /** Feeds whose places could not be read, told once. */
   private readonly feedWarned = new Set<string>();
   /** Folders and files written this second, for the rate (KARMAX_FILE_INDEX_RATE). */
@@ -812,11 +814,12 @@ export class FilesIndexer {
 
   private async feedOrganization(projectId: string): Promise<string | undefined> {
     const known = this.feedOrganizations.get(projectId);
-    if (known) return known;
+    if (known && this.now() - known.at < FEED_ORGANIZATION_MS) return known.organizationId;
+    this.feedOrganizations.delete(projectId);
     const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? undefined;
     if (organizationId) {
       if (this.feedOrganizations.size >= 10_000) this.feedOrganizations.delete(this.feedOrganizations.keys().next().value!);
-      this.feedOrganizations.set(projectId, organizationId);
+      this.feedOrganizations.set(projectId, { organizationId, at: this.now() });
     }
     return organizationId;
   }
