@@ -58,6 +58,19 @@ const MAX_OUTPUT = 12_000;
 /** A pull request's description as an agent may write it: GitHub holds 65,536
  *  characters, and tavya's footer and markers need some of them. */
 export const MAX_PR_DESCRIPTION = 60_000;
+
+/** A turn ends one way, the last its agent chose (TurnEnding in ./types.ts):
+ * what open_pr says of a pause it replaced, and pause of an open_pr it withdrew.
+ * tavya-error bc2171db88797086: a 24 h pause taken before a message held the
+ * open_pr called after it, which had answered "pull request requested". */
+export function replacedPauseNote(wait: AgentWait): string {
+  if (wait.needsInput)
+    return 'It replaces the question you asked with pause earlier in this turn: nobody is asked it now. If it still matters, ask it in your reply.';
+  const what = wait.jobs?.length ? `for ${(wait.jobNames?.length === wait.jobs.length ? wait.jobNames : wait.jobs).join(', ')}`
+    : `of ${wait.minutes} min`;
+  return `It replaces your pause ${what} from earlier in this turn, which no longer applies.`;
+}
+export const OPEN_PR_WITHDRAWN = 'This replaces your open_pr from earlier in this turn: no pull request opens now. Call open_pr again when you are finished.';
 /** generate: how often a waiting video is polled (tests shorten it). */
 const mediaPollMs = () => Number(process.env.KARMAX_MEDIA_POLL_MS) || 15_000;
 const MEDIA_EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -270,7 +283,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'pause',
     description:
       'End your turn to wait — for durable jobs, a real-world event (CI, a deploy, a set time), or an answer — and be resumed when every listed job has finished, when a message arrives, or after `minutes`, whichever comes first. Without jobs it is a timed pause; list every job that is still running, or the paused world could freeze it. You are resumed with each job\'s exit code and last output. ' +
-      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass; the question stays open. ' + ASK_ONCE + ' This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, an ask or open_pr without a branch, it goes on to its deadline (opening one branch\'s pull request does not end it). After calling it, end your turn.',
+      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass; the question stays open. ' + ASK_ONCE + ' This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, an ask or open_pr without a branch, it goes on to its deadline (opening one branch\'s pull request does not end it). Within one turn the last of pause and open_pr stands: each replaces the other called before it. After calling it, end your turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -1420,7 +1433,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'open_pr',
     description:
-      'The task\'s main agent finishes with this: open (or refresh) this task\'s pull request and send its exact committed proposal to Review. Call this only as your final action after the requested work is truly complete, all intended files are committed, unwanted files are ignored or removed, and relevant tests pass. Ending a turn or asking a human for input does not open a PR. An agent called into the task says in its reply that its part is ready instead. '
+      'The task\'s main agent finishes with this: open (or refresh) this task\'s pull request and send its exact committed proposal to Review. Call this only as your final action after the requested work is truly complete, all intended files are committed, unwanted files are ignored or removed, and relevant tests pass. Ending a turn or asking a human for input does not open a PR; open_pr replaces a pause called earlier in the turn. An agent called into the task says in its reply that its part is ready instead. '
       + 'Tasks allowing several branches (any agent working on the change): pass `branch` (committed; a repository\'s checkout name counts) to open that branch\'s pull request now and keep working: it is reviewed and lands on its own, and you are told if it needs a change (make it in that branch, commit, open_pr with the same branch again). Without `branch`, you are finished: pull requests already open take your latest commits and settle first, then every other branch with new work goes through ONE Review together and lands at once. So when separate pull requests are wanted (e.g. one per repository), open each with `branch` before finishing. '
       + 'Write `description` for whoever can read the repository: on a public one that is anyone, so it is expected there and must hold nothing private '
       + '(no secrets, people\'s data, or what private resources say); your reply stays in this conversation, and a public pull request without a description says only how many files changed. '
@@ -1802,26 +1815,29 @@ export function platformToolHandlers(
           await platformRequest('POST', `/api/agent/asks/${encodeURIComponent(String(args.replaces))}/withdraw`, { replaced: true });
         } catch (e: any) { return `error: ${e?.message ?? e}`; }
       }
+      let withdrawn = '';
       try {
-        await ctx.requestWait({ ...(minutes === undefined ? {} : { minutes: Math.round(minutes) }), ...(jobs.length ? { jobs } : {}),
+        const ending = await ctx.requestWait({ ...(minutes === undefined ? {} : { minutes: Math.round(minutes) }), ...(jobs.length ? { jobs } : {}),
           ...(jobNames.length ? { jobNames } : {}), ...(needsInput ? { needsInput } : {}) });
+        // Said plainly: an open_pr this pause replaced opens no pull request.
+        if (ending && ending.replacedOpenPr) withdrawn = `${OPEN_PR_WITHDRAWN} `;
       }
       catch (e: any) { return `error: ${e?.message ?? e}`; }
       if (needsInput) {
         const who = needsInput.audience?.join(', ')
           ?? 'whoever answers this task\'s questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience)';
         const question = needsInput.message ? '' : ': your reply is the question';
-        return minutes === undefined
+        return withdrawn + (minutes === undefined
           ? `Asking ${who}. End your turn now${question}; you will be resumed with their answer. ${REPLY_ONCE}`
-          : `Asking ${who}. End your turn now${question}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes!)} min to carry on without it. ${REPLY_ONCE}`;
+          : `Asking ${who}. End your turn now${question}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes!)} min to carry on without it. ${REPLY_ONCE}`);
       }
       // pramana#22: an agent paused, then ended its turn with two questions that showed nobody Needs input.
       // krmax#752: the reply itself mentions nobody; whether someone must see it is the agent's call.
       // #1134: told here to answer "in your final response", agents restated the reply they had written just before.
       const reply = `${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them.`;
-      return jobs.length
+      return withdrawn + (jobs.length
         ? `Waiting for ${jobNames.length === jobs.length ? jobNames.join(', ') : jobs.join(', ')} (at most ${Math.round(minutes!)} min). End your turn now; you will be resumed when ${jobs.length > 1 ? 'they finish' : 'it finishes'}, a message arrives, or the time is up. ${reply}`
-        : `Pausing for ${Math.round(minutes!)} min. End your turn now; you will be resumed then, or sooner if a message arrives. ${reply}`;
+        : `Pausing for ${Math.round(minutes!)} min. End your turn now; you will be resumed then, or sooner if a message arrives. ${reply}`);
     },
     async create_branch(args) {
       try {
@@ -2537,14 +2553,17 @@ export function platformToolHandlers(
           : `The pull request for "${name}" is open (branch ${shipped.branch}): it is reviewed and lands on its own, as committed now. It is part of this task, not a sub-task. `
             + `Keep working. If it needs a change you will be told: make it in "${name}", commit, and call open_pr with branch "${name}" again. Call open_pr without a branch when you are finished.`;
       }
-      await ctx.openPr(description);
+      const ending = await ctx.openPr(description);
+      // Said, so the agent knows its earlier pause no longer holds anything.
+      const replaced = ending && ending.replacedWait ? ` ${replacedPauseNote(ending.replacedWait)}` : '';
       // Never a refusal: the proposal is requested; open agent items are named
       // so the agent finishes, drops or explains them (wiki features/task-status).
+      // They hold nothing: the pull request opens either way.
       const open = ctx.taskId && ctx.platformRequest
         ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}/status`) as Promise<{ items?: TodoItem[] }>)
           .then((list) => openAgentTodosNote(list.items ?? []), () => undefined)
         : undefined;
-      return `pull request requested; ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;
+      return `pull request requested;${replaced} ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;
     },
     async resolve_decision(args) {
       const t = parseTransition(args);
