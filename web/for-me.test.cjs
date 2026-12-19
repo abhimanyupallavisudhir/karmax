@@ -40,23 +40,34 @@ test('the home project filter is one project: clause in the query', () => {
   assert.equal(ctx.queryProjectSlug('for:me project:P2'), 'app', 'so does an id');
 });
 
-test('a row says why it waits on you, briefly, with the reason in its tooltip', () => {
-  const ctx = vm.createContext({ esc: (value) => String(value), ACCOUNT_PROVIDER_LABELS: { claude: 'Claude' }, S: { searchResult: { reasons: {
-    a: ['review-requested'], b: ['escalated'], c: ['mentioned', 'escalated'], d: ['draft'], e: ['escalated'],
+// #1592: what the task itself asks (an approval, an answer, a step, its
+// Review) is its status, as on its page (taskLabel): the reason chip only
+// says why a row is in the list beyond that, so the two can never disagree.
+test('a reason chip says only what the row\'s status does not', () => {
+  const ctx = vm.createContext({ esc: (value) => String(value), S: { searchResult: { reasons: {
+    a: ['review-requested'], b: ['escalated'], c: ['mentioned', 'escalated'], d: ['draft'], e: ['approval-requested'], f: ['assigned'],
   } } } });
-  vm.runInContext([constant('ATTENTION_REASONS'), constant('HOLD_REASONS'), constant('PULL_REQUEST_REASONS'), fn('rowAsk'), fn('statusHtml'), fn('attentionChip'), fn('rowUrgencyHtml'), fn('urgencyRank'), constant('URGENCY_LEVELS'), fn('urgencyChip'), fn('accountWaitReason'), fn('waitingText'), fn('loginHold')].join('\n'), ctx);
+  vm.runInContext([constant('ATTENTION_REASONS'), constant('PULL_REQUEST_REASONS'), fn('rowAsk'), fn('statusHtml'), fn('attentionChip'), fn('rowUrgencyHtml'), fn('urgencyRank'), constant('URGENCY_LEVELS'), fn('urgencyChip')].join('\n'), ctx);
   const chip = (id, lastView = {}) => ctx.attentionChip({ id, lastView });
-  assert.match(chip('a'), />Needs you: review</);
-  assert.match(chip('a'), /title="Waiting for your review"/);
-  assert.match(chip('b'), />Needs you: an answer</);
-  assert.match(chip('c'), />Needs you: an answer</, 'an ask outranks a mention');
+  for (const id of ['a', 'b', 'c', 'e']) assert.equal(chip(id), '', `${id}: the task's own ask is its status`);
   assert.equal(chip('d'), '', 'a draft row already says it is a draft');
-  assert.match(chip('e', { waitingFor: { kind: 'human', reason: 'error' } }), />Failed</);
-  // so-arena#2: a turn waiting for a login only a person can add says which.
-  const login = chip('e', { waitingFor: { kind: 'account', provider: 'claude', detail: 'Every allowed credential needs attention — sign in again or add one' } });
-  assert.match(login, />Needs a Claude account</);
-  assert.match(login, /title="Add or sign in to a login in Settings → Agents"/);
+  assert.match(chip('f'), />Assigned</);
+  assert.match(chip('f'), /title="Assigned to you"/);
   assert.equal(chip('zz'), '', 'an "Active" row has no reason');
+});
+
+test('a hold reads in a few words, alike on the row and the page', () => {
+  const ctx = vm.createContext({ esc: (value) => String(value), ACCOUNT_PROVIDER_LABELS: { claude: 'Claude' }, S: {} });
+  vm.runInContext(['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve',
+    'needsYou', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'taskLabel', 'viewStatusHtml', 'taskRecord'].map(fn).join('\n'), ctx);
+  const label = (v) => ctx.taskLabel({ stage: 'do', ...v }).parts[0];
+  assert.equal(label({ status: 'waiting', waitingFor: { kind: 'human', reason: 'error' } }).label, 'Failed');
+  assert.equal(label({ status: 'waiting', waitingFor: { kind: 'human', reason: 'ci' } }).label, 'CI failed');
+  assert.equal(label({ status: 'waiting', waitingFor: { kind: 'human', reason: 'merge' } }).label, 'Needs you: merging');
+  // so-arena#2: a turn waiting for a login only a person can add says which.
+  const login = label({ status: 'waiting', waitingFor: { kind: 'account', provider: 'claude', detail: 'Every allowed credential needs attention — sign in again or add one' } });
+  assert.equal(login.label, 'Needs a Claude account');
+  assert.equal(login.title, 'Add or sign in to a login in Settings → Agents');
 });
 
 // pramana#102: a task working (or paused) whose pull request waits for review
@@ -66,11 +77,11 @@ test('a row whose pull request asks says so, and the task keeps its own status',
     reasons: { a: ['review-requested'], b: ['review-requested'] },
     pullRequestAsks: { a: [{ checkout: 'pramana', kind: 'review-requested' }] },
   } } });
-  vm.runInContext([constant('ATTENTION_REASONS'), constant('HOLD_REASONS'), constant('PULL_REQUEST_REASONS'), fn('rowAsk'), fn('statusHtml'), fn('attentionChip'), fn('rowUrgencyHtml'), fn('urgencyRank'), constant('URGENCY_LEVELS'), fn('urgencyChip'), fn('accountWaitReason'), fn('waitingText'), fn('loginHold')].join('\n'), ctx);
+  vm.runInContext([constant('ATTENTION_REASONS'), constant('PULL_REQUEST_REASONS'), fn('rowAsk'), fn('statusHtml'), fn('attentionChip'), fn('rowUrgencyHtml'), fn('urgencyRank'), constant('URGENCY_LEVELS'), fn('urgencyChip')].join('\n'), ctx);
   const chip = (id) => ctx.attentionChip({ id, lastView: { stage: 'do', status: 'waiting', waitingFor: { kind: 'timer' } } });
   assert.match(chip('a'), />PR review</);
   assert.match(chip('a'), /title="The pull request for "pramana" waits for your review"/);
-  assert.match(chip('b'), />Needs you: review</, 'the task itself at Review reads as before');
+  assert.equal(chip('b'), '', 'the task itself at Review: its status says so');
   assert.equal(ctx.rowAsk({ id: 'a' }).pullRequest, 'pramana');
   assert.equal(ctx.rowAsk({ id: 'b' }).pullRequest, undefined);
 });
@@ -116,9 +127,7 @@ test('a step that ticks itself offers “I did it” and Ignore and says how on 
       card: [{ id: 'redirect', title: 'Add the redirect URI' }],
     },
   } } });
-  vm.runInContext([fn('rowStatusSteps'), fn('plainStepHow'), constant('ATTENTION_REASONS'), constant('HOLD_REASONS'), constant('PULL_REQUEST_REASONS'),
-    fn('rowAsk'), fn('statusHtml'), fn('attentionChip'), fn('rowUrgencyHtml'), fn('urgencyRank'), constant('URGENCY_LEVELS'), fn('urgencyChip'),
-    fn('accountWaitReason'), fn('waitingText'), fn('loginHold')].join('\n'), ctx);
+  vm.runInContext([fn('rowStatusSteps'), fn('plainStepHow'), fn('needsLabel')].join('\n'), ctx);
   const relay = ctx.rowStatusSteps({ id: 'relay' });
   assert.match(relay, />Turn on browsing through your computer \(as Ada\)</);
   assert.match(relay, /title="Turn on Route agents’ browsing through this computer in the tavya app, or run tavya relay\."/, 'its how, without markdown');
@@ -129,8 +138,8 @@ test('a step that ticks itself offers “I did it” and Ignore and says how on 
   const card = ctx.rowStatusSteps({ id: 'card' });
   assert.match(card, /data-row-step-done[^>]*>Done</);
   assert.doesNotMatch(card, /Ignore/);
-  assert.match(ctx.attentionChip({ id: 'relay', lastView: {} }), />Needs you: a step</);
-  assert.doesNotMatch(ctx.attentionChip({ id: 'relay', lastView: {} }), /approval/);
+  // Its record is a step, not a request (task_needs kinds ['step'], open 0).
+  assert.equal(ctx.needsLabel({ kinds: ['step'], open: 0, urgency: 2 }), 'Needs you: a step');
 });
 
 // pramana#292: a page loaded before turn-on steps were listed drew Done for one

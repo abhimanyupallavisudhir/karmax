@@ -135,14 +135,15 @@ describe('GitHub merge authorization UX', () => {
     const render = async (view: Record<string, unknown>) => {
       await ui.run(`document.getElementById('main').innerHTML = conversationReviewInfo(${JSON.stringify(view)}) + taskActions(${JSON.stringify(view)})`);
       return {
-        heading: await ui.page.locator('#main .review-info .role').textContent(),
+        heading: await ui.page.locator('#main .review-info .role').count() ? await ui.page.locator('#main .review-info .role').textContent() : null,
         buttons: await ui.page.locator('#main .actions button').evaluateAll((buttons) => buttons.map((b) => b.dataset.label)),
       };
     };
     const confirm = { name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true };
     expect(await render({ stage: 'review', status: 'active', actions: [confirm] })).toEqual({ heading: 'Review', buttons: ['Confirm PR'] });
     expect(await render({ stage: 'merge', status: 'active', reviewInfo: { caption: 'Done' }, waitingFor: { kind: 'human' },
-      actions: [confirm] })).toEqual({ heading: 'Summary', buttons: ['Authorize GitHub merge'] });
+      // #1592: no "Summary" card outside Review; the caption is in the Status tab's Review section.
+      actions: [confirm] })).toEqual({ heading: null, buttons: ['Authorize GitHub merge'] });
     await ui.close();
   });
 });

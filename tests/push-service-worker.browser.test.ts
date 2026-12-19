@@ -82,8 +82,13 @@ it('one notification per task, replaced by its next, closed once answered anywhe
       return (await g.store.getTask(created.id))!;
     };
     const ask = async (taskId: string, itemType: string) => {
+      // The request's own record (VaultItems' list), then its announcement: a row whose request has no open record is dropped.
+      const requestId = `req_${Math.random().toString(36).slice(2)}`;
+      const requests = `vault:requests:${organization.id}`;
+      await g.store.kvSet(requests, JSON.stringify([...JSON.parse((await g.store.kvGet(requests)) ?? '[]'),
+        { id: requestId, taskId, projectId: project.id, domain: 'example.com', mode: 'use', status: 'pending', createdAt: now() }]));
       await g.store.appendEvent({ taskId, type: 'credential.approval-requested', ts: now(),
-        payload: { urgency: 'critical', requestId: `req_${Math.random().toString(36).slice(2)}`, itemType } });
+        payload: { urgency: 'critical', requestId, itemType } });
       await dispatcher.drain();
     };
     const row = async (taskId: string) => (await g.store.listInbox(user.id, organization.id)).find((item) => item.taskId === taskId)!;

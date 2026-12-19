@@ -28,7 +28,7 @@ const ctx = vm.createContext({
 vm.runInContext([src.match(/const PARKED_WAITS = [^\n]*/)[0],
   src.match(/const ACCEPTED_ACTION_LABELS = [^\n]*/)[0],
   ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone',
-    'statusHtml', 'waitTitle', 'viewStatusHtml', 'plainError', 'storageFull', 'toolsDidNotStart', 'stuckProviderStop', 'plainTaskError',
+    'statusHtml', 'waitTitle', 'needsLabel', 'taskLabel', 'viewStatusHtml', 'plainError', 'storageFull', 'toolsDidNotStart', 'stuckProviderStop', 'plainTaskError',
     'offersAccountRecheck', 'taskActionLabel', 'taskActionTip', 'taskActions', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml'].map(fn)].join('\n'), ctx);
 const label = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
 
@@ -53,7 +53,7 @@ test('one label and tone for each state, from one place', () => {
   assert.equal(s({ stage: 'do', status: 'blocked', waitingFor: { kind: 'human', reason: 'error', until: Date.UTC(2026, 11, 17, 9) } }).tone, 'human');
   // The list, header and attempts all read it through viewStatusHtml/taskStatus.
   assert.deepEqual(label(ctx.viewStatusHtml(stopped(NO_PROGRESS))), ['Stopped']);
-  for (const call of ['statusHtml(taskStatus(v).label, tone)', 'const { tone } = taskStatus(v);', 'const status = taskStatus(v);', 'const { label, tone } = taskStatus(v);'])
+  for (const call of ['viewStatusHtml(v, needs)', 'const status = taskStatus(v);', 'const { label, tone } = taskStatus(v);', 'if (!moves.length) return viewStatusHtml(v);'])
     assert.ok(src.includes(call), call);
 });
 

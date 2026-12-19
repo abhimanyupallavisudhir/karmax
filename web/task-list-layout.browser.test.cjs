@@ -1,6 +1,6 @@
 // A task list is one surface ruled between its rows, and a row reads across
 // in columns that line up down the whole list (each row a subgrid of it):
-//   [glyph] #41 Title  #tag ▲high        Needs you: an answer  ▬▬▬◆▬  13h  [⌫]
+//   [glyph] #41 Title  #tag ▲high        Needs you: review     ▬▬▬◆▬  13h  [⌫]
 // The glyph says whose move it is down the left edge; the status column says
 // it in words; stage bar and age line up; a row's Archive/Delete show on the
 // row you point at. Labels follow the title and wrap beneath it, never
@@ -48,7 +48,7 @@ const { listConsole } = require('../tests/helpers/task-list-console.cjs');
 
       // The glyph leads, in whose-move tone; the status column has the words.
       assert.ok(await page.locator('[data-id="t41"] > .task-lead').evaluate((el) => el === el.parentElement.firstElementChild), 'the glyph comes first');
-      for (const [id, tone, words] of [['t41', 'human', 'Needs you: an answer'], ['t39', 'human', 'Needs you: approval'], ['t38', 'working', 'Working'],
+      for (const [id, tone, words] of [['t41', 'human', 'Needs you: review'], ['t39', 'human', 'Needs you: approval'], ['t38', 'working', 'Working'],
         ['t36', 'waiting', 'Waiting for render'], ['t33', 'failed', 'Failed'], ['t32', 'done', 'Done'], ['t30', 'draft', 'Draft']]) {
         const row = `[data-${id === 't30' ? 'draft' : 'id'}="${id}"]`;
         assert.ok(await page.locator(`${row} > .task-lead`).evaluate((el, t) => el.classList.contains(t), tone), `${id} leads with a ${tone} glyph`);
