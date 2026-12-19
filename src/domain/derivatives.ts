@@ -49,6 +49,13 @@ export interface DeriverSpec {
   contents?: boolean;
   /** Runs after every other deriver's job of the same priority in its organization (OCR waits behind thumbnails and plain text). */
   background?: boolean;
+  /**
+   * Runs before every other deriver's job of the same priority in its
+   * organization: plain text, read by the app itself 200 files a claim, never
+   * waits behind the converter host's one-file jobs (a PDF backlog queued
+   * earlier held 2,101 of them for hours on tavya.io, 2026-12-18).
+   */
+  first?: boolean;
 }
 
 /** What a file is, for previews, by its extension. */
@@ -111,7 +118,7 @@ export const MEDIA_DERIVER: DeriverSpec = {
  * everything else is parsed by the converter host, never in the app.
  */
 export const TEXT_DERIVER: DeriverSpec = {
-  name: 'text', version: 1, contents: true,
+  name: 'text', version: 1, contents: true, first: true,
   accepts: (file) => textIndexable(file.name, file.size),
 };
 

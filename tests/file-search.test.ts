@@ -172,13 +172,34 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     const logs: string[] = [];
     derivations.deps.log = (line: string) => logs.push(line);
     derivations.deps.files = { ...derivations.deps.files, open: async () => { reads++; await new Promise((resolve) => setTimeout(resolve, 100)); throw new Error('Couldn’t read site'); } };
+    // Batches the worker started before stop(): its two loops claim at once, and one can take a single job between the
+    // other's claim and the rest of its batch, so there may be several. The log is once per batch, never once per file,
+    // and no batch starts once stop() is called.
+    let batches = 0;
+    const runClaimed = derivations.runClaimed.bind(derivations);
+    derivations.runClaimed = (job: unknown) => { batches++; return runClaimed(job); };
     derivations.start();
     while (reads < 3) await new Promise((resolve) => setTimeout(resolve, 20));
     const started = Date.now();
-    await derivations.stop();
+    const stopping = derivations.stop();
+    const batchesAtStop = batches;
+    await stopping;
     expect(Date.now() - started).toBeLessThan(1_000);
     expect(reads).toBeLessThan(20);
-    expect(logs.length).toBeLessThanOrEqual(1);
+    expect(batches).toBe(batchesAtStop);
+    expect(batches).toBeGreaterThanOrEqual(1);
+    expect(logs.length).toBeLessThanOrEqual(batches);
+    // A claim in flight when stop() is called starts nothing: stop() lands while the worker asks what it can run, after its
+    // first check, and the job it then claims goes back as it was.
+    derivations.stopping = new AbortController();
+    const now = derivations.deps.now;
+    derivations.deps.now = () => { derivations.stopping.abort(); return Date.now(); };
+    batches = 0;
+    expect(await derivations.runOnce()).toBe(false);
+    derivations.deps.now = now;
+    expect(batches).toBe(0);
+    const running = await f.store.db.prepare("SELECT COUNT(*) AS n FROM derive_jobs WHERE state = 'running'").get() as { n: unknown };
+    expect(Number(running.n)).toBe(0);
     // What was not read stays queued, nothing counted against it, for the next start.
     const left = await f.store.db.prepare("SELECT COUNT(*) AS n FROM derive_jobs WHERE deriver = 'text' AND state = 'queued' AND attempts = 0").get() as { n: unknown };
     expect(Number(left.n)).toBeGreaterThan(40);
