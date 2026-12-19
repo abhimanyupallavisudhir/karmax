@@ -736,7 +736,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // The computer quote (wiki features/compute-routing § Quote): a read; raising a task's ceiling edits it.
   if (/^\/api\/(?:projects|tasks)\/[^/]+\/computer-route$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/computer-price$/.test(p)) return 'task:edit';
-  // Making a project run itself rewrites its Task defaults (wiki features/autonomy).
+  // Making a project run itself rewrites its Task defaults (wiki features/autonomous-projects).
   if (/^\/api\/projects\/[^/]+\/autonomy$/.test(p)) return read ? 'project:read' : 'project:settings:write';
   // A co-ordinator's default role text, for the task form (wiki features/coordinator § Role prompt).
   if (/^\/api\/projects\/[^/]+\/coordinator-role$/.test(p)) return 'project:read';
@@ -10833,7 +10833,7 @@ export class Gateway {
         const routeRequest = async (asking: string, c: ServiceConnection) => {
           // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
           if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
-          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomy).
+          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomous-projects).
           // Best effort: people are told of the request either way.
           if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
             await api.routeConnectionRequest(token, c).catch((error: unknown) =>
@@ -11112,7 +11112,7 @@ export class Gateway {
             } else if (callerTaskId && ['disconnect', 'dismiss'].includes(action) && method === 'POST' && !c.ownerId && c.taskId
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
-              // an autonomous project's Authorizer among them (wiki features/autonomy).
+              // an autonomous project's Authorizer among them (wiki features/autonomous-projects).
               if (action === 'disconnect') {
                 const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
                 if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
@@ -13271,7 +13271,7 @@ export class Gateway {
     catch (error) { console.warn(`[karmax] could not give ${projectId} its CEO:`, error instanceof Error ? error.message : error); }
   }
 
-  /** Set a just-created project up to run itself (wiki features/autonomy). The
+  /** Set a just-created project up to run itself (wiki features/autonomous-projects). The
    * project stays when that fails; the answer says why, for its creator to retry
    * from the project (POST /api/projects/:id/autonomy). */
   private async autonomous(token: string, projectId: string, scope: AutonomyScope): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
@@ -15478,7 +15478,7 @@ export class Gateway {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
     }
-    // An autonomous project's Authorizer decides it when it may (wiki features/autonomy).
+    // An autonomous project's Authorizer decides it when it may (wiki features/autonomous-projects).
     // Best effort: people are told of the request either way, so a failure to call
     // the Authorizer in never refuses the agent's request.
     if (raised && typeof this.deps.api?.routeCredentialRequest === 'function')

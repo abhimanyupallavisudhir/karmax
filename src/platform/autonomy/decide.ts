@@ -23,7 +23,7 @@
  */
 import {
   cellAt, looserCell, nextPreset, presetPreview, PRESET_LABELS, ROW_LABELS, strictestTable, strictness, tableOf, taskTable,
-  type ActionKind, type AutonomySettings, type Cell, type ExceptionCell, type Place, type Preset, type Row, type Table, type TaskAutonomy,
+  type ActionKind, type AutonomySettings, type Cell, type Place, type Preset, type Row, type Table, type TaskAutonomy,
 } from '../../domain/autonomy.js';
 import type { AutonomyTables } from './tables.js';
 import { pageAmount } from './intents.js';
@@ -236,6 +236,4 @@ export class Autonomy {
   }
 }
 
-/** A table-cell or exception-cell in words, for logs and refusals. */
-export const cellWords = (cell: ExceptionCell) => ({ do: 'no check', authorizer: 'your Authorizer decides', ask: 'you decide', block: 'blocked' })[cell];
 export type { Preset };

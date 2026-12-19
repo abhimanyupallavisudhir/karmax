@@ -5367,7 +5367,7 @@ export class KarmaxApi {
    * trigger. A started task is cancelled instead: deleting it would pull its
    * record out from under a running workflow.
    */
-  /** Make a project run itself (wiki features/autonomy): an Authorizer with the
+  /** Make a project run itself (wiki features/autonomous-projects): an Authorizer with the
    * project's — or, `organization`, the organization's — full authority that
    * approves requests, plain agent Responder and Reviewer, a `default` wiki page
    * saying there is no human, and a permanent co-ordinator draft holding the same authority. */
