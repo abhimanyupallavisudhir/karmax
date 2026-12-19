@@ -6,9 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import v8 from 'node:v8';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
 import { hostResticBinary } from '../src/world/restic.js';
 import { fastKeyFile, openKeyFile, type ResticKeyFile } from '../src/world/restic-keys.js';
-import { BlobIndex, DirectoryBackend, NativeRepository, RepositoryIntegrityError, RepositoryKeyError, RepositoryPool, contentIdentity,
+import { newRepositoryFiles } from '../src/world/restic-native/init.js';
+import { BlobIndex, DirectoryBackend, NativeRepository, RepositoryIntegrityError, RepositoryKeyError, RepositoryPool, contentIdentity, openUnpacked, type IndexFile,
   decrypt, diffTrees, encrypt, masterKeyOf, readPack, readBudget, treeCache, type RepositoryBackend, type TreeNode } from '../src/world/restic-native/index.js';
 
 // The native restic reader (wiki features/resource-storage § Native reader)
@@ -678,6 +680,77 @@ describe('the blob index', () => {
     expect(index.size).toBe(2);
     expect(index.lookup(id, 'data')).toMatchObject({ pack: sha(Buffer.from('data pack')), type: 'data', offset: 100, length: 50 });
     expect(index.lookup(id, 'tree')).toMatchObject({ pack: sha(Buffer.from('tree pack')), offset: 0 });
+  });
+});
+
+describe('a large index', () => {
+  // tavya-error 51418bff3c9e7555: opening a 159 GB resource (92 index files,
+  // ~4M blobs) held the gateway's event loop for 11.5 s, adding every index
+  // file in one synchronous run once all were read. restic writes index files
+  // of at most 50k blobs (150k compressed), so one file is the most a reader
+  // should ever handle without a turn of the loop between.
+  it('opens a repository of a million blobs without holding the event loop, and keeps the first copy of a blob listed twice', async () => {
+    const made = await newRepositoryFiles(PASSWORD);
+    const master = masterKeyOf((await openKeyFile(JSON.parse(made.key.body.toString('utf8')), PASSWORD))!);
+    const FILES = 20, PER_FILE = 50_000;
+    const randomIds = crypto.randomBytes(FILES * PER_FILE * 32);
+    const twice = randomIds.toString('hex', 0, 32);
+    const index = new Map<string, Buffer>();
+    for (let file = 0; file < FILES; file++) {
+      const packs: IndexFile['packs'] = [];
+      for (let first = 0; first < PER_FILE; first += 50) {
+        packs.push({ id: sha(Buffer.from(`pack ${file} ${first}`)), blobs: Array.from({ length: 50 }, (_, k) => {
+          const blob = file * PER_FILE + first + k;
+          return { id: randomIds.toString('hex', blob * 32, blob * 32 + 32), type: blob % 7 ? 'data' as const : 'tree' as const,
+            offset: k * 1000, length: 1000, uncompressed_length: 2000 };
+        }) });
+      }
+      // The blob listed again, in a pack of its own, by every file after the first.
+      if (file) packs.push({ id: sha(Buffer.from(`copy ${file}`)), blobs: [{ id: twice, type: 'tree', offset: file, length: 77 }] });
+      const sealed = encrypt(master, Buffer.concat([Buffer.from([2]), zlib.zstdCompressSync(Buffer.from(JSON.stringify({ packs })))]));
+      index.set(sha(sealed), sealed);
+    }
+    const files: Record<string, Map<string, Buffer>> = { keys: new Map([[made.key.name, made.key.body]]), index };
+    const later = <T>(value: T) => new Promise<T>((resolve) => setImmediate(() => resolve(value)));
+    const backend: RepositoryBackend = {
+      list: (kind) => later([...files[kind]?.keys() ?? []]),
+      read: (kind, name) => later(kind === 'config' ? made.config : files[kind]!.get(name)!),
+      readRange: () => Promise.reject(new Error('no packs here')),
+    };
+    let longest = 0;
+    let last = performance.now();
+    const ticker = setInterval(() => { const now = performance.now(); longest = Math.max(longest, now - last); last = now; }, 1);
+    let repository: NativeRepository;
+    try {
+      repository = await NativeRepository.open(backend, PASSWORD);
+      longest = Math.max(longest, performance.now() - last);
+    } finally { clearInterval(ticker); }
+    expect(repository.blobCount).toBe(FILES * PER_FILE);
+    // Before: 1.4 s at once on an 8-core machine (7.7 s at 4M blobs); one file's decoding is ~50 ms.
+    expect(longest).toBeLessThan(400);
+    const first = [...index.keys()].sort().find((name) => openUnpacked<IndexFile>(master, index.get(name)!, 'an index file')
+      .packs.some((pack) => pack.blobs.some((blob) => blob.id === twice && blob.type === 'tree')))!;
+    const listed = openUnpacked<IndexFile>(master, index.get(first)!, 'an index file').packs
+      .flatMap((pack) => pack.blobs.map((blob) => ({ pack: pack.id, ...blob }))).find((blob) => blob.id === twice)!;
+    expect(repository.has(twice, 'data')).toBe(false);
+    expect(await repository.entry(twice, 'tree')).toEqual({ pack: listed.pack, type: 'tree', offset: listed.offset, length: listed.length,
+      ...(listed.uncompressed_length ? { uncompressedLength: listed.uncompressed_length } : {}) });
+    const last50k = FILES * PER_FILE - 1;
+    expect(await repository.entry(randomIds.toString('hex', last50k * 32, last50k * 32 + 32), last50k % 7 ? 'data' : 'tree'))
+      .toMatchObject({ offset: 49 * 1000, length: 1000, uncompressedLength: 2000 });
+  }, 120_000);
+
+  it('adds nothing of an index file that is damaged anywhere', () => {
+    const index = new BlobIndex();
+    const good = { id: sha(Buffer.from('good blob')), type: 'data' as const, offset: 0, length: 10 };
+    const file: IndexFile = { packs: [{ id: sha(Buffer.from('pack')), blobs: [good] },
+      { id: sha(Buffer.from('pack 2')), blobs: [{ ...good, id: 'Z'.repeat(64) }] }] };
+    expect(() => index.addIndexFile('damaged', file)).toThrow(RepositoryIntegrityError);
+    expect(index.size).toBe(0);
+    expect(index.loaded.has('damaged')).toBe(false);
+    expect(() => index.addPack('not a pack', [good])).toThrow(RepositoryIntegrityError);
+    expect(() => index.addPack(sha(Buffer.from('pack')), [{ ...good, type: 'other' as 'data' }])).toThrow(RepositoryIntegrityError);
+    expect(index.size).toBe(0);
   });
 });
 
