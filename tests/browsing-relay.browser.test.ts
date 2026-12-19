@@ -50,6 +50,13 @@ it('shows the relay online, its log by host and task, and saves who it serves', 
     expect(rows[0]).toContain('3.24 MB');
     expect(rows[2]).toContain('Refused');
   });
+  await console.step('keeps its connection history apart from the log', async () => {
+    await section.locator('.relay-history summary', { hasText: 'History' }).click();
+    const rows = await section.locator('.relay-history-table tbody tr').allInnerTexts();
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows[0]).toContain('Ada’s MacBook');
+    expect(rows[0]).toContain('On');
+  });
   if (process.env.KARMAX_SCREENSHOT_DIR) await section.screenshot({ path: `${process.env.KARMAX_SCREENSHOT_DIR}/relay-profile.png` });
   await console.step('saves who it serves', async () => {
     await section.locator('select[data-sharing="visibility"]').selectOption('private');

@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -412,4 +412,59 @@ it('does not let a slow concurrent retry undo a later review', async () => {
   expect(late).toMatchObject({ state: 'review-complete', closedAt: fast.closedAt, reviewedAt: reviewed.reviewedAt });
   expect(late.items).toEqual(reviewed.items);
   expect((await service.get('u_1'))!.steps).toEqual(['access-and-preferences', 'personal-credentials', 'identity']);
+});
+
+// ── #1590: a relay connected while its person's account is closed leaves nothing of them behind ──
+describe('closing an account with its browsing relay connected', () => {
+  async function relayFixture(hooked: boolean) {
+    const base = await fixture();
+    const { RelayHub } = await import('../src/gateway/relay-hub.js');
+    const { startRelay } = await import('../src/relay/tunnel.mjs');
+    const { WebSocketServer } = await import('ws');
+    const http = await import('node:http');
+    const hub = new RelayHub({ store: base.store, tokens: { verify: async () => undefined } as any, recheckMs: 100_000, dropGraceMs: 150,
+      presence: { tell: async () => {}, settled: async () => {} } });
+    const server = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    server.on('upgrade', (req, socket, head) => wss.handleUpgrade(req, socket, head, (ws) => hub.acceptRelay(ws, 'u_1', undefined, '198.51.100.7')));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const url = `ws://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}/ws/relay`;
+    const statuses: Array<{ status: string; detail?: string }> = [];
+    const relay = startRelay({ url, headers: async () => ({}), label: 'Person’s laptop', version: 'cli 1.4.22',
+      onEvent: (event: any) => { if (event.type === 'status') statuses.push({ status: event.status, detail: event.detail }); } });
+    cleanup.push(async () => { relay.stop(); await hub.close(); for (const ws of wss.clients) ws.terminate(); await new Promise((r) => server.close(r)); });
+    const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 0; i < 200 && !(await check()); i++) await new Promise((r) => setTimeout(r, 25)); };
+    await until(() => relay.status().status === 'online');
+    await hub.settleHistory();
+    expect(await base.store.kvGet('relay:events:u_1')).toMatch(/Person’s laptop/); // what the erasure must not leave behind
+    const service = hooked ? new AccountErasureService(base.store, base.identity, base.broker, base.dir, { fenced: (id) => hub.closeAccount(id) }) : base.service;
+    const close = async () => service.close('u_1', { fingerprint: (await service.preview('u_1')).fingerprint,
+      confirmation: 'CLOSE u_1', exportHandled: true }, 'user:admin');
+    return { ...base, hub, relay, statuses, close, until };
+  }
+  const leftOf = async (store: Store) => (await store.kvEntries('relay:')).filter(({ key }) => key.includes('u_1')).map(({ key }) => key);
+
+  it('the gateway closes the relay before the purge: it stops saying why, and no history, drop or binding of theirs remains', async () => {
+    const { store, hub, relay, statuses, close, until } = await relayFixture(true);
+    expect((await close()).state).toBe('closed');
+    await until(() => relay.status().status === 'refused');
+    expect(relay.status()).toMatchObject({ status: 'refused', detail: 'Stopped: this tavya account was closed.' });
+    expect(hub.relayStatus('u_1')).toEqual({ online: false });
+    await new Promise((r) => setTimeout(r, 400)); // past the drop grace
+    await hub.settleHistory();
+    expect(await leftOf(store)).toEqual([]);
+    expect(statuses.at(-1)?.status).toBe('refused');
+  });
+
+  it('a relay that closes after the purge (the sign-in re-check, a restart) writes nothing for the closed account', async () => {
+    const { store, hub, close } = await relayFixture(false);
+    expect((await close()).state).toBe('closed');
+    expect(await leftOf(store)).toEqual([]);
+    // The relay is still connected (nothing told the hub): it goes now, as the 30 s sign-in re-check or a deploy would close it.
+    hub.disconnect('u_1', 'Your sign-in ended.');
+    await new Promise((r) => setTimeout(r, 400)); // past the drop grace
+    await hub.settleHistory();
+    await hub.close(); // a restart records a close for every relay too
+    expect(await leftOf(store)).toEqual([]);
+  });
 });
