@@ -532,15 +532,20 @@ export class TaskTodos {
     let removed: TodoRow | undefined;
     let gone = false;
     await this.store.changeTodo(taskId, id, (current) => {
-      // Deleted already (a second delete, a retry): done, and said so rather than refused.
-      if (!current || current.deletedAt) { gone = true; return null; }
+      // An id that never was (a typo) is refused; one deleted already (a second
+      // delete, a retry) is done, and said so (wiki features/task-status § One click).
+      if (!current) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
+      if (current.deletedAt) { gone = true; return null; }
       if (current.createdBy !== caller.actor)
         throw new CapabilityError(`only whoever added "${current.title}" may delete it; tick it off instead`);
       removed = current;
-      // The agent's own, or a person's the agent never heard of: nothing to tell.
+      // The agent's own, or a person's the agent never heard of: nothing to tell,
+      // and the row stays only as a quiet tombstone until the agent's next turn
+      // begins (takeTodoNotices), so a repeat of this delete is known for one.
       const notice = caller.actor === OWN_AGENT ? undefined : mergedNotice(current.notice, 'deleted');
-      if (!notice || notice === 'drop') return undefined;
-      return { ...current, deletedAt: this.now(), updatedAt: this.now(), notice, noticeBy: caller.actor };
+      const { notice: _notice, noticeBy: _noticeBy, ...rest } = current;
+      const told = notice && notice !== 'drop' ? { notice, noticeBy: caller.actor } : { attachments: undefined };
+      return { ...rest, deletedAt: this.now(), updatedAt: this.now(), ...told };
     });
     if (removed) await this.audit(caller, projectId, 'todo.deleted', taskId, removed);
     return gone ? { alreadyGone: true } : {};

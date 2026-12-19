@@ -1628,8 +1628,9 @@ export class Store {
         parentId TEXT, color TEXT, kind TEXT, description TEXT, createdAt INTEGER NOT NULL
       );
       -- A task's to-do list (wiki features/task-status): rows keyed by an id the
-      -- agent or the console picks. A deleted row stays (deletedAt) until the
-      -- agent was told of it (notice, by noticeBy); the agent's own changes need no notice.
+      -- agent or the console picks. A deleted row stays (deletedAt) until the agent's
+      -- next turn begins: told of it then (notice, by noticeBy) unless it is the agent's own,
+      -- and a repeat of the delete meanwhile is known for one (§ One click).
       -- \`text\` holds the item's title; \`body\` its markdown; \`position\` its place in its group.
       -- It is the task's Status card now (wiki features/task-status): \`section\` (you | answers |
       -- info | work; \`owner\` kept for older readers), the work's \`status\`, an Info
@@ -8365,13 +8366,12 @@ export class Store {
   }
 
   /** What people changed that the agent has not been told, cleared as it is
-   *  read: rows with a notice (deleted ones are then gone for good). */
+   *  read: rows with a notice. Deleted rows, told or quiet, are then gone for good. */
   async takeTodoNotices(taskId: string): Promise<TodoRow[]> {
     return this.db.transaction(async () => {
       (await this.db.lock(`task-todos:${taskId}`));
       const rows = (await this.todoRows(taskId, { deleted: true })).filter((row) => row.notice);
-      if (!rows.length) return rows;
-      (await this.db.prepare('UPDATE task_todos SET notice=NULL, noticeBy=NULL WHERE taskId=? AND notice IS NOT NULL').run(taskId));
+      if (rows.length) (await this.db.prepare('UPDATE task_todos SET notice=NULL, noticeBy=NULL WHERE taskId=? AND notice IS NOT NULL').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND deletedAt IS NOT NULL').run(taskId));
       return rows;
     });
