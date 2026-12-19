@@ -1,0 +1,332 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applyShortcut, cellAt, defaultSettings, isTighter, nearestStricterPreset, nextPreset, normalizeSettings, presetPreview, PRESETS, PRESETS_ORDER, ROWS,
+  strictestTable, tableOf, taskAutonomyTighter, type AutonomySettings, type Row,
+} from '../src/domain/autonomy.js';
+import { judge, type Action, type JudgeInput } from '../src/platform/autonomy/decide.js';
+import { AutonomyTables } from '../src/platform/autonomy/tables.js';
+import { createAutonomy } from '../src/platform/autonomy/index.js';
+import { AUTONOMY_MIGRATION_KEY, legacySettings, migrateAutonomyPhase1, OWNER_BALANCED, type LegacyBrowser } from '../src/platform/autonomy/migration.js';
+import { actionRowOf, PersonBrowser } from '../src/platform/person-browser.js';
+import { actionAsks, siteAccess, siteRule } from '../browser-extension/lib/policy.js';
+import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
+import { getDomain } from 'tldts';
+import { storeBackends } from './helpers/store-backends.js';
+import { Store } from '../src/store/db.js';
+
+/**
+ * Autonomy's model, decide() and the migration (wiki features/autonomy; the
+ * approved design planned/autonomy): pure tables and presets, isTighter, the
+ * effective table (person, task, creating tasks), every preset × row on the
+ * browser surface, the never-widen migration as a property test, and the
+ * store (compare-and-set, history, Undo) on SQLite and PostgreSQL.
+ */
+const ada = { kind: 'user' as const, id: 'ada' };
+const actor = { taskId: 'task_1', personUserId: 'ada', organizationId: 'org_1', projectId: 'proj_1', principal: 'task:task_1' };
+const settingsOf = (preset: AutonomySettings['preset'], extra: Partial<AutonomySettings> = {}) => ({ ...defaultSettings(ada, preset), ...extra });
+const verdict = (settings: AutonomySettings, action: Partial<Action> & { row: Row }, input: Partial<JudgeInput> = {}) =>
+  judge({ actor, owner: 'ada', settings, action: { surface: 'browser', what: 'x', outward: true, ...action }, ...input });
+
+describe('presets and tables', () => {
+  it('order from careful to full, each row no looser than the next preset’s', () => {
+    for (let i = 0; i + 1 < PRESETS_ORDER.length; i++) {
+      const stricterPreset = settingsOf(PRESETS_ORDER[i]!);
+      const looser = settingsOf(PRESETS_ORDER[i + 1]!);
+      expect(isTighter(looser, stricterPreset)).toBe(true);
+      expect(isTighter(stricterPreset, looser)).toBe(false);
+    }
+    expect(PRESETS.balanced).toEqual({ read: 'do', act: 'do', sensitive: 'ask', security: 'ask', money: 'ask', lending: 'ask' });
+  });
+
+  it('isTighter: cells row-wise, exceptions only stricter, the preset never looser, the burst brake off loosens', () => {
+    const base = settingsOf('balanced');
+    expect(isTighter(base, { ...base, cells: { act: 'ask' } })).toBe(true);
+    expect(isTighter(base, { ...base, cells: { sensitive: 'do' } })).toBe(false);
+    const block = { id: 'b', rows: '*' as const, place: { kind: 'site' as const, key: 'casino.example' }, cell: 'block' as const, at: 0, by: '', via: 'api' as const };
+    const open = { ...block, id: 'o', rows: ['sensitive' as Row], place: { kind: 'site' as const, key: 'chase.com' }, cell: 'do' as const };
+    expect(isTighter(base, { ...base, exceptions: [block] })).toBe(true);
+    expect(isTighter({ ...base, exceptions: [block] }, base)).toBe(false);
+    expect(isTighter(base, { ...base, exceptions: [open] })).toBe(false);
+    expect(isTighter(base, { ...base, burstBrake: false })).toBe(false);
+    // A preset switch that keeps every row as strict is tighter.
+    expect(isTighter(base, { ...base, preset: 'careful', cells: { read: 'do' } })).toBe(true);
+  });
+
+  it('the next preset and its one-line preview; Delegated is skipped without an Authorizer', () => {
+    expect(nextPreset('balanced', true)).toBe('delegated');
+    expect(nextPreset('balanced', false)).toBe('full');
+    expect(presetPreview(settingsOf('balanced'), 'delegated')).toBe('Sensitive places, Security, Lending access: your Authorizer decides');
+    expect(nextPreset('full', true)).toBeUndefined();
+  });
+
+  it('Money is never an Authorizer’s, and nonsense is refused', () => {
+    expect(() => normalizeSettings({ preset: 'balanced', cells: { money: 'authorizer' } }, ada)).toThrow(/Money/);
+    expect(() => normalizeSettings({ preset: 'balanced', cells: { act: 'maybe' } }, ada)).toThrow();
+    expect(normalizeSettings({ preset: 'nonsense' }, ada).preset).toBe('balanced');
+  });
+
+  it('nearest preset rounded stricter keeps every row at least as strict', () => {
+    for (const read of ['do', 'ask'] as const) for (const act of ['do', 'ask'] as const) {
+      const table = { ...PRESETS.balanced, read, act };
+      const preset = nearestStricterPreset(table);
+      for (const row of ROWS) expect(['do', 'authorizer', 'ask'].indexOf(strictestTable(PRESETS[preset], table)[row]))
+        .toBeGreaterThanOrEqual(['do', 'authorizer', 'ask'].indexOf(table[row]));
+      expect(PRESETS_ORDER.indexOf(preset)).toBeLessThanOrEqual(PRESETS_ORDER.indexOf('balanced'));
+    }
+  });
+});
+
+describe('decide() on the browser surface', () => {
+  /** What each row's typical browser action is. */
+  const ACTIONS: Record<Row, Partial<Action>> = {
+    read: { kind: 'open', place: { kind: 'site', key: 'news.example' } },
+    act: { kind: 'send', place: { kind: 'site', key: 'shop.example' } },
+    sensitive: { kind: 'open', place: { kind: 'site', key: 'chase.com', category: 'banking' } },
+    security: { kind: 'account', place: { kind: 'site', key: 'shop.example' } },
+    money: { kind: 'purchase', place: { kind: 'site', key: 'shop.example' }, amount: { minor: 1_000, currency: 'usd' } },
+    lending: { kind: 'share' },
+  };
+
+  it('every preset × row: its cell, with the Authorizer when one is chosen (else the person, saying so)', () => {
+    const seen: string[] = [];
+    for (const preset of PRESETS_ORDER) for (const row of ROWS) for (const authorizer of [undefined, 'avatar_1']) {
+      const lending = row === 'lending' ? { sharing: { otherPerson: 'bea', visible: true, always: false } } : {};
+      const v = verdict(settingsOf(preset), { row, ...ACTIONS[row] }, { ...(authorizer ? { authorizer } : {}), budget: { remaining: 5_000, currency: 'usd' }, ...lending });
+      const cell = PRESETS[preset][row];
+      // Do lends to nobody else's task without asking (Decisions 3).
+      const expected = cell === 'do' ? (row === 'lending' ? 'ask person' : 'allow')
+        : cell === 'authorizer' ? (authorizer ? 'ask authorizer' : 'ask person') : 'ask person';
+      const got = v.verdict === 'allow' ? 'allow' : v.verdict === 'ask' ? `ask ${v.decider.kind}` : v.verdict;
+      seen.push(`${preset} ${row} ${authorizer ? 'A' : '-'} ${got}`);
+      expect([preset, row, authorizer, got]).toEqual([preset, row, authorizer, expected]);
+      if (v.verdict === 'ask' && cell === 'authorizer' && !authorizer) expect(v).toMatchObject({ noAuthorizer: true, card: { note: 'No Authorizer here · Choose one' } });
+    }
+    expect(seen).toHaveLength(PRESETS_ORDER.length * ROWS.length * 2);
+  });
+
+  it('invariants first: tavya itself, non-web, a block, Stop, a pause, a stale browser', () => {
+    const full = settingsOf('full');
+    expect(verdict(full, { row: 'read', kind: 'open', place: { kind: 'site', key: 'tavya.io', category: 'tavya' } }).verdict).toBe('block');
+    expect(verdict(full, { row: 'read', kind: 'open', place: { kind: 'site', key: 'file:///etc', category: 'not-web' } }).verdict).toBe('block');
+    expect(verdict(full, { row: 'read', kind: 'open', place: { kind: 'site', key: 'news.example' } }, { stopped: true }).verdict).toBe('block');
+    const blocked = { ...full, exceptions: [{ id: 'b', rows: '*' as const, place: { kind: 'site' as const, key: 'news.example' }, cell: 'block' as const, at: 0, by: 'user:ada', via: 'profile' as const }] };
+    expect(verdict(blocked, { row: 'act', kind: 'send', place: { kind: 'site', key: 'm.news.example' } })).toMatchObject({ verdict: 'block', changedBy: 'user:ada' });
+    expect(verdict(full, { row: 'read', kind: 'open', place: { kind: 'site', key: 'news.example' } }, { paused: true })).toMatchObject({ verdict: 'ask', cause: 'paused', decider: { kind: 'person' } });
+    expect(verdict(full, { row: 'read', kind: 'open', place: { kind: 'site', key: 'news.example' }, stale: true })).toMatchObject({ verdict: 'ask', cause: 'stale' });
+  });
+
+  it('Money’s Do only within the task’s budget; an exception may not take it beyond', () => {
+    const full = settingsOf('full');
+    const buy = (minor: number) => verdict(full, { row: 'money', kind: 'purchase', place: { kind: 'site', key: 'shop.example' }, amount: { minor, currency: 'usd' } },
+      { budget: { remaining: 2_000, currency: 'usd' } });
+    expect(buy(1_500).verdict).toBe('allow');
+    expect(buy(2_500)).toMatchObject({ verdict: 'ask', cause: 'budget', card: { note: 'Beyond this task’s budget' } });
+    expect(verdict(full, { row: 'money', kind: 'purchase', place: { kind: 'site', key: 'shop.example' } }, { budget: { remaining: 2_000, currency: 'usd' } }))
+      .toMatchObject({ verdict: 'ask', cause: 'budget' });
+  });
+
+  it('a task stricter than its person; a child never looser than its parent', async () => {
+    const store = await Store.create(':memory:');
+    try {
+      const autonomy = createAutonomy(store);
+      await autonomy.deps.tables.change(ada, (t) => ({ ...t, preset: 'full', cells: {} }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+      const project = await store.createProject('P');
+      await store.setOrganizationMembership(project.organizationId ?? 'org_personal', 'ada', 'member');
+      const parent = await store.createTask({ projectId: project.id, title: 'Parent', workflow: 'just-do', workflowVersion: '1',
+        createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', autonomy: 'careful' } });
+      const child = await store.createTask({ projectId: project.id, title: 'Child', workflow: 'just-do', workflowVersion: '1',
+        createdBy: { kind: 'task-agent', taskId: parent.id, userId: 'ada' } as never, params: { prompt: '', autonomy: 'full' } });
+      const plain = await store.createTask({ projectId: project.id, title: 'Plain', workflow: 'just-do', workflowVersion: '1',
+        createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '' } });
+      const send = { surface: 'browser' as const, row: 'act' as const, kind: 'send' as const, place: { kind: 'site' as const, key: 'shop.example' }, what: 'Send', outward: true };
+      const as = (taskId: string) => ({ ...actor, taskId, principal: `task:${taskId}` });
+      // The person's Full: a plain task acts.
+      expect((await autonomy.decide(as(plain.id), send)).verdict).toBe('allow');
+      // The task's Careful: stricter than its person.
+      expect(await autonomy.effectiveTable('ada', parent.id)).toEqual(PRESETS.careful);
+      expect(await autonomy.decide(as(parent.id), send)).toMatchObject({ verdict: 'ask', decider: { kind: 'person', userId: 'ada' } });
+      // Its child asks for Full: it is never looser than its parent.
+      expect(await autonomy.effectiveTable('ada', child.id)).toEqual(PRESETS.careful);
+      expect((await autonomy.decide(as(child.id), send)).verdict).toBe('ask');
+      // No shortcut is offered where the task's field is what asks (loosening the person's table would change nothing).
+      const asked = await autonomy.decide(as(parent.id), send);
+      expect(asked.verdict === 'ask' && asked.shortcuts).toEqual([]);
+      expect(taskAutonomyTighter('careful', 'full')).toBe(false);
+      expect(taskAutonomyTighter('same', 'full')).toBe(true);
+    } finally { await store.close(); }
+  });
+
+  it('one card per intent: a checkout’s approved card covers its Pay', () => {
+    const balanced = settingsOf('balanced');
+    const pay = { row: 'money' as const, kind: 'purchase' as const, place: { kind: 'site' as const, key: 'shop.example' }, intent: { key: 'checkout:shop.example', commits: true } };
+    expect(verdict(balanced, pay).verdict).toBe('ask');
+    expect(verdict(balanced, pay, { intent: { spend: 'sp_1' } })).toEqual({ verdict: 'allow', row: 'money', via: 'intent', spend: 'sp_1' });
+    // An intent never opens what an invariant shuts.
+    expect(verdict(balanced, pay, { intent: {}, stopped: true }).verdict).toBe('block');
+  });
+
+  it('shortcuts: here, one step looser, the next preset; none from another person’s limits', () => {
+    const balanced = settingsOf('balanced', { cells: { act: 'ask' } });
+    const send = { row: 'act' as const, kind: 'send' as const, place: { kind: 'site' as const, key: 'shop.example' } };
+    const v = verdict(balanced, send);
+    expect(v.verdict === 'ask' && v.shortcuts.map((s) => [s.kind, s.label])).toEqual([
+      ['here', 'Always allow this on shop.example'], ['kind', 'Act: always allow'], ['preset', 'Switch to Full']]);
+    const at = 1;
+    const here = applyShortcut(balanced, { row: 'act', kind: 'send', place: send.place }, 'here', { authorizerChosen: false, by: 'user:ada', at });
+    expect(cellAt(here, 'act', send.place, 'send')).toBe('do');
+    expect(cellAt(here, 'act', send.place, 'delete')).toBe('ask');
+    expect(tableOf(applyShortcut(balanced, { row: 'act' }, 'kind', { authorizerChosen: true, by: 'user:ada', at })).act).toBe('authorizer');
+    expect(applyShortcut(balanced, { row: 'act' }, 'preset', { authorizerChosen: true, by: 'user:ada', at })).toMatchObject({ preset: 'delegated', cells: {} });
+    expect(() => applyShortcut(settingsOf('full'), { row: 'act' }, 'kind', { authorizerChosen: true, by: 'user:ada', at })).toThrow(/already/);
+    // Money's “one step looser” skips the Authorizer.
+    expect(tableOf(applyShortcut(balanced, { row: 'money' }, 'kind', { authorizerChosen: true, by: 'user:ada', at })).money).toBe('do');
+    const lent = verdict(balanced, { row: 'lending', kind: 'share' }, { sharing: { otherPerson: 'bea', visible: true, always: false } });
+    expect(lent.verdict === 'ask' && lent.shortcuts).toEqual([]);
+  });
+});
+
+/**
+ * Never widen (planned/autonomy § Migration; the CEO's review): for random old
+ * browser settings, every action decide() allows on the migrated table was
+ * allowed before — opening a site, each kind of action on it, downloads and
+ * uploads — with no exemption. The owner's Balanced is the one ruling that
+ * widens (Read and Act: Do): for them those two old switches count as allow.
+ */
+describe('the migration never widens (property test)', () => {
+  const siteOf = (host: string) => getDomain(host, { allowPrivateDomains: true }) ?? host;
+  const HOSTS = ['shop.example', 'www.shop.example', 'news.example', 'chase.com', 'online.chase.com', 'accounts.google.com', 'google.com',
+    'mail.google.com', 'paypal.com', 'irs.gov', 'example.org', 'localhost:8080'];
+  const KEYS = ['shop.example', 'news.example', 'chase.com', 'online.chase.com', 'accounts.google.com', 'google.com', 'mail.google.com', 'paypal.com', 'irs.gov', 'localhost:8080'];
+  const KINDS = ['send', 'post', 'delete', 'account', 'purchase', 'upload'] as const;
+  let seed = 1_2_18;
+  const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31; return seed / 2 ** 31; };
+  const pick = <T,>(list: readonly T[]) => list[Math.floor(random() * list.length)]!;
+  const browser = new PersonBrowser({ store: {} as never, hub: { onChange: () => {} } as never, elicitations: () => undefined, consoleHosts: () => ['tavya.io'],
+    autonomy: { deps: { tables: { onChange: () => () => {} } } } as never });
+
+  function oldSettings(): LegacyBrowser {
+    const out: LegacyBrowser = { sites: {} };
+    if (random() < 0.8) out.otherSites = pick(['ask', 'allow'] as const);
+    if (random() < 0.8) out.ordinaryActions = pick(['ask', 'allow'] as const);
+    if (random() < 0.3) out.answeredBy = pick(['me', 'authorizer', 'authorizer-except-sensitive']);
+    const n = Math.floor(random() * 5);
+    for (let i = 0; i < n; i++) {
+      const access = pick(['allowed', 'allowed', 'blocked'] as const);
+      out.sites![pick(KEYS)] = { access, ...(random() < 0.3 ? { approvals: 'avatar' } : {}), ...(random() < 0.4 ? { downloads: true } : {}), ...(random() < 0.4 ? { uploads: true } : {}) };
+    }
+    return out;
+  }
+
+  it('2 000 random settings × every site × open, each action kind, download: allowed after ⇒ allowed before', () => {
+    let checked = 0, allowedAfter = 0;
+    for (let n = 0; n < 2_000; n++) {
+      const owner = n % 10 === 0;
+      const raw = oldSettings();
+      const settings = legacySettings('ada', raw, { owner, at: 0 }).settings;
+      // The old rules, as the extension and server applied them; the owner's ruling counts as their old choice.
+      const policy = { ...raw, ...(owner ? { otherSites: 'allow' as const, ordinaryActions: 'allow' as const } : {}) } as never;
+      for (const host of HOSTS) {
+        const url = `https://${host.replace(/:\d+$/, '')}${host.includes(':') ? `:${host.split(':')[1]}` : ''}/`;
+        const before = siteAccess(sites, policy, url, { consoleHosts: ['tavya.io'], siteOf });
+        const where = browser.sitePlace(url);
+        const open = judge({ actor, owner: 'ada', settings, action: { surface: 'browser', row: where.row, kind: 'open', place: where.place!, what: '', outward: false } });
+        checked++;
+        if (open.verdict === 'allow') { allowedAfter++; expect([raw, host, 'open', before.access]).toEqual([raw, host, 'open', 'allowed']); }
+        // What an agent may do there, once the page is open (either way: the action's own rule decides it).
+        const site = before.site;
+        for (const kind of KINDS) {
+          const row = actionRowOf(site, { kind });
+          const place = { kind: 'site' as const, key: site, ...(where.category ? { category: where.category } : {}) };
+          const after = judge({ actor, owner: 'ada', settings, action: { surface: 'browser', row, kind, place, what: '', outward: true,
+            ...(kind === 'purchase' ? { amount: { minor: 100, currency: 'usd' } } : {}) }, budget: { remaining: 1_000_000, currency: 'usd' } });
+          checked++;
+          if (after.verdict === 'allow') { allowedAfter++; expect([raw, host, kind, actionAsks(sites, policy, { kind }, site, siteOf)]).toEqual([raw, host, kind, false]); }
+        }
+        // Downloads: cancelled unless allowed for the site (no exemption).
+        const download = judge({ actor, owner: 'ada', settings, action: { surface: 'browser', row: where.row === 'sensitive' ? 'sensitive' : 'act', kind: 'download',
+          place: { kind: 'site', key: site, ...(where.category ? { category: where.category } : {}) }, what: '', outward: false } });
+        checked++;
+        if (download.verdict === 'allow') { allowedAfter++; expect([raw, host, 'download', siteRule(policy, site).downloads]).toEqual([raw, host, 'download', true]); }
+      }
+    }
+    // It is a real test: many actions are allowed after, and each was checked against before.
+    expect(allowedAfter).toBeGreaterThan(5_000);
+    expect(checked).toBeGreaterThan(150_000);
+  });
+
+  it('answered by an Authorizer → Ask me (counted); per-site rules → exceptions; the owner → Balanced', () => {
+    const mapped = legacySettings('bea', { otherSites: 'allow', ordinaryActions: 'ask', answeredBy: 'authorizer', sites: { 'shop.example': { access: 'allowed', downloads: true } } });
+    expect(mapped.answeredByAuthorizer).toBe(true);
+    expect(tableOf(mapped.settings)).toEqual({ ...PRESETS.balanced, act: 'ask' });
+    expect(mapped.settings.exceptions.map((e) => [e.place.key, e.rows, e.cell, e.kinds])).toEqual([
+      ['shop.example', ['read'], 'do', ['open']], ['shop.example', ['act'], 'do', ['download']]]);
+    const owner = legacySettings(OWNER_BALANCED[0]!, { otherSites: 'ask', ordinaryActions: 'ask' }, { owner: true });
+    expect(owner.settings).toMatchObject({ preset: 'balanced', cells: {} });
+  });
+});
+
+describe.each(storeBackends)('the store ($name)', ({ open }) => {
+  it('compare-and-set on the version, the history and Undo', async () => {
+    const store = await open();
+    try {
+      const tables = new AutonomyTables(store);
+      expect((await tables.get(ada)).version).toBe(0);
+      const first = await tables.change(ada, (t) => ({ ...t, preset: 'careful' }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+      expect(first.after).toMatchObject({ preset: 'careful', version: 1, updatedBy: 'user:ada' });
+      // A stale version is refused (two tabs, or Undo after another change).
+      await expect(tables.change(ada, (t) => ({ ...t, preset: 'full' }), { by: 'user:ada', via: 'profile', mayLoosen: true, expectVersion: 0 })).rejects.toThrow(/changed since/);
+      // Loosening without the person's session: refused; tightening: logged with the task.
+      await expect(tables.change(ada, (t) => ({ ...t, preset: 'full' }), { by: 'task-agent:t1:do', via: 'api', mayLoosen: false })).rejects.toThrow(/Only you can/);
+      await tables.change(ada, (t) => ({ ...t, cells: { read: 'ask' } }), { by: 'task-agent:t1:do', via: 'api', mayLoosen: false });
+      // Concurrent writers: compare-and-set retries; both land, versions consecutive.
+      const other = new AutonomyTables(store);
+      await Promise.all([
+        tables.change(ada, (t) => ({ ...t, exceptions: [...t.exceptions, { id: 'x1', rows: '*', place: { kind: 'site', key: 'a.example' }, cell: 'block', at: 1, by: '', via: 'api' }] }), { by: 'user:ada', via: 'profile', mayLoosen: true }),
+        other.change(ada, (t) => ({ ...t, exceptions: [...t.exceptions, { id: 'x2', rows: '*', place: { kind: 'site', key: 'b.example' }, cell: 'block', at: 1, by: '', via: 'api' }] }), { by: 'user:ada', via: 'profile', mayLoosen: true }),
+      ]);
+      tables.forget();
+      const now = await tables.get(ada);
+      expect(now.version).toBe(4);
+      expect(now.exceptions.map((e) => e.id).sort()).toEqual(['x1', 'x2']);
+      const history = await tables.history(ada);
+      expect(history.map((h) => [h.version, h.by])).toEqual([[4, 'user:ada'], [3, 'user:ada'], [2, 'task-agent:t1:do'], [1, 'user:ada']]);
+      // Undo the latest: back to version 3's table, as version 5.
+      const undone = await tables.undo(ada, 4, { by: 'user:ada', mayLoosen: true });
+      expect(undone.after.version).toBe(5);
+      expect(undone.after.exceptions).toHaveLength(1);
+      // Undo of an older change once another followed: refused.
+      await expect(tables.undo(ada, 2, { by: 'user:ada', mayLoosen: true })).rejects.toThrow(/changed since/);
+      // The first change: back to no table at all (the default).
+      expect((await store.autonomyChanges('user', 'ada', { version: 1 }))[0]).toMatchObject({ version: 1, by: 'user:ada', via: 'profile' });
+    } finally { await store.close(); }
+  });
+
+  it('the migration: counts per organization and preset in its marker; the owner gets Balanced; a table written meanwhile is kept; once', async () => {
+    const store = await open();
+    try {
+      const org = await store.createOrganization({ name: 'Acme' } as never).catch(() => undefined);
+      const autonomy = createAutonomy(store);
+      const owner = OWNER_BALANCED[0]!;
+      await store.kvSet('person-browser:settings:bea', JSON.stringify({ otherSites: 'ask', ordinaryActions: 'ask', answeredBy: 'authorizer', sites: {
+        'shop.example': { access: 'allowed' }, 'casino.example': { access: 'blocked' } } }));
+      await store.kvSet('person-browser:settings:cy', JSON.stringify({ otherSites: 'allow', ordinaryActions: 'allow' }));
+      await store.kvSet(`person-browser:settings:${owner}`, JSON.stringify({ otherSites: 'ask', ordinaryActions: 'ask' }));
+      await store.kvSet('person-browser:settings:dee', JSON.stringify({ otherSites: 'ask' }));
+      // Dee changed hers already (a table exists): kept.
+      await autonomy.deps.tables.change({ kind: 'user', id: 'dee' }, (t) => ({ ...t, preset: 'full' }), { by: 'user:dee', via: 'profile', mayLoosen: true });
+      if (org) await store.setOrganizationMembership(org.id, 'bea', 'member');
+      const report = await migrateAutonomyPhase1(store, autonomy.deps.tables);
+      expect(report).toMatchObject({ people: 3, kept: 1, answeredByAuthorizer: 1, byPreset: { careful: 1, balanced: 2 } });
+      if (org) expect(report!.byOrganization[org.id]).toMatchObject({ people: 1, byPreset: { careful: 1 }, answeredByAuthorizer: 1 });
+      expect(JSON.parse((await store.kvGet(AUTONOMY_MIGRATION_KEY))!)).toMatchObject({ people: 3, byPreset: { careful: 1, balanced: 2 } });
+      autonomy.deps.tables.forget();
+      expect(await autonomy.deps.tables.get({ kind: 'user', id: owner })).toMatchObject({ preset: 'balanced', cells: {} });
+      expect(await autonomy.deps.tables.get({ kind: 'user', id: 'dee' })).toMatchObject({ preset: 'full' });
+      const bea = await autonomy.deps.tables.get({ kind: 'user', id: 'bea' });
+      expect(tableOf(bea)).toEqual({ ...PRESETS.careful, read: 'ask' });
+      expect(bea.exceptions.map((e) => [e.place.key, e.cell])).toEqual([['shop.example', 'do'], ['casino.example', 'block']]);
+      expect((await autonomy.deps.tables.history({ kind: 'user', id: 'bea' }))[0]).toMatchObject({ by: 'migration', via: 'migration' });
+      expect(await migrateAutonomyPhase1(store, autonomy.deps.tables)).toBeUndefined();
+    } finally { await store.close(); }
+  });
+});

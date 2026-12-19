@@ -72,7 +72,9 @@ const ACK_WAIT_MS = 3_000;
 /** A task stays attached to a browser this long after its last command (its pages keep it attached anyway). */
 const ATTACHED_MS = 30 * 60_000;
 /** Commands that may act (the rest only read): while a browser's policy is unconfirmed, they ask. */
-const ACTING = new Set(['new_page', 'navigate_page', 'click', 'fill', 'type_text', 'upload_file']);
+/** What a browser may still do while it holds a stale policy: listing its pages reads nothing of them. Everything else asks (CEO condition (a)). */
+const STALE_SAFE = new Set(['list_pages']);
+const judgedStale = (name: string) => !STALE_SAFE.has(name);
 
 /**
  * Who answered agents' requests in a person's browser before Autonomy (wiki
@@ -477,7 +479,7 @@ export class PersonBrowser {
       for (let round = 0; round < 4; round++) {
         // The browser holds this task's policy before it acts: a stricter one it has not confirmed makes this ask (a stale policy is never looser).
         await this.syncPolicy(connection);
-        if (!approved && ACTING.has(command.name) && !(await this.deps.hub.policyHeld(connection, this.deps.ackWaitMs ?? ACK_WAIT_MS)))
+        if (!approved && judgedStale(command.name) && !(await this.deps.hub.policyHeld(connection, this.deps.ackWaitMs ?? ACK_WAIT_MS)))
           await this.askStale(context, command.name);
         const result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
           name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
@@ -556,7 +558,7 @@ export class PersonBrowser {
     const { task, organizationId, person, owner } = context;
     const actor = this.actor({ taskId: task.id, organizationId, projectId: task.projectId, ...(person ? { person } : {}) }, owner);
     const sharing = await this.sharingFor(owner, person, (await this.stored(owner)).sharing);
-    const stale = !!context.connection && context.connection.policy.acked < context.connection.policy.version && ACTING.has(context.input.action);
+    const stale = !!context.connection && context.connection.policy.acked < context.connection.policy.version && judgedStale(context.input.action);
     const full: Action = { surface: 'browser', owner: { kind: 'user', userId: owner }, ...action, ...(stale ? { stale: true } : {}) };
     const verdict = await this.deps.autonomy.decide(actor, full, { ...sharing, ...extra });
     // decide()'s intent step: only an ask looks for an intent already approved.

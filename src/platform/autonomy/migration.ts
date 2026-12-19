@@ -87,11 +87,17 @@ export function legacySettings(userId: string, raw: LegacyBrowser | undefined,
       const rows = (['act', 'sensitive', 'security'] as Row[]).filter((row) => base[row] === 'ask');
       if (rows.length) add(key, rows, 'authorizer', ['send', 'post', 'delete', 'upload', 'account']);
     }
-    if (rule.downloads === true) add(key, acts, 'do', ['download']);
-    if (rule.uploads === true) add(key, acts, 'do', ['upload']);
+    // The longest rule decided a host alone: what a shorter rule covering it allowed, this one did not (an ask here).
+    const shorter = Object.entries(value.sites ?? {}).filter(([other, o]) => other !== key && o?.access === 'allowed' && !other.includes(':')
+      && !key.includes(':') && host.endsWith(`.${other}`)).map(([, o]) => o);
+    for (const [flag, kind] of [['downloads', 'download'], ['uploads', 'upload']] as const) {
+      if (rule[flag] === true) add(key, acts, 'do', [kind]);
+      else if (shorter.some((o) => o?.[flag] === true)) add(key, ['act', 'sensitive'], 'ask', [kind]);
+    }
   }
-  // Downloads were cancelled unless allowed for the site: where Act is now Do, they still ask (never wider).
-  if (!owner && !table && base.act === 'do') add('*', ['act', 'sensitive'], 'ask', ['download']);
+  // Downloads were cancelled unless allowed for the site: where Act is now Do, they still ask (never wider; the owner's
+  // Balanced included: the ruling chose the preset, not downloads everywhere).
+  if (!table && base.act === 'do') add('*', ['act', 'sensitive'], 'ask', ['download']);
   const settings = normalizeSettings({ ...defaultSettings(scope, preset), cells, exceptions, burstBrake: true, version: 0, updatedAt: at, updatedBy: 'migration' }, scope);
   return { settings, answeredByAuthorizer, exceptions: exceptions.length };
 }

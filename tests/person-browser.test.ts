@@ -6,7 +6,8 @@ import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
-import { PersonBrowser, access, normalizeSite, organizationSettingKey, siteOkKey, totalsFit } from '../src/platform/person-browser.js';
+import { PersonBrowser, access, breachKey, normalizeSite, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, totalsFit } from '../src/platform/person-browser.js';
+import { PRESETS, PRESETS_ORDER, ROWS as AUTONOMY_ROWS } from '../src/domain/autonomy.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { ORDINARY_ACTIONS_MIGRATION_KEY, OTHER_SITES_MIGRATION_KEY, pinOrdinaryActionsForExistingPeople, pinOtherSitesForExistingPeople } from '../src/platform/person-browser-migration.js';
@@ -1031,5 +1032,148 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
     await service.setOrdinaryActions('ada', 'allow');
     expect(await pinOrdinaryActionsForExistingPeople(store, { allowFor: ['owner'] })).toBeUndefined();
     expect((await service.settings('ada')).ordinaryActions).toBe('allow');
+  });
+});
+
+
+/**
+ * Old extensions never bypass a stricter table (planned/autonomy § Decisions;
+ * the CEO's conditions of 2026-12-18): the broadcast policy is the strictest
+ * of every task attached to the browser, anything it cannot express asks the
+ * server; (a) a stale policy is never looser — until the browser acknowledges
+ * the newer one, every action from it asks; (b) re-judging after the fact is an
+ * audit: an action decide() would have refused is a breach that pauses that
+ * task in the browser, with one card to resume.
+ */
+describe.each(storeBackends)('old extensions never bypass a stricter table ($name)', ({ open }) => {
+  const table = (f: { autonomy: any }, preset: string, cells: Record<string, string> = {}) =>
+    f.autonomy.deps.tables.change({ kind: 'user', id: 'ada' }, (t: any) => ({ ...t, preset, cells }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+  const taskWith = (f: { store: Store; project: { id: string } }, autonomy: string) => f.store.createTask({ projectId: f.project.id, title: 'Careful one',
+    workflow: 'just-do', workflowVersion: '1', params: { prompt: '', autonomy }, createdBy: { kind: 'user' as const, userId: 'ada' } });
+
+  it('the broadcast policy is the strictest of the attached tasks; what it cannot say asks the server', async () => {
+    const f = await fixture({ open, fresh: true });
+    await table(f, 'full');
+    const loose = await f.task('ada');
+    expect(await f.run(loose.id, 'new_page', { url: 'https://shop.example.com/' })).toMatchObject({ status: 'done' });
+    expect(f.broadcasts.at(-1)!.message.policy).toMatchObject({ otherSites: 'allow', ordinaryActions: 'ask', downloads: 'allow', decide: 1 });
+    // A Careful task attaches: downloads go (Act asks for it), and the policy says so before its first command runs.
+    const careful = await taskWith(f, 'careful');
+    expect(await f.run(careful.id, 'list_pages')).toMatchObject({ status: 'done' });
+    const policy = f.broadcasts.at(-1)!.message.policy;
+    expect(policy).toMatchObject({ ordinaryActions: 'ask' });
+    expect(policy.downloads).toBeUndefined();
+    // Every flagged action still round-trips: the extension asks, the server's decide() answers for that task.
+    f.respondWith((command) => command.approved ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Send' } }
+      : { ok: false, error: 'asks', code: 'needs_approval', kind: 'send', label: 'Send', site: 'example.com', rules: RULES });
+    expect(await f.run(loose.id, 'click', { uid: '1' })).toMatchObject({ status: 'done' });
+    expect(await f.run(careful.id, 'click', { uid: '1' })).toMatchObject({ status: 'waiting' });
+    expect((await f.card(careful.id)).request.message).toBe('Click **“Send”** on **example.com** in your browser? It sends a message.');
+  });
+
+  it('(a) a stricter task attaches to a browser holding a looser policy and acts at once: it asks', async () => {
+    const f = await fixture({ open, fresh: true });
+    await table(f, 'full');
+    const loose = await f.task('ada');
+    expect(await f.run(loose.id, 'new_page', { url: 'https://shop.example.com/' })).toMatchObject({ status: 'done' });
+    const held = f.browser.policy.version;
+    expect(f.browser.policy.acked).toBe(held);
+    // The browser stops acknowledging (a slow or lost message): it still holds the looser policy.
+    f.control.acks = false;
+    const careful = await taskWith(f, 'careful');
+    const sentBefore = f.sent.length;
+    const acting = await f.run(careful.id, 'click', { uid: '9' });
+    expect(acting).toMatchObject({ status: 'waiting' });
+    expect(f.browser.policy.version).toBeGreaterThan(held);
+    const stale = await f.card(careful.id);
+    expect(stale.request.message).toMatch(/hasn’t confirmed your latest settings yet/);
+    expect(stale.autonomy).toMatchObject({ row: 'act' });
+    // Nothing reached the browser for it.
+    expect(f.sent.slice(sentBefore)).toEqual([]);
+    // Once acknowledged and allowed, it runs.
+    f.browser.policy.acked = f.browser.policy.version;
+    f.control.acks = true;
+    await f.elicitations.answer(careful.id, stale.id, 'ada', 'accept');
+    expect(await f.run(careful.id, 'take_snapshot')).toMatchObject({ status: 'done' });
+  });
+
+  it('(a) the table tightens while a task works: the new policy is pushed, and until it is acknowledged that task asks', async () => {
+    const f = await fixture({ open, fresh: true });
+    await table(f, 'full');
+    const own = await f.task('ada');
+    expect(await f.run(own.id, 'new_page', { url: 'https://news.example/' })).toMatchObject({ status: 'done' });
+    f.control.acks = false;
+    const before = f.broadcasts.length;
+    // The person (or an agent for them) tightens: Act asks now.
+    await table(f, 'full', { act: 'ask' });
+    await vi.waitFor(() => expect(f.broadcasts.length).toBeGreaterThan(before));
+    expect(f.broadcasts.at(-1)!.message.policy.downloads).toBeUndefined();
+    // Anything but listing its pages asks first: reading a page, too (its site may be one the new table no longer opens).
+    const sent = f.sent.length;
+    expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'done' });
+    expect(await f.run(own.id, 'take_snapshot')).toMatchObject({ status: 'waiting' });
+    expect((await f.card(own.id)).request.message).toMatch(/hasn’t confirmed your latest settings yet/);
+    expect(f.sent.length).toBe(sent + 1);
+  });
+
+  it('(b) an old extension that acted where decide() would have asked: a breach, counted; the task is paused there; one card resumes it', async () => {
+    const f = await fixture({ open, fresh: true });
+    await table(f, 'balanced', { act: 'ask' });
+    f.browser.decides = false;
+    const own = await f.task('ada');
+    const other = await f.task('ada');
+    // It clicked “Send” without asking (its own, older rules missed it).
+    f.respondWith((command) => command.name === 'click' ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Send' } }
+      : { ok: true, data: { page_id: 1, url: 'https://example.com/', site: 'example.com' } });
+    const breached = await f.run(own.id, 'click', { uid: '4' });
+    expect(breached).toMatchObject({ status: 'done', note: expect.stringMatching(/did this without asking first.*paused in their browser/) });
+    expect(await f.store.kvGet(pausedKey('ada', own.id))).toBeTruthy();
+    expect(await f.service.breaches(f.org)).toBe(1);
+    expect(await f.service.breaches()).toBeGreaterThanOrEqual(1);
+    expect(Number(await f.store.kvGet(personBreachKey('ada')))).toBe(1);
+    expect(Number(await f.store.kvGet(breachKey(f.org)))).toBe(1);
+    expect((await f.store.auditRecentByActionPrefix('autonomy.policy-breach')).map((row: any) => [row.detail.taskId, row.detail.kind, row.detail.label]))
+      .toEqual([[own.id, 'send', 'Send']]);
+    expect((await f.service.log('ada'))[0]).toMatchObject({ outcome: 'breach', target: 'Send' });
+    // Paused: its next command asks the person to resume — once — and nothing runs meanwhile.
+    const sent = f.sent.length;
+    expect(await f.run(own.id, 'take_snapshot')).toMatchObject({ status: 'waiting' });
+    expect(await f.run(own.id, 'take_snapshot')).toMatchObject({ status: 'waiting' });
+    const resume = (await f.elicitations.records(own.id)).filter((r) => r.status === 'open');
+    expect(resume.map((r) => r.request.message)).toEqual([expect.stringMatching(/^Let task #\S+ go on in your browser\? It was paused: it sends a message \(“Send” on example\.com\) without asking first\./)]);
+    expect(f.sent.length).toBe(sent);
+    // Another task of hers is not paused.
+    expect(await f.run(other.id, 'take_snapshot')).toMatchObject({ status: 'done' });
+    // Resumed: it goes on.
+    await f.elicitations.answer(own.id, resume[0]!.id, 'ada', 'accept');
+    expect(await f.store.kvGet(pausedKey('ada', own.id))).toBeUndefined();
+    expect(await f.run(own.id, 'take_snapshot')).toMatchObject({ status: 'done' });
+  });
+
+  it('every preset × row the browser decides: sites, sensitive sites, actions, security, money, lending', async () => {
+    const f = await fixture({ open, fresh: true, authorizer: true });
+    const outcomes: string[] = [];
+    const routed = (r: any) => r.policy === 'avatar' ? 'authorizer' : 'person';
+    for (const preset of PRESETS_ORDER) {
+      await table(f, preset);
+      for (const row of AUTONOMY_ROWS) {
+        const own = await f.task(row === 'lending' ? 'jane' : 'ada');
+        const kind = row === 'act' ? 'send' : row === 'security' ? 'account' : row === 'money' ? 'purchase' : undefined;
+        f.respondWith((command) => command.approved || !kind ? { ok: true, data: { page_id: 1, url: 'https://shop.example.com/', site: 'example.com', clicked: 'Go' } }
+          : { ok: false, error: 'asks', code: 'needs_approval', kind, label: kind === 'purchase' ? 'Place order' : kind === 'account' ? 'Change password' : 'Send', site: 'example.com', rules: RULES });
+        const result = row === 'read' ? await f.run(own.id, 'new_page', { url: 'https://news.example/' })
+          : row === 'sensitive' ? await f.run(own.id, 'new_page', { url: 'https://www.chase.com/' })
+            : row === 'lending' ? await f.run(own.id, 'list_pages', { person: 'ada' })
+              : await f.run(own.id, 'click', { uid: '1' });
+        const open = (await f.elicitations.records(own.id)).filter((r) => r.status === 'open');
+        const got = result.status === 'done' ? 'allow' : open.length ? `ask ${routed(open[0])}` : result.status;
+        const cell = PRESETS[preset as keyof typeof PRESETS][row];
+        // Money's Do needs a known amount within the budget (none here: it asks); Lending's Do never lends without asking.
+        const expected = cell === 'do' ? (row === 'money' || row === 'lending' ? 'ask person' : 'allow') : cell === 'authorizer' ? 'ask authorizer' : 'ask person';
+        outcomes.push(`${preset}·${row}: ${got}`);
+        expect(`${preset}·${row}: ${got}`).toBe(`${preset}·${row}: ${expected}`);
+      }
+    }
+    expect(outcomes).toHaveLength(24);
   });
 });
