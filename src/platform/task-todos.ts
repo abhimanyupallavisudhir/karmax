@@ -134,7 +134,9 @@ export type TodoTaskLinker = (taskId: string, cardTaskId: string) => Promise<{ n
 export interface SeenResult { marked: string[]; alreadySeen: string[]; alreadyGone: string[] }
 
 export class TaskTodos {
-  constructor(private readonly store: TodoStore, private readonly now: () => number = Date.now, private readonly linkTask?: TodoTaskLinker) {}
+  constructor(private readonly store: TodoStore, private readonly now: () => number = Date.now, private readonly linkTask?: TodoTaskLinker,
+    /** Told after each write: a step opened or closed changes what the task needs (src/platform/task-needs.ts). */
+    private readonly onWrite?: (taskId: string) => unknown) {}
 
   /** A name for an actor: the person's, "Agent", or "Task #N". */
   async label(actor: TodoActor | undefined): Promise<string | undefined> {
@@ -340,7 +342,7 @@ export class TaskTodos {
     const requests = requestAsks(asked.requests ?? []);
     const questions = (view?.messages || view?.waitingFor
       ? conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
-        { requestsOpen: requests.some((ask) => !ask.done), ...(asked.closures ? { closed: asked.closures } : {}),
+        { requestsOpen: requests.some((ask) => !ask.done && !ask.dismissed), ...(asked.closures ? { closed: asked.closures } : {}),
           ...(asked.openFrom !== undefined ? { openFrom: asked.openFrom } : {}), ...(asked.answeringTasks ? { answeringTasks: asked.answeringTasks } : {}) }) : [])
       .map(({ asker, people: _people, ...ask }): TodoAsk => {
         if (!askOpen(ask)) return ask;
@@ -646,6 +648,8 @@ export class TaskTodos {
   }
 
   private async audit(caller: TodoCaller, projectId: string, action: string, taskId: string, item: TodoItem): Promise<void> {
+    // Not awaited: the write never waits for the task's needs; a read right after waits for it (TaskNeedsWatch.settled).
+    void Promise.resolve().then(() => this.onWrite?.(taskId)).catch(() => undefined);
     await this.store.appendAudit({ principalId: caller.principal, action, scopeKey: `project:${projectId}`,
       detail: { taskId, itemId: item.id, title: item.title, ...(item.body ? { body: item.body } : {}), section: item.section, owner: item.owner,
         ...(item.status ? { status: item.status } : {}), ...(item.note ? { note: item.note } : {}), ...(item.task ? { task: item.task } : {}),

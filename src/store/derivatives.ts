@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import type { SqlDatabase } from './sql.js';
 import {
-  DERIVERS, DERIVE_MAX_ATTEMPTS, DERIVE_MAX_REFUSALS, DERIVE_PRIORITY, deriveBackoffMs, derivedSource, isDerivedSource,
-  type DerivePriority, type DeriverSpec,
+  DERIVERS, DERIVE_MAX_ATTEMPTS, DERIVE_MAX_REFUSALS, DERIVE_PRIORITY, OCR_DERIVER, PDF_TEXT_DERIVER, deriveBackoffMs, derivedSource, isDerivedSource,
+  mediaKind, textOnEveryPage, type DerivePriority, type DeriverSpec,
 } from '../domain/derivatives.js';
 import { putFileText } from './file-search.js';
 
@@ -148,6 +148,46 @@ export async function derivedRecords(db: SqlDatabase, organizationId: string, so
   return found;
 }
 
+/** Of these PDFs, the ones whose PDF extractor's record says every page has a text layer ({@link textOnEveryPage}): OCR would read none of their pages. */
+export async function textLayerPdfs(db: SqlDatabase, organizationId: string, files: ReadonlyArray<{ source: string; name: string }>): Promise<Set<string>> {
+  const pdfs = files.filter((file) => mediaKind(file.name) === 'pdf').map((file) => file.source);
+  const found = new Set<string>();
+  if (!pdfs.length) return found;
+  for (const [source, record] of await derivedRecords(db, organizationId, pdfs, PDF_TEXT_DERIVER.name)) if (textOnEveryPage(record.meta)) found.add(source);
+  return found;
+}
+
+/**
+ * The migration of PDF extractor version 2 (and a sweep after any release that
+ * queued OCR without asking): queued OCR jobs of PDFs whose every page has a
+ * text layer, deleted — OCR would have read none of their pages. Running and
+ * failed jobs are left as they are. Returns how many it deleted, by
+ * organization. Reads each organization's queued OCR PDF jobs a chunk at a
+ * time with their PDF records (by primary key), never the whole table.
+ */
+export async function dropTextLayerOcr(db: SqlDatabase, now = Date.now()): Promise<Map<string, number>> {
+  const dropped = new Map<string, number>();
+  const organizations = (await db.prepare(`SELECT DISTINCT organizationId FROM derive_jobs WHERE deriver = ? AND state = 'queued'`).all(OCR_DERIVER.name) as Row[])
+    .map((row) => String(row.organizationId));
+  for (const organizationId of organizations) {
+    for (let after = ''; ;) {
+      const jobs = await db.prepare(`SELECT source, name FROM derive_jobs WHERE organizationId = ? AND deriver = ? AND state = 'queued' AND source > ? ORDER BY source LIMIT ?`)
+        .all(organizationId, OCR_DERIVER.name, after, CHUNK) as Row[];
+      if (!jobs.length) break;
+      after = String(jobs.at(-1)!.source);
+      const text = [...await textLayerPdfs(db, organizationId, jobs.map((job) => ({ source: String(job.source), name: String(job.name) })))];
+      if (text.length) await db.transaction(async () => {
+        const result = await db.prepare(`DELETE FROM derive_jobs WHERE organizationId = ? AND deriver = ? AND state = 'queued' AND source IN (${text.map(() => '?').join(', ')})`)
+          .run(organizationId, OCR_DERIVER.name, ...text);
+        const n = Number(result.changes ?? 0);
+        if (n) { await countQueued(db, organizationId, -n, now); dropped.set(organizationId, (dropped.get(organizationId) ?? 0) + n); }
+      });
+      if (jobs.length < CHUNK) break;
+    }
+  }
+  return dropped;
+}
+
 /** The jobs of these sources by one deriver, by source (what is queued, running or failed). */
 export async function deriveJobs(db: SqlDatabase, organizationId: string, sources: readonly string[], deriver: string): Promise<Map<string, DeriveJob>> {
   const found = new Map<string, DeriveJob>();
@@ -185,6 +225,8 @@ export async function enqueueDerivations(db: SqlDatabase, organizationId: string
     for (const sighting of sightings)
       if (isDerivedSource(sighting.source) && !wanted.has(sighting.source) && deriver.accepts({ name: sighting.name, ...(sighting.size !== undefined ? { size: sighting.size } : {}) }))
         wanted.set(sighting.source, sighting);
+    // A PDF whose every page has a text layer needs no OCR (its PDF record says so): no job, nor a raised one.
+    if (deriver.name === OCR_DERIVER.name) for (const source of await textLayerPdfs(db, organizationId, [...wanted.values()])) wanted.delete(source);
     if (!wanted.size) continue;
     const sources = [...wanted.keys()];
     const records = await derivedRecords(db, organizationId, sources, deriver.name);
@@ -240,6 +282,24 @@ export async function enqueueDerivations(db: SqlDatabase, organizationId: string
     added += queuedNow;
   }
   return added;
+}
+
+/**
+ * Each deriver's room for more of the organization's backfill: `max` less
+ * what it has queued at backfill priority, counted only up to `max` (one
+ * index range each, LIMIT max), so a deriver's backlog of any size costs no
+ * more to look at than a full queue.
+ */
+export async function backfillRoom(db: SqlDatabase, organizationId: string, derivers: readonly string[], max: number): Promise<Map<string, number>> {
+  const room = new Map<string, number>();
+  if (!derivers.length) return room;
+  const one = `SELECT CAST(? AS TEXT) AS deriver, COUNT(*) AS n FROM (SELECT 1 AS one FROM derive_jobs WHERE organizationId = ? AND deriver = ? AND state = 'queued' AND priority = ?
+    LIMIT ?) counted`;
+  const rows = await db.prepare(derivers.map(() => one).join(' UNION ALL '))
+    .all(...derivers.flatMap((deriver) => [deriver, organizationId, deriver, DERIVE_PRIORITY.backfill, max])) as Row[];
+  for (const deriver of derivers) room.set(deriver, max);
+  for (const row of rows) room.set(String(row.deriver), Math.max(0, max - Number(row.n)));
+  return room;
 }
 
 /** The organization's queued count moves by `delta` (a row while it has any). */
@@ -404,6 +464,12 @@ export async function completeDeriveJob(db: SqlDatabase, job: DeriveJob, record:
       .run(job.organizationId, job.source, job.deriver, job.deriverVersion, JSON.stringify(record.objects), record.meta ? JSON.stringify(record.meta) : null,
         record.bytes, now);
     if (ref) await recordDerivedRef(db, job.organizationId, job.source, ref.holder, ref.sample, now);
+    // A PDF found with a text layer on every page: its queued OCR job would read nothing, so it goes (a running one finishes as it would have).
+    if (job.deriver === PDF_TEXT_DERIVER.name && textOnEveryPage(record.meta)) {
+      const ocr = await db.prepare(`DELETE FROM derive_jobs WHERE organizationId = ? AND source = ? AND deriver = ? AND state = 'queued'`)
+        .run(job.organizationId, job.source, OCR_DERIVER.name);
+      if (Number(ocr.changes)) await countQueued(db, job.organizationId, -Number(ocr.changes), now);
+    }
     // An extractor's text (C5b), under its name: with the record, so a record always means its text is there.
     if (text?.text) await putFileText(db, { organizationId: job.organizationId, source: job.source, extractor: job.deriver, text: text.text,
       ...(text.truncated ? { truncated: true } : {}) }, now);

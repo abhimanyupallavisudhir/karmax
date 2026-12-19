@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { TimingTrace, type TimingContext, type TimingRow } from './index.js';
 
+/** Whether an event carries an attempt's first text to people: a message or
+ * an assistant draft. An interrupted copy is text kept after its attempt
+ * ended, not an answer arriving, and would skew first-text timings. */
+export function carriesFirstText(type: string, payload: Record<string, unknown>): boolean {
+  if (type === 'agent.activity') return payload.kind === 'message' && !!payload.title && !payload.interrupted;
+  return type === 'agent.output' && payload.source === 'assistant' && !!payload.text;
+}
+
 /** One bounded, ephemeral receipt per turn/attempt per websocket. A client can
  * acknowledge only evidence actually sent to that socket. No caller timestamps,
  * task ids or content are accepted. This is frame opportunity, not proof of paint. */

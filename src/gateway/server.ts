@@ -42,7 +42,7 @@ import { ArtifactUrls, artifactEdge } from './artifact-urls.js';
 import { signArtifactEdgeToken } from '../edge/artifact-edge-token.js';
 import { bufferSource, sendArtifact, type ArtifactSource } from './artifact-response.js';
 import { requestedRange } from '../edge/byte-range.js';
-import { TimingDelivery } from '../timing/delivery.js';
+import { carriesFirstText, TimingDelivery } from '../timing/delivery.js';
 import { timingEnabled, installationTiming, withTiming, toolFailed } from '../timing/index.js';
 import { probeConnection } from '../mcp/connections/probe.js';
 import { McpConnections, validateMcpSelection } from '../mcp/connections/store.js';
@@ -53,6 +53,7 @@ import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { AutonomyRoutes, autonomyRouteCapability } from './autonomy-routes.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
@@ -79,11 +80,12 @@ import { RelayHub } from './relay-hub.js';
 import { relayStoppedWhy, type RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
+import { coarseNeeds } from '../platform/task-needs.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference } from '../platform/task-ref.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store, TEST_ASK_MS } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -184,6 +186,7 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
+import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
@@ -258,7 +261,6 @@ import { AuthorizationRequests } from '../platform/authorization-requests.js';
 import { AutomationTips, type TipPlace } from '../platform/automation-tips.js';
 import { isTipEvent, isTipKind, isTipLink, TIP_EVENTS, TIP_KINDS, type TipLink } from '../domain/automation-tips.js';
 import { agentOnlyRoute, organizationJudgeReaching, projectJudge } from '../platform/judge.js';
-import { RepositoryAccessRequests } from '../integrations/repository-access.js';
 import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
   resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
@@ -409,6 +411,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/meta' || p === '/api/session' || p === '/api/cli/latest' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
+  if (autonomyRouteCapability(p)) return 'none';
+  if (/^\/api\/tasks\/[^/]+\/autonomy$/.test(p)) return 'task:read';
   const personBrowserRoute = personBrowserRouteCapability(p, read);
   if (personBrowserRoute) return personBrowserRoute as KnownCapability | 'none';
   if (p === '/api/settings/access') return url?.searchParams.get('projectId') ? 'project:read' : 'organization:read';
@@ -732,7 +736,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // The computer quote (wiki features/compute-routing § Quote): a read; raising a task's ceiling edits it.
   if (/^\/api\/(?:projects|tasks)\/[^/]+\/computer-route$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/computer-price$/.test(p)) return 'task:edit';
-  // Making a project run itself rewrites its Task defaults (wiki features/autonomy).
+  // Making a project run itself rewrites its Task defaults (wiki features/autonomous-projects).
   if (/^\/api\/projects\/[^/]+\/autonomy$/.test(p)) return read ? 'project:read' : 'project:settings:write';
   // A co-ordinator's default role text, for the task form (wiki features/coordinator § Role prompt).
   if (/^\/api\/projects\/[^/]+\/coordinator-role$/.test(p)) return 'project:read';
@@ -841,7 +845,7 @@ function capabilityForRequest(method: string, p: string, url?: URL): string | un
 
 type DownloadableProvider = 'claude' | 'codex';
 /** Pending decisions per task: those that still notify, and all of them. */
-type ApprovalCounts = Map<string, { notify: number; pending: number }>;
+type ApprovalCounts = Map<string, TaskNeeds>;
 /** Opens the calling task's page on one of `domains`, origin-verified. */
 type TaskPageOpener = (domains: string[]) => Promise<{ session: import('../autonomy/cdp.js').CdpSession; origin: string }>;
 
@@ -1288,7 +1292,10 @@ export class Gateway {
   /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
+  /** decide() and the Autonomy tables (wiki features/autonomy). */
+  autonomy!: Autonomy;
   private personBrowserRoutes!: PersonBrowserRoutes;
+  private autonomyRoutes!: AutonomyRoutes;
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers!: SignInHandovers;
   private desktopReleases!: DesktopReleases;
@@ -1303,6 +1310,7 @@ export class Gateway {
   private passkeys?: import('../autonomy/passkey.js').PasskeyManager;
   private pendingPolicyAcceptances = new Map<string, { versions: Record<string, string>; expiresAt: number }>();
   private stopLoginPoolSync?: () => void;
+  private stopTaskNeedsNotices?: () => void;
   private gitPassAutoSyncTimer?: AsyncInterval;
   /** Preserve every observed push while keeping one Git/GPG operation per
    *  organization in flight. A push arriving mid-sync queues one more refresh. */
@@ -1447,7 +1455,19 @@ export class Gateway {
     this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
       message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
       request: (c, m) => routes!.hubEvents().request(c, m) });
-    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts,
+    this.autonomy = createAutonomy(deps.store, {
+      defaultFor: async (taskId) => {
+        const task = await deps.store.getTask(taskId);
+        return task && deps.api && 'taskAutonomyDefault' in deps.api ? deps.api.taskAutonomyDefault(task) : undefined;
+      },
+      budget: async (taskId, participant) => {
+      const task = await deps.store.taskMetadata(taskId);
+      const rails = this.deps.paymentRegistry ?? this.deps.payments;
+      if (!task || !rails) return undefined;
+      const { BudgetService } = await import('../autonomy/payments.js');
+      return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
+    } });
+    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
     this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
       taskComputer: (taskId, opts) => this.taskComputer(taskId, opts),
@@ -1455,6 +1475,8 @@ export class Gateway {
       tell: async (taskId, text) => deps.api && 'resumeAfterCredentialDecision' in deps.api ? deps.api.resumeAfterCredentialDecision(taskId, text) : undefined,
       relayOnline: (userId) => this.relayHub?.relayStatus(userId).online ?? false,
       organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId), consoleHosts: hosts });
+    this.autonomyRoutes = new AutonomyRoutes({ store: deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations(),
+      breaches: (userId) => this.personBrowser.personBreaches(userId) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers });
     if (deps.identity) {
@@ -1477,6 +1499,9 @@ export class Gateway {
     this.reviewActions = new ReviewActionRunner(deps.worlds, deps.store, deps.runners, deps.worldAccess, deps.resources,
       (taskId) => this.taskSecrets(taskId));
     this.fanout = (await DurableEventFanout.create(deps.store, deps.bus));
+    // A task's needs are written just after the event that changed them (src/platform/task-needs.ts):
+    // pages that read it on the event read it again, so the list and the header never keep the old one.
+    this.stopTaskNeedsNotices = deps.api?.taskNeeds?.onChange?.((taskId, scope) => this.changes.publish({ area: 'task', organizationId: scope.organizationId, projectId: scope.projectId, taskId }));
     // A task landing or a branch moving changes its project's files (change-notices.ts):
     // one listener for the whole gateway, whichever process recorded the event.
     this.fanout.on((event, projectId) => {
@@ -1717,8 +1742,7 @@ export class Gateway {
       if (!(await mayRead(projectId, ev.taskId).catch(() => false))) return;
       try {
         const payload = ev.payload as Record<string, unknown>;
-        const timingDeliveryId = (ev.type === 'agent.activity' && payload.kind === 'message' && payload.title
-          || ev.type === 'agent.output' && payload.source === 'assistant' && payload.text)
+        const timingDeliveryId = carriesFirstText(ev.type, payload)
           ? (await delivery.offer({ taskId: ev.taskId, turnId: typeof payload.turnId === 'string' ? payload.turnId : undefined,
             workflowRunId: typeof payload.workflowRunId === 'string' ? payload.workflowRunId : undefined,
             attempt: typeof payload.attempt === 'number' ? payload.attempt : undefined })) : undefined;
@@ -1933,37 +1957,17 @@ export class Gateway {
       .finally(() => { this.connectionSweep = undefined; });
   }
 
-  /** Read each organization request ledger once per response, not once per row.
-   * Task list projections must never hydrate every task's transcript again.
-   * `notify` leaves out decisions dismissed from the inbox; `pending` keeps them,
-   * because a dismissed decision still blocks its agent. */
+  /** What each task of an organization waits on from people: its task_needs rows (src/platform/task-needs.ts), read from the requests' records, once per response. */
   private async approvalCounts(organizationId: string): Promise<ApprovalCounts> {
-    const counts: ApprovalCounts = new Map();
-    const add = (taskId: string | undefined, dismissed = false) => {
-      if (!taskId) return;
-      const count = counts.get(taskId) ?? { notify: 0, pending: 0 };
-      count.pending += 1;
-      if (!dismissed) count.notify += 1;
-      counts.set(taskId, count);
-    };
-    for (const request of (await new VaultItems(this.deps.store, this.deps.broker, undefined, organizationId)
-      .requests({ status: 'pending' }))) add(request.taskId, !!request.dismissed);
-    for (const request of (await new PermissionRequests(this.deps.store, organizationId).requests({ status: 'pending' })))
-      add(request.taskId, !!request.dismissed);
-    for (const request of (await new AuthorizationRequests(this.deps.store, organizationId).requests({ status: 'pending' })))
-      if (request.target.kind === 'task') add(request.target.taskId, !!request.dismissed);
-    for (const connection of (await this.connections()?.all()) ?? [])
-      if (['requested', 'connecting'].includes(connection.status)) add(connection.taskId, !!connection.dismissed);
-    if (this.deps.githubApp) for (const request of (await new RepositoryAccessRequests({ store: this.deps.store, githubApp: this.deps.githubApp })
-      .requests(organizationId, { status: 'pending' }))) add(request.taskId, !!request.dismissed);
-    // MCP servers' open questions (wiki features/mcp-elicitation).
-    for (const { value } of (await this.deps.store.kvEntries(ELICITATION_PREFIX))) {
-      try {
-        const r = JSON.parse(value) as McpElicitation;
-        if (r.organizationId === organizationId && r.status === 'open') add(r.taskId, !!r.dismissed);
-      } catch { /* unreadable: skipped */ }
-    }
-    return counts;
+    await this.deps.api?.taskNeeds?.settled?.({ organizationId });
+    return this.deps.store.taskNeedsIn({ organizationId });
+  }
+
+  /** approvalCounts as a project's reader may read them: the kinds only for whoever may act on its tasks (task:edit). */
+  private async readerApprovalCounts(token: string, projectId: string, organizationId: string): Promise<ApprovalCounts> {
+    const counts = await this.approvalCounts(organizationId);
+    if (!counts.size || (await this.deps.api.mayActOnProjectTasks(token, projectId))) return counts;
+    return new Map([...counts].map(([taskId, needs]) => [taskId, coarseNeeds(needs)]));
   }
 
   /** A list row says what it waits for now — a machine, or why a model login is not given yet — as the task's page does (KarmaxApi.withLiveWait). */
@@ -1974,9 +1978,12 @@ export class Gateway {
   private async withApprovalRequests(view: TaskView | undefined, taskId: string,
     counts?: ApprovalCounts): Promise<TaskView | undefined> {
     if (!view) return view;
+    // One task's page: its own needs and its sub-tasks' and forks', by id.
     if (!counts) {
-      const organizationId = (await this.deps.store.taskAttribution(taskId))?.organizationId;
-      counts = organizationId ? (await this.approvalCounts(organizationId)) : new Map();
+      const ids = [taskId, ...[...(view.subTaskSummaries ?? []), ...(view.forkSummaries ?? []),
+        ...(view.forkSourceSummaries ?? [])].map((summary) => summary.id)];
+      await this.deps.api?.taskNeeds?.settled?.(ids);
+      counts = await this.deps.store.taskNeedsFor(ids);
     }
     // A task that is done or cancelled waits on nobody (settleTaskRequests):
     // whatever it asked for is no longer an approval anyone owes it.
@@ -1984,15 +1991,29 @@ export class Gateway {
     const count = asking(view.status) ? counts.get(taskId) : undefined;
     // Sub-task and fork lineage panels flag a task's approval exactly as its list row does.
     const flag = <T extends ChildTaskSummary>(summary: T): T => {
-      const approvalRequests = asking(summary.lastView?.status) ? counts.get(summary.id)?.notify : undefined;
-      return approvalRequests && summary.lastView ? { ...summary, lastView: { ...summary.lastView, approvalRequests } } : summary;
+      const needs = asking(summary.lastView?.status) ? counts.get(summary.id) : undefined;
+      return needs && summary.lastView ? { ...summary, lastView: { ...summary.lastView, needs, ...(needs.open ? { approvalRequests: needs.open } : {}) } } : summary;
     };
     const subTaskSummaries = view.subTaskSummaries?.map(flag);
     const forkSummaries = view.forkSummaries?.map(flag);
     const forkSourceSummaries = view.forkSourceSummaries?.map(flag);
     return { ...view, ...(subTaskSummaries ? { subTaskSummaries } : {}), ...(forkSummaries ? { forkSummaries } : {}),
       ...(forkSourceSummaries ? { forkSourceSummaries } : {}),
-      approvalRequests: count?.notify || undefined, pendingDecisions: count?.pending || undefined };
+      approvalRequests: count?.open || undefined, pendingDecisions: count?.open || undefined, needs: count };
+  }
+
+  /** A task view's needs (its own, its sub-tasks' and forks') as the reader may read them (KarmaxApi.needsForReader). */
+  private async needsForReader(token: string, view: TaskView): Promise<TaskView> {
+    if (!view.needs && !view.subTaskSummaries?.some((s) => s.lastView?.needs) && !view.forkSummaries?.some((s) => s.lastView?.needs)
+      && !view.forkSourceSummaries?.some((s) => s.lastView?.needs)) return view;
+    const own = await this.deps.api.needsForReader(token, view.taskId, view.needs);
+    if (own === view.needs) return view;
+    const coarse = <T extends ChildTaskSummary>(summary: T): T => summary.lastView?.needs
+      ? { ...summary, lastView: { ...summary.lastView, needs: coarseNeeds(summary.lastView.needs), approvalRequests: summary.lastView.needs.open ? 1 : undefined } } : summary;
+    return { ...view, needs: own, approvalRequests: own?.open || undefined, pendingDecisions: own?.open || undefined,
+      ...(view.subTaskSummaries ? { subTaskSummaries: view.subTaskSummaries.map(coarse) } : {}),
+      ...(view.forkSummaries ? { forkSummaries: view.forkSummaries.map(coarse) } : {}),
+      ...(view.forkSourceSummaries ? { forkSourceSummaries: view.forkSourceSummaries.map(coarse) } : {}) };
   }
 
   private async credentialRequestView(request: CredentialAccessRequest, organizationId: string, readerUserId?: string): Promise<CredentialAccessRequest> {
@@ -2515,6 +2536,8 @@ export class Gateway {
           if (this.connectionTimer) clearInterval(this.connectionTimer);
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
+          this.stopTaskNeedsNotices?.();
+          this.stopTaskNeedsNotices = undefined;
           await this.gitPassAutoSyncTimer?.stop();
           await this.timingPoll?.stop();
           this.gitPassAutoSyncTimer = undefined;
@@ -3680,6 +3703,7 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
+      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
@@ -8246,7 +8270,7 @@ export class Gateway {
               includeArchived: url.searchParams.get('includeArchived') === '1', limit, offset,
             });
             const organizationId = (await store.getProject(projectId))?.organizationId;
-            const counts: ApprovalCounts = organizationId ? (await this.approvalCounts(organizationId)) : new Map();
+            const counts: ApprovalCounts = organizationId ? (await this.readerApprovalCounts(token, projectId, organizationId)) : new Map();
             const waits = await machineWaits(store).catch(() => new Map<string, MachineWait>());
             return this.json(res, 200, { ...result, tasks: (await __asyncCollections.map(result.tasks, async task => ({ ...task,
               lastView: (await this.withApprovalRequests(await this.liveWait(task.id, task.lastView, waits), task.id, counts)) }))) });
@@ -8277,7 +8301,7 @@ export class Gateway {
           // request into thousands of synchronous SQLite reads. Drawer-only fields
           // (including stageTransitions) are resolved by the single-task endpoint.
           const organizationId = (await store.getProject(projectId))?.organizationId;
-          const approvalCounts: ApprovalCounts = organizationId ? (await this.approvalCounts(organizationId)) : new Map();
+          const approvalCounts: ApprovalCounts = organizationId ? (await this.readerApprovalCounts(token, projectId, organizationId)) : new Map();
           const waits = await machineWaits(store).catch(() => new Map<string, MachineWait>());
           const listed = (await __asyncCollections.map(page, async (t) => ({
             ...t,
@@ -8419,7 +8443,9 @@ export class Gateway {
           const added = await api.addTodo(token, taskId, await this.body(req));
           return this.json(res, added.created ? 201 : 200, added.item);
         }
-        if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req)));
+        // A turn-on step's tick ("I did it") asks the relay hub whether that computer is online now (pramana#292).
+        if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req),
+          { confirmOnline: async (owner) => (await this.relayHub?.confirmOnline(owner)) ?? false }));
         if (itemId && method === 'DELETE') return this.json(res, 200, { ok: true, ...(await api.deleteTodo(token, taskId, itemId)) });
       }
       const bookmarksMatch = p.match(/^\/api\/tasks\/([^/]+)\/bookmarks(?:\/([^/]+))?$/);
@@ -8740,7 +8766,7 @@ export class Gateway {
         if (!view) return this.json(res, 200, null);
         // Mirror the record's sequential number onto the view (the workflow only
         // knows the opaque id) so the drawer can show `#num` + a permalink.
-        const projected = (await this.withApprovalRequests(view, viewMatch[1]!))!;
+        const projected = await this.needsForReader(token, (await this.withApprovalRequests(view, viewMatch[1]!))!);
         const numbered = rec?.num != null ? { ...projected, num: rec.num } : projected;
         // `messages=N`: the console's task page reads the newest N messages, and
         // nothing of them when `known` names the revision it holds (wiki
@@ -8797,7 +8823,8 @@ export class Gateway {
           ...group,
           attempts: (await __asyncCollections.map(group.attempts, async (attempt) => ({
             ...attempt,
-            lastView: (await this.withApprovalRequests(attempt.lastView, attempt.id)),
+            // As the reader may read its needs: a viewer learns only that it needs someone.
+            lastView: attempt.lastView ? await this.needsForReader(token, (await this.withApprovalRequests(attempt.lastView, attempt.id))!) : attempt.lastView,
           }))),
         } : null);
       }
@@ -9105,6 +9132,19 @@ export class Gateway {
         const b = await this.body(req);
         if (!Object.hasOwn(b, 'authorizer')) return this.json(res, 400, { error: 'authorizer required: a list of selectors, or null' });
         return this.json(res, 200, await api.setTaskAuthorizer(token, authorizerMatch[1]!, b.authorizer));
+      }
+      // How much its agents do without asking (wiki features/autonomy): fixed at first start, then only stricter.
+      const autonomyMatch = p.match(/^\/api\/tasks\/([^/]+)\/autonomy$/);
+      if (autonomyMatch && method === 'PUT') {
+        const b = await this.body(req);
+        const changed = await api.setTaskAutonomy(token, autonomyMatch[1]!, b?.autonomy);
+        await this.personBrowser.taskChanged(autonomyMatch[1]!);
+        return this.json(res, 200, changed);
+      }
+      if (autonomyMatch && method === 'GET') {
+        const task = await store.getTask(autonomyMatch[1]!);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        return this.json(res, 200, { autonomy: await api.taskAutonomy(task) });
       }
       if (authorizerMatch && method === 'GET') {
         const task = await store.getTask(authorizerMatch[1]!);
@@ -10797,7 +10837,7 @@ export class Gateway {
         const routeRequest = async (asking: string, c: ServiceConnection) => {
           // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
           if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
-          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomy).
+          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomous-projects).
           // Best effort: people are told of the request either way.
           if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
             await api.routeConnectionRequest(token, c).catch((error: unknown) =>
@@ -11076,7 +11116,7 @@ export class Gateway {
             } else if (callerTaskId && ['disconnect', 'dismiss'].includes(action) && method === 'POST' && !c.ownerId && c.taskId
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
-              // an autonomous project's Authorizer among them (wiki features/autonomy).
+              // an autonomous project's Authorizer among them (wiki features/autonomous-projects).
               if (action === 'disconnect') {
                 const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
                 if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
@@ -13235,7 +13275,7 @@ export class Gateway {
     catch (error) { console.warn(`[karmax] could not give ${projectId} its CEO:`, error instanceof Error ? error.message : error); }
   }
 
-  /** Set a just-created project up to run itself (wiki features/autonomy). The
+  /** Set a just-created project up to run itself (wiki features/autonomous-projects). The
    * project stays when that fails; the answer says why, for its creator to retry
    * from the project (POST /api/projects/:id/autonomy). */
   private async autonomous(token: string, projectId: string, scope: AutonomyScope): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
@@ -14622,8 +14662,10 @@ export class Gateway {
       resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
         : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);
     }
-    if (owner) (await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
-      payload: { requestId: request.id, status: result.status, by: principal, ownerUserId: owner } }));
+    // Every card's decision is recorded, an organization's or a project's too: its ask leaves For me with it
+    // (#1566 recorded none, and its row stayed "Needs you: approval" after the owner approved).
+    (await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
+      payload: { requestId: request.id, status: result.status, by: principal, ...(owner ? { ownerUserId: owner } : {}) } }));
     // Its buttons are settled now (withSpendResolutions): every open page re-reads.
     await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
     return { status: 200, body: { result, resumed } };
@@ -14832,6 +14874,12 @@ export class Gateway {
       const cardAsk = this.deps.paymentRegistry || this.deps.payments
         ? await new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!).cardAskOf(request.id) : undefined;
       const routed = await this.deps.api!.routeSpendByAuthorizer(request, card, { cardAsk: cardAsk?.why });
+      // A task without an Authorizer field: everyone who may approve it is asked, never no one.
+      if (!routed) {
+        const audience = await this.deps.api!.announceSpend(request, card, undefined, await this.deps.api!.spendDeciders(request, card), [],
+          cardAsk ? { cardAsk: cardAsk.why } : {});
+        return { status: 200, body: { routed: audience.length > 0, audience } };
+      }
       // "Approve all I hold" within an approval budget someone set (wiki features/approval-budgets):
       // approved at once as its person; refused, it is announced and waits for them. Never a card
       // ask: letting a task use a card it wasn't given is a decision, not a standing approval.
@@ -15442,7 +15490,7 @@ export class Gateway {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
     }
-    // An autonomous project's Authorizer decides it when it may (wiki features/autonomy).
+    // An autonomous project's Authorizer decides it when it may (wiki features/autonomous-projects).
     // Best effort: people are told of the request either way, so a failure to call
     // the Authorizer in never refuses the agent's request.
     if (raised && typeof this.deps.api?.routeCredentialRequest === 'function')

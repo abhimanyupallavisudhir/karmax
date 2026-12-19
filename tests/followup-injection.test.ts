@@ -299,6 +299,44 @@ describe('gateFollowUps (LT-13)', () => {
     expect(queries).toBe(2);
   });
 
+  // A query Temporal hands to a worker as it stops polling (a deploy drain, a
+  // restart) is never answered: it held a running turn still for 30-60 s.
+  it('gives up on a query that never answers at its deadline, and keeps waiting for what it was asked for', async () => {
+    const { gateFollowUps, FOLLOW_UP_QUERY_DEADLINE_MS, FOLLOW_UP_SETTLE_MS } = await import('../src/activities/follow-up-gate.js');
+    vi.useFakeTimers();
+    try {
+      let answers = false;
+      const journal: { seq: number; messageId?: string }[] = [];
+      const inbox: Message[] = [];
+      const pull = gateFollowUps({
+        query: () => answers ? Promise.resolve(inbox.splice(0)) : new Promise<Message[]>(() => {}),
+        cursor: async () => 5,
+        journaled: async (seq) => journal.filter((entry) => entry.seq > seq),
+        now: () => Date.now(),
+      });
+      const after = async (ms: number, pulled: Promise<Message[]>) => {
+        let result: Message[] | undefined;
+        void pulled.then((messages) => { result = messages; });
+        await vi.advanceTimersByTimeAsync(ms);
+        return result;
+      };
+      // The first pull asks, and gives up at the deadline, not later.
+      const first = pull(1);
+      expect(await after(FOLLOW_UP_QUERY_DEADLINE_MS - 1, first)).toBeUndefined();
+      expect(await after(1, first)).toEqual([]);
+      // A follow-up is journaled while the workflow still does not answer.
+      journal.push({ seq: 6, messageId: 'm-1' });
+      expect(await after(FOLLOW_UP_QUERY_DEADLINE_MS, pull(1))).toEqual([]);
+      // It answers again, before the message reached it; the message comes
+      // after its own settle window, counted from the journal read, has passed.
+      answers = true;
+      expect(await after(0, pull(1))).toEqual([]);
+      await vi.advanceTimersByTimeAsync(FOLLOW_UP_SETTLE_MS / 2);
+      inbox.push({ id: 'm-1', role: 'user', text: 'also add tests', ts: 1 });
+      expect((await after(0, pull(1)))?.map((m) => m.id)).toEqual(['m-1']);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('reads every poll when wake marks are not wired', async () => {
     const { gateFollowUps } = await import('../src/activities/follow-up-gate.js');
     let reads = 0;

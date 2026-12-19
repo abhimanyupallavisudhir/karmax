@@ -325,6 +325,14 @@ async function main() {
     const actions = await (await import('./platform/person-browser-migration.js')).pinOrdinaryActionsForExistingPeople(store);
     if (actions) console.log(`  • Browser “Actions on ordinary sites”: ${actions.pinned} person(s) kept on Ask first, ${actions.kept} stored choice(s) kept, ${actions.allowed} set to Don't ask on request; per organization ${JSON.stringify(actions.byOrganization)}`);
   } catch (error) { console.error(`  • Browser “Actions on ordinary sites” migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Autonomy (wiki features/autonomy): everyone's browser settings become their table — the nearest preset rounded
+  // stricter, cells and site rules kept where stricter, never wider; the owner gets Balanced. Once; its marker holds
+  // the counts per organization and per preset.
+  try {
+    const { createAutonomy } = await import('./platform/autonomy/index.js');
+    const autonomy = await (await import('./platform/autonomy/migration.js')).migrateAutonomyPhase1(store, createAutonomy(store).deps.tables);
+    if (autonomy) console.log(`  • Autonomy: ${autonomy.people} person(s) given a table ${JSON.stringify(autonomy.byPreset)}, ${autonomy.customized} customized, ${autonomy.exceptions} exception(s), ${autonomy.answeredByAuthorizer} answered by an Authorizer → Ask me, ${autonomy.kept} kept; per organization ${JSON.stringify(autonomy.byOrganization)}`);
+  } catch (error) { console.error(`  • Autonomy migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
   try {
@@ -755,6 +763,13 @@ async function main() {
     metricsNudge.unref();
   });
   startupJobs.push(async () => { void metricsTimer.run(); });
+  // What each task waits on from people, read again from its requests' records (wiki features/task-status § One label):
+  // a request an older build closed without an event (#1566's) leaves For me, and every list says what its page says.
+  startupJobs.push(async () => {
+    const repaired = await api.taskNeeds.repair();
+    for (const [organizationId, counts] of Object.entries(repaired))
+      console.log(`  • Task needs: ${counts.tasks} task(s) read again, ${counts.rowsDropped} closed request row(s) dropped from For me in ${organizationId}`);
+  });
   // Delegations that lapsed only by the old 30-day clock are re-made from their
   // tasks' recorded grants; the tasks that stopped on them in the last week
   // are retried (#1078/#1080, wiki incidents/lessons), older ones wait for

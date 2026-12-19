@@ -129,7 +129,10 @@ export type TodoAskKind = DecisionKind;
 export interface TodoRoute { method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; body?: Record<string, unknown> }
 /** An answer offered on a derived item: its label and the call it makes. */
 /** `disabled`: shown, not usable yet; `tip` says why. */
-export interface TodoAction { label: string; route: TodoRoute; primary?: boolean; tip?: string; disabled?: boolean;
+/** One “Always ▾” entry of a card (src/domain/autonomy.ts ShortcutKind), with its route. */
+export interface AskShortcut { kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true; route: TodoRoute }
+/** An answer on an item: a call through its request's own route, or (`href`) a page elsewhere it opens, as Stripe's to fund a card. */
+export interface TodoAction { label: string; route?: TodoRoute; href?: string; primary?: boolean; tip?: string; disabled?: boolean;
   /** Ask the person why first (this is the box's placeholder): their words go as the body's `reason`. */
   reason?: string }
 
@@ -159,6 +162,10 @@ export interface TodoItemView extends TodoItem {
   /** A request an Authorizer was called in to decide: deciding, what it decided,
    *  or that it stopped (src/platform/avatar-decisions.ts, task #1205). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
+  /** A card decide() asked (wiki features/autonomy § Cards): the reader's own “Always ▾”, each a
+   *  POST /api/autonomy/shortcut, and that no Authorizer was there to decide it. */
+  shortcuts?: AskShortcut[];
+  noAuthorizer?: boolean;
   /** What its ✕ does for this reader (src/domain/decision-kinds.ts), and the
    *  call that does it: a request's own Ignore, or a question's Not now. */
   dismiss?: 'ignore' | 'not-now';

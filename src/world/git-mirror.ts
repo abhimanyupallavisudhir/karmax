@@ -25,11 +25,21 @@ import { canonicalRepositoryIdentity } from './repository-identity.js';
  * fetched into or cloned from, and `<id>.use` is held shared for as long as a
  * scratch clone borrows the mirror's objects. Garbage collection and eviction
  * need `<id>.use` exclusively and are skipped while any clone is alive, so
- * they can never drop an object a clone still reads. Least recently used idle
- * mirrors are removed once the cache exceeds KARMAX_GIT_MIRROR_MAX_BYTES
- * (default 2 GiB) or 32 repositories. `0` keeps no cache: each operation's
- * mirror then lives only in its own temporary directory, as it always does off
- * Linux, where those locks are unavailable.
+ * they can never drop an object a clone still reads (nor one being read).
+ *
+ * Eviction (least recently used first; wiki ops/deriver § Git mirrors):
+ * - The cache's size, KARMAX_GIT_MIRROR_MAX_BYTES (default 20 GiB), and 32
+ *   repositories are soft bounds: a mirror used in the last 10 minutes, or the
+ *   only one left, is kept past them. A cap below one repository's size made
+ *   every read of it clone it again (tavya.io 2026-12-19: two 2.1 GB mirrors
+ *   under a 2 GiB cap, re-cloned for every converter job, ~70 s each).
+ * - Free disk is the hard bound: while the mirrors' filesystem has less free
+ *   than KARMAX_GIT_MIRROR_MIN_FREE_BYTES (default the larger of 10% of it and
+ *   20 GiB; `0` turns it off), any mirror not in use is removed, however
+ *   recent, the only one too.
+ * `KARMAX_GIT_MIRROR_MAX_BYTES=0` keeps no cache: each operation's mirror then
+ * lives only in its own temporary directory, as it always does off Linux,
+ * where those locks are unavailable.
  *
  * A scratch clone can read by SHA every object its mirror holds, including
  * those of branches origin has since deleted, so a mirror is shared only by
@@ -39,7 +49,14 @@ import { canonicalRepositoryIdentity } from './repository-identity.js';
  */
 
 const MAX_MIRRORS = 32;
-const DEFAULT_MAX_BYTES = 2 * 1024 ** 3;
+const DEFAULT_MAX_BYTES = 20 * 1024 ** 3;
+/** The free-disk floor is at least this, and at least FLOOR_SHARE of the filesystem. */
+const FLOOR_MIN_BYTES = 20 * 1024 ** 3;
+const FLOOR_SHARE = 0.1;
+/** A mirror used this recently is kept past the cache's size and count (never past the free-disk floor). */
+export const MIRROR_RECENT_MS = 10 * 60_000;
+/** How long origin's answer to a credential (ls-remote) lets reads of a commit the mirror holds skip asking again. */
+export const MIRROR_PROOF_MAX_AGE_MS = 10 * 60_000;
 /** Longer than the update lock is ever held: a 10-minute fetch, then up to 10
  * minutes of gc and a local clone. */
 const LOCK_WAIT_MS = 30 * 60_000;
@@ -111,17 +128,22 @@ export async function readMirrored<T>(source: string, env: Record<string, string
   const persistent = usesPersistentMirrors();
   const mirror = persistent ? persistentMirror(source, options.scope) : undefined;
   const key = mirror ? `${mirror}\n${options.branch ?? ''}` : '';
+  // A commit never changes: one the mirror already holds is read without
+  // asking origin, while origin accepted a credential for this mirror (same
+  // scope: the same tenant's enrollment) within MIRROR_PROOF_MAX_AGE_MS. A
+  // job pinned to the version it was seen at costs origin nothing, however
+  // often the branch moves.
+  const proof = mirror && options.commit && options.maxAgeMs ? proofs.get(mirror) : undefined;
+  if (mirror && proof && Date.now() - proof.at < MIRROR_PROOF_MAX_AGE_MS) {
+    const branch = options.branch ?? proof.head;
+    const held = branch ? await holdHeld(mirror, options.commit!) : undefined;
+    if (held) return await readHeld(mirror, held, () => read(mirror, options.commit!, branch!));
+  }
   const known = mirror && options.maxAgeMs ? recentTips.get(key) : undefined;
   if (mirror && known && Date.now() - known.at < options.maxAgeMs!) {
-    // Eviction needs `.use` exclusively, so once held the objects stay.
-    const releaseUse = await acquireFileLock(lockFile(mirror, 'use'), { shared: true, waitMs: LOCK_WAIT_MS });
-    if (releaseUse) {
-      try {
-        const wanted = options.commit ?? known.commit;
-        const present = await git(mirror, ['cat-file', '-e', `${wanted}^{commit}`]).catch(() => undefined);
-        if (present?.code === 0) return await read(mirror, wanted, known.branch);
-      } finally { releaseUse(); }
-    }
+    const wanted = options.commit ?? known.commit;
+    const held = await holdHeld(mirror, wanted);
+    if (held) return await readHeld(mirror, held, () => read(mirror, wanted, known.branch));
     recentTips.delete(key);
   }
   const synced = await syncMirror(source, env, options);
@@ -148,6 +170,26 @@ export async function readMirrored<T>(source: string, env: Record<string, string
   finally { await release(); }
 }
 
+/** A shared `.use` hold on a persistent mirror that holds `commit`, or none
+ * (no such commit, or the mirror is being evicted: eviction needs `.use`
+ * exclusively, so once held the objects stay). */
+async function holdHeld(mirror: string, commit: string): Promise<(() => void) | undefined> {
+  if (!fs.existsSync(mirror)) return undefined;
+  const releaseUse = await acquireFileLock(lockFile(mirror, 'use'), { shared: true, waitMs: LOCK_WAIT_MS });
+  if (!releaseUse) return undefined;
+  const present = await git(mirror, ['cat-file', '-e', `${commit}^{commit}`]).catch(() => undefined);
+  if (present?.code === 0) return releaseUse;
+  releaseUse();
+  return undefined;
+}
+
+/** Read a mirror held by `holdHeld`, then release it as any borrow is: its use recorded (eviction is least recently used first). */
+async function readHeld<T>(mirror: string, releaseUse: () => void, read: () => Promise<T>): Promise<T> {
+  const release = borrowRelease(mirror, true, releaseUse);
+  try { return await read(); }
+  finally { await release(); }
+}
+
 /** The commit `readMirrored` was asked for is not on origin any more (a
  * force-push removed it) or was never a commit of that repository. */
 export class MirroredCommitMissing extends Error {
@@ -167,6 +209,8 @@ export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 /** Tips `readMirrored` last saw origin advertise, by mirror and branch. */
 const recentTips = new Map<string, { commit: string; branch: string; at: number }>();
+/** When origin last answered a credential for each mirror (its ls-remote), and its default branch then. */
+const proofs = new Map<string, { at: number; head?: string }>();
 
 /** Forget the tip `readMirrored` trusts for `branch` (this process just
  * pushed it), so the next read asks origin instead of showing the old one. */
@@ -231,14 +275,29 @@ async function syncMirror(source: string, env: Record<string, string>,
     }
     if (stale.length) {
       await dropConflictingRefs(mirror, stale);
+      const fresh = persistent && !(await git(mirror, ['for-each-ref', '--count=1', '--format=x', 'refs/heads/'])).stdout.trim();
+      const before = persistent && !fresh ? recordedBytes(mirror) ?? directoryBytes(mirror) : 0;
+      const started = Date.now();
       const fetched = await git(mirror, [...QUIET_REPOSITORY, 'fetch', '--no-tags', '--no-write-fetch-head', source,
         ...stale.map((name) => `+refs/heads/${name}:refs/heads/${name}`)], { env, timeoutMs: 10 * 60_000 });
       if (fetched.code !== 0) throw new Error(fetched.stderr || fetched.stdout || 'git fetch failed');
-      if (persistent) await collectGarbage(mirror);
+      if (persistent) {
+        const after = await collectGarbage(mirror);
+        const bytes = Math.max(0, after - before);
+        mirrorCounters.fetchedBytes += bytes;
+        if (fresh) {
+          mirrorCounters.clones++;
+          mirrorLog(`cloned ${path.basename(mirror, '.git').slice(0, 8)}: ${megabytes(after)} in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+        } else mirrorCounters.fetches++;
+      }
     }
   } catch (error) {
     releaseUpdate?.();
     throw error;
+  }
+  if (persistent) {
+    if (proofs.size >= 1_024) proofs.delete(proofs.keys().next().value!);
+    proofs.set(mirror, { at: Date.now(), ...(advertised.head ? { head: advertised.head } : {}) });
   }
   return { mirror, persistent, branch, wanted, empty, releaseUpdate };
 }
@@ -321,15 +380,55 @@ async function ensureMirror(mirror: string): Promise<void> {
 /** Repack (and prune) only while no scratch clone borrows the mirror: a live
  * clone may need an object a force-pushed branch just left unreachable. Called
  * under the update lock; the size is recorded either way. */
-async function collectGarbage(mirror: string): Promise<void> {
+async function collectGarbage(mirror: string): Promise<number> {
   const exclusive = await acquireFileLock(lockFile(mirror, 'use'), { waitMs: 0 });
   try {
     if (exclusive) await git(mirror, ['-c', 'gc.autoDetach=false', '-c', 'maintenance.auto=false', 'gc', '--auto', '--quiet'], { timeoutMs: 10 * 60_000 });
   } finally { exclusive?.(); }
-  fs.writeFileSync(path.join(mirror, SIZE_FILE), `${directoryBytes(mirror)}\n`);
+  const bytes = directoryBytes(mirror);
+  fs.writeFileSync(path.join(mirror, SIZE_FILE), `${bytes}\n`);
+  return bytes;
 }
 
-/** Remove least recently used idle mirrors until the cache fits its bounds. */
+function recordedBytes(mirror: string): number | undefined {
+  try {
+    const recorded = Number(fs.readFileSync(path.join(mirror, SIZE_FILE), 'utf8').trim());
+    return Number.isFinite(recorded) ? recorded : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * Why the least recently used mirror left should go now, or undefined: the
+ * free-disk floor first (whatever the mirror's age, the only one too), then
+ * the cache's size and count, which never take a mirror used in the last
+ * MIRROR_RECENT_MS nor the only one.
+ */
+export function evictionReason(cache: { bytes: number; count: number; free: number; floor: number; maxBytes: number; maxCount: number },
+  usedAt: number, now: number): 'floor' | 'size' | 'count' | undefined {
+  if (cache.free < cache.floor) return 'floor';
+  if (cache.count <= 1 || now - usedAt < MIRROR_RECENT_MS) return undefined;
+  if (cache.bytes > cache.maxBytes) return 'size';
+  if (cache.count > cache.maxCount) return 'count';
+  return undefined;
+}
+
+/** The free space mirrors must leave on their filesystem of `totalBytes`: KARMAX_GIT_MIRROR_MIN_FREE_BYTES, else the larger of 10% and 20 GiB. */
+export function freeFloor(totalBytes: number, env: NodeJS.ProcessEnv = process.env): number {
+  const configured = env.KARMAX_GIT_MIRROR_MIN_FREE_BYTES;
+  const bytes = Number(configured);
+  if (configured !== undefined && configured.trim() !== '' && Number.isFinite(bytes) && bytes >= 0) return bytes;
+  return Math.max(FLOOR_MIN_BYTES, Math.ceil(totalBytes * FLOOR_SHARE));
+}
+
+/** Free and total bytes of the filesystem holding `directory` (as an unprivileged user may use them); unknown is all free. */
+function diskSpace(directory: string): { free: number; total: number } {
+  try {
+    const stats = fs.statfsSync(directory);
+    return { free: Number(stats.bavail) * Number(stats.bsize), total: Number(stats.blocks) * Number(stats.bsize) };
+  } catch { return { free: Number.POSITIVE_INFINITY, total: 0 }; }
+}
+
+/** Remove least recently used mirrors not in use while the cache is past its bounds (`evictionReason`). */
 async function evictMirrors(): Promise<void> {
   const root = mirrorRoot();
   let names: string[];
@@ -339,15 +438,16 @@ async function evictMirrors(): Promise<void> {
     const mirror = path.join(root, name);
     const stat = fs.statSync(mirror, { throwIfNoEntry: false });
     if (!stat) return [];
-    let recorded = NaN;
-    try { recorded = Number(fs.readFileSync(path.join(mirror, SIZE_FILE), 'utf8').trim()); } catch { /* not fetched into yet */ }
-    return [{ mirror, usedAt: stat.mtimeMs, bytes: Number.isFinite(recorded) ? recorded : directoryBytes(mirror) }];
+    return [{ mirror, usedAt: stat.mtimeMs, bytes: recordedBytes(mirror) ?? directoryBytes(mirror) }];
   }).sort((a, b) => a.usedAt - b.usedAt);
-  let total = mirrors.reduce((sum, entry) => sum + entry.bytes, 0);
-  let count = mirrors.length;
-  for (const { mirror, bytes } of mirrors) {
-    if (total <= maxBytes() && count <= MAX_MIRRORS) break;
-    // Mirrors being updated or borrowed are skipped, never waited for.
+  const space = diskSpace(root);
+  const cache = { bytes: mirrors.reduce((sum, entry) => sum + entry.bytes, 0), count: mirrors.length, free: space.free,
+    floor: freeFloor(space.total), maxBytes: maxBytes(), maxCount: MAX_MIRRORS };
+  const now = Date.now();
+  for (const { mirror, usedAt, bytes } of mirrors) {
+    const reason = evictionReason(cache, usedAt, now);
+    if (!reason) continue;
+    // Mirrors being updated or borrowed (mid-read) are skipped, never waited for.
     const update = await acquireFileLock(lockFile(mirror, 'lock'), { waitMs: 0 });
     if (!update) continue;
     try {
@@ -355,10 +455,35 @@ async function evictMirrors(): Promise<void> {
       if (!exclusive) continue;
       try { fs.rmSync(mirror, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
       finally { exclusive(); }
-      total -= bytes;
-      count--;
+      for (const key of recentTips.keys()) if (key.startsWith(`${mirror}\n`)) recentTips.delete(key);
+      proofs.delete(mirror);
+      cache.bytes -= bytes;
+      cache.count--;
+      cache.free = Number.isFinite(cache.free) ? Math.max(cache.free + bytes, diskSpace(root).free) : cache.free;
+      mirrorCounters.evictions[reason]++;
+      mirrorLog(`evicted ${path.basename(mirror, '.git').slice(0, 8)} (${reason}): ${megabytes(bytes)}, idle ${Math.round((now - usedAt) / 1000)} s; `
+        + `${cache.count} left, ${megabytes(cache.bytes)}, ${megabytes(cache.free)} free`);
     } finally { update(); }
   }
+}
+
+/** What this process's mirror cache did since it started (wiki ops/deriver § Git mirrors; `/api/metrics`). */
+export const mirrorCounters = { clones: 0, fetches: 0, fetchedBytes: 0, evictions: { floor: 0, size: 0, count: 0 } };
+
+/** The persistent mirrors now: how many and their recorded bytes (what `/api/metrics` reports). */
+export function mirrorCache(): { count: number; bytes: number } {
+  if (!usesPersistentMirrors()) return { count: 0, bytes: 0 };
+  let names: string[];
+  try { names = fs.readdirSync(mirrorRoot()).filter((name) => name.endsWith('.git')); } catch { return { count: 0, bytes: 0 }; }
+  return { count: names.length, bytes: names.reduce((sum, name) => sum + (recordedBytes(path.join(mirrorRoot(), name)) ?? 0), 0) };
+}
+
+let mirrorLog: (line: string) => void = (line) => console.warn(`[git-mirror] ${line}`);
+/** Where clones and evictions are told (tests silence it). */
+export function onMirrorLog(log: (line: string) => void): void { mirrorLog = log; }
+
+function megabytes(bytes: number): string {
+  return Number.isFinite(bytes) ? `${(bytes / 1024 ** 2).toFixed(bytes < 10 * 1024 ** 2 ? 1 : 0)} MiB` : 'unknown';
 }
 
 /** Lock files live beside their mirror and are never removed: a contender may
@@ -385,8 +510,9 @@ function directoryBytes(directory: string): number {
 
 function mirrorRoot(): string { return path.join(karmaxHome(), 'cache', 'git-mirrors'); }
 
+/** KARMAX_GIT_MIRROR_MAX_BYTES, else 20 GiB. Empty is unset (Compose passes `${VAR:-}` as ''), never 0, which turns the cache off. */
 function maxBytes(): number {
-  const configured = Number(process.env.KARMAX_GIT_MIRROR_MAX_BYTES);
-  return process.env.KARMAX_GIT_MIRROR_MAX_BYTES !== undefined && Number.isFinite(configured) && configured >= 0
-    ? configured : DEFAULT_MAX_BYTES;
+  const raw = process.env.KARMAX_GIT_MIRROR_MAX_BYTES;
+  const configured = Number(raw);
+  return raw !== undefined && raw.trim() !== '' && Number.isFinite(configured) && configured >= 0 ? configured : DEFAULT_MAX_BYTES;
 }

@@ -41,7 +41,7 @@ describe('latency evidence', () => {
   });
 });
 
-import { TimingDelivery } from '../src/timing/delivery.js';
+import { carriesFirstText, TimingDelivery } from '../src/timing/delivery.js';
 import { withTiming, currentTiming, timed } from '../src/timing/index.js';
 import { runTurn } from '../src/agent/runtime.js';
 import type { TurnInput } from '../src/agent/types.js';
@@ -183,4 +183,14 @@ it('summarizes browser receipts and counts unacknowledged deliveries as missing'
   (await delivery.offer({ taskId: 't', turnId: 'two', attempt: 1 }));
   (await delivery.acknowledge({ type: 'timing.frame', id, frameMs: 12 }));
   expect(timingReport(rows).browserFrame).toEqual({ count: 1, missing: 1, medianMs: 12, p95Ms: 12 });
+});
+
+// pramana#231: an interrupted copy is kept text, not an answer arriving.
+it('times first text from messages and drafts, never from an interrupted copy', () => {
+  expect(carriesFirstText('agent.activity', { kind: 'message', title: 'Hi' })).toBe(true);
+  expect(carriesFirstText('agent.output', { source: 'assistant', text: 'Hi' })).toBe(true);
+  expect(carriesFirstText('agent.activity', { kind: 'message', title: 'Hi', interrupted: true })).toBe(false);
+  expect(carriesFirstText('agent.activity', { kind: 'message', title: '' })).toBe(false);
+  expect(carriesFirstText('agent.activity', { kind: 'command', title: 'ls' })).toBe(false);
+  expect(carriesFirstText('agent.output', { source: 'thought', text: 'Hmm' })).toBe(false);
 });

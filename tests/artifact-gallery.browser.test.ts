@@ -105,8 +105,9 @@ it('shows a Markdown file’s own images in the viewer', async () => {
   const close = async () => { await page.keyboard.press('Escape'); await viewer.waitFor({ state: 'detached' }); };
 
   await step('from a Review with several files: an image beside the file, named by its absolute path', async () => {
-    await page.goto(`${f.server.url}/projects/site-builder/tasks/${f.tasks.first.num}`);
-    await page.locator('#review-actions .review-tile', { hasText: 'Report' }).click();
+    // A finished task's review files are in its Status tab's Review section.
+    await page.goto(`${f.server.url}/projects/site-builder/tasks/${f.tasks.first.num}/status`);
+    await page.locator('#status-foot .review-tile', { hasText: 'Report' }).click();
     await viewer.locator('.artifact-reader-content', { hasText: 'First draft.' }).waitFor();
     await shows('Draft chart');
     if (shots) { fs.mkdirSync(shots, { recursive: true }); await page.screenshot({ path: path.join(shots, 'artifact-markdown-images.png') }); }
@@ -114,8 +115,8 @@ it('shows a Markdown file’s own images in the viewer', async () => {
   });
 
   await step('from a Review with one file: a folder up; a missing image is its alt text', async () => {
-    await page.goto(`${f.server.url}/projects/site-builder/tasks/${f.tasks.notes.num}`);
-    await page.locator('#review-actions .review-tile', { hasText: 'Notes' }).click();
+    await page.goto(`${f.server.url}/projects/site-builder/tasks/${f.tasks.notes.num}/status`);
+    await page.locator('#status-foot .review-tile', { hasText: 'Notes' }).click();
     await shows('Notes chart');
     await viewer.locator('.artifact-reader-content', { hasText: 'Gone figure' }).waitFor();
     expect(await viewer.locator('img[alt="Gone figure"]').count()).toBe(0);

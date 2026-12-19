@@ -247,7 +247,9 @@ describe('review actions across turns', () => {
 });
 
 describe('a spend awaiting approval', () => {
-  it('adds its buttons to what Review shows instead of replacing it', async () => {
+  // Its Status card's Needs-you item decides it (#1592): review info is the
+  // agent's own, and a spend no longer writes a "Summary" or buttons into it.
+  it('leaves what Review shows as the agent wrote it', async () => {
     const shown = [{ kind: 'open' as const, label: 'Results', target: 'RESULTS.md' }];
     const published: any[] = [];
     const adapters = new Map([['mock', { provider: 'mock', async runTurn(_input: any, ctx: any) {
@@ -261,7 +263,8 @@ describe('a spend awaiting approval', () => {
       spendCtx: { projectId: 'p', taskId: 't' },
       budget: { request: async () => ({ status: 'needs_approval' as const, requestId: 'spend_1' }) },
     } as any);
-    expect(turn.reviewInfo?.actions?.map((a) => a.label)).toEqual(['Results', 'Approve spend', 'Deny spend']);
-    expect(published.at(-1)?.actions).toEqual(turn.reviewInfo?.actions);
+    expect(published).toEqual([]);
+    expect(turn.reviewInfo?.summary).toBeUndefined();
+    expect(turn.reviewInfo?.actions ?? []).toEqual([]);
   });
 });

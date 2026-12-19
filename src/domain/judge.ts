@@ -5,7 +5,7 @@ import { ValidationError } from '../platform/errors.js';
  * Authorizer, saved and never run, that decides for the people of a project (or,
  * in the organization's CEO project, of the organization). It comes from the
  * Task store (`JUDGE_TEMPLATE_ID`), and an autonomous project or organization
- * installs the same entry (wiki features/autonomy).
+ * installs the same entry (wiki features/autonomous-projects).
  *
  * `params.judge` says what it does: `approves` — requests it can decide
  * (permissions, authorization, vault credentials, app connections, apps'

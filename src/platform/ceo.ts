@@ -19,7 +19,7 @@ import { NotFoundError } from './errors.js';
  * made with the organization (and at boot, `ensureEveryCeo`); a project's is
  * started the moment it is installed (`startCeo`), never left as a draft.
  *
- * Its authority is fixed, as an autonomous project's (wiki features/autonomy):
+ * Its authority is fixed, as an autonomous project's (wiki features/autonomous-projects):
  * an organization's CEO is Super-administrator of the organization, a
  * project's Project maintainer of its project, each with every vault
  * credential. The draft asks for it and holds none of it: whoever starts the
@@ -286,7 +286,7 @@ export async function removeUntouchedProjectCeoDrafts(store: Store, options: { a
 
 /** Which role text a co-ordinator in this project starts with: the one its
  * prompt was marked with, else an organization's in the CEO project (an
- * autonomous organization's there, wiki features/autonomy), else a project's. */
+ * autonomous organization's there, wiki features/autonomous-projects), else a project's. */
 export async function coordinatorRoleKind(store: Store, project: Pick<Project, 'id' | 'coordinator'>,
   params?: Record<string, unknown>): Promise<CoordinatorRoleKind> {
   const marked = readRolePromptMarker(params)?.kind;

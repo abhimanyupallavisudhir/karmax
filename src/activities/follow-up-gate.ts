@@ -11,6 +11,13 @@ export const FOLLOW_UP_BACKSTOP_MS = 30_000;
 /** With wake marks, the journal is read again at least this often anyway:
  * a writer this process does not hear from (another replica) is seen within it. */
 export const FOLLOW_UP_JOURNAL_RECHECK_MS = 5_000;
+/** How long one follow-up query may take. A query Temporal hands to a worker
+ * as it stops polling (a deploy drain, a restart) is never answered: one
+ * waited 30-40 s, holding the turn that asked still for that long (wiki
+ * planned/deploy-drain). Answered queries take milliseconds. One that runs out
+ * is "no news yet", and what it was asked for stays awaited: the next pull asks
+ * again. */
+export const FOLLOW_UP_QUERY_DEADLINE_MS = 10_000;
 
 /**
  * Gate a running turn's follow-up pulls (SPEC §5.6, LT-13). Streaming adapters
@@ -37,6 +44,8 @@ export function gateFollowUps(options: {
    * every pull. */
   mark?: () => number | undefined;
   now?: () => number;
+  /** How long one query may take (default FOLLOW_UP_QUERY_DEADLINE_MS). */
+  deadlineMs?: number;
 }): (fromIndex: number) => Promise<Message[]> {
   const now = options.now ?? Date.now;
   let seen: number | undefined;
@@ -75,7 +84,17 @@ export function gateFollowUps(options: {
     if (!(await worthAsking().catch(() => true))) return [];
     publication = false;
     askedAt = now();
-    const messages = await options.query(fromIndex);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unanswered = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), options.deadlineMs ?? FOLLOW_UP_QUERY_DEADLINE_MS); });
+    const messages = await Promise.race([options.query(fromIndex), unanswered]).finally(() => clearTimeout(timer));
+    if (!messages) {
+      // No answer yet: ask again at the next pull, and keep waiting for what
+      // the journal says is on its way as if this ask had not happened.
+      publication = true;
+      for (const [id, until] of awaited) awaited.set(id, Math.max(until, now() + FOLLOW_UP_SETTLE_MS));
+      if (pendingUntil > askedAt) pendingUntil = Math.max(pendingUntil, now() + FOLLOW_UP_SETTLE_MS);
+      return [];
+    }
     for (const message of messages) { awaited.delete(message.id); returned.add(message.id); }
     return messages;
   };

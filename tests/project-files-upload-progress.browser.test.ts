@@ -215,6 +215,27 @@ it('one way up: the address bar (no Up button), and Share has its own icon, the 
     await page.keyboard.press('Backspace');
     await page.waitForURL(/\/files\/site$/);
   });
+  await step('Backspace right after opening a folder goes up from it, not from the folder still on screen', async () => {
+    // CI, 2026-12-19: the page shows the folder before while the next one's reads
+    // are on their way; Up from there skipped a level (site/docs → the project's root).
+    await page.locator('#files-body .files-row[data-name="docs"]').waitFor();
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const held = async (route: import('playwright').Route) => { await released; await route.continue().catch(() => {}); };
+    await page.route('**/api/**', held);
+    try {
+      await page.locator('#files-body .files-link', { hasText: 'docs' }).click();
+      await page.waitForURL(/\/files\/site\/docs$/);
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press('Backspace');
+      await page.waitForURL(/\/files\/site$/, { timeout: 2_000 });
+    } finally {
+      release();
+      await page.unroute('**/api/**', held);
+    }
+    await page.locator('#files-body .files-row[data-name="docs"]').waitFor();
+    expect(new URL(page.url()).pathname).toMatch(/\/files\/site$/);
+  });
   await step('Share is not an arrow: one icon for files and conversations, unlike Upload', async () => {
     await page.locator('#files-share:not([hidden])').waitFor();
     const icons = await page.evaluate(() => {

@@ -180,8 +180,8 @@ it('shoots the store screenshots', async () => {
   await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.map((b: any) => b.online), { timeout: 15_000 }).toEqual([true]);
   await popup.close();
 
-  // Sites are open by default; the pictures show a person who chose “Ask me first”, so a new site asks.
-  await api('PATCH', '/api/user/browser', { otherSites: 'ask' });
+  // Sites open freely under Balanced; the pictures show a person whose Autonomy asks before opening one.
+  await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask' } });
   const userId = ((await (await fetch(`${url}/api/session`, { headers: { cookie } })).json()) as { user: { id: string } }).user.id;
   const repo = await h.makeRepo(newId('office'));
   const project = await h.store.createProject('Office', { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
@@ -208,7 +208,8 @@ it('shoots the store screenshots', async () => {
     return found;
   };
   /**
-   * The task page with its card, scrolled so the message containing `from` starts the view (nothing cut off above),
+   * The task page with the ask on its Status card (Needs you, with its buttons: the ask's one place on the page),
+   * the conversation scrolled so the message containing `from` starts the view (nothing cut off above),
    * cropped above the message box: at a readable size the box can't show whole as well, and half a box looks broken.
    */
   const taskPage = async (from: string) => {
@@ -217,10 +218,11 @@ it('shoots the store screenshots', async () => {
     const slug = (text: string) => text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 48);
     const organization = (await h.store.getOrganization(project.organizationId ?? 'org_personal'))!;
     await page.goto(`${url}/${organization.slug || slug(organization.name)}/${slug(project.name)}/tasks/${task.num}`);
-    await page.locator('.browser-ask').first().waitFor();
-    await enlarged(page);
-    // The conversation and its card, full width: the details rail folded away.
-    if (await page.locator('#tp-rail-toggle[aria-expanded="true"]').count()) { await page.locator('#tp-rail-toggle').click(); await page.mouse.move(640, 790); }
+    const ask = page.locator('#task-status .todo-item:has([data-todo-action])').first();
+    await ask.waitFor();
+    // Wide enough that the rail sits beside the conversation, not over it.
+    await enlarged(page, SIZE.width);
+    await page.mouse.move(640, 790);
     // Unrelated to the picture: tavya's offer to set up push alerts (a person dismisses it the same way).
     if (await page.locator('#alert-dismiss').count()) { await page.locator('#alert-dismiss').click(); await page.mouse.move(100, 600); }
     // The agent's steps folded (one line, as once it has finished), and no echo of the rail's shortcut key.
@@ -234,7 +236,7 @@ it('shoots the store screenshots', async () => {
       thread.scrollTop += element.getBoundingClientRect().top - thread.getBoundingClientRect().top - 16;
       // The crop: everything from the message box down keeps its place, unseen.
       document.querySelector('#ck-thread > .ck-end').style.visibility = 'hidden';
-      const asks = thread.querySelector('.browser-ask').closest('.msg').getBoundingClientRect();
+      const asks = document.querySelector('#task-status .todo-item [data-todo-action]').closest('.todo-item').getBoundingClientRect();
       return { page: document.scrollingElement.scrollHeight - innerHeight, top: element.getBoundingClientRect().top - thread.getBoundingClientRect().top,
         asks: innerHeight - asks.bottom };
     });
@@ -249,8 +251,10 @@ it('shoots the store screenshots', async () => {
   const siteCard = await card(new RegExp(SHOP.replace('.', '\\.')));
   let page = await taskPage('Order a box of A4');
   await save(page, '2-allow-site');
+  // Allowed in one click from the Status card: the ask's one place on the task page.
+  await page.locator(`#task-status .todo-item[data-todo-id="elicitation:${siteCard.id}"] [data-todo-action]`, { hasText: 'Allow once' }).click();
+  await expect.poll(async () => (await api('GET', `/api/tasks/${task.id}/elicitations`)).find((c: any) => c.id === siteCard.id)?.status, { timeout: 10_000 }).toBe('accepted');
   await page.close();
-  await api('POST', `/api/tasks/${task.id}/elicitations/${siteCard.id}`, { action: 'accept' });
   await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(0);
   let seen = (await replies()).length;
   const message = async (text: string) => h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text });
@@ -280,7 +284,7 @@ it('shoots the store screenshots', async () => {
   page = await context.newPage();
   await page.setViewportSize(SIZE);
   await page.goto(`${url}/profile`);
-  const log = page.locator('details.browser-log');
+  const log = page.locator('[data-personal="browser"] details.browser-log');
   await log.waitFor();
   await log.locator('summary').click();
   // Only the Browser section (the browser, who may use it, the sites and the log open), enlarged to fill the picture:
@@ -302,7 +306,7 @@ it('shoots the store screenshots', async () => {
   const pad = 12;
   // The section narrowed until, padded, it has the picture's shape, so it fills the frame top to bottom (no empty bands).
   const narrowed = await section.evaluate((element: any, { pad, ratio }: { pad: number; ratio: number }) => {
-    for (let width = element.getBoundingClientRect().width; width > 560; width -= 4) {
+    for (let width = element.getBoundingClientRect().width; width > 420; width -= 4) {
       element.style.width = `${width}px`;
       const box = element.getBoundingClientRect();
       if ((box.width + 2 * pad) / (box.height + 2 * pad) <= ratio) return true;

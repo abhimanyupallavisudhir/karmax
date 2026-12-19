@@ -11,11 +11,11 @@ import { changesFromDiff } from '../domain/file-activity.js';
 import { OUTSIDE_SHARE, type ShareRoot } from '../domain/file-shares.js';
 import {
   Folders, applyChanges, clearPlace, countPlace, deleteOrganizationTexts, feedCandidates, feedsToRun, indexedPlace, indexedPlaces, lockPlace, noteFeeds,
-  notePlace, onIndexWork, placesToIndex, putFolderListing, restartFeed, searchIndex, sharedTrigrams, sweepGone, updateFeed, updatePlace,
+  notePlace, onIndexWork, placesToIndex, putFolderListing, restartFeed, searchIndex, sharedTrigrams, sweepGone, updateFeed, updatePlace, feedPlaces, type DeriveFeed, type FeedCursor,
   type IndexEntry, type IndexHit, type IndexedPlace, type SearchArea, type SearchCursor,
 } from '../store/file-search.js';
-import { enqueueDerivations, textsLock, type DeriveSighting } from '../store/derivatives.js';
-import { DERIVE_PRIORITY, EXTRACTORS, extractorsSignature } from '../domain/derivatives.js';
+import { backfillRoom, enqueueDerivations, textsLock, type DeriveSighting } from '../store/derivatives.js';
+import { DERIVE_PRIORITY, EXTRACTORS, extractorsSignature, type DeriverSpec } from '../domain/derivatives.js';
 import { FileNotFoundError, splitPath } from '../world/project-files.js';
 import type { ProjectFiles } from '../world/project-files.js';
 import type { FilesActivity, FilesCaller, Layout } from './files-activity.js';
@@ -322,13 +322,46 @@ function areaIn(place: string, placeSegments: string[], segments: string[], file
 const SLICE_MS = 5_000;
 /** Rows of the name index one feed step reads at most. */
 const FEED_ROWS = 2_000;
-/** One extractor's backfill jobs an organization has queued at most while a feed runs (the deriver drains them; the feed tops them up). */
+/**
+ * One extractor's backfill jobs an organization has queued at most while a
+ * feed runs (the deriver drains them; the feed tops them up). Each extractor
+ * has its own: OCR's backlog holds back OCR only, and an organization's
+ * feeds queue at most EXTRACTORS.length × this.
+ */
 export const FEED_QUEUED_MAX = 1_000;
-/** How soon a feed held back by a full queue looks again. */
+/** How soon an extractor found with a full queue is looked at again, at first: doubled at each look that finds it still full, up to FEED_RETRY_MAX_MS. */
 const FEED_RETRY_MS = 2_000;
+const FEED_RETRY_MAX_MS = 60_000;
+/** Feeds read at a time while looking for one with an extractor that has room. */
+const FEED_PAGE = 50;
+/** How long a held feed trusts its project's organization as last read (a project moved to another organization is counted against its new one after this). */
+const FEED_ORGANIZATION_MS = 10 * 60_000;
 /** Whether some text extractor wants a file (by its name and size). */
 const extractable = (name: string, size: number | undefined) => EXTRACTORS.some((extractor) => extractor.accepts({ name, ...(size !== undefined ? { size } : {}) }));
 const nameOfPath = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+/**
+ * Each extractor's place in a feed, as its row keeps them: the place most of
+ * them share (the first extractor's on a tie) in `modified`/`entry`, every
+ * other one in `cursors`; done once every extractor is through.
+ */
+function packPlaces(feed: DeriveFeed, places: ReadonlyMap<string, FeedCursor>): Pick<DeriveFeed, 'modified' | 'entry' | 'cursors' | 'done'> {
+  const shared = new Map<string, { place: { modified: number; entry: string }; n: number }>();
+  for (const extractor of EXTRACTORS) {
+    const place = places.get(extractor.name);
+    if (!place || place === 'done') continue;
+    const key = `${place.modified}\0${place.entry}`;
+    const counted = shared.get(key) ?? shared.set(key, { place, n: 0 }).get(key)!;
+    counted.n++;
+  }
+  if (!shared.size) return { modified: feed.modified, entry: feed.entry, done: true };
+  const main = [...shared.values()].reduce((best, next) => (next.n > best.n ? next : best)).place;
+  const cursors: Record<string, FeedCursor> = {};
+  for (const extractor of EXTRACTORS) {
+    const place = places.get(extractor.name)!;
+    if (place === 'done' || place.modified !== main.modified || place.entry !== main.entry) cursors[extractor.name] = place;
+  }
+  return { modified: main.modified, entry: main.entry, ...(Object.keys(cursors).length ? { cursors } : {}), done: false };
+}
 const TIP_CHECK_MS = 10 * 60_000;
 /**
  * Files and folders a walk writes per second by default (KARMAX_FILE_INDEX_RATE):
@@ -356,8 +389,19 @@ export class FilesIndexer {
   private readonly tipChecks = new Map<string, number>();
   /** Whether this indexer has noted every project's extraction feed (once a start). */
   private feedsNoted = false;
-  /** A feed found its organization's queue full this run: wake again in FEED_RETRY_MS. */
-  private feedHeld = false;
+  /**
+   * Extractors found with a full queue (`organization\0extractor`): not counted
+   * again before `until`, which backs off while it stays full — an OCR
+   * backlog of weeks costs a count a minute, not one every 2 s per feed.
+   */
+  private readonly feedHolds = new Map<string, { until: number; delay: number }>();
+  /** The earliest hold among the feeds this run passed over: when to look again. */
+  private feedHeldUntil: number | undefined;
+  private feedRetry: ReturnType<typeof setTimeout> | undefined;
+  /** Each feed's organization, as last read: a held feed is passed over without a query for FEED_ORGANIZATION_MS (one served reads it again). */
+  private readonly feedOrganizations = new Map<string, { organizationId: string; at: number }>();
+  /** Feeds whose places could not be read, told once. */
+  private readonly feedWarned = new Set<string>();
   /** Folders and files written this second, for the rate (KARMAX_FILE_INDEX_RATE). */
   private bucket = { at: 0, used: 0 };
 
@@ -382,6 +426,7 @@ export class FilesIndexer {
     this.halted = true;
     onIndexWork(undefined);
     if (this.timer) clearTimeout(this.timer);
+    if (this.feedRetry) clearTimeout(this.feedRetry);
     await this.running;
   }
 
@@ -395,11 +440,13 @@ export class FilesIndexer {
       } while (this.again && !this.stopped && this.deps.store);
     })().finally(() => {
       this.running = undefined;
-      // A feed held back by a full queue tops it up again soon (the deriver drains it), not at the next idle tick.
-      if (this.feedHeld && !this.stopped) {
-        this.feedHeld = false;
-        const retry = setTimeout(() => { void this.wake(); }, FEED_RETRY_MS);
-        retry.unref?.();
+      // A feed held back by a full queue tops it up again when its hold ends (the deriver drains it), not at the next idle tick.
+      if (this.feedHeldUntil !== undefined && !this.stopped) {
+        const delay = Math.max(0, this.feedHeldUntil - this.now());
+        this.feedHeldUntil = undefined;
+        if (this.feedRetry) clearTimeout(this.feedRetry);
+        this.feedRetry = setTimeout(() => { this.feedRetry = undefined; void this.wake(); }, delay);
+        this.feedRetry.unref?.();
       }
     });
     return this.running;
@@ -704,46 +751,139 @@ export class FilesIndexer {
 
   /**
    * One step of a project's extraction backfill (`file_text_feeds`): the files
-   * its name index holds, after the feed's cursor (by modified, id: one index
-   * range), that an extractor wants and has not made, queued at backfill
-   * priority — never more than FEED_QUEUED_MAX of one extractor's backfill
-   * queued for the organization, so the queue fills as fast as the deriver
-   * drains it and a Photos view's thumbnails keep their own room. Resumable
-   * (the cursor is written with what it queued), rate-limited with the walk.
+   * its name index holds, after each extractor's place in it (by modified, id:
+   * one index range), that the extractor wants and has not made, queued at
+   * backfill priority — never more than FEED_QUEUED_MAX of one extractor's
+   * backfill queued for the organization, so the queue fills as fast as the
+   * deriver drains it and a Photos view's thumbnails keep their own room.
+   * Only extractors with room take part: one whose queue is full keeps its
+   * place (the files after it are its to read later), while the others go
+   * on. Resumable (each place is written with what it queued), rate-limited
+   * with the walk.
    */
   private async feed(): Promise<boolean> {
     const db = this.deps.store.db;
     if (!this.feedsNoted) { await noteFeeds(db, extractorsSignature(), this.now()); this.feedsNoted = true; }
-    for (const feed of await feedsToRun(db)) {
-      if (this.halted) return false;
-      const organizationId = (await this.deps.store.getProject(feed.projectId))?.organizationId;
-      if (!organizationId) { await updateFeed(db, feed.projectId, { ...feed, done: true, updatedAt: this.now() }); return true; }
-      const counts = await db.prepare(`SELECT deriver, COUNT(*) AS n FROM derive_jobs WHERE organizationId = ? AND state = 'queued' AND priority = ?
-        AND deriver IN (${EXTRACTORS.map(() => '?').join(', ')}) GROUP BY deriver`).all(organizationId, DERIVE_PRIORITY.backfill, ...EXTRACTORS.map((e) => e.name)) as Array<{ n: unknown }>;
-      const room = (this.deps.feedQueuedMax ?? FEED_QUEUED_MAX) - Math.max(0, ...counts.map((row) => Number(row.n)));
-      // Its organization's extractors are busy enough: another project's turn, this one later.
-      if (room <= 0) { this.feedHeld = true; await updateFeed(db, feed.projectId, { ...feed, updatedAt: this.now() }); continue; }
-      const rows = await feedCandidates(db, feed.projectId, feed, FEED_ROWS);
-      const allowed = new Map<string, Promise<boolean>>();
-      const sightings: DeriveSighting[] = [];
-      let cursor = { modified: feed.modified, entry: feed.entry }, read = 0;
-      for (const row of rows) {
-        if (sightings.length >= room) break;
-        cursor = { modified: row.modified, entry: row.id };
-        read++;
-        if (!row.source || !row.place || !extractable(row.name, row.size)) continue;
-        let on = allowed.get(row.place);
-        if (!on) allowed.set(row.place, on = contentIndexing(this.deps.store, feed.projectId, row.place).catch(() => false));
-        if (!(await on)) continue;
-        sightings.push({ source: row.source, projectId: feed.projectId, place: row.place, path: row.folder ? `${row.folder}/${row.name}` : row.name, version: '',
-          name: row.name, ...(row.size !== undefined ? { size: row.size } : {}) });
+    for (let after: DeriveFeed | undefined; ;) {
+      const page = await feedsToRun(db, FEED_PAGE, after);
+      for (const feed of page) {
+        if (this.halted) return false;
+        const organizationId = await this.feedOrganization(feed.projectId);
+        if (!organizationId) { await updateFeed(db, feed.projectId, { ...feed, cursors: undefined, done: true, updatedAt: this.now() }); return true; }
+        if (feed.cursorsState === 'unreadable' && !this.feedWarned.has(feed.projectId)) {
+          this.feedWarned.add(feed.projectId);
+          console.warn(`[file search] feed of ${feed.projectId}: its extractors' places cannot be read; each starts again from the first file (what was queued or made already is not queued again)`);
+        }
+        const places = await feedPlaces(db, feed, EXTRACTORS.map((extractor) => extractor.name));
+        const waiting = EXTRACTORS.filter((extractor) => places.get(extractor.name) !== 'done');
+        const room = await this.feedRoom(organizationId, waiting.map((extractor) => extractor.name));
+        // Extractors at one place read the index together, each up to its own room.
+        const groups = new Map<string, { from: { modified: number; entry: string }; extractors: DeriverSpec[] }>();
+        for (const extractor of waiting) {
+          const from = places.get(extractor.name) as { modified: number; entry: string };
+          if (!room.get(extractor.name)) continue;
+          const key = `${from.modified}\0${from.entry}`;
+          if (!groups.has(key)) groups.set(key, { from, extractors: [] });
+          groups.get(key)!.extractors.push(extractor);
+        }
+        if (waiting.length && !groups.size) {
+          // Every extractor it still needs is full: left as it is (no write), looked at again when the first hold ends.
+          const until = Math.min(...waiting.map((extractor) => this.feedHolds.get(`${organizationId}\0${extractor.name}`)?.until ?? this.now()));
+          this.feedHeldUntil = Math.min(this.feedHeldUntil ?? Number.POSITIVE_INFINITY, until);
+          continue;
+        }
+        // Served: its organization as it is now (a project can move to another; the cache only lets a held feed be passed over cheaply).
+        this.feedOrganizations.delete(feed.projectId);
+        if ((await this.feedOrganization(feed.projectId)) !== organizationId) return true;
+        let read = 0, fed = 0;
+        for (const group of groups.values()) {
+          const step = await this.feedFrom(feed.projectId, organizationId, group.from, group.extractors, room);
+          read += step.read;
+          fed += step.fed;
+          for (const [name, place] of step.places) places.set(name, place);
+        }
+        // Written only if nothing restarted or moved the feed meanwhile (contents turned on again, another release): else the next step reads it as it is now.
+        await updateFeed(db, feed.projectId, { ...packPlaces(feed, places), fed: feed.fed + fed, read: feed.read + read, updatedAt: this.now() }, feed);
+        await this.pace(read);
+        return true;
       }
-      const fed = sightings.length ? await enqueueDerivations(db, organizationId, sightings, { priority: DERIVE_PRIORITY.backfill, registry: EXTRACTORS, now: this.now() }) : 0;
-      await updateFeed(db, feed.projectId, { ...cursor, done: rows.length < FEED_ROWS && read === rows.length, fed: feed.fed + fed, read: feed.read + read, updatedAt: this.now() });
-      await this.pace(read);
-      return true;
+      if (page.length < FEED_PAGE) return false;
+      after = page.at(-1);
     }
-    return false;
+  }
+
+  private async feedOrganization(projectId: string): Promise<string | undefined> {
+    const known = this.feedOrganizations.get(projectId);
+    if (known && this.now() - known.at < FEED_ORGANIZATION_MS) return known.organizationId;
+    this.feedOrganizations.delete(projectId);
+    const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? undefined;
+    if (organizationId) {
+      if (this.feedOrganizations.size >= 10_000) this.feedOrganizations.delete(this.feedOrganizations.keys().next().value!);
+      this.feedOrganizations.set(projectId, { organizationId, at: this.now() });
+    }
+    return organizationId;
+  }
+
+  /** Each extractor's room in the organization's queue; one held (found full a moment ago) is not counted again before its hold ends. */
+  private async feedRoom(organizationId: string, extractors: readonly string[]): Promise<Map<string, number>> {
+    const now = this.now();
+    const hold = (name: string) => this.feedHolds.get(`${organizationId}\0${name}`);
+    const look = extractors.filter((name) => (hold(name)?.until ?? 0) <= now);
+    const room = await backfillRoom(this.deps.store.db, organizationId, look, this.deps.feedQueuedMax ?? FEED_QUEUED_MAX);
+    for (const name of extractors) {
+      if (!room.has(name)) { room.set(name, 0); continue; }
+      const key = `${organizationId}\0${name}`;
+      if (room.get(name)! > 0) { this.feedHolds.delete(key); continue; }
+      const delay = Math.min(FEED_RETRY_MAX_MS, hold(name) ? hold(name)!.delay * 2 : FEED_RETRY_MS);
+      this.feedHolds.set(key, { until: now + delay, delay });
+    }
+    return room;
+  }
+
+  /** The extractors at one place in a project's feed, each queueing what it wants up to its room; where each is then. */
+  private async feedFrom(projectId: string, organizationId: string, from: { modified: number; entry: string }, extractors: readonly DeriverSpec[],
+    room: ReadonlyMap<string, number>): Promise<{ read: number; fed: number; places: Map<string, FeedCursor> }> {
+    const db = this.deps.store.db;
+    const rows = await feedCandidates(db, projectId, from, FEED_ROWS);
+    // Each job carries the version its place's index was read at (a walk's, else the indexed one), so it opens
+    // that commit or snapshot (a Git mirror that holds it asks origin nothing) rather than whatever the tip is then.
+    const versions = new Map((await indexedPlaces(db, projectId)).map((place) => [place.place, place.walkVersion ?? place.version ?? '']));
+    const taken = new Map<string, DeriveSighting[]>(extractors.map((extractor) => [extractor.name, []]));
+    const places = new Map<string, FeedCursor>(extractors.map((extractor) => [extractor.name, from]));
+    const full = new Set<string>();
+    const allowed = new Map<string, Promise<boolean>>();
+    let read = 0;
+    for (const row of rows) {
+      if (full.size === extractors.length) break;
+      read++;
+      const open = extractors.filter((extractor) => !full.has(extractor.name));
+      const file = { name: row.name, ...(row.size !== undefined ? { size: row.size } : {}) };
+      const wanting = row.source && row.place ? open.filter((extractor) => extractor.accepts(file)) : [];
+      let indexed = false;
+      if (wanting.length) {
+        let on = allowed.get(row.place);
+        if (!on) allowed.set(row.place, on = contentIndexing(this.deps.store, projectId, row.place).catch(() => false));
+        indexed = await on;
+      }
+      for (const extractor of open) {
+        if (indexed && wanting.includes(extractor)) {
+          const sightings = taken.get(extractor.name)!;
+          // Its queue is full: it stays before this file, and reads it when it has room again.
+          if (sightings.length >= room.get(extractor.name)!) { full.add(extractor.name); continue; }
+          sightings.push({ source: row.source!, projectId, place: row.place, path: row.folder ? `${row.folder}/${row.name}` : row.name, version: versions.get(row.place) ?? '', ...file });
+        }
+        places.set(extractor.name, { modified: row.modified, entry: row.id });
+      }
+    }
+    // Through the index: each extractor that was not stopped by its room is done.
+    if (rows.length < FEED_ROWS && read === rows.length)
+      for (const extractor of extractors) if (!full.has(extractor.name)) places.set(extractor.name, 'done');
+    let fed = 0;
+    for (const extractor of extractors) {
+      const sightings = taken.get(extractor.name)!;
+      if (sightings.length) fed += await enqueueDerivations(db, organizationId, sightings, { priority: DERIVE_PRIORITY.backfill, registry: [extractor], now: this.now() });
+    }
+    return { read, fed, places };
   }
 
   /** Every project's places, noted for a walk when the index has not seen them (boot, then now and then). */

@@ -117,12 +117,17 @@ export async function indexTaskHistory(store: Store, taskId: string, scrubbing: 
     const seqs = [...new Set(steps.flatMap((s) => [Number(s.last), ...(s.detail == null ? [] : [Number(s.detail)])]))];
     const events = new Map((await store.eventsBySeq(taskId, seqs)).map((event) => [event.seq, event.payload as Row]));
     const entries: Pending[] = [];
+    const emptied: string[] = [];
     for (const step of steps) {
       const latest = events.get(Number(step.last));
-      if (!latest || (latest.kind === 'message' && !latest.bySubagent)) continue;
+      // A message is the conversation's, indexed with it; an interrupted one never reached it.
+      if (!latest || (latest.kind === 'message' && !latest.bySubagent && !latest.interrupted)) continue;
+      // An emptied interrupted copy: its attempt completed the message after
+      // all, which the conversation has. A row indexed before it was emptied goes.
+      if (latest.interrupted && !latest.title) { emptied.push(`e:${Number(step.first)}`); continue; }
       const detail = latest.detail ?? (step.detail == null ? undefined : events.get(Number(step.detail))?.detail);
       const text = [latest.title, detail].filter((part) => typeof part === 'string' && part).join('\n');
-      const who = latest.bySubagent ? 'subagent' : String(latest.kind ?? 'step');
+      const who = latest.bySubagent ? 'subagent' : latest.interrupted ? 'interrupted' : String(latest.kind ?? 'step');
       entries.push({ ref: `e:${Number(step.first)}`, ts: Number(step.startedAt), kind: 'step', who: scrubbing.scrub(who),
         text: keptText(scrubbing.scrub(text)), digest: String(step.last) });
     }
@@ -130,6 +135,8 @@ export async function indexTaskHistory(store: Store, taskId: string, scrubbing: 
     await db.transaction(async () => {
       await db.lock(`task-history:${taskId}`);
       await upsert(store, taskId, scope, entries);
+      if (emptied.length) await db.prepare(`DELETE FROM task_history WHERE taskId = ? AND ref IN (${emptied.map(() => '?').join(', ')})`)
+        .run(taskId, ...emptied);
       await db.prepare('UPDATE task_history_state SET steps = CASE WHEN steps > ? THEN steps ELSE ? END WHERE taskId = ?').run(next, next, taskId);
     });
     result.steps += entries.length;

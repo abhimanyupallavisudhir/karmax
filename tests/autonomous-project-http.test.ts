@@ -9,7 +9,7 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { CEO_PROJECT_NAME as ORGANIZATION_COORDINATOR_PROJECT } from '../src/domain/coordinator.js';
 
 /**
- * Autonomous projects and organizations over HTTP (wiki features/autonomy): the
+ * Autonomous projects and organizations over HTTP (wiki features/autonomous-projects): the
  * flag on New project and New organization, and the project's own route, which
  * the console and agents use alike.
  */

@@ -60,6 +60,7 @@ import {
   AgentProfile,
   TaskView,
   AttentionAsk,
+  TaskNeeds,
   ChildTaskSummary,
   ForkTaskSummary,
   ReviewInfo,
@@ -154,6 +155,8 @@ import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES
 import { paymentMerchantMatches } from '../util/payment-merchant.js';
 import { previewHostname } from '../gateway/previews.js';
 import { SETTLES_REQUESTS, settleTaskRequests, tasksWithOpenRequests } from '../platform/settled-requests.js';
+import { OPEN_CONNECTION } from '../integrations/connection-requests.js';
+import { ELICITATION_OPEN_FOR_MS } from '../platform/mcp-elicitations.js';
 import { avatarOfTask } from '../platform/avatars.js';
 import { reportError } from '../platform/error-reports.js';
 import { withPullRequestStates } from '../integrations/github-pr.js';
@@ -165,11 +168,12 @@ import { coordinatorSetting } from '../domain/coordinator.js';
 import { agentHistoryArchive, type AgentHistoryArchive, type AgentHistoryRow } from './agent-histories.js';
 import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
+import { carries, completesMessage, liveSpeaker, sameAttempt, settlesLiveOutput, unsettledDraft, type AttemptRecord, type LiveDraft } from '../domain/live-output.js';
 import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
 import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, POSTGRES_JSON_FUNCTION, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
-  sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
+  sqliteStepTriggers, stepKey, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { FILE_ACTIVITY_TABLE_NAMES, activityFeed, activityHead, changedUnder, deletePlaceFileRows, insertFileActivity, loggedVersions, migrateFileActivity, versionSeq, type FeedCursor } from './file-activity.js';
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
@@ -301,9 +305,10 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
 /** Approval asks, the events that decide them, and the events that only silence
  * them (a person ignored the ask; the task still waits on it). As SQL lists. */
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
-const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
+const APPROVAL_ASK_TYPES = ['credential.approval-requested', 'permission.approval-requested',
   'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
-  'spend.approval-requested', 'relay.approval-requested', 'environment.approval-requested']);
+  'spend.approval-requested', 'relay.approval-requested', 'environment.approval-requested'];
+const APPROVAL_ASKS = sqlList(APPROVAL_ASK_TYPES);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
   'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
   'spend.approval-resolved', 'relay.approval-resolved', 'environment.approval-resolved'];
@@ -312,13 +317,16 @@ const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.res
  * when the relay comes online. Raised as `relay.approval-requested`, it is no
  * approval (nobody can grant it), so it lists as `needs-you` of its own, beside
  * any approval rather than in its place (pramana#292). As SQL, over events `e`. */
-const TURN_ON_ASK = "(e.type='relay.approval-requested' AND json_extract(e.payload, '$.want')='online')";
+// COALESCE: an approval's event has no `want`, and `NOT (… AND NULL)` is NULL, which would leave it out.
+const TURN_ON_ASK = "(e.type='relay.approval-requested' AND COALESCE(json_extract(e.payload, '$.want'), '')='online')";
 const isTurnOnAsk = (ev: { type: string; payload: Record<string, unknown> }) => ev.type === 'relay.approval-requested' && ev.payload.want === 'online';
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
   'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed', 'environment.approval-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
 const APPROVAL_DISMISSALS = sqlList(APPROVAL_DISMISSAL_TYPES);
 const APPROVAL_SILENCERS = sqlList([...APPROVAL_DECISION_TYPES, ...APPROVAL_DISMISSAL_TYPES]);
+/** An app connection's request that stopped asking (connected, declined, failed…), over events `r`: its record's status, announced as `connection.updated`. */
+const CONNECTION_STOPPED_ASKING = `(r.type='connection.updated' AND COALESCE(json_extract(r.payload, '$.status'), '') NOT IN (${sqlList(OPEN_CONNECTION)}))`;
 
 /**
  * Does an event type mean "a human is being asked to review this"? Such events
@@ -428,6 +436,9 @@ export interface ApprovalLedgerEntry {
   kind: 'top-up' | 'give' | 'set' | 'unlimited' | 'budget' | 'migration';
   amount: number; currency: string; by?: string; counterpart?: string; note?: string; createdAt: number;
 }
+
+/** An approval row of For me as a needs read saw it (`Store.approvalRowsOf`). */
+export interface ApprovalRowSeen { id: string; seq: number; requestId?: string }
 
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
@@ -1687,6 +1698,15 @@ export class Store {
         taskId TEXT NOT NULL, userId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL, putAway INTEGER NOT NULL DEFAULT 0, follow INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (taskId, userId, itemId)
       );
+      -- What a task waits on from people, from the requests' own records (src/platform/task-needs.ts):
+      -- one row per task with an open request or Needs-you step, rewritten when one opens or closes.
+      -- Every list row and the task header read it, so they say the same thing.
+      CREATE TABLE IF NOT EXISTS task_needs (
+        taskId TEXT PRIMARY KEY, projectId TEXT NOT NULL, organizationId TEXT NOT NULL,
+        kinds TEXT NOT NULL, open INTEGER NOT NULL, urgency INTEGER NOT NULL, updatedAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_needs_org ON task_needs(organizationId);
+      CREATE INDEX IF NOT EXISTS idx_task_needs_project ON task_needs(projectId);
       -- Bookmarked messages of a task's conversation (wiki features/bookmarks),
       -- shared with whoever reads the task; \`text\` is the message as it was pinned.
       CREATE TABLE IF NOT EXISTS task_bookmarks (
@@ -1697,6 +1717,15 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS task_tags (
         taskId TEXT NOT NULL, tagId TEXT NOT NULL, PRIMARY KEY (taskId, tagId)
+      );
+      -- Autonomy (wiki features/autonomy): every change of a person's (later an organization's or
+      -- project's) table, \`before\` and \`after\` as JSON, for the change history and Undo (revert to
+      -- \`version - 1\` if nobody changed it since). \`by\`: who (user:<id>, or the task an agent acted in);
+      -- \`via\`: profile | card | api | migration | extension | undo. The table itself lives in kv (autonomy-table:…).
+      CREATE TABLE IF NOT EXISTS autonomy_changes (
+        scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, version INTEGER NOT NULL,
+        before TEXT, after TEXT NOT NULL, by TEXT NOT NULL, via TEXT NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (scope_kind, scope_id, version)
       );
       CREATE TABLE IF NOT EXISTS saved_views (
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL,
@@ -2948,6 +2977,7 @@ export class Store {
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_needs', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES, ...DAV_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
@@ -4075,6 +4105,7 @@ export class Store {
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_needs', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
       for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES, ...DAV_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
@@ -6212,6 +6243,10 @@ export class Store {
     // an already-finished task is not a repeated delete over the same rows.
     const settledNow = PRUNE_OUTPUT_STATUS.has(view.status) && !PRUNE_OUTPUT_STATUS.has(prev?.lastView?.status ?? '');
     if (settledNow) (await this.pruneAgentOutput(taskId));
+    // A failed task keeps its stream for people to read, but no turn of it streams
+    // on: what its agents showed becomes interrupted messages now, also when no
+    // turn recorded its end (reconcile found its run dead: a worker that died).
+    else if (view.status === 'failed' && prev?.lastView?.status !== 'failed') (await this.settleAllLiveOutput(taskId));
     if (['done', 'cancelled', 'failed'].includes(view.status)) (await this.retireTaskSpendRequests(taskId, view.status));
     if (prev && SETTLES_REQUESTS.has(view.status) && !SETTLES_REQUESTS.has(prev.lastView?.status ?? ''))
       (await this.settleRequests(prev.projectId, taskId, view.status));
@@ -6538,6 +6573,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_status_seen WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM task_needs WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_subscribers WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_follows WHERE taskId = ?').run(taskId));
@@ -7665,14 +7701,22 @@ export class Store {
 
   /** Approval asks on a task that still ask someone: neither answered nor
    * ignored since they were (last) raised. A request passed on to other people
-   * is raised again, so an earlier Ignore no longer silences it. */
+   * is raised again, so an earlier Ignore no longer silences it. It agrees with
+   * the records' rule (`openRequests`, src/platform/task-needs.ts) for every
+   * kind and state (tests/task-needs-kinds.test.ts): an app connection that
+   * stopped asking says so with `connection.updated` (no decision event unless
+   * a sweep resumes its task), and an MCP question expires by age. */
   private async hasPendingApprovals(taskId: string): Promise<boolean> {
     return Boolean((await this.db.prepare(`SELECT 1 FROM events e
       WHERE e.taskId=? AND e.type IN (${APPROVAL_ASKS}) AND NOT ${TURN_ON_ASK}
-        AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId
-          AND r.type IN (${APPROVAL_SILENCERS}) AND r.seq > e.seq
-          AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
-      LIMIT 1`).get(taskId)));
+        AND NOT (e.type='mcp.elicitation-requested' AND e.ts < ?)
+        AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId AND r.seq > e.seq
+          AND (((r.type IN (${APPROVAL_SILENCERS}) OR ${CONNECTION_STOPPED_ASKING})
+              AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
+            -- A spend put off ("Not now") is its Status item's: the task's put-aside list, announced as ask.dismissed.
+            OR (r.type='ask.dismissed' AND e.type='spend.approval-requested'
+              AND json_extract(r.payload, '$.itemId') = ('spend:' || json_extract(e.payload, '$.requestId')))))
+      LIMIT 1`).get(taskId, Date.now() - ELICITATION_OPEN_FOR_MS)));
   }
 
   /** The people a task still asks to turn their computer's relay on: its turn-on asks neither ticked nor put aside. */
@@ -7695,12 +7739,40 @@ export class Store {
     return dropped;
   }
 
+  /** Whom a request asks (an `APPROVAL_ASK_TYPES` event): the people it lists as
+   * one of the task's inbox rows. The ingest and the boot repair share it. */
+  private async approvalRecipients(task: { id: string; projectId: string }, organizationId: string,
+    ev: { type: string; payload: Record<string, unknown> }): Promise<string[]> {
+    if (ev.type === 'credential.approval-requested' || ev.type === 'connection.requested') {
+      // Whom it asks: a sub-task's parent (`task:<id>`, its agent is told,
+      // no person is) or the people the parent passed it on to.
+      if (Array.isArray(ev.payload.audience)) return this.humanAudience(task.id, ev.payload.audience.map(String));
+      const users = (await this.humanAudience(task.id, ['@creator']));
+      // The creator is the natural first audience, while organization owners
+      // remain a deterministic resolver for automated/delegated tasks.
+      for (const member of (await this.listOrganizationMemberships(organizationId)))
+        if (member.role === 'owner') users.push(member.userId);
+      // A project's own vault item is also its maintainers' to decide (owner-authority.ts).
+      if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
+        users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
+      return users;
+    }
+    // An environment change (wiki features/project-environment): the people its task's Authorizer
+    // names who may change the project's settings, else the project's maintainers.
+    if (ev.type === 'environment.approval-requested')
+      return this.humanAudience(task.id, Array.isArray(ev.payload.audience) ? ev.payload.audience.map(String) : ['@maintainers']);
+    // A payment on a person's card, or browsing through a person's computer,
+    // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).
+    if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested')
+      return Array.isArray(ev.payload.audience) ? this.humanAudience(task.id, ev.payload.audience.map(String)) : [];
+    return Array.isArray(ev.payload.recipients) ? ev.payload.recipients.map(String) : [];
+  }
+
   /**
    * Does an outstanding approval stand in for a task's hold on a person? Only
-   * while it is listed for someone: a newer ask on the task replaces a person's
-   * approval row ("one actionable row per person and task"), and once that ask
-   * is answered the approval, still pending, would otherwise keep the hold off
-   * every list (#952 sat in Review in nobody's For me so).
+   * while it is listed for someone: an ignored request lists nobody, and the
+   * pending approval would otherwise keep the hold off every list (#952 sat in
+   * Review in nobody's For me so).
    */
   private async approvalStandsForHold(taskId: string): Promise<boolean> {
     return !!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='approval-requested' AND subject IS NULL LIMIT 1").get(taskId))
@@ -7795,8 +7867,11 @@ export class Store {
    *
    *  - one row per (user, task, kind) — a repeat of the same ask updates the row
    *    in place and keeps its original age, instead of stacking a new one;
-   *  - at most one ACTIONABLE row per (user, task) — a new ask supersedes the
-   *    previous one, because it is what the task needs from you *now*;
+   *  - at most one HOLD row per (user, task) — a new hold (review, question,
+   *    assignment) supersedes the previous one, because it is what the task needs
+   *    from you *now*; a request you decide (`approval-requested`) and a step you
+   *    take (`needs-you`) stand beside it until answered. For me draws all of a
+   *    task's rows as one row (attentionAsks groups them by task);
    *  - a row is DELETED the moment its ask is discharged (the task stopped
    *    waiting on a human, every approval was resolved, the task finished).
    *
@@ -7902,37 +7977,10 @@ export class Store {
         const mentioned = ev.payload.principal as PrincipalRef | undefined;
         if (mentioned) users = (await this.expandPrincipal(mentioned, task.projectId));
       }
-    } else if (ev.type === 'credential.approval-requested' || ev.type === 'connection.requested') {
-      kind = 'approval-requested'; actionable = true;
-      if (Array.isArray(ev.payload.audience)) {
-        // Whom it asks: a sub-task's parent (`task:<id>`, its agent is told,
-        // no person is) or the people the parent passed it on to.
-        users = (await this.humanAudience(task.id, ev.payload.audience.map(String)));
-      } else {
-        users = (await this.humanAudience(task.id, ['@creator']));
-        // The creator is the natural first audience, while organization owners
-        // remain a deterministic resolver for automated/delegated tasks.
-        for (const member of (await this.listOrganizationMemberships(project.organizationId)))
-          if (member.role === 'owner') users.push(member.userId);
-        // A project's own vault item is also its maintainers' to decide (owner-authority.ts).
-        if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
-          users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
-      }
-    } else if (ev.type === 'environment.approval-requested') {
-      // An environment change (wiki features/project-environment): the people its task's Authorizer
-      // names who may change the project's settings, else the project's maintainers.
-      kind = 'approval-requested'; actionable = true;
-      users = await this.humanAudience(task.id, Array.isArray(ev.payload.audience) ? ev.payload.audience.map(String) : ['@maintainers']);
-    } else if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested') {
-      // A payment on a person's card, or browsing through a person's computer,
-      // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).
-      // Turning that computer on is their step, not an approval (TURN_ON_ASK).
+    } else if (APPROVAL_ASK_TYPES.includes(ev.type)) {
+      // Turning a person's computer on is their step, not an approval (TURN_ON_ASK).
       kind = isTurnOnAsk(ev) ? 'needs-you' : 'approval-requested'; actionable = true;
-      users = Array.isArray(ev.payload.audience) ? (await this.humanAudience(task.id, ev.payload.audience.map(String))) : [];
-    } else if (ev.type === 'permission.approval-requested' || ev.type === 'authorization.approval-requested'
-      || ev.type === 'repository-access.approval-requested' || ev.type === 'mcp.elicitation-requested') {
-      kind = 'approval-requested'; actionable = true;
-      users = Array.isArray(ev.payload.recipients) ? ev.payload.recipients.map(String) : [];
+      users = (await this.approvalRecipients(task, project.organizationId, ev));
     } else if (isReviewRequestEvent(ev.type)) {
       kind = 'review-requested'; actionable = true; users = (await this.reviewAudience(task));
     } else if (ev.type.includes('escalat')) {
@@ -7991,6 +8039,9 @@ export class Store {
     for (const userId of new Set(users)) {
       const preferences = (await this.getDeliveryPreferences(userId, project.organizationId));
       if (!actionable && !preferences.routine) continue;
+      // A request a parent passed on with its note (`via`) is the question that note was
+      // escalated as, asked on the request's card: it replaces that question's row.
+      if (kind === 'approval-requested' && ev.payload.via) (await this.deleteInbox("userId=? AND taskId=? AND kind='escalated'", [userId, task.id]));
       const existing = (await this.db.prepare('SELECT id, urgency FROM inbox WHERE userId=? AND taskId=? AND kind=?')
         .get(userId, task.id, kind)) as { id: string; urgency: number | string } | undefined;
       const louder = (row: { urgency: number | string }) => !!requested && urgencyRank(requested) > Number(row.urgency);
@@ -8040,9 +8091,14 @@ export class Store {
         // An ask supersedes a reply that asked nothing.
         if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned' AND actionable=0", [userId, task.id]));
       } else if (actionable && kind !== 'needs-you') {
-        // A step the person takes stands beside what else the task asks of them,
-        // neither replacing nor replaced: approving the rest must not hide it (pramana#292).
-        (await this.deleteInbox("userId=? AND taskId=? AND (actionable=1 OR kind='mentioned') AND kind<>'needs-you'", [userId, task.id]));
+        // A newer hold replaces an older one, but the requests they decide and the
+        // steps they take stand beside it until each is answered: an agent's question
+        // asked while a card is open hid the card from For me (pramana#292), and
+        // approving the rest must not hide a step. A request replaces a hold, unless
+        // that hold is a question still open (it is answered apart from the request).
+        const standing = kind === 'approval-requested' && (await this.personAsksOpen(task.id))
+          ? "('needs-you', 'approval-requested', 'escalated')" : "('needs-you', 'approval-requested')";
+        (await this.deleteInbox(`userId=? AND taskId=? AND (actionable=1 OR kind='mentioned') AND kind NOT IN ${standing}`, [userId, task.id]));
       }
       const item: InboxItem = { id: newId('inbox'), organizationId: project.organizationId, userId, eventSeq,
         taskId: task.id, kind, urgency: requested ?? DEFAULT_URGENCY[kind], unread: true, actionable, createdAt: ev.ts };
@@ -8089,6 +8145,7 @@ export class Store {
       && !(await this.personAsksOpen(String(row.taskId))))
       dropped += (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [String(row.taskId)]));
     (await this.moveTurnOnAsksToSteps());
+    (await this.restoreRequestRows());
     if ((await this.db.prepare("SELECT 1 FROM inbox WHERE kind='approval-requested' LIMIT 1").get())) {
       dropped += (await this.deleteInbox(`subject IS NULL AND kind='approval-requested' AND taskId NOT IN (
         SELECT e.taskId FROM events e
@@ -8101,6 +8158,56 @@ export class Store {
       dropped += (await this.dischargeTurnOnSteps(String(row.taskId)));
     (await this.backfillEscalations());
     return dropped;
+  }
+
+  /**
+   * List again the requests still open whose rows an older build deleted: a
+   * newer ask on the task (an agent's question) replaced its approval row, and the
+   * request stayed open in nobody's For me (pramana#292's browser cards). Quietly,
+   * as raiseHold does: listed, unread, nobody notified again. Idempotent: a person
+   * with the task's approval row is left alone. Returns how many rows it listed.
+   *
+   * Open is the request's own record saying so (task-needs' `openRequests`, the
+   * one pending rule the label, task_needs and the Status card share), never the
+   * events alone: a request can close without its closing event (an organization
+   * card's spend, #1566; an app connection on a failed task). The events only find
+   * candidates and whom each asked. Done, cancelled and failed tasks are left out.
+   */
+  async restoreRequestRows(): Promise<number> {
+    const asks = (await this.db.prepare(`SELECT e.seq, e.taskId, e.type, e.payload, e.ts FROM events e JOIN tasks t ON t.id=e.taskId
+      WHERE e.type IN (${APPROVAL_ASKS}) AND NOT ${TURN_ON_ASK}
+        AND COALESCE(json_extract(t.lastView, '$.status'), '') NOT IN ('done', 'cancelled', 'failed')
+        AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId
+          AND r.type IN (${APPROVAL_SILENCERS}) AND r.seq > e.seq
+          AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
+      ORDER BY e.seq`).all()) as Array<{ seq: number | string; taskId: string; type: string; payload: string; ts: number | string }>;
+    if (!asks.length) return 0;
+    // Imported here: the request services read the store (a cycle at module load).
+    const { openRequests } = await import('../platform/task-needs.js');
+    const open = new Map<string, Set<string>>();
+    let restored = 0;
+    for (const ask of asks) {
+      const task = (await this.getTaskShallow(String(ask.taskId)));
+      const project = task && (await this.getProject(task.projectId));
+      if (!task || !project?.organizationId) continue;
+      let payload: Record<string, unknown>;
+      try { payload = JSON.parse(String(ask.payload)) as Record<string, unknown>; } catch { continue; }
+      const missing: string[] = [];
+      for (const userId of new Set((await this.approvalRecipients(task, project.organizationId, { type: String(ask.type), payload }))))
+        if (!(await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND kind='approval-requested'").get(userId, task.id))) missing.push(userId);
+      if (!missing.length) continue;
+      // A read that fails lists nothing again for that task, never on a guess; the next boot looks again.
+      if (!open.has(task.id)) open.set(task.id, new Set((await openRequests(this, project.organizationId, task.id, { lean: true, strict: true })
+        .catch(() => [])).map((request) => request.id)));
+      if (!open.get(task.id)!.has(String(payload.requestId ?? ''))) continue;
+      for (const userId of missing) {
+        restored += Number((await this.db.prepare(`INSERT OR IGNORE INTO inbox
+          (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
+          VALUES (?, ?, ?, ?, ?, 'approval-requested', ?, 1, 1, ?)`).run(newId('inbox'), project.organizationId, userId,
+            Number(ask.seq), task.id, urgencyRank(normalizeUrgency(payload.urgency, DEFAULT_URGENCY['approval-requested'])), Number(ask.ts))).changes);
+      }
+    }
+    return restored;
   }
 
   /**
@@ -8636,6 +8743,127 @@ export class Store {
    * since: the rule of seenState in src/domain/todos.ts), for
    * the tasks of these projects that have any. One read for a whole list.
    */
+  /** A task's needs (task_needs; src/platform/task-needs.ts): set, or cleared with none. Returns whether it changed. */
+  async setTaskNeeds(taskId: string, scope: { projectId: string; organizationId: string }, needs: TaskNeeds | undefined): Promise<boolean> {
+    const before = (await this.taskNeedsFor([taskId])).get(taskId);
+    const same = !!before === !!needs && (!needs || (before!.kinds.join(',') === needs.kinds.join(',') && before!.open === needs.open
+      && before!.urgency === needs.urgency));
+    if (same) return false;
+    if (!needs) (await this.db.prepare('DELETE FROM task_needs WHERE taskId=?').run(taskId));
+    else (await this.db.prepare(`INSERT INTO task_needs (taskId, projectId, organizationId, kinds, open, urgency, updatedAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(taskId) DO UPDATE SET projectId=excluded.projectId, organizationId=excluded.organizationId,
+      kinds=excluded.kinds, open=excluded.open, urgency=excluded.urgency, updatedAt=excluded.updatedAt`)
+      .run(taskId, scope.projectId, scope.organizationId, JSON.stringify(needs.kinds), needs.open, needs.urgency, Date.now()));
+    return true;
+  }
+
+  private static taskNeedsRow(row: { kinds: unknown; open: unknown; urgency: unknown }): TaskNeeds {
+    let kinds: string[] = [];
+    try { const parsed = JSON.parse(String(row.kinds)); if (Array.isArray(parsed)) kinds = parsed.map(String); } catch { /* unreadable: none */ }
+    return { kinds, open: Number(row.open), urgency: Number(row.urgency) };
+  }
+
+  /** The needs of these tasks (one indexed read per 500). */
+  async taskNeedsFor(taskIds: readonly string[]): Promise<Map<string, TaskNeeds>> {
+    const out = new Map<string, TaskNeeds>();
+    const ids = [...new Set(taskIds)];
+    for (let i = 0; i < ids.length; i += 500) {
+      const chunk = ids.slice(i, i + 500);
+      const rows = (await this.db.prepare(`SELECT taskId, kinds, open, urgency FROM task_needs WHERE taskId IN (${chunk.map(() => '?').join(', ')})`)
+        .all(...chunk)) as Array<{ taskId: string; kinds: unknown; open: unknown; urgency: unknown }>;
+      for (const row of rows) out.set(String(row.taskId), Store.taskNeedsRow(row));
+    }
+    return out;
+  }
+
+  /** Every task of an organization (or of these projects) that needs someone: the table holds only those, so this is small. */
+  async taskNeedsIn(scope: { organizationId: string } | { projectIds: readonly string[] }): Promise<Map<string, TaskNeeds>> {
+    const out = new Map<string, TaskNeeds>();
+    const rows = 'organizationId' in scope
+      ? (await this.db.prepare('SELECT taskId, kinds, open, urgency FROM task_needs WHERE organizationId=?').all(scope.organizationId))
+      : scope.projectIds.length ? (await this.db.prepare(`SELECT taskId, kinds, open, urgency FROM task_needs WHERE projectId IN (${scope.projectIds.map(() => '?').join(', ')})`)
+        .all(...scope.projectIds)) : [];
+    for (const row of rows as Array<{ taskId: string; kinds: unknown; open: unknown; urgency: unknown }>) out.set(String(row.taskId), Store.taskNeedsRow(row));
+    return out;
+  }
+
+  /** How loudly each of a task's requests was asked (its latest ask event's `urgency`, else the kind's default). */
+  async requestUrgencies(taskId: string): Promise<Map<string, number>> {
+    const rows = (await this.db.prepare(`SELECT payload FROM events WHERE taskId=? AND type IN (${APPROVAL_ASKS}) ORDER BY seq`).all(taskId)) as Array<{ payload: string }>;
+    const out = new Map<string, number>();
+    for (const row of rows) {
+      let payload: Record<string, unknown>;
+      try { payload = JSON.parse(String(row.payload)) as Record<string, unknown>; } catch { continue; }
+      if (typeof payload.requestId !== 'string') continue;
+      out.set(payload.requestId, urgencyRank(normalizeUrgency(payload.urgency, DEFAULT_URGENCY['approval-requested'])));
+    }
+    return out;
+  }
+
+  /** The tasks to read again at boot: each with needs, an approval row, an open Needs-you step, or an approval ask in its events since `since`. */
+  async taskNeedsCandidates(since: number): Promise<string[]> {
+    const rows = (await this.db.prepare(`SELECT taskId FROM task_needs
+      UNION SELECT taskId FROM inbox WHERE kind='approval-requested' AND subject IS NULL
+      UNION SELECT taskId FROM task_todos WHERE section = 'you' AND done = 0 AND deletedAt IS NULL AND (status IS NULL OR status <> 'dropped')
+      UNION SELECT DISTINCT taskId FROM events WHERE ts >= ? AND type IN (${APPROVAL_ASKS}, 'spend.requested')`).all(since)) as Array<{ taskId: string }>;
+    return rows.map((row) => String(row.taskId));
+  }
+
+  /**
+   * A task's approval rows as they stand now (one per person, pointing at the
+   * newest ask it was raised for), with that ask's request: read before the
+   * task's requests are, so only these may be dropped by that read.
+   */
+  async approvalRowsOf(taskId: string): Promise<ApprovalRowSeen[]> {
+    const rows = (await this.db.prepare(`SELECT i.id AS id, i.eventSeq AS seq, json_extract(e.payload, '$.requestId') AS requestId FROM inbox i
+      LEFT JOIN events e ON e.seq = i.eventSeq
+      WHERE i.taskId=? AND i.kind='approval-requested' AND i.subject IS NULL`).all(taskId)) as
+      Array<{ id: string; seq: number | string; requestId?: string | null }>;
+    return rows.map((row) => ({ id: String(row.id), seq: Number(row.seq), requestId: row.requestId == null ? undefined : String(row.requestId) }));
+  }
+
+  /**
+   * Drop the approval rows of a task that no open request stands behind: the
+   * one rule For me and the bell follow, whatever events were or were not
+   * recorded (#1566: an organization card's approval recorded none). A row is
+   * one person's for the task and points at the newest ask it was raised for
+   * (`eventSeq`); it stands for that request and every earlier one. So a row
+   * goes only when its own request is not among `openIds` (read from the
+   * records) and no open request was asked at or before it.
+   *
+   * Only rows in `seen` go, as they were seen *before* the records were read
+   * (`approvalRowsOf`), and only if still pointing at the same ask (re-checked
+   * in the delete). A request's record is written before the event that asks
+   * it, and the row with or after that event, so a row seen before the read
+   * has its request's record visible to the read: commit order cannot hide an
+   * open request from it (on Postgres, sequence numbers may commit out of
+   * order). A row made or raised again meanwhile is not dropped by this read.
+   * Returns how many rows it dropped (with their queued notifications).
+   */
+  async dischargeClosedRequestRows(taskId: string, openIds: readonly string[], seen: readonly ApprovalRowSeen[]): Promise<number> {
+    if (!seen.length) return 0;
+    const open = new Set(openIds);
+    // When each open request was first asked: a row raised later stands for it too.
+    let firstOpenAsk = Number.POSITIVE_INFINITY;
+    if (open.size) {
+      const asks = (await this.db.prepare(`SELECT MIN(seq) AS seq FROM events WHERE taskId=? AND type IN (${APPROVAL_ASKS}, 'spend.requested')
+        AND json_extract(payload, '$.requestId') IN (${[...open].map(() => '?').join(', ')})`).get(taskId, ...open)) as { seq?: number | string | null } | undefined;
+      // An open request with no ask event (an older build's): every row may stand for it.
+      firstOpenAsk = asks?.seq == null ? 0 : Number(asks.seq);
+    }
+    let dropped = 0;
+    for (const row of seen) {
+      if (row.requestId && open.has(row.requestId)) continue;
+      if (firstOpenAsk <= row.seq) continue;
+      // Re-checked as it is deleted: a row raised again since it was seen (another eventSeq) stays.
+      const gone = (await this.db.prepare('DELETE FROM inbox WHERE id=? AND eventSeq = ? RETURNING id').all(row.id, row.seq)) as Array<{ id: string }>;
+      if (!gone.length) continue;
+      (await deleteRows(this.db, 'delivery_outbox', 'inboxId', [row.id]));
+      dropped += 1;
+    }
+    return dropped;
+  }
+
   async statusUnseenCounts(userId: string, projectIds: readonly string[]): Promise<Map<string, number>> {
     if (!projectIds.length) return new Map();
     const rows = (await this.db.prepare(`SELECT td.taskId AS taskId, COUNT(*) AS n FROM task_todos td
@@ -8646,6 +8874,13 @@ export class Store {
         AND ((s.at IS NULL AND td.seenAllAt IS NULL) OR (s.follow = 1 AND s.at < COALESCE(td.changedAt, td.updatedAt)))
       GROUP BY td.taskId`).all(userId, ...projectIds)) as Array<{ taskId: string; n: number | string }>;
     return new Map(rows.map((row) => [String(row.taskId), Number(row.n)]));
+  }
+
+  /** How many open Needs-you steps (list items, not asks) a task's Status card has. */
+  async openStatusStepCount(taskId: string): Promise<number> {
+    const row = (await this.db.prepare(`SELECT COUNT(*) AS n FROM task_todos td WHERE td.taskId=? AND td.deletedAt IS NULL AND td.section = 'you' AND td.done = 0
+      AND (td.status IS NULL OR td.status <> 'dropped')`).get(taskId)) as { n: number | string } | undefined;
+    return Number(row?.n ?? 0);
   }
 
   /** Open Needs-you steps (list items, not asks) of the tasks of these projects: For me lists them. */
@@ -9479,10 +9714,16 @@ export class Store {
       // A task's events append under its row, so they commit in seq order and
       // its inbox (one actionable row per user) is rewritten one event at a time.
       (await this.lockTask(ev.taskId));
+      // A turn's start or end settles what its agent showed before it (settleLiveOutput).
+      const settles = settlesLiveOutput(ev);
+      if (settles) (await this.settleLiveOutput(ev.taskId, settles.speaker, settles.which));
       const info = (await this.db
         .prepare('INSERT INTO events (taskId, type, ts, payload, origin) VALUES (?, ?, ?, ?, ?)')
         .run(ev.taskId, ev.type, ev.ts, jsonText(ev.payload), PROCESS_EVENT_ORIGIN));
       const seq = Number(info.lastInsertRowid);
+      // A message its attempt completed after all carries what was kept of it: that copy is dropped.
+      const completes = completesMessage(ev);
+      if (completes) (await this.dropCarriedInterruptions(ev.taskId, completes));
       if (ev.type === 'view.updated' && ev.payload.status === 'done')
         (await this.db.prepare('UPDATE tasks SET completedAt=? WHERE id=? AND completedAt IS NULL').run(ev.ts, ev.taskId));
       (await this.materializeInbox(seq, ev));
@@ -9504,11 +9745,123 @@ export class Store {
   async appendLiveOutput(ev: KarmaxEvent): Promise<number> {
     return this.db.transaction(async () => {
       (await this.lockTask(ev.taskId));
-      (await this.db.prepare(`DELETE FROM events WHERE type = 'agent.output' AND taskId = ?
-        AND json_extract(payload, '$.source') = 'assistant' AND json_extract(payload, '$.role') = ?`)
-        .run(ev.taskId, String((ev.payload as { role?: unknown }).role ?? '')));
+      const next = ev.payload as LiveDraft;
+      const speaker = liveSpeaker(next);
+      // One row per agent and attempt: it replaces only its own attempt's last
+      // (Agent 1 beside the main one, or an old attempt still streaming beside
+      // its retry, never replaces another's). Those of attempts that are over
+      // were settled when they ended (settlesLiveOutput).
+      for (const draft of await this.liveDrafts(ev.taskId)) {
+        // (One that names no turn, written before drafts did, is replaced by any.)
+        if (draft.speaker === speaker && (sameAttempt(draft.payload, next) || draft.payload.turnId == null))
+          (await this.db.prepare('DELETE FROM events WHERE seq = ?').run(draft.seq));
+      }
       return this.appendEvent(ev);
     });
+  }
+
+  /** A task's drafts: its assistants' streamed text (one SELECT; parsed here, never matched in SQL). */
+  private async liveDrafts(taskId: string): Promise<{ seq: number; ts: number; speaker: string; payload: LiveDraft }[]> {
+    const rows = (await this.db.prepare(`SELECT seq, ts, payload FROM events WHERE type = 'agent.output' AND taskId = ?
+      AND json_extract(payload, '$.source') = 'assistant' ORDER BY seq`).all(taskId)) as { seq: number; ts: number; payload: string }[];
+    return rows.map((row) => {
+      const payload = JSON.parse(row.payload) as LiveDraft;
+      return { seq: Number(row.seq), ts: Number(row.ts), speaker: liveSpeaker(payload), payload };
+    });
+  }
+
+  /** What an agent showed people stays in the conversation. Its streamed text
+   *  (a draft: `agent.output`, one row per agent and attempt) is replaced by
+   *  its attempt's next publication and deleted when the task ends; an attempt
+   *  that is over without the message that completes it (a lost world, a
+   *  deploy, a person's Stop, a retry) would leave nothing of what was read
+   *  (pramana#231). So each draft of `speaker` (every agent's when undefined)
+   *  that `which` names is kept as an interrupted message (`agent.activity` of
+   *  kind `message`, `interrupted: true`, at the time it was last shown) unless
+   *  its own turn and attempt carry it (unsettledDraft), then deleted. Callers
+   *  hold the task's lock. */
+  async settleLiveOutput(taskId: string, speaker: string | undefined, which: (draft: LiveDraft) => boolean = () => true): Promise<number> {
+    let settled = 0;
+    for (const draft of await this.liveDrafts(taskId)) {
+      if (speaker !== undefined && draft.speaker !== speaker) continue;
+      if (!which(draft.payload)) continue;
+      // One that names no turn (written before drafts did) cannot be placed: left as before.
+      if (typeof draft.payload.turnId !== 'string' || draft.payload.attempt == null) continue;
+      if ((await this.keepInterruptedText(taskId, draft.payload, draft.ts)) !== undefined) settled++;
+      (await this.db.prepare('DELETE FROM events WHERE seq = ?').run(draft.seq));
+    }
+    return settled;
+  }
+
+  /** Every draft a task's agents still show, kept unless carried: a task that
+   *  failed (also one reconcile found dead, which recorded no turn's end) or
+   *  ended. */
+  async settleAllLiveOutput(taskId: string): Promise<number> {
+    return this.db.transaction(async () => {
+      (await this.lockTask(taskId));
+      return this.settleLiveOutput(taskId, undefined);
+    });
+  }
+
+  /** Keep `draft` as an interrupted message of its attempt at time `ts`,
+   *  unless its attempt carries it or kept it already (unsettledDraft): its
+   *  seq, else undefined. settleLiveOutput's write, and the operator's for text
+   *  found only in a session (restore-interrupted-message). */
+  async keepInterruptedText(taskId: string, draft: LiveDraft, ts: number): Promise<number | undefined> {
+    return this.db.transaction(async () => {
+      (await this.lockTask(taskId));
+      if (typeof draft.turnId !== 'string' || draft.attempt == null) return undefined;
+      const kept = unsettledDraft(draft, await this.attemptRecord(taskId, draft));
+      if (!kept) return undefined;
+      return this.appendEvent({ taskId, type: 'agent.activity', ts, payload: kept });
+    });
+  }
+
+  /** What would become of `draft` (the operator's dry run): the message that
+   *  keepInterruptedText would write, or undefined. Reads only, also on a
+   *  read-only database: steps not counted yet (`stepsPending`) are counted
+   *  first by the write, so the answer may change. */
+  async interruptedTextPreview(taskId: string, draft: LiveDraft): Promise<{ message?: Record<string, unknown>; stepsPending: boolean }> {
+    const stepsPending = !!(await this.db.prepare('SELECT 1 FROM agent_steps_pending WHERE taskId = ?').get(taskId));
+    if (typeof draft.turnId !== 'string' || draft.attempt == null) return { stepsPending };
+    const message = unsettledDraft(draft, await this.attemptRecord(taskId, draft, { count: false }));
+    return { ...(message ? { message } : {}), stepsPending };
+  }
+
+  /** What one attempt recorded that decides whether its draft is carried,
+   *  read through its steps (one row each, by key): its turn marker first, and
+   *  only if it did not complete, the latest of its messages. */
+  private async attemptRecord(taskId: string, of: { turnId?: unknown; attempt?: unknown }, opts: { count?: boolean } = {}): Promise<AttemptRecord> {
+    if (opts.count !== false) await this.countBeforeRead(taskId);
+    const turn = stepKey(this.db.dialect, `${String(of.turnId)}/${String(of.attempt)}`);
+    const marker = (await this.db.prepare(`SELECT e.payload FROM agent_steps s JOIN events e ON e.seq = s.last
+      WHERE s.taskId = ? AND s.turn = ? AND s.step = ?`).get(taskId, turn, 'turn')) as { payload: string } | undefined;
+    if (marker && (JSON.parse(marker.payload) as { phase?: unknown }).phase === 'completed') return { completed: true, messages: [], kept: [] };
+    const rows = (await this.db.prepare(`SELECT s.step, e.payload FROM agent_steps s JOIN events e ON e.seq = s.last
+      WHERE s.taskId = ? AND s.turn = ? AND json_extract(e.payload, '$.kind') = 'message' ORDER BY s.first`).all(taskId, turn)) as { step: string; payload: string }[];
+    const messages: string[] = [];
+    const kept: { step: string; title: string }[] = [];
+    for (const row of rows) {
+      const said = JSON.parse(row.payload) as { id?: unknown; kind?: unknown; phase?: unknown; title?: unknown; interrupted?: unknown; bySubagent?: unknown };
+      if (said.kind !== 'message' || typeof said.title !== 'string') continue;
+      if (said.interrupted) kept.push({ step: String(said.id), title: said.title });
+      else if (said.phase === 'completed' && !said.bySubagent) messages.push(said.title);
+    }
+    return { completed: false, messages, kept };
+  }
+
+  /** An attempt that completed a message after its draft was kept (an old
+   *  attempt still running beside its retry) said it after all: each of its
+   *  interrupted messages that message holds is emptied, so it is not shown
+   *  twice. Callers hold the task's lock. */
+  private async dropCarriedInterruptions(taskId: string, message: { title: string; turnId?: unknown; attempt?: unknown; role?: unknown; participant?: unknown }): Promise<void> {
+    const record = await this.attemptRecord(taskId, message);
+    for (const kept of record.kept) {
+      if (!kept.title || !carries(message.title, kept.title)) continue;
+      (await this.appendEvent({ taskId, type: 'agent.activity', ts: Date.now(), payload: {
+        id: kept.step, kind: 'message', phase: 'completed', interrupted: true, title: '', turnId: message.turnId, attempt: message.attempt,
+        ...(message.role != null ? { role: message.role } : {}), ...(message.participant != null ? { participant: message.participant } : {}) } }));
+    }
   }
 
   /** Append only while the task exists, atomically with that check, so work
@@ -9590,7 +9943,7 @@ export class Store {
   private async latestAgentOutput(taskId: string, after: number, final: number): Promise<EventRow[]> {
     return (await this.db.prepare(`SELECT * FROM events WHERE seq IN (SELECT MAX(seq) FROM events
       WHERE type = 'agent.output' AND taskId = ? AND seq > ? AND seq <= ? AND json_extract(payload, '$.source') = 'assistant'
-      GROUP BY json_extract(payload, '$.role'))`).all(taskId, after, final)) as EventRow[];
+      GROUP BY COALESCE(json_extract(payload, '$.participant'), json_extract(payload, '$.role')))`).all(taskId, after, final)) as EventRow[];
   }
 
   async hasMergedTaskEvent(taskId: string): Promise<boolean> {
@@ -9953,6 +10306,9 @@ export class Store {
    *  and are only useful for the live stream while the task runs. */
   async pruneAgentOutput(taskId: string): Promise<number> {
     return this.db.transaction(async () => {
+    (await this.lockTask(taskId));
+    // What its agents showed and nothing carried stays, as interrupted messages.
+    (await this.settleLiveOutput(taskId, undefined));
 
     const info = (await this.db
       .prepare("DELETE FROM events WHERE taskId = ? AND type = 'agent.output'")
@@ -14625,6 +14981,22 @@ export class Store {
       if (change) await this.db.prepare('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(key, JSON.stringify(state));
       return state;
     });
+  }
+
+  /** Record one change of an autonomy table (its new version), in the same order as the kv write that made it. */
+  async appendAutonomyChange(change: { scopeKind: string; scopeId: string; version: number; before?: string; after: string; by: string; via: string; at: number }): Promise<void> {
+    await this.db.prepare('INSERT INTO autonomy_changes (scope_kind, scope_id, version, before, after, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(change.scopeKind, change.scopeId, change.version, change.before ?? null, change.after, change.by, change.via, change.at);
+  }
+
+  /** An autonomy table's changes, newest first (or the one at `version`). */
+  async autonomyChanges(scopeKind: string, scopeId: string, options: { limit?: number; version?: number } = {}): Promise<Array<{ version: number; before?: string; after: string; by: string; via: string; at: number }>> {
+    const rows = (options.version !== undefined
+      ? await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? AND version=?').all(scopeKind, scopeId, options.version)
+      : await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? ORDER BY version DESC LIMIT ?')
+        .all(scopeKind, scopeId, Math.max(1, Math.min(options.limit ?? 50, 500)))) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({ version: Number(row.version), ...(row.before ? { before: String(row.before) } : {}), after: String(row.after),
+      by: String(row.by), via: String(row.via), at: Number(row.at) }));
   }
 
   async kvHas(k: string): Promise<boolean> { return !!(await this.db.prepare('SELECT 1 FROM kv WHERE k=?').get(k)); }

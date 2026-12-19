@@ -1,0 +1,439 @@
+/**
+ * Autonomy (wiki features/autonomy; design: planned/autonomy): one table per
+ * person saying what agents acting for them may do without asking. Pure: no
+ * I/O, so the server, tests and the console's model agree.
+ *
+ * Rows are kinds of things agents do (Read · Act · Sensitive · Security ·
+ * Money · Lending); cells say who agrees first: nobody (`do`), the person's
+ * Authorizer (`authorizer`), or the person (`ask`). Order of strictness:
+ * ask > authorizer > do, per row. A preset fills every row; Customize
+ * overrides single cells; exceptions loosen or tighten one place (a site, an
+ * app, an item); a task may only be stricter (its preset, and its creating
+ * task's, row by row).
+ */
+
+export const ROWS = ['read', 'act', 'sensitive', 'security', 'money', 'lending'] as const;
+export type Row = typeof ROWS[number];
+export const CELLS = ['do', 'authorizer', 'ask'] as const;
+export type Cell = typeof CELLS[number];
+/** An exception's cell: a table cell, or `block` (never, whatever the table says). */
+export type ExceptionCell = Cell | 'block';
+export const PRESETS_ORDER = ['careful', 'balanced', 'delegated', 'full'] as const;
+export type Preset = typeof PRESETS_ORDER[number];
+export type Table = Record<Row, Cell>;
+
+/** The four presets (planned/autonomy § Rows). Money is never `authorizer`: a payment from the person's money is theirs. */
+export const PRESETS: Readonly<Record<Preset, Readonly<Table>>> = {
+  careful: { read: 'do', act: 'ask', sensitive: 'ask', security: 'ask', money: 'ask', lending: 'ask' },
+  balanced: { read: 'do', act: 'do', sensitive: 'ask', security: 'ask', money: 'ask', lending: 'ask' },
+  delegated: { read: 'do', act: 'do', sensitive: 'authorizer', security: 'authorizer', money: 'ask', lending: 'authorizer' },
+  // Money `do` = within the task's budget: budgets are invariants outside this table.
+  full: { read: 'do', act: 'do', sensitive: 'do', security: 'do', money: 'do', lending: 'do' },
+};
+export const DEFAULT_PRESET: Preset = 'balanced';
+
+/** The glossary's words for the console (web/app.js mirrors them). */
+export const ROW_LABELS: Readonly<Record<Row, string>> = {
+  read: 'Read and browse', act: 'Act', sensitive: 'Sensitive places', security: 'Security', money: 'Money', lending: 'Lending access',
+};
+export const CELL_LABELS: Readonly<Record<ExceptionCell, string>> = { do: 'Do', authorizer: 'Authorizer', ask: 'Ask me', block: 'Blocked' };
+export const PRESET_LABELS: Readonly<Record<Preset, string>> = { careful: 'Careful', balanced: 'Balanced', delegated: 'Delegated', full: 'Full' };
+
+/** Where an action happens: a site (host, or host:port for an address), an app, a personal item, a merchant. */
+export type Place = { kind: 'site' | 'app' | 'item' | 'merchant'; key: string };
+/** What an action is, finer than its row, for exceptions narrower than a row (a site allowed to *open*, downloads on one site). */
+export const ACTION_KINDS = ['open', 'download', 'upload', 'send', 'post', 'delete', 'purchase', 'account', 'share'] as const;
+export type ActionKind = typeof ACTION_KINDS[number];
+
+export interface Exception {
+  id: string;
+  /** The rows it covers (`*`: all). */
+  rows: Row[] | '*';
+  place: Place;
+  cell: ExceptionCell;
+  /** Only these kinds of action within the rows (absent: all of them). Migration keeps old per-site rules this narrow. */
+  kinds?: ActionKind[];
+  at: number; by: string; via: 'profile' | 'card' | 'migration' | 'extension' | 'api';
+}
+
+export interface AutonomySettings {
+  scope: { kind: 'user' | 'organization' | 'project'; id: string };
+  preset: Preset;
+  /** Customize: cells that differ from the preset. */
+  cells: Partial<Table>;
+  exceptions: Exception[];
+  burstBrake: boolean;
+  version: number;
+  updatedAt: number;
+  updatedBy: string;
+}
+
+export const EXCEPTIONS_MAX = 1000;
+export const isRow = (value: unknown): value is Row => typeof value === 'string' && (ROWS as readonly string[]).includes(value);
+export const isCell = (value: unknown): value is Cell => typeof value === 'string' && (CELLS as readonly string[]).includes(value);
+export const isPreset = (value: unknown): value is Preset => typeof value === 'string' && (PRESETS_ORDER as readonly string[]).includes(value);
+
+/** 0 = do, 1 = authorizer, 2 = ask, 3 = block: a higher number is stricter. */
+export const strictness = (cell: ExceptionCell): number => cell === 'block' ? 3 : CELLS.indexOf(cell);
+export const stricter = <C extends ExceptionCell>(a: C, b: C): C => strictness(a) >= strictness(b) ? a : b;
+/** Presets from strictest (careful) to loosest (full). */
+export const presetStrictness = (preset: Preset): number => PRESETS_ORDER.length - 1 - PRESETS_ORDER.indexOf(preset);
+
+export function defaultSettings(scope: AutonomySettings['scope'], preset: Preset = DEFAULT_PRESET): AutonomySettings {
+  return { scope, preset, cells: {}, exceptions: [], burstBrake: true, version: 0, updatedAt: 0, updatedBy: '' };
+}
+
+/** The table a settings record gives: its preset, with Customize's cells over it. */
+export function tableOf(settings: Pick<AutonomySettings, 'preset' | 'cells'>): Table {
+  const out = { ...PRESETS[settings.preset] };
+  for (const row of ROWS) { const cell = settings.cells?.[row]; if (isCell(cell)) out[row] = cell; }
+  return out;
+}
+
+/** Row-wise strictest of several tables (absent ones ignored). */
+export function strictestTable(...tables: Array<Partial<Table> | undefined>): Table {
+  const out = { ...PRESETS.full } as Table;
+  for (const table of tables) if (table) for (const row of ROWS) { const cell = table[row]; if (isCell(cell)) out[row] = stricter(out[row], cell); }
+  return out;
+}
+
+/** The preset a table matches exactly, else undefined ("· customized"). */
+export const presetOf = (table: Table): Preset | undefined => PRESETS_ORDER.find((preset) => ROWS.every((row) => PRESETS[preset][row] === table[row]));
+
+/** The nearest preset at least as strict as `table` in every row (rounded stricter): the loosest such preset. */
+export function nearestStricterPreset(table: Table): Preset {
+  for (const preset of [...PRESETS_ORDER].reverse()) if (ROWS.every((row) => strictness(PRESETS[preset][row]) >= strictness(table[row]))) return preset;
+  return 'careful';
+}
+
+// ── places ─────────────────────────────────────────────────────────────────
+const covers = (entry: string, host: string) => host === entry || host.endsWith(`.${entry}`);
+/** Does an exception's place cover this one? Sites: the key or a subdomain of it (an address with a port: exactly). Others: the same key. */
+export function placeCovers(rule: Place, place: Place): boolean {
+  if (rule.kind !== place.kind) return false;
+  if (rule.kind !== 'site') return rule.key === place.key;
+  // `*`: every site (the least specific: any site's own exception wins over it).
+  if (rule.key === '*') return true;
+  const key = rule.key.toLowerCase();
+  const host = place.key.toLowerCase();
+  return key.includes(':') || host.includes(':') ? key === host : covers(key, host);
+}
+
+const matches = (exception: Exception, row: Row, kind?: ActionKind) => (exception.rows === '*' || exception.rows.includes(row))
+  && (!exception.kinds || (!!kind && exception.kinds.includes(kind)));
+/** The most specific of `covering` (exceptions already known to cover the place) for `row` and `kind`: the longest key, a narrower `kinds` first on a tie, then the stricter. */
+function mostSpecific(covering: readonly Exception[], row: Row, kind?: ActionKind): Exception | undefined {
+  let best: Exception | undefined;
+  for (const exception of covering) {
+    if (!matches(exception, row, kind)) continue;
+    if (!best || exception.place.key.length > best.place.key.length
+      || (exception.place.key.length === best.place.key.length && (!!exception.kinds && !best.kinds || strictness(exception.cell) > strictness(best.cell)))) best = exception;
+  }
+  return best;
+}
+/** What decides `row` (and `kind`) among `covering`, before the table: a block covering the place, else the most specific exception. */
+type CellParts = { block: boolean; best?: Exception };
+function cellParts(covering: readonly Exception[], row: Row, kind?: ActionKind): CellParts {
+  return { block: covering.some((exception) => exception.cell === 'block' && matches(exception, row, kind)), best: mostSpecific(covering, row, kind) };
+}
+/** The cell from its parts, at a place whose sensitive entry is `specificLength` long (0: not sensitive). */
+function cellOfParts({ block, best }: CellParts, table: Table, row: Row, specificLength: number): ExceptionCell {
+  if (block) return 'block';
+  if (best && specificLength && strictness(best.cell) < strictness(table[row]) && best.place.key.length < specificLength) return table[row];
+  return best?.cell ?? table[row];
+}
+/**
+ * THE cell (decide() and isTighter both evaluate through it): a block covering the place wins; else
+ * the most specific exception, unless the place is a sensitive entry (`specific`: its sites.json
+ * entry) and the exception would loosen it from a rule broader than that entry — an allow of
+ * google.com never reaches mail.google.com; a stricter rule always does; else the table.
+ */
+function cellFrom(covering: readonly Exception[], table: Table, row: Row, specific: string | undefined, kind?: ActionKind): ExceptionCell {
+  return cellOfParts(cellParts(covering, row, kind), table, row, specific?.length ?? 0);
+}
+const coveringOf = (exceptions: readonly Exception[], place: Place | undefined) => place ? exceptions.filter((exception) => placeCovers(exception.place, place)) : [];
+/** coveringOf, indexed: a site's covering rules are those keyed by one of its domain suffixes (or `*`), found by lookup, not by a scan. */
+function coveringIndex(exceptions: readonly Exception[]): (place: Place) => Exception[] {
+  const byKey = new Map<string, Exception[]>();
+  for (const e of exceptions) { const key = `${e.place.kind}:${e.place.key.toLowerCase()}`; byKey.set(key, [...(byKey.get(key) ?? []), e]); }
+  return (place) => {
+    const host = place.key.toLowerCase();
+    if (place.kind !== 'site') return byKey.get(`${place.kind}:${host}`) ?? [];
+    const out = [...(byKey.get('site:*') ?? [])];
+    if (host.includes(':')) return [...out, ...(byKey.get(`site:${host}`) ?? [])];
+    for (let suffix = host; ; ) {
+      out.push(...(byKey.get(`site:${suffix}`) ?? []));
+      const dot = suffix.indexOf('.');
+      if (dot < 0) break;
+      suffix = suffix.slice(dot + 1);
+    }
+    return out.filter((e) => placeCovers(e.place, place));
+  };
+}
+
+/** The exception that decides `row` (and `kind`) at `place`: the most specific covering one (longest key), a narrower `kinds` first on a tie. */
+export function exceptionFor(exceptions: readonly Exception[], row: Row, place: Place | undefined, kind?: ActionKind): Exception | undefined {
+  return mostSpecific(coveringOf(exceptions, place), row, kind);
+}
+
+/** The cell for `row` (and `kind`) at `place` in a person's settings: the table's, unless an exception covers the place. A block exception covers every row. */
+export function cellAt(settings: Pick<AutonomySettings, 'preset' | 'cells' | 'exceptions'>, row: Row, place?: Place & { specific?: string }, kind?: ActionKind): ExceptionCell {
+  return cellFrom(coveringOf(settings.exceptions, place), tableOf(settings), row, place?.specific, kind);
+}
+
+// ── tighter / looser ───────────────────────────────────────────────────────
+const exceptionSignature = (e: Exception) => JSON.stringify([e.rows === '*' ? '*' : [...e.rows].sort(), e.place.kind, e.place.key.toLowerCase(), e.cell, e.kinds ? [...e.kinds].sort() : null]);
+/**
+ * A host no exception names: only `*` covers it (an empty key: no rule's key covers it, since keys are
+ * never empty). Never a made-up host name, which a rule keyed like it would also cover.
+ */
+export const UNNAMED_SITE: Place = Object.freeze({ kind: 'site', key: '' }) as Place;
+
+/** The exceptions `after` adds and the ones it drops, by what they say (a multiset difference; ids do not count). */
+export function exceptionChanges(before: AutonomySettings, after: AutonomySettings): { added: Exception[]; removed: Exception[] } {
+  const count = new Map<string, number>();
+  for (const e of before.exceptions) { const key = exceptionSignature(e); count.set(key, (count.get(key) ?? 0) + 1); }
+  const added: Exception[] = [];
+  for (const e of after.exceptions) {
+    const key = exceptionSignature(e), n = count.get(key) ?? 0;
+    if (n > 0) count.set(key, n - 1); else added.push(e);
+  }
+  const removed: Exception[] = [];
+  for (const e of before.exceptions) {
+    const key = exceptionSignature(e), n = count.get(key) ?? 0;
+    if (n > 0) { removed.push(e); count.set(key, n - 1); }
+  }
+  return { added, removed };
+}
+
+/**
+ * Do `after`'s exceptions leave every place no looser than `before`'s (tables compared by the caller)?
+ * Evaluated through cellParts/cellOfParts, as decide() evaluates, at every place a changed exception covers:
+ * - a site's cell is decided by the exceptions covering it, so every host is judged like the longest
+ *   key either side names that covers it, and a host no key names (UNNAMED_SITE) when `*` changed;
+ * - each as an ordinary host and as a sensitive one at every entry length that changes which
+ *   exception may loosen it (the step points of cellOfParts: 1 and each side's best key + 1);
+ * - every kind an exception narrows to, and none.
+ * Cost: places × rows × kinds × the exceptions covering each place: bounded by the caps on a change
+ * (EXCEPTIONS_PER_PERSON exceptions, keys of at most SITE_KEY_LABELS labels).
+ */
+function exceptionsTighter(before: AutonomySettings, after: AutonomySettings, tableBefore: Table, tableAfter: Table): boolean {
+  const { added, removed } = exceptionChanges(before, after);
+  const changed = [...added, ...removed];
+  if (!changed.length) return true;
+  const kinds = new Set<ActionKind | undefined>([undefined]);
+  for (const e of [...before.exceptions, ...after.exceptions]) for (const kind of e.kinds ?? []) kinds.add(kind);
+  const named = new Map<string, Place>();
+  for (const e of [...before.exceptions, ...after.exceptions])
+    if (e.place.key !== '*' || e.place.kind !== 'site') named.set(`${e.place.kind}:${e.place.key.toLowerCase()}`, e.place);
+  if (changed.some((e) => e.place.kind === 'site' && e.place.key === '*')) named.set('site:', UNNAMED_SITE);
+  const indexBefore = coveringIndex(before.exceptions), indexAfter = coveringIndex(after.exceptions), indexChanged = coveringIndex(changed);
+  const forRow = (list: readonly Exception[], row: Row) => list.filter((e) => e.rows === '*' || e.rows.includes(row));
+  for (const place of named.values()) {
+    const touching = indexChanged(place);
+    if (!touching.length) continue;
+    const coverBefore = indexBefore(place), coverAfter = indexAfter(place);
+    // Only a (row, kind) some changed exception matches can change (the rest compare equal sets, over a table
+    // the caller found no looser): its rows, and its kinds (all of them when one names none).
+    const rows = new Set<Row>(touching.flatMap((e) => e.rows === '*' ? [...ROWS] : e.rows));
+    const touchedKinds = touching.some((e) => !e.kinds) ? kinds : new Set<ActionKind | undefined>(touching.flatMap((e) => e.kinds ?? []));
+    for (const row of rows) {
+      const rowBefore = forRow(coverBefore, row), rowAfter = forRow(coverAfter, row);
+      for (const kind of touchedKinds) {
+        const partsBefore = cellParts(rowBefore, row, kind), partsAfter = cellParts(rowAfter, row, kind);
+        const lengths = place.kind !== 'site' ? [0] : [0, 1, (partsBefore.best?.place.key.length ?? 0) + 1, (partsAfter.best?.place.key.length ?? 0) + 1];
+        for (const length of lengths)
+          if (strictness(cellOfParts(partsAfter, tableAfter, row, length)) < strictness(cellOfParts(partsBefore, tableBefore, row, length))) return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * What `after` loosens compared with `before`, in words (for a refusal), or undefined when it is no
+ * looser anywhere (planned/autonomy § Decisions 6): the preset may only move stricter, the table
+ * may only tighten row by row, turning the burst brake off is loosening, and every place keeps a
+ * cell at least as strict. One evaluation: callers ask this once per change.
+ */
+export function loosening(before: AutonomySettings, after: AutonomySettings): string | undefined {
+  if (presetStrictness(after.preset) < presetStrictness(before.preset)) return `switch to ${PRESET_LABELS[after.preset]}`;
+  if (before.burstBrake && !after.burstBrake) return 'turn the burst brake off';
+  const tableBefore = tableOf(before), tableAfter = tableOf(after);
+  const row = ROWS.find((r) => strictness(tableAfter[r]) < strictness(tableBefore[r]));
+  if (row) return `let agents ${ROW_LABELS[row].toLowerCase()} with less checking`;
+  return exceptionsTighter(before, after, tableBefore, tableAfter) ? undefined : 'loosen an exception';
+}
+
+/** Is `after` no looser than `before` anywhere? (`loosening` says what, in one evaluation.) */
+export const isTighter = (before: AutonomySettings, after: AutonomySettings): boolean => loosening(before, after) === undefined;
+
+// ── what a change may write ────────────────────────────────────────────────
+/** Exceptions a person keeps at most (written by anyone; older stored tables are still read up to EXCEPTIONS_MAX). */
+export const EXCEPTIONS_PER_PERSON = 300;
+/** Exceptions one change by someone who may only tighten (an agent) may add, drop or edit. */
+export const EXCEPTIONS_PER_AGENT_CHANGE = 20;
+/** Labels a site key may have at most (a.b.c.d.e.f.example.com is 8). */
+export const SITE_KEY_LABELS = 8;
+const RESERVED_TLDS = new Set(['invalid', 'localhost', 'test']);
+const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+/**
+ * Why a site key is not one an exception can name, or undefined: `*`; a public host (2–8 LDH labels,
+ * not a bare top-level domain, not under .invalid, .localhost or .test); an IPv4 address; or a host,
+ * IPv4 or bracketed IPv6 address with a port (matched exactly, so it covers nothing else).
+ */
+export function siteKeyProblem(key: string): string | undefined {
+  if (key === '*') return undefined;
+  const port = /^(.+):(\d{1,5})$/.exec(key);
+  const host = port ? port[1]! : key;
+  if (port && /^\[[0-9a-f:]+\]$/.test(host)) return undefined;
+  if (IPV4.test(host)) return undefined;
+  const labels = host.split('.');
+  const plausible = labels.every((label) => LABEL.test(label)) && labels.length <= SITE_KEY_LABELS
+    && (port ? true : labels.length >= 2 && !RESERVED_TLDS.has(labels.at(-1)!) && !/^\d+$/.test(labels.at(-1)!));
+  return plausible ? undefined : `${key} is not a site an exception can name (a public host such as shop.example.com, at most ${SITE_KEY_LABELS} labels)`;
+}
+
+/**
+ * What may not be written, or undefined: new site keys must be plausible (siteKeyProblem), a person
+ * keeps at most EXCEPTIONS_PER_PERSON exceptions, and someone who may only tighten changes at most
+ * EXCEPTIONS_PER_AGENT_CHANGE (added, removed or edited) at a time. These bound isTighter's work.
+ */
+export function changeProblem(before: AutonomySettings, after: AutonomySettings, { mayLoosen, restoring = false }: { mayLoosen: boolean;
+  /** Undo: back to a table that was stored before (its keys and size were accepted then, or by the migration). */
+  restoring?: boolean }): string | undefined {
+  const { added, removed } = exceptionChanges(before, after);
+  if (!restoring) for (const e of added) if (e.place.kind === 'site') { const problem = siteKeyProblem(e.place.key); if (problem) return problem; }
+  if (!restoring && after.exceptions.length > EXCEPTIONS_PER_PERSON && after.exceptions.length > before.exceptions.length)
+    return `At most ${EXCEPTIONS_PER_PERSON} exceptions: remove some first (Profile → Autonomy), or set the table instead`;
+  if (!mayLoosen && Math.max(added.length, removed.length) > EXCEPTIONS_PER_AGENT_CHANGE)
+    return `At most ${EXCEPTIONS_PER_AGENT_CHANGE} exceptions changed at a time`;
+  return undefined;
+}
+
+// ── the card shortcuts ─────────────────────────────────────────────────────
+/** One step looser, for "Always allow <kind>": ask → authorizer (when one is chosen and the row is not Money) → do. */
+export function looserCell(row: Row, cell: Cell, authorizerChosen: boolean): Cell | undefined {
+  if (cell === 'ask') return authorizerChosen && row !== 'money' ? 'authorizer' : 'do';
+  if (cell === 'authorizer') return 'do';
+  return undefined;
+}
+
+/** The next looser preset, for "Switch to <next>" (Delegated needs an Authorizer: without one it is skipped). */
+/** The next looser preset, never skipping one (Delegated without an Authorizer is offered as “needs an Authorizer”, not passed over). */
+export function nextPreset(preset: Preset): Preset | undefined {
+  return PRESETS_ORDER[PRESETS_ORDER.indexOf(preset) + 1];
+}
+/** Does switching to this preset need an Authorizer first (its rows name one)? */
+export const presetNeedsAuthorizer = (preset: Preset) => ROWS.some((row) => PRESETS[preset][row] === 'authorizer');
+
+const CELL_PHRASE: Record<Cell, string> = { do: 'Do', authorizer: 'Authorizer', ask: 'Ask me' };
+/** One line saying which rows change between two tables, grouped by their new cell ("Sensitive places, Security, Lending access: Authorizer"). */
+export function tableDiff(from: Table, to: Table): string {
+  const groups = new Map<Cell, Row[]>();
+  for (const row of ROWS) if (from[row] !== to[row]) groups.set(to[row], [...(groups.get(to[row]) ?? []), row]);
+  if (!groups.size) return 'Nothing changes';
+  return [...groups].map(([cell, rows]) => `${rows.map((row) => ROW_LABELS[row]).join(', ')}: ${CELL_PHRASE[cell]}`).join(' · ');
+}
+
+/** The preview of switching presets, as the card shows it. */
+export function presetPreview(settings: Pick<AutonomySettings, 'preset' | 'cells'>, to: Preset): string {
+  return tableDiff(tableOf(settings), PRESETS[to]);
+}
+
+// ── validation ─────────────────────────────────────────────────────────────
+export class AutonomyValidationError extends Error {}
+
+/** A settings record as stored or sent, made safe: unknown values refused, Money never `authorizer`. */
+export function normalizeSettings(raw: unknown, scope: AutonomySettings['scope']): AutonomySettings {
+  const value = (raw && typeof raw === 'object' ? raw : {}) as Partial<AutonomySettings>;
+  const out = defaultSettings(scope, isPreset(value.preset) ? value.preset : DEFAULT_PRESET);
+  for (const row of ROWS) {
+    const cell = value.cells?.[row];
+    if (cell === undefined) continue;
+    if (!isCell(cell)) throw new AutonomyValidationError(`${row} must be do, authorizer or ask`);
+    if (row === 'money' && cell === 'authorizer') throw new AutonomyValidationError('Money is never decided by an Authorizer: do or ask');
+    if (cell !== PRESETS[out.preset][row]) out.cells[row] = cell;
+  }
+  const exceptions = Array.isArray(value.exceptions) ? value.exceptions : [];
+  if (exceptions.length > EXCEPTIONS_MAX) throw new AutonomyValidationError(`At most ${EXCEPTIONS_MAX} exceptions`);
+  out.exceptions = exceptions.map(normalizeException);
+  out.burstBrake = value.burstBrake !== false;
+  out.version = Number.isInteger(value.version) ? value.version! : 0;
+  out.updatedAt = Number(value.updatedAt) || 0;
+  out.updatedBy = typeof value.updatedBy === 'string' ? value.updatedBy : '';
+  return out;
+}
+
+export function normalizeException(raw: unknown): Exception {
+  const value = (raw && typeof raw === 'object' ? raw : {}) as Partial<Exception>;
+  const rows = value.rows === '*' ? '*' : Array.isArray(value.rows) ? value.rows : [];
+  if (rows !== '*' && (!rows.length || !rows.every(isRow))) throw new AutonomyValidationError('An exception names rows (or *)');
+  const place = value.place;
+  if (!place || !['site', 'app', 'item', 'merchant'].includes(place.kind) || typeof place.key !== 'string' || !place.key.trim())
+    throw new AutonomyValidationError('An exception names a place: {kind: site|app|item|merchant, key}');
+  const cell = value.cell;
+  if (cell !== 'block' && !isCell(cell)) throw new AutonomyValidationError('An exception’s cell is do, authorizer, ask or block');
+  if (cell === 'authorizer' && rows !== '*' && rows.includes('money')) throw new AutonomyValidationError('Money is never decided by an Authorizer');
+  // “Every row” to the Authorizer: every row but Money (a payment from the person's money is theirs).
+  const named = cell === 'authorizer' && rows === '*' ? ROWS.filter((row) => row !== 'money') : rows;
+  const kinds = Array.isArray(value.kinds) ? value.kinds.filter((kind): kind is ActionKind => (ACTION_KINDS as readonly string[]).includes(kind)) : undefined;
+  return { id: typeof value.id === 'string' && value.id ? value.id.slice(0, 64) : `ex_${Math.random().toString(36).slice(2, 10)}`,
+    rows: named === '*' ? '*' : [...new Set(named)], place: { kind: place.kind, key: place.key.trim().toLowerCase().slice(0, 300) }, cell,
+    ...(kinds?.length ? { kinds } : {}), at: Number(value.at) || 0, by: typeof value.by === 'string' ? value.by : '',
+    via: (['profile', 'card', 'migration', 'extension', 'api'] as const).find((via) => via === value.via) ?? 'api' };
+}
+
+// ── card shortcuts ─────────────────────────────────────────────────────────
+export type ShortcutKind = 'here' | 'kind' | 'preset';
+export const SHORTCUT_KINDS: readonly ShortcutKind[] = ['here', 'kind', 'preset'];
+/** What a card asked about, as its `autonomy` records it. */
+export interface CardSubject { row: Row; kind?: string; place?: Place }
+
+/**
+ * A card's "Always ▾" applied to the person's settings (a copy is edited):
+ * - `here`: an exception Do for this row at this place (this kind of action, when the card names one);
+ *   Money's stays within the task's budget, which decide() checks before any table.
+ * - `kind`: the row's cell one step looser (Ask me → Authorizer when one is chosen and the row is not Money → Do).
+ * - `preset`: the next looser preset (its rows replace any customized ones).
+ * Throws when it would change nothing it may.
+ */
+export function applyShortcut(settings: AutonomySettings, card: CardSubject, shortcut: ShortcutKind,
+  { authorizerChosen, by, at }: { authorizerChosen: boolean; by: string; at: number }): AutonomySettings {
+  const next = structuredClone(settings) as AutonomySettings;
+  if (shortcut === 'here') {
+    if (!card.place) throw new AutonomyValidationError('This card names no place to always allow');
+    const kind = (ACTION_KINDS as readonly string[]).includes(card.kind ?? '') ? card.kind as ActionKind : undefined;
+    next.exceptions = [...next.exceptions, { id: `ex_${Math.random().toString(36).slice(2, 10)}`, rows: [card.row], place: { kind: card.place.kind, key: card.place.key.toLowerCase() },
+      cell: 'do', ...(kind ? { kinds: [kind] } : {}), at, by, via: 'card' }];
+    return next;
+  }
+  if (shortcut === 'kind') {
+    const looser = looserCell(card.row, tableOf(settings)[card.row], authorizerChosen);
+    if (!looser) throw new AutonomyValidationError(`${ROW_LABELS[card.row]} is already Do`);
+    next.cells = { ...next.cells, [card.row]: looser };
+    if (PRESETS[next.preset][card.row] === looser) delete next.cells[card.row];
+    return next;
+  }
+  const preset = nextPreset(settings.preset);
+  if (!preset) throw new AutonomyValidationError('There is no looser preset');
+  if (presetNeedsAuthorizer(preset) && !authorizerChosen) throw new AutonomyValidationError(`${PRESET_LABELS[preset]} needs an Authorizer: choose one first`);
+  next.preset = preset;
+  next.cells = {};
+  return next;
+}
+
+// ── a task's field ─────────────────────────────────────────────────────────
+/** `params.autonomy`: `same` (the person's table) or a preset the task may not be looser than. */
+export type TaskAutonomy = 'same' | Preset;
+export const TASK_AUTONOMY_FIELD = 'autonomy';
+export const isTaskAutonomy = (value: unknown): value is TaskAutonomy => value === 'same' || isPreset(value);
+/** The table a task's field contributes (none for `same`). */
+export const taskTable = (value: TaskAutonomy | undefined): Table | undefined => value && value !== 'same' ? { ...PRESETS[value] } : undefined;
+/** May a running task's field change from `before` to `after`? Only stricter: `same` → a preset (it may be looser than the person's: the person's table still applies, so it is not loosening), a preset → a stricter one. */
+export function taskAutonomyTighter(before: TaskAutonomy | undefined, after: TaskAutonomy): boolean {
+  if (!before || before === 'same') return true;
+  if (after === 'same') return false;
+  return presetStrictness(after) >= presetStrictness(before);
+}

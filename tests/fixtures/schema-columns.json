@@ -205,6 +205,20 @@
    "unique": ["(id)"],
    "checks": []
   },
+  "autonomy_changes": {
+   "columns": {
+    "scope_kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "scope_id": {"notnull":true,"default":false,"type":"TEXT"},
+    "version": {"notnull":true,"default":false,"type":"INTEGER"},
+    "before": {"notnull":false,"default":false,"type":"TEXT"},
+    "after": {"notnull":true,"default":false,"type":"TEXT"},
+    "by": {"notnull":true,"default":false,"type":"TEXT"},
+    "via": {"notnull":true,"default":false,"type":"TEXT"},
+    "at": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": ["(scope_kind, scope_id, version)"],
+   "checks": []
+  },
   "cards": {
    "columns": {
     "id": {"notnull":true,"default":false,"type":"TEXT"},
@@ -925,7 +939,8 @@
     "done": {"notnull":true,"default":false,"type":"INTEGER"},
     "fed": {"notnull":true,"default":false,"type":"INTEGER"},
     "read": {"notnull":true,"default":false,"type":"INTEGER"},
-    "updatedAt": {"notnull":true,"default":false,"type":"INTEGER"}
+    "updatedAt": {"notnull":true,"default":false,"type":"INTEGER"},
+    "cursors": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(projectId)"],
    "checks": []
@@ -2165,6 +2180,19 @@
    "unique": ["(id)"],
    "checks": []
   },
+  "task_needs": {
+   "columns": {
+    "taskId": {"notnull":true,"default":false,"type":"TEXT"},
+    "projectId": {"notnull":true,"default":false,"type":"TEXT"},
+    "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
+    "kinds": {"notnull":true,"default":false,"type":"TEXT"},
+    "open": {"notnull":true,"default":false,"type":"INTEGER"},
+    "urgency": {"notnull":true,"default":false,"type":"INTEGER"},
+    "updatedAt": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": ["(taskId)"],
+   "checks": []
+  },
   "task_status_seen": {
    "columns": {
     "taskId": {"notnull":true,"default":false,"type":"TEXT"},
@@ -2799,6 +2827,21 @@
     "createdAt": {"notnull":true,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)"],
+   "checks": [],
+   "triggers": []
+  },
+  "autonomy_changes": {
+   "columns": {
+    "scope_kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "scope_id": {"notnull":true,"default":false,"type":"TEXT"},
+    "version": {"notnull":true,"default":false,"type":"BIGINT"},
+    "before": {"notnull":false,"default":false,"type":"TEXT"},
+    "after": {"notnull":true,"default":false,"type":"TEXT"},
+    "by": {"notnull":true,"default":false,"type":"TEXT"},
+    "via": {"notnull":true,"default":false,"type":"TEXT"},
+    "at": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(scope_kind, scope_id, version)"],
    "checks": [],
    "triggers": []
   },
@@ -4754,6 +4797,20 @@
     "ord": {"notnull":true,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)"],
+   "checks": [],
+   "triggers": []
+  },
+  "task_needs": {
+   "columns": {
+    "taskId": {"notnull":true,"default":false,"type":"TEXT"},
+    "projectId": {"notnull":true,"default":false,"type":"TEXT"},
+    "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
+    "kinds": {"notnull":true,"default":false,"type":"TEXT"},
+    "open": {"notnull":true,"default":false,"type":"BIGINT"},
+    "urgency": {"notnull":true,"default":false,"type":"BIGINT"},
+    "updatedAt": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(\"taskId\")"],
    "checks": [],
    "triggers": []
   },

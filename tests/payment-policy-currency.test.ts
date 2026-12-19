@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MockPaymentProvider, VaultCardProvider, evaluateSpend, paymentPromptContext, resolvePaymentPolicy } from '../src/autonomy/payments.js';
-import { spendReviewSummary } from '../src/agent/runtime.js';
+import { spendAskTitle } from '../src/platform/task-asks.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { Vault } from '../src/autonomy/vault.js';
 
@@ -109,11 +109,10 @@ describe('payment policy currency through the API', () => {
   // Round 3, item 10: the approver read "$12.50" for a 1,250 JPY request, and
   // "$125.00" for 12.500 KWD.
   it('shows the approver each amount in its own currency', () => {
-    expect(spendReviewSummary({ status: 'needs_approval', reason: 'over the task budget', currency: 'jpy' },
-      { amount: 1_250, merchant: 'shop.example.jp', why: 'domain' })).toContain('Approval needed to spend 1250 JPY at shop.example.jp');
-    expect(spendReviewSummary({ status: 'needs_funding', shortfall: 2_500, currency: 'kwd', cardId: 'card' }, { amount: 12_500 }))
-      .toContain('add 2.500 KWD to the card to pay 12.500 KWD');
-    expect(spendReviewSummary({ status: 'needs_approval', reason: 'x' }, { amount: 1_250 })).toContain('12.50 USD');
+    expect(spendAskTitle({ status: 'pending_approval', amount: 1_250, currency: 'jpy', merchant: 'shop.example.jp', cardId: 'card' }))
+      .toBe('Approve ¥1,250 at shop.example.jp');
+    expect(spendAskTitle({ status: 'needs_funding', amount: 12_500, currency: 'kwd', cardId: 'card' })).toBe('Fund the card for KWD\u00a012.500');
+    expect(spendAskTitle({ status: 'pending_approval', amount: 1_250, currency: 'usd' })).toBe('Approve $12.50');
     expect(evaluateSpend({ amount: 1_250, allowance: 1_000, spent: 0, available: 50_000, hardCap: 50_000, currency: 'jpy' }))
       .toMatchObject({ status: 'needs_approval', reason: 'over the task budget (0 JPY spent + 1250 JPY > 1000 JPY)' });
   });
@@ -154,7 +153,7 @@ describe('payment policy currency through the API', () => {
       const ctx = { projectId: project.id, taskId: task.id, capabilities: ['use-card:*'] };
       const pending = await budget.request(ctx, { amount: 1_250, merchant: 'shop.example.jp' });
       expect(pending).toMatchObject({ status: 'needs_funding', currency: 'jpy' });
-      expect(spendReviewSummary(pending, { amount: 1_250, merchant: 'shop.example.jp' })).toMatch(/^Choose a card for this task to pay 1250 JPY at shop\.example\.jp/);
+      expect(spendAskTitle({ ...(await store.getPaymentSpendRequest(pending.requestId!)), cardId: undefined })).toBe('Choose a card for ¥1,250 at shop.example.jp');
       const details = { number: '4242424242424242', cvc: '123', expMonth: 1, expYear: 2031 };
       const dollars = await provider.provisionCard({ scope: 'project', scopeId: project.id, label: 'Dollars', cap: 100_000, details } as any);
       (await store.setSettings(project.id, 'payments', { budget: 100_000, currency: 'jpy', cardIds: [dollars.id] }));

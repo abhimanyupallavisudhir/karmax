@@ -8,14 +8,14 @@
  */
 import { formFences, parseForm, type MessageForm } from './message-forms.js';
 import type { Message, TaskView } from './types.js';
-import type { TodoAction, TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
+import type { AskShortcut, TodoAction, TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
 import { TODO_TITLE_SPLIT } from './todos.js';
 import { DECISION_KINDS, type RequestKind } from './decision-kinds.js';
 import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision'>
+  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
     asker?: string;
@@ -430,14 +430,35 @@ export interface RequestRecord {
   actions?: TodoAction[];
   /** What the reader may still do once it is decided (a settled payment's Not charged, wiki features/payments § Payments that didn't go through). */
   afterActions?: TodoAction[];
+  /** A card decide() asked: its person's “Always ▾” and that no Authorizer was there (wiki features/autonomy § Cards). */
+  shortcuts?: AskShortcut[];
+  noAuthorizer?: boolean;
   /** The Authorizer called in to decide it (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
+  /** A step its person takes, not a decision (turning their computer's relay on): it reads as a step. */
+  step?: true;
+  /** Put off (Ignore / Not now) while still pending: asks nobody, folded on the Status card with its answers. */
+  putOff?: { by: string; at: number };
 }
 
-/** A request as a "You" item: open while it waits, done once decided; withdrawn or ignored ones are closed (not listed). */
+/**
+ * A request as a "You" item: open while it waits, done once decided; withdrawn
+ * or expired ones are closed (not listed). One put off (Ignore / Not now) while
+ * still pending folds with the answered ones and keeps its answers: whoever
+ * put it off can still decide it there.
+ */
 export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
-  return requests.filter((request) => request.state !== 'closed').map((request) => {
+  return requests.filter((request) => request.state !== 'closed' || request.putOff).map((request) => {
     const open = request.state === 'open';
+    const off = request.putOff;
+    if (off) return {
+      id: `${request.kind}:${request.id}`, kind: request.kind, requestId: request.id,
+      title: askTitle(request.title) || DECISION_KINDS[request.kind].label,
+      ...(request.why ? { body: request.why } : {}),
+      done: false, dismissed: { by: off.by, at: off.at }, createdAt: request.createdAt,
+      ...(request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),
+      ...(request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
+    };
     return {
       id: `${request.kind}:${request.id}`, kind: request.kind, requestId: request.id,
       title: askTitle(request.title) || DECISION_KINDS[request.kind].label,
@@ -449,6 +470,8 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       ...(open && request.dismissRoute ? { dismiss: 'ignore' as const, dismissRoute: request.dismissRoute } : {}),
       ...(open && request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
       ...(!open && request.afterActions?.length ? { actions: request.afterActions } : {}),
+      ...(open && request.mayDecide && request.shortcuts?.length ? { shortcuts: request.shortcuts } : {}),
+      ...(open && request.noAuthorizer ? { noAuthorizer: true } : {}),
       ...(request.avatarDecision ? { avatarDecision: request.avatarDecision } : {}),
     };
   });

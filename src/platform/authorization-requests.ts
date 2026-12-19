@@ -67,11 +67,11 @@ export class AuthorizationRequests {
   private async locked(): Promise<void> { await this.store.lock?.(`kv:${key(this.organizationId)}`); }
 
   async requests(filter: { status?: AuthorizationRequest['status']; taskId?: string } = {}): Promise<AuthorizationRequest[]> {
+    // A failed read throws, as every other request reader's does: it is not "nothing asked"
+    // (task_needs would clear the task and drop its approvers' rows). Only an unreadable value reads as none.
+    const raw = (await this.store.kvGet(key(this.organizationId)));
     let all: AuthorizationRequest[] = [];
-    try {
-      const raw = (await this.store.kvGet(key(this.organizationId)));
-      all = raw ? JSON.parse(raw) : [];
-    } catch { all = []; }
+    try { all = raw ? JSON.parse(raw) : []; } catch { all = []; }
     return all.filter((request) => (!filter.status || request.status === filter.status)
       && (!filter.taskId || request.target.taskId === filter.taskId));
   }
