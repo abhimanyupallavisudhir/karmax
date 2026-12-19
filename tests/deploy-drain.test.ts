@@ -50,12 +50,16 @@ it('a turn running at a deploy finishes on the old worker instead of being retri
   const after = await startTask('after-deploy', '@say served by the new release');
   await expect.poll(() => said(after.handle, 'served by the new release'), { timeout: 30_000 }).toBe(true);
 
-  await expect.poll(() => said(handle, 'finished where it started'), { timeout: 30_000 }).toBe(true);
+  // Within seconds, mostly. A query Temporal had handed to the old worker as it
+  // stopped polling goes unanswered until it times out, so the turn's ask for
+  // follow-ups (bounded: FOLLOW_UP_QUERY_DEADLINE_MS) and this test's own view
+  // queries can each stand still for up to a minute (wiki planned/deploy-drain).
+  await expect.poll(() => said(handle, 'finished where it started'), { timeout: 90_000 }).toBe(true);
   expect(await resumed(task.id)).toBe(0);
   // Its last activity done, the old worker stops by itself.
   expect(await Promise.race([oldRun.then(() => 'stopped'), new Promise((resolve) => setTimeout(() => resolve('still running'), 20_000))]))
     .toBe('stopped');
-}, 120_000);
+}, 240_000);
 
 it('a turn still running at the drain\'s end resumes on the new worker within seconds', async () => {
   const { task, handle } = await startTask('drain-deadline', '@sleep 600000');
@@ -63,8 +67,10 @@ it('a turn still running at the drain\'s end resumes on the new worker within se
   const { old, oldRun } = await h.deploy();
   const ended = Date.now();
   old.endDrain();
-  await expect.poll(() => resumed(task.id), { timeout: 60_000 }).toBe(1);
-  // A killed worker's turn waits out its 2-minute heartbeat timeout first.
-  expect(Date.now() - ended).toBeLessThan(30_000);
+  await expect.poll(() => resumed(task.id), { timeout: 90_000 }).toBe(1);
+  // A killed worker's turn waits out its 2-minute heartbeat timeout first. One
+  // loaded CI runner took 31 s to record the resume (CI run 50435397084), so the
+  // bound is half that timeout: a turn left to the heartbeat cannot meet it.
+  expect(Date.now() - ended).toBeLessThan(60_000);
   await oldRun;
-}, 120_000);
+}, 180_000);
