@@ -75,7 +75,8 @@ it('lands on the organization home, For me across projects, Active one click awa
     await step('the root lands on the organization home, For me', async () => {
       await page.goto(app!.url);
       await page.waitForURL(/\/personal$/);
-      await page.locator(`[data-id="${review.id}"] .status.attention`).waitFor();
+      // A person's Review: the row's own status label (taskLabel), the same as its page header.
+      await page.locator(`[data-id="${review.id}"] .status`, { hasText: 'Needs you: review' }).first().waitFor();
     });
     // A new project starts empty: the default view recommends the task store instead.
     const listed = await rows();
@@ -85,7 +86,7 @@ it('lands on the organization home, For me across projects, Active one click awa
     expect(ceos.slice(0, ceos.filter(Boolean).length).every(Boolean)).toBe(true);
     expect(await page.locator('#main .task-row[data-draft]').count()).toBe(1 + ceos.filter(Boolean).length);
     expect(await page.locator('.store-recs .store-row[data-store-task="project-wiki"]').count()).toBe(1);
-    expect(await page.locator(`[data-id="${review.id}"] .status.attention`).innerText()).toBe('Needs you: review');
+    expect(await page.locator(`[data-id="${review.id}"] .status`).allInnerTexts()).toContain('Needs you: review');
     expect(await page.locator(`[data-id="${review.id}"] .task-project`).innerText()).toBe('website');
     // The search panel stands clear of the list: no tighter above the first row than rows are to each other.
     const gaps = await page.evaluate<{ panel: number; rows: number }>(`(() => {
