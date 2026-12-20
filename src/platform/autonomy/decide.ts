@@ -40,6 +40,12 @@ export interface Action {
   kind?: ActionKind;
   /** A payment's amount, when the surface knows it (minor units). */
   amount?: { minor: number; currency: string };
+  /** Who a message goes to (app sends: addresses as the tool's args give them, lower-cased); the burst brake counts new ones. Absent: none. */
+  recipients?: string[];
+  /** The thing it uses (a vault item, a card, an app account, a request), as cards and the log name it. */
+  resource?: { id: string; label?: string };
+  /** Only the person may answer it (an app's question for a page to open, a secret or personal details): it asks them, whatever the table, Authorizer or an intent say. */
+  personOnly?: true;
   /** Whose thing it uses (absent: the task's person's own, e.g. an ordinary site in their browser). */
   owner?: { kind: 'user'; userId: string };
   /** A step of something the person already agreed to (one card per intent), with what the surface knows of it. */
@@ -57,7 +63,7 @@ export interface Shortcut { kind: ShortcutKind; label: string; preview?: string;
 export type Verdict =
   | { verdict: 'allow'; row: Row; via: 'table' | 'exception' | 'intent' | 'sharing'; spend?: string }
   | { verdict: 'ask'; row: Row; decider: Decider; card: { what: string; where?: string; amount?: string; why?: string; note?: string };
-      shortcuts: Shortcut[]; noAuthorizer?: boolean; cause?: 'cell' | 'stale' | 'paused' | 'budget' }
+      shortcuts: Shortcut[]; noAuthorizer?: boolean; cause?: 'cell' | 'stale' | 'paused' | 'budget' | 'personOnly' }
   | { verdict: 'block'; row: Row; reason: string; changedBy: string };
 
 /** Everything the pure judgement reads. */
@@ -100,6 +106,8 @@ export function judge(input: JudgeInput): Verdict {
   const person: Decider = { kind: 'person', userId: owner };
   const ask = (cause: NonNullable<Extract<Verdict, { verdict: 'ask' }>['cause']>, note?: string): Verdict =>
     ({ verdict: 'ask', row, decider: person, card: card(action, note), shortcuts: [], cause });
+  // Only the person answers it: never their table's Do, their Authorizer, an intent or a shortcut (an invariant).
+  if (action.personOnly) return ask('personOnly', 'Only you can answer this');
   if (input.paused) return ask('paused', 'Agents of this task were paused in your browser');
   if (action.stale) return ask('stale', 'Your browser has not confirmed your latest settings yet');
 

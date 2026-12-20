@@ -42,7 +42,9 @@ export const PRESET_LABELS: Readonly<Record<Preset, string>> = { careful: 'Caref
 /** Where an action happens: a site (host, or host:port for an address), an app, a personal item, a merchant. */
 export type Place = { kind: 'site' | 'app' | 'item' | 'merchant'; key: string };
 /** What an action is, finer than its row, for exceptions narrower than a row (a site allowed to *open*, downloads on one site). */
-export const ACTION_KINDS = ['open', 'download', 'upload', 'send', 'post', 'delete', 'purchase', 'account', 'share'] as const;
+export const ACTION_KINDS = ['open', 'download', 'upload', 'send', 'post', 'delete', 'purchase', 'account', 'share',
+  // Phase 2's surfaces: a vault item's use or reveal, an app's question (MCP elicitation), lending authority, a new app connection.
+  'use', 'reveal', 'answer', 'lend', 'connect'] as const;
 export type ActionKind = typeof ACTION_KINDS[number];
 
 export interface Exception {
@@ -53,6 +55,8 @@ export interface Exception {
   cell: ExceptionCell;
   /** Only these kinds of action within the rows (absent: all of them). Migration keeps old per-site rules this narrow. */
   kinds?: ActionKind[];
+  /** What a person reads for its place (an item's name, an app's): display only, never matched. */
+  label?: string;
   at: number; by: string; via: 'profile' | 'card' | 'migration' | 'extension' | 'api';
 }
 
@@ -111,7 +115,7 @@ const covers = (entry: string, host: string) => host === entry || host.endsWith(
 /** Does an exception's place cover this one? Sites: the key or a subdomain of it (an address with a port: exactly). Others: the same key. */
 export function placeCovers(rule: Place, place: Place): boolean {
   if (rule.kind !== place.kind) return false;
-  if (rule.kind !== 'site') return rule.key === place.key;
+  if (rule.kind !== 'site') return rule.key.toLowerCase() === place.key.toLowerCase();
   // `*`: every site (the least specific: any site's own exception wins over it).
   if (rule.key === '*') return true;
   const key = rule.key.toLowerCase();
@@ -295,6 +299,16 @@ export function siteKeyProblem(key: string): string | undefined {
   return plausible ? undefined : `${key} is not a site an exception can name (a public host such as shop.example.com, at most ${SITE_KEY_LABELS} labels)`;
 }
 
+const APP_KEY = /^[a-z0-9][a-z0-9_.:/-]{0,119}$/;
+const ITEM_KEY = /^[a-z0-9][a-z0-9_:-]{0,79}$/;
+/** Why a place's key is not one an exception can name, or undefined: a site (siteKeyProblem), an app (its catalogue id, `mcp:<server>` or a toolkit), an item's or a merchant's id. */
+export function placeKeyProblem(place: Place): string | undefined {
+  if (place.kind === 'site') return siteKeyProblem(place.key);
+  if (place.kind === 'app') return APP_KEY.test(place.key) ? undefined : `${place.key.slice(0, 60)} is not an app an exception can name`;
+  if (place.kind === 'item') return ITEM_KEY.test(place.key) ? undefined : `${place.key.slice(0, 60)} is not an item an exception can name`;
+  return siteKeyProblem(place.key) && !ITEM_KEY.test(place.key) ? `${place.key.slice(0, 60)} is not a merchant an exception can name` : undefined;
+}
+
 /**
  * What may not be written, or undefined: new site keys must be plausible (siteKeyProblem), a person
  * keeps at most EXCEPTIONS_PER_PERSON exceptions, and someone who may only tighten changes at most
@@ -304,7 +318,7 @@ export function changeProblem(before: AutonomySettings, after: AutonomySettings,
   /** Undo: back to a table that was stored before (its keys and size were accepted then, or by the migration). */
   restoring?: boolean }): string | undefined {
   const { added, removed } = exceptionChanges(before, after);
-  if (!restoring) for (const e of added) if (e.place.kind === 'site') { const problem = siteKeyProblem(e.place.key); if (problem) return problem; }
+  if (!restoring) for (const e of added) { const problem = placeKeyProblem(e.place); if (problem) return problem; }
   if (!restoring && after.exceptions.length > EXCEPTIONS_PER_PERSON && after.exceptions.length > before.exceptions.length)
     return `At most ${EXCEPTIONS_PER_PERSON} exceptions: remove some first (Profile → Autonomy), or set the table instead`;
   if (!mayLoosen && Math.max(added.length, removed.length) > EXCEPTIONS_PER_AGENT_CHANGE)
@@ -381,7 +395,8 @@ export function normalizeException(raw: unknown): Exception {
   const kinds = Array.isArray(value.kinds) ? value.kinds.filter((kind): kind is ActionKind => (ACTION_KINDS as readonly string[]).includes(kind)) : undefined;
   return { id: typeof value.id === 'string' && value.id ? value.id.slice(0, 64) : `ex_${Math.random().toString(36).slice(2, 10)}`,
     rows: named === '*' ? '*' : [...new Set(named)], place: { kind: place.kind, key: place.key.trim().toLowerCase().slice(0, 300) }, cell,
-    ...(kinds?.length ? { kinds } : {}), at: Number(value.at) || 0, by: typeof value.by === 'string' ? value.by : '',
+    ...(kinds?.length ? { kinds } : {}), ...(typeof value.label === 'string' && value.label.trim() ? { label: value.label.trim().slice(0, 120) } : {}),
+    at: Number(value.at) || 0, by: typeof value.by === 'string' ? value.by : '',
     via: (['profile', 'card', 'migration', 'extension', 'api'] as const).find((via) => via === value.via) ?? 'api' };
 }
 
@@ -389,7 +404,7 @@ export function normalizeException(raw: unknown): Exception {
 export type ShortcutKind = 'here' | 'kind' | 'preset';
 export const SHORTCUT_KINDS: readonly ShortcutKind[] = ['here', 'kind', 'preset'];
 /** What a card asked about, as its `autonomy` records it. */
-export interface CardSubject { row: Row; kind?: string; place?: Place }
+export interface CardSubject { row: Row; kind?: string; place?: Place & { label?: string } }
 
 /**
  * A card's "Always ▾" applied to the person's settings (a copy is edited):
@@ -405,8 +420,17 @@ export function applyShortcut(settings: AutonomySettings, card: CardSubject, sho
   if (shortcut === 'here') {
     if (!card.place) throw new AutonomyValidationError('This card names no place to always allow');
     const kind = (ACTION_KINDS as readonly string[]).includes(card.kind ?? '') ? card.kind as ActionKind : undefined;
-    next.exceptions = [...next.exceptions, { id: `ex_${Math.random().toString(36).slice(2, 10)}`, rows: [card.row], place: { kind: card.place.kind, key: card.place.key.toLowerCase() },
-      cell: 'do', ...(kind ? { kinds: [kind] } : {}), at, by, via: 'card' }];
+    const key = card.place.key.toLowerCase();
+    // A stricter rule for this very thing here (same place, same kinds) would still win the tie: this row leaves it.
+    const same = (e: Exception) => e.place.kind === card.place!.kind && e.place.key.toLowerCase() === key && e.cell !== 'block' && e.cell !== 'do'
+      && JSON.stringify([...(e.kinds ?? [])].sort()) === JSON.stringify(kind ? [kind] : []) && (e.rows === '*' || e.rows.includes(card.row));
+    next.exceptions = next.exceptions.flatMap((e) => {
+      if (!same(e)) return [e];
+      const rows = (e.rows === '*' ? [...ROWS] : e.rows).filter((row) => row !== card.row);
+      return rows.length ? [{ ...e, rows }] : [];
+    });
+    next.exceptions = [...next.exceptions, { id: `ex_${Math.random().toString(36).slice(2, 10)}`, rows: [card.row], place: { kind: card.place.kind, key },
+      cell: 'do', ...(kind ? { kinds: [kind] } : {}), ...(card.place.label ? { label: card.place.label.slice(0, 120) } : {}), at, by, via: 'card' }];
     return next;
   }
   if (shortcut === 'kind') {
