@@ -179,6 +179,15 @@ export class RepositoryAccessRequests {
         return undefined;
       }
     }
+    // The task's person among its admins, whose Lending asks: the one ask card, with its “Always ▾” (wiki features/autonomy § Cards).
+    const person = await this.deps.store.taskPersonUserId(task.id).catch(() => undefined);
+    if (person && approvers.some((approver) => approver.userId === person)) {
+      const { lendingVerdict } = await import('../platform/task-authorizer.js');
+      const { keepLendingCard } = await import('../platform/autonomy/cards.js');
+      const verdict = await lendingVerdict(this.deps.store as never, task, person, organizationId,
+        { surface: 'repository', what: `Give ${input.login} push access to ${input.repository.owner}/${input.repository.name}` }).catch(() => undefined);
+      if (verdict?.verdict === 'ask') await keepLendingCard(this.deps.store, 'repository', request.id, { verdict, action: { kind: 'lend' } }, person);
+    }
     await this.record(task.id, 'repository-access.approval-requested', {
       requestId: request.id, slug: request.slug, login: request.login, recipients: request.recipients, urgency: 'high',
     });

@@ -9,6 +9,7 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
 import { lendingVerdict, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../src/platform/task-authorizer.js';
 import { autonomyFor } from '../src/platform/autonomy/index.js';
+import { keptCard } from '../src/platform/autonomy/cards.js';
 import { PRESETS_ORDER, tableOf, type Preset } from '../src/domain/autonomy.js';
 import type { TaskView } from '../src/domain/types.js';
 import { storeBackends } from './helpers/store-backends.js';
@@ -123,6 +124,24 @@ describe.each(storeBackends)('Lending ($name)', ({ open }) => {
     await preset(f, 'maint', 'full');
     await setPersonAutoApprove(f.store, 'maint', f.organization.id, false);
     expect((await autonomyFor(f.store).deps.tables.get({ kind: 'user', id: 'maint' })).cells).toEqual({ lending: 'ask' });
+  });
+
+  it('an asking request is one ask card: kept with it, Allow once · Deny · Always ▾ for its own person only (wiki features/autonomy § Cards)', async () => {
+    const f = await fixture();
+    const task = await f.started('maint');
+    const result = await f.api.requestPermission(await f.agent(task.id, 'maint', await developerCaps(f)), { capabilities: ['review:approve'], reason: 'Approve the PR' });
+    expect(result.status).toBe('needs_approval');
+    const [request] = await f.permissions().requests({ taskId: task.id });
+    expect(await keptCard(f.store, 'permission', request!.id)).toMatchObject({ row: 'lending', kind: 'lend', decider: 'person', owner: 'maint', why: 'Approve the PR',
+      shortcuts: expect.arrayContaining([expect.objectContaining({ kind: 'kind' })]) });
+    const item = async (userId: string) => (await f.api.listTodos(await f.human(userId), task.id)).items.find((todo) => todo.requestId === request!.id);
+    const mine = await item('maint');
+    expect(mine?.actions?.map((a) => a.label)).toEqual(['Allow once', 'Deny']);
+    expect(mine?.actions?.[0]?.route).toMatchObject({ method: 'POST', path: `/api/permission-requests/${request!.id}/resolve?organizationId=${f.organization.id}`, body: { action: 'approve' } });
+    expect(mine?.shortcuts?.[0]?.route).toMatchObject({ path: '/api/autonomy/shortcut',
+      body: { request: 'permission', id: request!.id, task: task.id, organizationId: f.organization.id } });
+    // Someone else who may decide it sees its own buttons, never the person's “Always ▾”.
+    expect((await item('owner'))?.shortcuts).toBeUndefined();
   });
 
   it('never approves beyond what the person holds, whatever their table', async () => {

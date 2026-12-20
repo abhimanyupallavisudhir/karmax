@@ -9,6 +9,10 @@
  * - `POST /api/autonomy/shortcut {card, task, kind: here|kind|preset}`: the
  *   card's own person, interactively, on a card they answer themself (never an
  *   Authorizer's): changes the table, answers the card, returns the version to Undo.
+ *   `{request, id, task, organizationId, kind}`: the same for a request kept with
+ *   a card of its own (a vault use, a spend, a permission, an authorization,
+ *   repository access, a connection): it changes the table only; the card's Allow
+ *   once then answers the request through its own route.
  * A task's own field is `PUT /api/tasks/:id/autonomy` (KarmaxApi.setTaskAutonomy).
  */
 import type http from 'node:http';
@@ -33,6 +37,8 @@ export interface AutonomyRouteDeps {
   store: Store;
   autonomy: Autonomy;
   elicitations(): McpElicitations | undefined;
+  /** An open request of a task (a vault use, a spend, a permission…), for its card's “Always ▾”. */
+  openRequest?(organizationId: string, taskId: string, kind: string, id: string): Promise<{ kind: string; request: any } | undefined>;
   /** How many actions old extensions took that decide() would have refused (policy breaches), for this person. */
   breaches?(userId: string): Promise<number>;
 }
@@ -64,6 +70,36 @@ export class AutonomyRoutes {
   constructor(private deps: AutonomyRouteDeps) {}
 
   private get tables() { return this.deps.autonomy.deps.tables; }
+
+  /** “Always ▾” on a request's kept card: its own person, on an open card they decide themself; changes their table once. */
+  private async requestShortcut(res: http.ServerResponse, json: Json, b: Record<string, unknown>, kind: ShortcutKind, userId: string, by: string): Promise<void> {
+    const scope = { kind: 'user' as const, id: userId };
+    const { requestCard } = await import('../platform/autonomy/cards.js');
+    const strings = [b.request, b.id, b.task, b.organizationId].every((v) => typeof v === 'string' && v);
+    const raw = strings && this.deps.openRequest ? await this.deps.openRequest(b.organizationId as string, b.task as string, b.request as string, b.id as string) : undefined;
+    const card = raw ? await requestCard(this.deps.store, raw) : undefined;
+    if (!card || card.owner !== userId) return json(res, 404, { error: 'No such card of yours' });
+    if (card.decider !== 'person') return json(res, 403, { error: 'Your Authorizer decides this card: “Always…” is not offered on it.' });
+    if (!card.open) return json(res, 409, { error: 'This card was already answered' });
+    if (!card.shortcuts.some((s) => s.kind === kind)) return json(res, 400, { error: 'This card does not offer that' });
+    const authorizerChosen = !!(await this.deps.autonomy.authorizerOf(userId, b.organizationId as string));
+    const seen = await this.tables.get(scope);
+    const apply = (draft: AutonomySettings) => applyShortcut(draft, card as CardSubject, kind, { authorizerChosen, by, at: Date.now() });
+    // Its “Always…” is chosen once (of several clicks, one wins), as an answered card's is; a refused one (Money beyond
+    // the budget, a preset that needs an Authorizer) gives the claim back, so it can be chosen again.
+    const claim = `autonomy-shortcut:${card.kind}:${card.id}`;
+    if (!(await this.deps.store.kvClaim(claim, String(Date.now())))) return json(res, 409, { error: 'This card was already answered' });
+    try { apply(structuredClone(seen)); } catch (error) { await this.deps.store.kvDelete(claim); throw error; }
+    let after;
+    try { ({ after } = await this.tables.change(scope, apply, { by, via: 'card', mayLoosen: true, force: true, expectVersion: seen.version })); }
+    catch (error) {
+      await this.deps.store.kvDelete(claim);
+      if (!(error instanceof ValidationError)) throw error;
+      return json(res, 409, { error: 'Your Autonomy changed meanwhile, so “Always…” was not applied: choose it again.' });
+    }
+    // Allow once is the card's own button (its route keeps every rule of its surface): the console sends it next.
+    json(res, 200, { done: true, undo: after.version, allowOnce: true, autonomy: await this.view(userId, b.organizationId as string) });
+  }
 
   /** What Profile → Autonomy shows. `organizationId`: whose Authorizer (it is chosen per organization). */
   async view(userId: string, organizationId?: string) {
@@ -135,6 +171,7 @@ export class AutonomyRoutes {
         const b = (await ctx.body(req)) ?? {};
         const kind = b.kind as ShortcutKind;
         if (!SHORTCUT_KINDS.includes(kind)) return json(res, 400, { error: 'kind must be here, kind or preset' }), true;
+        if (typeof b.request === 'string') { await this.requestShortcut(res, json, b, kind, userId, by); return true; }
         const elicitations = this.deps.elicitations();
         const record = elicitations && typeof b.task === 'string' && typeof b.card === 'string' ? await elicitations.get(b.task, b.card) : undefined;
         if (!record || !('userId' in record.deciders) || record.deciders.userId !== userId) return json(res, 404, { error: 'No such card of yours' }), true;

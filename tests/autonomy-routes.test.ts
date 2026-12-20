@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { MockPaymentProvider, PaymentRegistry, VaultCardProvider } from '../src/autonomy/payments.js';
+import { PermissionRequests } from '../src/platform/permission-requests.js';
+import { keepCard } from '../src/platform/autonomy/cards.js';
 
 /**
  * Autonomy through the gateway with real sessions (wiki features/autonomy § API;
@@ -258,3 +260,46 @@ describe('a card’s “Always ▾”', () => {
     expect((await f.call('POST', '/api/autonomy/shortcut', me, { card: 'el_none', task: task.id, kind: 'preset' })).status).toBe(400);
   });
 });
+
+describe('“Always ▾” on a request kept with its card (a permission, a vault use, a spend …)', () => {
+  async function asking(decider: 'person' | 'authorizer' = 'person') {
+    const { bearer, task } = await delegatedAgent(f.user.id);
+    const request = await new PermissionRequests(f.g.store, f.organization.id).request({ taskId: task.id, projectId: f.site.id, role: 'do',
+      capabilities: ['review:approve'] as never[], audience: [`user:${f.user.id}`], recipients: [f.user.id], reason: 'Approve the PR', requestedBy: `task-agent:${task.id}:do` });
+    await keepCard(f.g.store, 'permission', request.id, { row: 'lending', kind: 'lend', what: `Give task #${task.num} review:approve`, why: 'Approve the PR',
+      shortcuts: [{ kind: 'kind', label: 'Lending: one step looser' }], decider, owner: f.user.id } as never);
+    const body = (kind: string) => ({ request: 'permission', id: request.id, task: task.id, organizationId: f.organization.id, kind });
+    return { bearer, task, request, body };
+  }
+
+  it('changes the person’s table once, is undone by one call, and leaves Allow once to the card’s own route', async () => {
+    const me = { cookie: f.cookie };
+    await f.call('PATCH', '/api/user/autonomy', me, { preset: 'balanced', cells: {}, exceptions: [] });
+    const { bearer, request, body } = await asking();
+    // Not the agent's, even acting for the person.
+    expect((await f.call('POST', '/api/autonomy/shortcut', { bearer }, body('kind'))).status).toBe(403);
+    // A shortcut it does not offer.
+    expect((await f.call('POST', '/api/autonomy/shortcut', me, body('preset'))).status).toBe(400);
+    const before = (await f.call('GET', '/api/user/autonomy')).body;
+    const clicks = await Promise.all([1, 2].map(() => f.call('POST', '/api/autonomy/shortcut', me, body('kind'))));
+    expect(clicks.map((r) => r.status).sort()).toEqual([200, 409]);
+    const done = clicks.find((r) => r.status === 200)!;
+    expect(done.body).toMatchObject({ done: true, allowOnce: true, undo: before.version + 1 });
+    expect(done.body.autonomy.table.lending).not.toBe(before.table.lending);
+    // Still open: its Allow once answers it, through its own route.
+    expect((await new PermissionRequests(f.g.store, f.organization.id).requests({ taskId: request.taskId }))[0]).toMatchObject({ status: 'pending' });
+    const undone = (await f.call('POST', '/api/user/autonomy/undo', me, { version: done.body.undo })).body;
+    expect([undone.preset, undone.table, undone.exceptions]).toEqual([before.preset, before.table, before.exceptions]);
+  });
+
+  it('never on a card its Authorizer decides, nor on someone else’s or an answered one', async () => {
+    const me = { cookie: f.cookie };
+    const routed = await asking('authorizer');
+    expect((await f.call('POST', '/api/autonomy/shortcut', me, routed.body('kind'))).status).toBe(403);
+    const answered = await asking();
+    await new PermissionRequests(f.g.store, f.organization.id).resolve(answered.request.id, { action: 'deny', by: `user:${f.user.id}` });
+    expect((await f.call('POST', '/api/autonomy/shortcut', me, answered.body('kind'))).status).toBe(404);
+    expect((await f.call('POST', '/api/autonomy/shortcut', me, { ...answered.body('kind'), id: 'preq_nope' })).status).toBe(404);
+  });
+});
+

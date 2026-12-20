@@ -13,7 +13,7 @@ import { isWebTarget, releaseReviewArtifacts, snapshotReviewArtifact, withReview
 import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
-import { keptCard } from './autonomy/cards.js';
+import { keepLendingCard, keptCard, requestCard, requestCardActions } from './autonomy/cards.js';
 import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
 import { RELAY_TURN_ON_HOW, relayOnlineTitle } from '../domain/browsing-relay.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
@@ -5863,6 +5863,38 @@ export class KarmaxApi {
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
     notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
+    const decided = await this.decideTaskRequestOnly(token, reader, task, organizationId, raw, notNowRoute);
+    if (!decided.mayDecide || decided.shortcuts) return decided;
+    const shortcuts = await this.requestShortcuts(speakingUser(reader), raw, task.id, organizationId);
+    // The one ask card: Allow once · Deny · Always ▾ together, Allow once and Deny through the request's own route.
+    return shortcuts ? { ...decided, ...shortcuts, ...(decided.actions?.length ? {} : { actions: requestCardActions(raw, organizationId) }) } : decided;
+  }
+
+  /**
+   * “Always ▾” on a request with no card record of its own (wiki features/autonomy § Cards): its kept card's shortcuts,
+   * for the card's own person only and never on one their Authorizer decides. Each goes through POST /api/autonomy/shortcut
+   * {request, id, kind}, which changes their table; the card's Allow once then answers this request.
+   */
+  private async requestShortcuts(userId: string | undefined, raw: RawRequest, taskId: string, organizationId: string): Promise<Pick<RequestRecord, 'shortcuts' | 'noAuthorizer'> | undefined> {
+    if (!userId) return undefined;
+    const card = await requestCard(this.deps.store, raw);
+    if (!card || card.owner !== userId || card.decider !== 'person' || !card.shortcuts.length) return undefined;
+    return { shortcuts: card.shortcuts.map((s) => ({ ...s, route: { method: 'POST' as const, path: '/api/autonomy/shortcut', body: { request: card.kind, id: card.id, task: taskId, organizationId, kind: s.kind } } })),
+      ...(card.noAuthorizer ? { noAuthorizer: true } : {}) };
+  }
+
+  /** One open request of a task, as its asks list it (undefined: none such, or answered). */
+  async openTaskRequest(organizationId: string, taskId: string, kind: string, id: string): Promise<RawRequest | undefined> {
+    let found: RawRequest | undefined;
+    await taskRequests(this.deps.store, organizationId, taskId, async (raw) => {
+      if (raw.kind === kind && raw.request.id === id) found = raw;
+      return { mayDecide: false };
+    });
+    return found;
+  }
+
+  private async decideTaskRequestOnly(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -9592,6 +9624,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       reason: args.reason,
       requestedBy: `task-agent:${task.id}:${caller.profileId}`,
     }));
+    if (!prior.has(request.id)) await keepLendingCard(this.deps.store, 'permission', request.id, routed?.lending, person ?? undefined);
     if (!prior.has(request.id)) {
       // A person's "Approve all I hold" (wiki features/task-authorizer) approves it at
       // once, as them, and tells nobody; if it cannot (they lost it meanwhile), it
@@ -10390,6 +10423,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       requestedBy: caller.principal,
       askedBy: decidingPrincipal(caller),
     }));
+    await keepLendingCard(this.deps.store, 'authorization', request.id, routed?.lending, (await this.deps.store.taskPersonUserId(targetTask.id)) ?? undefined);
     // Asked to run once approved: it is no longer a draft to anyone looking at
     // it, but a numbered task waiting for approval (task #716).
     if (input.target.queueAfterApproval && (await this.deps.store.getTask(input.target.taskId))?.params?.draft) {

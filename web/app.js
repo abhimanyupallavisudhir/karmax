@@ -16745,13 +16745,15 @@ function conversationApprovalRequests(v = S.view) {
   const pending = (requests) => (requests || []).filter((request) => request.status === 'pending' && !request.dismissed);
   const connections = (S.connections || []).filter((connection) => !connection.dismissed
     && (['requested', 'connecting', 'expired'].includes(connection.status) || connection.disconnectPending));
-  const answered = new Set((v?.todos?.items || []).filter((item) => item.kind === 'elicitation' && item.actions?.length).map((item) => item.requestId));
-  const rows = elicitationRows((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed && !answered.has(card.id)))
+  // A request whose Status item carries its own buttons (an ask card) is decided there: one place for each.
+  const onItem = new Set((v?.todos?.items || []).filter((item) => item.actions?.length).map((item) => `${item.kind}:${item.requestId}`));
+  const elsewhere = (kind) => (list) => list.filter((request) => !onItem.has(`${kind}:${request.id}`));
+  const rows = elicitationRows(elsewhere('elicitation')((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed)))
     + connectionRows(connections, true)
-    + permissionRequestRows(pending(S.permissionRequests), { inTask: true })
-    + authorizationRequestRows(pending(S.authorizationRequests))
-    + repositoryAccessRequestRows(pending(S.repositoryAccessRequests))
-    + credentialRequestRows(pending(S.approvalRequests), S.approvalItems, { showEmpty: false, inTask: true });
+    + permissionRequestRows(elsewhere('permission')(pending(S.permissionRequests)), { inTask: true })
+    + authorizationRequestRows(elsewhere('authorization')(pending(S.authorizationRequests)))
+    + repositoryAccessRequestRows(elsewhere('repository-access')(pending(S.repositoryAccessRequests)))
+    + credentialRequestRows(elsewhere('credential')(pending(S.approvalRequests)), S.approvalItems, { showEmpty: false, inTask: true });
   return rows ? `<div class="msg agent" id="task-approval-requests"><div class="role">Requests</div><div class="approval-list">${rows}</div></div>` : '';
 }
 
@@ -38010,7 +38012,7 @@ function askAlwaysHtml(shortcuts) {
   // A preset switch is confirmed in place (its first click shows what changes); Delegated without an Authorizer leads to choosing one.
   const item = (s) => s.needsAuthorizer
     ? `<a role="menuitem" class="ask-always-item" href="${esc(profileRoute())}#autonomy" data-spa title="${esc(conceptText('avatar'))}">${esc(s.label)}</a>`
-    : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
+    : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.route?.body?.request ? ` data-ask-body="${esc(JSON.stringify(s.route.body))}"` : ''}${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
       s.preview && s.kind !== 'preset' ? `<span class="ask-always-preview">${esc(s.preview)}</span>` : ''}</button>`;
   return shortcuts?.length ? `<details class="ask-always"><summary class="btn sm" title="Allow this from now on">Always ▾</summary><div class="ask-always-menu" role="menu">${
     shortcuts.map(item).join('')}</div></details>` : '';
@@ -38092,7 +38094,13 @@ function wireAskShortcuts(root, onDone) {
       }
       card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
       try {
-        const done = await api('/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify({ card: card.dataset.askCard, task: card.dataset.askTask, kind: button.dataset.askShortcut }) });
+        // A request's card ({request, id, …}) changes the table; its own Allow once then answers it, through its surface's route.
+        const body = button.dataset.askBody ? JSON.parse(button.dataset.askBody) : { card: card.dataset.askCard, task: card.dataset.askTask, kind: button.dataset.askShortcut };
+        const done = await api('/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify(body) });
+        if (done.allowOnce) {
+          card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+          card.querySelector('.btn.primary:not([data-ask-shortcut])')?.click();
+        }
         toast('Done', false, { label: 'Undo', fn: async () => {
           try { await api('/api/user/autonomy/undo', { method: 'POST', body: JSON.stringify({ version: done.undo }) }); toast('Undone'); }
           catch (error) { toast(plainError(error), true); }

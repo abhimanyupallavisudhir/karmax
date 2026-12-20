@@ -21,7 +21,7 @@ const card = (id, shortcuts) => ({ id, taskId: 't', organizationId: 'o', status:
   autonomy: { row: 'sensitive', kind: 'send', place: { kind: 'site', key: 'mail.example' }, what: 'Send', shortcuts } });
 // Its Status item, as the server derives it (src/platform/api.ts, case 'elicitation'): the ask's one place on the task page (#1592).
 const route = (body) => ({ method: 'POST', path: '/api/autonomy/shortcut', body });
-const statusItem = (id, shortcuts) => ({ id: `elicitation:${id}`, kind: 'elicitation', requestId: id, owner: 'you', section: 'you', mayDecide: true,
+const statusItemOf = (id, shortcuts) => ({ id: `elicitation:${id}`, kind: 'elicitation', requestId: id, owner: 'you', section: 'you', mayDecide: true,
   title: 'Click “Send” on mail.example in your browser?', createdAt: T0, updatedAt: T0, changedAt: T0,
   actions: [{ label: 'Allow once', primary: true, route: { method: 'POST', path: `/api/tasks/t/elicitations/${id}`, body: { action: 'accept' } } },
     { label: 'Deny', route: { method: 'POST', path: `/api/tasks/t/elicitations/${id}`, body: { action: 'decline' } } }],
@@ -33,13 +33,17 @@ const statusItem = (id, shortcuts) => ({ id: `elicitation:${id}`, kind: 'elicita
     const project = { id: 'p', organizationId: 'o', name: 'Workspace', config: {} };
     const task = { id: 't', projectId: 'p', num: 1, title: 'Shop', workflow: 'software-dev', params: {}, tags: [], lastView: { stage: 'do', status: 'active' } };
     // `more`: items added to the card later (a live update), read on each load.
-    const open = async (shortcuts, viewport = { width: 1280, height: 900 }, more = []) => {
+    const open = async (shortcuts, viewport = { width: 1280, height: 900 }, more = [], statusItem = statusItemOf) => {
       const view = { taskId: 't', stage: 'do', status: 'active', workflow: 'software-dev', pendingDecisions: 1, approvalRequests: 1, messages: [{ id: 'm0', role: 'user', text: 'Buy it', ts: T0, author: 'user:u' }],
         todos: { items: [statusItem('el_1', shortcuts)], reviewsForYou: [] }, actions: [{ name: 'followUp', label: 'Send', enabled: true }] };
       const context = await browser.newContext({ serviceWorkers: 'block', viewport });
       const sent = [];
       const { sockets } = await fakeConsole(context, { project, tasks: [task], async api(p, request) {
-        if (request.method() !== 'GET') { sent.push({ path: p, body: request.postDataJSON() }); return { done: true, undo: 7, card: { status: 'accepted' } }; }
+        if (request.method() !== 'GET') {
+          const body = request.postDataJSON();
+          sent.push({ path: p, body });
+          return p === '/api/autonomy/shortcut' && body.request ? { done: true, undo: 7, allowOnce: true } : { done: true, undo: 7, card: { status: 'accepted' } };
+        }
         if (p === '/api/tasks/t') return { ...view, todos: { items: [statusItem('el_1', shortcuts), ...more], reviewsForYou: [] } };
         if (p === '/api/tasks/t/elicitations') return [card('el_1', shortcuts)];
         if (p === '/api/tasks/t/todos') return { items: [statusItem('el_1', shortcuts), ...more], reviewsForYou: [] };
@@ -152,6 +156,29 @@ const statusItem = (id, shortcuts) => ({ id: `elicitation:${id}`, kind: 'elicita
       await ask.locator('[data-ask-shortcut="here"]').click();
       await new Promise((resolve) => setTimeout(resolve, 300));
       assert.deepEqual(sent.map((s) => s.body), [{ card: 'el_1', task: 't', kind: 'here' }]);
+      await context.close();
+    }
+    // A request kept with its card (a permission, a vault use, a spend …): “Always here” changes the table through its own
+    // body, then its Allow once answers the request through the request's own route (src/platform/api.ts requestShortcuts).
+    {
+      const body = (kind) => ({ request: 'permission', id: 'preq_1', task: 't', organizationId: 'o', kind });
+      const permission = (id, shortcuts) => ({ id: 'permission:preq_1', kind: 'permission', requestId: 'preq_1', owner: 'you', section: 'you', mayDecide: true,
+        title: 'Allow review:approve', createdAt: T0, updatedAt: T0, changedAt: T0,
+        actions: [{ label: 'Allow once', primary: true, route: { method: 'POST', path: '/api/permission-requests/preq_1/resolve?organizationId=o', body: { action: 'approve' } } },
+          { label: 'Deny', route: { method: 'POST', path: '/api/permission-requests/preq_1/resolve?organizationId=o', body: { action: 'deny' } } }],
+        shortcuts: shortcuts.map((s) => ({ ...s, route: route(body(s.kind)) })) });
+      const lending = [{ kind: 'here', label: 'Always allow this for Review approvals' }, { kind: 'kind', label: 'Lending: your Authorizer decides' }];
+      const { page, context, sent, errors } = await open(lending, undefined, [], permission);
+      const ask = page.locator('#task-status [data-ask-card="preq_1"]').first();
+      await ask.locator('summary').click();
+      assert.deepEqual(await ask.getByRole('menuitem').allInnerTexts(), lending.map((s) => s.label));
+      if (shots) await page.screenshot({ path: `${shots}/ask-card-permission-desktop.png` });
+      await ask.locator('[data-ask-shortcut="here"]').click();
+      await page.waitForFunction(() => true);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.deepEqual(sent.map((s) => [s.path, s.body]), [['/api/autonomy/shortcut', body('here')],
+        ['/api/permission-requests/preq_1/resolve', { action: 'approve' }]]);
+      assert.deepEqual(errors, []);
       await context.close();
     }
     // No Authorizer: Delegated is not skipped; its entry links to choosing one.
