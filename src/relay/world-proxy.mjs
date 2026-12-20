@@ -260,7 +260,8 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
         // A refusal of this one connection (its port, a private address) is about it, not the whole site: name it, or the
         // agent reads "google.com went direct" when only Chrome's push channel (mtalk.google.com:5228) did (personal-website#9).
         const one = error.code === 'refused-port' ? `${host}:${port}` : error.code === 'refused-private' ? host : undefined;
-        if (!one && (error.code === 'offline' || error.code === 'relay-offline')) waiting();
+        // A fall-back is not a wait: the page loaded (through the task's own connection), so nothing is blocked and no
+        // 'computer' waiter is written here. Only a site that then turns the task away does (`/blocked` below).
         note(one ? `${one} went through the task’s own connection, not the person’s computer${one === site ? '' : ` (the rest of ${site} still goes through it)`}: ${clause(why)}.`
           : `${site} loaded through the task’s own connection, not the person’s computer: ${clause(why)}.`, `fallback:${one ?? site}:${error.code}`);
       }
