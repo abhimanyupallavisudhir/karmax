@@ -1903,6 +1903,10 @@ export class Store {
     await this.migrateJsonChecks();
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
+    // How often the model failed to judge a touch (wiki features/attention § Avoidable or necessary).
+    const touchCols = await this.db.prepare('PRAGMA table_info(attention_touches)').all() as { name: string }[];
+    if (!touchCols.some((column) => column.name === 'judgeTries'))
+      await this.db.exec('ALTER TABLE attention_touches ADD COLUMN judgeTries INTEGER NOT NULL DEFAULT 0');
     // Files shared with people and by link (wiki planned/files-drive D11; down: revertFileShares).
     await migrateFileShares(this.db, this);
     // What took a deletion out of Trash, and Empty trash (wiki planned/files-drive D4; down: FILE_TRASH_DOWN).

@@ -82,6 +82,24 @@ const data = JSON.parse(execFileSync(process.execPath, [path.join(__dirname, '..
     const covered = data.attention.weeks.filter((w) => w.covered).length;
     assert.ok(await page.locator('.att-weeks rect[fill]').count() >= covered, 'a stacked bar per counted week');
     assert.equal(await page.locator('.att-weeks .att-uncovered').count(), 0);
+    // The weekly bars count what the headline counts: touches on work per landed task, chats left out (#1627).
+    const week = data.attention.weeks.at(-1);
+    assert.ok(week.inChats > 0 && (week.touches / week.landed).toFixed(1) !== week.perTask.toFixed(1), 'the fixture has chat touches that would change the bar');
+    await page.evaluate((week) => { window.attention = () => ({ ...DATA.attention, days: 7, totals: week }); return renderPage(); }, week);
+    const box = await page.locator('.att-weeks svg').boundingBox();
+    await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2);
+    const weekTip = page.locator('.att-weeks .ins-tip');
+    await weekTip.waitFor();
+    const perLanded = (await weekTip.textContent()).match(/Per landed task([\d.]+)/)[1];
+    assert.equal(perLanded, await page.locator('.att-big').textContent());
+    assert.match(await weekTip.textContent(), new RegExp(`In chats${week.inChats}`));
+    const stacked = await page.$$eval('.att-weeks rect[fill]', (rects) => rects.map((r) => ({ x: +r.getAttribute('x'), y: +r.getAttribute('y') })));
+    const lastX = Math.max(...stacked.map((r) => r.x));
+    const barTop = Math.min(...stacked.filter((r) => r.x === lastX).map((r) => r.y));
+    const maxValue = Math.max(1, ...data.attention.weeks.filter((w) => w.covered && w.landed).map((w) => w.work.touches / w.landed));
+    assert.ok(Math.abs(barTop - (74 - 14 - (week.work.touches / week.landed / maxValue) * (74 - 14 - 6))) < 0.2, 'the bar is as tall as perTask');
+    await page.mouse.move(0, 0);
+    await page.evaluate(() => { window.attention = () => DATA.attention; return renderPage(); });
     // Kinds, biggest first; avoidable causes ranked, each with examples linking to tasks.
     const kinds = await page.$$eval('.att-kind .att-count', (els) => els.map((el) => Number(el.textContent)));
     assert.deepEqual(kinds, [...kinds].sort((a, b) => b - a));
@@ -92,7 +110,17 @@ const data = JSON.parse(execFileSync(process.execPath, [path.join(__dirname, '..
     assert.ok(await page.locator('.att-ex.muted').count(), 'a task of a project the reader cannot open is counted, not named');
     assert.equal(await page.locator('.att-cause .att-sure').first().textContent(), 'likely', 'a model’s or weak rule’s judgment says so');
     assert.match(await page.locator('.att-necessary').textContent(), /Accepting finished work/);
-    assert.match(await page.locator('.att-foot').textContent(), /Judged by rules 83%/);
+    assert.match(await page.locator('.att-foot').textContent(), /Judged by rules 83%.* · not yet 4%/);
+    assert.equal(await page.locator('.att-foot .att-stalled').count(), 0, 'a judge that works says nothing more');
+    // A judge that stopped judging says so, with why, in its tooltip (#1627).
+    const stalled = await page.evaluate((att) => attentionHtml(att), { ...data.attention,
+      judge: { okAt: Date.UTC(2026, 11, 15), failedAt: Date.UTC(2026, 11, 19), error: 'openrouter explanation API 402: Insufficient credits', gaveUp: 0 } });
+    assert.match(stalled, /<span class="att-stalled" title="The model could not judge them: openrouter explanation API 402: Insufficient credits[^"]*">not judged 4% ⚠<\/span>/);
+    // An organization with no Explain key at all is told so, calmly: nothing is failing.
+    const keyless = await page.evaluate((att) => attentionHtml(att), { ...data.attention,
+      judge: { failedAt: Date.UTC(2026, 11, 19), error: 'The organization has no API key for its Explain model', noKey: true, gaveUp: 0 } });
+    assert.match(keyless, /<span class="att-nokey" title="Add an OpenRouter API key in Settings → Agents to judge them">not judged: no Explain key<\/span>/);
+    assert.doesNotMatch(keyless, /att-stalled/);
     // Explanations live in tooltips, tap-able on phones (info-dot).
     assert.match(await page.locator('.att-title .info-dot').getAttribute('title'), /Counted since Nov 4/);
     // The strip's hover names the touch.

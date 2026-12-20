@@ -5,7 +5,7 @@ import {
   parseSetupSummary, SETUP_CAUSES, SETUP_ENDED_EVENT, setupCause, setupPhaseLabel, setupSummaryFromSteps, setupTimeRose, taskOutcome, THRESHOLD_RULES,
   type MetricName, type RateWindows, type RuleFinding, type SetupSummary, type TaskOutcome, type ThresholdRuleId, type Thresholds,
 } from '../domain/metrics.js';
-import { conversationalTask } from '../domain/attention.js';
+import { conversationalTask, judgeAlarming, JUDGE_MAX_TRIES, type JudgeStatus } from '../domain/attention.js';
 import { syntheticTask } from '../domain/metrics.js';
 import { restartLabel } from '../domain/turn-admission.js';
 import {
@@ -13,7 +13,8 @@ import {
   metricProjectEvents, openIncident, openIncidents, organizationsWithUsage, pruneFacts, readDays, readFacts, readMetricTaskStates,
   readOutcomes, replaceCostDays, setupStepRuns, tasksWithPullRequests, spendRows, touchIncident, writeMetricTaskState, writeOutcome, type Fact, type IncidentRow, type OutcomeRow,
 } from '../store/metrics.js';
-import { touchesBetween } from '../store/attention.js';
+import { chatTaskIds, modelJudgedSince, touchesBetween, unjudgedBetween } from '../store/attention.js';
+import { AttentionLedger } from './attention.js';
 import { usageCostUsd } from '../scheduling/costs.js';
 import { consoleOrigin, taskPath } from '../domain/console-links.js';
 
@@ -745,11 +746,34 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
       { amount: spend(period.previousFirst, period.firstDay - 1), landed: landedBefore }, rules.costPerLanded, usd);
     findings.push({ rule: 'costPerLanded', scope: '', ...result, examples: [] });
   }
+  const judge = rules.attentionPerTask.enabled || rules.attentionUnjudged.enabled ? await new AttentionLedger(store).judgeStatus(organizationId) : {};
   if (rules.attentionPerTask.enabled) {
-    const touches = (await touchesBetween(store.db, organizationId, from, end)).map((t) => ({ taskId: t.taskId, at: t.answeredAt }));
+    const all = await touchesBetween(store.db, organizationId, from, end);
+    // Per landed task counts the same tasks on both sides: no Ask or co-ordinator chat is landed work (#1627).
+    const chats = await chatTaskIds(store.db, [...new Set(all.map((t) => t.taskId))]);
+    const touches = all.filter((t) => !chats.has(t.taskId)).map((t) => ({ taskId: t.taskId, at: t.answeredAt, unjudged: t.judgedBy === 'none' }));
     const result = ratioRose({ amount: count(touches, period.from, end), landed: landedNow },
       { amount: count(touches, from, period.from), landed: landedBefore }, rules.attentionPerTask, (v) => `${v.toFixed(2)} touches`);
-    findings.push({ rule: 'attentionPerTask', scope: '', ...result, examples: examplesOf(touches.filter((t) => t.at >= period.from)) });
+    const inChats = all.filter((t) => chats.has(t.taskId) && t.answeredAt >= period.from).length;
+    // Touches nobody judged are people's attention all the same, but not yet avoidable or necessary: say so (#1627).
+    const unjudged = (a: number, b: number) => touches.filter((t) => t.unjudged && t.at >= a && t.at < b).length;
+    const summary = `${result.summary}${inChats ? ` (${inChats} more in Ask and co-ordinator chats, not counted per task)` : ''}${
+      unjudgedWords(unjudged(period.from, end), count(touches, period.from, end), unjudged(from, period.from), judge)}`;
+    findings.push({ rule: 'attentionPerTask', scope: '', ...result, summary, examples: examplesOf(touches.filter((t) => t.at >= period.from)) });
+  }
+  if (rules.attentionUnjudged.enabled) {
+    const stale = await unjudgedBetween(store.db, organizationId, now - 30 * DAY_MS, now - (rules.attentionUnjudged.hours ?? 6) * HOUR_MS);
+    const oldest = stale[0]?.answeredAt;
+    const tasks = [...new Set(stale.map((t) => t.taskId))];
+    const gaveUp = stale.filter((t) => t.judgeTries >= JUDGE_MAX_TRIES).length;
+    // Only a judge that is failing: an organization that never had an Explain key is told on its page (#1627).
+    const alarming = stale.length >= (rules.attentionUnjudged.min ?? 5)
+      && judgeAlarming(judge, judge.okAt != null || await modelJudgedSince(store.db, organizationId, now - 90 * DAY_MS));
+    findings.push({ rule: 'attentionUnjudged', scope: '', firing: alarming,
+      value: stale.length, previous: null, examples: tasks.slice(0, EXAMPLES),
+      summary: `${stale.length} touch${stale.length === 1 ? '' : 'es'} answered more than ${rules.attentionUnjudged.hours ?? 6} h ago ${stale.length === 1 ? 'is' : 'are'} not judged avoidable or necessary${
+        oldest ? ` (the oldest ${isoMinute(oldest)} UTC, in ${tasks.length} task${tasks.length === 1 ? '' : 's'})` : ''}${
+        gaveUp ? `, ${gaveUp} of them given up after ${JUDGE_MAX_TRIES} failed tries` : ''}; ${judgeWords(judge)}` });
   }
   if (rules.successRate.enabled && outcomesNow && outcomesBefore) {
     const a = outcomesNow, b = outcomesBefore;
@@ -768,6 +792,21 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
   return findings;
 }
 const countIn = (facts: ReadonlyArray<{ at: number }>, from: number, to: number) => count(facts, from, to);
+const isoMinute = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
+
+/** How the attention judge fares, in words (wiki features/attention § Avoidable or necessary). */
+export function judgeWords(judge: JudgeStatus): string {
+  const ok = judge.okAt ? `the model last judged at ${isoMinute(judge.okAt)} UTC` : 'the model has not judged any';
+  const failed = judge.failedAt && (!judge.okAt || judge.failedAt > judge.okAt) && judge.error
+    ? `; it last failed at ${isoMinute(judge.failedAt)} UTC: ${judge.error.slice(0, 200)}` : '';
+  return `${ok}${failed}`;
+}
+
+/** What an attention-per-task summary says of touches nobody judged: nothing when there are none. */
+export function unjudgedWords(now: number, of: number, previous: number, judge: JudgeStatus): string {
+  if (!now && !previous) return '';
+  return `; ${now} of the ${of} touches of the last 7 days ${now === 1 ? 'is' : 'are'} not judged avoidable or necessary yet (${previous} the 7 days before; ${judgeWords(judge)})`;
+}
 
 /** From when setup time is recorded whole (the ledger's `setupFrom`); undefined before the ledger has read it. */
 export async function setupCoverage(store: Store): Promise<number | undefined> {
@@ -969,7 +1008,7 @@ export interface MetricsReport {
     byProject: Array<{ id: string; name: string; usd: number; landed: number; perLandedUsd: number | null }>;
     byModel: Array<{ model: string; usd: number; turns: number }>; byRole: Array<{ role: string; usd: number; turns: number }>;
     basis: string };
-  attention: { touches: Compared; perLanded: Compared; avoidableShare: Compared; approvalWaitHours: Compared; reviewFallThroughs: Compared };
+  attention: { touches: Compared; perLanded: Compared; inChats: Compared; avoidableShare: Compared; approvalWaitHours: Compared; reviewFallThroughs: Compared };
   /** Urgent asks against what showed them (#1596, src/domain/alert-receipts.ts): this period and the one before,
    * for the whole organization (receipts belong to no project). Receipts are kept 30 days. */
   alerts: Record<'high' | 'critical', { now: AlertSummary; prev: AlertSummary }>;
@@ -1085,8 +1124,10 @@ export async function metricsReport(store: Store, organizationId: string, option
 
   // Attention: #1210's touches, never counted again here.
   const touches = await touchesBetween(store.db, organizationId, previousFrom, end, projectId ? { projectId } : {});
+  const chats = await chatTaskIds(store.db, [...new Set(touches.map((t) => t.taskId))]);
   const inPeriod = (t: { answeredAt: number }) => t.answeredAt >= from;
   const now7 = touches.filter(inPeriod), prev7 = touches.filter((t) => !inPeriod(t));
+  const work = (list: typeof touches) => list.filter((t) => !chats.has(t.taskId)).length;
   const approvalWait = (list: typeof touches) => quantile(list.filter((t) => t.kind === 'approval').map((t) => Math.max(0, t.answeredAt - t.raisedAt)), 0.5);
   const fallThroughs = (list: typeof touches) => list.filter((t) => t.cause === 'review-fell-through').length;
 
@@ -1230,7 +1271,10 @@ export async function metricsReport(store: Store, organizationId: string, option
     },
     attention: {
       touches: compared(now7.length, prev7.length),
-      perLanded: compared(ratio(now7.length, landed), ratio(prev7.length, landedPrev)),
+      // Touches on work ÷ landed tasks, as the attentionPerTask alert and the Insights page count them (#1627).
+      perLanded: compared(ratio(work(now7), landed), ratio(work(prev7), landedPrev)),
+      inChats: compared(now7.length - work(now7), prev7.length - work(prev7)),
+      // A share of all touches, chats included, on both sides: a chat's touch can be avoidable too, and Insights' "% avoidable" counts the same.
       avoidableShare: compared(ratio(now7.filter((t) => t.verdict === 'avoidable').length, now7.length),
         ratio(prev7.filter((t) => t.verdict === 'avoidable').length, prev7.length)),
       approvalWaitHours: compared(hours(approvalWait(now7)), hours(approvalWait(prev7)), 1),

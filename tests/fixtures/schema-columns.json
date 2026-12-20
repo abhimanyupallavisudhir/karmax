@@ -165,7 +165,8 @@
     "confidence": {"notnull":true,"default":false,"type":"REAL"},
     "judgedBy": {"notnull":true,"default":false,"type":"TEXT"},
     "detail": {"notnull":false,"default":false,"type":"TEXT"},
-    "acts": {"notnull":true,"default":true,"type":"INTEGER"}
+    "acts": {"notnull":true,"default":true,"type":"INTEGER"},
+    "judgeTries": {"notnull":true,"default":true,"type":"INTEGER"}
    },
    "unique": ["(id)"],
    "checks": []
@@ -2786,7 +2787,8 @@
     "confidence": {"notnull":true,"default":false,"type":"REAL"},
     "judgedBy": {"notnull":true,"default":false,"type":"TEXT"},
     "detail": {"notnull":false,"default":false,"type":"TEXT"},
-    "acts": {"notnull":true,"default":true,"type":"BIGINT"}
+    "acts": {"notnull":true,"default":true,"type":"BIGINT"},
+    "judgeTries": {"notnull":true,"default":true,"type":"BIGINT"}
    },
    "unique": ["(id)"],
    "checks": [],
@@ -3523,7 +3525,8 @@
     "done": {"notnull":true,"default":false,"type":"BIGINT"},
     "fed": {"notnull":true,"default":false,"type":"BIGINT"},
     "read": {"notnull":true,"default":false,"type":"BIGINT"},
-    "updatedAt": {"notnull":true,"default":false,"type":"BIGINT"}
+    "updatedAt": {"notnull":true,"default":false,"type":"BIGINT"},
+    "cursors": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(\"projectId\")"],
    "checks": [],

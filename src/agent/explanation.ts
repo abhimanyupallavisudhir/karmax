@@ -107,6 +107,11 @@ export async function requestExplanation(args: {
   return requestModelText({ ...args, input: explanationInput(args.userContext, args.message) });
 }
 
+/** A failed call of the explanation model, with the provider's HTTP status when it answered. */
+export class ModelTextError extends Error {
+  constructor(message: string, readonly status?: number) { super(message); this.name = 'ModelTextError'; }
+}
+
 /** One answer from the explanation model: `settings.prompt` as its
  * instructions, `input` as the user's turn. Also what judges people's
  * attention (src/platform/attention.ts), with its own prompt. */
@@ -155,7 +160,7 @@ export async function requestModelText(args: {
   try { data = JSON.parse(raw); } catch { data = undefined; }
   if (!response.ok) {
     const detail = data?.error?.message ?? data?.message ?? raw;
-    throw new Error(`${provider} explanation API ${response.status}: ${String(detail || response.statusText).slice(0, 500)}`);
+    throw new ModelTextError(`${provider} explanation API ${response.status}: ${String(detail || response.statusText).slice(0, 500)}`, response.status);
   }
   const text = provider === 'anthropic'
     ? data?.content?.filter((part: any) => part?.type === 'text').map((part: any) => part.text).join('\n')
@@ -167,6 +172,10 @@ export async function requestModelText(args: {
       : typeof data?.choices?.[0]?.message?.content === 'string'
         ? data.choices[0].message.content
         : data?.choices?.[0]?.message?.content?.map((part: any) => part?.text ?? part?.content ?? '').join('\n');
-  if (!String(text ?? '').trim()) throw new Error(`${provider} explanation API returned no text`);
+  if (!String(text ?? '').trim()) {
+    // Why, when the provider says (a safety block, a length cut): the attention judge reports it.
+    const reason = data?.choices?.[0]?.finish_reason ?? data?.candidates?.[0]?.finishReason ?? data?.stop_reason ?? data?.promptFeedback?.blockReason;
+    throw new ModelTextError(`${provider} explanation API returned no text${reason ? ` (${String(reason).slice(0, 60)})` : ''}`);
+  }
   return String(text).trim();
 }
