@@ -446,7 +446,7 @@ describe('phase 3 review: a legacy Stop, the log by organization and task, Undo 
       expect((await f.call('POST', '/api/user/autonomy/stop', { cookie: f.cookie }, {})).status).toBe(200);
       await f.g.store.kvSet(key, JSON.stringify({ sharing: { ownTasks: 'allow' } }));
       tables.forget({ kind: 'user', id: f.user.id });
-      expect((await f.g.gateway.autonomy.decide(actorFor('task_drain'), send(4))).cause).toBe('stopped');
+      expect(await f.g.gateway.autonomy.decide(actorFor('task_drain'), send(4))).toMatchObject({ verdict: 'block', cause: 'stopped' });
     } finally {
       if (before) await f.g.store.kvSet(key, before); else await f.g.store.kvDelete(key);
       await f.call('POST', '/api/user/autonomy/stop', { cookie: f.cookie }, { stopped: false });
