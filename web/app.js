@@ -15241,20 +15241,6 @@ async function loadMessagesAround(role, messageId) {
   const page = await readTranscript(role, `around:${messageId}`, `around=${encodeURIComponent(messageId)}&limit=${CONVERSATION_WINDOW}`);
   return !!page;
 }
-// The whole conversation (Find looks through all of it): above the first run, and every gap.
-async function loadAllMessages(role) {
-  const v = S.view;
-  try {
-    for (let from = heldRuns(S.view, role)[0]?.from; from && S.view?.taskId === v?.taskId; from = heldRuns(S.view, role)[0]?.from) {
-      const page = await readTranscript(role, `before:${from}`, `before=${from}&limit=1000`);
-      if (!page) return;
-    }
-    for (let gap = conversationGaps(S.view, role)[0]; gap && S.view?.taskId === v?.taskId; gap = conversationGaps(S.view, role)[0]) {
-      const page = await readTranscript(role, `gap:${gap.from}:later`, `after=${gap.from}&limit=${Math.min(1000, gap.to - gap.from)}`);
-      if (!page?.messages?.length) return;
-    }
-  } catch (error) { toast(error.message, true); }
-}
 
 // A task page reads the newest STEP_WINDOW steps of its agents' turns, not
 // events: a step writes one each time it changes. The server names each turn it
@@ -18895,24 +18881,146 @@ function setConversationFullscreen(active) {
   button.focus({ preventScroll: true });
 }
 
-// ── conversation search ──
-// Find in the open conversation: every row drawn, folded work and the history
-// a fork inherited included (the loaded window of it, like the page). Matches
-// are marked with the CSS Custom Highlight API, which paints text without
-// touching the DOM the live refresh morphs, so marks are redrawn after every
-// render (`paintConversationSearch`); the current match opens the folds around
-// it. State: S.conversationSearch = { key: '<task>/<role>', query, index }.
+// ── Find in the conversation (wiki features/conversation-find) ──
+// Find searches the conversation's data, never the page: what was said (the
+// conversation's messages, and what a fork inherited) in this browser, and,
+// only when the reader ticks Tool calls or Reasoning, its agents' steps on the
+// server (GET …/history/find). Opening it reads the messages the page has not
+// (the transcript's pages) into a store of its own and draws none of them; a
+// hit the page has not drawn is drawn with the messages around it from that
+// store, and a step hit reads that one turn's steps, so only its own group
+// opens. Marks are painted with the CSS Custom Highlight API in the rows of
+// hits the page has drawn, so the live refresh's morph never sees them, and
+// again after every render (`paintConversationSearch`).
+// State: S.conversationSearch = { key: '<task>/<role>', query, hits, at:
+// { key, nth } (the current hit and which of its matches), steps: the step
+// find answered for `steps.q` }; S.findCorpus: the messages, by index.
 const CONVERSATION_SEARCH_SKIP = 'script, style, svg, button, textarea, .msg-meta, .fold-head, .activity-state, .explain-tools, .hidden, mjx-container';
+// The boxes widen find to its agents' steps; what each person ticked follows them to every device.
+const FIND_SCOPES = [{ key: 'tools', label: 'Tool calls', pref: 'find:tool-calls' }, { key: 'reasoning', label: 'Reasoning', pref: 'find:reasoning' }];
+// Steps that are the agent's words: its reasoning and its notes on the way (src/store/task-history.ts STEP_WORDS).
+const FIND_STEP_WORDS = ['reasoning', 'message', 'interrupted'];
+// A transcript read in pages this large; what the typing waits for, and the server's.
+const FIND_PAGE = 1000;
+const FIND_TYPING_MS = 80;
+const FIND_STEPS_MS = 250;
+// A hit the page has not drawn is drawn once the typing has paused this long: drawing is a render.
+const FIND_DRAW_MS = 300;
+// Messages drawn either side of a hit the page had not drawn.
+const FIND_AROUND = 50;
+
+// What the query matches: its text, any case, any run of spaces as one; null for nothing.
+function findPattern(query) {
+  const needle = String(query ?? '').trim();
+  return needle ? new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'), 'giu') : null;
+}
+// A message's text as the reader sees it: its Markdown's marks and link targets left out.
+function findPlainText(text) {
+  return String(text ?? '')
+    .replace(/```[^\n]*\n?/g, '')
+    .replace(/!?\[([^\]\n]*)\]\((?:<[^>\n]*>|[^\s)]*)(?:\s+["'][^\n)]*["'])?\s*\)/g, '$1')
+    .replace(/^[ \t]{0,3}(?:#{1,6}[ \t]+|>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)/gm, '')
+    .replace(/\*\*|__|~~|`/g, '')
+    .replace(/(^|[\s(])[*_]([^\s*_][^*_\n]*?)[*_](?=[\s).,;:!?]|$)/gm, '$1$2')
+    .replace(/<\/?[a-z][^>\n]*>/gi, '');
+}
+const findPlainCache = new WeakMap();
+function findPlainOf(message) {
+  let plain = findPlainCache.get(message);
+  if (plain === undefined) findPlainCache.set(message, plain = findPlainText(message.text));
+  return plain;
+}
+// How often `pattern` (findPattern's) occurs in `text`.
+function findCount(text, pattern) {
+  if (!pattern || !text) return 0;
+  pattern.lastIndex = 0;
+  let n = 0;
+  for (const match of text.matchAll(pattern)) if (match[0]) n++;
+  return n;
+}
+// The hits of `pattern` in `messages` (each { message, prefix?, sortTs }), in conversation order.
+function findMessageHits(messages, pattern) {
+  const hits = [];
+  for (const { message, prefix = '', sortTs } of messages) {
+    const count = findCount(findPlainOf(message), pattern);
+    if (count) hits.push({ type: 'message', key: `${prefix}message:${message.id}`, id: message.id, prefix, ts: sortTs, count });
+  }
+  return hits;
+}
+// Message hits and step hits as one list, in time order (a step stands after the message said at its moment).
+function findMergeHits(messageHits, stepHits) {
+  if (!stepHits.length) return messageHits;
+  const out = [];
+  let i = 0, j = 0;
+  while (i < messageHits.length || j < stepHits.length) {
+    if (j >= stepHits.length || (i < messageHits.length && messageHits[i].ts <= stepHits[j].ts)) out.push(messageHits[i++]);
+    else out.push(stepHits[j++]);
+  }
+  return out;
+}
+// Which hit, and which of its matches, the `n`th match of all is (0-based).
+function findNth(hits, n) {
+  for (let i = 0, seen = 0; i < hits.length; i++) {
+    if (n < seen + hits[i].count) return { index: i, nth: n - seen };
+    seen += hits[i].count;
+  }
+  return null;
+}
+// The `n` of hit `key`'s `nth` match; -1 when it is no longer a hit.
+function findOrdinal(hits, key, nth) {
+  for (let i = 0, seen = 0; i < hits.length; i++) {
+    if (hits[i].key === key) return seen + Math.min(nth, hits[i].count - 1);
+    seen += hits[i].count;
+  }
+  return -1;
+}
+// "3 of 41": `more` when the server had more step hits than it answered.
+function findCountText(n, total, more) {
+  const count = `${total.toLocaleString()}${more ? '+' : ''}`;
+  return n >= 0 ? `${(n + 1).toLocaleString()} of ${count}` : `0 of ${count}`;
+}
+// A step find's hit as the list holds it, or null when it is not this conversation's (another
+// agent's, or what the agent said that the conversation has as a message).
+function findStepHit(hit, t, replies) {
+  // Setting up the computer is drawn as its own group, not as steps: not among them.
+  if (hit.role === 'setup') return null;
+  const own = t.shared ? (hit.participant ? true : hit.role === 'do') : hit.role === t.role;
+  if (!own) return null;
+  const cut = hit.turn.lastIndexOf('/');
+  const ref = `${hit.turn.slice(0, cut)}/${hit.step}/${hit.turn.slice(cut + 1)}`;
+  if (hit.kind === 'message' && replies.has(ref)) return null;
+  return { type: 'step', key: `activity:${ref}`, seq: hit.seq, turn: hit.turn, ts: Number(hit.ts) || 0, count: hit.count,
+    words: FIND_STEP_WORDS.includes(hit.kind) };
+}
+
+function findScope(key) {
+  const scope = FIND_SCOPES.find((s) => s.key === key);
+  return (S.findScopes ||= {})[key] ?? !!S.preferences?.dismissed?.includes(scope.pref);
+}
+function findScoped() { return FIND_SCOPES.filter((s) => findScope(s.key)).map((s) => s.key); }
+async function setFindScope(key, on) {
+  const scope = FIND_SCOPES.find((s) => s.key === key);
+  (S.findScopes ||= {})[key] = on;
+  try {
+    S.preferences = await api('/api/user/preferences', { method: 'PATCH', body: JSON.stringify(on ? { dismiss: [scope.pref] } : { undismiss: [scope.pref] }) });
+    delete S.findScopes[key];
+  } catch { /* kept for this page: a preference is never worth an error */ }
+}
+
 function conversationSearchKey(v, t) { return `${v.taskId}/${t.role}`; }
 function conversationSearchOpen(v, t) { return S.conversationSearch?.key === conversationSearchKey(v, t); }
 function conversationSearchBar(v, t) {
   if (!conversationSearchOpen(v, t)) return '';
+  const boxes = FIND_SCOPES.map((s) => `<label class="ck-find-scope"><input type="checkbox" data-find-scope="${s.key}"${findScope(s.key) ? ' checked' : ''}><span>${s.label}</span></label>`).join('');
   return `<div class="ck-find" id="ck-find" role="search" data-live-key="find:${esc(conversationSearchKey(v, t))}">
-    <input id="ck-find-input" type="text" placeholder="Find in conversation" aria-label="Find in conversation" autocomplete="off" spellcheck="false" value="${esc(S.conversationSearch.query || '')}">
-    <span class="ck-find-count" aria-live="polite"></span>
-    <button type="button" class="btn tool icon ck-find-prev" data-find-step="-1" title="Previous (Shift+Enter)" aria-label="Previous match">${ICON.chevron}</button>
-    <button type="button" class="btn tool icon ck-find-next" data-find-step="1" title="Next (Enter)" aria-label="Next match">${ICON.chevron}</button>
-    <button type="button" class="btn tool icon" data-find-close title="Close (Esc)" aria-label="Close find">${ICON.close}</button>
+    <div class="ck-find-row">
+      <input id="ck-find-input" type="text" enterkeyhint="search" placeholder="Find in conversation" aria-label="Find in conversation" autocomplete="off" spellcheck="false" value="${esc(S.conversationSearch.query || '')}">
+      <span class="ck-find-count" aria-live="polite"></span>
+      <button type="button" class="btn tool icon ck-find-prev" data-find-step="-1" title="Previous (Shift+Enter)" aria-label="Previous match">${ICON.chevron}</button>
+      <button type="button" class="btn tool icon ck-find-next" data-find-step="1" title="Next (Enter)" aria-label="Next match">${ICON.chevron}</button>
+      <button type="button" class="btn tool icon ck-find-close" data-find-close title="Close (Esc)" aria-label="Close find">${ICON.close}</button>
+    </div>
+    <div class="ck-find-scopes">${boxes}</div>
   </div>`;
 }
 function openConversationSearch() {
@@ -18922,29 +19030,221 @@ function openConversationSearch() {
   // Text selected in the conversation is what to find, as in a browser.
   const selected = String(window.getSelection?.() || '').trim();
   const fromSelection = selected && !selected.includes('\n') && thread.contains(window.getSelection().anchorNode) ? selected : '';
-  if (S.conversationSearch?.key !== key) S.conversationSearch = { key, query: '', index: -1 };
-  if (fromSelection) Object.assign(S.conversationSearch, { query: fromSelection, index: -1 });
+  if (S.conversationSearch?.key !== key) S.conversationSearch = { key, query: '', hits: [], at: null };
+  if (fromSelection) Object.assign(S.conversationSearch, { query: fromSelection, at: null });
   renderTaskPage();
-  // Find looks through the whole conversation: read what the page has not.
-  loadAllMessages(thread.dataset.role);
   const input = document.getElementById('ck-find-input');
   input?.focus();
   input?.select();
+  // Find looks through the whole conversation: read what the page has not, without drawing it.
+  readFindCorpus(thread.dataset.role);
+  if (S.conversationSearch.query) runConversationSearch({ jump: true });
 }
 function closeConversationSearch() {
+  S.conversationSearch?.steps?.abort?.abort();
+  clearTimeout(S.conversationSearch?.typing);
+  clearTimeout(S.conversationSearch?.drawing);
   S.conversationSearch = null;
+  S.findCorpus = null;
   CSS.highlights?.delete('conversation-search');
   CSS.highlights?.delete('conversation-search-current');
   renderTaskPage();
   document.getElementById('find-in-conversation')?.focus({ preventScroll: true });
 }
-// Every match of `query` in the thread's text, case-insensitive, as ranges in
+
+// ── What find reads: the conversation's messages, by index ──
+// The page's own (its runs, freshest) always win; what is missing is read once
+// per opening, a page at a time, from the newest it lacks back.
+function findCorpusOf(v, role) {
+  const key = `${v?.taskId}/${role}`;
+  let corpus = S.findCorpus;
+  if (corpus?.key !== key) corpus = S.findCorpus = { key, role, taskId: v?.taskId, messages: [], total: 0, version: 0, ids: new Map() };
+  const total = v?.conversationWindow?.roles?.[role]?.total ?? transcriptMessagesOf(v, role).length;
+  let changed = total !== corpus.total;
+  corpus.total = total;
+  if (corpus.messages.length > total) corpus.messages.length = total;
+  for (const run of heldRuns(v, role)) run.messages.forEach((message, i) => {
+    if (!message || corpus.messages[run.from + i] === message) return;
+    corpus.messages[run.from + i] = message;
+    changed = true;
+  });
+  if (changed) { corpus.version++; corpus.ids = findIds(corpus.messages); }
+  return corpus;
+}
+// Each message's index by its id (the store is sparse while it is read).
+function findIds(messages) {
+  const ids = new Map();
+  for (let i = 0; i < messages.length; i++) if (messages[i]) ids.set(messages[i].id, i);
+  return ids;
+}
+function findCorpusMissing(corpus) {
+  for (let i = corpus.total - 1; i >= 0; i--) if (!corpus.messages[i]) {
+    let from = i;
+    while (from > 0 && !corpus.messages[from - 1] && i - from + 1 < FIND_PAGE) from--;
+    return { from, limit: i - from + 1 };
+  }
+  return null;
+}
+async function readFindCorpus(role) {
+  const v = S.view;
+  const corpus = findCorpusOf(v, role);
+  if (corpus.reading) return corpus.reading;
+  corpus.reading = (async () => {
+    for (let gap = findCorpusMissing(corpus); gap && S.findCorpus === corpus; gap = findCorpusMissing(corpus)) {
+      const page = await api(`/api/tasks/${encodeURIComponent(corpus.taskId)}/transcript?role=${encodeURIComponent(role)}&after=${gap.from}&limit=${gap.limit}`);
+      if (S.findCorpus !== corpus) return;
+      if (!page?.messages?.length) break;
+      page.messages.forEach((message, i) => { if (!corpus.messages[page.from + i]) corpus.messages[page.from + i] = message; });
+      corpus.version++;
+      corpus.ids = findIds(corpus.messages);
+      if (S.conversationSearch?.query) runConversationSearch();
+    }
+  })().catch((error) => { if (S.findCorpus === corpus) toast(error.message, true); })
+    .finally(() => { if (S.findCorpus === corpus) { corpus.reading = null; corpus.read = true; paintFindCount(); } });
+  return corpus.reading;
+}
+// What find looks through, in order: what a fork inherited, the conversation's
+// messages, and those said since that the transcript does not hold yet.
+function findMessages(v, t) {
+  const corpus = findCorpusOf(v, t.role);
+  const out = [];
+  let carried = 0;
+  const add = (message, prefix = '') => {
+    if (!message) return;
+    if (Number(message.ts) > 100000000000) carried = Number(message.ts);
+    out.push({ message, prefix, sortTs: carried });
+  };
+  for (const segment of S.forkHistory?.[`${v.taskId}/${t.role}`]?.segments || [])
+    for (const message of segment.messages || []) add(message, `fork:${segment.taskId}:`);
+  for (const message of corpus.messages) add(message);
+  for (const event of S.taskEvents || []) {
+    const message = event.type === 'conversation.message' && event.payload?.role === t.role ? event.payload.message : null;
+    if (message?.id && !corpus.ids.has(message.id)) add(message);
+  }
+  return out;
+}
+
+// ── Searching ──
+// What find reads has changed when this has: the store, messages said since, what a fork inherited.
+function findSignature(v, role) {
+  let said = 0;
+  for (const event of S.taskEvents || []) if (event.type === 'conversation.message' && event.payload?.role === role) said++;
+  const inherited = (S.forkHistory?.[`${v.taskId}/${role}`]?.segments || []).reduce((n, segment) => n + (segment.messages?.length || 0), 0);
+  return `${findCorpusOf(v, role).version}|${said}|${inherited}`;
+}
+function findTranscript(v, role) {
+  return taskTranscripts(v).find((t) => t.role === role) || { role, shared: sharedConversation(v) };
+}
+// Find again (the query, the boxes or the conversation changed): `jump` goes to
+// the first hit from where the reader is; else the current hit stays current.
+function runConversationSearch({ jump = false, typing = false } = {}) {
+  const state = S.conversationSearch, v = S.view;
+  if (!state || !v) return;
+  const role = state.key.slice(state.key.indexOf('/') + 1);
+  const t = findTranscript(v, role);
+  const pattern = findPattern(state.query);
+  state.signature = findSignature(v, role);
+  const messages = findMessages(v, t);
+  const scopes = findScoped();
+  const steps = pattern && scopes.length ? findStepsFor(v, t, state, scopes) : [];
+  if (!pattern || !scopes.length) { state.steps?.abort?.abort(); state.steps = null; }
+  state.hits = pattern ? findMergeHits(findMessageHits(messages, pattern), steps) : [];
+  state.total = state.hits.reduce((sum, hit) => sum + hit.count, 0);
+  if (jump || !state.at || findOrdinal(state.hits, state.at.key, state.at.nth) < 0) {
+    const from = jump || !state.at ? findReaderHit(state.hits, messages) : -1;
+    const hit = state.hits[from >= 0 ? from : 0];
+    state.at = hit ? { key: hit.key, nth: 0 } : null;
+    if (hit && jump) return void showConversationHit({ typing });
+  }
+  paintConversationSearch();
+}
+// The first hit at or after the first message the reader sees (else the last).
+function findReaderHit(hits, messages) {
+  const thread = document.getElementById('ck-thread');
+  if (!thread || !hits.length) return -1;
+  const when = new Map(messages.map(({ message, prefix, sortTs }) => [`${prefix}message:${message.id}`, sortTs]));
+  const top = thread.getBoundingClientRect().top;
+  let ts = -Infinity;
+  for (const row of thread.querySelectorAll('[data-message-id], [data-conversation-key*="message:"]')) {
+    const key = row.dataset.messageId ? `message:${row.dataset.messageId}` : row.dataset.conversationKey;
+    if (!when.has(key) || row.closest('details:not([open])') || row.getBoundingClientRect().bottom <= top) continue;
+    ts = when.get(key);
+    break;
+  }
+  const at = hits.findIndex((hit) => hit.ts >= ts);
+  return at < 0 ? hits.length - 1 : at;
+}
+function findMessageById(id) {
+  const corpus = S.findCorpus;
+  const index = corpus?.ids.get(id);
+  return index === undefined ? null : corpus.messages[index];
+}
+// The step hits for the query and boxes: the answer held for them, else none
+// yet, read after the typing stops (one request at a time: a newer one cancels it).
+function findStepsFor(v, t, state, scopes) {
+  const want = `${state.query.trim()}\n${scopes.join(',')}`;
+  const steps = state.steps;
+  if (steps?.want === want) return steps.hits || [];
+  steps?.abort?.abort();
+  clearTimeout(steps?.timer);
+  const next = state.steps = { want, hits: null, pending: true, abort: new AbortController() };
+  next.timer = setTimeout(async () => {
+    if (S.conversationSearch !== state || state.steps !== next) return;
+    try {
+      const answer = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/history/find?q=${encodeURIComponent(state.query.trim())}&in=${scopes.join(',')}`,
+        { signal: next.abort.signal });
+      if (S.conversationSearch !== state || state.steps !== next) return;
+      const replies = new Set();
+      for (const { message } of findMessages(v, t)) {
+        const source = message.sourceActivity;
+        if (!source) continue;
+        replies.add(`${source.turnId}/${source.id}/${source.attempt}`);
+        for (const part of source.parts || []) replies.add(`${source.turnId}/${part}/${source.attempt}`);
+      }
+      next.hits = (answer?.hits || []).map((hit) => findStepHit(hit, t, replies)).filter(Boolean);
+      next.more = !!answer?.more;
+    } catch (error) {
+      if (error?.name === 'AbortError' || state.steps !== next) return;
+      next.hits = [];
+      toast(error.message, true);
+    }
+    next.pending = false;
+    // Step hits only: the first from where the reader is shows, as a message hit would have.
+    runConversationSearch({ jump: !state.at });
+  }, FIND_STEPS_MS);
+  return [];
+}
+
+// ── Showing the hits ──
+// The rows the thread draws, by key and by message id: built once per paint.
+function findRowIndex(thread) {
+  const byKey = new Map(), byMessage = new Map();
+  for (const row of thread.querySelectorAll('[data-conversation-key], [data-message-id]')) {
+    const key = row.dataset.conversationKey;
+    if (key) { if (byKey.has(key)) byKey.get(key).push(row); else byKey.set(key, [row]); }
+    const id = row.dataset.messageId;
+    if (id && !byMessage.has(id)) byMessage.set(id, row);
+  }
+  return { byKey, byMessage };
+}
+// The rows a hit is drawn as, in reading order: a message's own (or its reply's
+// parts, one row each), a step's; none while the page has not drawn it.
+function findHitRows(rows, hit) {
+  if (hit.type === 'step') return rows.byKey.get(hit.key) || [];
+  const keys = [`${hit.prefix}message:${hit.id}`];
+  const source = hit.prefix ? null : findMessageById(hit.id)?.sourceActivity;
+  if (source) keys.push(...[source.id, ...(source.parts || [])].map((id) => `activity:${source.turnId}/${id}/${source.attempt}`));
+  const found = new Set(keys.flatMap((key) => rows.byKey.get(key) || []));
+  if (!hit.prefix && rows.byMessage.has(hit.id)) found.add(rows.byMessage.get(hit.id));
+  return found.size < 2 ? [...found]
+    : [...found].sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+}
+// Every match of `query` in a row's text, case-insensitive, as ranges in
 // reading order. Text is read per block, so a match may cross inline marks
-// (bold, a link, code) but never runs from one message into the next.
+// (bold, a link, code) but never runs from one block into the next.
 function conversationSearchRanges(root, query) {
-  const needle = query.trim();
-  if (!root || !needle) return [];
-  const pattern = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'), 'giu');
+  const pattern = findPattern(query);
+  if (!root || !pattern) return [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: (node) => node.parentElement?.closest(CONVERSATION_SEARCH_SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
   });
@@ -18961,6 +19261,7 @@ function conversationSearchRanges(root, query) {
       while (i > 0 && (end ? starts[i] >= offset : starts[i] > offset)) i--;
       return [nodes[i], offset - starts[i]];
     };
+    pattern.lastIndex = 0;
     for (const match of text.matchAll(pattern)) {
       if (!match[0]) continue;
       const range = document.createRange();
@@ -18978,52 +19279,122 @@ function conversationSearchRanges(root, query) {
   scan(run);
   return ranges;
 }
-// Where a match is on screen: its own box, or — hidden in a closed fold — the
-// fold's line that holds it.
-function conversationSearchTop(range) {
-  let closed = null;
-  for (let d = range.startContainer.parentElement?.closest('details'); d; d = d.parentElement?.closest('details')) if (!d.open) closed = d;
-  return (closed || range).getBoundingClientRect().top;
-}
-// Redraw the marks after a render; `step` moves to the next (1) or previous
-// (-1) match, `jump` (a new query) to the first one from where the reader is.
-function paintConversationSearch(thread, options) {
-  thread ||= document.getElementById('ck-thread');
-  const step = options?.step || 0, jump = !!options?.jump;
-  const state = S.conversationSearch;
-  const bar = document.getElementById('ck-find');
-  if (!thread || !state || !bar || state.key !== `${thread.dataset.taskId}/${thread.dataset.role}`) return;
-  const ranges = conversationSearchRanges(thread.querySelector('.thread'), state.query || '');
+function paintFindCount() {
+  const state = S.conversationSearch, bar = document.getElementById('ck-find');
+  if (!state || !bar) return;
   const count = bar.querySelector('.ck-find-count');
-  bar.classList.toggle('empty', !!state.query?.trim() && !ranges.length);
-  bar.querySelectorAll('[data-find-step]').forEach((button) => { button.disabled = !ranges.length; });
-  if (!ranges.length) {
-    state.index = -1;
-    count.textContent = state.query?.trim() ? '0/0' : '';
-    CSS.highlights?.delete('conversation-search');
-    CSS.highlights?.delete('conversation-search-current');
-    return;
+  const asked = !!findPattern(state.query);
+  const busy = asked && (!!S.findCorpus?.reading || !!state.steps?.pending);
+  const n = state.at ? findOrdinal(state.hits || [], state.at.key, state.at.nth) : -1;
+  count.textContent = asked ? `${findCountText(n, state.total || 0, !!state.steps?.more)}${busy ? '…' : ''}` : '';
+  count.title = busy ? 'Still looking' : '';
+  bar.classList.toggle('empty', asked && !busy && !state.total);
+  bar.querySelectorAll('[data-find-step]').forEach((button) => { button.disabled = !state.total; });
+}
+// Redraw the count and the marks: after a render, a search, or a step through the hits.
+function paintConversationSearch(thread) {
+  thread ||= document.getElementById('ck-thread');
+  const state = S.conversationSearch, v = S.view;
+  if (!thread || !state || !v || state.key !== `${thread.dataset.taskId}/${thread.dataset.role}`) return;
+  // The conversation moved on (a message said, a page read): find again, keeping the current hit.
+  if (state.query && state.signature !== findSignature(v, thread.dataset.role)) return void runConversationSearch();
+  paintFindCount();
+  const ranges = [];
+  let current = null;
+  const index = findRowIndex(thread);
+  for (const hit of state.hits || []) {
+    const rows = findHitRows(index, hit);
+    if (!rows.length) continue;
+    const found = rows.flatMap((row) => conversationSearchRanges(row, state.query));
+    ranges.push(...found);
+    if (state.at?.key === hit.key) current = found[Math.min(state.at.nth, found.length - 1)] || null;
   }
-  if (jump || state.index < 0) {
-    const top = thread.getBoundingClientRect().top;
-    const next = ranges.findIndex((range) => conversationSearchTop(range) >= top - 1);
-    state.index = next < 0 ? ranges.length - 1 : next;
-  } else {
-    state.index = (Math.min(state.index, ranges.length - 1) + step + ranges.length) % ranges.length;
+  if (!window.Highlight || !CSS.highlights) return;
+  if (!ranges.length) { CSS.highlights.delete('conversation-search'); CSS.highlights.delete('conversation-search-current'); return; }
+  CSS.highlights.set('conversation-search', new Highlight(...ranges));
+  if (current) CSS.highlights.set('conversation-search-current', new Highlight(current));
+  else CSS.highlights.delete('conversation-search-current');
+}
+// The next (1) or previous (-1) match, round at the ends.
+function stepConversationSearch(delta) {
+  const state = S.conversationSearch;
+  if (!state?.total) return;
+  const n = state.at ? findOrdinal(state.hits, state.at.key, state.at.nth) : -1;
+  const at = findNth(state.hits, ((n < 0 ? (delta > 0 ? -1 : 0) : n) + delta + state.total) % state.total);
+  state.at = { key: state.hits[at.index].key, nth: at.nth };
+  paintFindCount(); // at once, while a hit far back is drawn
+  showConversationHit();
+}
+// Bring the current hit into view: draw it if the page has not (its message
+// with those around it; a step's one turn), open what hides it, mark it.
+async function showConversationHit({ typing = false } = {}) {
+  const state = S.conversationSearch, v = S.view;
+  const hit = state?.hits?.find((h) => h.key === state.at?.key);
+  clearTimeout(state?.drawing);
+  if (!hit || !v) return paintConversationSearch();
+  const shown = (state.showing = {});
+  const role = state.key.slice(state.key.indexOf('/') + 1);
+  let thread = document.getElementById('ck-thread');
+  if (thread && !findHitRows(findRowIndex(thread), hit).length) {
+    if (typing) { state.drawing = setTimeout(() => showConversationHit(), FIND_DRAW_MS - FIND_TYPING_MS); return paintConversationSearch(thread); }
+    const corpus = findCorpusOf(v, role);
+    const index = hit.type === 'step' ? findIndexAt(corpus, hit.ts) : hit.prefix ? 0 : corpus.ids.get(hit.id);
+    if (index !== undefined && index >= 0) drawFromCorpus(role, index);
+    if (hit.type === 'step') await readTurnSteps(hit);
+    if (state.showing !== shown || S.conversationSearch !== state) return;
+    thread = document.getElementById('ck-thread');
   }
-  const current = ranges[state.index];
-  count.textContent = `${state.index + 1}/${ranges.length}`;
-  if (window.Highlight && CSS.highlights) {
-    CSS.highlights.set('conversation-search', new Highlight(...ranges));
-    CSS.highlights.set('conversation-search-current', new Highlight(current));
-  }
-  if (!step && !jump) return;
-  // Open what hides it (a fold, a step's details), then bring it to the upper third.
-  for (let d = current.startContainer.parentElement?.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true;
-  const box = current.getBoundingClientRect();
-  const view = thread.getBoundingClientRect();
-  if (box.top < view.top + 8 || box.bottom > view.bottom - 8)
+  paintConversationSearch(thread);
+  const rows = thread ? findHitRows(findRowIndex(thread), hit) : [];
+  const ranges = rows.flatMap((row) => conversationSearchRanges(row, state.query));
+  const range = ranges[Math.min(state.at.nth, ranges.length - 1)];
+  const target = range || rows[0];
+  if (!target) return;
+  // Open what hides it (its fold, a step's details), then bring it to the upper third.
+  const node = range ? range.startContainer.parentElement : rows[0];
+  for (let d = node?.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true;
+  const box = target.getBoundingClientRect(), view = thread.getBoundingClientRect();
+  if (box.top < view.top + 8 || box.bottom > view.bottom - 8) {
+    thread.placedAt = Date.now();
     thread.scrollTop += box.top - view.top - thread.clientHeight / 3;
+  }
+  paintConversationSearch(thread);
+}
+// The last message said at or before `ts` (where a step of that moment is drawn).
+function findIndexAt(corpus, ts) {
+  let at = -1;
+  corpus.messages.forEach((message, i) => { if (message && Number(message.ts) <= ts) at = i; });
+  return at < 0 ? 0 : at;
+}
+// Draw message `index` with those around it, from find's store: no request (a
+// run the page draws far back reads its turns' headers, as any run does).
+function drawFromCorpus(role, index) {
+  const v = S.view, corpus = S.findCorpus;
+  if (!v?.conversationWindow || !corpus || corpus.messages[index] === undefined) return;
+  if (heldRuns(v, role).some((run) => index >= run.from && index < run.from + run.messages.length)) return;
+  let from = index, to = index + 1;
+  while (from > 0 && index - from < FIND_AROUND && corpus.messages[from - 1]) from--;
+  while (to < corpus.total && to - index <= FIND_AROUND && corpus.messages[to]) to++;
+  S.view = withRuns(v, role, mergeRuns(heldRuns(v, role), { from, messages: corpus.messages.slice(from, to) }), corpus.total);
+  renderTaskPage();
+}
+// The steps of one turn, read back from its end until they hold the step `hit`
+// names: that turn's group only, never another's.
+async function readTurnSteps(hit) {
+  const taskId = S.selected, steps = S.taskSteps;
+  const held = () => (S.taskEvents || []).some((event) => event.seq === hit.seq);
+  if (!steps || held()) return;
+  for (let pages = 0; pages < 50 && !held(); pages++) {
+    const cursor = steps.read?.[hit.turn] ?? steps.from;
+    if (!cursor) break;
+    const page = await api(`/api/tasks/${encodeURIComponent(taskId)}/events?steps=${STEP_WINDOW}&turn=${encodeURIComponent(hit.turn)}&before=${cursor}`);
+    if (S.selected !== taskId || S.taskSteps !== steps) return;
+    steps.asked = true;
+    mergeTaskHistory(page.events || []);
+    (steps.read ||= {})[hit.turn] = page.from;
+    if (!page.from) { steps.turns = (steps.turns || []).filter((t) => t.turn !== hit.turn); break; }
+  }
+  renderTaskPage();
 }
 function wireConversationSearch() {
   const bar = document.getElementById('ck-find');
@@ -19036,17 +19407,28 @@ function wireConversationSearch() {
   bar.dataset.wired = '1';
   const input = bar.querySelector('#ck-find-input');
   input.addEventListener('input', () => {
-    if (!S.conversationSearch) return;
-    S.conversationSearch.query = input.value;
-    paintConversationSearch(undefined, { jump: true });
+    const state = S.conversationSearch;
+    if (!state) return;
+    state.query = input.value;
+    clearTimeout(state.typing);
+    clearTimeout(state.drawing);
+    state.typing = setTimeout(() => { state.typing = null; runConversationSearch({ jump: true, typing: true }); }, FIND_TYPING_MS);
   });
   input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') { event.preventDefault(); paintConversationSearch(undefined, { step: event.shiftKey ? -1 : 1 }); }
-    else if (event.key === 'Escape') { event.preventDefault(); closeConversationSearch(); }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const state = S.conversationSearch;
+      // What was typed is found first, if the pause before it has not come yet: its first hit from here.
+      if (state?.typing) { clearTimeout(state.typing); state.typing = null; return void runConversationSearch({ jump: true }); }
+      stepConversationSearch(event.shiftKey ? -1 : 1);
+    } else if (event.key === 'Escape') { event.preventDefault(); closeConversationSearch(); }
   });
-  bar.querySelectorAll('[data-find-step]').forEach((button) => button.addEventListener('click', () =>
-    paintConversationSearch(undefined, { step: Number(button.dataset.findStep) })));
+  bar.querySelectorAll('[data-find-step]').forEach((button) => button.addEventListener('click', () => stepConversationSearch(Number(button.dataset.findStep))));
   bar.querySelector('[data-find-close]').addEventListener('click', closeConversationSearch);
+  bar.querySelectorAll('[data-find-scope]').forEach((box) => box.addEventListener('change', () => {
+    setFindScope(box.dataset.findScope, box.checked);
+    runConversationSearch();
+  }));
 }
 
 // ── Setup steps (wiki features/setup-steps) ─────────────────────────────────
@@ -19365,7 +19747,8 @@ function wireEarlierMessages(thread) {
   for (const type of ['touchstart', 'touchmove', 'wheel']) thread.addEventListener(type, touched, { passive: true });
   thread.addEventListener('keydown', touched);
   thread.addEventListener('scroll', () => {
-    if (thread.scrollTop > 600 || Date.now() - intent > 1000) return;
+    // Find bringing a hit into view is the page placing the thread, not the reader scrolling.
+    if (thread.scrollTop > 600 || Date.now() - intent > 1000 || Date.now() - (thread.placedAt || 0) < 500) return;
     const role = thread.querySelector('[data-earlier-messages]:not([disabled])')?.dataset.earlierMessages;
     if (role) loadEarlierMessages(role);
   }, { passive: true });

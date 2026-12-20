@@ -35,8 +35,10 @@ const SNIPPET_OPEN = '«', SNIPPET_CLOSE = '»';
 export const TASK_HISTORY_TABLE_NAMES = ['task_history', 'task_history_state'] as const;
 
 export function taskHistoryTables(dialect: 'sqlite' | 'postgres'): string[] {
+  // narration: 1 once its steps were read since the agent's notes on the way were indexed too.
   const state = `CREATE TABLE IF NOT EXISTS task_history_state (
-    taskId TEXT PRIMARY KEY, steps INTEGER NOT NULL DEFAULT 0, conversation TEXT, secrets INTEGER NOT NULL DEFAULT 0)`;
+    taskId TEXT PRIMARY KEY, steps INTEGER NOT NULL DEFAULT 0, conversation TEXT, secrets INTEGER NOT NULL DEFAULT 0,
+    narration INTEGER NOT NULL DEFAULT 0)`;
   const columns = `taskId TEXT NOT NULL, ref TEXT NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL,
     who TEXT NOT NULL, scope TEXT NOT NULL, text TEXT NOT NULL, digest TEXT NOT NULL`;
   const keys = [
@@ -96,19 +98,20 @@ export interface IndexResult { steps: number; messages: number; removed: number;
  * rows are scrubbed again.
  */
 export async function indexTaskHistory(store: Store, taskId: string, scrubbing: Scrubbing,
-  options: { creator?: string } = {}): Promise<IndexResult> {
+  options: { creator?: string; conversation?: boolean } = {}): Promise<IndexResult> {
   const db = store.db;
   const result: IndexResult = { steps: 0, messages: 0, removed: 0, rescrubbed: 0 };
-  const state = (await db.prepare('SELECT steps, conversation, secrets FROM task_history_state WHERE taskId = ?').get(taskId)) as
-    { steps: number; conversation: string | null; secrets: number } | undefined;
+  const state = (await db.prepare('SELECT steps, conversation, secrets, narration FROM task_history_state WHERE taskId = ?').get(taskId)) as
+    { steps: number; conversation: string | null; secrets: number; narration: number } | undefined;
   await db.prepare('INSERT INTO task_history_state (taskId) VALUES (?) ON CONFLICT (taskId) DO NOTHING').run(taskId);
   const scope = scopeToken(taskId);
   if (state && scrubbing.size > Number(state.secrets)) result.rescrubbed = await rescrub(store, taskId, scrubbing);
   if (!state || scrubbing.size !== Number(state.secrets))
     await db.prepare('UPDATE task_history_state SET secrets = ? WHERE taskId = ?').run(scrubbing.size, taskId);
 
-  // Steps. A task whose summaries were just counted again is read from the start.
-  let mark = (await store.countStepsIfPending(taskId)) ? 0 : Number(state?.steps ?? 0);
+  // Steps. A task whose summaries were just counted again is read from the start,
+  // as is one indexed before the agent's notes on the way were (they are read again, once).
+  let mark = (await store.countStepsIfPending(taskId)) || !Number(state?.narration ?? 0) ? 0 : Number(state?.steps ?? 0);
   const final = await store.eventWatermark();
   for (;;) {
     const steps = (await db.prepare(`SELECT first, last, detail, startedAt FROM agent_steps
@@ -120,13 +123,14 @@ export async function indexTaskHistory(store: Store, taskId: string, scrubbing: 
     const emptied: string[] = [];
     for (const step of steps) {
       const latest = events.get(Number(step.last));
-      // A message is the conversation's, indexed with it; an interrupted one never reached it.
-      if (!latest || (latest.kind === 'message' && !latest.bySubagent && !latest.interrupted)) continue;
+      if (!latest) continue;
       // An emptied interrupted copy: its attempt completed the message after
       // all, which the conversation has. A row indexed before it was emptied goes.
       if (latest.interrupted && !latest.title) { emptied.push(`e:${Number(step.first)}`); continue; }
       const detail = latest.detail ?? (step.detail == null ? undefined : events.get(Number(step.detail))?.detail);
       const text = [latest.title, detail].filter((part) => typeof part === 'string' && part).join('\n');
+      // A message step is what the agent said: its notes on the way (NARRATION), and its replies, which
+      // the conversation has too (search and read leave them to it); an interrupted one never reached it.
       const who = latest.bySubagent ? 'subagent' : latest.interrupted ? 'interrupted' : String(latest.kind ?? 'step');
       entries.push({ ref: `e:${Number(step.first)}`, ts: Number(step.startedAt), kind: 'step', who: scrubbing.scrub(who),
         text: keptText(scrubbing.scrub(text)), digest: String(step.last) });
@@ -143,6 +147,8 @@ export async function indexTaskHistory(store: Store, taskId: string, scrubbing: 
     mark = next;
     if (steps.length < STEP_PAGE) break;
   }
+  if (!Number(state?.narration ?? 0)) await db.prepare('UPDATE task_history_state SET narration = 1 WHERE taskId = ?').run(taskId);
+  if (options.conversation === false) return result;
 
   // Messages, when the conversation changed.
   const current = await conversationMark(store, taskId);
@@ -235,6 +241,10 @@ async function rescrub(store: Store, taskId: string, scrubbing: Scrubbing): Prom
   }
 }
 
+/** What search and read leave out: what the agent said, as steps. Its replies are the
+ * conversation's messages already; its notes on the way are for find (`findTaskSteps`). */
+const SAID_AS_STEP = " AND NOT (h.kind = 'step' AND h.who = 'message')";
+
 /** The rows of these tasks, each up to its cut, as SQL (`h` is task_history). */
 function within(tasks: HistoryTask[]): { sql: string; params: unknown[] } {
   const parts = tasks.map((task) => task.until === undefined ? 'h.taskId = ?' : '(h.taskId = ? AND h.ts <= ?)');
@@ -264,7 +274,7 @@ export function ftsQuery(query: string): string {
  * a selective one, whatever is cheaper for a word in most of the task. */
 function searchStatement(dialect: 'sqlite' | 'postgres', tasks: HistoryTask[], query: string, kind: HistoryKind | undefined, limit: number) {
   const where = within(tasks);
-  const kindSql = kind ? ' AND h.kind = ?' : '';
+  const kindSql = `${kind ? ' AND h.kind = ?' : ''}${SAID_AS_STEP}`;
   const kindParams = kind ? [kind] : [];
   if (dialect === 'postgres') {
     const scopes = tasks.map((task) => scopeToken(task.taskId)).join(' | ');
@@ -340,7 +350,7 @@ export async function readTaskHistory(store: Store, tasks: HistoryTask[], window
   const empty = { entries: [], more: { before: false, after: false } };
   if (!tasks.length) return { ...empty, found: false };
   const where = within(tasks);
-  const kinds = kind ? ' AND h.kind = ?' : '';
+  const kinds = `${kind ? ' AND h.kind = ?' : ''}${SAID_AS_STEP}`;
   const base = [...where.params, ...(kind ? [kind] : [])];
   const page = async (condition: string, params: unknown[], order: 'ASC' | 'DESC', count: number) => count <= 0 ? [] :
     ((await store.db.prepare(`SELECT h.id, h.taskId, h.ref, h.ts, h.kind, h.who, h.text FROM task_history h
@@ -390,3 +400,71 @@ export async function forgetHistorySteps(store: Store, taskId: string, seqs: num
 }
 
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, Math.floor(Number.isFinite(value) ? value : low)));
+
+// ── Find in a conversation's steps (wiki features/conversation-find) ──
+// The console finds in a conversation's messages itself; a step's text is
+// found here, as a substring (not words: find-as-you-type), in the steps of
+// one task, in time order. Only what places a hit is answered, never its text.
+
+/** The steps of these kinds are the agent's words (the Reasoning box); every other is a tool call. */
+export const STEP_WORDS = ['reasoning', 'message', 'interrupted'] as const;
+/** The most hits one find answers. */
+export const FIND_HITS_MAX = 1000;
+
+export interface StepFindHit {
+  /** The step's first event: its ref is `e:<seq>`. */
+  seq: number; ts: number; kind: string;
+  /** How often the query occurs in the step's kept text. */
+  count: number;
+  /** Its turn (`<turnId>/<attempt>`), item id and who took it, as the step's events name them. */
+  turn: string; step: string; role?: string; participant?: string;
+}
+
+/** Whether a task's steps are ahead of its index (then `indexTaskHistory` has steps to add). */
+export async function historyStepsBehind(store: Store, taskId: string): Promise<boolean> {
+  const db = store.db;
+  const state = (await db.prepare('SELECT steps, narration FROM task_history_state WHERE taskId = ?').get(taskId)) as
+    { steps: number; narration: number } | undefined;
+  if (!state || !Number(state.narration)) return true;
+  if (await db.prepare('SELECT 1 AS pending FROM agent_steps_pending WHERE taskId = ?').get(taskId)) return true;
+  const final = await store.eventWatermark();
+  return !!(await db.prepare('SELECT 1 AS newer FROM agent_steps WHERE taskId = ? AND last > ? AND last <= ? LIMIT 1')
+    .get(taskId, Number(state.steps), final));
+}
+
+/** The steps of `taskId` whose text holds `query` (case-insensitive), oldest first;
+ * `words`: the agent's words (STEP_WORDS), `tools`: its tool calls. */
+export async function findTaskSteps(store: Store, taskId: string, query: string,
+  options: { words: boolean; tools: boolean; limit?: number }): Promise<{ hits: StepFindHit[]; more: boolean }> {
+  const needle = query.toLowerCase();
+  if (!needle.trim() || (!options.words && !options.tools)) return { hits: [], more: false };
+  const limit = Math.max(1, Math.min(FIND_HITS_MAX, Math.floor(options.limit ?? FIND_HITS_MAX)));
+  const words = STEP_WORDS.map(() => '?').join(', ');
+  const kinds = options.words && options.tools ? '' : ` AND h.who ${options.words ? 'IN' : 'NOT IN'} (${words})`;
+  const kindParams = options.words && options.tools ? [] : [...STEP_WORDS];
+  const db = store.db;
+  const holds = db.dialect === 'postgres' ? 'strpos(lower(h.text), CAST(? AS TEXT)) > 0' : 'instr(lower(h.text), CAST(? AS TEXT)) > 0';
+  // Occurrences: what removing every one of them takes off the text's length.
+  const count = '(length(lower(h.text)) - length(replace(lower(h.text), CAST(? AS TEXT), \'\'))) / length(CAST(? AS TEXT))';
+  const rows = (await db.prepare(`SELECT h.ref, h.ts, h.who, ${count} AS n FROM task_history h
+    WHERE h.taskId = ? AND h.kind = 'step'${kinds} AND ${holds} ORDER BY h.ts, h.id LIMIT ?`)
+    .all(needle, needle, taskId, ...kindParams, needle, limit + 1)) as Row[];
+  const kept = rows.slice(0, limit);
+  const firsts = kept.map((row) => Number(String(row.ref).slice(2))).filter(Number.isSafeInteger);
+  const steps = new Map<number, Row>();
+  for (let i = 0; i < firsts.length; i += 500) {
+    const some = firsts.slice(i, i + 500);
+    for (const row of (await db.prepare(`SELECT first, turn, step, role, participant FROM agent_steps
+      WHERE taskId = ? AND first IN (${some.map(() => '?').join(', ')})`).all(taskId, ...some)) as Row[]) steps.set(Number(row.first), row);
+  }
+  const hits: StepFindHit[] = [];
+  for (const row of kept) {
+    const seq = Number(String(row.ref).slice(2));
+    const step = steps.get(seq);
+    // A step whose events aged out (wiki features/managed-storage) cannot be shown.
+    if (!step || !step.turn) continue;
+    hits.push({ seq, ts: Number(row.ts), kind: String(row.who), count: Math.max(1, Number(row.n) || 1), turn: String(step.turn), step: String(step.step),
+      ...(step.role != null ? { role: String(step.role) } : {}), ...(step.participant != null ? { participant: String(step.participant) } : {}) });
+  }
+  return { hits, more: rows.length > limit };
+}
