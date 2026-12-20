@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -35,6 +36,8 @@ let localArea: Record<string, any>;
 let sessionArea: Record<string, any>;
 let fetches: Array<{ url: string; init: RequestInit }>;
 let fetchAnswer: (url: string, init: RequestInit) => Promise<Response>;
+/** Chrome APIs a test answers itself (dotted path → value), over the stand-in's defaults. */
+let overrides: Record<string, unknown>;
 
 /** A `chrome` whose every API exists: events record their listeners; storage and the bits connect() reads are real. */
 function fakeChrome() {
@@ -58,6 +61,7 @@ function fakeChrome() {
     get(_target, key) {
       if (typeof key === 'symbol' || key === 'then') return undefined;
       const next = path ? `${path}.${key}` : key;
+      if (next in overrides) return overrides[next];
       if (next in known) return known[next];
       if (key === 'addListener') return (fn: Listener) => { (listeners[path] ??= []).push(fn); };
       return make(next);
@@ -95,6 +99,7 @@ beforeEach(() => {
   listeners = {};
   sessionArea = {};
   fetches = [];
+  overrides = {};
   fetchAnswer = async () => new Response('{}', { status: 500 });
   // The backoff's jitter at its top (each wait = the whole backoff), unless a test says otherwise.
   vi.spyOn(Math, 'random').mockReturnValue(1);
@@ -348,5 +353,54 @@ describe('the extension comes back by itself, and nothing is done twice (tavya #
     await vi.advanceTimersByTimeAsync(0);
     expect(localArea).toMatchObject({ stopped: true });
     expect(localArea.resumed).toBeUndefined();
+  });
+
+  it('a socket closing fails what waited on it at once, not at its time limit', async () => {
+    await start();
+    const ws = FakeSocket.all[0]!;
+    await welcomed(ws);
+    const answer = popupSays({ type: 'handover-list' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.sent.find((m) => m.type === 'request' && m.op === 'handover-list')).toBeTruthy();
+    ws.readyState = 3;
+    ws.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await answer).toEqual({ error: 'Not connected to tavya' });
+  });
+
+  it('a sign-in being given is sent once more after a drop, under the same giveId, and only once', async () => {
+    const sites = readFileSync(new URL('../browser-extension/lib/sites.json', import.meta.url), 'utf8');
+    fetchAnswer = async (url) => url.endsWith('/lib/sites.json') ? new Response(sites, { status: 200 }) : new Response('{}', { status: 500 });
+    overrides['permissions.contains'] = async () => true;
+    overrides['cookies.getAll'] = async () => [{ name: 'sid', value: 'v', domain: '.shop.example', path: '/', secure: true, httpOnly: true,
+      sameSite: 'lax', hostOnly: false, session: false, expirationDate: Date.now() / 1000 + 3600, storeId: '0' }];
+    await start();
+    const first = FakeSocket.all[0]!;
+    await welcomed(first);
+    sessionArea.handover = { id: 'h1', at: Date.now(), site: 'shop.example', taskId: 'task_1', num: 1, scope: 'mine', tabId: 5 };
+    const outcome = popupSays({ type: 'handover-give' });
+    await vi.advanceTimersByTimeAsync(0);
+    const gives = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'request' && m.op === 'handover-give');
+    expect(gives(first)).toHaveLength(1);
+    const { giveId } = gives(first)[0]!;
+    expect(giveId).toEqual(expect.any(String));
+    // The answer is lost with the socket; the give waits for tavya to come back, then goes again.
+    first.readyState = 3;
+    first.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = FakeSocket.all.at(-1)!;
+    expect(second).not.toBe(first);
+    await welcomed(second);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(gives(second)).toHaveLength(1);
+    expect(gives(second)[0]).toMatchObject({ giveId, taskId: 'task_1', site: 'shop.example', scope: 'mine' });
+    second.from({ type: 'response', id: gives(second)[0]!.id, ok: true, data: { given: { id: 'vi_1' } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await outcome).toMatchObject({ given: { id: 'vi_1' }, cookies: 1 });
+    // A second drop after the answer sends nothing more.
+    second.readyState = 3;
+    second.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(FakeSocket.all.flatMap(gives)).toHaveLength(2);
   });
 });
