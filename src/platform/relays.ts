@@ -63,9 +63,9 @@ export async function relayGrant(store: Pick<Store, 'kvGet'>, taskId: string): P
 
 export interface RelayRequest {
   id: string;
-  /** `online`: the relay is allowed but offline, and the task asks its owner to
-   * turn it on ("Turn on browsing through your computer"); it ticks itself
-   * when that relay comes online (settleOnlineAsks). Absent: an approval. */
+  /** `online`: a turn-on ask from before the one mechanism (wiki features/person-devices),
+   * carried into the person's one step at boot (KarmaxApi.adoptRelayOnlineAsks); none is
+   * written any more. Absent: an approval. */
   want?: 'online';
   taskId: string;
   projectId: string;
@@ -100,7 +100,7 @@ export async function relayRequests(store: Pick<Store, 'kvEntries'>, filter: { t
   return out.sort((a, b) => a.createdAt - b.createdAt);
 }
 
-/** A pending request of this task for this owner's relay (of the same kind: an approval, or a turn-on ask), or a new one. */
+/** A pending request of this task for this owner's relay (an approval), or a new one. */
 export async function openRelayRequest(store: Kv, args: Omit<RelayRequest, 'id' | 'status' | 'createdAt' | 'updatedAt'>): Promise<{ request: RelayRequest; created: boolean }> {
   const existing = (await relayRequests(store, { taskId: args.taskId }))
     .find((r) => r.owner === args.owner && r.status === 'pending' && r.want === args.want);
@@ -135,23 +135,6 @@ export async function resolveRelayRequest(store: Kv, request: RelayRequest, acti
 }
 
 // ── asks to turn a relay on (wiki features/browsing-relay § Asking for it) ──
-
-/** The turn-on asks a task waits on: pending, not put aside. */
-export async function pendingOnlineAsks(store: Pick<Store, 'kvEntries'>, taskId: string): Promise<RelayRequest[]> {
-  return (await relayRequests(store, { taskId })).filter((r) => r.want === 'online' && r.status === 'pending' && !r.dismissed);
-}
-
-/** The owner's relay came online: every turn-on ask for it is answered (by them), ignored ones too. */
-export async function settleOnlineAsks(store: Kv, owner: string, now = Date.now()): Promise<RelayRequest[]> {
-  const settled: RelayRequest[] = [];
-  for (const request of await relayRequests(store, { owner })) {
-    if (request.want !== 'online' || request.status !== 'pending') continue;
-    const next: RelayRequest = { ...request, status: 'allowed', updatedAt: now, resolution: { action: 'online', by: owner, at: now } };
-    await store.kvSet(RELAY_REQUEST_PREFIX + request.id, JSON.stringify(next));
-    settled.push(next);
-  }
-  return settled;
-}
 
 /** When a relay dropped, and which tasks were told (so they hear when it is back). */
 export interface RelayDrop { at: number; cause: RelayDropCause; label?: string; tasks: string[] }

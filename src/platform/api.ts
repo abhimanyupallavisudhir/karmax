@@ -14,7 +14,6 @@ import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
-import { RELAY_TURN_ON_HOW, relayOnlineTitle } from '../domain/browsing-relay.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
 import { cardRulesBlock } from '../domain/card-rules.js';
 import { openRelayRequest, organizationAllowsRelays, relayGrant, relayRequest, relayRequests, relaySettings, resolveRelayRequest, withdrawRelayRequest, type RelayRequest } from './relays.js';
@@ -6106,13 +6105,6 @@ export class KarmaxApi {
         const may = decider === 'owner' || (decider === 'avatar' && (await relaySettings(this.deps.store, owner)).sharing.decides === 'avatar');
         const waitingOn = may ? undefined : (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner';
         const route = `/api/relay/requests/${encodeURIComponent(raw.request.id)}`;
-        // Turning it on is done on that computer, and ticks itself: "I did it" only asks tavya to
-        // look again (the step's tick, updateTodo), and Ignore puts it aside.
-        if (raw.request.want === 'online') return { mayDecide: decider === 'owner',
-          ...(decider === 'owner' ? {} : { waitingOn: (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner' }),
-          ...(decider === 'owner' ? { dismissRoute: { method: 'POST' as const, path: `${route}/deny`, body: { dismiss: true } },
-            actions: [{ label: 'I did it', primary: true, tip: 'Checks that your computer is online now',
-              route: { method: 'PATCH' as const, path: `/api/tasks/${encodeURIComponent(raw.request.taskId)}/status/${encodeURIComponent(raw.request.id)}`, body: { done: true } } }] } : {}) };
         const requester = raw.request.requester && raw.request.requester !== owner ? (await this.deps.store.userDisplayName(raw.request.requester)) ?? 'their' : undefined;
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `${route}/deny`, body: { dismiss: true } },
@@ -6389,8 +6381,6 @@ export class KarmaxApi {
         const withdrawn = await withdrawRelayRequest(this.deps.store, requestId, by, reason);
         if (withdrawn) await emit({ taskId, type: 'relay.approval-resolved', ts: Date.now(),
           payload: { requestId, ownerUserId: withdrawn.owner, action: 'withdraw', by, reason } });
-        // A wait on it (software-dev RELAY_ONLINE_WAIT) checks again.
-        if (withdrawn?.want === 'online') await this.connectionsChanged(taskId).catch(() => undefined);
         break;
       }
       default:
@@ -6421,61 +6411,13 @@ export class KarmaxApi {
   }
 
   /** `PATCH /api/tasks/:id/todos/:itemId`: tick, untick, or edit one's own. */
-  async updateTodo(token: string, taskId: string, itemId: string, patch: TodoInput & Record<string, unknown>,
-    opts: { confirmOnline?: (owner: string) => Promise<boolean> } = {}): Promise<TodoItemView> {
+  async updateTodo(token: string, taskId: string, itemId: string, patch: TodoInput & Record<string, unknown>): Promise<TodoItemView> {
     const { task, caller } = await this.todoTask(token, taskId, true);
-    const turnOn = await this.turnOnStep(task.id, itemId);
-    if (turnOn) return this.tickTurnOnStep(token, task, caller, turnOn, patch, opts.confirmOnline);
     const linked = await this.todoInputTask(token, task, patch);
     const result = await this.withTodoAttachments(task, caller, itemId, linked,
       (attached) => this.todos.update(taskId, task.projectId, caller, itemId, attached as TodoInput & Record<string, unknown>));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
     return await this.settleLinkedTodo(patch, result.item) ? await this.todos.item(taskId, itemId, caller) : result.item;
-  }
-
-  /**
-   * A step For me lists that is no row of the card but a request of this task:
-   * its ask to turn its person's computer on (`want: online`). Every id
-   * SearchResult.statusSteps lists is ticked by PATCH /status/:id, consoles of
-   * every release rely on it (pramana#292); another task's request is no item
-   * of this one, and an item of the card's own keeps its id.
-   */
-  private async turnOnStep(taskId: string, itemId: string): Promise<RelayRequest | undefined> {
-    if (!itemId.startsWith('rrq_')) return undefined;
-    const request = await relayRequest(this.deps.store, itemId);
-    if (request?.taskId !== taskId || request.want !== 'online') return undefined;
-    if (await this.deps.store.todoRow(taskId, itemId)) return undefined;
-    return request;
-  }
-
-  /**
-   * "I did it" on a step to turn a computer's relay on: it ticks itself when
-   * that relay comes online, so the tick only asks tavya to look again, never
-   * settles on the caller's word. Online: settled as the relay's arrival
-   * settles it, waking the task (once, however the presses race it). Not yet:
-   * one line naming the account the relay must be signed in as — a person with
-   * two accounts turns on the other one's (pramana#292).
-   */
-  private async tickTurnOnStep(token: string, task: TaskRecord, caller: TodoCaller, request: RelayRequest, patch: Record<string, unknown>,
-    confirmOnline: ((owner: string) => Promise<boolean>) | undefined): Promise<TodoItemView> {
-    // Its owner's step, as its card's "I did it" is theirs alone (`decider: owner`): not a teammate's,
-    // and not an agent's, whatever it may say in the conversation.
-    if (caller.userId !== request.owner) throw new CapabilityError('Only the person whose computer it is can say they turned it on.');
-    if (patch.done !== true || Object.keys(patch).some((key) => key !== 'done'))
-      throw new ValidationError('This step ticks itself once that computer is online: “I did it” ({done: true}) asks tavya to check now.');
-    const item = async () => {
-      const found = (await this.listTodos(token, task.id)).items.find((candidate) => candidate.kind === 'relay' && candidate.requestId === request.id);
-      if (!found) throw new NotFoundError(`no Status item ${request.id} on task ${task.id}`);
-      return found;
-    };
-    if (request.status !== 'pending') return item();
-    const name = (await this.deps.store.userDisplayName(request.owner)) ?? 'its owner';
-    if (confirmOnline && await confirmOnline(request.owner)) {
-      // Online is not yet done: answer 200 only once the step is ticked (settled, by this press or another).
-      if ((await relayRequest(this.deps.store, request.id))?.status !== 'pending') return item();
-      throw new ConflictError(`Online as ${name}, but this step did not tick. Try again in a moment.`);
-    }
-    throw new ConflictError(`Not online yet as ${name}: turn on browsing in the tavya app, or run \`tavya relay\`, signed in as that account.`);
   }
 
   /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. Its saved attachments go with it. */
@@ -9122,8 +9064,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     if (granted || sharingAllows(sharing, owner, person, 'use')) {
       const online = args.online?.(owner) ?? true;
       if (online) return { status: 'allowed', online, message: `${ownerName ? possessive(ownerName) : 'The'} computer already serves this task, and is online.` };
-      // Allowed but offline: ask its owner to turn it on (wiki features/browsing-relay § Asking for it). It ticks itself when it comes online.
-      return this.askRelayOnline(taskId, { task, organizationId, owner, person, ownerName, why: args.why });
+      // Allowed but offline: ask its owner to turn it on (wiki features/person-devices § The ask). It ticks itself when it comes online.
+      return this.askRelayOnline(taskId, { owner, ...(args.why ? { why: args.why } : {}) });
     }
     const { request, created } = await openRelayRequest(store, { taskId, projectId: task.projectId, organizationId, owner, requester: person,
       ...(args.why ? { why: args.why } : {}) });
@@ -9152,32 +9094,58 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
       message: `Asked ${owner === person ? 'the task’s person' : ownerName ?? 'its owner'} to let this task browse through their computer; it starts once they allow it.` };
   }
 
-  /** A "Turn on browsing through your computer" step for the relay's owner: theirs alone to do, it ticks itself when the relay comes online. */
-  private async askRelayOnline(taskId: string, args: { task: TaskRecord; organizationId: string; owner: string; person: string; ownerName?: string; why?: string }):
-    Promise<{ status: 'pending'; requestId: string; message: string; online: false }> {
-    const store = this.deps.store;
-    const { request, created } = await openRelayRequest(store, { taskId, projectId: args.task.projectId, organizationId: args.organizationId,
-      owner: args.owner, requester: args.person, want: 'online', ...(args.why ? { why: args.why } : {}) });
-    if (created) {
-      const ask = relayOnlineTitle({ ...(args.ownerName ? { name: args.ownerName } : {}), yours: args.owner === args.person });
-      const event = { taskId, type: 'relay.approval-requested', ts: Date.now(),
-        payload: { requestId: request.id, ownerUserId: args.owner, audience: [`user:${args.owner}`], ask, want: 'online' } };
-      const seq = await store.appendEvent(event);
-      this.deps.bus?.emit({ ...event, seq });
-    }
-    const whose = args.owner === args.person ? 'the task’s person' : args.ownerName ?? 'its owner';
-    return { status: 'pending', requestId: request.id, online: false,
-      message: `${args.owner === args.person ? 'Their' : `${args.ownerName ? possessive(args.ownerName) : 'That'}`} computer is offline. Asked ${whose} to turn it on: `
-        + 'the step ticks itself and this task resumes by itself the moment it is online. End your turn now (or pause with minutes to give up after a while); do not ask again in a message.' };
+  /**
+   * The relay's owner is asked to turn their computer on: the one shared step
+   * for their computer (wiki features/person-devices § The ask; one row and one
+   * push however many tasks wait on it), which ticks itself when it connects
+   * and wakes this task through its waiter. Theirs alone to do.
+   */
+  private async askRelayOnline(taskId: string, args: { owner: string; why?: string }):
+    Promise<{ status: 'pending' | 'allowed'; requestId?: string; message: string; online: boolean }> {
+    if (!this.personDevices) throw new ValidationError('Asking for a person’s computer needs the gateway: try again in a moment.');
+    const answer = await this.personDevices.ask({ user: args.owner, kind: 'computer', feature: 'use_person_computer', ...(args.why ? { why: args.why } : {}) },
+      taskId, { explicit: true });
+    if (answer.status === 'online') return { status: 'allowed', online: true, message: answer.text };
+    // "Not now" holds: nothing pending (no step to wait on); the agent carries on and is woken if it comes back.
+    if (answer.status === 'aside') return { status: 'pending', online: false, message: answer.text };
+    return { status: 'pending', requestId: answer.ask.id, online: false, message: answer.text };
   }
 
-  /** The relay's owner turned it on: the ask's event (its inbox item goes, open pages re-read). */
-  async relayAskSettled(request: RelayRequest): Promise<void> {
-    const event = { taskId: request.taskId, type: 'relay.approval-resolved', ts: Date.now(),
-      payload: { requestId: request.id, ownerUserId: request.owner, action: 'online', by: `user:${request.owner}` } };
-    const seq = await this.deps.store.appendEvent(event);
-    this.deps.bus?.emit({ ...event, seq });
+  /**
+   * Before the one mechanism, an offline relay's step was a request per task
+   * (`relay:request:*` with `want: online`, each its own inbox row and push).
+   * Once at boot, each still open is carried into it: its task waits on the
+   * owner's computer (a waiter: woken when it connects) and joins their one
+   * step, shown without ringing again (they were rung for it already); one the
+   * person put aside only keeps its waiter. The old request is withdrawn (its
+   * event takes its row out of the inbox). Returns how many were carried.
+   */
+  async adoptRelayOnlineAsks(devices: import('./person-devices.js').PersonDevices): Promise<number> {
+    const store = this.deps.store;
+    let carried = 0;
+    for (const request of await relayRequests(store)) {
+      if (request.want !== 'online' || request.status !== 'pending') continue;
+      const task = await store.getTask(request.taskId);
+      const ended = !task || ['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? '');
+      if (!ended) {
+        if (request.dismissed) await devices.wait({ user: request.owner, kind: 'computer' }, request.taskId);
+        else await devices.ask({ user: request.owner, kind: 'computer', ...(request.why ? { why: request.why } : {}) }, request.taskId,
+          { explicit: true, quiet: true });
+      }
+      const withdrawn = await withdrawRelayRequest(store, request.id, 'system:person-devices', 'carried into the person’s one step for their computer');
+      if (!withdrawn) continue;
+      const event = { taskId: request.taskId, type: 'relay.approval-resolved', ts: Date.now(),
+        payload: { requestId: request.id, ownerUserId: request.owner, action: 'withdraw', by: 'system:person-devices' } };
+      const seq = await store.appendEvent(event);
+      this.deps.bus?.emit({ ...event, seq });
+      carried++;
+    }
+    return carried;
   }
+
+  /** The one mechanism of person-device waiters and steps (wiki features/person-devices), from the gateway that holds the hubs. */
+  personDevices?: import('./person-devices.js').PersonDevices;
+  setPersonDevices(devices: import('./person-devices.js').PersonDevices): void { this.personDevices = devices; }
 
   /**
    * A person's device a task waits on is back, or tavya stopped waiting (wiki
@@ -9223,8 +9191,6 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     if (decider !== 'owner' && !(decider === 'avatar' && sharing.decides === 'avatar' && action !== 'dismiss'))
       throw new CapabilityError(await ownerOnlyText(store, request.owner, 'computer', 'browsing through'));
     if (request.status !== 'pending') return request;
-    if (request.want === 'online' && action !== 'dismiss')
-      throw new ValidationError('This step ticks itself when your computer’s relay comes online: turn it on in the tavya app, or run `tavya relay`.');
     const by = decidingPrincipal(caller);
     const next = await resolveRelayRequest(store, request, action, by);
     // The Authorizer called in for it: what it decided, and its one sentence, on the card (avatar-decisions.ts).
@@ -9235,12 +9201,6 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     const event = { taskId: request.taskId, type, ts: Date.now(), payload: { requestId: id, ownerUserId: request.owner, action, by } };
     const seq = await store.appendEvent(event);
     this.deps.bus?.emit({ ...event, seq });
-    if (request.want === 'online') {
-      // Put aside: a task waiting on it resumes its agent (never slides to Review); otherwise the agent reads it next turn.
-      const who = (await store.userDisplayName(request.owner)) ?? 'The person';
-      await this.relayNotice(request.taskId, `${who} put aside "${relayOnlineTitle()}" without turning it on. Carry on without their computer, or ask again later if you still need it.`, { wake: true });
-      await this.connectionsChanged(request.taskId).catch(() => undefined);
-    }
     return next;
   }
 
@@ -12185,9 +12145,6 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
           for (const [taskId, ask] of await this.deps.store.attentionAsks(userId, organizationId)) asks.set(taskId, ask);
         ctx.attention.set(userId, asks);
       }
-      // The caller's tasks whose inbox row is a step (before the Status card's own steps join them).
-      const steppedTasks = new Set([...(ctx.userId ? ctx.attention.get(ctx.userId) ?? [] : [])]
-        .filter(([, ask]) => ask.kinds.includes('needs-you')).map(([taskId]) => taskId));
       // A Needs-you step on a task's Status card waits on the task's person: it
       // puts the task in their For me, each step listed there (wiki features/task-status § For me).
       for (const [taskId, own] of await this.statusStepsByPerson(projects)) {
@@ -12198,9 +12155,6 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         ask.at = Math.max(ask.at, own.at);
         if (own.userId === ctx.userId) (stepsForCaller ??= {})[taskId] = own.steps;
       }
-      // A step the inbox lists for them that ticks itself: turning on their computer's relay (pramana#292).
-      if (ctx.userId) for (const [taskId, steps] of await this.turnOnSteps(ctx.userId, steppedTasks))
-        (stepsForCaller ??= {})[taskId] = [...(stepsForCaller[taskId] ?? []), ...steps];
     }
     ctx.ceos = new Set((await Promise.all(projects.filter((project) => ceos === 'project' || (ceos === 'organization' && project.coordinator))
       .map((project) => this.deps.store.kvGet(CEO_KEY(project.id))))).filter((id): id is string => !!id && !id.startsWith('creating:')));
@@ -12250,25 +12204,6 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }
 
   /** Each task's open Needs-you steps (Status card list items, not asks), with the person they wait on: the task's person. */
-  /**
-   * The person's open asks to turn their computer's browsing relay on, as For me
-   * lists them under their tasks: the step, how to do it, and Ignore (it ticks
-   * itself; there is nothing to approve). Read only for tasks whose inbox row is
-   * such a step, so a list with none reads no relay requests.
-   */
-  private async turnOnSteps(userId: string, tasks: ReadonlySet<string>): Promise<Map<string, StatusStep[]>> {
-    const out = new Map<string, StatusStep[]>();
-    if (!tasks.size) return out;
-    const name = (await this.deps.store.userDisplayName(userId)) ?? undefined;
-    for (const request of await relayRequests(this.deps.store, { owner: userId })) {
-      if (request.want !== 'online' || request.status !== 'pending' || request.dismissed || !tasks.has(request.taskId)) continue;
-      const step: StatusStep = { id: request.id, title: relayOnlineTitle({ ...(name ? { name } : {}), yours: true }), how: RELAY_TURN_ON_HOW,
-        ticksItself: true, ignore: { method: 'POST', path: `/api/relay/requests/${encodeURIComponent(request.id)}/deny`, body: { dismiss: true } } };
-      (out.get(request.taskId) ?? out.set(request.taskId, []).get(request.taskId)!).push(step);
-    }
-    return out;
-  }
-
   private async statusStepsByPerson(projects: Project[]): Promise<Map<string, { userId: string; at: number; steps: StatusStep[] }>> {
     const out = new Map<string, { userId: string; at: number; steps: StatusStep[] }>();
     const rows = await this.deps.store.openStatusSteps(projects.map((project) => project.id)).catch(() => []);

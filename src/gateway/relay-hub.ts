@@ -23,7 +23,7 @@
  * access token it presented, and a re-check that fails keeps it (§ Sign-in).
  */
 import type { PersonDevices } from '../platform/person-devices.js';
-import type { DeviceSeen } from '../domain/person-devices.js';
+import { parseRelayVersion, type DeviceSeen } from '../domain/person-devices.js';
 import type { WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 import { decodeFrame, encodeFrame, frameJson, FRAME, normalizeCaps } from '../relay/tunnel.mjs';
@@ -34,7 +34,7 @@ import { chooseRelay, pickComputer, relayBackText, relayCannotReconnect, relayCl
   type RelayDropCause, type RelayEvent, type RelaySignInState, type RelayState } from '../domain/browsing-relay.js';
 import { withTimeout } from '../util/timeout.js';
 import { appendRelayEvents, flushRelayLog, latestRelayEvents, organizationAllowsRelays, relayBinding, relayBindings, relayDrop, relayGrant, relayRequests,
-  relaySettings, saveRelayBinding, saveRelayDrop, accountClosed, settleOnlineAsks, type RelayLogDelta, type RelayRequest } from '../platform/relays.js';
+  relaySettings, saveRelayBinding, saveRelayDrop, accountClosed, type RelayLogDelta } from '../platform/relays.js';
 
 interface RelayConn {
   /** The relay process's own id (from its hello; stable across its reconnects). */
@@ -94,17 +94,19 @@ interface TaskConn {
 
 interface Pair { task: TaskConn; taskSid: number; relay: RelayConn; relaySid: number; host: string; port: number; bytes: number; opened: boolean }
 
-/** A relay as a device tasks wait on: its version without the `cli `/`desktop ` word, so it compares. */
-function relayDevice(conn: Pick<RelayConn, 'userId' | 'version' | 'label'>): DeviceSeen {
-  return { user: conn.userId, kind: 'computer', version: conn.version.replace(/^[a-z]+\s+/i, ''), ...(conn.label ? { label: conn.label } : {}) };
+/**
+ * A relay as a device tasks wait on: its program (CLI or desktop app) kept
+ * apart and its version alone (`cli 1.5.0 service` → cli, 1.5.0), so it compares.
+ */
+export function relayDevice(conn: Pick<RelayConn, 'userId' | 'version' | 'label'>): DeviceSeen {
+  const { app, version } = parseRelayVersion(conn.version);
+  return { user: conn.userId, kind: 'computer', version, ...(app ? { app } : {}), ...(conn.label ? { label: conn.label } : {}) };
 }
 
-/** What the hub tells tasks' agents, and the asks it settles (the gateway's KarmaxApi). */
+/** What the hub tells tasks' agents (the gateway's KarmaxApi): notes, never wakes — waking is the one mechanism's (PersonDevices). */
 export interface RelayPresence {
-  /** Tell a task's agent: mid-turn at once; otherwise on its next turn, or now when `wake` (it waits on this). */
+  /** Tell a task's agent: mid-turn at once; otherwise on its next turn. */
   tell(taskId: string, text: string, opts: { wake: boolean }): Promise<void>;
-  /** A turn-on ask ticked itself (its event, for the inbox and open pages). */
-  settled(request: RelayRequest): Promise<void>;
 }
 
 /** Streams one relay may carry at once through the hub, whatever it says. */
@@ -169,7 +171,7 @@ export class RelayHub {
 
   constructor(private deps: { store: HubStore; tokens: Pick<TokenAuthority, 'verify'>; presence?: RelayPresence; now?: () => number;
     /** Work waiting on a person's computer (wiki features/person-devices): told when one of theirs connects or the last one goes. */
-    devices?: Pick<PersonDevices, 'online' | 'offline'>;
+    devices?: Pick<PersonDevices, 'online' | 'offline' | 'waitingTasks' | 'openAsk'>;
     pingMs?: number; recheckMs?: number; dropGraceMs?: number; signInCheckMs?: number;
     /** At most one write of a person's relay history this often (default RELAY_HISTORY_WRITE_MS). */
     historyWriteMs?: number }) {
@@ -186,7 +188,7 @@ export class RelayHub {
     this.pending = this.pending.then(work).catch((error) => console.warn('[relay] presence:', error?.message ?? error));
     return this.pending;
   }
-  /** Presence work done so far (drop/return notices, settled asks). */
+  /** Presence work done so far (drop/return notices). */
   async settle(): Promise<void> { await this.pending; }
 
   private online(userId: string): RelayConn[] { return [...this.relays.get(userId)?.values() ?? []]; }
@@ -428,7 +430,8 @@ export class RelayHub {
     if (await accountClosed(store, owner)) return;
     const since = this.now() - RELAY_IN_USE_MS;
     const requests = await relayRequests(store, { owner });
-    const askingOn = new Set(requests.filter((r) => r.want === 'online' && r.status === 'pending').map((r) => r.taskId));
+    // One that asked for it to be turned on (the person's one step for their computer) already knows it is off.
+    const askingOn = new Set((await this.deps.devices?.openAsk(owner, 'computer'))?.tasks.map((t) => t.taskId) ?? []);
     const tasks = new Set<string>([
       ...(await relayBindings(store, owner)).filter(({ binding }) => binding.used >= since).map(({ taskId }) => taskId),
       ...requests.filter((r) => !r.want && r.status === 'pending' && !r.dismissed).map((r) => r.taskId),
@@ -436,7 +439,6 @@ export class RelayHub {
     const told: string[] = [];
     const ownerName = (await store.userDisplayName(owner)) ?? undefined;
     for (const taskId of tasks) {
-      // One that asked for it to be turned on already knows it is off.
       if (askingOn.has(taskId) || await this.ended(taskId)) continue;
       await this.tell(taskId, relayDropText({ ...(ownerName ? { ownerName } : {}), label: drop.label, cause: drop.cause, at: drop.at,
         ...(drop.version ? { version: drop.version } : {}) }), false);
@@ -466,52 +468,30 @@ export class RelayHub {
   }
 
   /**
-   * Someone pressed "I did it" on a step to turn this person's relay on (its
-   * tick, pramana#292): whether one of their computers is online now. If one
-   * is, their turn-on asks are settled as its arrival settles them, in the same
-   * queue: a press racing that arrival, or another press, finds nothing left to
-   * settle, so a task is woken once. Never settled on anyone's word.
+   * A relay came online: the agents told of its drop hear it is back (the tasks
+   * told). Tasks *waiting* on it are not told here: the one mechanism wakes them
+   * (PersonDevices.online, right after this; wiki features/person-devices), so each
+   * hears one "back", never two; they count as told for `moved`.
    */
-  async confirmOnline(owner: string): Promise<boolean> {
-    const conn = this.relay(owner, pickComputer(this.computers(owner))?.id);
-    if (!conn) return false;
-    // The queue logs and swallows its work's failures (presence work must not stop the
-    // hub); the press is told of its own, so a step left open never answers 200.
-    let failure: unknown;
-    await this.queue(() => this.returned(conn, true).catch((error) => { failure = error ?? new Error('settling failed'); throw error; }));
-    if (failure) throw failure;
-    return true;
-  }
-
-  /** A relay came online: asks to turn it on tick themselves and wake their tasks; agents told of its drop hear it is back (the tasks told). */
   private async returned(conn: RelayConn, wasOnline: boolean): Promise<Set<string>> {
     const store = this.deps.store;
     clearTimeout(this.dropTimers.get(conn.userId));
     this.dropTimers.delete(conn.userId);
-    const settled = await settleOnlineAsks(store, conn.userId, this.now());
     const drop = wasOnline ? undefined : await relayDrop(store, conn.userId);
     if (drop) await saveRelayDrop(store, conn.userId, undefined);
-    const told = new Set<string>();
-    if (!settled.length && !drop) return told;
+    const told = new Set<string>(await this.deps.devices?.waitingTasks(conn.userId, 'computer') ?? []);
+    if (!drop) return told;
     const ownerName = (await store.userDisplayName(conn.userId)) ?? undefined;
     const computers = this.computers(conn.userId);
-    const back = async (taskId: string, waited: boolean) => {
+    for (const taskId of drop.tasks) {
+      if (told.has(taskId) || await this.ended(taskId)) continue;
       const binding = await relayBinding(store, taskId);
       const bound = binding?.owner === conn.userId ? binding : undefined;
       const next = pickComputer(computers, bound);
-      const text = relayBackText({ ...(ownerName ? { ownerName } : {}), ...(next?.label ? { label: next.label } : {}),
-        ipChanged: !!bound && !!next && !sameNetwork(next.ip, bound.ip), waited });
-      await this.tell(taskId, text, waited);
+      await this.tell(taskId, relayBackText({ ...(ownerName ? { ownerName } : {}), ...(next?.label ? { label: next.label } : {}),
+        ipChanged: !!bound && !!next && !sameNetwork(next.ip, bound.ip), waited: false }), false);
       told.add(taskId);
-    };
-    const waiting = new Set<string>();
-    for (const request of settled) {
-      await this.deps.presence?.settled(request).catch(() => undefined);
-      if (request.dismissed || waiting.has(request.taskId) || await this.ended(request.taskId)) continue;
-      waiting.add(request.taskId);
-      await back(request.taskId, true);
     }
-    for (const taskId of drop?.tasks ?? []) if (!waiting.has(taskId) && !await this.ended(taskId)) await back(taskId, false);
     return told;
   }
 

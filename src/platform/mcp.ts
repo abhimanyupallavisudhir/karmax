@@ -43,7 +43,7 @@ function personBrowserShape() {
     type: z.enum(['url', 'back', 'forward', 'reload']).optional(), uid: z.string().optional(), value: z.string().optional(),
     elements: z.array(z.object({ uid: z.string(), value: z.string() })).optional(), text: z.string().optional(), key: z.string().optional(),
     dbl_click: z.boolean().optional(), consequence: z.enum(PERSON_BROWSER_CONSEQUENCES).optional(), file_path: z.string().optional(),
-    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional() };
+    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional(), why: z.string().optional() };
 }
 
 // Re-exported so the platform MCP module stays the one place a reader looks for

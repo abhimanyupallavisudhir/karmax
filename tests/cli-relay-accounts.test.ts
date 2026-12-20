@@ -250,19 +250,16 @@ describe('one `tavya relay` for several accounts', () => {
     const asked = await (await fetch(`http://127.0.0.1:${j.proxyPort}/ask`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ owner: 'person', why: 'The site blocks cloud servers.' }) })).json() as any;
     expect(asked).toMatchObject({ status: 'pending', online: false });
-    const step = async () => {
-      const sid = await session('jane');
-      const items = (await (await fetch(`${server.url}/api/tasks/${hers.id}/todos`, { headers: { authorization: `Bearer ${sid}` } })).json() as any).items;
-      return items.find((item: any) => item.kind === 'relay');
-    };
-    expect(await step()).toMatchObject({ done: false, title: 'Turn on browsing through your computer (as Jane)' });
+    // Her one step for her computer (wiki features/person-devices § The ask): one Inbox row, her own account in the command.
+    const step = async () => (await store.listInbox('jane', org)).find((row) => (row.subject as any)?.kind === 'device' && (row.subject as any)?.device === 'computer');
+    expect((await step())?.subject).toMatchObject({ title: 'Turn on browsing through your computer', command: expect.stringContaining('tavya relay --account jane') });
 
     // `tavya login` as Jane on this computer: the running relay starts serving her too, without a restart.
     await signedIn(config, ['abhi', 'jane']);
     await until(() => hubRelays('jane').length === 1, 15_000, 'Jane picked up', r.output);
-    await until(async () => (await step())?.done === true, 10_000, 'the step ticked');
-    expect(await step()).toMatchObject({ done: true, doneBy: 'user:jane' });
+    await until(async () => (await step()) === undefined, 10_000, 'the step ticked');
     await until(() => signals.some((s) => s.id === hers.id && s.name === 'followUp'));
+    expect(signals.filter((s) => s.id === hers.id && s.name === 'followUp')).toHaveLength(1);
     expect(hubRelays('abhi')).toHaveLength(1);
     expect(r.child.exitCode).toBeNull();
   }, 60_000);

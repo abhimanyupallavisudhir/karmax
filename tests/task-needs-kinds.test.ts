@@ -10,7 +10,7 @@ import { ServiceConnections } from '../src/integrations/service-connections.js';
 import { CONNECTION_PREFIX, withdrawConnectionRequest } from '../src/integrations/connection-requests.js';
 import { RepositoryAccessRequests, withdrawRepositoryAccessRequests } from '../src/integrations/repository-access.js';
 import { ELICITATION_OPEN_FOR_MS, McpElicitations, type AskInput } from '../src/platform/mcp-elicitations.js';
-import { openRelayRequest, relayRequest, resolveRelayRequest, settleOnlineAsks, withdrawRelayRequest } from '../src/platform/relays.js';
+import { openRelayRequest, relayRequest, resolveRelayRequest, withdrawRelayRequest } from '../src/platform/relays.js';
 import { applyEnvironmentChange, recordEnvironmentChange, updateEnvironmentChange } from '../src/platform/environment-changes.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
 import { AuthorizationRequests } from '../src/platform/authorization-requests.js';
@@ -282,9 +282,9 @@ describe.each(storeBackends)('task needs of every request kind ($name)', ({ open
     await expectClosed(f, { ...expectation, id: withdrawn.id });
   });
 
-  it('relay turn-on (want: online) is a step: kinds [step], open 0; ticked when the relay comes online, or put aside', async () => {
+  it('relay turn-on (want: online, from before the one step per person) is a step: kinds [step], open 0; closed when carried into that step, or put aside', async () => {
     const f = await fixture(open);
-    // As KarmaxApi.askRelayOnline records it. Its ask is a `needs-you` step row, not an
+    // As KarmaxApi.askRelayOnline recorded it before wiki features/person-devices. Its ask is a `needs-you` step row, not an
     // approval-requested row, so the approval-row check is skipped (its step row is checked instead).
     const ask = async () => {
       const { request } = await openRelayRequest(f.store, { taskId: f.task.id, projectId: f.project.id, organizationId: f.organization.id,
@@ -301,9 +301,9 @@ describe.each(storeBackends)('task needs of every request kind ($name)', ({ open
     expect(await f.rows('reviewer')).toEqual([]);
     expect(await f.rows('reviewer', f.task.id, 'needs-you')).toHaveLength(1);
     await expectAgreement(f);
-    // The relay came online: it ticks itself (KarmaxApi.relayAskSettled records the event).
-    for (const settled of await settleOnlineAsks(f.store, 'reviewer'))
-      await f.event(f.task.id, 'relay.approval-resolved', { requestId: settled.id, ownerUserId: 'reviewer', action: 'online', by: 'user:reviewer' });
+    // Carried into the person's one step at boot (KarmaxApi.adoptRelayOnlineAsks): withdrawn, with its event.
+    await withdrawRelayRequest(f.store, request.id, 'system:person-devices', 'carried');
+    await f.event(f.task.id, 'relay.approval-resolved', { requestId: request.id, ownerUserId: 'reviewer', action: 'withdraw', by: 'system:person-devices' });
     await expectClosed(f, { kind: 'step', id: request.id });
     expect(await f.rows('reviewer', f.task.id, 'needs-you')).toEqual([]);
 
