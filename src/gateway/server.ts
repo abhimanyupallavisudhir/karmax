@@ -247,7 +247,7 @@ import { includedAgentModel, includedModel, includedModelName, includedModelView
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
-import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../platform/credential-sources.js';
+import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy, type PolicyScope } from '../platform/credential-sources.js';
 import { ITEM_FIELDS, VaultItems, credentialUseText, itemHandle, onceView, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
 import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
@@ -2081,7 +2081,7 @@ export class Gateway {
     return requestModelText({ settings, apiKey, input, ...(this.deps.hosted ? { fetchImpl: publicModelFetch } : {}) });
   }
 
-  private async explanationApiKey(provider: string, scope: { organizationId: string; projectId?: string; taskId?: string }): Promise<string | undefined> {
+  private async explanationApiKey(provider: string, scope: PolicyScope & { organizationId: string }): Promise<string | undefined> {
     const credentials = enumerateCredentials(await gatherCredentialSources({
       configHomes: this.deps.configHomes,
       broker: this.deps.broker,
@@ -12750,7 +12750,12 @@ export class Gateway {
       if (resourcePath === '/api/credentials' && method === 'GET') {
         const projectId = url.searchParams.get('projectId') ?? undefined;
         const taskId = url.searchParams.get('taskId') ?? undefined;
-        const scopedProjectId = projectId ?? (taskId ? (await store.getTask(taskId))?.projectId : undefined);
+        // A task's credentials resolve under its own project's policy, as its turns do, asked by `taskId`
+        // alone too (#1633: the project's switches were left out). A `projectId` naming another project
+        // never reaches here (requestScope's conflict).
+        const scopedTask = taskId ? await store.getTask(taskId) : undefined;
+        if (taskId && !scopedTask) return this.json(res, 404, { error: 'task not found' });
+        const scopedProjectId = scopedTask?.projectId ?? projectId;
         const scopedOrganizationId = scopedProjectId
           ? (await store.getProject(scopedProjectId))?.organizationId ?? resourceOrganizationId
           : resourceOrganizationId;
@@ -12761,15 +12766,13 @@ export class Gateway {
           broker: this.deps.broker,
           organizationId: scopedOrganizationId,
         }));
-        const g = parsePolicy((await store.kvGet(credPolicyKey.organization(scopedOrganizationId))))
-          ?? (scopedOrganizationId === 'org_personal' ? parsePolicy((await store.kvGet(credPolicyKey.global()))) : undefined);
-        const pr = projectId ? parsePolicy((await store.kvGet(credPolicyKey.project(projectId)))) : undefined;
-        const tk = taskId ? parsePolicy((await store.kvGet(credPolicyKey.task(taskId)))) : undefined;
+        const { global: g, project: pr, task: tk } = await readPolicyLayers(async (key) => (await store.kvGet(key)),
+          scopedProjectId ? { organizationId: scopedOrganizationId, projectId: scopedProjectId, taskId } : { organizationId: scopedOrganizationId });
         const resolved = (layers: Parameters<typeof resolveCredentials>[1]) => ({
           enabled: resolveCredentials(creds, layers).map((c) => c.key),
         });
         const global = resolved({ global: g });
-        const project = projectId ? resolved({ global: g, project: pr }) : undefined;
+        const project = scopedProjectId ? resolved({ global: g, project: pr }) : undefined;
         const task = taskId ? resolved({ global: g, project: pr, task: tk }) : undefined;
         const { claudeSignInExpiresAt } = await import('../autonomy/config-homes.js');
         // Logins the provider signed out cannot run, but must stay visible so a
@@ -12800,7 +12803,7 @@ export class Gateway {
             ...signedOut,
           ], async (c) => ({ ...c, canManage: await canManage(c) })),
           global: { own: g ?? {}, ...global },
-          ...(projectId && project ? { project: { own: pr ?? {}, ...project } } : {}),
+          ...(project ? { project: { own: pr ?? {}, ...project } } : {}),
           ...(taskId && task ? { task: { own: tk ?? {}, ...task } } : {}),
         });
       }
