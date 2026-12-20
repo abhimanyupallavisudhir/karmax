@@ -8,5 +8,4 @@ before (left) and after (right):
 - `pair-phone-ceo-task-N.png` — the CEO's task page on a phone, `N`.
 - `pair-phone-new-project.png` — New project on a phone: the name field's placeholder.
 
-The PNGs are not tracked (`design/**/*.png` is ignored); the commit that adds
-this README has them.
+The PNGs are not tracked (`design/**/*.png` is ignored); commit 4d1e79b78 has them.
