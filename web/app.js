@@ -10669,8 +10669,12 @@ function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/
 // steps. A question asked while a card is open hides neither (pramana#292).
 function rowAskDecisionsHtml(t) {
   const kinds = S.searchResult?.mine?.[t.id] || [];
-  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (kinds.includes('approval-requested') ? rowRequestsHtml(t) : '');
+  // A question or Review shows the evidence it was asked with (read from the task's Status asks).
+  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) ? rowRequestsHtml(t) : '');
 }
+function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested', 'escalated', 'review-requested'].includes(kind)); }
+// The task's Status asks as a row's pseudo-view: what its evidence opens through.
+function rowAskView(t) { return { taskId: t.id, num: t.num, projectId: t.projectId, todos: { items: rowDecisions.get(t.id)?.asks || [] } }; }
 function rowQuickHtml(t) {
   const quick = rowQuickQuestion(t);
   if (!quick) return '';
@@ -10719,12 +10723,16 @@ function rowRequestsHtml(t) {
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
     // Answered with its Status item's own answers; an app's form or page is answered on the task page.
+    // A question or Review with evidence shows it, under the quick question that asks it if the row has one.
     ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
-      && (item.actions?.length || item.kind === 'elicitation')).map((item) => {
+      && (item.actions?.length || item.kind === 'elicitation' || item.attachments?.length)).map((item) => {
+      const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence') : '';
+      if (evidence && item.form && rowQuickQuestion(t) && KarmaxMarkdown.parseForm(item.form).form?.quick)
+        return `<div class="row-decision row-evidence-only" data-ask="${esc(item.id)}">${evidence}</div>`;
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
       const answers = (item.actions || []).map((action, index) => askActionHtml(action, `data-ask-act="${index}"`)).join('');
-      return `<div class="row-decision" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}</span>
-        <span class="row-ask-actions">${answers || '<span class="task-sub">Open to answer</span>'}</span></div>`;
+      return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}</span>
+        <span class="row-ask-actions">${answers || (evidence ? '' : '<span class="task-sub">Open to answer</span>')}</span>${evidence}</div>`;
     }),
   ];
   // Out of date and with nothing to show, it still holds its place: the reload
@@ -10744,16 +10752,19 @@ async function loadRowDecisions(t) {
   const query = `taskId=${encodeURIComponent(t.id)}&organizationId=${encodeURIComponent(organizationId || '')}`;
   const load = { key };
   const promise = (async () => {
+    // A row asking only a question or a Review reads only its Status asks (their evidence).
+    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested');
+    const none = async () => [];
     const [credential, permission, authorization, repository, connections, status] = await Promise.all([
-      api(`/api/vault/requests?${query}`).catch(() => []), api(`/api/permission-requests?${query}`).catch(() => []),
-      api(`/api/authorization-requests?${query}`).catch(() => []), api(`/api/repository-access-requests?${query}`).catch(() => []),
-      api(`/api/connections?${query}`).catch(() => []), api(`/api/tasks/${encodeURIComponent(t.id)}/status`).catch(() => ({}))]);
+      requests ? api(`/api/vault/requests?${query}`).catch(() => []) : none(), requests ? api(`/api/permission-requests?${query}`).catch(() => []) : none(),
+      requests ? api(`/api/authorization-requests?${query}`).catch(() => []) : none(), requests ? api(`/api/repository-access-requests?${query}`).catch(() => []) : none(),
+      requests ? api(`/api/connections?${query}`).catch(() => []) : none(), api(`/api/tasks/${encodeURIComponent(t.id)}/status`).catch(() => ({}))]);
     const items = credential.some((request) => request.status === 'pending')
       || authorization.some((request) => request.status === 'pending' && requestedCredentialIds(request).length)
       ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
-    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind));
+    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || (item.attachments?.length && todoIsDerived(item)));
     rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
   load.promise = promise;
@@ -10800,10 +10811,12 @@ function wireRowAsks(root = $('#main')) {
     const t = taskOf(taskId);
     const organizationId = t ? rowOrganizationId(t) : S.organizationId;
     // Pressed, the answer stays pressed until it lands; landed, it leaves the row at once.
+    // Its evidence opens and runs as a Status item's does; looking is not answering.
+    wireStatusAttachments(rowAskView(t || { id: taskId }), box);
     box.addEventListener('click', (event) => {
       const pressed = event.target.closest('button');
       const row = pressed?.closest('.row-decision');
-      if (!row || pressed.disabled || !rowDecisionId(row)) return;
+      if (!row || pressed.disabled || !rowDecisionId(row) || pressed.closest('.status-att')) return;
       rowAnswering.add(rowDecisionId(row));
       // One answer per ask: its handler disables the button pressed, this the others.
       row.querySelectorAll('button').forEach((button) => { if (button !== pressed) button.disabled = true; });
@@ -16516,6 +16529,7 @@ function renderTaskPage() {
     restoreThreadSelection(thread, threadSel);
     wireMessageCopies(thread);
     wireMessageForms(thread, v);
+    wireStatusAttachments(v, thread);
     typesetMath(thread);
     thread.querySelectorAll('.live-text').forEach(typesetLiveMath);
     paintConversationSearch(thread);
@@ -17541,8 +17555,19 @@ async function publicArtifact(v, action) {
     name, mediaType: ARTIFACT_TYPES[name.split('.').pop().toLowerCase()] || 'application/octet-stream', artifact: action.artifact };
 }
 function statusAttachmentSource(v, itemId) {
+  const current = () => (S.view?.taskId === v.taskId ? S.view : v);
+  // The Review under Needs you shows its own review info, opened as the Review opens it.
+  if (/^review:/.test(itemId)) {
+    const listed = () => (current().todos?.items || []).find((candidate) => candidate.id === itemId)?.attachments || [];
+    const review = reviewActionSource({ ...v, reviewInfo: current().reviewInfo });
+    return { actions: listed, call: (body) => review.call({ ...body, index: listed()[body.index]?.index }) };
+  }
+  // An asking message's evidence: the message's own list, opened through its ask's id.
+  const asked = /^question:(.+)$/.exec(itemId)?.[1];
+  const said = () => asked && [...(current().messages || []), ...(current().transcripts || []).flatMap((t) => t.messages || [])]
+    .find((m) => m.id === asked && m.attachments?.length);
   // The item as the page has it now: attaching again may have changed its list.
-  const item = () => ((S.view?.taskId === v.taskId ? S.view : v).todos?.items || []).find((candidate) => candidate.id === itemId);
+  const item = () => (current().todos?.items || []).find((candidate) => candidate.id === itemId) || said() || undefined;
   if (S.publicView) return { actions: () => item()?.attachments || [], call: ({ index }) => publicArtifact(v, (item()?.attachments || [])[index]) };
   return { actions: () => item()?.attachments || [],
     call: (body) => api(`/api/tasks/${v.taskId}/status/${encodeURIComponent(itemId)}/attachment`, { method: 'POST', body: JSON.stringify(body) }) };
@@ -20710,7 +20735,11 @@ function renderConversationEntry(entry, v = S.view) {
       : (replied ? statusQuoteHtml(replied.quote, v, !entry.inherited) : answered ? formAnswerRefHtml(answered, !entry.inherited) : '')
         + (sender && markdownEnabled() ? withTaskLinks(renderMessageBody(text, math), sender) : renderMessageBody(text, math));
     // A person's [[wiki]] references open their pages, as in the box they were written in.
-    const body = m.role === 'user' ? withWikiRefLinks(said, taskRecord(v.taskId)?.projectId || S.projectId) : said;
+    const plain = m.role === 'user' ? withWikiRefLinks(said, taskRecord(v.taskId)?.projectId || S.projectId) : said;
+    // An ask's evidence sits between what it says and its answers: seen before deciding.
+    const evidence = messageEvidenceHtml(v, m);
+    const formAt = evidence ? plain.indexOf('<form class="ask-form') : -1;
+    const body = formAt >= 0 ? plain.slice(0, formAt) + evidence + plain.slice(formAt) : plain;
     const otherAgent = shared && m.role === 'agent' && m.author && m.author !== 'do' ? ' other-agent' : '';
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
@@ -20718,7 +20747,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // A system note (who stopped an agent, who took over a wait) is one quiet line; its time is on hover.
     if (m.role === 'system') return `<div class="msg system note-line${mark.cls}"${mark.attrs}${m.ts ? ` title="${esc(new Date(m.ts).toLocaleString())}"` : ''}><div class="msg-text${md}">${body}</div></div>`;
-    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
@@ -22511,6 +22540,24 @@ function statusTagsHtml(item, where) {
   return tags.join('');
 }
 
+// ── Evidence on an ask (wiki features/task-status § Evidence on an ask) ──
+// What a person needs to decide travels with the ask: the files, pages and
+// commands an agent attached to its question (pause / escalate_to_human
+// `attachments`, kept on the asking message and so on its Needs-you item),
+// and for this task's Review its review info (each naming its `index` there,
+// opened as the Review opens it). Drawn wherever the ask is: the card's
+// Needs-you row, the Status tab, the asking message, a For you row.
+function statusItemAttachments(_v, item) { return item.attachments || []; }
+// An open ask shows its evidence itself, not behind a paperclip: it is what the person decides on.
+function askShowsEvidence(v, item) {
+  return todoIsDerived(item) && !todoClosed(item) && item.mayDecide !== false && statusItemAttachments(v, item).length > 0;
+}
+// The asking message's evidence in the conversation (answered or not: it stays with what was asked).
+function messageEvidenceHtml(v, m) {
+  if (m.role !== 'agent' || !m.attachments?.length) return '';
+  return statusAttachmentsHtml(v, { id: `question:${m.id}`, attachments: m.attachments }, 'ask-evidence msg-evidence');
+}
+
 // ── Attachments on a Status item (wiki features/task-status § Attachments) ──
 // The evidence an agent attached to an item: files of its world (saved when
 // attached, so they show what they showed then) as thumbnails or chips, web
@@ -22518,8 +22565,8 @@ function statusTagsHtml(item, where) {
 // on a row (the card's, a folded one in the tab) a paperclip with their count
 // opens its files in the viewer. Files open and commands run exactly as the
 // Review's do (wireReviewActions over statusAttachmentSource).
-function statusAttachmentsHtml(v, item) {
-  const list = item.attachments || [];
+function statusAttachmentsHtml(v, item, cls = '') {
+  const list = statusItemAttachments(v, item);
   if (!list.length) return '';
   const chip = (attrs, icon, label, tip) => `<${attrs} title="${esc(tip)}"><span class="status-att-icon" aria-hidden="true">${icon}</span><span class="status-att-label">${esc(label)}</span>`;
   const chips = list.map((a, i) => {
@@ -22533,13 +22580,14 @@ function statusAttachmentsHtml(v, item) {
       return `<button type="button" class="status-att-thumb review-action" data-idx="${i}" data-kind="open" title="${esc(label)}" aria-label="${esc(label)}"><span class="status-att-media" data-thumb="${kind}">${kind === 'video' ? '<span class="review-tile-play" aria-hidden="true">▶</span>' : ''}</span></button>`;
     return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="open"`, `<span class="status-att-ext">${esc(kind.slice(0, 4).toUpperCase())}</span>`, label, a.target || label)}</button>`;
   }).join('');
-  return `<div class="status-att" data-status-att="${esc(item.id)}" role="group" aria-label="Attachments">${chips}</div><pre class="raw hidden status-att-out"></pre>`;
+  return `<div class="status-att${cls ? ` ${cls}` : ''}" data-status-att="${esc(item.id)}" role="group" aria-label="Attachments">${chips}</div><pre class="raw hidden status-att-out"></pre>`;
 }
 // The paperclip on an item's row: how many it has; a click opens its files.
-function statusAttachClip(item) {
-  const n = item.attachments?.length || 0;
+function statusAttachClip(item, v = null) {
+  const list = statusItemAttachments(v, item);
+  const n = list.length;
   if (!n) return '';
-  const tip = n === 1 ? (item.attachments[0].label || '1 attachment') : `${n} attachments`;
+  const tip = n === 1 ? (list[0].label || '1 attachment') : `${n} attachments`;
   return `<button type="button" class="status-att-clip" data-status-att-open="${esc(item.id)}" title="${esc(tip)}" aria-label="${esc(`Attachments: ${item.title}`)}">${ICON.attach}${n > 1 ? `<span>${n}</span>` : ''}</button>`;
 }
 // Open an item's attachments from its paperclip: its files in the viewer (← → through them);
@@ -22563,10 +22611,11 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   const by = todoByline(item);
   const muted = todoIsDerived(item) && item.mayDecide === false;
   const struck = statusStruck(item);
+  const evidence = !!v && askShowsEvidence(v, item);
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${statusAttachClip(item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
+    ${evidence ? '' : statusAttachClip(item, v)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${evidence ? statusAttachmentsHtml(v, item, 'ask-evidence') : ''}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
   </li>`;
 }
 // A request decided in one click (Allow/Deny, Approve/Deny) carries its
@@ -22621,7 +22670,7 @@ function statusSection(v) {
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button>${S.publicView ? '' : '<button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button>'}</span></div>
     ${statusNowHtml(v, 'card')}
     ${sections}${archive}
-    ${allDone ? todoAllDoneHtml(v, targets) : ''}
+    ${allDone ? todoAllDoneHtml(v, targets) + allDoneEvidenceHtml(v, targets) : ''}
   </section>`;
 }
 
@@ -22951,6 +23000,13 @@ function todoConfirmLabel(targets) {
   return only?.kind === 'own' && !only.prs.length && !/\bPR\b/.test(only.action?.label || '') ? 'Confirm' : 'Confirm PR';
 }
 
+// Under "All done → Confirm", what the reader confirms on: the Review's own evidence (its Needs-you item).
+function allDoneEvidenceHtml(v, targets) {
+  if (!targets.some((target) => target.mine)) return '';
+  const review = (v.todos?.items || []).find((item) => item.id === `review:${v.taskId}` && item.attachments?.length);
+  return review ? statusAttachmentsHtml(v, review, 'ask-evidence alldone-evidence') : '';
+}
+
 // The "All done" line: the Confirm the Review would offer this person, or —
 // when it is someone else's — just "All done".
 function todoAllDoneHtml(v, targets) {
@@ -23260,6 +23316,7 @@ function wireTodos() {
     plus.addEventListener('click', () => openStatusTab(view(), null, { add: true }));
   }
   wireStatusReplyField(card);
+  if (card && S.view) wireStatusAttachments(S.view, card);
   if (!card || card.todoWired) return;
   card.todoWired = true;
   card.addEventListener('change', (event) => {
@@ -23432,6 +23489,7 @@ function statusTabItemHtml(v, item, state) {
   const section = itemSection(item);
   const muted = derived && item.mayDecide === false;
   const struck = statusStruck(item);
+  const evidence = askShowsEvidence(v, item);
   // A public view reads the card: nothing on it moves, closes, ticks or replies.
   const readOnly = !!S.publicView;
   const draggable = !derived && !struck && !readOnly;
@@ -23478,7 +23536,7 @@ function statusTabItemHtml(v, item, state) {
       <div class="todo-detail-foot">${picker}${act}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
@@ -23489,10 +23547,10 @@ function statusTabItemHtml(v, item, state) {
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${expanded ? '' : statusAttachClip(item)}${statusTagsHtml(item, 'tab')}${dismiss}
+      ${expanded || evidence ? '' : statusAttachClip(item, v)}${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
-    ${statusFailedHtml(v, item)}${detail}${statusReplyHtml(v, item, 'tab')}
+    ${evidence && !expanded ? `<div class="todo-ov-evidence">${statusAttachmentsHtml(v, item, 'ask-evidence')}</div>` : ''}${statusFailedHtml(v, item)}${detail}${statusReplyHtml(v, item, 'tab')}
   </li>`;
 }
 
