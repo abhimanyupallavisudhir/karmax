@@ -127,6 +127,24 @@ describe('only the access itself is decided (logged, counted by the burst brake)
   });
 });
 
+describe('an item put into a task’s environment at turn start', () => {
+  it('is in its owner’s “What agents did as you” once per task (every turn gets it; never counted by the brake)', async () => {
+    const f = await fixture();
+    const key = await f.abhi.save({ type: 'api-key', label: 'Maps key', envVar: 'MAPS_KEY', secrets: { secret: 'k' }, sharing: { people: { jane: 'use' } } });
+    const mine = await f.task('abhi');
+    const janes = await f.task('jane');
+    for (let turn = 0; turn < 3; turn++) expect((await f.forTask(mine.id).envFor(mine.id, [], undefined, undefined, { turn: `t${turn}` })).MAPS_KEY).toBe('k');
+    // Jane's task uses it too (Abhi lets her): his log says so, once.
+    for (let turn = 0; turn < 2; turn++) expect((await f.forTask(janes.id).envFor(janes.id, [], undefined, undefined, { turn: `j${turn}` })).MAPS_KEY).toBe('k');
+    const actions = autonomyFor(f.store).deps.actions!;
+    await actions.flush();
+    const logged = (await actions.list('abhi')).actions;
+    expect(logged.map((a) => [a.taskId, a.surface, a.row, a.what]).sort()).toEqual([
+      [janes.id, 'vault', 'lending', 'Use “Maps key” (in its environment)'], [mine.id, 'vault', 'read', 'Use “Maps key” (in its environment)']].sort());
+    expect(logged.every((a) => !a.fresh)).toBe(true);
+  });
+});
+
 describe('the item’s old settings are exceptions at it', () => {
   it('“use: ask” / “own tasks: ask” asks; “reveal: auto” allows; both read back as the table says', async () => {
     const f = await fixture();

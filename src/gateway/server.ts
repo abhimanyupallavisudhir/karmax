@@ -12007,7 +12007,8 @@ export class Gateway {
               // Replacing another task's session takes the grant that using it does;
               // a person's own session takes theirs, whatever the organization grants.
               if (prior && prior.provenance.taskId !== callerTaskId && (prior.ownerUserId || !allows(caps, 'credential:write'))) {
-                const decision = (await vault.access(caps, callerTaskId, prior, 'use'));
+                // (The overwrite is the use itself: decided, and a person's "once" for it spent.)
+                const decision = (await vault.access(caps, callerTaskId, prior, 'use', { consume: true }));
                 if (decision.status !== 'granted') return this.json(res, 200, await raise(decision, prior));
               }
               const domains = prior?.domains ?? (Array.isArray(b.domains) ? b.domains.map(String) : b.domain ? [String(b.domain)] : []);

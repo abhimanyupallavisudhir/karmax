@@ -335,6 +335,18 @@ export class Autonomy {
     return this.log(owner, actor, action, verdict.via, 'fresh' in counted ? counted.fresh : 0, root);
   }
 
+  /**
+   * A use that is no outward action of its own but that the person must see (their item put into a task's environment
+   * at turn start): logged in "What agents did as you" where the table allows it, never counted by the burst brake
+   * (the surface logs it once, not on every turn). The log row's id, if logged.
+   */
+  async used(actor: Actor, action: Action, extra: Pick<JudgeInput, 'stopped' | 'paused' | 'sharing' | 'intent'> = {}): Promise<string | undefined> {
+    const verdict = await this.run(actor, action, extra, false);
+    if (verdict.verdict !== 'allow') return undefined;
+    const owner = action.owner?.userId ?? actor.personUserId!;
+    return this.log(owner, actor, action, verdict.via, 0, (await this.chainOf(actor.taskId)).root);
+  }
+
   private log(owner: string, actor: Actor, action: Action, via: Extract<Verdict, { verdict: 'allow' }>['via'], fresh: number, root: string): string | undefined {
     return this.deps.actions?.record({ personId: owner, taskId: actor.taskId, rootId: root, organizationId: actor.organizationId, surface: action.surface,
       row: action.row, ...(action.place ? { place: action.place.key } : {}), what: action.what, ...(action.amount ? { amount: action.amount } : {}),

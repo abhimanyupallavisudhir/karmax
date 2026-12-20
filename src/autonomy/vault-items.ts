@@ -1313,6 +1313,12 @@ export class VaultItems {
   private async judgePersonal(taskId: string | undefined, item: VaultItem, mode: AccessMode,
     /** The access happens now (decide(): a reveal logged, counted by the burst brake); else only what it would say (evaluate()). */
     using = false): Promise<{ verdict: Verdict; action: Action }> {
+    const { autonomy, actor, action, sharing } = await this.personalAction(taskId, item, mode);
+    return { verdict: using ? await autonomy.decide(actor, action, sharing) : await autonomy.evaluate(actor, action, sharing), action };
+  }
+
+  /** One access to a person's item as decide() reads it. */
+  private async personalAction(taskId: string | undefined, item: VaultItem, mode: AccessMode) {
     const { autonomyFor } = await import('../platform/autonomy/index.js');
     const autonomy = autonomyFor(this.store as unknown as Store);
     const owner = item.ownerUserId!;
@@ -1324,7 +1330,21 @@ export class VaultItems {
     const actor = { taskId: taskId!, ...(person ? { personUserId: person } : {}), organizationId: this.organizationId, projectId: this.projectId ?? '', principal: `task:${taskId}`,
       ...(this.participant ? { participant: this.participant } : {}) };
     const sharing = await sharingInput(autonomy.deps.tables, owner, person, normalizeSharing(item.sharing), mode);
-    return { verdict: using ? await autonomy.decide(actor, action, sharing) : await autonomy.evaluate(actor, action, sharing), action };
+    return { autonomy, actor, action, sharing };
+  }
+
+  /**
+   * A person's item put into `taskId`'s environment: in its owner's "What agents did as you", once per task (every turn
+   * of it gets the item; the first is what they need to see). Never fails the turn.
+   */
+  private async noteStandingUse(taskId: string, item: VaultItem): Promise<void> {
+    try {
+      if (!(await this.store.kvCompareAndSet(`vault:used-logged:${taskId}:${item.id}`, undefined, String(Date.now())))) return;
+      const { autonomy, actor, action, sharing } = await this.personalAction(taskId, item, 'use');
+      await autonomy.used(actor, { ...action, what: `${action.what} (in its environment)` }, sharing);
+    } catch (error) {
+      console.warn('[vault] logging an item put into a task’s environment failed:', error instanceof Error ? error.message : String(error));
+    }
   }
 
   /** May the owner's Authorizer decide `taskId`'s ask for their item now? Where decide() routes it to them (or would let it go anyway). */
@@ -1700,6 +1720,7 @@ export class VaultItems {
         }
         if (deliveredAtTurnStart(item)) delivered.push(item.id);
         if (once) opts.once?.push({ label: item.label, where: deliveredWhere(item) });
+        else if (item.ownerUserId) await this.noteStandingUse(taskId, item);
       } catch (e) {
         // A password manager's failure says what happened (revoked, unreachable); nothing else is told.
         skipped?.push({ source: `vault item "${item.label}"`, reason: (e as { code?: string }).code === 'password_manager' ? (e as Error).message : 'it could not be read' });
