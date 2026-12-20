@@ -74,12 +74,16 @@ try {
     ] as never[]),
     cells: { act: 'ask', lending: 'do' },
   }), { by: 'user:ada', via: 'profile', mayLoosen: true });
-  const warmup = 2_000, coldCalls = Math.min(calls, 5_000), quietCalls = Math.min(calls, 5_000) + Math.min(calls, 2_000);
+  const warmup = 2_000, coldCalls = Math.min(calls, 5_000);
   // Phase 2's surfaces, each: a JIT warm-up, warm and cold (three of them outward, so counted by the brake too).
   const surfaceWarmup = 500, surfaceWarm = Math.min(calls, 5_000), surfaceCold = Math.min(calls, 2_000), outwardSurfaces = 3;
-  // At most BURST.actions calls per task tree over the whole run (one of them the first touch below): the brake counts
-  // per root of the task chain, so each child has a parent of its own, and the brake counts, never trips.
-  const taskCount = Math.ceil((warmup + calls + coldCalls + quietCalls + outwardSurfaces * (surfaceWarmup + surfaceWarm + surfaceCold)) / (BURST.actions - 1)) + 1;
+  // At most BURST.actions outward calls per task tree over the whole run (one of them the first touch below): the brake
+  // counts per root of the task chain, so each child has a parent of its own, and the brake counts, never trips. Each
+  // timed run starts again at the first task, so a run of n calls adds at most ⌈n / tasks⌉ to any one tree.
+  const outwardRuns = [warmup, calls, Math.min(calls, 5_000), coldCalls, Math.min(calls, 2_000),
+    ...Array.from({ length: outwardSurfaces }, () => [surfaceWarmup, surfaceWarm, surfaceCold]).flat()];
+  let taskCount = Math.ceil(outwardRuns.reduce((a, b) => a + b, 0) / (BURST.actions - 1));
+  while (1 + outwardRuns.reduce((a, n) => a + Math.ceil(n / taskCount), 0) > BURST.actions - 1) taskCount++;
   const actors: Actor[] = [];
   for (let i = 0; i < taskCount; i++) {
     const parent = await store.createTask({ projectId: project.id, title: `Parent ${i}`, workflow: 'just-do', workflowVersion: '1',
@@ -112,6 +116,7 @@ try {
   // while calls run, at this loop's rate (tens of thousands a second: far more write load than a person's agents make).
   const run = async (cold: boolean, n: number, how: 'decide' | 'evaluate' = 'decide', quiet = false, make: () => Action = () => action) => {
     const samples: number[] = [];
+    next = 0;
     for (let i = 0; i < n; i++) {
       const actor = how === 'decide' ? actors[next++ % actors.length]! : actors[0]!;
       if (quiet) {

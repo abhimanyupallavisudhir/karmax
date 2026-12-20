@@ -421,6 +421,7 @@ describe.each(storeBackends)('phase 3 review: the brake across processes, cancel
     } finally { await store.close(); }
   });
 
+  // (A browser payment: the ledger reserves Money's Do there; a payment request reserves itself, so the spend surface skips it.)
   it('an action refused for the budget is not counted', async () => {
     const store = await open();
     try {
@@ -428,7 +429,7 @@ describe.each(storeBackends)('phase 3 review: the brake across processes, cancel
       const broke = new (autonomy.constructor as typeof import('../src/platform/autonomy/decide.js').Autonomy)({ ...autonomy.deps,
         budget: async () => ({ remaining: 10_000, currency: 'usd' }), ledger: { used: async () => 0, reserve: async () => false } });
       const actor = actorOf('task_m');
-      for (let n = 0; n < 25; n++) expect((await broke.decide(actor, { surface: 'spend', row: 'money', what: 'Pay 1 USD', amount: { minor: 100, currency: 'usd' }, outward: true })).verdict).toBe('ask');
+      for (let n = 0; n < 25; n++) expect((await broke.decide(actor, { surface: 'browser', row: 'money', place: { kind: 'site', key: 'shop.example' }, what: 'Pay 1 USD', amount: { minor: 100, currency: 'usd' }, outward: true })).verdict).toBe('ask');
       await burst(broke as never, actor);
       expect(cards).toEqual([]);
     } finally { await store.close(); }
