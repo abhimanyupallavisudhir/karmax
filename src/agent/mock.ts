@@ -43,6 +43,7 @@ import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-
  *   @pause <minutes> [:: last]      the pause tool: a timed pause, or (`last`) also wait
  *                                   for the job this turn started last; `:: input [<urgency>]
  *                                   [-- <question>]` sets needs_input (combinable with `last`);
+ *                                   `evidence=<path>[,<path>…]` attaches those files to the ask;
  *                                   `@pause :: input …` (no minutes) asks until answered
  *   @subagents <n>                  report in-harness sub-agents (Task tool) still running:
  *                                   N this turn, then N-1, … draining by one each turn until
@@ -388,8 +389,11 @@ export class MockAdapter implements AgentAdapter {
           const words = flags.trim().split(/\s+/);
           const jobs = words.includes('last') && lastJob ? [lastJob] : undefined;
           const urgency = words.find((word) => ['low', 'normal', 'high', 'critical'].includes(word));
+          // evidence=<path>[,<path>…]: the ask's attachments (wiki features/task-status § Evidence on an ask).
+          const evidence = words.find((word) => word.startsWith('evidence='))?.slice('evidence='.length).split(',').filter(Boolean);
           const asks = words.includes('input')
-            ? { needs_input: true, ...(urgency ? { urgency } : {}), ...(question?.trim() ? { message: question.trim() } : {}) } : {};
+            ? { needs_input: true, ...(urgency ? { urgency } : {}), ...(question?.trim() ? { message: question.trim() } : {}),
+              ...(evidence?.length ? { attachments: evidence.map((target) => ({ kind: 'open', label: target.split('/').pop(), target })) } : {}) } : {};
           outputs.push(await platformToolHandlers(input.world, ctx).pause!({ ...(minutes.trim() ? { minutes: Number(minutes.trim()) } : {}), ...(jobs ? { jobs } : {}), ...asks }));
           complete = false;
           break;

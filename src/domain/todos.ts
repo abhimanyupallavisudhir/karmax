@@ -17,15 +17,10 @@
  */
 
 import type { DecisionKind } from './decision-kinds.js';
-import type { ReviewAction } from './types.js';
+import type { AskAttachment, ReviewAction } from './types.js';
 
-/**
- * What an agent attaches to an item (wiki features/task-status § Attachments):
- * a Review action's shape — `open` a file of its world or a web page, `run`
- * a command in its world. A file is saved when attached (`artifact`: its saved
- * copy's id), so the item keeps showing what it showed when the agent wrote it.
- */
-export type StatusAttachment = Pick<ReviewAction, 'label' | 'command' | 'server' | 'openUrls' | 'target' | 'artifact'> & { kind: 'open' | 'run' };
+/** What an agent attaches to an item or an ask (wiki features/task-status § Attachments): see AskAttachment. */
+export type StatusAttachment = AskAttachment;
 
 /** `you`: whoever the task waits on (normally its creator). `agent`: its agents.
  *  Kept for callers from before sections: `you` is the Needs-you section, `agent` every other. */
@@ -36,6 +31,8 @@ export const TODO_OWNERS: readonly TodoOwner[] = ['you', 'agent'];
 export type StatusSection = 'you' | 'answers' | 'info' | 'work';
 export const STATUS_SECTIONS: readonly StatusSection[] = ['you', 'answers', 'info', 'work'];
 export const STATUS_SECTION_LABELS: Record<StatusSection, string> = { you: 'Needs you', answers: 'Answers', info: 'Info', work: "Agent's work" };
+/** The read-only section above Needs you: the task's review info, one item per action (§ Artifacts). */
+export const ARTIFACTS_SECTION = 'artifacts' as const;
 /** Who may add to a section: people never write the agent's answers. */
 export const PERSON_SECTIONS: readonly StatusSection[] = ['you', 'info', 'work'];
 
@@ -135,7 +132,12 @@ export interface TodoAction { label: string; route?: TodoRoute; href?: string; p
   reason?: string }
 
 /** An item as a reader sees it: names for its actors, and whether they may edit it. */
-export interface TodoItemView extends TodoItem {
+export interface TodoItemView extends Omit<TodoItem, 'section'> {
+  /** `artifacts`: one of the task's Artifacts, read-only (wiki features/task-status § Artifacts). */
+  section: StatusSection | typeof ARTIFACTS_SECTION;
+  /** An artifact: its Review action, with its place among the Review's actions
+   *  (`index`), through which it is opened and run as the Review's are. */
+  action?: ReviewAction & { index: number };
   createdByLabel?: string;
   doneByLabel?: string;
   /** The reader made it, so may edit and delete it (anyone may tick it). */
@@ -361,8 +363,9 @@ export function settledByTaskEnd(row: TodoRow, ended: { taskId: string; status: 
 export const todoClosed = (item: Pick<TodoItem, 'done' | 'status'>): boolean => item.done || item.status === 'dropped';
 
 /** Whether a reader marks it seen: Answers and Info always, the agent's work once it is finished (done or dropped). */
-export const seeable = (item: Pick<TodoItem, 'section' | 'status'>): boolean =>
-  item.section === 'answers' || item.section === 'info' || (item.section === 'work' && (item.status === 'done' || item.status === 'dropped'));
+export const seeable = (item: { section: StatusSection | typeof ARTIFACTS_SECTION; status?: WorkStatus }): boolean =>
+  item.section === 'answers' || item.section === 'info' || item.section === ARTIFACTS_SECTION
+  || (item.section === 'work' && (item.status === 'done' || item.status === 'dropped'));
 
 /**
  * A reader's mark on an item: seen at `at`, or put away (dismissed for them).
@@ -383,7 +386,7 @@ export interface SeenMark { at: number; putAway?: boolean; follow?: boolean }
  * is one people mark (finished work: a reopened one shows while it is open).
  * A Needs-you item is never seen: it is done or not, for everyone.
  */
-export function seenState(item: Pick<TodoItem, 'section' | 'status' | 'changedAt' | 'seenAllAt'>, mark: SeenMark | undefined, now: number):
+export function seenState(item: Pick<TodoItem, 'status' | 'changedAt' | 'seenAllAt'> & { section: StatusSection | typeof ARTIFACTS_SECTION }, mark: SeenMark | undefined, now: number):
   { unseen: boolean; updated: boolean; seenAt?: number; putAway?: boolean; archived: boolean } {
   if (item.section === 'you' || !seeable(item)) return { unseen: false, updated: false, archived: false };
   const own = mark && (!mark.follow || mark.at >= item.changedAt) ? mark : undefined;
