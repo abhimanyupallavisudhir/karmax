@@ -3,6 +3,7 @@ import os from 'node:os';
 import process from 'node:process';
 import { Api, CLI_CLIENT_ID, HttpError, retryAfterSeconds, selectorFor, statusWords, tokenCredential } from '../api.js';
 import { accountName, Credentials, matchAccounts, type Account, type StoredCredential } from '../config.js';
+import { completionHint } from '../completion-install.js';
 import { followLogin, followLogout, revokeCredential } from '../service-accounts.js';
 import { CliError, EXIT, choose, confirm, interactive, table, type Output } from '../util.js';
 
@@ -102,6 +103,9 @@ async function added(server: string, out: Output, credentials: Credentials, cred
     ? ` (\`tavya use ${selectorFor(wasActive, all)}\` switches back)` : ''}.`);
   const service = await followLogin(server, account, credential.accessToken).catch(() => undefined);
   if (service) lines.push(service);
+  // Once, on a terminal, when the shell in use has no completion yet.
+  const hint = interactive() && !out.json && !out.quiet ? completionHint() : undefined;
+  if (hint) lines.push(hint);
   out.result({ server, user: { id: account.id, name: account.name ?? null, email: account.email ?? null }, accounts: all.length }, lines.join('\n'));
   return account;
 }
@@ -172,10 +176,10 @@ export async function use(server: string, selector: string | undefined, out: Out
 interface RelayState { online: boolean; label?: string }
 
 /** `tavya accounts`: every account here, by server, the active one marked, and whether its relay is online. */
-export async function accounts(out: Output, flags: { names?: boolean; server?: string } = {}, credentials = new Credentials()) {
-  const all = credentials.accounts(flags.server);
-  // For shell completion: the words that name each account, nothing from the network.
-  if (flags.names) {
+export async function accounts(out: Output, options: { names?: boolean; server?: string } = {}, credentials = new Credentials()) {
+  const all = credentials.accounts(options.server);
+  // The words that name each account, nothing from the network (what 1.5.0's completion scripts ran).
+  if (options.names) {
     process.stdout.write(all.map((account) => selectorFor(account, credentials.accounts(account.server))).join('\n') + (all.length ? '\n' : ''));
     return;
   }

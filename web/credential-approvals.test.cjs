@@ -36,7 +36,7 @@ global.projectBase = () => '/personal/app';
 
 global.taskUrl = (id, record) => `/personal/app/tasks/${record?.num ?? id}`;
 
-for (const name of ['approvalPrincipal', 'approvalPillSlot', 'mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'deciderLineHtml', 'waitingUnlessDecider', 'requestedFromHtml', 'policyTip', 'credentialRequestTaskLink', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'turnDelivered', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'subTaskAskLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedFromWords', 'authorizerRouteHtml', 'ignoredChip', 'ignoreRequestButton', 'defaultTaskTab']) eval(extractFn(name));
+for (const name of ['approvalPrincipal', 'approvalPillSlot', 'holdUntil', 'requestHeld', 'mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'deciderLineHtml', 'waitingUnlessDecider', 'requestedFromHtml', 'policyTip', 'credentialRequestTaskLink', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'turnDelivered', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'subTaskAskLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedFromWords', 'authorizerRouteHtml', 'ignoredChip', 'ignoreRequestButton', 'defaultTaskTab']) eval(extractFn(name));
 
 let pass = 0;
 let fail = 0;

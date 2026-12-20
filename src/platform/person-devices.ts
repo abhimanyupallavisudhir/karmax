@@ -22,13 +22,13 @@
 import type { Store } from '../store/db.js';
 import { randomUUID } from 'node:crypto';
 import {
-  DEVICE_KINDS, DEVICE_WAIT_KEPT_MS, accountSelector, cliVersionOfRelay, deviceAskedText, deviceBackText, deviceCause, deviceGaveUpText,
-  devicePutAsideText, deviceStepShowAt, deviceStepText, deviceTooOldText, satisfies, selfHealing, versionAtLeast,
-  type DeviceCause, type DeviceKind, type DeviceNeed, type DeviceSeen, type DeviceStepText, type DeviceWaiter,
+  DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_WAIT_KEPT_MS, accountSelector, cliVersionOfRelay, deviceAskedText, deviceAsideText, deviceBackText, deviceCause,
+  deviceGaveUpText, devicePutAsideText, deviceStepShowAt, deviceStepText, deviceTooOldText, endedBlocked, satisfies, selfHealing, versionAtLeast,
+  type DeviceCause, type DeviceKind, type DeviceNeed, type DeviceSeen, type DeviceStepText, type DeviceWaiter, type RelayApp,
 } from '../domain/person-devices.js';
 
 type DevicesStore = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries' | 'kvCompareAndSet' | 'getTask' | 'userDisplayName'>
-  & Partial<Pick<Store, 'getProject' | 'findPerson' | 'linkedAccounts' | 'syncDeviceInbox'>>;
+  & Partial<Pick<Store, 'getProject' | 'findPerson' | 'linkedAccounts' | 'syncDeviceInbox' | 'eventsOfType'>>;
 
 const WAIT = 'person-device:wait:';
 const TASK = 'person-device:task:';
@@ -37,6 +37,8 @@ const SEEN = 'person-device:seen:';
 const ASK = 'person-device:ask:';
 /** Which steps a task waits on: `person-device:asked:<task>:<user>:<kind>` = the step's id (a turn that ends on one parks). */
 const ASKED = 'person-device:asked:';
+/** "Not now" (DEVICE_ASIDE_MS): `person-device:aside:<user>:<kind>` = {at, title}. */
+const ASIDE = 'person-device:aside:';
 /** #1645's browser waiters: `person-browser:waiting:<owner>:<task>` = when (ms). */
 const LEGACY_BROWSER = 'person-browser:waiting:';
 
@@ -45,13 +47,17 @@ const taskKey = (taskId: string, user: string, kind: DeviceKind) => `${TASK}${ta
 const seenKey = (user: string, kind: DeviceKind) => `${SEEN}${user}:${kind}`;
 const askKey = (user: string, kind: DeviceKind) => `${ASK}${user}:${kind}`;
 const askedKey = (taskId: string, user: string, kind: DeviceKind) => `${ASKED}${taskId}:${user}:${kind}`;
+const asideKey = (user: string, kind: DeviceKind) => `${ASIDE}${user}:${kind}`;
 const ENDED = new Set(['done', 'cancelled', 'failed']);
 
 /** A waiter row, parsed from its key and value. */
 export interface WaiterRow extends DeviceWaiter { user: string; kind: DeviceKind; taskId: string; key: string; raw: string; legacy?: boolean }
 
 /** When a device of this kind was last connected (kept per person and kind). */
-export interface DeviceLastSeen { at: number; version: string; label?: string }
+export interface DeviceLastSeen { at: number; version: string; label?: string; app?: RelayApp }
+
+/** The person said "Not now" to their step for a kind: when, and to what. */
+export interface DeviceAside { at: number; title: string }
 
 /** A person's one step for a device kind, shared by every task waiting on it. */
 export interface DeviceAsk {
@@ -66,16 +72,22 @@ export interface DeviceAsk {
   /** When it is shown (and pushed): at once, or once a device that may come back by itself has been away DEVICE_STEP_AFTER_MS. */
   showAt: number;
   shownAt?: number;
+  /** Its person was rung for it already (a per-task relay step carried over at boot): shown later without ringing. */
+  quiet?: boolean;
   tasks: Array<{ taskId: string; at: number; why?: string }>;
 }
 
 /** What an ask answered: the device is online (repeat the call), or the step is open for it. */
-export type DeviceAskAnswer = { status: 'online'; text: string } | { status: 'asked'; text: string; ask: DeviceAsk };
+export type DeviceAskAnswer = { status: 'online'; text: string } | { status: 'asked'; text: string; ask: DeviceAsk }
+  /** The person said "Not now" within DEVICE_ASIDE_MS: nothing is asked (the task still waits on its device). */
+  | { status: 'aside'; text: string };
 
 export interface PersonDevicesDeps {
   store: DevicesStore;
   /** Tell a task's agent, waking it: durable (KarmaxApi.deviceNotice). */
   wake(taskId: string, text: string): Promise<void>;
+  /** Have a task look again at what it waits on (a step it was parked on closed): KarmaxApi.connectionsChanged. */
+  nudge?(taskId: string): Promise<void>;
   now?: () => number;
 }
 
@@ -112,6 +124,7 @@ export async function deletePersonDeviceData(store: Pick<Store, 'kvDelete' | 'kv
   for (const kind of DEVICE_KINDS) {
     await store.kvDelete(seenKey(user, kind));
     await store.kvDelete(askKey(user, kind));
+    await store.kvDelete(asideKey(user, kind));
     for (const { key } of await store.kvEntries(`${WAIT}${user}:${kind}:`)) await store.kvDelete(key);
   }
   for (const prefix of [TASK, ASKED]) for (const { key } of await store.kvEntries(prefix)) {
@@ -119,6 +132,9 @@ export async function deletePersonDeviceData(store: Pick<Store, 'kvDelete' | 'kv
     if (parts.at(-2) === user) await store.kvDelete(key);
   }
 }
+
+const seenOf = (device: DeviceSeen, at: number): DeviceLastSeen =>
+  ({ at, version: device.version, ...(device.label ? { label: device.label } : {}), ...(device.app ? { app: device.app } : {}) });
 
 export class PersonDevices {
   private presence = new Map<DeviceKind, (user: string) => DeviceSeen[]>();
@@ -147,12 +163,13 @@ export class PersonDevices {
    * between the caller's check and now — the waiter is taken back and that
    * device returned: the caller goes on (or says "back now, repeat").
    */
-  async wait(need: DeviceNeed, taskId: string): Promise<{ online?: DeviceSeen }> {
+  async wait(need: DeviceNeed, taskId: string): Promise<{ online?: DeviceSeen; aside?: DeviceAside }> {
     const { store } = this.deps;
     const key = waitKey(need.user, need.kind, taskId);
     const prior = await this.parse(key);
     const cause = this.presence.has(need.kind) ? await this.cause(need) : undefined;
-    const waiter: DeviceWaiter = { at: prior?.at ?? this.now(), ...(need.minVersion ? { minVersion: need.minVersion } : {}),
+    const now = this.now();
+    const waiter: DeviceWaiter = { at: prior?.at ?? now, lastAt: now, ...(need.minVersion ? { minVersion: need.minVersion } : {}),
       ...(need.feature ? { feature: need.feature } : {}), ...(cause ? { cause } : {}) };
     const raw = JSON.stringify(waiter);
     await store.kvSet(key, raw);
@@ -160,9 +177,23 @@ export class PersonDevices {
     const online = this.onlineNow(need);
     if (online && await store.kvCompareAndSet(key, raw, undefined)) {
       await store.kvDelete(taskKey(taskId, need.user, need.kind));
+      await this.unlist(need.user, need.kind, taskId);
       return { online };
     }
-    return {};
+    const aside = await this.aside(need.user, need.kind);
+    return aside ? { aside } : {};
+  }
+
+  /** The person's "Not now" for this kind, while it holds (DEVICE_ASIDE_MS). */
+  async aside(user: string, kind: DeviceKind): Promise<DeviceAside | undefined> {
+    const raw = await this.deps.store.kvGet(asideKey(user, kind));
+    if (!raw) return undefined;
+    try {
+      const aside = JSON.parse(raw) as DeviceAside;
+      if (typeof aside?.at === 'number' && this.now() - aside.at < DEVICE_ASIDE_MS) return aside;
+    } catch { /* unreadable: gone */ }
+    await this.deps.store.kvDelete(asideKey(user, kind));
+    return undefined;
   }
 
   /** What a task waits on now (for its wait's words, and so a turn that ends on it parks). */
@@ -194,7 +225,9 @@ export class PersonDevices {
   async online(device: DeviceSeen): Promise<number> {
     const { store } = this.deps;
     const now = this.now();
-    await store.kvSet(seenKey(device.user, device.kind), JSON.stringify({ at: now, version: device.version, ...(device.label ? { label: device.label } : {}) }));
+    await store.kvSet(seenKey(device.user, device.kind), JSON.stringify(seenOf(device, now)));
+    // A device the person set up ends their "Not now": asking again later rings again.
+    await store.kvDelete(asideKey(device.user, device.kind));
     await this.settle(device);
     const rows = await this.rowsOf(device.user, device.kind);
     let woken = 0;
@@ -211,7 +244,7 @@ export class PersonDevices {
 
   /** A device closed: when it was last connected (the next refusal's "last seen"). */
   async offline(device: DeviceSeen, at = this.now()): Promise<void> {
-    await this.deps.store.kvSet(seenKey(device.user, device.kind), JSON.stringify({ at, version: device.version, ...(device.label ? { label: device.label } : {}) }));
+    await this.deps.store.kvSet(seenKey(device.user, device.kind), JSON.stringify(seenOf(device, at)));
   }
 
   /**
@@ -281,8 +314,10 @@ export class PersonDevices {
         .replace(' Continue the work that needed it.', '')} Repeat your call.` });
     const here = this.onlineNow(need);
     if (here) return back(here);
-    const { online } = await this.wait(need, taskId);
+    const { online, aside } = await this.wait(need, taskId);
     if (online) return back(online);
+    // "Not now" holds: nothing is opened or rung, and the agent hears so (it still wakes if the device comes back).
+    if (aside) return { status: 'aside', text: deviceAsideText({ kind: need.kind, ...(ownerName ? { ownerName } : {}), title: aside.title, at: aside.at }) };
     const now = this.now();
     const cause = opts.cause ?? await this.cause(need);
     const lastSeen = await this.lastSeen(need.user, need.kind);
@@ -300,16 +335,16 @@ export class PersonDevices {
       // A cause that cannot heal by itself is the step's (what the person must do), else the latest.
       const stepCause = prior && !selfHealing(prior.cause) && selfHealing(cause) ? prior.cause : cause;
       const next: DeviceAsk = prior
-        ? { ...prior, cause: stepCause, ...(minVersion ? { minVersion } : {}), showAt: Math.min(prior.showAt, showAt),
+        ? { ...prior, ...(opts.quiet && prior.shownAt === undefined ? { quiet: true } : {}), cause: stepCause, ...(minVersion ? { minVersion } : {}), showAt: Math.min(prior.showAt, showAt),
           tasks: [...prior.tasks.filter((t) => t.taskId !== taskId), { taskId, at: now, ...(need.why ? { why: need.why } : {}) }] }
-        : { id: `dev_${randomUUID().slice(0, 12)}`, cause, title: '', ...(minVersion ? { minVersion } : {}), organizationId, openedAt: now, showAt,
+        : { id: `dev_${randomUUID().slice(0, 12)}`, cause, title: '', ...(minVersion ? { minVersion } : {}), ...(opts.quiet ? { quiet: true } : {}), organizationId, openedAt: now, showAt,
           tasks: [{ taskId, at: now, ...(need.why ? { why: need.why } : {}) }] };
       next.title = (await this.stepText(need.user, need.kind, next)).title;
       if (await store.kvCompareAndSet(askKey(need.user, need.kind), raw, JSON.stringify(next))) ask = next;
     }
     if (!ask) throw new Error('could not open the step: try again');
     await store.kvSet(askedKey(taskId, need.user, need.kind), ask.id);
-    if (ask.showAt <= now) await this.show(need.user, need.kind, { ring: !opts.quiet });
+    if (ask.showAt <= now) await this.show(need.user, need.kind);
     return { status: 'asked', ask, text: deviceAskedText({ kind: need.kind, ...(ownerName ? { ownerName } : {}), title: ask.title,
       showAt: ask.shownAt ?? ask.showAt, now, joined: joined && ask.shownAt !== undefined }) };
   }
@@ -323,8 +358,11 @@ export class PersonDevices {
       if (!user || !DEVICE_KINDS.includes(kind as DeviceKind)) continue;
       const raw = await store.kvGet(askKey(user, kind as DeviceKind));
       const ask = raw ? parseAsk(raw) : undefined;
-      if (ask?.id === value && ask.tasks.some((t) => t.taskId === taskId)) out.push({ user, kind: kind as DeviceKind, ask });
-      else await store.kvDelete(key);
+      // Held only while it still waits on that device: a waiter woken (or given up on) frees it, whatever the step.
+      const waiting = !!(await this.parse(waitKey(user, kind as DeviceKind, taskId)));
+      if (waiting && ask?.id === value && ask.tasks.some((t) => t.taskId === taskId)) { out.push({ user, kind: kind as DeviceKind, ask }); continue; }
+      await store.kvDelete(key);
+      if (!waiting) await this.unlist(user, kind as DeviceKind, taskId);
     }
     return out;
   }
@@ -338,12 +376,19 @@ export class PersonDevices {
   /**
    * A turn ended on a refusal without asking (CEO, 2026-12-20): a device that
    * cannot come back by itself (never set up, too old) opens the step anyway —
-   * joining an open one, never a second.
+   * joining an open one, never a second. Only when the turn ENDED blocked on
+   * it: a turn that carried on after its last refusal (its own browser, its own
+   * connection; `endedBlocked`) finished another way, and nobody is asked.
    */
   async askIfStuck(taskId: string): Promise<boolean> {
     let asked = false;
-    for (const row of await this.waitingFor(taskId)) {
-      if (!row.cause || selfHealing(row.cause) || (await this.asksFor(taskId)).some((a) => a.user === row.user && a.kind === row.kind)) continue;
+    const rows = (await this.waitingFor(taskId)).filter((row) => row.cause && !selfHealing(row.cause));
+    if (!rows.length) return false;
+    const steps = ((await this.deps.store.eventsOfType?.(taskId, 'agent.activity')) ?? [])
+      .map((event) => ({ at: event.ts, ...(event.payload as { kind?: string; phase?: string; title?: string }) }));
+    for (const row of rows) {
+      if (!endedBlocked(row.lastAt ?? row.at, steps)) continue;
+      if ((await this.asksFor(taskId)).some((a) => a.user === row.user && a.kind === row.kind)) continue;
       const answer = await this.ask({ user: row.user, kind: row.kind, ...(row.minVersion ? { minVersion: row.minVersion } : {}),
         ...(row.feature ? { feature: row.feature } : {}) }, taskId, { cause: row.cause });
       asked ||= answer.status === 'asked';
@@ -370,13 +415,15 @@ export class PersonDevices {
     const raw = await store.kvGet(askKey(user, kind));
     const ask = raw ? parseAsk(raw) : undefined;
     if (!ask || !(await store.kvCompareAndSet(askKey(user, kind), raw, undefined))) return 0;
+    // It sticks (DEVICE_ASIDE_MS): no task's ask opens or rings it again meanwhile.
+    await store.kvSet(asideKey(user, kind), JSON.stringify({ at: this.now(), title: ask.title } satisfies DeviceAside));
     await store.syncDeviceInbox?.(user, kind, undefined);
     const ownerName = (await store.userDisplayName(user)) ?? undefined;
     let told = 0;
     for (const { taskId } of ask.tasks) {
       await store.kvDelete(askedKey(taskId, user, kind));
       const row = await this.parse(waitKey(user, kind, taskId));
-      if (!row || !(await this.claim(row)) || await this.ended(taskId)) continue;
+      if (!row || !(await this.claim(row)) || await this.ended(taskId)) { await this.nudge(taskId); continue; }
       if (await this.wakeClaimed(row, devicePutAsideText({ kind, ...(ownerName ? { ownerName } : {}), title: ask.title }))) told++;
     }
     return told;
@@ -420,7 +467,7 @@ export class PersonDevices {
     const linked = await Promise.all(((await store.linkedAccounts?.(user)) ?? []).map(async (id) => (await store.findPerson?.({ id })) ?? { id }));
     const lastSeen = await this.lastSeen(user, kind);
     const online = (this.presence.get(kind)?.(user) ?? [])[0];
-    const cliVersion = kind === 'computer' ? cliVersionOfRelay(online?.version ?? lastSeen?.version) : undefined;
+    const cliVersion = kind === 'computer' ? cliVersionOfRelay(online ?? lastSeen) : undefined;
     const version = online?.version ?? lastSeen?.version;
     return deviceStepText({ kind, cause: ask.cause, selector: accountSelector({ id: self.id, ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}) },
       linked.map((a) => ({ id: a.id, ...('name' in a && a.name ? { name: a.name } : {}), ...('email' in a && a.email ? { email: a.email } : {}) }))),
@@ -440,8 +487,11 @@ export class PersonDevices {
       const task = await store.getTask(taskId);
       return { id: taskId, ...(task?.num !== undefined && task?.num !== null ? { num: task.num } : {}), title: task?.title ?? '', ...(task ? { projectId: task.projectId } : {}) };
     }));
+    // A row that could not be written leaves the step unshown: the next sweepAsks shows it.
     const fresh = await store.syncDeviceInbox(user, kind, { organizationId: ask.organizationId, askId: ask.id, cause: ask.cause, title: step.title,
-      how: step.how, ...(step.command ? { command: step.command } : {}), tasks }, this.now(), { ring: opts.ring !== false });
+      how: step.how, ...(step.command ? { command: step.command } : {}), tasks }, this.now(), { ring: opts.ring !== false && !ask.quiet })
+      .catch((error) => { console.warn(`[devices] could not show ${ask.id}:`, (error as Error)?.message ?? error); return undefined; });
+    if (fresh === undefined) return false;
     if (ask.shownAt === undefined) await store.kvCompareAndSet(askKey(user, kind), raw!, JSON.stringify({ ...ask, title: step.title, shownAt: this.now() }));
     return fresh;
   }
@@ -454,7 +504,37 @@ export class PersonDevices {
     if (!ask || !satisfies(device, ask)) return;
     if (!(await store.kvCompareAndSet(askKey(device.user, device.kind), raw, undefined))) return;
     await store.syncDeviceInbox?.(device.user, device.kind, undefined);
-    for (const { taskId } of ask.tasks) await store.kvDelete(askedKey(taskId, device.user, device.kind));
+    for (const { taskId } of ask.tasks) {
+      await store.kvDelete(askedKey(taskId, device.user, device.kind));
+      // A task listed without a waiter of its own (woken earlier by an older device, a waiter given up on) is
+      // parked on this step: it hears no wake from `online`, so it is told to look again.
+      const row = await this.parse(waitKey(device.user, device.kind, taskId));
+      if (!row || !satisfies(device, row)) await this.nudge(taskId);
+    }
+  }
+
+  /**
+   * Take a task off a person's step for a kind (its waiter was claimed: it no
+   * longer waits on it). A step no task waits on any more closes.
+   */
+  private async unlist(user: string, kind: DeviceKind, taskId: string): Promise<void> {
+    const { store } = this.deps;
+    await store.kvDelete(askedKey(taskId, user, kind));
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const raw = await store.kvGet(askKey(user, kind));
+      const ask = raw ? parseAsk(raw) : undefined;
+      if (!ask || !ask.tasks.some((t) => t.taskId === taskId)) return;
+      const tasks = ask.tasks.filter((t) => t.taskId !== taskId);
+      if (!(await store.kvCompareAndSet(askKey(user, kind), raw, tasks.length ? JSON.stringify({ ...ask, tasks }) : undefined))) continue;
+      if (!tasks.length) await store.syncDeviceInbox?.(user, kind, undefined);
+      else if (ask.shownAt !== undefined) await this.show(user, kind);
+      return;
+    }
+  }
+
+  private async nudge(taskId: string): Promise<void> {
+    if (await this.ended(taskId)) return;
+    await this.deps.nudge?.(taskId).catch((error) => console.warn(`[devices] could not nudge ${taskId}:`, (error as Error)?.message ?? error));
   }
 
   // ── rows ──
@@ -498,6 +578,7 @@ export class PersonDevices {
   private async claim(row: WaiterRow): Promise<boolean> {
     if (!(await this.deps.store.kvCompareAndSet(row.key, row.raw, undefined))) return false;
     if (!row.legacy) await this.deps.store.kvDelete(taskKey(row.taskId, row.user, row.kind));
+    await this.unlist(row.user, row.kind, row.taskId);
     return true;
   }
 

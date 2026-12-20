@@ -111,7 +111,7 @@ function ago(ms: number): string {
 }
 
 /** The end of every "not connected" answer: what the agent may do meanwhile, and that it is woken. */
-const MEANWHILE = deviceMeanwhileText('browser');
+const MEANWHILE_ASK = deviceMeanwhileText('browser');
 
 /**
  * What an agent hears when a person's browser is not connected (tavya #1644
@@ -119,9 +119,10 @@ const MEANWHILE = deviceMeanwhileText('browser');
  * which guessed, and guessed wrong): what tavya knows — when it was last seen,
  * how it went — and what usually causes it.
  */
-export function browserOfflineText(args: { ownerName: string; drop?: BrowserEvent; now: number }): string {
+export function browserOfflineText(args: { ownerName: string; drop?: BrowserEvent; now: number; /** In place of how to ask: the person said not now (deviceAsideText). */ aside?: string }): string {
   const whose = `${possessive(args.ownerName)} browser`;
   const drop = args.drop;
+  const MEANWHILE = args.aside ?? MEANWHILE_ASK;
   if (!drop) return `${whose} hasn’t connected to tavya recently: its tavya extension must be installed and signed in. ${MEANWHILE}`;
   const seen = lastSeenAt(drop);
   const since = `${whose}${drop.browser ? ` (${drop.browser})` : ''} has been offline since ${hhmm(seen)} (${ago(args.now - seen)})`;

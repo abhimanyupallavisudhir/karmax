@@ -24,13 +24,14 @@ beforeAll(async () => {
 afterAll(async () => { await f.g.close(); });
 
 /** An agent of a task acting for `userId`, allowed to edit tasks. */
-async function delegatedAgent(userId: string, params: { prompt: string } & Record<string, unknown> = { prompt: 'work' }, extra: string[] = []) {
+async function delegatedAgent(userId: string, params: { prompt: string } & Record<string, unknown> = { prompt: 'work' }, extra: string[] = [],
+  principal = `user:${userId}`) {
   const task = await f.g.store.createTask({ projectId: f.site.id, title: 'Work', workflow: 'just-do', workflowVersion: '1',
     createdBy: { kind: 'user', userId }, params });
   const caps = ['task:read', 'task:edit', ...extra] as never[];
   const person = (await f.g.tokens.mintPrincipal(`user:${userId}`, caps, f.site.id, 60_000, f.organization.id)).token;
   const delegation = (await f.g.tokens.delegateHuman(person, { taskId: task.id, projectId: f.site.id, organizationId: f.organization.id }))!;
-  const bearer = (await f.g.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `user:${userId}`, projectId: f.site.id,
+  const bearer = (await f.g.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal, projectId: f.site.id,
     organizationId: f.organization.id, ceiling: caps, grantorCaps: caps, delegationId: delegation.id })).token;
   return { bearer, task };
 }
@@ -183,6 +184,25 @@ describe('a task’s Autonomy field', () => {
     // The person may.
     expect((await f.call('PATCH', `/api/tasks/${inherits.id}/params`, { cookie: f.cookie }, { params: { autonomy: 'full' } })).status).toBe(200);
     await f.g.store.setSettings(f.site.id, '__common__', { ...(await f.g.store.getSettings(f.site.id, '__common__')), autonomy: undefined });
+  });
+});
+
+describe('a task a trigger started', () => {
+  it('its agent is an agent: it only tightens Autonomy, its own and its new tasks’ (tavya-error 8575fa6d74aa8edf)', async () => {
+    // `system:triggers` granted its authority (and passes it on to the tasks its agents create).
+    const { bearer, task } = await delegatedAgent(f.user.id, { prompt: 'x', autonomy: 'balanced' }, ['task:create'], 'system:triggers');
+    const loosen = await f.call('PUT', `/api/tasks/${task.id}/autonomy`, { bearer }, { autonomy: 'full' });
+    expect(loosen.status).toBe(403);
+    expect(loosen.body.error).toMatch(/Only a person can loosen/);
+    await f.g.store.setSettings(f.site.id, '__common__', { ...(await f.g.store.getSettings(f.site.id, '__common__')), autonomy: 'careful' });
+    try {
+      const looser = await f.call('POST', `/api/projects/${f.site.id}/tasks`, { bearer },
+        { title: 'Child', workflow: 'just-do', draft: true, params: { prompt: 'x', autonomy: 'full' } });
+      expect(looser.status).toBe(403);
+      expect(looser.body.error).toMatch(/looser than Task defaults/);
+    } finally {
+      await f.g.store.setSettings(f.site.id, '__common__', { ...(await f.g.store.getSettings(f.site.id, '__common__')), autonomy: undefined });
+    }
   });
 });
 

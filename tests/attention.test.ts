@@ -181,11 +181,17 @@ describe.each(BACKENDS)('%s', (name) => {
       // Offered to an Authorizer, decided by a person anyway.
       await request(c.id, 'preq_4', { avatarRecipients: ['task_avatar'], capabilities: ['task:create'] }, f.at(NOW - DAY));
       await resolve(c.id, 'preq_4', DEV, f.at(NOW - DAY + 2 * MIN));
+      // Offered to an Authorizer that asked people to decide (its defer, Authorizer first): theirs to decide.
+      await request(c.id, 'preq_5', { avatarRecipients: ['task_avatar'], capabilities: ['payment:read'] }, f.at(NOW - DAY + 10 * MIN));
+      await f.event(c.id, 'avatar.decision-missing', { subject: { kind: 'permission', id: 'preq_5' }, avatarId: 'task_avatar', ended: 'deferred',
+        deferred: true, reason: 'Only the owner can judge this.' }, f.at(NOW - DAY + 11 * MIN));
+      await resolve(c.id, 'preq_5', OWNER, f.at(NOW - DAY + 12 * MIN));
       await f.ledger.project();
       expect((await f.touches()).map((t) => [t.taskId, t.kind, t.action, t.userId, t.cause, t.verdict])).toEqual([
         [a.id, 'approval', 'approve', OWNER, 'access', 'necessary'],
         [b.id, 'approval', 'approve', OWNER, 'approved-before', 'avoidable'],
         [c.id, 'approval', 'approve', DEV, 'avatar-could', 'avoidable'],
+        [c.id, 'approval', 'approve', OWNER, 'authorizer-asked', 'necessary'],
       ]);
       expect((await f.touches())[0]).toMatchObject({ raisedAt: NOW - 4 * DAY, answeredAt: NOW - 4 * DAY + 10 * MIN, id: 'req:preq_1' });
       await f.store.close();

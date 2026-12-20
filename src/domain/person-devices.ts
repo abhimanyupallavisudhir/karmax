@@ -34,6 +34,8 @@ export interface DeviceWaiter {
   feature?: string;
   /** Why the device was not there when it was refused (absent on rows written before it was kept). */
   cause?: DeviceCause;
+  /** The latest refusal (`at` is the first): a turn that carried on after it did not end blocked on it. */
+  lastAt?: number;
 }
 
 /** A device that came online (or is online now). */
@@ -44,6 +46,23 @@ export interface DeviceSeen {
   version: string;
   /** "Chrome on macOS", the computer's name. */
   label?: string;
+  /** A computer's relay: the tavya CLI's or the desktop app's (their versions do not compare). */
+  app?: RelayApp;
+}
+
+/** Which program a computer's relay is. */
+export type RelayApp = 'cli' | 'desktop';
+
+/**
+ * A relay's hello version as the hub stores it: `cli 1.5.0`, `cli 1.5.0 service`
+ * (an installed service), `desktop 1.0.2`. Also a version already stripped of
+ * its word by an earlier release (`1.5.0 service`, `1.5.0`): no program then.
+ */
+export function parseRelayVersion(raw: string | undefined): { app?: RelayApp; version: string } {
+  const text = (raw ?? '').trim();
+  const word = /^([a-z]+)\s/i.exec(text)?.[1]?.toLowerCase();
+  const version = /(\d+\.\d+\.\d+)/.exec(text)?.[1] ?? '';
+  return { ...(word === 'cli' || word === 'desktop' ? { app: word } : {}), version };
 }
 
 /**
@@ -143,7 +162,8 @@ export function deviceCause(args: { lastSeen?: { at: number }; online?: Pick<Dev
 
 /** When a step opened now for this cause is shown: at once, unless the device may still come back by itself. */
 export function deviceStepShowAt(cause: DeviceCause, args: { lastSeenAt?: number; explicit: boolean; now: number }): number {
-  if (!selfHealing(cause)) return args.now;
+  // The agent asked (ask_person, use_person_computer ask): it judged the work needs it now.
+  if (args.explicit || !selfHealing(cause)) return args.now;
   return Math.max(args.now, (args.lastSeenAt ?? args.now) + DEVICE_STEP_AFTER_MS);
 }
 
@@ -187,9 +207,9 @@ export function relayCommand(args: { selector: string; cliVersion?: string; inst
   return current ? relay : `${CLI_UPDATE} && ${relay}`;
 }
 
-/** The CLI version of a relay's hello version (`cli 1.5.0` → `1.5.0`; the desktop app's is none). */
-export function cliVersionOfRelay(version: string | undefined): string | undefined {
-  return /^(?:cli\s+)?(\d+\.\d+\.\d+)$/.exec((version ?? '').trim())?.[1];
+/** The CLI version of a relay seen (`cli 1.5.0 service` → `1.5.0`); none for the desktop app's or an unknown program's. */
+export function cliVersionOfRelay(seen: { app?: RelayApp; version?: string } | undefined): string | undefined {
+  return seen?.app === 'cli' && seen.version ? parseRelayVersion(seen.version).version || undefined : undefined;
 }
 
 /** One shared step: what the person does, and how (markdown, with the exact command). */
@@ -247,8 +267,48 @@ export function deviceAskedText(args: { kind: DeviceKind; ownerName?: string; ti
     + 'do not ask again, and do not tell them in a message: copy the exact command tavya gave if you must mention it.';
 }
 
+/**
+ * After "Not now", tavya asks that person nothing more about this device for
+ * this long (no new step, no ring) however many tasks ask; their tasks still
+ * wake if it comes back. Trade-off: work that needs it waits a day for the
+ * person to look again by themselves, rather than ringing them again.
+ */
+export const DEVICE_ASIDE_MS = 24 * 3_600_000;
+
 /** The person put the step aside: every task waiting on it hears so (and carries on without it). */
 export function devicePutAsideText(args: { kind: DeviceKind; ownerName?: string; title: string }): string {
-  return `${args.ownerName ?? 'The person'} put aside “${args.title}” for now. Carry on without ${args.kind === 'browser' ? 'their browser' : 'their computer'}, `
-    + `or ask again later (${deviceAskCall(args.kind)}) if you still need it.`;
+  return `${args.ownerName ?? 'The person'} said not now to “${args.title}”. Carry on without ${args.kind === 'browser' ? 'their browser' : 'their computer'}; `
+    + 'tavya will not ask them again about it for a day, so do not ask (nor in a message). This task is still woken if it comes back.';
+}
+
+/** Said to a task that is refused (or asks) within DEVICE_ASIDE_MS of "Not now". */
+export function deviceAsideText(args: { kind: DeviceKind; ownerName?: string; title: string; at: number }): string {
+  const hhmm = (at: number) => new Date(at).toISOString().slice(11, 16);
+  return `${args.ownerName ?? 'The person'} said not now to “${args.title}” at ${hhmm(args.at)} UTC; tavya does not ask them again before ${hhmm(args.at + DEVICE_ASIDE_MS)} UTC tomorrow. `
+    + `Carry on without ${args.kind === 'browser' ? 'their browser' : 'their computer'}, and do not ask them (nor in a message). This task is woken if it comes back.`;
+}
+
+/** An agent's step as recorded (`agent.activity`): what a turn did after a refusal. */
+export interface TurnStep { at: number; kind?: string; phase?: string; title?: string }
+
+/**
+ * Tools that do not carry the work on (notes, status, pausing, saying it is
+ * done), and the device tools whose refusal it was: after a refusal, only these
+ * leave a turn blocked on it.
+ */
+const PROGRESS_KINDS = new Set(['command', 'file', 'tool', 'search', 'subagent']);
+const NOT_PROGRESS = /(?:^|__|[^A-Za-z0-9_])(?:update_status|update_todo|update_working_memory|update_notes|pause|signal_completion|create_review_info|notify|TodoWrite|read_memory|search_memory|read_working_memory|person_browser|use_person_computer|use_session|ask_person|fill_credential|fill_payment_card)$/;
+/** A refusal's own tool result lands just after its waiter is written: not a step after it. */
+const REFUSAL_SETTLES_MS = 1_000;
+
+/**
+ * Whether a turn ended blocked on a device refusal (CEO, 2026-12-20: ask by
+ * itself only then): nothing that carried the work on finished after its last
+ * refusal. A turn that was refused and then finished another way (its own
+ * browser, its own connection) is not asked for: the person is not rung for
+ * work that no longer needs them.
+ */
+export function endedBlocked(refusedAt: number, steps: readonly TurnStep[]): boolean {
+  return !steps.some((step) => step.at > refusedAt + REFUSAL_SETTLES_MS && step.phase === 'completed' && PROGRESS_KINDS.has(step.kind ?? '')
+    && !NOT_PROGRESS.test(step.title ?? ''));
 }

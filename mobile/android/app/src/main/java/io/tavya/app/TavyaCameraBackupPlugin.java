@@ -85,8 +85,23 @@ public class TavyaCameraBackupPlugin extends Plugin {
         if (observer != null) getContext().getContentResolver().unregisterContentObserver(observer);
     }
 
+    /**
+     * The backup belongs to another account here (wiki features/apps-multi-account):
+     * this account's console sees it off, can't change or reset it, and can turn
+     * on its own once the owner's is off.
+     */
+    static boolean othersBackup(Context context) {
+        return !CameraBackup.ownerSlot(context).equals(Accounts.front(context));
+    }
+
     static JSObject stateOf(Context context, Status status) {
         io.tavya.app.backup.Settings s = CameraBackup.settings(context);
+        if (othersBackup(context)) {
+            s = new io.tavya.app.backup.Settings();
+            Status off = new Status();
+            off.state = "off";
+            status = off;
+        }
         JSObject out = new JSObject();
         out.put("enabled", s.enabled);
         out.put("projectId", s.projectId);
@@ -100,7 +115,7 @@ public class TavyaCameraBackupPlugin extends Plugin {
         // This phone's photos live in folders: the console offers "Camera only" (iOS has no folders).
         out.put("folders", true);
         out.put("access", MediaStoreLibrary.access(context).id);
-        out.put("running", CameraBackup.running());
+        out.put("running", !othersBackup(context) && CameraBackup.running());
         try { out.put("status", new JSObject(status.toJson())); } catch (JSONException e) { out.put("status", new JSObject()); }
         return out;
     }
@@ -122,6 +137,13 @@ public class TavyaCameraBackupPlugin extends Plugin {
     public void configure(PluginCall call) {
         Context context = getContext();
         io.tavya.app.backup.Settings s = CameraBackup.settings(context);
+        if (othersBackup(context)) {
+            if (s.enabled) { call.reject("Camera backup is on for another account here. Turn it off there first.", "conflict"); return; }
+            // Off: this account's from now on (the other's records of what it sent stay, per project).
+            CameraBackup.setOwnerSlot(context, Accounts.front(context));
+            s.owner = null;
+            s.grant = CameraBackup.currentGrant(context);
+        }
         String before = s.projectId;
         if (call.hasOption("enabled")) s.enabled = Boolean.TRUE.equals(call.getBoolean("enabled"));
         if (call.hasOption("projectId")) s.projectId = call.getString("projectId");
@@ -172,7 +194,7 @@ public class TavyaCameraBackupPlugin extends Plugin {
 
     @PluginMethod
     public void reset(PluginCall call) {
-        CameraBackup.reset(getContext());
+        if (!othersBackup(getContext())) CameraBackup.reset(getContext());
         answer(call, false);
     }
 
