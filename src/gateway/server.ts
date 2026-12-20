@@ -89,7 +89,7 @@ import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference } from '../platform/task-ref.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { AgentRole, ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store, TEST_ASK_MS } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -100,7 +100,7 @@ import { importConversationShare, importConversationUpload } from '../agent/conv
 import { KarmaxBus } from '../contrib/bus.js';
 import { TokenAuthority, type ScopedToken } from '../platform/tokens.js';
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
-import { participantAuthorization } from '../platform/agent-authority.js';
+import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
 import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
 import { ContributionRegistry } from '../contrib/registry.js';
@@ -188,7 +188,7 @@ import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type Mod
 import type { IdentityService } from '../auth/identity.js';
 import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
@@ -11638,6 +11638,42 @@ export class Gateway {
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
           // A "once" that covers one turn covers this one (the turn the token is for).
           const turn = authRecord?.executionId;
+          // A person's own browser (a uid from person_browser): the value goes to their tavya extension only,
+          // which checks the field's own frame against the item's domains as it writes (wiki features/browser-extension § Vault logins).
+          const uid = b.uid === undefined || b.uid === null ? '' : String(b.uid).trim();
+          if (uid && String(b.selector ?? '').trim())
+            return this.json(res, 400, { error: 'give a uid (a field in a person’s browser, from person_browser take_snapshot) or a selector (your own browser), not both' });
+          if (!uid && !String(b.selector ?? '').trim())
+            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
+          if (uid) {
+            if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential with a uid is a task agent’s: call it with a task’s token' });
+            const browserUse = await this.authz.check(token, 'connection:use', requestedScope);
+            if (!browserUse.ok) return this.json(res, 403, { error: browserUse.reason ?? 'missing capability connection:use' });
+            if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
+            const role = callerIdentity.actor.kind === 'task-agent' ? String(callerIdentity.actor.role ?? 'do') : 'do';
+            const abort = new AbortController();
+            res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+            const answer = await this.personBrowser.fillCredential({ taskId: callerTaskId, role,
+              participant: authRecord?.participant ?? defaultParticipant(role as AgentRole), token, signal: abort.signal,
+              args: { uid, ...(b.page_id !== undefined ? { page_id: b.page_id } : {}), ...(b.person ? { person: b.person } : {}) } }, {
+              domains: item.domains, secret: field !== 'username',
+              mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
+              access: async () => {
+                const decision = await vault.access(caps, callerTaskId, item, 'use', { turn });
+                if (decision.status === 'granted') return undefined;
+                return await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why }) as Record<string, unknown>;
+              },
+              resolve: async () => {
+                if (field === 'username') return item.username!;
+                const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn });
+                if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
+                return field === 'totp'
+                  ? await vault.totp(item, { taskId: callerTaskId, principal })
+                  : await vault.resolveField(item, field as VaultFieldName, { taskId: callerTaskId, principal, mode: 'use' });
+              },
+            });
+            return this.json(res, 200, { ...answer, itemId: item.id });
+          }
           const decision = (await vault.access(caps, callerTaskId, item, 'use', { turn }));
           if (decision.status !== 'granted')
             return this.json(res, 200, (await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why })));
@@ -15576,6 +15612,23 @@ export class Gateway {
    * The browser is always the calling task's own, never one the agent names
    * (AU-14): its world's, or on the host the one its agent launched.
    */
+  /**
+   * Whether a vault item may be typed into `owner`'s own browser: the value lands in their page, where they can read it
+   * (devtools), so only an item they may see themselves — their own, or one their reveal right covers (credential:reveal,
+   * or a project's own item for its maintainers). The refusal's words otherwise, pointing to the task's own browser.
+   */
+  private async personMayFill(item: VaultItem, owner: string, ownerName: string, organizationId: string): Promise<string | undefined> {
+    const no = `${ownerName} can’t see “${item.label}” themselves, and typing it into their browser would show it to them. `
+      + 'Fill it in your own browser instead: fill_credential with a selector (your browser goes through their computer’s connection when a site turns it away).';
+    if (item.ownerUserId) return item.ownerUserId === owner ? undefined : no;
+    const authorization = this.deps.authorization;
+    if (!authorization) return no;
+    const held = await authorization.capabilities(`user:${owner}`, item.ownerProjectId, organizationId);
+    if (!ownerAuthority(held, 'reveal', item.ownerProjectId, item.ownerProjectId)) return no;
+    if (await operatorOutside(this.deps.store, `user:${owner}`, organizationId)) return no;
+    return undefined;
+  }
+
   private async fillCredential(callerTaskId: string | undefined, args: {
     selector: string; expectDomains?: string[]; resolveText: () => string | Promise<string>;
   }): Promise<string> {
