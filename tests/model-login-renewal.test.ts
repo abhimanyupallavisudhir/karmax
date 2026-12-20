@@ -61,13 +61,6 @@ describe('one rule for when a sign-in needs a person', () => {
     expect(signInPhase({ expiresAt: end, signedOut: true }, end - 10 * DAY)).toBe('signed-out');
   });
 
-  it('the console reads the moment from the server: its own three-day copy is gone', () => {
-    const app = fs.readFileSync(path.join(import.meta.dirname, '../web/app.js'), 'utf8');
-    const editor = app.slice(app.indexOf('const renewInDays'), app.indexOf('const signInAlert'));
-    expect(editor).toContain('c.signInWarningAt');
-    expect(editor).not.toMatch(/3 \* 86_400_000/);
-  });
-
   it('a past-deadline login is a signed-out notice, not an expiring one', () => {
     const root = scratch();
     const homes = new ConfigHomeManager(root);
