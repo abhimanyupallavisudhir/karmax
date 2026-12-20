@@ -4,7 +4,10 @@ import { parseArgs } from 'node:util';
 import { Api, CLI_CLIENT_ID, HttpError, resolveServer, tokenCredential } from './api.js';
 import { accountName, Credentials, matchAccounts, type Account, type AccountUser, type StoredCredential } from './config.js';
 import { revokeCredential } from './service-accounts.js';
-import { completion } from './completion.js';
+import { completeCommand } from './completion.js';
+import { REFRESH_BUDGET_MS, refreshCompletion } from './completion-cache.js';
+import { completionCommand } from './completion-install.js';
+import { commandWord, findCommand, parseOptions } from './spec.js';
 import { parseRef, type Target } from './refs.js';
 import { CliError, EXIT, interactive, output, readStdin, type Output } from './util.js';
 import { Workspace } from './workspace.js';
@@ -31,20 +34,25 @@ Usage: tavya <command> [options]
 
 Workspaces (a project or task, assembled as its cloud world is)
   clone <org>/<project>[#<task>] [dir]   Repositories, the wiki, data and secret files
-                                         (--git-via-tavya: no GitHub account needed, if your organization allows it)
+                                         (--git-via-tavya: no GitHub account needed, if your organization allows it;
+                                         --no-resources, --no-secrets: without data, without secret files)
   pull                                   Bring repositories, data and secrets up to date
        [--force]                         … discarding local edits, and checking every data file's contents
+       [--no-resources] [--no-secrets]   … only some of them
   push                                   Push commits and changed data (into the task's world, in a task)
+       [--overwrite] [--no-git] [--no-resources]   … replacing what changed there; only some of them
   status                                 Repositories, data and secrets at a glance
   diff [resource]                        Files changed in data since the last pull or push
   run -- <command>                       Run with the project's secrets in the environment
   env [--format dotenv|shell|json]       Print the environment secrets
   setup                                  Run the project's install commands
   secrets list|set|import|rm             Manage project secrets (values are write-only)
+          [--project <org>/<project>]    … of another project; set|import [--repository <name>] [--file <path>]: as a file there
   import [dir]                           Make a local checkout, or a folder of them, a tavya project:
                                          GitHub repositories (created if missing), unpushed commits,
                                          and what Git ignores as secrets and data. The folder becomes
-                                         the workspace. --data/--secret/--skip <path> adjust; --dry-run
+                                         the workspace. --data/--secret/--skip <path> adjust; --dry-run;
+                                         --name, --organization, --github <account> for a new project
   add <path>… [--data|--secret <path>]   Keep more ignored files in the project (data is pushed now)
   untrack <path>…                        Stop keeping data or a secret file in the project (files stay)
 
@@ -72,7 +80,7 @@ Tasks
                                          to read around a hit [--type message|step]
   task status [<task>] [--all]           The task's Status card: Needs you, Answers, Info, the agent's work (also: todo)
   task status show [<task>] <id>         One item in full, its markdown body
-  task status add [<task>] <title> [--you|--info]   Add one (default the agent's work) [--body <md>|--body-file <f>]
+  task status add [<task>] <title> [--you|--info|--section <s>]   Add one (default the agent's work) [--body <md>|--body-file <f>]
   task status edit [<task>] <id> [--title <t>] [--body <md>|--body-file <f>]   Change one you added
   task status set [<task>] <id> <status> Work status: todo|working|blocked|done|dropped [--note <line>] [--waits-on <id|#N>] [--by <#N|id>: the task doing it]
   task status done|undo|rm [<task>] <id> Tick a step, untick it, or delete one you added
@@ -99,7 +107,7 @@ Tasks
 Account
   projects [--organization <org>]        Projects you can open
   open [<org>/<project>[#<task>]]        Open the workspace's project or task in the browser
-  login [--url <server>]                 Add an account (the browser that confirms decides which); it becomes active
+  login [--url <server>] [--no-browser]  Add an account (the browser that confirms decides which); it becomes active
         [--account <account>]            … sign this one in again (its sign-in ended)
   accounts                               Your accounts here, the active one marked (*), and whose relay is online
   use <account>                          Act as this account from now on (a name, email or id; accents optional)
@@ -112,42 +120,37 @@ ${RELAY_HELP.trimEnd()}
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
   glossary [<word>]                      What a tavya word means: the same words as the console's ⓘ tips
   git-credential                         Git credential helper (organizations that allow it)
-  completion bash|zsh|fish               Shell completion (commands, and account names after --account and use)
+  completion --install                   Tab completion for your shell (commands, flags, accounts, projects, tasks)
+             [bash|zsh|fish] [--check]   … print that shell's script; or say whether it is on and working
 
 Options: --url <server>  --account <account> (or TAVYA_ACCOUNT)  --json  --quiet (-q: no progress)  --verbose (each file)  --help  --version
 With several accounts, a task, URL or organization picks the one that can see it (the task's own person first).
 Inside a task world, KARMAX_GATEWAY_URL and KARMAX_TOKEN already sign tavya in (and decide the account).
 `;
 
-const OPTIONS = {
-  url: { type: 'string' }, json: { type: 'boolean' }, quiet: { type: 'boolean', short: 'q' }, verbose: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
-  resources: { type: 'boolean' }, secrets: { type: 'boolean' }, git: { type: 'boolean' }, force: { type: 'boolean' },
-  overwrite: { type: 'boolean' }, name: { type: 'string' }, browser: { type: 'boolean' }, format: { type: 'string' },
-  file: { type: 'string' }, value: { type: 'string' }, level: { type: 'string' }, project: { type: 'string', multiple: true },
-  organization: { type: 'string' }, expires: { type: 'string' }, prompt: { type: 'string' }, 'prompt-file': { type: 'string' },
-  workflow: { type: 'string' }, draft: { type: 'boolean' }, attempt: { type: 'boolean' }, all: { type: 'boolean' }, follow: { type: 'boolean', short: 'f' },
-  role: { type: 'string' }, agent: { type: 'string' }, copy: { type: 'boolean' }, ticket: { type: 'string' }, token: { type: 'string' }, fork: { type: 'boolean' }, print: { type: 'boolean' },
-  data: { type: 'string', short: 'd', multiple: true }, list: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, port: { type: 'string' },
-  cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
-  skip: { type: 'string', multiple: true }, github: { type: 'string' }, 'dry-run': { type: 'boolean' }, repository: { type: 'string' },
-  key: { type: 'string' }, subject: { type: 'string' }, template: { type: 'string' }, everywhere: { type: 'boolean' }, you: { type: 'boolean' }, at: { type: 'string' }, body: { type: 'string' }, 'body-file': { type: 'string' }, title: { type: 'string' },
-  type: { type: 'string' }, site: { type: 'string', multiple: true }, user: { type: 'string' }, private: { type: 'boolean' },
-  visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' }, 'bitwarden-org': { type: 'string' },
-  limit: { type: 'string' }, currency: { type: 'string' }, always: { type: 'boolean' },
-  info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' }, by: { type: 'string' },
-  'allow-lan': { type: 'string', multiple: true }, install: { type: 'boolean' }, uninstall: { type: 'boolean' }, service: { type: 'boolean' }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
-  account: { type: 'string', multiple: true }, names: { type: 'boolean' },
-  computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
-} as const;
+/** Each command's options come from its spec (src/cli/spec.ts): the one list that completion and the help check use too. */
+function optionsFor(word: string | undefined) {
+  const spec = findCommand(word);
+  if (word && !spec) throw new CliError(`unknown command "${word}"\nRun \`tavya --help\`.`, EXIT.usage);
+  return parseOptions(spec);
+}
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
   // Everything after `--` belongs to the command `run`/`exec` runs.
   const separator = argv.indexOf('--');
   const own = separator >= 0 ? argv.slice(0, separator) : argv;
   const passthrough = separator >= 0 ? argv.slice(separator + 1) : [];
+  const word = commandWord(own);
+  // `tavya --help <anything>` is the help, whatever follows.
+  if (word && !findCommand(word) && own.some((arg) => arg === '--help' || arg === '-h')) { process.stdout.write(HELP); return 0; }
+  const options = optionsFor(word);
   let parsed;
-  try { parsed = parseArgs({ args: own, options: OPTIONS, allowPositionals: true, allowNegative: true, strict: true }); }
-  catch (error) { throw new CliError(`${(error as Error).message}\nRun \`tavya --help\`.`, EXIT.usage); }
+  try { parsed = parseArgs({ args: own, options, allowPositionals: true, allowNegative: true, strict: true }); }
+  catch (error) {
+    // A flag of another command: say whose it is not.
+    const unknown = (error as NodeJS.ErrnoException).code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION' ? /Unknown option '([^']+)'/.exec((error as Error).message)?.[1] : undefined;
+    throw new CliError(unknown ? `${word ? `tavya ${word}` : 'tavya'} takes no ${unknown}\nRun \`tavya --help\`.` : `${(error as Error).message}\nRun \`tavya --help\`.`, EXIT.usage);
+  }
   const flags = parsed.values as Record<string, any>;
   const [command, ...args] = parsed.positionals;
   const out = output(Boolean(flags.json), process.stdout, process.stderr, { quiet: Boolean(flags.quiet), verbose: Boolean(flags.verbose) });
@@ -271,7 +274,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
       return 0;
     case 'use': await use(server, args[0] ?? context.selector, out, credentials); return 0;
     case 'accounts': case 'account': await accounts(out, { names: Boolean(flags.names), ...(flags.url ? { server } : {}) }, credentials); return 0;
-    case 'completion': return completion(args[0], out);
+    case 'completion': return completionCommand(args, flags, out);
     case 'whoami': await whoami(await api(), out); return 0;
     // `--role` names a role here (`--level`, its former name, still works).
     case 'token': case 'tokens': await token(await api(), args, out, { ...flags, level: flags.role ?? flags.level }); return 0;
@@ -401,6 +404,13 @@ async function apiCommand(api: Api, args: string[], flags: Record<string, any>, 
 }
 
 export async function cli(argv = process.argv.slice(2)): Promise<never> {
+  // Tab: answered from this computer alone, before anything else runs (no update check, no sign-in moves).
+  if (argv[0] === '__complete') { process.stdout.write(completeCommand(argv.slice(1))); process.exit(0); }
+  if (argv[0] === '__refresh-completion') {
+    setTimeout(() => process.exit(0), REFRESH_BUDGET_MS + 1000).unref();
+    await refreshCompletion(argv.slice(1)).catch(() => undefined);
+    process.exit(0);
+  }
   let update = updateCheckWanted(argv, interactive()) ? updateCheck(VERSION) : undefined;
   if (update && longRunning(argv)) {
     // `tavya relay` runs for days: say so when it starts, and again if a newer one comes out while it runs.

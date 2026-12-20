@@ -4,7 +4,9 @@ const { chromium } = require('playwright');
 const source = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
 const slice = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
 const cards = slice('function elicitationRows(', '// Ignoring a request silences it');
-const helpers = [slice('function ignoredChip()', '/** Distinct names for a person'), slice('function policyTip(', '\n') + '\n',
+const helpers = [slice('function ignoredChip()', '/** Distinct names for a person'),
+  // While its Authorizer decides (Authorizer first).
+  slice('// ── Authorizer first (wiki features/authorizer-first)', 'function waitingOnHtml('), slice('function policyTip(', '\n') + '\n',
   slice('/** The values a person entered, by field name', '/** What the agent reads')].join('\n');
 const markdown = fs.readFileSync(`${__dirname}/markdown.js`, 'utf8');
 const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');

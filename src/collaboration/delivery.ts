@@ -27,10 +27,18 @@ export class DeliveryHeld extends Error {
 }
 
 /** Browser delivery is the durable inbox itself; the UI's event/poll cursor is
- * merely transport. Completing this adapter acknowledges materialization. */
+ * merely transport. Completing this adapter acknowledges materialization.
+ * One that comes due later than it was queued (an ask held for an Authorizer
+ * deciding, which lists only from then: Authorizer first) is written by no
+ * event, so its person's open pages are told to read their inbox again. */
 export class BrowserDeliveryAdapter implements DeliveryAdapter {
-  async deliver(): Promise<void> {}
+  constructor(private changed?: (userIds: string[]) => void, private now: () => number = Date.now) {}
+  async deliver(envelope?: DeliveryEnvelope): Promise<void> {
+    if (envelope?.queuedAt !== undefined && this.now() - envelope.queuedAt > HELD_DELIVERY_MS) this.changed?.([envelope.inbox.userId]);
+  }
 }
+/** Later than this after it was queued, a browser delivery was held: nothing else told the page. */
+const HELD_DELIVERY_MS = 5_000;
 
 /** Where an inbox item opens (web/app.js inboxItemRoute): a same-origin path. */
 export function inboxItemPath(item: InboxItem, task: DeliveryEnvelope['task'],

@@ -58,4 +58,6 @@ export async function takeWaiting(store: Kv, owner: string, now = Date.now()): P
 export async function deleteBrowserConnectionData(store: Kv, userId: string): Promise<void> {
   await store.kvDelete(EVENTS(userId));
   for (const { key } of await store.kvEntries(WAITING_PREFIX(userId))) await store.kvDelete(key);
+  // The one mechanism's rows of theirs too (wiki features/person-devices): every device kind, and the tasks waiting on them.
+  await (await import('./person-devices.js')).deletePersonDeviceData(store, userId);
 }

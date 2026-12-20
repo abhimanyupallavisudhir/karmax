@@ -59,7 +59,7 @@ test('serves and executes tasks across gateway/worker processes, survives restar
     store = await Store.create(target.href);
     const project = (await store.listProjects())[0]!;
     const { token } = await new TokenAuthority(store).mint({
-      taskId: 'isolated-test-driver', profileId: 'test', principal: 'system:test',
+      taskId: 'isolated-test-driver', profileId: 'test', principal: 'system:test', bearer: 'system',
       projectId: project.id, organizationId: project.organizationId,
       ceiling: ['task:create', 'task:read'], grantorCaps: ['task:create', 'task:read'],
     });

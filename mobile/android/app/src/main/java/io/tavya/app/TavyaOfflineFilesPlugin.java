@@ -1,6 +1,7 @@
 package io.tavya.app;
 
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.StatFs;
@@ -66,10 +67,28 @@ public class TavyaOfflineFilesPlugin extends Plugin {
 
     private final ExecutorService work = Executors.newFixedThreadPool(2);
 
-    private File root() { return new File(getContext().getNoBackupFilesDir(), "offline-files"); }
+    /** This page's account (wiki features/apps-multi-account): its files apart from the other accounts'. */
+    private String slot = Accounts.DEFAULT;
+    private CookieManager cookies;
+
+    @Override
+    public void load() {
+        // On the main thread, before the page asks anything: ProfileStore is UI-thread only.
+        slot = Accounts.front(getContext());
+        cookies = Profiles.cookies(slot);
+    }
+
+    /** Where an account's files live: the app's no-backup folder for `default` (as before several accounts), else accounts/<slot>/ in it. */
+    static File slotDir(Context context, String slot) {
+        File base = context.getNoBackupFilesDir();
+        return Accounts.DEFAULT.equals(slot) ? base : new File(new File(base, "accounts"), slot);
+    }
+
+    private File root() { return new File(slotDir(getContext(), slot), "offline-files"); }
     private File blobs() { return new File(root(), "blobs"); }
     private File temp() { return new File(root(), "tmp"); }
-    private File editsDir() { return new File(getContext().getNoBackupFilesDir(), "offline-edits"); }
+    private File editsDir() { return new File(slotDir(getContext(), slot), "offline-edits"); }
+    private File openDir() { return Accounts.DEFAULT.equals(slot) ? new File(getContext().getCacheDir(), "offline-open") : new File(getContext().getCacheDir(), "offline-open-" + slot); }
 
     private File editFile(String id) throws Refusal {
         if (id == null || id.isEmpty()) throw new Refusal("invalid", "An edit needs an id.");
@@ -128,8 +147,8 @@ public class TavyaOfflineFilesPlugin extends Plugin {
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(TIMEOUT_MS);
             connection.setReadTimeout(TIMEOUT_MS);
-            String cookies = CookieManager.getInstance().getCookie(url);
-            if (cookies != null) connection.setRequestProperty("Cookie", cookies);
+            String session = (cookies != null ? cookies : CookieManager.getInstance()).getCookie(url);
+            if (session != null) connection.setRequestProperty("Cookie", session);
             connection.setRequestProperty("If-Match", "\"" + version + "\"");
             int status;
             try { status = connection.getResponseCode(); } catch (IOException e) { throw new Refusal("network", e.getMessage() == null ? "No connection." : e.getMessage()); }
@@ -212,7 +231,7 @@ public class TavyaOfflineFilesPlugin extends Plugin {
     @PluginMethod
     public void wipe(PluginCall call) {
         deleteTree(root());
-        deleteTree(new File(getContext().getCacheDir(), "offline-open"));
+        deleteTree(openDir());
         call.resolve();
     }
 
@@ -338,7 +357,7 @@ public class TavyaOfflineFilesPlugin extends Plugin {
         try {
             String given = new File(requested == null ? "file" : requested).getName().replace('\0', '_');
             String name = given.isEmpty() ? "file" : given;
-            File folder = new File(getContext().getCacheDir(), "offline-open");
+            File folder = openDir();
             deleteTree(folder);
             folder.mkdirs();
             File copy = new File(folder, name);
