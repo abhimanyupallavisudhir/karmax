@@ -32,16 +32,17 @@ const statusItem = (id, shortcuts) => ({ id: `elicitation:${id}`, kind: 'elicita
   try {
     const project = { id: 'p', organizationId: 'o', name: 'Workspace', config: {} };
     const task = { id: 't', projectId: 'p', num: 1, title: 'Shop', workflow: 'software-dev', params: {}, tags: [], lastView: { stage: 'do', status: 'active' } };
-    const open = async (shortcuts, viewport = { width: 1280, height: 900 }) => {
+    // `more`: items added to the card later (a live update), read on each load.
+    const open = async (shortcuts, viewport = { width: 1280, height: 900 }, more = []) => {
       const view = { taskId: 't', stage: 'do', status: 'active', workflow: 'software-dev', pendingDecisions: 1, approvalRequests: 1, messages: [{ id: 'm0', role: 'user', text: 'Buy it', ts: T0, author: 'user:u' }],
         todos: { items: [statusItem('el_1', shortcuts)], reviewsForYou: [] }, actions: [{ name: 'followUp', label: 'Send', enabled: true }] };
       const context = await browser.newContext({ serviceWorkers: 'block', viewport });
       const sent = [];
-      await fakeConsole(context, { project, tasks: [task], async api(p, request) {
+      const { sockets } = await fakeConsole(context, { project, tasks: [task], async api(p, request) {
         if (request.method() !== 'GET') { sent.push({ path: p, body: request.postDataJSON() }); return { done: true, undo: 7, card: { status: 'accepted' } }; }
-        if (p === '/api/tasks/t') return view;
+        if (p === '/api/tasks/t') return { ...view, todos: { items: [statusItem('el_1', shortcuts), ...more], reviewsForYou: [] } };
         if (p === '/api/tasks/t/elicitations') return [card('el_1', shortcuts)];
-        if (p === '/api/tasks/t/todos') return { items: [statusItem('el_1', shortcuts)], reviewsForYou: [] };
+        if (p === '/api/tasks/t/todos') return { items: [statusItem('el_1', shortcuts), ...more], reviewsForYou: [] };
         if (p.endsWith('/events')) return [];
         return undefined;
       } });
@@ -52,7 +53,9 @@ const statusItem = (id, shortcuts) => ({ id: `elicitation:${id}`, kind: 'elicita
       await page.goto('http://console.test/org/workspace/tasks/1');
       const ask = page.locator('[data-ask-card="el_1"]').first();
       await ask.locator('summary').waitFor();
-      return { page, context, sent, errors, ask };
+      // A live update, as the gateway sends it when the card changes.
+      const update = () => sockets.at(-1).send(JSON.stringify({ seq: 1, type: 'status.updated', taskId: 't', projectId: 'p', ts: Date.now(), payload: {} }));
+      return { page, context, sent, errors, ask, update };
     };
 
     // With an Authorizer: Always ▾ offers all three; Switch to Delegated is confirmed in place.
@@ -119,6 +122,25 @@ const statusItem = (id, shortcuts) => ({ id: `elicitation:${id}`, kind: 'elicita
       await item.click();
       await page.waitForFunction(() => true);
       await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.deepEqual(sent.filter((s) => s.path === '/api/autonomy/shortcut').map((s) => s.body), [{ card: 'el_1', task: 't', kind: 'preset' }]);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    // A live update while Always ▾ is open (Switch armed) keeps it open and armed, and its next click sends once.
+    {
+      const more = [];
+      const { page, context, sent, errors, ask, update } = await open(ALL, undefined, more);
+      await ask.locator('summary').click();
+      const item = ask.locator('[data-ask-shortcut="preset"]');
+      await item.click();
+      more.push({ id: 'w1', section: 'work', title: 'Something else', status: 'working', createdAt: T0, updatedAt: T0, changedAt: T0 });
+      update();
+      await page.locator('#task-status .todo-item', { hasText: 'Something else' }).waitFor();
+      assert.equal(await ask.locator('details.ask-always').evaluate((d) => d.open), true);
+      assert.equal(await item.locator(':scope > span').first().innerText(), 'Switch to Delegated? · Confirm');
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      await item.click();
+      await new Promise((resolve) => setTimeout(resolve, 300));
       assert.deepEqual(sent.filter((s) => s.path === '/api/autonomy/shortcut').map((s) => s.body), [{ card: 'el_1', task: 't', kind: 'preset' }]);
       assert.deepEqual(errors, []);
       await context.close();

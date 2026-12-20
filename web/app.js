@@ -10781,6 +10781,16 @@ function wireRowAsks(root = $('#main')) {
     const t = taskOf(id);
     if (!live || !t) return;
     if (mainPointerDown) { bgRenderQueued = true; return; }
+    // An open Always ▾ is the person's: the row is drawn again once it closes.
+    const open = live.querySelector('details.ask-always[open]');
+    if (open) {
+      if (!open.redrawQueued) {
+        open.redrawQueued = true;
+        const closed = () => { if (open.open) return; open.removeEventListener('toggle', closed); open.redrawQueued = false; redraw(id); };
+        open.addEventListener('toggle', closed);
+      }
+      return;
+    }
     const html = rowAskHtml(t) || '';
     const next = document.createElement('template');
     next.innerHTML = html;
@@ -16245,6 +16255,8 @@ function morphStatusNode(old, next) {
   }
   // An open reply box is the person's: its text, caret and composition stay as they are.
   if (old.classList.contains('status-reply-box') && old.dataset.replyTo === next.dataset.replyTo) return old;
+  // So is an open Always ▾: a live update never closes it under the person (or undoes an armed Switch).
+  if (old.matches('details.ask-always[open]') && next.matches('details.ask-always')) return old;
   syncAttributes(old, next);
   const fresh = [...next.childNodes];
   const olds = [...old.childNodes];
@@ -38043,12 +38055,15 @@ globalThis.document?.addEventListener('click', (event) => document.querySelector
 const ASK_CONFIRM_MS = 400;
 /** Always ▾ on any ask card under `root`: changes the person's table, answers the card, then Done · Undo. */
 function wireAskShortcuts(root, onDone) {
-  root?.querySelectorAll('[data-ask-card] details.ask-always:not([data-wired])').forEach((details) => {
-    details.dataset.wired = '1';
+  // Wired once each, marked by a property, not an attribute: a redraw compares and patches attributes.
+  root?.querySelectorAll('[data-ask-card] details.ask-always').forEach((details) => {
+    if (details.askWired) return;
+    details.askWired = true;
     details.addEventListener('toggle', () => placeAskMenu(details));
   });
-  root?.querySelectorAll('[data-ask-card] [data-ask-shortcut]:not([data-wired])').forEach((button) => {
-    button.dataset.wired = '1';
+  root?.querySelectorAll('[data-ask-card] [data-ask-shortcut]').forEach((button) => {
+    if (button.askWired) return;
+    button.askWired = true;
     button.addEventListener('click', async (event) => {
       const card = button.closest('[data-ask-card]');
       // Switch to <preset>: the first click asks to confirm, saying what changes; a second one applies it,
