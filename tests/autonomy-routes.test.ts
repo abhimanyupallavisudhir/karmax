@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
+import { hostedGateway } from './helpers/browser.js';
 import { MockPaymentProvider, PaymentRegistry, VaultCardProvider } from '../src/autonomy/payments.js';
 
 /**
@@ -260,6 +261,24 @@ describe('a card’s “Always ▾”', () => {
 });
 
 describe('phase 3: What agents did as you, Stop all, the burst brake (gateway)', () => {
+  it('a closed gateway never prunes the log afterwards (its first prune is cleared with it)', async () => {
+    const prunes: Array<ReturnType<typeof setTimeout>> = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      const timer = realSetTimeout(fn, ms);
+      if (ms === 60_000 && /actions\?\.prune\(\)/.test(String(fn))) prunes.push(timer);
+      return timer;
+    }) as typeof setTimeout);
+    let other;
+    try { other = await hostedGateway(); } finally { spy.mockRestore(); }
+    const cleared = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      expect(prunes.length).toBeGreaterThan(0);
+      await other.close();
+      for (const timer of prunes) expect(cleared).toHaveBeenCalledWith(timer);
+    } finally { cleared.mockRestore(); }
+  });
+
   const actorFor = (taskId: string) => ({ taskId, personUserId: f.user.id, organizationId: f.organization.id, projectId: f.site.id, principal: `task:${taskId}` });
   const send = (n: number) => ({ surface: 'app' as const, row: 'act' as const, kind: 'send' as const, place: { kind: 'app' as const, key: 'slack' }, what: `Send message ${n}`, outward: true });
   // Each starts from Balanced (earlier suites leave the table elsewhere).

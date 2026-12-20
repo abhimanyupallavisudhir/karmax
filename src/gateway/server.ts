@@ -1299,6 +1299,7 @@ export class Gateway {
   /** decide() and the Autonomy tables (wiki features/autonomy). */
   autonomy!: Autonomy;
   private autonomyPrune?: NodeJS.Timeout;
+  private autonomyFirstPrune?: NodeJS.Timeout;
   private personBrowserRoutes!: PersonBrowserRoutes;
   private autonomyRoutes!: AutonomyRoutes;
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
@@ -2547,7 +2548,8 @@ export class Gateway {
     const pruneActions = () => void this.autonomy.deps.actions?.prune().catch((error) => console.warn('[autonomy] pruning agent actions failed:', error instanceof Error ? error.message : error));
     this.autonomyPrune = setInterval(pruneActions, 6 * 3600_000);
     this.autonomyPrune.unref();
-    setTimeout(pruneActions, 60_000).unref();
+    this.autonomyFirstPrune = setTimeout(pruneActions, 60_000);
+    this.autonomyFirstPrune.unref();
     this.siteAnalytics.start();
     // Search's indexer: places to walk, versions to catch up, texts; every project noted after a while (wiki planned/files-drive D10).
     this.filesSearch().indexer.start();
@@ -2571,6 +2573,7 @@ export class Gateway {
           await this.fileImportsService?.stop();
           if (this.connectionTimer) clearInterval(this.connectionTimer);
           if (this.autonomyPrune) clearInterval(this.autonomyPrune);
+          if (this.autonomyFirstPrune) clearTimeout(this.autonomyFirstPrune);
           await this.autonomy.deps.actions?.flush();
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
