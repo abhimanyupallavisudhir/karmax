@@ -90,6 +90,14 @@ export function toolWords(tool: string, toolkit?: string): string[] {
   if (toolkit && name.toUpperCase().startsWith(`${toolkit.toUpperCase()}_`)) name = name.slice(toolkit.length + 1);
   return name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
+const OWN_WORDS = new Map<string, Set<string>>();
+/** An app's own name's words (an MCP server's tools often start with it). */
+function ownWords(app: CatalogueApp): Set<string> {
+  let words = OWN_WORDS.get(app.id);
+  if (!words) { words = new Set([app.id, ...app.composio, ...toolWords(app.name)].map((w) => w.toLowerCase())); OWN_WORDS.set(app.id, words); }
+  return words;
+}
+
 /** Verbs that say what a call does, before the nouns of what it does it to (delete an email is a delete, not a send). */
 const DELETE_VERBS = ['delete', 'trash', 'remove', 'archive', 'destroy', 'purge', 'empty', 'clear'];
 const SEND_VERBS = ['send', 'reply', 'forward', 'invite', 'tweet', 'sms', 'dm', 'broadcast', 'notify'];
@@ -150,7 +158,7 @@ export function classifyAppTool(account: { toolkit: string; mcpHost?: string }, 
   const place = { kind: 'app' as const, key: app.id, ...(category ? { category } : {}) };
   const named = toolWords(tool, account.mcpHost ? undefined : app.composio.find((slug) => tool.toUpperCase().startsWith(`${slug.toUpperCase()}_`)));
   // (An MCP server's tools named after it, `notion-search`: its name is no verb.)
-  const own = new Set([app.id, ...app.composio, ...toolWords(app.name)].map((w) => w.toLowerCase()));
+  const own = ownWords(app);
   let skip = 0;
   while (skip < named.length - 1 && own.has(named[skip]!)) skip++;
   const words = named.slice(skip);
