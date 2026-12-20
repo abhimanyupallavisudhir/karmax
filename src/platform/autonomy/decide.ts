@@ -4,8 +4,9 @@
  * decide()): allow | ask(decider) | block, in this order:
  *
  * 1. Invariants no setting changes: tavya's own hosts and non-web addresses,
- *    the person's Stop, a block exception on the place, a paused task (the
- *    burst-brake path: one ask to resume), a browser whose policy is stale.
+ *    the person's Stop all (`settings.stopped`, or a surface's own stop), a
+ *    block exception on the place, a paused task (a policy breach: one ask to
+ *    resume), a browser whose policy is stale.
  * 2. Whose table: the owner of the thing used (a person's browser: theirs),
  *    else the task's person.
  * 3. The cell: the owner's table at the row, overridden by the most specific
@@ -14,12 +15,16 @@
  *    owner's thing — read through Sharing (`lending`, with Do read as Ask).
  * 4. Intent: an ask already allowed for this task and intent (a checkout's
  *    card, a spend the person approved) → allow.
- * 5. Burst brake (phase 3; the pause path works today).
+ * 5. Burst brake: an outward allow of a task in a spike (brake.ts) asks the
+ *    person once — every later one waits on that same card (`asked`).
  * 6. Cell → verdict: do → allow (Money only within the task's budget);
  *    authorizer → their Authorizer in this organization, else the person
  *    ("No Authorizer here · Choose one"); ask → the person.
  *
- * `judge` is pure; `Autonomy.decide` loads what it needs (≤ 3 cached rows).
+ * `judge` is pure; `Autonomy.decide` loads what it needs (≤ 3 cached rows),
+ * and on an outward allow (any row but Read) counts it for the brake and logs
+ * it in "What agents did as you" (actions.ts: queued, written in batches).
+ * `Autonomy.evaluate` is the same verdict without those effects (previews).
  */
 import {
   cellAt, looserCell, nextPreset, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, ROW_LABELS, ROWS, strictestTable, strictness, tableOf, taskTable,
@@ -28,6 +33,8 @@ import {
 } from '../../domain/autonomy.js';
 import type { AutonomyTables } from './tables.js';
 import { pageAmount } from './intents.js';
+import type { AgentActions } from './actions.js';
+import type { BurstBrake } from './brake.js';
 
 export interface Actor { taskId: string; personUserId?: string; organizationId: string; projectId: string; principal: string;
   /** Which of the task's agents acts (its own budget may be smaller than the task's). */
@@ -40,6 +47,8 @@ export interface Action {
   kind?: ActionKind;
   /** A payment's amount, when the surface knows it (minor units). */
   amount?: { minor: number; currency: string };
+  /** Who a message goes to (app sends: addresses as the tool's args give them, lower-cased); the burst brake counts new ones. Absent: none. */
+  recipients?: string[];
   /** Whose thing it uses (absent: the task's person's own, e.g. an ordinary site in their browser). */
   owner?: { kind: 'user'; userId: string };
   /** A step of something the person already agreed to (one card per intent), with what the surface knows of it. */
@@ -55,9 +64,13 @@ export type ShortcutKind = 'here' | 'kind' | 'preset';
 /** A card's “Always ▾” entry; `needsAuthorizer`: not a switch but a link to choosing one (Profile → Autonomy). */
 export interface Shortcut { kind: ShortcutKind; label: string; preview?: string; needsAuthorizer?: true }
 export type Verdict =
-  | { verdict: 'allow'; row: Row; via: 'table' | 'exception' | 'intent' | 'sharing'; spend?: string }
+  | { verdict: 'allow'; row: Row; via: 'table' | 'exception' | 'intent' | 'sharing'; spend?: string;
+      /** Its row in "What agents did as you" (an outward allow): the surface names its inverse there (AgentActions.undoable). */
+      logged?: string }
   | { verdict: 'ask'; row: Row; decider: Decider; card: { what: string; where?: string; amount?: string; why?: string; note?: string };
-      shortcuts: Shortcut[]; noAuthorizer?: boolean; cause?: 'cell' | 'stale' | 'paused' | 'budget' }
+      shortcuts: Shortcut[]; noAuthorizer?: boolean; cause?: 'cell' | 'stale' | 'paused' | 'budget' | 'brake';
+      /** A card that already asks this (the burst brake's one card per spike): the surface makes no other; the agent waits on it. */
+      asked?: { card: string; text: string } }
   | { verdict: 'block'; row: Row; reason: string; changedBy: string };
 
 /** Everything the pure judgement reads. */
@@ -79,19 +92,34 @@ export interface JudgeInput {
   budget?: { remaining: number; currency: string };
   /** Step 4 found the intent already approved (the surface checked its keys): its kind, and the spend standing for a card. */
   intent?: { spend?: string };
+  /** Step 5: the task is in a spike (brake.ts): the card that asks about it, or that the person kept it paused. */
+  brake?: { card?: { id: string; text: string }; held?: true; summary?: string };
 }
 
 const placeName = (place?: Place) => place?.key;
 
+/** Does an allow of this action reach outside (logged, counted by the burst brake)? Every row but Read, on an outward action. */
+export const outwardAllow = (action: Pick<Action, 'row' | 'outward'>) => action.outward && action.row !== 'read';
+
 /** Pure: the verdict for one action. */
 export function judge(input: JudgeInput): Verdict {
+  const verdict = judgeCell(input);
+  // 5. burst brake: what would be allowed without asking waits on the spike's one card (kept paused: refused).
+  if (verdict.verdict !== 'allow' || !input.brake || !outwardAllow(input.action)) return verdict;
+  const { action, owner } = input;
+  if (input.brake.held) return { verdict: 'block', row: action.row, reason: `paused by the burst brake: ${input.brake.summary ?? 'too many actions at once'}`, changedBy: `user:${owner}` };
+  return { verdict: 'ask', row: action.row, decider: { kind: 'person', userId: owner! }, card: card(action, 'Paused by your burst brake'), shortcuts: [], cause: 'brake',
+    ...(input.brake.card ? { asked: { card: input.brake.card.id, text: input.brake.card.text } } : {}) };
+}
+
+function judgeCell(input: JudgeInput): Verdict {
   const { action, owner, settings } = input;
   const row = action.row;
   // 1. invariants
   if (action.place?.category === 'tavya') return { verdict: 'block', row, reason: 'tavya itself is never open to agents', changedBy: 'tavya' };
   if (action.place?.category === 'not-web') return { verdict: 'block', row, reason: 'only web pages (http and https)', changedBy: 'tavya' };
   if (!owner) return { verdict: 'block', row, reason: 'This task acts for nobody', changedBy: 'tavya' };
-  if (input.stopped) return { verdict: 'block', row, reason: 'stopped', changedBy: `user:${owner}` };
+  if (input.stopped || settings.stopped) return { verdict: 'block', row, reason: 'stopped', changedBy: settings.stopped?.by || `user:${owner}` };
   const own = cellAt(settings, row, action.place, action.kind);
   if (own === 'block') {
     const rule = settings.exceptions.find((e) => e.cell === 'block' && cellAt({ ...settings, exceptions: [e] }, row, action.place, action.kind) === 'block');
@@ -120,7 +148,7 @@ export function judge(input: JudgeInput): Verdict {
   }
   // 4. intent
   if (cell !== 'do' && input.intent) return { verdict: 'allow', row, via: 'intent', ...(input.intent.spend ? { spend: input.intent.spend } : {}) };
-  // 5. burst brake: phase 3 (`input.paused` above is its pause path).
+  // 5. burst brake: in `judge`, over this verdict.
   // 6. cell → verdict
   if (cell === 'do') {
     if (row === 'money') {
@@ -170,6 +198,10 @@ export function shortcutsFor(settings: AutonomySettings, action: Action, authori
 export interface TaskInfo { id: string; params?: Record<string, unknown>; createdBy?: { kind: string; taskId?: string }; parentTaskId?: string }
 export interface AutonomyDeps {
   tables: AutonomyTables;
+  /** "What agents did as you": every outward allow is queued there (createAutonomy wires it). */
+  actions?: AgentActions;
+  /** decide()'s step 5 (createAutonomy wires it). */
+  brake?: BurstBrake;
   /** A task's own Autonomy field (own value, its start record's, else Task defaults now) and the task that created it. */
   taskField(taskId: string): Promise<{ value?: TaskAutonomy; above?: string[] } | undefined>;
   /** The person's chosen Authorizer in an organization, if live. */
@@ -237,10 +269,21 @@ export class Autonomy {
   }
 
   /**
-   * The verdict for one action. `extra`: what the surface knows beyond the action
-   * (the person's Stop, a pause, Sharing for someone else's task, an intent it found).
+   * The verdict for one action about to happen. `extra`: what the surface knows beyond the action
+   * (the person's Stop, a pause, Sharing for someone else's task, an intent it found). An outward
+   * allow (any row but Read) is counted by the burst brake (step 5) and logged in "What agents did
+   * as you" before it is returned; Money's Do reserves its amount.
    */
   async decide(actor: Actor, action: Action, extra: Pick<JudgeInput, 'stopped' | 'paused' | 'sharing' | 'intent'> = {}): Promise<Verdict> {
+    return this.run(actor, action, extra, true);
+  }
+
+  /** The verdict decide() would give, with no effect: nothing logged, counted or reserved (a browser's policy, a preview). */
+  async evaluate(actor: Actor, action: Action, extra: Pick<JudgeInput, 'stopped' | 'paused' | 'sharing' | 'intent'> = {}): Promise<Verdict> {
+    return this.run(actor, action, extra, false);
+  }
+
+  private async run(actor: Actor, action: Action, extra: Pick<JudgeInput, 'stopped' | 'paused' | 'sharing' | 'intent'>, acting: boolean): Promise<Verdict> {
     const owner = action.owner?.userId ?? actor.personUserId;
     if (!owner) return judge({ actor, action, owner, settings: undefined as never });
     const [settings, taskChain, authorizer] = await Promise.all([
@@ -259,12 +302,23 @@ export class Autonomy {
     const input: JudgeInput = { actor, action, owner, settings, ...(taskChain ? { taskChain } : {}), ...(authorizer ? { authorizer } : {}),
       ...(budget ? { budget } : {}), ...extra };
     const verdict = judge(input);
+    if (!acting || verdict.verdict !== 'allow' || !outwardAllow(action)) return verdict;
+    // 5. The burst brake: this task in a spike waits on its one card (counted per task: brake.ts).
+    let fresh = 0;
+    if (this.deps.brake) {
+      const checked = await this.deps.brake.check(owner, actor, action.recipients, settings.burstBrake);
+      if ('pause' in checked) return judge({ ...input, brake: checked.pause });
+      fresh = checked.fresh;
+    }
     // Money's Do on the step that commits it: reserved against the budget at once, so the next payment sees it spent
     // (a card's fields, before its Pay, reserve nothing; an approved intent is a payment record already).
-    if (verdict.verdict === 'allow' && action.row === 'money' && verdict.via !== 'intent' && action.amount && left && this.deps.ledger
+    if (action.row === 'money' && verdict.via !== 'intent' && action.amount && left && this.deps.ledger
       && action.intent?.commits !== false && !(await this.deps.ledger.reserve(actor.taskId, left.currency, action.amount.minor, left.remaining)))
       return judge({ ...input, budget: { ...left, remaining: 0 } });
-    return verdict;
+    const logged = this.deps.actions?.record({ personId: owner, taskId: actor.taskId, organizationId: actor.organizationId, surface: action.surface,
+      row: action.row, ...(action.place ? { place: action.place.key } : {}), what: action.what, ...(action.amount ? { amount: action.amount } : {}),
+      ...(action.recipients?.length ? { recipients: action.recipients } : {}), ...(fresh ? { fresh } : {}), via: verdict.via, by: actor.principal });
+    return logged ? { ...verdict, logged } : verdict;
   }
 }
 

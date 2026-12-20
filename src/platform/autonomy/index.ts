@@ -5,10 +5,12 @@
  * creating task, their Authorizer, and what is left of a task's budget.
  */
 import type { Store } from '../../store/db.js';
-import { isTaskAutonomy, TASK_AUTONOMY_FIELD, type TaskAutonomy } from '../../domain/autonomy.js';
+import { changeSummary, isTaskAutonomy, TASK_AUTONOMY_FIELD, type TaskAutonomy } from '../../domain/autonomy.js';
 import { personalAvatar } from '../personal-owner.js';
 import { Autonomy, type MoneyLedger } from './decide.js';
 import { AutonomyTables } from './tables.js';
+import { AgentActions } from './actions.js';
+import { BurstBrake, type BrakeCard } from './brake.js';
 import { legacySettings, OWNER_BALANCED, type LegacyBrowser } from './migration.js';
 
 export interface AutonomyWiring {
@@ -17,7 +19,12 @@ export interface AutonomyWiring {
   budget?(taskId: string, participant?: string): Promise<{ remaining: number; currency: string } | undefined>;
   /** Tests: who a person's Authorizer is (default: the one they chose, live). */
   authorizer?(userId: string, organizationId: string): Promise<string | undefined>;
+  /** The burst brake's one card per spike (the gateway's approval cards); without it a spike still pauses, with no card to answer. */
+  brakeCard?: BrakeCard;
 }
+
+/** The task an agent's principal acts in (`task-agent:<task>:<role>`, `task:<task>`), if it is one. */
+export const taskOfPrincipal = (by: string) => /^task(?:-agent)?:([^:]+)/.exec(by)?.[1];
 
 /** A task's own Autonomy field: its value, else its start record's, else (not started) Task defaults now; `same` when none says. */
 export async function taskAutonomyField(store: Pick<Store, 'taskMetadata' | 'taskStart'>, taskId: string, defaultFor?: (taskId: string) => Promise<unknown>):
@@ -49,8 +56,17 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
       return legacySettings(scope.id, legacy, { owner: OWNER_BALANCED.includes(scope.id), at: 0 }).settings;
     },
   });
+  const actions = new AgentActions(store, { tables });
+  const brake = new BurstBrake(store, actions, { ...(wiring.brakeCard ? { card: wiring.brakeCard } : {}) });
+  // What an agent changed in the person's settings is something it did as them (a tightening; agents never loosen): logged, with its Undo.
+  tables.onChange((scope, before, after) => {
+    if (scope.kind !== 'user' || !after.updatedBy || after.updatedBy === `user:${scope.id}` || after.updatedBy === 'migration') return;
+    const taskId = taskOfPrincipal(after.updatedBy);
+    actions.record({ personId: scope.id, ...(taskId ? { taskId } : {}), surface: 'settings', what: changeSummary(before, after),
+      via: 'settings', by: after.updatedBy, undo: { kind: 'settings', version: after.version }, at: after.updatedAt || undefined });
+  });
   return new Autonomy({
-    tables,
+    tables, actions, brake,
     taskField: (taskId) => taskAutonomyField(store, taskId, wiring.defaultFor),
     authorizer: wiring.authorizer ?? (async (userId, organizationId) => (await personalAvatar(store, userId, organizationId))?.id),
     ...(wiring.budget ? { budget: wiring.budget, ledger: moneyLedger(store) } : {}),

@@ -1728,6 +1728,22 @@ export class Store {
         before TEXT, after TEXT NOT NULL, by TEXT NOT NULL, via TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (scope_kind, scope_id, version)
       );
+      -- What agents did as you (wiki features/autonomy § What agents did as you): every action decide()
+      -- allowed without asking that reaches outside (any row but Read), and every change an agent made to
+      -- the person's settings. Kept 90 days (ACTIONS_KEPT_MS). \`undo\`: how to reverse it (JSON: a settings
+      -- version, or an app's inverse named by its surface); \`fresh\`: recipients new to the person's agents
+      -- (the burst brake counts them). agent_recipients: everyone the person's agents wrote to, last when.
+      CREATE TABLE IF NOT EXISTS agent_actions (
+        id TEXT PRIMARY KEY, person_id TEXT NOT NULL, at INTEGER NOT NULL, task_id TEXT, organization_id TEXT,
+        surface TEXT NOT NULL, action_row TEXT, place TEXT, what TEXT NOT NULL, amount INTEGER, currency TEXT,
+        recipients TEXT, fresh INTEGER NOT NULL DEFAULT 0, via TEXT NOT NULL, by TEXT,
+        undo TEXT, undone_at INTEGER, undone_by TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_actions_person_at ON agent_actions(person_id, at);
+      CREATE TABLE IF NOT EXISTS agent_recipients (
+        person_id TEXT NOT NULL, recipient TEXT NOT NULL, last_at INTEGER NOT NULL,
+        PRIMARY KEY (person_id, recipient)
+      );
       CREATE TABLE IF NOT EXISTS saved_views (
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL,
         query TEXT NOT NULL, icon TEXT, ord INTEGER NOT NULL, createdAt INTEGER NOT NULL
@@ -15005,6 +15021,84 @@ export class Store {
       by: String(row.by), via: String(row.via), at: Number(row.at) }));
   }
 
+  /** Append rows of "What agents did as you" (one transaction), and remember their recipients as known to the person's agents. */
+  async appendAgentActions(rows: AgentActionRow[]): Promise<void> {
+    if (!rows.length) return;
+    const insert = this.db.prepare(`INSERT INTO agent_actions (id, person_id, at, task_id, organization_id, surface, action_row, place, what, amount, currency,
+      recipients, fresh, via, by, undo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`);
+    const known = this.db.prepare(`INSERT INTO agent_recipients (person_id, recipient, last_at) VALUES (?, ?, ?)
+      ON CONFLICT(person_id, recipient) DO UPDATE SET last_at = CASE WHEN excluded.last_at > agent_recipients.last_at THEN excluded.last_at ELSE agent_recipients.last_at END`);
+    await this.db.transaction(async () => {
+      for (const row of rows) {
+        await insert.run(row.id, row.personId, row.at, row.taskId ?? null, row.organizationId ?? null, row.surface, row.row ?? null, row.place ?? null,
+          row.what, row.amount?.minor ?? null, row.amount?.currency ?? null, row.recipients?.length ? JSON.stringify(row.recipients) : null, row.fresh ?? 0,
+          row.via, row.by ?? null, row.undo ? JSON.stringify(row.undo) : null);
+        for (const recipient of row.recipients ?? []) await known.run(row.personId, recipient, row.at);
+      }
+    });
+  }
+
+  /**
+   * A person's agent actions, newest first, filtered and paged: `before` is the last row of the previous page
+   * (at, id), so rows of the same millisecond are neither lost nor repeated. Served by (person_id, at).
+   */
+  async agentActions(personId: string, filter: { taskId?: string; surface?: string; row?: string; since?: number; before?: { at: number; id: string }; limit?: number } = {}): Promise<AgentActionRow[]> {
+    const where = ['person_id = ?'];
+    const args: unknown[] = [personId];
+    if (filter.taskId) { where.push('task_id = ?'); args.push(filter.taskId); }
+    if (filter.surface) { where.push('surface = ?'); args.push(filter.surface); }
+    if (filter.row) { where.push('action_row = ?'); args.push(filter.row); }
+    if (filter.since !== undefined) { where.push('at >= ?'); args.push(filter.since); }
+    if (filter.before) { where.push('(at < ? OR (at = ? AND id < ?))'); args.push(filter.before.at, filter.before.at, filter.before.id); }
+    const limit = Math.max(1, Math.min(filter.limit ?? 50, 500));
+    const rows = await this.db.prepare(`SELECT * FROM agent_actions WHERE ${where.join(' AND ')} ORDER BY at DESC, id DESC LIMIT ?`).all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map(agentActionOf);
+  }
+
+  async agentAction(personId: string, id: string): Promise<AgentActionRow | undefined> {
+    const row = await this.db.prepare('SELECT * FROM agent_actions WHERE person_id = ? AND id = ?').get(personId, id) as Record<string, unknown> | undefined;
+    return row ? agentActionOf(row) : undefined;
+  }
+
+  /** The burst brake's window for one task: when its actions were, and how many new recipients each had. */
+  async agentActionsWindow(personId: string, taskId: string, since: number): Promise<Array<{ id: string; at: number; fresh: number; recipients?: string[] }>> {
+    const rows = await this.db.prepare('SELECT id, at, fresh, recipients FROM agent_actions WHERE person_id = ? AND at >= ? AND task_id = ? AND surface <> ? ORDER BY at')
+      .all(personId, since, taskId, 'settings') as Array<Record<string, unknown>>;
+    return rows.map((row) => ({ id: String(row.id), at: Number(row.at), fresh: Number(row.fresh) || 0, ...(row.recipients ? { recipients: JSON.parse(String(row.recipients)) as string[] } : {}) }));
+  }
+
+  /** Which of `recipients` the person's agents already wrote to. */
+  async knownAgentRecipients(personId: string, recipients: string[]): Promise<string[]> {
+    if (!recipients.length) return [];
+    const rows = await this.db.prepare(`SELECT recipient FROM agent_recipients WHERE person_id = ? AND recipient IN (${recipients.map(() => '?').join(', ')})`)
+      .all(personId, ...recipients) as Array<Record<string, unknown>>;
+    return rows.map((row) => String(row.recipient));
+  }
+
+  /** Name how an action is undone (its surface knows only after it ran). */
+  async setAgentActionUndo(id: string, undo: unknown): Promise<boolean> {
+    const result = await this.db.prepare('UPDATE agent_actions SET undo = ? WHERE id = ? AND undone_at IS NULL').run(JSON.stringify(undo), id);
+    return Number(result.changes) === 1;
+  }
+
+  /** Mark an action undone, once: false when it already was (two clicks, two tabs). */
+  async markAgentActionUndone(personId: string, id: string, by: string, at: number): Promise<boolean> {
+    const result = await this.db.prepare('UPDATE agent_actions SET undone_at = ?, undone_by = ? WHERE person_id = ? AND id = ? AND undone_at IS NULL').run(at, by, personId, id);
+    return Number(result.changes) === 1;
+  }
+
+  /** Give back a claim that did not undo anything (its executor failed). */
+  async clearAgentActionUndone(personId: string, id: string): Promise<void> {
+    await this.db.prepare('UPDATE agent_actions SET undone_at = NULL, undone_by = NULL WHERE person_id = ? AND id = ?').run(personId, id);
+  }
+
+  /** Retention: agent actions and recipients last seen before `before` go. Returns how many actions. */
+  async pruneAgentActions(before: number): Promise<number> {
+    const result = await this.db.prepare('DELETE FROM agent_actions WHERE at < ?').run(before);
+    await this.db.prepare('DELETE FROM agent_recipients WHERE last_at < ?').run(before);
+    return Number(result.changes) || 0;
+  }
+
   async kvHas(k: string): Promise<boolean> { return !!(await this.db.prepare('SELECT 1 FROM kv WHERE k=?').get(k)); }
 
   async kvGet(k: string): Promise<string | undefined> {
@@ -15919,4 +16013,23 @@ function taskFollowFromRow(row: any): EventFollow {
   const filter = JSON.parse(String(row.filter)) as Omit<EventFollow, 'id' | 'taskId' | 'projectId' | 'once' | 'createdAt'>;
   return { id: String(row.id), taskId: String(row.taskId), projectId: String(row.projectId), ...filter,
     ...(Number(row.once) ? { once: true } : {}), createdAt: Number(row.createdAt) };
+}
+
+/** One row of "What agents did as you" (agent_actions). */
+export interface AgentActionRow {
+  id: string; personId: string; at: number; taskId?: string; organizationId?: string;
+  surface: string; row?: string; place?: string; what: string; amount?: { minor: number; currency: string }; recipients?: string[]; fresh?: number;
+  via: string; by?: string; undo?: Record<string, unknown>; undone?: { by: string; at: number };
+}
+
+function agentActionOf(row: Record<string, unknown>): AgentActionRow {
+  const text = (value: unknown) => value === null || value === undefined ? undefined : String(value);
+  const json = (value: unknown) => { try { return value ? JSON.parse(String(value)) : undefined; } catch { return undefined; } };
+  return { id: String(row.id), personId: String(row.person_id), at: Number(row.at),
+    ...(text(row.task_id) ? { taskId: text(row.task_id) } : {}), ...(text(row.organization_id) ? { organizationId: text(row.organization_id) } : {}),
+    surface: String(row.surface), ...(text(row.action_row) ? { row: text(row.action_row) } : {}), ...(text(row.place) ? { place: text(row.place) } : {}),
+    what: String(row.what), ...(row.amount !== null && row.amount !== undefined ? { amount: { minor: Number(row.amount), currency: String(row.currency ?? '') } } : {}),
+    ...(json(row.recipients) ? { recipients: json(row.recipients) } : {}), ...(Number(row.fresh) ? { fresh: Number(row.fresh) } : {}),
+    via: String(row.via), ...(text(row.by) ? { by: text(row.by) } : {}), ...(json(row.undo) ? { undo: json(row.undo) } : {}),
+    ...(row.undone_at !== null && row.undone_at !== undefined ? { undone: { by: String(row.undone_by ?? ''), at: Number(row.undone_at) } } : {}) };
 }

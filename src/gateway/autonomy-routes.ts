@@ -15,7 +15,7 @@ import type http from 'node:http';
 import type { Store } from '../store/db.js';
 import { actorPrincipal, requireInteractiveHuman, type CallerIdentity } from '../platform/identity.js';
 import {
-  applyShortcut, AutonomyValidationError, CELL_LABELS, nextPreset, normalizeException, normalizeSettings, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, PRESETS,
+  applyShortcut, AutonomyValidationError, CELL_LABELS, changeSummary, nextPreset, normalizeException, normalizeSettings, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, PRESETS,
   ROW_LABELS, ROWS, SHORTCUT_KINDS, tableDiff, tableOf, type AutonomySettings, type CardSubject, type ShortcutKind,
 } from '../domain/autonomy.js';
 import { LooseningRefused, type ChangeRecord } from '../platform/autonomy/tables.js';
@@ -40,25 +40,7 @@ export interface AutonomyRouteDeps {
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
 type Body = (req: http.IncomingMessage) => Promise<any>;
 
-/** One line for a change in the history ("Preset: Balanced → Delegated", "Exception: shop.example · Money · Do"). */
-export function changeSummary(before: AutonomySettings | undefined, after: AutonomySettings): string {
-  const parts: string[] = [];
-  // A person's first table: what it changed from its preset as is, else the preset itself.
-  if (!before) {
-    const changed = changeSummary({ ...after, cells: {}, exceptions: [] }, after);
-    return changed === 'No change' ? `Preset: ${PRESET_LABELS[after.preset]}` : changed;
-  }
-  if (before.preset !== after.preset) parts.push(`Preset: ${PRESET_LABELS[before.preset]} → ${PRESET_LABELS[after.preset]}`);
-  const diff = tableDiff(tableOf(before), tableOf(after));
-  if (diff !== 'Nothing changes' && before.preset === after.preset) parts.push(diff);
-  const ids = new Set(before.exceptions.map((e) => e.id));
-  const kept = new Set(after.exceptions.map((e) => e.id));
-  const rows = (e: AutonomySettings['exceptions'][number]) => e.rows === '*' ? 'Everything' : e.rows.map((row) => ROW_LABELS[row]).join(', ');
-  for (const e of after.exceptions) if (!ids.has(e.id)) parts.push(`Exception: ${e.place.key} · ${rows(e)} · ${CELL_LABELS[e.cell]}`);
-  for (const e of before.exceptions) if (!kept.has(e.id)) parts.push(`Exception removed: ${e.place.key} · ${rows(e)}`);
-  if (before.burstBrake !== after.burstBrake) parts.push(`Burst brake ${after.burstBrake ? 'on' : 'off'}`);
-  return parts.join(' · ') || 'No change';
-}
+export { changeSummary };
 
 export class AutonomyRoutes {
   constructor(private deps: AutonomyRouteDeps) {}
