@@ -54,6 +54,7 @@ export const CAUSES = {
   personal: { label: 'Personal or legal', verdict: 'necessary', tip: 'Something that needs a person: identity, accounts, contracts' },
   access: { label: 'First access', verdict: 'necessary', tip: 'Letting an agent use an account, secret or permission for the first time' },
   refused: { label: 'Said no', verdict: 'necessary', tip: 'A request a person refused' },
+  'authorizer-asked': { label: 'The Authorizer asked you', verdict: 'necessary', tip: 'An Authorizer looked at the request and left it to a person' },
   review: { label: 'Accepting finished work', verdict: 'necessary', tip: 'Confirming a proposal before it lands' },
   'real-world': { label: 'A step outside tavya', verdict: 'necessary', tip: 'Something only a person can do, such as a portal or a phone' },
   direction: { label: 'New direction', verdict: 'necessary', tip: 'More work, or information the agent could not have had' },

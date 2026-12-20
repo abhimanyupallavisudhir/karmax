@@ -174,6 +174,31 @@ describe('browsing relays through the gateway', () => {
     await until(() => p.status().relay.state !== 'online');
   }, 30_000);
 
+  it('a turn of a task a system principal started (a trigger, another task’s Responder) browses through its person’s relay too; a token of no task is refused', async () => {
+    // tavya-error 8575fa6d74aa8edf: such a turn's token is kind `system`, not `agent`, and /ws/relay/task closed it 4401.
+    const sitePort = await site();
+    const mine = await task('abhi');
+    const caps = await authorization.capabilities('user:abhi', shop.id, org);
+    const turn = await tokens.mint({ taskId: mine.id, profileId: 'do', role: 'do', principal: 'system:responder', projectId: shop.id,
+      organizationId: org, ceiling: caps, grantorCaps: caps });
+    // Held by the task's agent, whoever granted its authority.
+    expect(turn.record).toMatchObject({ kind: 'agent', actor: { kind: 'task-agent', taskId: mine.id } });
+    const { handle } = relayOf('abhi', await person('abhi'), sitePort);
+    await until(() => handle.status().status === 'online');
+    const { p, proxyPort } = await proxyOf(mine.id, turn.token);
+    await until(() => p.status().relay.state === 'online');
+    expect(await fetchVia(proxyPort, sitePort)).toBe('127.0.0.2');
+    // A system principal's own token is bound to no task: not a task's computer.
+    const unbound = await tokens.mintPrincipal('system:triggers', caps, shop.id, undefined, org);
+    const refused = await proxyOf(mine.id, unbound.token);
+    await until(() => refused.p.status().relay.state === 'unavailable');
+    expect(refused.p.status().relay.message).toMatch(/refused/);
+    // And the agent that asks for the person's computer is told so, not to wait for a relay that is online.
+    const told = refused.p.route(SITE, 'relay').message;
+    expect(told).toMatch(/cannot load through the person’s computer: tavya refused/);
+    expect(told).not.toMatch(/once their relay is online/);
+  }, 30_000);
+
   // The one step per person for their computer (wiki features/person-devices § The ask), as the agent's use_person_computer {ask: "person"} opens it.
   const waitInDo = (t: { id: string; title: string; workflow: string }) => store.saveView(t.id, { taskId: t.id, title: t.title, workflow: t.workflow, stage: 'do',
     status: 'waiting', waitingFor: { kind: 'human', reason: 'request', detail: 'Waiting for Abhimanyu' }, actions: [{ name: 'followUp' }] } as any);
@@ -271,7 +296,7 @@ describe('browsing relays through the gateway', () => {
     expect(await store.kvGet(`todo-ask-notices:${done.id}`)).toBeUndefined();
   });
 
-  it('“Not now” closes the step for every task waiting on it, each woken to carry on without the computer; asking again opens it again', async () => {
+  it('“Not now” closes the step for every task waiting on it, each woken to carry on without the computer; it sticks for a day, then asking opens it again', async () => {
     const own = await task('abhi', 'Book a table');
     const other = await task('abhi', 'Price check');
     for (const t of [own, other]) await waitInDo(t);
@@ -284,8 +309,15 @@ describe('browsing relays through the gateway', () => {
     expect((await call(await person('abhi'), 'POST', '/api/user/devices/computer/dismiss', {})).body).toMatchObject({ ok: true, told: 2 });
     expect(await deviceRows()).toEqual([]);
     await until(() => backs(own.id).length === 1 && backs(other.id).length === 1);
-    expect(backs(own.id)[0]).toMatch(/^Abhimanyu put aside “Turn on browsing through your computer” for now\. Carry on without their computer/);
-    // Asked again later: a new step, shown again (never a silent no-op after Not now).
+    expect(backs(own.id)[0]).toMatch(/^Abhimanyu said not now to “Turn on browsing through your computer”\. Carry on without their computer; tavya will not ask them again about it for a day/);
+    // Asked again within the day: “Not now” sticks — told so, nothing opened or rung (the task still waits).
+    expect((await call(await agent(own.id, 'abhi'), 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Still blocked.' })).body)
+      .toMatchObject({ status: 'pending', message: expect.stringMatching(/^Abhimanyu said not now to “Turn on browsing through your computer” at .*do not ask them/) });
+    expect(await deviceRows()).toEqual([]);
+    // A day later: asking opens a new step again (never a silent no-op).
+    const asideKey = 'person-device:aside:abhi:computer';
+    const aside = JSON.parse((await store.kvGet(asideKey))!) as { at: number; title: string };
+    await store.kvSet(asideKey, JSON.stringify({ ...aside, at: aside.at - 25 * 3600_000 }));
     expect((await call(await agent(own.id, 'abhi'), 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Still blocked.' })).body)
       .toMatchObject({ status: 'pending', message: expect.stringMatching(/^Asked Abhimanyu/) });
     expect(await deviceRows()).toHaveLength(1);

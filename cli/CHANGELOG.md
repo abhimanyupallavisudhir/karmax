@@ -3,6 +3,45 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.6.0
+
+**Tab completes everything.** Commands and their subcommands (`tavya task l<Tab>`
+offers `list` and `logs`), each command's own flags, and their values:
+
+- your account names after `--account`, `use` and `logout`;
+- your projects after `--project`, `clone` and `open` (`acme/site`), and their
+  tasks after `#` (`acme/site#12`);
+- recent tasks wherever a task goes (`task show`, `attach`, `fork`, …): by
+  number in a workspace, with each task's title beside it in zsh and fish;
+- secret names for `secrets rm`, data for `diff`, repositories for `--repository`;
+- the choices of `--format`, `--region`, `--computer`, `--network`, `--type`, …;
+- files and folders where a path goes, and nothing (not file names) after a
+  free-text flag such as `--name` or `--title`.
+
+It answers from this computer alone, in about 50 ms, and never waits on the
+network. Projects, tasks and secret names come from a small cache that ordinary
+commands fill as they run (`tavya projects`, `task list`, `secrets list`, opening
+a task…); when it is missing or old, Tab starts one quick refresh in the
+background for the next Tab. `--account` or `TAVYA_ACCOUNT` on the line decides
+whose projects and tasks are offered.
+
+**Turning it on.** `tavya completion --install` finds your shell and adds one
+line to its rc file (`~/.bashrc`; `~/.bash_profile` on macOS; `~/.zshrc`), or
+writes fish's completions file; run again, it changes nothing. `tavya completion
+--check` says whether it is on and working, and `tavya completion` alone names
+your shell and the line to add. `tavya login` mentions it once.
+
+- zsh: works without `compinit` in your `~/.zshrc` (plain macOS zsh), and as a
+  file `_tavya` in your `$fpath`.
+- bash: works with macOS's bash 3.2. Use `eval "$(tavya completion bash)"`
+  (bash 3.2 silently ignores `source <(…)`). If you added 1.5.0's script with
+  `tavya completion bash >> ~/.bashrc`, `--install` puts the new line after it.
+
+**Flags belong to their commands.** Each command now accepts only its own flags
+(and the global ones): a flag another command takes is an error instead of being
+ignored. `tavya task cat --offset` and `tavya task files|cat|grep --attempt <n>`
+now work (before, `--offset` was refused and `--attempt` took no number).
+
 ## 1.5.0
 
 **Several accounts.** `tavya login` now adds an account instead of replacing

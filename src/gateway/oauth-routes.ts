@@ -370,7 +370,13 @@ export class OAuthRoutes {
       const id = decodeURIComponent(authorization[1]!);
       if (!authorization[2]) {
         const request = await this.deps.oauth.authorizationRequest(id);
-        json(res, request ? 200 : 404, request ? { ...request, levels: await this.levels() } : { error: 'This sign-in request expired. Start again from the app.' });
+        if (!request) { json(res, 404, { error: 'This sign-in request expired. Start again from the app.' }); return true; }
+        // Who allows it (the page says so, and offers another account), as on the device page; one started for
+        // another account says that, never whose (an app adding or signing in again an account, wiki features/apps-multi-account).
+        const { loginHint, ...shown } = request;
+        const person = await this.deps.userName(subject.userId);
+        json(res, 200, { ...shown, approver: { name: person?.name ?? null, email: person?.email ?? null },
+          ...(loginHint && loginHint !== subject.userId ? { forAnotherAccount: true } : {}), levels: await this.levels() });
         return true;
       }
       const issuer = this.issuer(req);

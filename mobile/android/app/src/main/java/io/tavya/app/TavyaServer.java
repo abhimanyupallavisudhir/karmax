@@ -9,6 +9,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -18,8 +20,8 @@ import org.json.JSONObject;
  *
  * The token is a refresh token that rotates on every use: presenting one the
  * server already rotated away revokes the grant and signs the phone out. So
- * there is one TavyaServer per process and every refresh happens under its
- * lock, the new token stored before its access token is used. An access token
+ * there is one TavyaServer per account (slot) per process and every refresh
+ * happens under its lock, the new token stored before its access token is used. An access token
  * (≤ 1 h) is kept in memory only.
  */
 final class TavyaServer {
@@ -44,19 +46,39 @@ final class TavyaServer {
         Refused(int status, String message) { super(message); this.status = status; }
     }
 
-    private static TavyaServer shared;
+    private static final Map<String, TavyaServer> slots = new HashMap<>();
 
-    /** The app's one instance, for the console server it was built against. */
-    static synchronized TavyaServer of(Context context) {
-        if (shared == null) {
+    /** The server as the account in front (the one the console shows, or the next start shows). */
+    static TavyaServer of(Context context) { return forSlot(context, Accounts.front(context)); }
+
+    /**
+     * One instance per account (slot) in this process, so each device token has
+     * its own lock: two accounts refresh side by side, one never twice at once.
+     */
+    static synchronized TavyaServer forSlot(Context context, String slot) {
+        String key = slot == null ? Accounts.DEFAULT : slot;
+        TavyaServer server = slots.get(key);
+        if (server == null) {
             Context app = context.getApplicationContext();
-            shared = new TavyaServer(AppConfig.serverUrl(app), new TokenStore() {
-                @Override public String read() { return DeviceToken.read(app); }
-                @Override public void save(String token) { DeviceToken.save(app, token); }
-                @Override public void clear() { DeviceToken.clear(app); }
+            server = new TavyaServer(AppConfig.serverUrl(app), new TokenStore() {
+                @Override public String read() { return DeviceToken.read(app, key); }
+                @Override public void save(String token) { DeviceToken.save(app, key, token); }
+                // tavya refused it (revoked, signed out elsewhere): this account's sign-in here ended; the others go on.
+                @Override public void clear() {
+                    DeviceToken.clear(app, key);
+                    Accounts.of(app).signedOut(key);
+                    Accounts.changed();
+                }
             });
+            slots.put(key, server);
         }
-        return shared;
+        return server;
+    }
+
+    /** An account was removed: its instance (and in-memory access token) goes. */
+    static synchronized void drop(String slot) {
+        TavyaServer server = slots.remove(slot);
+        if (server != null) server.forget();
     }
 
     private final String origin;

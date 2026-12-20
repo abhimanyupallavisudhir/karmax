@@ -340,6 +340,23 @@ describe.each(storeBackends)('task Authorizer ($name)', ({ open }) => {
     expect(await f.api.setTaskAuthorizer(await f.human('dev'), task.id, null)).toMatchObject({ authorizer: null, effective: ['@creator'] });
   });
 
+  it('a task a trigger started: its own agents are agents too, whoever granted their authority (tavya-error 8575fa6d74aa8edf)', async () => {
+    const f = await fixture();
+    const task = await f.started('dev');
+    const held = await f.authorization.capabilities('user:dev', f.project.id, f.organization.id);
+    // `system:triggers` passes from a trigger's task to every task its agents create.
+    const { token, record } = await f.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: 'system:triggers',
+      projectId: f.project.id, organizationId: f.organization.id, ceiling: held, grantorCaps: held });
+    expect(record).toMatchObject({ kind: 'agent', actor: { kind: 'task-agent', taskId: task.id, role: 'do' } });
+    await expect(f.api.setTaskAuthorizer(token, task.id, ['user:owner'])).rejects.toThrow(/own agents/);
+    // Only tavya's own calls about a task say so.
+    const call = await f.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: 'system:avatar-call', bearer: 'system',
+      projectId: f.project.id, organizationId: f.organization.id, ceiling: [], grantorCaps: [] });
+    expect(call.record).toMatchObject({ kind: 'system', actor: { kind: 'system', principal: 'system:avatar-call' } });
+    await expect(f.tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:dev', bearer: 'system',
+      ceiling: [], grantorCaps: [] })).rejects.toThrow(/system principal/);
+  });
+
   it('a held task’s authorization goes to its Authorizer, and an opted-in person acting for it approves at once', async () => {
     const f = await fixture();
     await setPersonAutoApprove(f.store, 'maint', f.organization.id, true);

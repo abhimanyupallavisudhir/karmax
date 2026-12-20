@@ -431,6 +431,11 @@ export interface NativePushDevice extends PushDeviceBase {
   kind: 'fcm';
   token: string;
   platform: 'android' | 'ios';
+  /** Registered by an app holding several accounts (wiki features/apps-multi-account): the phone's token is
+   * shared with its other accounts, each a row of its own, and this row lasts only while `signIn` does. */
+  alongside?: boolean;
+  /** The sign-in (identity session or app grant) that registered it: once it ends, the row goes. */
+  signIn?: string;
 }
 
 /** A desktop app (wiki features/desktop-apps): reached over the person's own
@@ -447,7 +452,9 @@ export type PushSubscriptionRecord = WebPushDevice | NativePushDevice | DesktopP
 /** What subscribing a device sends: a browser's subscription, a phone's FCM token, or a desktop app's key. */
 export type PushSubscriptionInput =
   | { kind?: 'web'; endpoint: string; keys: { p256dh: string; auth: string }; label?: string }
-  | { kind: 'fcm'; token: string; platform: 'android' | 'ios'; label?: string; replaces?: string }
+  | { kind: 'fcm'; token: string; platform: 'android' | 'ios'; label?: string; replaces?: string;
+    /** The phone's other accounts keep their rows for this token (an app holding several), tied to `signIn`. */
+    alongside?: boolean; signIn?: string }
   | { kind: 'desktop'; key: string; label?: string };
 
 export interface OrganizationIdentityPolicy {
@@ -1383,6 +1390,10 @@ export interface TaskNeeds {
   open: number;
   /** The loudest of them (`urgencyRank`: 0 low … 3 critical). */
   urgency: number;
+  /** How many of them an Authorizer is deciding while people are not told (Authorizer first,
+   * src/domain/authorizer-hold.ts), and when the first of those holds ends: past it, they ask as the rest. */
+  held?: number;
+  heldUntil?: number;
 }
 
 export interface AttentionAsk {

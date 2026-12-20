@@ -82,6 +82,7 @@ vm.runInContext(
     extractFunction('statusTone'),
     extractFunction('statusHtml'),
     extractFunction('needsLabel'),
+    extractFunction('heldOnly'),
     extractFunction('taskLabel'),
     extractFunction('viewStatusHtml'),
     extractFunction('needsYou'),

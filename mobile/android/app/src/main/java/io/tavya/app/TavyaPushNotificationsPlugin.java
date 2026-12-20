@@ -29,9 +29,11 @@ public class TavyaPushNotificationsPlugin extends PushNotificationsPlugin {
 
     // The google-services Gradle plugin generates this resource from
     // google-services.json; Firebase initialises itself from it at start-up.
-    private boolean firebaseConfigured() {
-        return getContext().getResources().getIdentifier("google_app_id", "string", getContext().getPackageName()) != 0;
+    static boolean firebaseConfigured(android.content.Context context) {
+        return context.getResources().getIdentifier("google_app_id", "string", context.getPackageName()) != 0;
     }
+
+    private boolean firebaseConfigured() { return firebaseConfigured(getContext()); }
 
     @Override
     @PluginMethod

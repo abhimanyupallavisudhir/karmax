@@ -3,8 +3,8 @@ const fs = require('node:fs');
 const { chromium } = require('playwright');
 const source = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
 const actions = source.slice(source.indexOf('const CONNECTION_DECIDER_WHY'), source.indexOf('async function wireInstallationComposioCard('))
-  // Who decides an open request, at the foot of its card (CC-2), and its ⓘ.
-  + source.slice(source.indexOf('function waitingOnHtml('), source.indexOf('function authorizerRouteHtml('))
+  // While its Authorizer decides (requestHeld), and who decides an open request, at the foot of its card (CC-2), and its ⓘ.
+  + source.slice(source.indexOf('// ── Authorizer first (wiki features/authorizer-first)'), source.indexOf('function authorizerRouteHtml('))
   + source.slice(source.indexOf('function policyTip('), source.indexOf('\n', source.indexOf('function policyTip(')));
 const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
 (async () => {
