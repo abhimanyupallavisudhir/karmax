@@ -418,6 +418,29 @@ describe.each(storeBackends)('phase 3 review: the brake across processes, cancel
     } finally { await store.close(); }
   });
 
+  it('a task acting again reads its brake record beside the person’s table, never after its chain', async () => {
+    const store = await open();
+    try {
+      const { autonomy } = await wired(store);
+      const actor = actorOf('task_z');
+      expect((await autonomy.decide(actor, send(1))).verdict).toBe('allow');
+      // Every cache past its time, as for a task acting every few seconds; the chain's read held until we let it go.
+      await later(2_100);
+      const reads: string[] = [];
+      const kvGet = store.kvGet.bind(store);
+      store.kvGet = (async (key: string) => { reads.push(key); return kvGet(key); }) as typeof store.kvGet;
+      let letChainGo!: () => void;
+      const held = new Promise<void>((resolve) => { letChainGo = resolve; });
+      const taskField = autonomy.deps.taskField;
+      autonomy.deps.taskField = async (id) => { await held; return taskField(id); };
+      const verdict = autonomy.decide(actor, send(2));
+      await later(50);
+      expect(reads).toContain('autonomy:brake:ada:task_z');
+      letChainGo();
+      expect((await verdict).verdict).toBe('allow');
+    } finally { await store.close(); }
+  });
+
   it('the brake’s window counts its limit after the person filter; prune drops old rows by time and released brake records past their window', async () => {
     const store = await open();
     try {

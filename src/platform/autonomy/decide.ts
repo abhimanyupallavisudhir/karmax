@@ -220,15 +220,18 @@ export interface MoneyLedger {
 }
 const CHAIN_MS = 2_000;
 const CHAIN_DEPTH = 12;
+const ROOTS_KEPT = 10_000;
 const ALL_ASK = Object.fromEntries(ROWS.map((row) => [row, 'ask'])) as Table;
 
 export class Autonomy {
   private chains = new Map<string, { at: number; table?: Table; root: string }>();
+  /** Each task's root, kept past its chain: who created a task, and whose sub-task it is, never change. */
+  private roots = new Map<string, string>();
   private authorizers = new Map<string, { at: number; id?: string }>();
   constructor(readonly deps: AutonomyDeps) {}
 
   /** Drop a task's cached chain (its field changed). */
-  forgetTask(taskId?: string) { if (taskId) this.chains.delete(taskId); else this.chains.clear(); }
+  forgetTask(taskId?: string) { if (taskId) this.chains.delete(taskId); else { this.chains.clear(); this.roots.clear(); } }
   forgetAuthorizer(userId?: string) { if (userId) for (const key of this.authorizers.keys()) { if (key.startsWith(`${userId}:`)) this.authorizers.delete(key); } else this.authorizers.clear(); }
 
   /** The task's field and every creating task's, row-wise strictest (undefined: none sets one). */
@@ -265,6 +268,8 @@ export class Autonomy {
     const present = tables.filter((t): t is Table => !!t);
     const chain = { at: Date.now(), table: present.length ? strictestTable(...present) : undefined, root };
     this.chains.set(taskId, chain);
+    if (this.roots.size >= ROOTS_KEPT) this.roots.clear();
+    this.roots.set(taskId, root);
     return chain;
   }
 
@@ -326,8 +331,11 @@ export class Autonomy {
       this.deps.tables.get({ kind: 'user', id: owner }),
       chained,
       this.authorizerOf(owner, actor.organizationId),
-      // The brake's count of the task's tree, read beside them as soon as its root is known (when the action may be counted).
-      acting && outwardAllow(action) ? chained.then((chain) => this.deps.brake?.prime(owner, chain.root)) : undefined,
+      // The brake's count of the task's tree (when the action may be counted), read beside them: at once when its root is
+      // known from before (a root never changes), else as soon as the chain names it.
+      acting && outwardAllow(action) && this.deps.brake
+        ? (this.roots.has(actor.taskId) ? this.deps.brake.prime(owner, this.roots.get(actor.taskId)!) : chained.then((chain) => this.deps.brake?.prime(owner, chain.root)))
+        : undefined,
     ]);
     const left = action.row === 'money' && this.deps.budget ? await this.deps.budget(actor.taskId, actor.participant).catch(() => undefined) : undefined;
     const used = left && this.deps.ledger ? await this.deps.ledger.used(actor.taskId, left.currency) : 0;

@@ -61,13 +61,14 @@ try {
     exceptions: Array.from({ length: 200 }, (_, i) => ({ id: `e${i}`, rows: ['act' as const], place: { kind: 'site' as const, key: `site${i}.example` },
       cell: i % 3 ? 'do' as const : 'block' as const, kinds: ['send' as const], at: 0, by: 'user:ada', via: 'profile' as const })),
   }), { by: 'user:ada', via: 'profile', mayLoosen: true });
-  const parent = await store.createTask({ projectId: project.id, title: 'Parent', workflow: 'just-do', workflowVersion: '1',
-    createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', autonomy: 'balanced' } });
   const warmup = 2_000, coldCalls = Math.min(calls, 5_000), quietCalls = Math.min(calls, 5_000) + Math.min(calls, 2_000);
-  // At most BURST.actions calls per task over the whole run (one of them the first touch below): the brake counts, never trips.
+  // At most BURST.actions calls per task tree over the whole run (one of them the first touch below): the brake counts
+  // per root of the task chain, so each child has a parent of its own, and the brake counts, never trips.
   const taskCount = Math.ceil((warmup + calls + coldCalls + quietCalls) / (BURST.actions - 1)) + 1;
   const actors: Actor[] = [];
   for (let i = 0; i < taskCount; i++) {
+    const parent = await store.createTask({ projectId: project.id, title: `Parent ${i}`, workflow: 'just-do', workflowVersion: '1',
+      createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', autonomy: 'balanced' } });
     const task = await store.createTask({ projectId: project.id, title: `Child ${i}`, workflow: 'just-do', workflowVersion: '1',
       createdBy: { kind: 'user', userId: 'ada' }, parentTaskId: parent.id, params: { prompt: '', autonomy: 'same' } } as never);
     actors.push({ taskId: task.id, personUserId: 'ada', organizationId: org, projectId: project.id, principal: `task:${task.id}` });
@@ -83,8 +84,8 @@ try {
       const actor = how === 'decide' ? actors[next++ % actors.length]! : actors[0]!;
       if (quiet) {
         await autonomy.deps.actions!.flush();
-        // Its caches (2 s) warm again after the wait, as for a task acting now.
-        if (!cold) await autonomy.evaluate(actor, action);
+        // Its caches (the table's 1 s, the brake record's as long, the chain's 2 s) warm again after the wait, as for a task acting now.
+        if (!cold) { await autonomy.evaluate(actor, action); await autonomy.deps.brake!.prime('ada', (await autonomy.chainOf(actor.taskId)).root); }
       }
       // Cold: as after a restart, the brake's counts too (each task's window is read from agent_actions again).
       if (cold) { tables.forget(); autonomy.forgetTask(); autonomy.forgetAuthorizer(); autonomy.deps.brake!.forget(); }

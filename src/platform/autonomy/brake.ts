@@ -26,6 +26,7 @@
 import type { Store } from '../../store/db.js';
 import type { Actor } from './decide.js';
 import { normalizeRecipients, type AgentActions } from './actions.js';
+import { CACHE_MS } from './tables.js';
 
 /** The thresholds: more than this many outward actions, or new recipients, in the window. */
 export const BURST = Object.freeze({ actions: 20, recipients: 10, windowMs: 10 * 60_000 });
@@ -46,10 +47,15 @@ export type BrakeCard = (input: { actor: Actor; owner: string; root: string; tex
 /** The person let a paused tree go on (its card, Profile, or the brake switched off): its open card is answered, its task told. */
 export type BrakeReleased = (record: BrakeRecord) => Promise<void>;
 
-/** How long a process trusts what it read of a brake record before reading it again (another process may trip or release it). */
-export const BRAKE_REREAD_MS = 1_000;
+/**
+ * How long a process trusts what it read of a brake record before reading it again (another process may trip or
+ * release it): as long as it trusts the person's table, so both expire together and are read again in one round trip.
+ */
+export const BRAKE_REREAD_MS = CACHE_MS;
 
-interface TaskCount { owner: string; taskId: string; times: number[]; fresh: Array<{ at: number; n: number }>; since: number; brake?: BrakeRecord; used: number; read: number }
+interface TaskCount { owner: string; taskId: string; times: number[]; fresh: Array<{ at: number; n: number }>; since: number; brake?: BrakeRecord; used: number; read: number;
+  /** Its re-read in flight (prime's, beside the person's table; the check joins it). */
+  reading?: Promise<void> }
 
 export type BrakeCheck =
   | { pause: { card?: { id: string; text: string }; held?: true; summary: string } }
@@ -99,8 +105,14 @@ export class BurstBrake {
   }
 
   /** What another process did to this tree's brake (tripped, kept paused, released), at most BRAKE_REREAD_MS late. */
-  private async fresh(count: TaskCount): Promise<void> {
-    if (this.now() - count.read < BRAKE_REREAD_MS) return;
+  private fresh(count: TaskCount): Promise<void> {
+    if (count.reading) return count.reading;
+    if (this.now() - count.read < BRAKE_REREAD_MS) return Promise.resolve();
+    count.reading = this.reread(count).finally(() => { count.reading = undefined; });
+    return count.reading;
+  }
+
+  private async reread(count: TaskCount): Promise<void> {
     const { record } = await this.read(count.owner, count.taskId);
     count.read = this.now();
     if (record && record.state !== 'clear') { count.brake = record; return; }
@@ -113,8 +125,14 @@ export class BurstBrake {
     }
   }
 
-  /** Load a tree's count ahead of its check (decide() reads it beside the person's table); failures wait for the check. */
-  prime(owner: string, root: string): Promise<void> { return this.load(owner, root).then(() => undefined, () => undefined); }
+  /**
+   * Load a tree's count, or read its record again once BRAKE_REREAD_MS old, ahead of its check: decide() calls it
+   * beside the person's table, cached as long (tables.ts CACHE_MS), so the re-read shares that read's round trip.
+   * Failures wait for the check.
+   */
+  prime(owner: string, root: string): Promise<void> {
+    return this.load(owner, root).then((count) => this.fresh(count)).then(() => undefined, () => undefined);
+  }
 
   /** One check at a time per tree (in this process). */
   private serial<T>(key: string, run: () => Promise<T>): Promise<T> {
