@@ -6,6 +6,7 @@ import { countStoreFailure, storeMetricsSnapshot } from '../src/store/transactio
 it('bounds labels, omits sensitive URL values, and counts completion/abort only once', () => {
   const metrics = new GatewayMetrics();
   try {
+    const before = metrics.prometheus().length;
     for (let i = 0; i < 500; i++) {
       const end = metrics.begin(`/api/tasks/private-${i}?token=secret-${i}`);
       end(i % 2 ? 200 : 499); end(500);
@@ -15,8 +16,10 @@ it('bounds labels, omits sensitive URL values, and counts completion/abort only 
     expect(output).toContain('karmax_http_request_duration_seconds_count{route="task"} 500');
     expect(output).toContain('karmax_http_errors_total{route="task"} 250');
     expect(output).not.toMatch(/private-|secret-|NaN|Infinity/);
-    // HTTP routes plus the fixed block of Store timings for two processes.
-    expect(output.length).toBeLessThan(10_000);
+    // 500 distinct paths add one route's series (about 1.3 KB), not 500. Measured
+    // against this process's own output before them: the Store and derivation
+    // blocks hold whatever earlier test files in the same process recorded.
+    expect(output.length - before).toBeLessThan(2_500);
   } finally { metrics.close(); }
 });
 

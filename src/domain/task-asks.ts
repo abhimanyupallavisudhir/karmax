@@ -231,7 +231,7 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     requestsOpen?: boolean; closed?: AskClosures;
     /** Asks from then on stay open until answered (default ASKS_STAY_OPEN_FROM); earlier ones follow the earlier rule. */
     openFrom?: number;
-    /** The tasks whose messages answer this one's questions: the tasks it reports to (its parent, the task that created it). */
+    /** The tasks whose messages answer this one's questions: the tasks it reports to (its parent, the tasks above it by who created it). */
     answeringTasks?: readonly string[];
   } = {}): TodoAsk[] {
   const settled = SETTLED.has(view.status);

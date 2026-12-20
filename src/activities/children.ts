@@ -1,8 +1,16 @@
 import type { Store } from '../store/db.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { taskSenderLabel } from '../platform/task-ref.js';
+import { creatorChain, creatingTaskId } from '../domain/creator-chain.js';
 
 const SETTLED = ['done', 'cancelled', 'failed'];
+
+/** Whether a task's agent still works, so a message reaches it: in Do, not
+ * ended. Stopped on a failed turn still counts: it reads the question once retried. */
+function agentWorks(task: { lastView?: { stage?: string; status?: string; state?: { lifecycleReplacement?: unknown } } } | undefined): boolean {
+  const view = task?.lastView;
+  return !!view && view.stage === 'do' && !SETTLED.includes(view.status ?? '') && !view.state?.lifecycleReplacement;
+}
 
 /** One of a task's own pull requests (v1.30), as its record says it is: what a
  * replacement run rebuilds when its checkpoint lost it (pramana#102). */
@@ -73,22 +81,33 @@ export function makeChildActivities(store: Store) {
      * agent created it (`createdBy` task-agent), and whether that task still
      * works, so a message reaches its agent (as `liveReviewer`). Undefined when
      * a person created it, or its creating task is gone. Its questions go
-     * there before any person (wiki features/collaboration-model § Questions). */
-    async creatorAgent(taskId: string) {
+     * there before any person (wiki features/collaboration-model § Questions).
+     *
+     * With `chain` (ASK_CREATOR_CHAIN): the nearest task up the creator chain
+     * (src/domain/creator-chain.ts) whose agent still works, with `via` naming
+     * the ended tasks between, as that agent reads them; when none works, the
+     * creating task with `live: false`. With `asked` too: that task while it
+     * still works, else the nearest above it that does — never one below it,
+     * so a question moves only upward, at most once per task in the chain. */
+    async creatorAgent(taskId: string, opts: { chain?: boolean; asked?: string } = {}) {
       const task = await store.getTask(taskId);
-      const creator = task?.createdBy;
-      if (creator?.kind !== 'task-agent' || creator.taskId === taskId) return undefined;
-      const source = await store.getTask(creator.taskId);
-      if (!source) return undefined;
-      const view = source.lastView;
-      // Stopped on a failed turn still counts: it reads the question once retried.
-      const live = !!view && view.stage === 'do' && !['done', 'cancelled', 'failed'].includes(view.status ?? '')
-        && !view.state?.lifecycleReplacement;
+      if (!task) return undefined;
+      const chain = opts.chain ? await creatorChain(task, (id) => store.getTask(id)) : [];
+      if (!opts.chain) {
+        const id = creatingTaskId(task);
+        const source = id ? await store.getTask(id) : undefined;
+        if (source) chain.push(source);
+      }
+      if (!chain.length) return undefined;
+      const from = opts.asked ? Math.max(0, chain.findIndex((above) => above.id === opts.asked)) : 0;
+      const at = opts.chain ? chain.findIndex((above, index) => index >= from && agentWorks(above)) : 0;
+      const source = chain[at < 0 ? 0 : at]!;
       // Its main agent is asked: the one that works on and answers for that task
       // (a token names its agent's role, not which called-in agent it was).
-      return { taskId: source.id, role: 'do', live,
-        creator: await taskSenderLabel(store, source, task?.projectId),
-        task: task ? await taskSenderLabel(store, task, source.projectId) : `Task ${taskId}` };
+      return { taskId: source.id, role: 'do', live: at >= 0 && agentWorks(source),
+        creator: await taskSenderLabel(store, source, task.projectId),
+        task: await taskSenderLabel(store, task, source.projectId),
+        ...(at > 0 ? { via: await Promise.all(chain.slice(0, at).map((between) => taskSenderLabel(store, between, source.projectId))) } : {}) };
     },
     /** Which of these children's durable views have settled, and at what stage. */
     async settledChildTasks(parentTaskId: string, childTaskIds: string[]) {
