@@ -13,6 +13,7 @@ import { isWebTarget, releaseReviewArtifacts, snapshotReviewArtifact, withReview
 import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
+import { keptCard } from './autonomy/cards.js';
 import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
 import { RELAY_TURN_ON_HOW, relayOnlineTitle } from '../domain/browsing-relay.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
@@ -8926,7 +8927,9 @@ Read the task (get_task, get_conversation) before you decide. Resolve the reques
     const owner = item.ownerUserId!;
     const ownerName = (await this.deps.store.userDisplayName(owner)) ?? 'its owner';
     const refuse = (why: string) => { if (named) throw new ValidationError(why); };
-    const avatar = normalizeSharing(item.sharing).decides === 'avatar' ? await personalAvatar(this.deps.store, owner, organizationId) : undefined;
+    // decide() routed it (the owner's table at the item); a request from before it did: the item's old setting.
+    const toAvatar = request.decider ? request.decider === 'avatar' : normalizeSharing(item.sharing).decides === 'avatar';
+    const avatar = toAvatar ? await personalAvatar(this.deps.store, owner, organizationId) : undefined;
     if (!avatar || (named && !named.includes(avatar.id)))
       return refuse(`"${item.label}" is ${possessive(ownerName)}: only ${ownerName}${avatar ? ` or their Authorizer ${JSON.stringify(avatar.name)}` : ''} decides it.`);
     const requester = await this.deps.store.taskPersonUserId(task.id);
@@ -9093,7 +9096,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
         ...(card.note ? { cardNote: card.note } : {}), ...(opts.cardAsk ? { cardAsk: opts.cardAsk } : {}) } };
     const seq = await store.appendEvent(event);
     this.deps.bus?.emit({ ...event, seq });
-    if (normalizeSharing(card.sharing).decides !== 'avatar') return { audience };
+    // Their Authorizer only where decide() routed it (someone else's task: Lending at the card); never their own task's Money.
+    const kept = await keptCard(store, 'spend', request.id);
+    if (!(kept ? kept.decider === 'authorizer' : normalizeSharing(card.sharing).decides === 'avatar')) return { audience };
     const avatar = await personalAvatar(store, owner, request.organizationId);
     if (!avatar) return { audience };
     const ownerName = (await store.userDisplayName(owner)) ?? 'its owner';

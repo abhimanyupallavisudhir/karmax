@@ -120,7 +120,9 @@ export function judge(input: JudgeInput): Verdict {
     if (!input.sharing.visible) return { verdict: 'block', row, reason: 'not shared with this task', changedBy: `user:${owner}` };
     // Their own settings limit what their task does, cell by cell as they would judge it at home (their exceptions and blocks
     // too); Lending is the owner's alone (theirs is about lending their own things).
-    const theirs = input.sharing.settings && row !== 'lending' ? cellAt(input.sharing.settings, row, action.place, action.kind) : undefined;
+    // (Their blocks hold on every row, as a block does.)
+    const at = input.sharing.settings ? cellAt(input.sharing.settings, row, action.place, action.kind) : undefined;
+    const theirs = at === 'block' || row !== 'lending' ? at : undefined;
     if (theirs === 'block') return { verdict: 'block', row, reason: `blocked ${placeName(action.place) ?? ''} by ${input.sharing.otherPerson}`.trim(), changedBy: `user:${input.sharing.otherPerson}` };
     if (theirs) cell = stricterCell(cell, theirs);
     if (input.sharing.always && row === 'lending') return { verdict: 'allow', row, via: 'sharing' };
@@ -279,7 +281,8 @@ export class Autonomy {
     const verdict = judge(input);
     // Money's Do on the step that commits it: reserved against the budget at once, so the next payment sees it spent
     // (a card's fields, before its Pay, reserve nothing; an approved intent is a payment record already).
-    if (verdict.verdict === 'allow' && action.row === 'money' && verdict.via !== 'intent' && action.amount && left && this.deps.ledger
+    // (A payment request is its own reservation: the spend surface's budget counts it, so the ledger never does.)
+    if (verdict.verdict === 'allow' && action.row === 'money' && verdict.via !== 'intent' && action.amount && left && this.deps.ledger && action.surface !== 'spend'
       && action.intent?.commits !== false && !(await this.deps.ledger.reserve(actor.taskId, left.currency, action.amount.minor, left.remaining)))
       return judge({ ...input, budget: { ...left, remaining: 0 } });
     return verdict;

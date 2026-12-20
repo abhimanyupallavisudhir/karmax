@@ -10,9 +10,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CredentialBroker } from './broker.js';
 import { organizationScope, userScope, type VaultScope } from './vault-keys.js';
-import { DEFAULT_SHARING, inResolutionOrder, normalizeSharing, resolutionTier, sharingAllows, sharingAlwaysFor, sharingShows,
+import { DEFAULT_SHARING, inResolutionOrder, normalizeSharing, resolutionTier, sharingAlwaysFor, sharingShows,
   type PersonalSharing, type ResolutionTier } from '../domain/personal-items.js';
 import { personalAvatar } from '../platform/personal-owner.js';
+import type { Store } from '../store/db.js';
+import type { Action, Verdict } from '../platform/autonomy/decide.js';
+import { askCardOf, routeOf, type AskVerdict } from '../platform/autonomy/cards.js';
+import { itemPlace, legacySharing, sharingInput, withLegacySharing, withPlaceCell } from '../platform/autonomy/items.js';
+import { cellAt } from '../domain/autonomy.js';
 import { deleteItemConnectorWrites } from './connector-writes.js';
 import { Capability, allows } from '../platform/capabilities.js';
 import { approvalHolds } from '../platform/approvals.js';
@@ -204,6 +209,10 @@ export interface CredentialAccessRequest {
   ownerUserId?: string;
   /** How the task's Authorizer field routed it (wiki features/task-authorizer). */
   authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute;
+  /** A person's item: who decide() routed it to — the owner, or the Authorizer they chose (wiki features/autonomy). */
+  decider?: 'owner' | 'avatar';
+  /** A person's item: the one ask card's model (what, where, why, “Always ▾”). */
+  autonomy?: import('../platform/mcp-elicitations.js').AutonomyCard;
   /** The task's agent that asked (`do`, `responder`, `agent-3`…), when one did:
    *  a "once" that covers a turn covers that agent's next turn. Absent: any. */
   participant?: string;
@@ -586,6 +595,8 @@ export class VaultItems {
    *  project the organization's and that project's own; with a task's `reach`,
    *  also the personal items that task reaches. A person's own vault: theirs. */
   async list(): Promise<VaultItem[]> {
+    // A person's own vault: each item's old fields as their table says them now.
+    if (this.person) return this.asTableSays(this.person, await this.index());
     const items = (await this.index()).filter((item) => this.visibleIn(item, this.projectId));
     return this.reach ? [...items, ...(await this.personalReach(this.reach.taskId))] : items;
   }
@@ -829,7 +840,9 @@ export class VaultItems {
     /** Internal connector snapshot: remove fields absent from the source. */
     replaceSecrets?: boolean;
     provenance?: { source: string; taskId?: string; externalId?: string; passNotesVersion?: number; connectorFormatVersion?: number; syncedAt?: number; sourceRevision?: string };
-  }): Promise<VaultItem> {
+  }, /** A person's item: who changes its old fields (`sharing.ownTasks` / `decides`, `policy.use` / `reveal`), which are their
+      * Autonomy table's exceptions at it now — loosening needs `mayLoosen`. Default: its owner themself (a person's own vault is theirs; the gateway passes an agent's). */
+  who: { by?: string; mayLoosen?: boolean } = { mayLoosen: true }): Promise<VaultItem> {
     // A person's item reached through an organization (a task rotating a secret
     // it uses): only its secrets change, in its owner's own vault.
     if (!this.person && args.id && !(await this.index()).some((item) => item.id === args.id)) {
@@ -842,7 +855,9 @@ export class VaultItems {
     const described = args.reference && !args.id ? await this.describeReference(args.reference, args.type, args.ownerProjectId) : undefined;
     // Chosen once: a re-run transaction must write the same handles, not orphan the first attempt's.
     const freshId = newId('vi');
-    return this.store.transaction(async () => {
+    // A person's item: its old fields are their table's (refused before anything is written when they would loosen it).
+    if (this.person) (await this.tableFields(args.id ?? freshId, args.label ?? (args.id ? (await this.get(args.id))?.label : undefined), args, who));
+    const saved = await this.store.transaction(async () => {
     if (args.type !== undefined && !Object.hasOwn(ITEM_FIELDS, args.type))
       throw new ValidationError(`unknown vault item type "${args.type}" (one of ${Object.keys(ITEM_FIELDS).join(', ')})`);
     await this.lockVault();
@@ -907,7 +922,8 @@ export class VaultItems {
     const username = args.username !== undefined ? args.username.trim() : prior?.username ?? described?.username;
     const tags = args.tags !== undefined ? list(args.tags) : prior?.tags;
     const ownerProjectId = args.ownerProjectId === null ? undefined : args.ownerProjectId?.trim() || prior?.ownerProjectId;
-    const sharing = this.person ? normalizeSharing(args.sharing, prior?.sharing ?? DEFAULT_SHARING) : undefined;
+    // A person's item keeps only who sees it and who always may (the rest is their table's, `tableFields`).
+    const sharing = this.person ? { ...normalizeSharing(args.sharing, prior?.sharing ?? DEFAULT_SHARING), ownTasks: 'allow' as const, decides: 'me' as const } : undefined;
     const item: VaultItem = {
       id,
       type,
@@ -922,10 +938,13 @@ export class VaultItems {
       ...(reference ? { reference } : {}),
       ...(handover ? { handover } : {}),
       fields: [...fields],
-      policy: {
-        use: args.policy?.use ?? prior?.policy.use ?? 'auto',
-        reveal: args.policy?.reveal ?? prior?.policy.reveal ?? 'ask',
-      },
+      policy: this.person
+        // A person's: `never` is the item's (an invariant); use and an allowed reveal are their table's.
+        ? { use: 'auto', reveal: (args.policy?.reveal ?? prior?.policy.reveal) === 'never' ? 'never' : 'ask' }
+        : {
+          use: args.policy?.use ?? prior?.policy.use ?? 'auto',
+          reveal: args.policy?.reveal ?? prior?.policy.reveal ?? 'ask',
+        },
       // Preserve origin identity; only import format and mirror clock change on sync.
       provenance: prior
         ? { ...prior.provenance, ...(args.provenance?.syncedAt !== undefined ? { sourceRevision: args.provenance.sourceRevision } : {}), ...(args.provenance?.connectorFormatVersion ? {connectorFormatVersion:args.provenance.connectorFormatVersion} : {}), ...(args.provenance?.passNotesVersion ? { passNotesVersion: args.provenance.passNotesVersion } : {}), ...(args.provenance?.syncedAt ? { syncedAt: args.provenance.syncedAt } : {}) }
@@ -944,6 +963,7 @@ export class VaultItems {
     return item;
 
     });
+    return this.person ? (await this.asTableSays(this.person, [saved]))[0]! : saved;
   }
 
   /** Bind an item to a connector's external id (write-back round-trips, §9).
@@ -978,6 +998,42 @@ export class VaultItems {
 
   /** Replace a person's item's sharing (their own vault, or a decision on it
    * from an organization's: "always for this person"). */
+  /** A person's items with their old fields as the owner's table says them (what an old client reads; the server's verdict wins). */
+  private async asTableSays(owner: string, items: VaultItem[]): Promise<VaultItem[]> {
+    const { autonomyFor } = await import('../platform/autonomy/index.js');
+    const settings = await autonomyFor(this.store as unknown as Store).deps.tables.get({ kind: 'user', id: owner });
+    return items.map((item) => {
+      const place = itemPlace(item.id);
+      const sharing = legacySharing(settings, place, 'read', normalizeSharing(item.sharing));
+      const reveal = item.policy.reveal === 'never' ? 'never' : cellAt(settings, 'security', place) === 'do' ? 'auto' : 'ask';
+      return { ...item, sharing, policy: { use: sharing.ownTasks === 'allow' ? 'auto' : 'ask', reveal } };
+    });
+  }
+
+  /** An old client's `sharing.ownTasks` / `decides` and `policy.use` / `reveal` for a person's item, as changes to their table at it. */
+  private async tableFields(id: string, label: string | undefined, args: { sharing?: unknown; policy?: Partial<VaultItemPolicy> }, who: { by?: string; mayLoosen?: boolean }): Promise<void> {
+    const raw = (args.sharing && typeof args.sharing === 'object' ? args.sharing : {}) as Partial<PersonalSharing>;
+    const ownTasks = raw.ownTasks ?? (args.policy?.use === 'ask' ? 'ask' : args.policy?.use === 'auto' ? 'allow' : undefined);
+    const decides = raw.decides;
+    const reveal = args.policy?.reveal === 'auto' || args.policy?.reveal === 'ask' ? args.policy.reveal : undefined;
+    if (!ownTasks && !decides && !reveal) return;
+    if ((ownTasks && ownTasks !== 'allow' && ownTasks !== 'ask') || (decides && decides !== 'me' && decides !== 'avatar'))
+      throw new ValidationError('sharing.ownTasks must be allow | ask and sharing.decides me | avatar');
+    const { autonomyFor } = await import('../platform/autonomy/index.js');
+    const place = itemPlace(id);
+    const by = who.by ?? `user:${this.person}`;
+    const stamp = { by, at: Date.now(), via: 'api' as const, ...(label ? { label } : {}) };
+    (await autonomyFor(this.store as unknown as Store).deps.tables.change({ kind: 'user', id: this.person! }, (settings) => {
+      let next = withLegacySharing(settings, place, 'read', { ...(ownTasks ? { ownTasks } : {}), ...(decides ? { decides } : {}) }, stamp);
+      if (reveal) {
+        const now = cellAt(next, 'security', place) === 'do' ? 'auto' : 'ask';
+        const asked = legacySharing(next, place, 'read', DEFAULT_SHARING).decides === 'avatar' ? 'authorizer' : 'ask';
+        if (now !== reveal) next = withPlaceCell(next, place, 'security', reveal === 'auto' ? 'do' : asked, stamp);
+      }
+      return next;
+    }, { by, via: 'api', mayLoosen: !!who.mayLoosen }));
+  }
+
   async setSharing(id: string, sharing: PersonalSharing): Promise<VaultItem> {
     const owner = this.person ?? (await this.store.kvGet(kvPersonalOwner(id)));
     if (!owner) throw new NotFoundError(`no personal vault item ${id}`);
@@ -1238,38 +1294,61 @@ export class VaultItems {
       .map((item) => `use-credential:item:${item.id}`);
   }
 
-  /** A person's item as `taskId` meets it: the owner's own tasks use it as
-   * `sharing.ownTasks` says and reveal it as its policy does; everyone else's
-   * ask, unless "always for this person". A task's own overrides only tighten. */
+  /** A person's item as `taskId` meets it, by decide() (no side effects): `auto` where it would go without asking. */
   private async personalPolicy(taskId: string | undefined, item: VaultItem): Promise<VaultItemPolicy> {
-    const sharing = normalizeSharing(item.sharing);
-    const person = await this.taskPerson(taskId);
-    const own = !!person && person === item.ownerUserId;
+    const at = async (mode: AccessMode) => (await this.judgePersonal(taskId, item, mode)).verdict.verdict === 'allow' ? 'auto' as const : 'ask' as const;
     const override = taskId ? (await this.taskPolicies(taskId))[item.id] : undefined;
-    const use: VaultItemPolicy['use'] = sharingAllows(sharing, item.ownerUserId!, person, 'use') && override?.use !== 'ask' ? 'auto' : 'ask';
-    const stored = item.policy.reveal;
-    const tightened = override?.reveal && REVEAL_RANK[override.reveal] > REVEAL_RANK[stored] ? override.reveal : stored;
-    const reveal: VaultItemPolicy['reveal'] = tightened === 'never' ? 'never'
-      : (own && tightened === 'auto') || sharingAllows(sharing, item.ownerUserId!, person, 'reveal') ? 'auto' : 'ask';
-    return { use, reveal };
+    const never = item.policy.reveal === 'never' || override?.reveal === 'never';
+    return { use: override?.use === 'ask' ? 'ask' : await at('use'), reveal: never ? 'never' : override?.reveal === 'ask' ? 'ask' : await at('reveal') };
+  }
+
+  /**
+   * decide() for one access to a person's item (wiki features/autonomy § Personal items): the owner's own task uses it
+   * at Read and reveals it at Security; anyone else's task at Lending, through its Sharing, within their own limits.
+   */
+  private async judgePersonal(taskId: string | undefined, item: VaultItem, mode: AccessMode): Promise<{ verdict: Verdict; action: Action }> {
+    const { autonomyFor } = await import('../platform/autonomy/index.js');
+    const autonomy = autonomyFor(this.store as unknown as Store);
+    const owner = item.ownerUserId!;
+    const person = await this.taskPerson(taskId);
+    const own = person === owner;
+    const action: Action = { surface: 'vault', row: !own ? 'lending' : mode === 'reveal' ? 'security' : 'read', kind: mode,
+      place: itemPlace(item.id), resource: { id: item.id, label: item.label }, owner: { kind: 'user', userId: owner },
+      what: `${mode === 'reveal' ? 'See' : 'Use'} “${item.label}”`, outward: mode === 'reveal' };
+    const actor = { taskId: taskId!, ...(person ? { personUserId: person } : {}), organizationId: this.organizationId, projectId: this.projectId ?? '', principal: `task:${taskId}`,
+      ...(this.participant ? { participant: this.participant } : {}) };
+    const sharing = await sharingInput(autonomy.deps.tables, owner, person, normalizeSharing(item.sharing), mode);
+    return { verdict: await autonomy.decide(actor, action, sharing), action };
+  }
+
+  /** May the owner's Authorizer decide `taskId`'s ask for their item now? Where decide() routes it to them (or would let it go anyway). */
+  async authorizerDecides(taskId: string, item: VaultItem, mode: AccessMode): Promise<boolean> {
+    const { verdict } = await this.judgePersonal(taskId, item, mode);
+    return verdict.verdict === 'allow' || (verdict.verdict === 'ask' && verdict.decider.kind === 'authorizer');
   }
 
   /** Decide one access to a person's item (wiki features/personal-items):
    * only tasks of organizations its owner is a member of, acting for the owner
-   * or (when shown) anyone; organization grants never cover it — only the
-   * owner's sharing, and their (or their Authorizer's) answers. */
+   * or (when shown) anyone; organization grants never cover it — only decide()
+   * on the owner's table and Sharing, and their (or their Authorizer's) answers.
+   * `never` and a task's own stricter overrides still hold. */
   private async personalAccess(taskId: string | undefined, item: VaultItem, mode: AccessMode,
-    opts: { consume?: boolean; ambient?: boolean; turn?: string }): Promise<{ status: AccessStatus; reason?: string }> {
+    opts: { consume?: boolean; ambient?: boolean; turn?: string }): Promise<{ status: AccessStatus; reason?: string; ask?: { verdict: AskVerdict; action: Action } }> {
     const owner = await this.personName(`user:${item.ownerUserId}`);
     if (!taskId || this.person) return { status: 'denied', reason: `"${item.label}" is ${owner}'s: only tasks use it` };
     if (!(await this.reaches(item, taskId))) return { status: 'denied', reason: `"${item.label}" is ${owner}'s personal item; this task cannot use it` };
-    const policy = await this.personalPolicy(taskId, item);
-    if (mode === 'reveal' && policy.reveal === 'never') return { status: 'denied', reason: `"${item.label}" is never revealed in plaintext (${owner}'s policy)` };
+    const override = (await this.taskPolicies(taskId))[item.id];
+    if (mode === 'reveal' && (item.policy.reveal === 'never' || override?.reveal === 'never'))
+      return { status: 'denied', reason: `"${item.label}" is never revealed in plaintext (${owner}'s policy)` };
     if (!opts.ambient && (await this.takePass(taskId, item.id, mode, opts.consume ?? false))) return { status: 'granted' };
     if (!opts.ambient && (await this.turnPassUse(taskId, item.id, mode, opts))) return { status: 'granted' };
-    if ((mode === 'reveal' ? policy.reveal : policy.use) === 'auto') return { status: 'granted' };
+    const { verdict, action } = await this.judgePersonal(taskId, item, mode);
+    if (verdict.verdict === 'block') return { status: 'denied', reason: `"${item.label}" is ${owner}'s: ${verdict.reason}` };
+    const taskAsks = (mode === 'reveal' ? override?.reveal : override?.use) === 'ask';
+    if (verdict.verdict === 'allow' && !taskAsks) return { status: 'granted' };
     if ((await this.taskApproval(taskId, item, mode)).holds) return { status: 'granted' };
-    return { status: 'needs_approval', reason: `"${item.label}" is ${owner}'s: ${owner} decides whether this task may ${mode === 'reveal' ? 'see' : 'use'} it` };
+    return { status: 'needs_approval', reason: `"${item.label}" is ${owner}'s: ${owner} decides whether this task may ${mode === 'reveal' ? 'see' : 'use'} it`,
+      ...(verdict.verdict === 'ask' ? { ask: { verdict, action } } : {}) };
   }
 
   /** A use within a turn (a fill) under a one-turn pass: the pass's turn, or —
@@ -1311,7 +1390,7 @@ export class VaultItems {
   async access(
     caps: Capability[], taskId: string | undefined, item: VaultItem, mode: AccessMode,
     opts: { consume?: boolean; ambient?: boolean; turn?: string } = {},
-  ): Promise<{ status: AccessStatus; reason?: string }> {
+  ): Promise<{ status: AccessStatus; reason?: string; /** A person's item decide() asks about: its verdict, for the request's card. */ ask?: { verdict: AskVerdict; action: Action } }> {
     // `never` is absolute: it is checked before a one-shot pass so an approval
     // that was parked for another reason (a reset report, a mode the human did
     // not look at) can never be spent on plaintext.
@@ -1677,11 +1756,14 @@ export class VaultItems {
     }
     // A reset report ALWAYS parks for the human — the whole point is that the
     // stored secret failed, so "granted" access to a wrong password is useless.
+    // A person's item: decide() says who answers (them, or their Authorizer) and what the card shows.
+    let judged: { verdict: AskVerdict; action: Action } | undefined;
     if (kind !== 'reset') {
       // An item given at turn start is granted only with where and when it is.
       const delivery = mode === 'use' && deliveredAtTurnStart(item) ? await this.turnDelivery(args.caps, args.taskId, item, args.turn) : undefined;
       if (delivery) return { status: 'granted', itemId: item.id, ...delivery };
       const decision = (await this.access(args.caps, args.taskId, item, mode, { turn: args.turn }));
+      judged = decision.ask;
       if (decision.status === 'granted') return { status: 'granted', itemId: item.id,
         // Granted for a use such as a fill, but no turn's environment has it.
         ...(mode === 'use' && deliveredAtTurnStart(item) ? { next: `Use it with fill_credential; it is not given in your environment.` } : {}) };
@@ -1694,7 +1776,8 @@ export class VaultItems {
     // A person's item is theirs alone; a reset report is for people to fix: neither is the Authorizer's.
     const routed = !item.ownerUserId && kind === 'access' && args.route ? await args.route(item).catch(() => undefined) : undefined;
     const parked = (await this.park({ ...args, mode, kind, itemId: item.id, ...(asksAgain ? { asksAgain } : {}),
-      ...(item.ownerUserId ? { ownerUserId: item.ownerUserId } : {}),
+      ...(item.ownerUserId ? { ownerUserId: item.ownerUserId, decider: judged && routeOf(judged.verdict) === 'avatar' ? 'avatar' as const : 'owner' as const } : {}),
+      ...(judged ? { autonomy: askCardOf(judged.verdict, { ...judged.action, ...(args.why ? { why: args.why } : {}) }) } : {}),
       ...(routed?.audience?.length ? { audience: routed.audience } : {}),
       ...(routed?.authorizerRoute ? { authorizerRoute: routed.authorizerRoute } : {}), ...(routed?.quiet ? { quiet: true } : {}) }));
     (await this.store.appendAudit({ principalId: `task:${args.taskId}`, action: 'vault.requested', detail: { itemId: item.id, mode, kind, status: 'needs_approval' } }));
@@ -1709,7 +1792,7 @@ export class VaultItems {
    * conversation, the inbox and notifications all learn of it from that event,
    * and a route that forgot to emit it left the ask invisible until a reload. */
   private async park(args: { taskId: string; projectId?: string; itemId?: string; domain?: string; name?: string; field?: VaultFieldName; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string; ownerUserId?: string;
-    audience?: string[]; authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute; quiet?: boolean }): Promise<CredentialAccessRequest> {
+    decider?: CredentialAccessRequest['decider']; autonomy?: CredentialAccessRequest['autonomy']; audience?: string[]; authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute; quiet?: boolean }): Promise<CredentialAccessRequest> {
     return this.store.transaction(async () => {
     await this.lockVault();
     const all = (await this.requests());
@@ -1742,6 +1825,7 @@ export class VaultItems {
       // A person's item is theirs alone to decide: it asks them (wiki features/personal-items).
       ...(args.ownerUserId ? { ownerUserId: args.ownerUserId, audience: [`user:${args.ownerUserId}`] }
         : args.audience?.length ? { audience: args.audience } : {}),
+      ...(args.decider ? { decider: args.decider } : {}), ...(args.autonomy ? { autonomy: args.autonomy } : {}),
       ...(args.authorizerRoute ? { authorizerRoute: args.authorizerRoute } : {}),
       status: 'pending',
       createdAt: Date.now(),
@@ -1855,7 +1939,15 @@ export class VaultItems {
         const person = args.action === 'always' ? await this.taskPerson(req.taskId) : undefined;
         // Plaintext for another person for good is the owner's own call: their Authorizer's "always" covers use only.
         const mode = req.mode === 'reveal' && args.by?.startsWith('avatar:') ? 'use' : req.mode;
-        if (person) (await this.setSharing(item.id, sharingAlwaysFor(normalizeSharing(item.sharing), item.ownerUserId, person, mode)));
+        if (person === item.ownerUserId) {
+          // Their own task: "always" is their own “Always allow” at the item (Read, or Security for a reveal) — theirs alone, never an Authorizer's.
+          if (args.by === `user:${person}`) {
+            const { autonomyFor } = await import('../platform/autonomy/index.js');
+            (await autonomyFor(this.store as unknown as Store).deps.tables.change({ kind: 'user', id: person },
+              (settings) => withPlaceCell(settings, itemPlace(item.id), req.mode === 'reveal' ? 'security' : 'read', 'do', { by: args.by!, at: Date.now(), via: 'card', label: item.label }),
+              { by: args.by, via: 'card', mayLoosen: true }));
+          }
+        } else if (person) (await this.setSharing(item.id, sharingAlwaysFor(normalizeSharing(item.sharing), item.ownerUserId, person, mode)));
       } else {
         if (args.action === 'task' || args.action === 'always') (await this.extend(req.taskId, `use-credential:item:${item.id}`, args.by));
         if (args.action === 'always') {

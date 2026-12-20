@@ -57,6 +57,18 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
   });
 }
 
+const byStore = new WeakMap<object, Autonomy>();
+/** The Autonomy every surface of this store judges with (the gateway's, with its wiring; else one made now). */
+export function autonomyFor(store: Store): Autonomy {
+  let autonomy = byStore.get(store);
+  if (!autonomy) { autonomy = createAutonomy(store); byStore.set(store, autonomy); }
+  return autonomy;
+}
+/** A person chose another Authorizer (or none): every surface sees it at once, not after the cache's seconds. */
+export function forgetAuthorizer(store: object, userId: string) { byStore.get(store)?.forgetAuthorizer(userId); }
+/** The gateway's Autonomy (budgets, Task defaults) is the store's: one cache, one set of listeners. */
+export function useAutonomy(store: Store, autonomy: Autonomy) { byStore.set(store, autonomy); }
+
 /** kv `autonomy:money-used:<task>:<currency>`: what Money's Do allowed a task, compare-and-set so two payments never pass the budget together. */
 export function moneyLedger(store: Pick<Store, 'kvGet' | 'kvCompareAndSet'>): MoneyLedger {
   const key = (taskId: string, currency: string) => `autonomy:money-used:${taskId}:${currency.toLowerCase()}`;

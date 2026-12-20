@@ -7,6 +7,8 @@
  * Stripe Issuing stays an organization's rail: a person has no Issuing
  * account of their own in tavya, so their cards are ones they hold.
  */
+import { autonomyFor } from '../platform/autonomy/index.js';
+import { applyLegacySharing, itemPlace, legacySharing, storedSharing, USE_ROW } from '../platform/autonomy/items.js';
 import { NotFoundError, ValidationError } from '../platform/errors.js';
 import { normalizeSharing, type PersonalSharing } from '../domain/personal-items.js';
 import type { Store } from '../store/db.js';
@@ -43,16 +45,22 @@ export class PersonalCards {
     return { ...card, spent, remaining: cardRemaining(card, spent), ...(peopleNames ? { peopleNames } : {}) };
   }
 
+  /** Its Sharing as its owner's table says its old fields now (Money at the card; wiki features/autonomy § Personal items). */
+  private async asTableSays(userId: string, card: Card): Promise<Card> {
+    const settings = await autonomyFor(this.store).deps.tables.get({ kind: 'user', id: userId });
+    return { ...card, sharing: legacySharing(settings, itemPlace(card.id), USE_ROW.card, normalizeSharing(card.sharing)) };
+  }
+
   /** Their cards still in use, oldest first. */
   async list(userId: string): Promise<PersonalCardView[]> {
     const cards = ((await this.store.listUserCards(userId)) as Card[]).filter((card) => card.status !== 'canceled');
-    return Promise.all(cards.map((card) => this.view({ ...card, sharing: normalizeSharing(card.sharing) })));
+    return Promise.all(cards.map(async (card) => this.view(await this.asTableSays(userId, card))));
   }
 
   async get(userId: string, id: string): Promise<Card | undefined> {
     const card = (await this.store.getCard(id)) as Card | undefined;
     if (!card || card.scope !== 'user' || card.scopeId !== userId || card.status === 'canceled') return undefined;
-    return { ...card, sharing: normalizeSharing(card.sharing) };
+    return this.asTableSays(userId, card);
   }
 
   private async own(userId: string, id: string): Promise<Card> {
@@ -62,19 +70,23 @@ export class PersonalCards {
   }
 
   /** Register a card they hold. Its number and CVC go to the vault under their own key and are never shown again. */
-  async register(userId: string, input: PersonalCardInput): Promise<PersonalCardView> {
+  async register(userId: string, input: PersonalCardInput, who: { by?: string; mayLoosen?: boolean } = { mayLoosen: true }): Promise<PersonalCardView> {
     const label = String(input.label ?? '').trim();
     if (!label) throw new ValidationError('a card needs a name');
     const card = await this.rail().provisionCard({ scope: 'user', scopeId: userId, label, cap: Number(input.cap),
-      currency: input.currency, details: input.details, sharing: normalizeSharing(input.sharing),
+      currency: input.currency, details: input.details, sharing: storedSharing(normalizeSharing(input.sharing)),
       ...(input.merchantLock?.length ? { merchantLock: input.merchantLock } : {}), ...(input.note ? { note: input.note, noteBy: `user:${userId}` } : {}) });
-    return this.view(card);
+    await applyLegacySharing(autonomyFor(this.store).deps.tables, userId, itemPlace(card.id), USE_ROW.card, input.sharing,
+      { by: who.by ?? `user:${userId}`, mayLoosen: !!who.mayLoosen, label });
+    return this.view(await this.asTableSays(userId, card));
   }
 
   /** Rename it, change its cap (the owner's budget for it) or how it is shared. */
   async update(userId: string, id: string, patch: { label?: unknown; cap?: unknown; sharing?: unknown;
     /** Its note and merchants, already validated and judged (the gateway's editCardRules). */
-    rules?: { note?: string | null; noteBy?: string; merchantLock?: string[] | null } }): Promise<PersonalCardView> {
+    rules?: { note?: string | null; noteBy?: string; merchantLock?: string[] | null } },
+    /** Who changes its old Sharing fields (their table's now): loosening needs `mayLoosen`. Default: its owner themself. */
+    who: { by?: string; mayLoosen?: boolean } = { mayLoosen: true }): Promise<PersonalCardView> {
     const card = await this.own(userId, id);
     const next: { label?: string; cap?: number; available?: number; sharing?: PersonalSharing;
       note?: string | null; noteBy?: string; merchantLock?: string[] | null } = { ...patch.rules };
@@ -90,7 +102,11 @@ export class PersonalCards {
       if (!Number.isSafeInteger(cap) || cap <= 0) throw new ValidationError('card limit must be a positive whole amount in its currency’s smallest unit');
       next.cap = cap;
     }
-    if (patch.sharing !== undefined) next.sharing = normalizeSharing(patch.sharing, card.sharing);
+    if (patch.sharing !== undefined) {
+      await applyLegacySharing(autonomyFor(this.store).deps.tables, userId, itemPlace(id), USE_ROW.card, patch.sharing,
+        { by: who.by ?? `user:${userId}`, mayLoosen: !!who.mayLoosen, label: next.label ?? card.label });
+      next.sharing = storedSharing(normalizeSharing(patch.sharing, card.sharing));
+    }
     await this.store.paymentTransaction(async () => {
       // What is left to declare on the card follows its new cap.
       if (next.cap !== undefined) next.available = Math.max(0, next.cap - (await this.store.cardPaymentSpent(id)));

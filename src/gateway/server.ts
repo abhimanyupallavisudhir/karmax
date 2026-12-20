@@ -186,7 +186,7 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
-import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
+import { budgetLeft, createAutonomy, useAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { AppAutonomy, legacyAnswerPolicy, withAnswerPolicy } from '../platform/autonomy/apps.js';
 import { LooseningRefused } from '../platform/autonomy/tables.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
@@ -1471,6 +1471,7 @@ export class Gateway {
       const { BudgetService } = await import('../autonomy/payments.js');
       return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
     } });
+    useAutonomy(deps.store, this.autonomy);
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
     this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
@@ -2041,7 +2042,9 @@ export class Gateway {
     // Only my tasks: nobody but its owner learns even its name.
     const personal = found && found.ownerUserId !== readerUserId && normalizeSharing(found.sharing).visibility === 'private'
       ? { ...found, label: 'a private item', domains: [] } : found;
-    if (personal !== found) request = { ...request, name: undefined, domain: undefined };
+    if (personal !== found) request = { ...request, name: undefined, domain: undefined, autonomy: undefined };
+    // The card's “Always ▾” changes its owner's table: theirs alone to see.
+    else if (request.autonomy && request.ownerUserId !== readerUserId) request = { ...request, autonomy: { ...request.autonomy, shortcuts: [] } };
     const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
     const owner = personal?.ownerUserId ? { owner: { userId: personal.ownerUserId, name: (await this.deps.store.userDisplayName(personal.ownerUserId)) ?? 'a member' },
       ...(requester ? { requester: { userId: requester, name: (await this.deps.store.userDisplayName(requester)) ?? 'a member' } } : {}),
@@ -15157,7 +15160,7 @@ export class Gateway {
     const { PersonalCards } = await import('../autonomy/personal-cards.js');
     const cards = new PersonalCards(store, this.deps.paymentRegistry);
     const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: actorPrincipal(identity.actor), action, detail: { ...detail, owner: userId } });
-    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : 400, { error: error instanceof Error ? error.message : String(error) });
+    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : error instanceof LooseningRefused ? 403 : 400, { error: error instanceof Error ? error.message : String(error) });
     if (!id) {
       if (method === 'GET') return this.json(res, 200, await cards.list(userId));
       if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/user/cards' });
@@ -15188,7 +15191,9 @@ export class Gateway {
         const rules = await this.editCardRules(card, { note: b.note, merchantLock: b.merchantLock }, identity, async () => undefined, true);
         if ('refused' in rules) return this.json(res, 403, { error: rules.refused });
         // One write: a limit or sharing refused below saves no note either.
-        const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing, rules: rules.patch });
+        // Its old Sharing fields are the person's Autonomy table's now: an agent acting for them only tightens it (logged as it).
+        const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing, rules: rules.patch },
+          { by: actorPrincipal(identity.actor), mayLoosen: interactive });
         await audit('payment.personal-card.updated', { cardId: id, label: saved.label, ...(rules.changed.length ? { changed: rules.changed } : {}) });
         return this.json(res, 200, saved);
       } catch (error) { return failed(error); }
@@ -15271,7 +15276,12 @@ export class Gateway {
         tags: Array.isArray(b.tags) ? b.tags.map(String) : undefined, envVar: b.envVar !== undefined ? String(b.envVar) : undefined,
         policy: b.policy, sharing, secrets: b.secrets, provenance: { source: 'manual' },
         ...(b.reference !== undefined ? { reference: b.reference } : {}),
+      // Its old fields are the person's Autonomy table's now: an agent acting for them only tightens it (logged as it).
+      }, { by: actorPrincipal(identity.actor), mayLoosen: interactive }).catch((error) => {
+        if (error instanceof LooseningRefused) return error;
+        throw error;
       });
+      if (saved instanceof LooseningRefused) return this.json(res, 403, { error: saved.message });
       (await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: prior ? 'vault.personal.updated' : 'vault.personal.created',
         detail: { itemId: saved.id, label: saved.label, owner: userId } }));
       return this.json(res, 200, saved);

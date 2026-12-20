@@ -119,7 +119,9 @@ async function credential(engine: AuthorizationEngine, principal: Principal, act
   const owner = ownItem?.ownerUserId ?? request.ownerUserId;
   const asking = { taskId: request.taskId };
   if (owner) {
-    const decided = await personal(engine, principal, owner, organizationId, itemLabel(ownItem, principal));
+    // Their Authorizer decides only what decide() routes to it now (their table at the item; the asking task's limits).
+    const avatarDecides = ownItem?.ownerUserId && principal.id.startsWith('avatar:') ? await vault.authorizerDecides(request.taskId, ownItem, request.mode) : undefined;
+    const decided = await personal(engine, principal, owner, organizationId, itemLabel(ownItem, principal), avatarDecides);
     if (decided.allow) return decided;
     if (verb === 'deny' && await parentOf(engine, principal, request.taskId))
       return allowed(step('request.parent', true, `{task:${principal.taskId}} is the asking task's parent, which may decline it`));
@@ -175,7 +177,10 @@ async function spend(engine: AuthorizationEngine, principal: Principal, action: 
   const { request, card, organizationId, verb } = action;
   const owner = card?.scope === 'user' ? card.scopeId : undefined;
   if (owner) {
-    const decided = await personal(engine, principal, owner, organizationId, card!.label, normalizeSharing(card!.sharing).decides === 'avatar', 'payments on');
+    // Their Authorizer only where decide() routes it now (someone else's task: Lending; never their own task's Money).
+    const { personalCardTerms } = await import('../../../autonomy/payments.js');
+    const terms = principal.id.startsWith('avatar:') && engine.store ? await personalCardTerms(engine.store as never, request, card as never) : undefined;
+    const decided = await personal(engine, principal, owner, organizationId, card!.label, terms?.ask?.verdict.decider.kind === 'authorizer', 'payments on');
     if (decided.allow) return decided;
     if (verb === 'deny' && await parentOf(engine, principal, request.taskId))
       return allowed(step('request.parent', true, `{task:${principal.taskId}} is the asking task's parent, which may decline it`));

@@ -1,0 +1,176 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from '../src/store/db.js';
+import { Vault } from '../src/autonomy/vault.js';
+import { CredentialBroker } from '../src/autonomy/broker.js';
+import { VaultItems } from '../src/autonomy/vault-items.js';
+import { personalAvatarKey } from '../src/autonomy/personal-avatars.js';
+import { autonomyFor } from '../src/platform/autonomy/index.js';
+import { LooseningRefused } from '../src/platform/autonomy/tables.js';
+import { cellAt, PRESETS_ORDER, type Preset } from '../src/domain/autonomy.js';
+
+/**
+ * A person's vault items on decide() (wiki features/autonomy § Personal items):
+ * their own task's use is Read, a reveal Security, someone else's task Lending
+ * through Sharing; `reveal: never` is an invariant; Sharing's old ownTasks /
+ * decides and the item's use/reveal policy are exceptions at the item now.
+ */
+const dirs: string[] = [];
+const stores: Store[] = [];
+afterEach(async () => {
+  for (const store of stores.splice(0)) await store.close();
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+async function fixture() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autonomy-vault-'));
+  dirs.push(home);
+  const store = await Store.create(':memory:');
+  stores.push(store);
+  const org = (await store.createOrganization({ name: 'Firm', ownerUserId: 'owner' })).id;
+  for (const user of ['abhi', 'jane']) await store.setOrganizationMembership(org, user, 'member');
+  const project = await store.createProject('Shop', {}, org);
+  const broker = new CredentialBroker(new Vault(path.join(home, 'vault')));
+  const task = (userId: string, params: Record<string, unknown> = {}) => store.createTask({ projectId: project.id, title: 'Work', workflow: 'just-do', workflowVersion: '1',
+    params: { prompt: '', ...params }, createdBy: { kind: 'user' as const, userId } });
+  const forTask = (taskId: string) => new VaultItems(store, broker, home, org, undefined, project.id, { taskId });
+  const tables = autonomyFor(store).deps.tables;
+  const preset = (userId: string, value: Preset) => tables.change({ kind: 'user', id: userId }, (s) => ({ ...s, preset: value, cells: {} }), { by: `user:${userId}`, via: 'profile', mayLoosen: true });
+  const authorizer = async () => {
+    const avatar = await store.createTask({ projectId: project.id, title: 'Abhi’s Authorizer', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: 'Decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
+    await store.kvSet(personalAvatarKey('abhi', org), avatar.id);
+    autonomyFor(store).forgetAuthorizer();
+    return avatar.id;
+  };
+  const abhi = VaultItems.personal(store, broker, 'abhi', home);
+  const item = await abhi.save({ type: 'login', label: 'GitHub', domains: ['github.com'], secrets: { password: 'pw' } });
+  return { store, org, project, task, forTask, tables, preset, authorizer, abhi, item };
+}
+
+describe('a person’s own task', () => {
+  const reveal: Record<Preset, string> = { careful: 'needs_approval', balanced: 'needs_approval', delegated: 'needs_approval', full: 'granted' };
+  for (const preset of PRESETS_ORDER) {
+    it(`${preset}: uses (Read) without asking; a reveal (Security) as the table says`, async () => {
+      const f = await fixture();
+      await f.preset('abhi', preset);
+      const mine = await f.task('abhi');
+      expect((await f.forTask(mine.id).access([], mine.id, f.item, 'use')).status).toBe('granted');
+      expect((await f.forTask(mine.id).access([], mine.id, f.item, 'reveal')).status).toBe(reveal[preset]);
+    });
+  }
+
+  it('asks the person, with the one card and its “Always ▾”, or their Authorizer under Delegated', async () => {
+    const f = await fixture();
+    const mine = await f.task('abhi');
+    const vault = f.forTask(mine.id);
+    const asked = await vault.request({ taskId: mine.id, caps: [], itemId: f.item.id, mode: 'reveal', why: 'log in by hand' });
+    expect(asked.status).toBe('needs_approval');
+    const [request] = await vault.requests({ taskId: mine.id });
+    expect(request).toMatchObject({ ownerUserId: 'abhi', decider: 'owner', autonomy: { row: 'security', kind: 'reveal', what: 'See “GitHub”', why: 'log in by hand',
+      place: { kind: 'item', key: f.item.id.toLowerCase(), label: 'GitHub' } } });
+    expect(request!.autonomy!.shortcuts.map((s) => s.label)).toEqual(['Always allow “GitHub”', 'Security: always allow', 'Delegated needs an Authorizer · Choose…']);
+    // Delegated with an Authorizer: it decides; its card has no shortcuts.
+    await f.authorizer();
+    await f.preset('abhi', 'delegated');
+    const again = await vault.request({ taskId: (await f.task('abhi')).id, caps: [], itemId: f.item.id, mode: 'reveal' });
+    const routed = (await vault.requests({})).find((r) => r.id === again.requestId)!;
+    expect(routed).toMatchObject({ decider: 'avatar', autonomy: { shortcuts: [] } });
+  });
+
+  it('never reveals an item whose policy says never, whatever the table', async () => {
+    const f = await fixture();
+    await f.preset('abhi', 'full');
+    const never = await f.abhi.save({ id: f.item.id, policy: { reveal: 'never' } });
+    const mine = await f.task('abhi');
+    expect((await f.forTask(mine.id).access([], mine.id, never, 'reveal'))).toMatchObject({ status: 'denied', reason: expect.stringMatching(/never revealed/) });
+    expect((await f.abhi.get(f.item.id))!.policy.reveal).toBe('never');
+  });
+
+  it('a task stricter than its person asks although the person would not', async () => {
+    const f = await fixture();
+    await f.preset('abhi', 'full');
+    const careful = await f.task('abhi', { autonomy: 'careful' });
+    expect((await f.forTask(careful.id).access([], careful.id, f.item, 'reveal')).status).toBe('needs_approval');
+    const same = await f.task('abhi');
+    expect((await f.forTask(same.id).access([], same.id, f.item, 'reveal')).status).toBe('granted');
+  });
+
+  it('a block at the item refuses it outright', async () => {
+    const f = await fixture();
+    await f.tables.change({ kind: 'user', id: 'abhi' }, (s) => ({ ...s, exceptions: [...s.exceptions,
+      { id: 'ex_b', rows: '*', place: { kind: 'item', key: f.item.id.toLowerCase() }, cell: 'block', at: 1, by: 'user:abhi', via: 'profile' }] }), { by: 'user:abhi', via: 'profile', mayLoosen: true });
+    const mine = await f.task('abhi');
+    expect((await f.forTask(mine.id).access([], mine.id, f.item, 'use')).status).toBe('denied');
+  });
+});
+
+describe('the item’s old settings are exceptions at it', () => {
+  it('“use: ask” / “own tasks: ask” asks; “reveal: auto” allows; both read back as the table says', async () => {
+    const f = await fixture();
+    const mine = await f.task('abhi');
+    await f.abhi.save({ id: f.item.id, sharing: { ownTasks: 'ask' } });
+    const settings = await f.tables.get({ kind: 'user', id: 'abhi' });
+    expect(cellAt(settings, 'read', { kind: 'item', key: f.item.id.toLowerCase() })).toBe('ask');
+    expect(settings.exceptions.at(-1)).toMatchObject({ rows: ['read'], cell: 'ask', label: 'GitHub', by: 'user:abhi' });
+    expect((await f.forTask(mine.id).access([], mine.id, f.item, 'use')).status).toBe('needs_approval');
+    expect((await f.abhi.get(f.item.id))!).toMatchObject({ sharing: { ownTasks: 'ask' }, policy: { use: 'ask' } });
+    // The person loosens the reveal themself (their own session): an exception, Do.
+    await f.abhi.save({ id: f.item.id, policy: { reveal: 'auto' } }, { by: 'user:abhi', mayLoosen: true });
+    expect((await f.forTask(mine.id).access([], mine.id, f.item, 'reveal')).status).toBe('granted');
+    expect((await f.abhi.get(f.item.id))!.policy.reveal).toBe('auto');
+  });
+
+  it('an agent acting for the person tightens (logged as it), never loosens; sending back what it read changes nothing', async () => {
+    const f = await fixture();
+    const agent = { by: 'task:task_x', mayLoosen: false };
+    await expect(f.abhi.save({ id: f.item.id, policy: { reveal: 'auto' } }, agent)).rejects.toBeInstanceOf(LooseningRefused);
+    const before = (await f.tables.history({ kind: 'user', id: 'abhi' })).length;
+    const read = (await f.abhi.get(f.item.id))!;
+    await f.abhi.save({ id: f.item.id, sharing: read.sharing, policy: read.policy }, agent);
+    expect((await f.tables.history({ kind: 'user', id: 'abhi' })).length).toBe(before);
+    await f.abhi.save({ id: f.item.id, sharing: { ownTasks: 'ask' } }, agent);
+    const [last] = await f.tables.history({ kind: 'user', id: 'abhi' }, 1);
+    expect(last).toMatchObject({ by: 'task:task_x' });
+    await expect(f.abhi.save({ id: f.item.id, sharing: { ownTasks: 'allow' } }, agent)).rejects.toBeInstanceOf(LooseningRefused);
+  });
+
+  it('“decides: Authorizer” is the item’s Lending at the Authorizer', async () => {
+    const f = await fixture();
+    await f.authorizer();
+    await f.abhi.save({ id: f.item.id, sharing: { decides: 'avatar' } }, { by: 'user:abhi', mayLoosen: true });
+    expect((await f.abhi.get(f.item.id))!.sharing).toMatchObject({ decides: 'avatar' });
+    const janes = await f.task('jane');
+    const vault = f.forTask(janes.id);
+    const asked = await vault.request({ taskId: janes.id, caps: [], itemId: f.item.id });
+    expect((await vault.requests({})).find((r) => r.id === asked.requestId)).toMatchObject({ decider: 'avatar' });
+  });
+});
+
+describe('someone else’s task (Lending, through Sharing)', () => {
+  it('asks the owner whatever their preset (Do never lends), unless “Always for this person”', async () => {
+    const f = await fixture();
+    const janes = await f.task('jane');
+    for (const preset of PRESETS_ORDER) {
+      await f.preset('abhi', preset);
+      expect((await f.forTask(janes.id).access([], janes.id, f.item, 'use')).status).toBe('needs_approval');
+    }
+    await f.abhi.save({ id: f.item.id, sharing: { people: { jane: 'use' } } }, { by: 'user:abhi', mayLoosen: true });
+    const now = (await f.abhi.get(f.item.id))!;
+    expect((await f.forTask(janes.id).access([], janes.id, now, 'use')).status).toBe('granted');
+    expect((await f.forTask(janes.id).access([], janes.id, now, 'reveal')).status).toBe('needs_approval');
+    const hidden = await f.abhi.save({ id: f.item.id, sharing: { visibility: 'private' } });
+    expect((await f.forTask(janes.id).access([], janes.id, hidden, 'use')).status).toBe('denied');
+  });
+
+  it('Jane’s own blocks hold for her task too', async () => {
+    const f = await fixture();
+    await f.abhi.save({ id: f.item.id, sharing: { people: { jane: 'reveal' } } }, { by: 'user:abhi', mayLoosen: true });
+    await f.tables.change({ kind: 'user', id: 'jane' }, (s) => ({ ...s, exceptions: [...s.exceptions,
+      { id: 'ex_j', rows: '*', place: { kind: 'item', key: f.item.id.toLowerCase() }, cell: 'block', at: 1, by: 'user:jane', via: 'profile' }] }), { by: 'user:jane', via: 'profile', mayLoosen: true });
+    const janes = await f.task('jane');
+    expect((await f.forTask(janes.id).access([], janes.id, (await f.abhi.get(f.item.id))!, 'use')).status).toBe('denied');
+  });
+});
