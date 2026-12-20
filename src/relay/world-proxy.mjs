@@ -318,9 +318,12 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
     saveSites();
     rerouted(site);
     const where = relay.state === 'online' ? `${relay.label ? `“${relay.label}”` : 'the person’s computer'}${relay.owner ? ` (${relay.owner})` : ''}` : undefined;
+    // Only a relay not online yet comes by itself; a refusal (the tunnel, the organization, the person's setting) does not.
+    const comes = ['none', 'connecting', 'offline'].includes(relay.state);
     return { ok: true, site, relay: relay.state, message: where
       ? `${site} now loads through ${where}: the site sees their home connection. Reload the page to use it.`
-      : `${site} will load through the person’s computer once their relay is online; until then it loads through the task’s own connection. ${relay.message || ''}`.trim() };
+      : comes ? `${site} will load through the person’s computer once their relay is online; until then it loads through the task’s own connection. ${relay.message || ''}`.trim()
+      : `${site} cannot load through the person’s computer: ${relay.message || 'tavya did not accept this turn’s tunnel.'} Until that changes it loads through the task’s own connection.` };
   }
 
   const control = http.createServer(async (req, res) => {

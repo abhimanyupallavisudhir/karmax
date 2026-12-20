@@ -8717,7 +8717,7 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
         ...(decides ? [AVATAR_REASON_ASK] : [])].join('\n\n');
       const { token } = await this.deps.tokens.mint({ taskId: failure.taskId, profileId: 'do', role: MAIN_AGENT,
         principal: 'system:avatar-call', projectId: avatar.projectId, organizationId: avatar.organizationId,
-        ceiling: AVATAR_CALL_CAPABILITIES, grantorCaps: AVATAR_CALL_CAPABILITIES, ttlMs: 60_000 });
+        ceiling: AVATAR_CALL_CAPABILITIES, grantorCaps: AVATAR_CALL_CAPABILITIES, ttlMs: 60_000, bearer: 'system' });
       const fork = await this.createTask(token, {
         projectId: avatar.projectId, workflow: 'just-do', title, prompt: asked,
         params: { 'agent:do': { ...avatar.runtime, resumeFrom: { taskId: avatar.id, role: MAIN_AGENT } }, confirm: { layers: [] },
