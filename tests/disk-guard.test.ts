@@ -63,19 +63,32 @@ describe('disk guard', () => {
     fs.mkdirSync(path.join(root, 'karmax', 'data', 'stage'), { recursive: true });
     fs.writeFileSync(path.join(root, 'karmax', 'data', 'pramana.db.tmp'), Buffer.alloc(3 * 1024 * 1024, 1));
     fs.writeFileSync(path.join(root, 'karmax', 'data', 'stage', 'part'), Buffer.alloc(2 * 1024 * 1024, 1));
-    // The guard reports the three largest deleted files held open by any process, this test's own
-    // included: in CI's single test process other files' deleted SQLite WALs (~2.3 MB each) outranked
-    // a 2 MB one (CI #4894). 16 MB stays the largest.
-    const fd = fs.openSync(path.join(root, 'held.db'), 'w');
-    fs.writeSync(fd, Buffer.alloc(16 * 1024 * 1024, 1));
-    fs.unlinkSync(path.join(root, 'held.db'));
+    const held = path.join(root, 'held.db');
+    const fd = fs.openSync(held, 'w');
+    fs.writeSync(fd, Buffer.alloc(2 * 1024 * 1024, 1));
+    fs.unlinkSync(held);
     try {
-      const largest = parseLargest(guard('largest', path.join(root, 'karmax'), { KARMAX_LARGEST_MIN_KB: '1024', KARMAX_GUARD_TMP: path.join(root, 'no-tmp'), KARMAX_GUARD_PROC: '/proc' }));
+      const output = guard('largest', path.join(root, 'karmax'), { KARMAX_LARGEST_MIN_KB: '1024', KARMAX_GUARD_TMP: path.join(root, 'no-tmp'), KARMAX_GUARD_PROC: '/proc' });
+      // The guard reads the real /proc, so it also lists whatever else this machine,
+      // and this Vitest process, holds deleted: read only this test's own (which of
+      // them make the top three is parseLargest's, below).
+      const largest = parseLargest(output.split('\n').filter((line) => !line.startsWith('H ') || line.endsWith(`\t${held} (deleted)`)).join('\n'));
       expect(largest.paths.map((entry) => entry.path)).toEqual([
         path.join(root, 'karmax', 'data', 'pramana.db.tmp'), path.join(root, 'karmax', 'data', 'stage', 'part')]);
       expect(largest.paths[0]!.kb).toBeGreaterThanOrEqual(3 * 1024);
-      expect(largest.held).toContainEqual(expect.objectContaining({ pid: process.pid, path: `${path.join(root, 'held.db')} (deleted)` }));
+      expect(largest.held).toEqual([expect.objectContaining({ pid: process.pid, path: `${held} (deleted)` })]);
+      expect(largest.held[0]!.kb).toBeGreaterThanOrEqual(2 * 1024);
+      expect(largest.held[0]!.command).toContain('node');
     } finally { fs.closeSync(fd); }
+  });
+
+  it('keeps the three largest held files, largest first, whichever processes hold them', () => {
+    const line = (kb: number, pid: number, file: string) => `H ${kb} ${pid} node server.js\t${file} (deleted)`;
+    const largest = parseLargest([line(2048, 7, '/a.db'), 'P 5000 /home/user/x', line(900_000, 8, '/b.db'),
+      line(4096, 7, '/c.db-wal'), line(1024, 9, '/d.db'), line(3000, 9, '/e.db')].join('\n'));
+    expect(largest.held.map((entry) => [entry.kb, entry.pid, entry.path])).toEqual([
+      [900_000, 8, '/b.db (deleted)'], [4096, 7, '/c.db-wal (deleted)'], [3000, 9, '/e.db (deleted)']]);
+    expect(largest.held[0]!.command).toBe('node server.js');
   });
 
   it('is plain POSIX sh with no dependency on files in the world', () => {

@@ -89,7 +89,14 @@ describe('activity drain signals', () => {
 
 describe('deploy drain controller', () => {
   const dirs: string[] = [];
-  afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
+  const drains: DeployDrain[] = [];
+  // A drain holds drain.lock until its process exits (end() → hooks.exit); here
+  // exit is a stub, so each test's drains let go as that exit would, before
+  // their home is removed.
+  afterEach(() => {
+    for (const drain of drains.splice(0)) { drain.stop(); (drain as unknown as { lock?: () => void }).lock?.(); }
+    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
   function setup(overrides: Partial<DrainHooks> = {}) {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-drain-home-'));
     const control = path.join(home, 'control');
@@ -109,6 +116,7 @@ describe('deploy drain controller', () => {
       ...overrides,
     };
     const drain = new DeployDrain(control, home, hooks, { pollMs: 20, requestOwners: [process.getuid!()] });
+    drains.push(drain);
     drain.start();
     const state = () => JSON.parse(fs.readFileSync(path.join(control, 'state.json'), 'utf8'));
     return { home, control, calls, drain, state, finish };
@@ -238,6 +246,7 @@ describe('deploy drain controller', () => {
       endWorkerDrain: () => undefined, workerDone: () => new Promise(() => undefined), releaseLocks: () => undefined,
       handOff: () => undefined, exit: async () => undefined, log: () => undefined,
     }, { pollMs: 20 }); // root only
+    drains.push(drain);
     drain.start();
     fs.writeFileSync(path.join(home, 'control', 'drain'), JSON.stringify({ minutes: 30 }));
     await new Promise((resolve) => setTimeout(resolve, 200));
