@@ -339,7 +339,7 @@ describe('phase 3: What agents did as you, Stop all, the burst brake (gateway)',
     const cards = (await f.call('GET', `/api/tasks/${task.id}/elicitations`)).body;
     const list = Array.isArray(cards) ? cards : cards.elicitations ?? cards.requests;
     expect(list.filter((c: any) => c.source.kind === 'autonomy')).toHaveLength(1);
-    expect(list[0]).toMatchObject({ id: card, message: expect.stringMatching(new RegExp(`Let task #${task.num} go on acting as you\\? It did 21 things as you in 10 minutes`)) });
+    expect(list[0]).toMatchObject({ id: card, message: expect.stringMatching(new RegExp(`^Task #${task.num} did 21 things as you in 10 minutes: let it go on acting as you\\?$`)) });
     const view = (await f.call('GET', '/api/user/autonomy')).body;
     expect(view.paused).toEqual([expect.objectContaining({ taskId: task.id, taskNum: task.num, state: 'paused', card })]);
     // The agent cannot answer it, nor let the task go on from Profile's route.

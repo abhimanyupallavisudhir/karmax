@@ -16,8 +16,9 @@ export function brakeCards(deps: { store: Pick<Store, 'getTask'>; elicitations()
     const elicitations = deps.elicitations();
     if (!elicitations) throw new Error('no approval cards here (no vault)');
     const task = await deps.store.getTask(actor.taskId).catch(() => undefined);
-    const ref = task?.num != null ? `#${task.num}` : 'this task';
-    const message = `Let task ${ref} go on acting as you? It ${text}.`;
+    const ref = task?.num != null ? `Task #${task.num}` : 'This task';
+    // One sentence, the reason first: it is what the person decides on (a second sentence becomes a tooltip in a Status title).
+    const message = `${ref} ${text}: let it go on acting as you?`;
     const outcome = await elicitations.ask({
       organizationId: actor.organizationId, projectId: actor.projectId, taskId: actor.taskId, role: actor.participant ?? 'do',
       source: { kind: 'autonomy', connectionId: `${BRAKE_CONNECTION}${owner}`, label: 'Burst brake', server: 'tavya' },

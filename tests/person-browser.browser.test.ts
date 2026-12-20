@@ -491,8 +491,9 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     expect(await pane.locator('.autonomy-customized').innerText()).toContain('customized');
     expect(await pane.locator('details.autonomy-customize').evaluate((d) => (d as unknown as { open: boolean }).open)).toBe(true);
     expect(await pane.getByLabel('Read and browse', { exact: true }).inputValue()).toBe('ask');
-    // No Burst brake switch until phase 3 makes the brake act (a control with no effect is not shown).
-    expect(await pane.locator('[data-autonomy-brake]').count()).toBe(0);
+    // The Burst brake's switch, on (wiki features/autonomy § Burst brake), and Stop all at the pane's top.
+    expect(await pane.locator('[data-autonomy-brake]').isChecked()).toBe(true);
+    expect(await pane.locator('[data-autonomy-stop="stop"]').count()).toBe(1);
     const act = pane.getByLabel('Act', { exact: true });
     expect(await act.inputValue()).toBe('do');
     await act.selectOption('ask');

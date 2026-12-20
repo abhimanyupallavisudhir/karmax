@@ -37971,6 +37971,7 @@ function elicitationRows(cards, { history = false } = {}) {
   S.elicitDrafts ||= {};
   const row = (card) => {
     if (card.source?.kind === 'browser') return browserAskRow(card);
+    if (card.source?.kind === 'autonomy') return brakeAskRow(card);
     const may = card.mayDecide === true;
     const app = card.source?.label || 'this app';
     // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
@@ -38049,6 +38050,19 @@ function browserAskRow(card) {
     title: KarmaxMarkdown.renderMarkdown(card.message), why: card.autonomy?.why, note: card.autonomy?.note, noAuthorizer: card.autonomy?.noAuthorizer,
     buttons: may ? [{ label: ASK_ALLOW[kind] || 'Allow once', primary: true, tip: ASK_ALLOW_TIP[kind], attr: 'data-elicit-act="accept"' }, { label: 'Deny', attr: 'data-elicit-act="decline"' }] : [],
     shortcuts: may ? card.autonomy?.shortcuts : [], waitingOn: card.waitingOn,
+  });
+}
+/** The burst brake's card: one per spike, the person's alone (wiki features/autonomy § Burst brake). */
+function brakeAskRow(card) {
+  const may = card.mayDecide === true && card.status === 'open';
+  return askCard({
+    attrs: `data-elicitation="${esc(card.id)}" data-ask-card="${esc(card.id)}" data-ask-task="${esc(card.taskId || '')}"`,
+    head: `${ICON_STOP} Burst brake ${policyTip('This task did an unusual amount as you in a short time, so it is paused until you look. Switch the brake off in Profile → Autonomy.')}`,
+    chips: card.status !== 'open' ? ` <span class="chip">${card.status === 'accepted' ? 'Let go on' : 'Kept paused'}</span>` : '',
+    title: KarmaxMarkdown.renderMarkdown(card.message),
+    buttons: may ? [{ label: 'Let it go on', primary: true, tip: 'It may act as you again; the brake watches for the next spike.', attr: 'data-elicit-act="accept"' },
+      { label: 'Keep paused', tip: 'Its outward actions stay refused until you let it go on (Profile → Autonomy).', attr: 'data-elicit-act="decline"' }] : [],
+    waitingOn: card.waitingOn,
   });
 }
 /** Always ▾'s menu, under its button and inside the window (fixed: the lists it sits in clip what overflows them). */
@@ -38143,7 +38157,7 @@ function wireElicitationActions(root, taskId, onDone) {
           { method: 'POST', body: JSON.stringify(body) });
         delete S.elicitDrafts?.[id];
         KarmaxMarkdown.forgetTextBoxes(`form:elicit-${id}`);
-        toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.source?.kind === 'autonomy' ? 'Going on' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : card?.source?.kind === 'autonomy' ? 'Kept paused' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
         await onDone?.();
       } catch (error) {
         row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
