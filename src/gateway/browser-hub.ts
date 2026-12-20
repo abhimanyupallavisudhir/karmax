@@ -215,7 +215,10 @@ export class BrowserHub {
 
   /** Every connected extension of a person, newest first. */
   online(userId: string): BrowserConnection[] {
-    return [...(this.connections.get(userId) ?? [])].sort((a, b) => b.connectedAt - a.connectedAt);
+    // A socket tavya is closing (a close handshake lasts up to 30 s) stays in the set until it ends, but carries
+    // nothing: a command or policy sent to it would vanish, and every action after it would ask.
+    return [...(this.connections.get(userId) ?? [])].filter((c) => c.ws.readyState !== 2 && c.ws.readyState !== 3)
+      .sort((a, b) => b.connectedAt - a.connectedAt);
   }
 
   /** Every connected extension with a task of this person's attached (a task of theirs in someone else's browser too), or theirs. */

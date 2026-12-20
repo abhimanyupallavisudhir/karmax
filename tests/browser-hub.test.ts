@@ -139,6 +139,17 @@ describe('connections', () => {
     expect(hub.online('ada')).toHaveLength(2);
   });
 
+  it('a socket tavya is closing carries nothing: it is no longer offered for commands or policies (#1646)', async () => {
+    const { hub, open } = hubWith();
+    const first = await open();
+    // tavya closed it (1012, moving); the close handshake is under way, so it is still in the set.
+    (first.ws as any).readyState = 2;
+    expect(hub.online('ada')).toEqual([]);
+    expect(hub.pick('ada', 'task_1')).toBeUndefined();
+    const second = await open('profile-2', 'grant_2');
+    expect(hub.pick('ada', 'task_1')).toBe(second.connection);
+  });
+
   it('a close the extension sends, a revoked sign-in and tavya stopping each say who ended it', async () => {
     const { hub, open, closes } = hubWith();
     (await open()).ws.close(1001, '');

@@ -679,7 +679,13 @@ it('types a vault login blind into the person’s browser: only on the item’s 
   /** One turn of the agent: what each tool answered (its first line, as the mock agent reports it). */
   const turn = async (text?: string) => {
     if (text) await h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text: `${text}\n@pause 60` });
-    await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen);
+    try {
+      await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen);
+    } catch (error) {
+      const v = await view();
+      const cards = await api('GET', `/api/tasks/${task.id}/elicitations`);
+      throw new Error(`no reply: stage ${v.stage}, waiting ${JSON.stringify(v.waitingFor)}, cards ${JSON.stringify(cards)}, hub ${JSON.stringify(gateway.gateway.browserHub.online(userId).map((c: any) => ({ id: c.id, ready: c.ws.readyState, policy: { version: c.policy.version, acked: c.policy.acked }, decides: c.decides, credentials: c.credentials, connectedAt: c.connectedAt, attached: [...c.attached.keys()] })))}, last ${JSON.stringify(v.messages.slice(-3))}`, { cause: error });
+    }
     const all = await replies();
     seen = all.length;
     return all.at(-1)!.split('\n').filter((line: string) => /^(person_browser|fill_credential): /.test(line)).map((line: string) => JSON.parse(line.slice(line.indexOf(': ') + 2)));
