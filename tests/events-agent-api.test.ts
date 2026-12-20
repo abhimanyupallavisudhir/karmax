@@ -140,7 +140,7 @@ describe('events through an agent\'s task token', () => {
     try {
       const listed = await storeOf();
       expect(listed.map((t: any) => t.id)).toEqual(['ceo', 'project-wiki', 'repair-github-workflow', 'build-planned-issues', 'triage-issues',
-        'update-dependencies', 'tag-tasks', 'fix-errors', 'chat-requests', 'avatar']);
+        'update-dependencies', 'tag-tasks', 'fix-errors', 'chat-requests', 'renew-claude-login', 'avatar']);
       // Every one but the project's CEO (started on install: tests/project-ceo-store.test.ts) and its
       // Authorizer (saved, never run: tests/judge.test.ts) is an automation.
       expect(listed.filter((t: any) => !t.repeatable).map((t: any) => t.id)).toEqual(['ceo', 'avatar']);
@@ -149,9 +149,9 @@ describe('events through an agent\'s task token', () => {
       const reviewer = { layers: [{ kind: 'agent', maxRevisions: 3 }] }, auto = { layers: [] };
       expect(Object.fromEntries(listed.map((t: any) => [t.id, t.task.params.confirm]))).toEqual({ ceo: undefined, 'project-wiki': auto,
         'repair-github-workflow': reviewer, 'build-planned-issues': reviewer, 'triage-issues': auto, 'update-dependencies': reviewer,
-        'tag-tasks': auto, 'fix-errors': reviewer, 'chat-requests': reviewer, avatar: undefined });
+        'tag-tasks': auto, 'fix-errors': reviewer, 'chat-requests': reviewer, 'renew-claude-login': auto, avatar: undefined });
       expect(Object.fromEntries(listed.map((t: any) => [t.id, t.missing]))).toEqual({ ceo: [], 'project-wiki': [], 'repair-github-workflow': ['github'],
-        'build-planned-issues': ['github'], 'triage-issues': ['github'], 'update-dependencies': ['repository'], 'tag-tasks': [], 'fix-errors': ['repository'], 'chat-requests': ['chat'], avatar: [] });
+        'build-planned-issues': ['github'], 'triage-issues': ['github'], 'update-dependencies': ['repository'], 'tag-tasks': [], 'fix-errors': ['repository'], 'chat-requests': ['chat'], 'renew-claude-login': [], avatar: [] });
       expect(listed.find((t: any) => t.id === 'project-wiki')).toMatchObject({ name: 'Maintain the project’s Memory', runOnInstall: true });
 
       // The wiki keeps itself current: installing it writes the wiki now, then weekly.
@@ -194,7 +194,7 @@ describe('events through an agent\'s task token', () => {
       const published = await maintainer.request('POST', '/api/organizations/org_personal/task-store', { taskId: reinstalled.id, name: 'Ours' })
         .catch((error: Error) => error.message);
       expect(String(published)).toMatch(/not found|missing capability/);
-      expect(await storeOf()).toHaveLength(10);
+      expect(await storeOf()).toHaveLength(11);
     } finally { dev.restore(); maintainer.restore(); }
   });
 
@@ -355,28 +355,41 @@ describe('events through an agent\'s task token', () => {
       'build-planned-issues': [{ issue: { number: 7, title: 'Dark mode' } }, '#7 Dark mode'],
       'fix-errors': [{ summary: 'TypeError in checkout' }, 'Fix: TypeError in checkout'],
       'chat-requests': [{ text: 'Summarize the week' }, 'Summarize the week'],
+      'renew-claude-login': [{ account: 'mats' }, 'Sign back in to Claude · mats'],
     };
     // No store item is titled by a template; those are their triggers' run titles.
     expect(STORE_TASKS.filter((entry) => hasTemplate(entry.task.title))).toEqual([]);
     const templated = STORE_TASKS.filter((entry) => normalizeTriggers(entry.task.params).some((trigger) => hasTemplate(runTitleOf(trigger))));
     expect(templated.map((entry) => entry.id).sort()).toEqual(Object.keys(filled).sort());
+    // An organization-wide item is installed in the organization's CEO project.
+    const organizationId = (await store.getProject(projectId))!.organizationId ?? 'org_personal';
+    const { project: ceo } = await store.ensureOrganizationCoordinatorProject(organizationId);
+    // Someone of the whole organization installs it there (an agent of one project may not), and lists it there.
+    const { token: owner } = await tokens.mintPrincipal('user:test', ['*']);
+    const asOwner = async (method: string, at: string) => { process.env.KARMAX_GATEWAY_URL = base; return await turnPlatformRequest({ token: owner, method, path: at }) as any; };
     try {
       for (const entry of templated) {
-        const installed = json(await dev.request('POST', `/api/projects/${projectId}/task-store/${entry.id}`));
+        const wide = entry.organizationWide === true;
+        const at = `/api/projects/${projectId}/task-store/${entry.id}`;
+        const installed = wide ? await asOwner('POST', at) : json(await dev.request('POST', at));
         created.push(installed.id);
+        expect(installed.projectId).toBe(wide ? ceo.id : projectId);
         // The list reads the series by its store item's name, never a template.
-        const row = (await listed(`store:${entry.id} is:series`)).find((task) => task.id === installed.id);
+        const query = `store:${entry.id} is:series`;
+        const rows = wide ? (await asOwner('GET', `/api/projects/${ceo.id}/search?q=${encodeURIComponent(query)}`)).tasks as any[] : await listed(query);
+        const row = rows.find((task) => task.id === installed.id);
         expect(row?.title).toBe(entry.name);
         expect(row?.title).not.toContain('{{');
         const series = (await store.getTask(installed.id))!;
         const [payload, title] = filled[entry.id]!;
         // Fired by its trigger, a run is titled from its event…
-        const run = await api.spawnRun(dev.token, installed.id, event(payload), eventTrigger(series));
+        const runner = wide ? owner : dev.token;
+        const run = await api.spawnRun(runner, installed.id, event(payload), eventTrigger(series));
         created.push(run.id);
         expect(run.title).toBe(title);
         expect(run.params.triggers).toBeUndefined();
         // …and run by hand, with no event to fill it, as its series.
-        const byHand = await api.spawnRun(dev.token, installed.id);
+        const byHand = await api.spawnRun(runner, installed.id);
         created.push(byHand.id);
         expect(byHand.title).toBe(entry.name);
       }

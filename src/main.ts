@@ -284,6 +284,15 @@ async function main() {
     const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
     if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
   } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Credential policies from before explanation models were retired: `explainerOnly` (read as off since
+  // db1a9a99) is written as `off`, so nothing reads it any more and no agent's credentials change (once).
+  try {
+    const policies = await (await import('./platform/credential-policy-migration.js')).retireExplainerOnlyPolicies(store);
+    if (policies) {
+      for (const row of policies.rows) console.log(`  • Credential policy ${row.key}: ${row.before} → ${row.after}`);
+      console.log(`  • Credential policies: ${policies.rows.length} explainerOnly row(s) written as off${policies.failures.length ? `; ${policies.failures.length} failed (retried at the next boot): ${policies.failures.join('; ')}` : ''}`);
+    }
+  } catch (error) { console.error(`  • Credential policy migration failed (retried at the next boot): ${(error as Error).message}`); }
   // The "Agent got it wrong" rule reads "still …" as a correction only beside a word about the agent's own work
   // (#1633): touches it judged that the new rule does not are given back to the model, or dropped on chats (once).
   try {
@@ -496,6 +505,12 @@ async function main() {
   });
   const { LoginManager } = await import('./autonomy/login.js');
   const login = new LoginManager(configHomes);
+  // Which claude.ai account each login is signed in to, and who signed it in (task #1624):
+  // a renewal is kept only for the same account, and runs in its signer's browser.
+  const { ModelLoginAccounts } = await import('./platform/model-login-accounts.js');
+  const modelLoginAccounts = new ModelLoginAccounts({ store, configHomes });
+  login.setSignInCheck(modelLoginAccounts.check);
+  login.onStateChange(modelLoginAccounts.signedIn);
   // A managed worker so newly-installed workflow packages can be picked up by
   // rolling the worker without a restart (§21d/§21e).
   const workerEnvironment: NodeJS.ProcessEnv = { ...process.env, KARMAX_TEMPORAL_ADDRESS: conn.address,
@@ -942,10 +957,32 @@ async function main() {
 
   // Claude sign-ins lapse about four weeks after sign-in and only a person can
   // renew them: warn owners critically three days ahead, and when one lapses.
+  // The same moment starts the `model_login.*` event in the CEO project (the store
+  // automation "Sign back in to Claude before it expires"): a timer wakes the sweep
+  // at the next sign-in's warning or deadline, so it starts then, not up to an hour late.
   const { notifyCredentialAttention } = await import('./agent/credential-health.js');
-  const credentialAttentionTimer = new AsyncInterval(() => notifyCredentialAttention({ store, configHomes }), 3600_000);
+  let credentialWake: NodeJS.Timeout | undefined;
+  const credentialAttention = async () => {
+    // Accounts not known yet (a login signed in before tavya recorded them): from Anthropic while its token is valid.
+    await modelLoginAccounts.fill(undefined, { signers: false }).catch((error) => console.warn('  • model logins: could not fill in accounts:', error instanceof Error ? error.message : String(error)));
+    const { next } = await notifyCredentialAttention({ store, configHomes,
+      events: { emit: (organizationId, events) => api.recordModelLoginEvents(organizationId, events) } });
+    if (credentialWake) clearTimeout(credentialWake);
+    credentialWake = undefined;
+    // Within the hour the interval covers anyway; setTimeout's ceiling is ~24.8 days.
+    if (next !== undefined && next - Date.now() < 3600_000 && !shuttingDown)
+      (credentialWake = setTimeout(() => { void credentialAttentionTimer.wake(); }, Math.max(1_000, next - Date.now() + 1_000))).unref();
+    await gateway.modelLoginRenewals?.sweep().catch(() => undefined);
+  };
+  const credentialAttentionTimer = new AsyncInterval(credentialAttention, 3600_000);
   credentialAttentionTimer.unref();
-  void credentialAttentionTimer.run();
+  startupJobs.push(async () => {
+    if (shuttingDown) return;
+    // Once: what tavya already knows of existing logins (their account, the one person who signed them in).
+    const filled = await modelLoginAccounts.fillOnce().catch((error) => { console.warn('  • model logins: fill-in failed:', error instanceof Error ? error.message : String(error)); return undefined; });
+    if (filled) console.log(`  • model logins: ${filled.logins} logins, ${filled.accounts} accounts and ${filled.signers} signers filled in`);
+    await credentialAttentionTimer.run();
+  });
 
   // Re-derive effective plans from the last signed provider state at boot and
   // throughout the process lifetime. In particular, this closes past-due grace
@@ -1221,7 +1258,7 @@ async function main() {
     metricsStop.abort();
     const loops = Promise.allSettled([
       startupMaintenance, stepCountTimer.stop(), attentionTimer.stop(), metricsTimer.stop(),
-      retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
+      retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop().finally(() => { if (credentialWake) clearTimeout(credentialWake); }), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
       reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
       managedStorageTimer.stop(), historyTimer?.stop(), computeNoticeTimer.stop(), billingNoticeTimer.stop(),

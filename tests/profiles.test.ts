@@ -51,8 +51,7 @@ describe('profile + account management settings backend', () => {
     });
     const oldKey = 'key:handle:openrouter:explain-old';
     const nextKey = 'key:handle:openrouter:explain-new';
-    // A policy saved before explanation models were retired: its explainer-only key is off.
-    await h.store.kvSet('credpolicy:organization:org_personal', JSON.stringify({ order: [oldKey], explainerOnly: [oldKey] }));
+    await h.store.kvSet('credpolicy:organization:org_personal', JSON.stringify({ order: [oldKey], off: [oldKey] }));
 
     const editedResponse = await fetch(`${base}/api/accounts/keys/openrouter/explain-old`, {
       method: 'PATCH', headers: auth(),

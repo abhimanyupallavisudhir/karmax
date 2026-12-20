@@ -23,7 +23,12 @@ export interface StoreTask {
      * the project, or across the organization (`scope: 'organization'`). */
     authorization?: { level: string; scope?: 'organization' };
     /** Vault credentials it is granted (`use-credential:*`: every one). */
-    credentialGrants?: string[] };
+    credentialGrants?: string[];
+    /** Exact capabilities beyond its level, granted by whoever installs it (who must hold them). */
+    permissionGrants?: string[] };
+  /** It watches the organization's own things (its model logins), so it is
+   *  installed once, in the organization's CEO project, from any project. */
+  organizationWide?: boolean;
   /** What the project must have for it to do anything (default: what its triggers listen to). */
   needs?: StoreNeed[];
   /** A repeatable one's first run starts when it is installed, not at its first trigger. */
@@ -149,6 +154,31 @@ const FIX_ERRORS_PROMPT = [
  * started the moment it is installed, recorded as the project's CEO. */
 export const CEO_TEMPLATE_ID = 'ceo';
 
+/** Sign subscription logins back in before they expire (task #1624; wiki
+ *  features/events-and-automations § Model logins). Claude only for now; the
+ *  events and the tool are provider-neutral. */
+export const RENEW_LOGIN_TEMPLATE_ID = 'renew-claude-login';
+
+export const RENEW_LOGIN_TRIGGER: EventTrigger = {
+  kind: 'event', type: 'model_login.*', where: { provider: 'claude' }, recurring: true,
+  title: 'Sign back in to Claude · {{account}}',
+  // One run per login: its sign-out while its warning's run is still open is that run's news.
+  concurrency: { key: '{{$subject}}', mode: 'tell' },
+};
+
+export const RENEW_LOGIN_PROMPT = [
+  'A Claude subscription login of this organization needs signing in again. The event below names it (`login`, and `subject` = its handle): `phase: expiring` means its sign-in ends at `expiresAt`; `phase: signed_out` means it already has (Anthropic fixes each sign-in\'s end when a person signs in, and refreshing never moves it). Sign it back in through the browser of the person who signed it in, so nobody has to notice and do it by hand.',
+  '',
+  '1. Call `renew_model_login` with `login` set to the event\'s `subject`. tavya checks the login, asks its person on one card ("Sign back in to Claude as …?"), and once they allow it, opens Claude\'s own sign-in page in a tab of their browser and tells you the tab (`page_id`) and the account to expect. You never see a sign-in address or code, and must not look for them.',
+  '   - `status: waiting`: the card is not answered yet. Pause (`pause`, minutes 120) and call it again; their answer wakes you.',
+  '   - `status: refused`: do what its reason says. `declined`: they said no — end your turn saying nothing was changed. `offline`: their browser is not connected — add a Needs-you item to your Status card ("Open Chrome with the tavya extension", saying it is to sign Claude back in) and pause 360 minutes, then try again, until the login\'s deadline; the owners also have a critical notice. `unknown_account` or `unavailable`: tavya cannot renew it safely by itself — add a Needs-you item to your Status card ("Sign <account> back in to Claude", its body: Settings → Agents, the `!` beside the login, Sign in), say so, and end your turn.',
+  '2. Once the tab is open: `person_browser` `take_snapshot` of that `page_id` (pass that `page_id` on every `person_browser` call: the person\'s Allow covers that tab only, and only while it shows claude.ai). Check that claude.ai shows the expected account, and if it offers several organizations, choose the expected one. If the page shows another account, or asks someone to sign in: STOP. Never sign in, sign out or switch accounts yourself. Tell the person which account the page shows and which one this login belongs to, and ask them (`pause` with `needs_input`) to switch claude.ai to the right account in their browser; then call `renew_model_login` again.',
+  '3. Click the button that authorizes Claude Code (`person_browser` `click`, same `page_id`). tavya takes the code from the page that follows and finishes the sign-in itself; that page is hidden from you.',
+  '4. Call `renew_model_login` again with the same `login`. `renewed`: say so and end your turn. `authorize`: the click has not reached Claude yet; do what its reason says. `mismatch`: claude.ai signed in another account, so tavya kept nothing and the old sign-in stands — tell the person, ask as in step 2, and never retry with another account. Anything else: do what it says.',
+  '',
+  'Never type or paste a sign-in code, never open a sign-in page any other way, and never use another person\'s browser than the one tavya chose.',
+].join('\n');
+
 export const STORE_TASKS: readonly StoreTask[] = [
   {
     // Its authority is fixed, as an autonomous project's: whoever installs it
@@ -238,6 +268,17 @@ export const STORE_TASKS: readonly StoreTask[] = [
       prompt: 'Do what this chat message asks. Your final message is posted back to the chat.',
       params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'chat.mention', recurring: true, title: '{{text}}' }] },
     },
+  },
+  {
+    // Logins are the organization's, so it is installed once, in the CEO
+    // project. It needs no computer: only tavya's tools and the person's browser.
+    id: RENEW_LOGIN_TEMPLATE_ID,
+    name: 'Sign back in to Claude before it expires',
+    summary: 'When a Claude sign-in has 3 days left, renews it in the Chrome of whoever signed it in: they click Allow.',
+    organizationWide: true,
+    task: { title: 'Sign back in to Claude before it expires', prompt: RENEW_LOGIN_PROMPT, authorization: { level: 'maintainer' },
+      permissionGrants: ['model-login:renew'],
+      params: { repeatable: true, confirm: AUTO_CONFIRM, computer: { provider: 'none' }, triggers: [RENEW_LOGIN_TRIGGER] } },
   },
   {
     // The project's Authorizer (src/domain/judge.ts): saved, never run, it decides

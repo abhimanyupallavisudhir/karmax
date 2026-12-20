@@ -38,6 +38,7 @@ import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 import { isAuthorizerSelector } from '../domain/authorizer.js';
+import { RENEW_MODEL_LOGIN_DESCRIPTION, RENEW_MODEL_LOGIN_PARAMETERS } from '../domain/model-login-sign-in.js';
 import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
@@ -783,6 +784,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   // A person's own browser through their tavya extension (wiki features/browser-extension).
   { name: 'person_browser', description: PERSON_BROWSER_DESCRIPTION, parameters: PERSON_BROWSER_PARAMETERS },
+  // A model login's sign-in renewed in its signer's browser (task #1624; wiki features/model-logins).
+  { name: 'renew_model_login', description: RENEW_MODEL_LOGIN_DESCRIPTION, parameters: RENEW_MODEL_LOGIN_PARAMETERS },
   // ─── task list operations ────────────────────────────────────────────────
   // These mirror the platform MCP server one-for-one. They used to exist ONLY
   // there, so an agent in a remote/cloud world — which falls back to these
@@ -2151,6 +2154,9 @@ export function platformToolHandlers(
         return JSON.stringify({ ...result, saved: where, next: 'Open the saved PNG with your file reader to see it.' });
       }
       return JSON.stringify(result);
+    },
+    async renew_model_login(args) {
+      return JSON.stringify(await platformRequest('POST', '/api/model-logins/renew', { login: String(args?.login ?? '') }));
     },
     // ─── task list operations (mirroring the platform MCP server) ─────────
     async create_task(args) {

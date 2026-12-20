@@ -34,7 +34,7 @@ export const CAPABILITIES = [
   'queue:read', 'queue:write', 'workflow:read', 'workflow:install', 'workflow:edit',
   'profile:read', 'profile:write', 'skill:write',
   'diagnostic:read', 'process:read', 'process:kill',
-  'credential:read', 'credential:write', 'credential:reveal', 'connection:use', 'vault:store', 'payment:read', 'payment:write', 'use-card:*',
+  'credential:read', 'credential:write', 'credential:reveal', 'model-login:renew', 'connection:use', 'vault:store', 'payment:read', 'payment:write', 'use-card:*',
   'settings:read', 'settings:write', 'subscription:gift',
   'authorization:read', 'authorization:write', 'user:read', 'user:write',
   // Workflow decisions are discoverable capabilities too. Authorization selects
@@ -249,6 +249,7 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['credential:read', 'View credential metadata', 'Discover credential handles, vault items, and non-secret policy.'],
       ['connection:use', 'Use connected apps', 'Execute app tools using accounts explicitly shared with the task or project.'],
       ['credential:write', 'Manage credentials', 'Create, rename, replace, and delete credentials and vault items, tighten their policies, and deny credential requests.'],
+      ['model-login:renew', 'Renew model logins', 'Sign an existing subscription login back in as the same account, in the browser of the person who signed it in. Part of managing credentials.'],
       ['credential:reveal', 'Read the vault', 'Read any secret regardless of its policy: reveal it, loosen policies, change where it can be filled, approve credential requests, and connect password stores it is copied to. Takes effect only through an organization-wide grant.'],
       ['vault:store', 'Store new credentials', 'Write newly created credentials (accounts an agent registered) back into the vault as items.'],
       ['payment:read', 'View payments', 'Inspect payment methods, limits, and transactions.'],
@@ -318,6 +319,9 @@ export function capMatches(pattern: Capability, cap: Capability): boolean {
   // Managing repositories always included creating them: `repository:create`
   // is its narrow part, so no grant of `repository:write` loses it.
   if (pattern === 'repository:write' && cap === 'repository:create') return true;
+  // Renewing a model login as the same account is the narrow part of managing
+  // credentials: whoever manages them holds it (task #1624).
+  if ((pattern === 'credential:write' || pattern === 'credential:*') && cap === 'model-login:renew') return true;
   // Vault read access is newer than `credential:*`, which Administrators,
   // their tasks and customized profiles have long held. Only an explicit grant
   // (or `*`) confers it, so no stored authorization gains it silently.
@@ -404,6 +408,7 @@ export const TOOL_CAPABILITY: Record<string, KnownCapability> = {
   check_agent_mail: 'credential:read', enroll_passkey: 'credential:read', generate: 'connection:use',
   use_passkey: 'credential:read', save_passkey: 'vault:store',
   use_session: 'credential:read', save_session: 'vault:store', person_browser: 'connection:use',
+  renew_model_login: 'model-login:renew',
   list_payments: 'payment:read', manage_payments: 'payment:write',
   list_users: 'user:read', manage_users: 'user:write',
   list_authorization: 'authorization:read', manage_authorization: 'authorization:write',
