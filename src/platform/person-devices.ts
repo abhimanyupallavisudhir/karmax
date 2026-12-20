@@ -167,7 +167,8 @@ export class PersonDevices {
     const { store } = this.deps;
     const key = waitKey(need.user, need.kind, taskId);
     const prior = await this.parse(key);
-    const cause = this.presence.has(need.kind) ? await this.cause(need) : undefined;
+    // Without the hubs (an activity's askIfStuck) the cause is unknown here: keep the one the refusal recorded.
+    const cause = this.presence.has(need.kind) ? await this.cause(need) : prior?.cause;
     const now = this.now();
     const waiter: DeviceWaiter = { at: prior?.at ?? now, lastAt: now, ...(need.minVersion ? { minVersion: need.minVersion } : {}),
       ...(need.feature ? { feature: need.feature } : {}), ...(cause ? { cause } : {}) };
@@ -507,9 +508,11 @@ export class PersonDevices {
     for (const { taskId } of ask.tasks) {
       await store.kvDelete(askedKey(taskId, device.user, device.kind));
       // A task listed without a waiter of its own (woken earlier by an older device, a waiter given up on) is
-      // parked on this step: it hears no wake from `online`, so it is told to look again.
+      // parked on this step: it hears no wake from `online`, so it is told to look again. One whose waiter
+      // this device does not satisfy (re-refused for a newer version than the step's) still waits on that
+      // waiter: nudged now, it could end its turn before it is told the version is too old.
       const row = await this.parse(waitKey(device.user, device.kind, taskId));
-      if (!row || !satisfies(device, row)) await this.nudge(taskId);
+      if (!row) await this.nudge(taskId);
     }
   }
 
