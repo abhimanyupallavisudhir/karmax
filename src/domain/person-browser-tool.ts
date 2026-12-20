@@ -16,6 +16,7 @@ export const PERSON_BROWSER_DESCRIPTION =
   + 'take_snapshot (an accessibility tree with uids), click {uid, dbl_click?}, fill {uid, value} or {elements: [{uid, value}]}, type_text {text?, key? e.g. "Enter", "Control+A"}, '
   + 'take_screenshot {file_path?, full_page?} (saved as a PNG in your world: look at it with your file reader), list_console_messages, wait_for {text, timeout_ms?}, '
   + 'upload_file {uid, file_path} (a file of your world). page_id picks a page (default: the last one used). '
+  + 'To type a saved login (username, password, one-time code, key) never use fill: call fill_credential {item_id|domain, field, uid, page_id?} — the value never reaches you. '
   + 'Only sites the person allows: a new one, or a sensitive one (email, banking, payments, password managers, government, sign-in such as accounts.google.com), '
   + 'raises a request card for them, each sensitive site on its own even under an allowed one; a page that goes to such a site asks too. Only tavya itself is never open. The person is asked first for the one step that commits money (Place order, Pay, Buy now, Subscribe for a price, Donate, card fields) '
   + 'and for security or identity changes (password, email, phone, 2FA, API keys, authorizing an app, adding or removing members, deleting an account); '

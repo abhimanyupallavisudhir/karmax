@@ -12,6 +12,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import https from 'node:https';
+import { spawnSync } from 'node:child_process';
 import net from 'node:net';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { chromium, type BrowserContext, type Locator, type Page, type Worker } from 'playwright';
@@ -27,6 +29,21 @@ const SHOTS = process.env.KARMAX_SHOTS;
 let h: Harness, gateway: Awaited<ReturnType<Harness['startGateway']>>, identity: IdentityService;
 let context: BrowserContext, worker: Worker, site: http.Server, sitePort = 0, url = '', cookie = '', userId = '';
 let profile = '';
+// Vault logins typed blind (fill_credential with a uid): https pages, since a vault value is typed only into one.
+let secureSite: https.Server, securePort = 0;
+const SECURE_PAGES: Record<string, string> = {
+  'login.acme.example/': `<!doctype html><title>Sign in</title><h1>Sign in to Acme</h1>
+    <form action="/done" method="post"><label>Email <input id="email" name="email" autocomplete="username"></label>
+    <label>Password <input id="pw" type="password" name="password" autocomplete="current-password"></label><button type="submit">Sign in</button></form>
+    <button onclick="pw.type = pw.type === 'password' ? 'text' : 'password'">Show password</button>
+    <label>Echo <input id="echo" readonly></label>
+    <script>pw.addEventListener('input', () => { sessionStorage.setItem('typed', pw.value); echo.value = pw.value; }); echo.value = sessionStorage.getItem('typed') || '';</script>
+    <iframe title="Partner offers" src="https://ads.acme.example:SPORT/frame"></iframe>`,
+  'ads.acme.example/frame': '<!doctype html><title>Offers</title><label>Offer password <input id="pw" type="password"></label>',
+  'www.acme.example/': '<!doctype html><title>Acme</title><h1>Acme</h1><iframe title="Acme sign-in" src="https://login.acme.example:SPORT/frame"></iframe>',
+  'login.acme.example/frame': '<!doctype html><title>Embedded sign-in</title><label>Frame password <input id="pw" type="password"></label>',
+  'other.example/': '<!doctype html><title>Other</title><label>Other password <input id="pw" type="password" autofocus></label>',
+};
 const previousGateway = process.env.KARMAX_GATEWAY_URL;
 const requests: string[] = [];
 
@@ -57,6 +74,18 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve));
   sitePort = (site.address() as { port: number }).port;
+  const tlsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-ext-tls-'));
+  spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=acme.example',
+    '-keyout', path.join(tlsDir, 'tls.key'), '-out', path.join(tlsDir, 'tls.crt')], { stdio: 'ignore' });
+  secureSite = https.createServer({ key: fs.readFileSync(path.join(tlsDir, 'tls.key')), cert: fs.readFileSync(path.join(tlsDir, 'tls.crt')) }, (req, res) => {
+    const host = String(req.headers.host ?? '').replace(/:\d+$/, '');
+    const body = SECURE_PAGES[`${host}${req.url}`];
+    res.writeHead(body ? 200 : 404, { 'content-type': 'text/html' });
+    res.end((body ?? 'not found').replaceAll('SPORT', String(securePort)));
+  });
+  await new Promise<void>((resolve) => secureSite.listen(0, '127.0.0.1', resolve));
+  securePort = (secureSite.address() as { port: number }).port;
+  fs.rmSync(tlsDir, { recursive: true, force: true });
 
   const port = await findFreePortFrom(49310);
   identity = await IdentityService.open(':memory:', { baseURL: `http://127.0.0.1:${port}` });
@@ -75,7 +104,7 @@ beforeAll(async () => {
   context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: true, viewport: { width: 1200, height: 800 }, locale: 'en-US',
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
     args: ['--no-sandbox', `--disable-extensions-except=${EXTENSION}`, `--load-extension=${EXTENSION}`,
-      '--host-resolver-rules=MAP *.example 127.0.0.1'] });
+      '--host-resolver-rules=MAP *.example 127.0.0.1', '--ignore-certificate-errors'] });
   context.setDefaultTimeout(15_000);
   worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
   const [name, value] = cookie.split('=');
@@ -88,6 +117,7 @@ afterAll(async () => {
   await h?.stop();
   await identity?.close();
   site?.close();
+  secureSite?.close();
   if (profile) fs.rmSync(profile, { recursive: true, force: true });
   if (previousGateway === undefined) delete process.env.KARMAX_GATEWAY_URL; else process.env.KARMAX_GATEWAY_URL = previousGateway;
 });
@@ -632,6 +662,116 @@ it('a VPN switch silently kills its socket: it notices within a minute, says so,
     await network.close();
   }
 }, 240_000);
+
+it('types a vault login blind into the person’s browser: only on the item’s own origin, frame by frame; masked while the page lasts', async () => {
+  const PASSWORD = 'Acme-Vault-Pass-73619';
+  const item = await api('POST', '/api/user/vault/items', { type: 'login', label: 'Acme', domains: ['login.acme.example'], username: 'ada@acme.example',
+    secrets: { password: PASSWORD } });
+  const repo = await h.makeRepo(newId('fill'));
+  const project = await h.store.createProject(newId('Fill'), { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
+  await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
+  const call = (name: string, args: Record<string, unknown>) => `@tool ${name} ${JSON.stringify(args)}`;
+  const login = `https://login.acme.example:${securePort}/`;
+  const task = await api('POST', `/api/projects/${project.id}/tasks`, { title: 'Sign in to Acme', workflow: 'software-dev',
+    params: { 'agent:do': { provider: 'mock' }, prompt: `${call('person_browser', { action: 'new_page', url: login })}\n${call('person_browser', { action: 'take_snapshot' })}\n@pause 60` } });
+  const view = async () => h.client.workflow.getHandle(task.id).query<any>('view');
+  const replies = async () => (await view()).messages.filter((m: any) => m.role === 'agent' || m.role === 'assistant').map((m: any) => String(m.text));
+  let seen = 0;
+  /** One turn of the agent: what each tool answered (its first line, as the mock agent reports it). */
+  const turn = async (text?: string) => {
+    if (text) await h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text: `${text}\n@pause 60` });
+    try {
+      await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen);
+    } catch (error) {
+      const v = await view();
+      const cards = await api('GET', `/api/tasks/${task.id}/elicitations`);
+      throw new Error(`no reply: stage ${v.stage}, waiting ${JSON.stringify(v.waitingFor)}, cards ${JSON.stringify(cards)}, hub ${JSON.stringify(gateway.gateway.browserHub.online(userId).map((c: any) => ({ id: c.id, ready: c.ws.readyState, policy: { version: c.policy.version, acked: c.policy.acked }, decides: c.decides, credentials: c.credentials, connectedAt: c.connectedAt, attached: [...c.attached.keys()] })))}, last ${JSON.stringify(v.messages.slice(-3))}`, { cause: error });
+    }
+    const all = await replies();
+    seen = all.length;
+    return all.at(-1)!.split('\n').filter((line: string) => /^(person_browser|fill_credential): /.test(line)).map((line: string) => JSON.parse(line.slice(line.indexOf(': ') + 2)));
+  };
+  const uidOf = (snapshot: string, name: RegExp) => {
+    const line = snapshot.split('\n').find((l) => /uid=\d+ textbox/.test(l) && name.test(l));
+    if (!line) throw new Error(`no ${name} in\n${snapshot}`);
+    return line.match(/uid=(\d+)/)![1]!;
+  };
+  /** The agent's tab on `host` (Playwright sees every tab of the profile). */
+  const tab = (host: string) => context.pages().find((p) => p.url().includes(host))!;
+  const everything: string[] = [];
+
+  // 1. The sign-in page: its own fields, and a frame of another origin (ads.acme.example) with a password field in it.
+  const [opened, snap] = await turn();
+  expect(opened).toMatchObject({ status: 'done' });
+  everything.push(JSON.stringify(snap));
+  const pw = uidOf(snap.snapshot, /"Password"/), email = uidOf(snap.snapshot, /"Email"/);
+  expect(snap.snapshot).toMatch(/Iframe "Partner offers"[\s\S]*Offer password/);
+
+  // 2. Username and password typed blind: the page has them, the agent never did.
+  const [user, pass, after] = await turn([call('fill_credential', { item_id: item.id, field: 'username', uid: email }),
+    call('fill_credential', { item_id: item.id, field: 'password', uid: pw }), call('person_browser', { action: 'take_snapshot' })].join('\n'));
+  expect(user).toMatchObject({ status: 'done', filled: true, origin: `https://login.acme.example:${securePort}` });
+  expect(pass).toMatchObject({ status: 'done', filled: true });
+  const page = tab('login.acme.example');
+  expect(await page.locator('#email').inputValue()).toBe('ada@acme.example');
+  expect(await page.locator('#pw').inputValue()).toBe(PASSWORD);
+  // The snapshot masks the password field, and the page's own copy of it (its echo).
+  expect(after.snapshot).toMatch(/textbox "Password" value="••••"/);
+  expect(after.snapshot).toMatch(/textbox "Echo"[^\n]*value="••••"/);
+  everything.push(JSON.stringify([user, pass, after]));
+
+  // 3. "Show password" makes it a text field: still masked, it is the value tavya filled.
+  const show = after.snapshot.split('\n').find((l: string) => /button "Show password"/.test(l)).match(/uid=(\d+)/)[1];
+  const [clicked, unmasked] = await turn([call('person_browser', { action: 'click', uid: show }), call('person_browser', { action: 'take_snapshot' })].join('\n'));
+  expect(clicked).toMatchObject({ status: 'done' });
+  expect(await page.locator('#pw').getAttribute('type')).toBe('text');
+  expect(unmasked.snapshot).toMatch(/textbox "Password" value="••••"/);
+  everything.push(JSON.stringify([clicked, unmasked]));
+
+  // 4. The field inside the other origin's frame: refused, its field left empty.
+  const [refused] = await turn(call('fill_credential', { item_id: item.id, field: 'password', uid: uidOf(unmasked.snapshot, /"Offer password"/) }));
+  expect(refused).toMatchObject({ status: 'refused', code: 'origin_mismatch', origin: `https://ads.acme.example:${securePort}` });
+  expect(await page.frameLocator('iframe').locator('#pw').inputValue()).toBe('');
+  everything.push(JSON.stringify(refused));
+
+  // 5. A reload forgets what was filled (memory only, per page): the page's own copy shows again — it is the page's now.
+  const [reloaded, fresh] = await turn([call('person_browser', { action: 'navigate_page', type: 'reload' }), call('person_browser', { action: 'take_snapshot' })].join('\n'));
+  expect(reloaded).toMatchObject({ status: 'done' });
+  // (What reaches the conversation is redacted by tavya as a value this task used: the last line of defence, not this one.)
+  expect(fresh.snapshot).toMatch(new RegExp(`textbox "Echo" value="(\\[redacted\\]|${PASSWORD})"`));
+  expect(await inExtension<object>('chrome.storage.local.get(null)').then(JSON.stringify)).not.toContain(PASSWORD);
+  expect(await inExtension<object>('chrome.storage.session.get(null)').then(JSON.stringify)).not.toContain(PASSWORD);
+
+  // 6. After the page went elsewhere, the uid from before is refused: nothing is typed in the page it went to.
+  const staleUid = uidOf(fresh.snapshot, /"Password"/);
+  const [moved, stale] = await turn([call('person_browser', { action: 'navigate_page', url: `https://other.example:${securePort}/` }),
+    call('fill_credential', { item_id: item.id, field: 'password', uid: staleUid })].join('\n'));
+  expect(moved).toMatchObject({ status: 'done' });
+  expect(stale).toMatchObject({ status: 'refused' });
+  expect(['stale_uid', 'origin_mismatch']).toContain(stale.code);
+  expect(await tab('other.example').locator('#pw').inputValue()).toBe('');
+  everything.push(JSON.stringify([moved, stale]));
+
+  // 7. A page of another site that embeds the item's own origin in a frame: the field in that frame is filled.
+  const [embedding, embedded] = await turn([call('person_browser', { action: 'navigate_page', url: `https://www.acme.example:${securePort}/` }),
+    call('person_browser', { action: 'take_snapshot' })].join('\n'));
+  expect(embedding).toMatchObject({ status: 'done' });
+  expect(embedded.snapshot).toMatch(/Iframe "Acme sign-in"[\s\S]*Frame password/);
+  const [inFrame, masked] = await turn([call('fill_credential', { item_id: item.id, field: 'password', uid: uidOf(embedded.snapshot, /"Frame password"/) }),
+    call('person_browser', { action: 'take_snapshot' })].join('\n'));
+  expect(inFrame).toMatchObject({ status: 'done', filled: true, origin: `https://login.acme.example:${securePort}` });
+  expect(await tab('www.acme.example').frameLocator('iframe').locator('#pw').inputValue()).toBe(PASSWORD);
+  expect(masked.snapshot).toMatch(/textbox "Frame password" value="••••"/);
+  everything.push(JSON.stringify([embedding, embedded, inFrame, masked]));
+
+  // The agent never held it: no answer of its turns but the one after the reload carries the value (nor needed redacting), nor do the logs.
+  for (const text of everything) { expect(text).not.toContain(PASSWORD); expect(text).not.toContain('[redacted]'); }
+  expect(JSON.stringify((await api('GET', '/api/user/browser')).log)).not.toContain(PASSWORD);
+  expect(JSON.stringify(await inExtension<object>(`chrome.storage.local.get('log')`))).not.toContain(PASSWORD);
+  const log = (await api('GET', '/api/user/browser')).log.filter((e: any) => e.taskId === task.id && e.action === 'fill_credential');
+  expect(log.map((e: any) => e.outcome)).toEqual(expect.arrayContaining(['done']));
+  await h.client.workflow.getHandle(task.id).cancel();
+}, 300_000);
 
 it('signs out: its tokens are revoked and forgotten, the popup offers Sign in, and it stays offline', async () => {
   const { auth } = await inExtension<{ auth: { refresh: string } }>(`chrome.storage.local.get('auth')`);

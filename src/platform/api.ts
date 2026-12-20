@@ -5933,12 +5933,64 @@ export class KarmaxApi {
   }
 
   /**
+   * Whether `caller` may decide a spend, and else whom it waits on, and which
+   * of their linked accounts could (wiki features/permission-engine § A
+   * decision's scope). The one answer every place a spend's Approve is drawn
+   * gives — the task page's buttons (withSpendDeciders), its Status ask and
+   * For me's row (decideTaskRequest), an organization's payments — and its
+   * route judges a click by (the gateway's decideSpend): pramana#292 showed an
+   * Approve its route refused. `card` is the card that would pay, when the
+   * caller has bound it already.
+   */
+  async spendDecision(token: string, caller: ScopedToken,
+    request: { id: string; taskId: string; projectId?: string; organizationId: string; cardId?: string | null },
+    opts: { verb?: 'approve' | 'deny'; card?: import('../autonomy/payments.js').Card } = {}) {
+    const card = opts.card ?? (request.cardId ? await this.deps.store.getCard(request.cardId).catch(() => undefined) : undefined);
+    const asker = await this.authz.principalOf(caller, token);
+    const projectId = request.projectId ?? await this.deps.store.taskProjectIdAsync(request.taskId);
+    const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'spend', verb: opts.verb ?? 'approve',
+      organizationId: request.organizationId, request: { ...request, ...(projectId ? { projectId } : {}) }, ...(card ? { card } : {}) } as never);
+    if (decision.allow) return { card, asker, decision };
+    const waitingOn = decision.whoCanGrantText ?? (decision.whoCanGrant?.length ? await this.authz.names(decision.whoCanGrant) : undefined);
+    // One of the person's own other accounts that decides it: they open it there (#1596's linked accounts).
+    const userId = speakingUser(caller);
+    const deciders = new Set(decision.whoCanGrant ?? []);
+    const linkedId = userId ? (await this.deps.store.linkedAccounts(userId)).find((id) => deciders.has(`user:${id}`)) : undefined;
+    const linked = linkedId ? { userId: linkedId, name: (await this.deps.store.userDisplayName(linkedId)) ?? 'your other account' } : undefined;
+    return { card, asker, decision, ...(waitingOn ? { waitingOn } : {}), ...(linked ? { linked } : {}) };
+  }
+
+  /**
+   * A task's spend buttons, as `reader` may use them (wiki features/permission-engine § A decision's scope):
+   * an open spend's Approve and Deny carry `mayDecide`, and else whom it waits on and the reader's linked
+   * account that decides it. The console draws them from it, never for someone their route refuses.
+   */
+  private async withSpendDeciders(token: string, reader: ScopedToken, view: TaskView): Promise<TaskView> {
+    const actions = view.reviewInfo?.actions;
+    if (!actions?.some((action) => action.kind === 'payment' && action.requestId && !action.resolved)) return view;
+    const decided = new Map<string, Awaited<ReturnType<KarmaxApi['spendDecision']>> | undefined>();
+    for (const action of actions) {
+      if (action.kind !== 'payment' || !action.requestId || action.resolved || decided.has(action.requestId)) continue;
+      const request = await this.deps.store.getPaymentSpendRequest(action.requestId).catch(() => undefined);
+      decided.set(action.requestId, request && request.taskId === view.taskId
+        ? await this.spendDecision(token, reader, request).catch(() => undefined) : undefined);
+    }
+    return { ...view, reviewInfo: { ...view.reviewInfo!, actions: actions.map((action) => {
+      const answer = action.kind === 'payment' && action.requestId && !action.resolved ? decided.get(action.requestId) : undefined;
+      if (action.kind !== 'payment' || !action.requestId || action.resolved) return action;
+      if (!answer) return { ...action, mayDecide: false };
+      return { ...action, mayDecide: answer.decision.allow, ...(answer.waitingOn ? { waitingOn: answer.waitingOn } : {}),
+        ...(answer.linked ? { linkedDecider: answer.linked } : {}) };
+    }) } };
+  }
+
+  /**
    * `reader`'s part in one open request of a task (task #1093): whether they
    * may decide it — the same answer its own route gives, and its buttons
    * show — else whom it waits on, and its Ignore if they may use it.
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -6014,11 +6066,9 @@ export class KarmaxApi {
       case 'spend': {
         // A person's card: its owner (or the Authorizer they chose for it) alone decides — never payment:write;
         // an organization's or a project's card: payment:write there (wiki features/personal-items § Cards).
-        const card = raw.request.cardId ? await this.deps.store.getCard(raw.request.cardId).catch(() => undefined) : undefined;
-        const asker = await this.authz.principalOf(reader, token);
-        const decide = await this.authz.authorize(asker, { kind: 'decide-request', type: 'spend', verb: 'approve', organizationId,
-          request: { ...raw.request, projectId: task.projectId }, ...(card ? { card } : {}) } as never);
-        const waitingOn = decide.allow ? undefined : decide.whoCanGrantText ?? (decide.whoCanGrant?.length ? await this.authz.names(decide.whoCanGrant) : undefined);
+        // The one answer every Approve gives (spendDecision): the task page's, this card's, and its route's.
+        const { card, asker, decision: decide, waitingOn, linked } = await this.spendDecision(token, reader,
+          { ...raw.request, taskId: raw.request.taskId ?? task.id, projectId: task.projectId, organizationId });
         // A spend has no Ignore of its own: it is put aside on the list, as a question is.
         // Its answers are the task page's (src/agent/runtime.ts requestSpend): Approve (Retry once funded), on a person's
         // card also Always, and Deny — each through the spend's own route, which keeps every rule (budgets, the card's owner).
@@ -6061,7 +6111,8 @@ export class KarmaxApi {
           { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } },
           // Waiting on money: where to add it (it was the Summary card's "Fund in Stripe").
           ...(funding ? await this.budgets().fundingUrl({ ...raw.request, organizationId }).then((href) => href ? [{ label: 'Fund in Stripe', href }] : [], () => []) : [])];
-        return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}),
+        return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(linked ? { linkedDecider: linked } : {}),
+          ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}),
           ...(actions ? { actions } : {}) };
       }
       case 'relay': {
@@ -7204,6 +7255,7 @@ export class KarmaxApi {
       const reviewInfo = cleanedReviewFiles(view.reviewInfo);
       if (reviewInfo !== view.reviewInfo) view = { ...view, reviewInfo };
       view = await withSpendResolutions(this.deps.store, taskId, view);
+      view = await this.withSpendDeciders(token, viewer, view);
       view = await withReviewArtifacts(this.deps.store, taskId, view);
       if (computerResizable(view) && !(view.editableParams ?? []).includes('computer'))
         view = { ...view, editableParams: [...(view.editableParams ?? []), 'computer'] };

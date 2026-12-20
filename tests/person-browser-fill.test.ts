@@ -1,0 +1,295 @@
+// fill_credential into a person's own browser (wiki features/browser-extension § Vault logins):
+// the real gateway route (/api/vault/fill with a uid), the real PersonBrowser and vault,
+// and a stand-in for the extension on the other end of the hub. What it pins:
+// - the value reaches the extension only once it found the field fillable, and never
+//   an answer, the browser log, an audit row, kv, a card or anything written to stdout;
+// - whose browser: only an item that person may see themselves (their own, or one
+//   their reveal right covers), refused before any vault card, nothing resolved;
+// - an extension too old to type vault values is told so, nothing resolved or sent;
+// - the vault's own policy as for every fill (needs_approval parks a request);
+// - a change-password form asks on a card first, a sign-in form does not;
+// - the extension's refusal (another origin) reaches the agent without the value.
+// The extension itself in a real Chromium: tests/person-browser.browser.test.ts.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Gateway } from '../src/gateway/server.js';
+import { VaultItems } from '../src/autonomy/vault-items.js';
+import { Vault } from '../src/autonomy/vault.js';
+import { CredentialBroker } from '../src/autonomy/broker.js';
+import { TokenAuthority } from '../src/platform/tokens.js';
+import { AuthorizationService, organizationScope, projectScope } from '../src/platform/authorization.js';
+import { KarmaxBus } from '../src/contrib/bus.js';
+import { ContributionRegistry } from '../src/contrib/registry.js';
+import { Overlays } from '../src/store/overlays.js';
+import { WorldRegistry } from '../src/world/registry.js';
+import { findFreePortFrom } from '../src/util/ports.js';
+import { setRolloutStage } from '../src/platform/early-access.js';
+import { storeBackends } from './helpers/store-backends.js';
+import type { Store } from '../src/store/db.js';
+
+const ADA_PASSWORD = 'Ada-S3cret-Pass-9081';
+const TEAM_PASSWORD = 'Team-S3cret-Pass-4417';
+const SHARED_PASSWORD = 'Jane-S3cret-Pass-2265';
+
+type Command = { name: string; args: Record<string, unknown>; approved?: unknown };
+type Reply = { ok: true; data: Record<string, unknown> } | ({ ok: false; error: string; code?: string } & Record<string, unknown>);
+
+/** Everything printed while a test runs: none of it may hold a value. */
+const printed: string[] = [];
+beforeEach(() => {
+  printed.length = 0;
+  for (const method of ['log', 'warn', 'error', 'info'] as const)
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { printed.push(args.map(String).join(' ')); });
+});
+afterEach(() => { vi.restoreAllMocks(); });
+
+describe.each(storeBackends)('fill_credential in a person’s own browser ($name)', ({ open }) => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+  async function setup() {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'person-browser-fill-'));
+    cleanups.push(() => fs.rmSync(home, { recursive: true, force: true }));
+    const store: Store = await open();
+    cleanups.push(() => store.close());
+    store.connectUserNames(async () => [{ id: 'ada', name: 'Ada' }, { id: 'jane', name: 'Jane' }, { id: 'boss', name: 'Boss' }] as any);
+    await setRolloutStage(store, 'person-browser', 'on');
+    const org = (await store.createOrganization({ name: 'Firm', ownerUserId: 'boss' })).id;
+    await store.setOrganizationMembership(org, 'boss', 'owner');
+    for (const user of ['ada', 'jane']) await store.setOrganizationMembership(org, user, 'member');
+    const project = await store.createProject('Shop', {}, org);
+    const broker = new CredentialBroker(new Vault(path.join(home, 'vault')));
+    const organizationVault = new VaultItems(store, broker, home, org);
+    const own = await VaultItems.personal(store, broker, 'ada', home).save({ type: 'login', label: 'Ada’s shop', domains: ['shop.example.com'],
+      username: 'ada@example.test', secrets: { password: ADA_PASSWORD } });
+    // Jane's own, visible in the organization and usable by anyone's task without asking her: still not Ada's to see.
+    const janes = await VaultItems.personal(store, broker, 'jane', home).save({ type: 'login', label: 'Jane’s shop', domains: ['shop.example.com'],
+      secrets: { password: SHARED_PASSWORD }, policy: { use: 'auto', reveal: 'ask' }, sharing: { visibility: 'organization', ownTasks: 'allow', decides: 'me', people: { ada: 'use' } } as any });
+    const team = await organizationVault.save({ type: 'login', label: 'Team shop', domains: ['shop.example.com'], policy: { use: 'auto', reveal: 'ask' },
+      secrets: { password: TEAM_PASSWORD } });
+    const asking = await organizationVault.save({ type: 'login', label: 'Team bank', domains: ['bank.example.com'], policy: { use: 'ask', reveal: 'ask' },
+      secrets: { password: TEAM_PASSWORD } });
+    // The project's own item: its maintainers read it (wiki features/vault-encryption § owners).
+    const projects = await organizationVault.save({ type: 'login', label: 'Shop project login', domains: ['shop.example.com'], policy: { use: 'auto', reveal: 'ask' },
+      ownerProjectId: project.id, secrets: { password: TEAM_PASSWORD } });
+    const tokens = new TokenAuthority();
+    const authorization = await AuthorizationService.create(store);
+    // Boss reads the organization's vault (credential:reveal: a Super-administrator); Jane maintains the project; Ada is a member.
+    await authorization.grant('system', { principalId: 'user:boss', scopeKey: organizationScope(org), profileId: 'superadmin' } as any);
+    await authorization.grant('system', { principalId: 'user:jane', scopeKey: projectScope(project.id), profileId: 'maintainer' } as any);
+    const gateway = await Gateway.create({ store, broker, bus: new KarmaxBus(), tokens, authorization,
+      contributions: new ContributionRegistry(), overlays: new Overlays(), client: {} as any,
+      api: { viaParent: async () => undefined, tellParentOf: async () => undefined, routeCredentialRequest: async () => undefined, credentialAuthorizerRoute: async () => undefined } as any,
+      taskQueue: 'test', staticDir: home, agentInfo: { provider: 'mock', reason: 'person browser fill' }, worlds: new WorldRegistry(),
+    } as any);
+    const running = await gateway.listen(await findFreePortFrom(48_700));
+    cleanups.push(() => running.close());
+
+    // The extension, standing in: one browser per person; what it was sent; how it answers.
+    const sent: Array<{ userId: string } & Command> = [];
+    const browsers = new Map<string, any>();
+    const browser = (userId: string, credentials = true) => {
+      const connection = { id: `c-${userId}`, userId, grantId: `g-${userId}`, device: { id: `d-${userId}`, browser: 'Chrome', version: credentials ? '1.3.0' : '1.2.0' },
+        pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials, pending: new Map(), alive: true, lastHeard: Date.now(),
+        connectedAt: Date.now(), policy: { version: 0, json: '', acked: 0, waiters: [] }, ws: { readyState: 1 } };
+      browsers.set(userId, connection);
+      return connection;
+    };
+    let respond: (command: Command) => Reply = (command) => fillable(command);
+    const hub = (gateway as any).browserHub;
+    Object.assign(hub, {
+      pick: (userId: string) => browsers.get(userId),
+      online: (userId: string) => browsers.has(userId) ? [browsers.get(userId)] : [],
+      whenOnline: async () => false,
+      pushPolicy: (connection: any, policy: unknown) => { connection.policy.json = JSON.stringify(policy); connection.policy.version++; connection.policy.acked = connection.policy.version; return connection.policy.version; },
+      policyHeld: async () => true,
+      commandOn: async (connection: any, command: Command) => {
+        sent.push({ userId: connection.userId, name: command.name, args: { ...command.args }, ...(command.approved ? { approved: command.approved } : {}) });
+        return respond(command);
+      },
+    });
+
+    const task = async (userId: string) => store.createTask({ projectId: project.id, title: 'Sign in for me', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: '' }, createdBy: { kind: 'user', userId } });
+    const tokenFor = async (taskId: string) => (await tokens.mint({ taskId, projectId: project.id, organizationId: org, principal: `task:${taskId}`,
+      profileId: 'test', ceiling: ['*'], grantorCaps: ['*'] })).token;
+    const fill = async (taskId: string, body: Record<string, unknown>) => {
+      const response = await fetch(`${running.url}/api/vault/fill`, { method: 'POST',
+        headers: { authorization: `Bearer ${await tokenFor(taskId)}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const text = await response.text();
+      return { status: response.status, text, body: JSON.parse(text) };
+    };
+    const elicitations = () => (gateway as any).elicitations();
+    return { store, org, gateway, sent, browser, task, fill, own, janes, team, asking, projects, elicitations, organizationVault,
+      respondWith: (fn: typeof respond) => { respond = fn; } };
+  }
+
+  /** The stand-in extension finding the field fillable: checked without a value, written with one. */
+  function fillable(command: Command): Reply {
+    if (command.name !== 'fill_credential') return { ok: true, data: { page_id: 1, url: 'https://shop.example.com/login', site: 'example.com' } };
+    const page = { page_id: 1, url: 'https://shop.example.com/login', title: 'Sign in', site: 'example.com' };
+    return typeof command.args.value === 'string'
+      ? { ok: true, data: { ...page, filled: true, origin: 'https://shop.example.com' } }
+      : { ok: true, data: { ...page, checked: true, origin: 'https://shop.example.com' } };
+  }
+
+  /** None of these may hold `value`: the HTTP answer, the browser log, audit rows, every kv row, cards, stdout. */
+  async function nowhere(f: Awaited<ReturnType<typeof setup>>, value: string, answers: string[]) {
+    for (const text of answers) expect(text).not.toContain(value);
+    expect(JSON.stringify(await (f.gateway as any).personBrowser.log('ada', 500))).not.toContain(value);
+    expect(JSON.stringify(await (f.gateway as any).personBrowser.log('boss', 500))).not.toContain(value);
+    expect(JSON.stringify(await f.store.auditRecent(2000))).not.toContain(value);
+    expect(JSON.stringify(await f.store.kvEntries(''))).not.toContain(value);
+    expect(printed.join('\n')).not.toContain(value);
+  }
+
+  it('types the owner’s own item: the value goes to their extension only, after the field was found fillable', async () => {
+    const f = await setup();
+    f.browser('ada');
+    const own = await f.task('ada');
+    const answer = await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '12' });
+    expect(answer).toMatchObject({ status: 200, body: { status: 'done', filled: true, itemId: f.own.id, origin: 'https://shop.example.com' } });
+    // First checked without the value, then written with it: the domains and the masking are tavya's, the uid the agent's.
+    expect(f.sent.map((s) => [s.name, s.args.uid, s.args.domains, s.args.secret, s.args.value])).toEqual([
+      ['fill_credential', '12', ['shop.example.com'], true, undefined],
+      ['fill_credential', '12', ['shop.example.com'], true, ADA_PASSWORD],
+    ]);
+    // The username is typed the same way, and is not masked (it is not a secret).
+    expect((await f.fill(own.id, { itemId: f.own.id, field: 'username', uid: '11' })).body).toMatchObject({ status: 'done', filled: true });
+    expect(f.sent.at(-1)!.args).toMatchObject({ value: 'ada@example.test', secret: false });
+    // The person's log says what happened where, nothing typed.
+    expect((await (f.gateway as any).personBrowser.log('ada')).map((e: any) => [e.action, e.outcome])).toEqual([['fill_credential', 'done'], ['fill_credential', 'done']]);
+    await nowhere(f, ADA_PASSWORD, [answer.text]);
+  });
+
+  it('an agent cannot hand the extension a value of its own, nor send fill_credential through person_browser', async () => {
+    const f = await setup();
+    f.browser('ada');
+    const own = await f.task('ada');
+    await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '12', value: 'from-the-agent', domains: ['evil.example'] });
+    expect(f.sent.map((s) => s.args.value)).toEqual([undefined, ADA_PASSWORD]);
+    expect(f.sent.every((s) => JSON.stringify(s.args.domains) === '["shop.example.com"]')).toBe(true);
+    const direct = await (f.gateway as any).personBrowser.run({ taskId: own.id, role: 'do', token: 't', action: 'fill_credential', args: { uid: '12', value: 'x' } });
+    expect(direct).toMatchObject({ status: 'refused', code: 'bad_request' });
+    expect(f.sent).toHaveLength(2);
+    // A uid and a selector at once, or neither: the agent says where.
+    expect((await f.fill(own.id, { itemId: f.own.id, uid: '12', selector: '#pw' })).status).toBe(400);
+    expect((await f.fill(own.id, { itemId: f.own.id })).status).toBe(400);
+  });
+
+  it('whose browser: only an item its person may see themselves; refused before any card, nothing resolved or sent', async () => {
+    const f = await setup();
+    f.browser('ada');
+    f.browser('boss');
+    const adas = await f.task('ada');
+    const before = (await f.store.auditRecent(2000)).filter((row: any) => /vault\.(use|reveal|resolve)/.test(row.action)).length;
+    // The organization's item: Ada (a member) has no reveal right over it.
+    const team = await f.fill(adas.id, { itemId: f.team.id, field: 'password', uid: '12' });
+    expect(team.body).toMatchObject({ status: 'refused', code: 'not_theirs' });
+    expect(team.body.reason).toMatch(/Ada can’t see “Team shop” themselves.*your own browser.*selector/);
+    // Jane's own item, which Ada's task may use: still Jane's to see, not Ada's.
+    const janes = await f.fill(adas.id, { itemId: f.janes.id, field: 'password', uid: '12' });
+    expect(janes.body).toMatchObject({ status: 'refused', code: 'not_theirs' });
+    // Even an item that asks before use: no card is raised for a fill that cannot happen.
+    const bank = await f.fill(adas.id, { itemId: f.asking.id, field: 'password', uid: '12' });
+    expect(bank.body).toMatchObject({ status: 'refused', code: 'not_theirs' });
+    expect(await f.organizationVault.requests({ taskId: adas.id })).toEqual([]);
+    expect(f.sent).toEqual([]);
+    expect((await f.store.auditRecent(2000)).filter((row: any) => /vault\.(use|reveal|resolve)/.test(row.action)).length).toBe(before);
+    // Nor the project's own item: Ada does not maintain the project.
+    expect((await f.fill(adas.id, { itemId: f.projects.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'refused', code: 'not_theirs' });
+    expect(f.sent).toEqual([]);
+    // Someone who may read the organization's vault (credential:reveal) may take it in their own browser.
+    const boss = await f.task('boss');
+    expect((await f.fill(boss.id, { itemId: f.team.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'done', filled: true });
+    expect(f.sent.map((s) => [s.userId, s.args.value])).toEqual([['boss', undefined], ['boss', TEAM_PASSWORD]]);
+    // A project maintainer, the project's own item (not the organization's).
+    f.browser('jane');
+    const janesTask = await f.task('jane');
+    expect((await f.fill(janesTask.id, { itemId: f.projects.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'done', filled: true });
+    expect((await f.fill(janesTask.id, { itemId: f.team.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'refused', code: 'not_theirs' });
+    await nowhere(f, TEAM_PASSWORD, [team.text, janes.text, bank.text]);
+    await nowhere(f, SHARED_PASSWORD, [janes.text]);
+  });
+
+  it('an extension too old to type vault values is told to update, truthfully; nothing resolved or sent', async () => {
+    const f = await setup();
+    f.browser('ada', false);
+    const own = await f.task('ada');
+    const answer = await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '12' });
+    expect(answer.body).toMatchObject({ status: 'refused', code: 'update_extension' });
+    expect(answer.body.reason).toMatch(/Ada’s tavya extension \(1\.2\.0\) is too old .*version 1\.3\.0.*own browser/);
+    expect(f.sent).toEqual([]);
+  });
+
+  it('the vault’s own policy first, as for every fill: an item that asks parks a request, and nothing is sent', async () => {
+    const f = await setup();
+    f.browser('boss');
+    const boss = await f.task('boss');
+    const answer = await f.fill(boss.id, { itemId: f.asking.id, field: 'password', uid: '12' });
+    expect(answer.body).toMatchObject({ status: 'needs_approval', itemId: f.asking.id });
+    expect(answer.body.requestId).toBeTruthy();
+    expect(f.sent).toEqual([]);
+    // Approved once: the fill goes through, and the approval is spent.
+    await f.organizationVault.resolve(answer.body.requestId, { action: 'once', by: 'user:boss' });
+    expect((await f.fill(boss.id, { itemId: f.asking.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'done', filled: true });
+    expect((await f.fill(boss.id, { itemId: f.asking.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'needs_approval' });
+    await nowhere(f, TEAM_PASSWORD, [answer.text]);
+  });
+
+  it('a field on another origin (or in another site’s frame) is refused by the extension: the agent hears why, never the value', async () => {
+    const f = await setup();
+    f.browser('ada');
+    const own = await f.task('ada');
+    // It found the field fillable, then the frame went elsewhere before the write.
+    f.respondWith((command) => typeof command.args.value === 'string'
+      ? { ok: false, error: 'Refused: the field is on https://ads.example.net, which is not one of the credential’s sites (shop.example.com).', code: 'origin_mismatch', origin: 'https://ads.example.net' }
+      : fillable(command));
+    const answer = await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '30' });
+    expect(answer.body).toMatchObject({ status: 'refused', code: 'origin_mismatch', origin: 'https://ads.example.net' });
+    // Refused at the check: never resolved, never sent.
+    f.sent.length = 0;
+    f.respondWith(() => ({ ok: false, error: 'Refused: the field is on https://ads.example.net…', code: 'origin_mismatch', origin: 'https://ads.example.net' }));
+    expect((await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '30' })).body).toMatchObject({ status: 'refused', code: 'origin_mismatch' });
+    expect(f.sent.map((s) => s.args.value)).toEqual([undefined]);
+    // A page that echoes what was typed into what the extension reports: tavya takes it out of the answer.
+    f.respondWith((command) => typeof command.args.value === 'string'
+      ? { ok: true, data: { page_id: 1, url: 'https://shop.example.com/login', title: `Welcome ${String(command.args.value)}`, filled: true } } : fillable(command));
+    const echoed = await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '12' });
+    expect(echoed.body).toMatchObject({ status: 'done', title: 'Welcome ••••' });
+    await nowhere(f, ADA_PASSWORD, [answer.text, echoed.text]);
+  });
+
+  it('a change-password form asks on a card first (as fill does); a sign-in form does not', async () => {
+    const f = await setup();
+    f.browser('ada');
+    const own = await f.task('ada');
+    // The extension classifies the target as typing there would be (classify.js): a form changing a password is a security change.
+    f.respondWith((command) => command.approved ? fillable(command)
+      : { ok: false, error: 'Asks the person first: this changes how the account is secured (a change-password form).', code: 'needs_approval', kind: 'account', label: 'New password', site: 'example.com', rules: 2 });
+    const filling = f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '14' });
+    let card: any;
+    for (let i = 0; i < 200 && !card; i++) {
+      card = (await f.elicitations().records(own.id)).find((r: any) => r.status === 'open');
+      if (!card) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(card.request.message).toMatch(/^Fill \*\*“New password”\*\* on \*\*example\.com\*\* in your browser\?/);
+    expect(f.sent.map((s) => s.args.value)).toEqual([undefined]);
+    await f.elicitations().answer(own.id, card.id, 'ada', 'accept');
+    const answer = await filling;
+    expect(answer.body).toMatchObject({ status: 'done', filled: true });
+    expect(f.sent.map((s) => [s.approved, s.args.value])).toEqual([
+      [undefined, undefined],
+      [{ kind: 'account', label: 'New password', site: 'example.com' }, undefined],
+      [{ kind: 'account', label: 'New password', site: 'example.com' }, ADA_PASSWORD],
+    ]);
+    expect(JSON.stringify(await f.elicitations().records(own.id))).not.toContain(ADA_PASSWORD);
+    // A sign-in form's password asks nobody.
+    f.respondWith(fillable);
+    expect((await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'done', filled: true });
+    expect((await f.elicitations().records(own.id)).filter((r: any) => r.status === 'open')).toEqual([]);
+    await nowhere(f, ADA_PASSWORD, [answer.text]);
+  });
+});
