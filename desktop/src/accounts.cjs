@@ -123,23 +123,31 @@ class Accounts {
     const id = String(info.id);
     const drop = [];
     const elsewhere = this.slotOf(id);
+    // Whoever this slot held before is not here any more: the projects they put in Finder / File Explorer are
+    // not this person's (`orphans`: the caller takes them out). A slot only ever changes hands this way.
+    const before = this.accountOf(slot);
+    const orphans = before && before !== id ? this.syncedBy(slot) : [];
     if (elsewhere && elsewhere !== slot) {
       if (slot === this.state.adding) {
         this.state.adding = null;
         this.state.active = id;
+        // Anything the new slot set up belongs to the same person: it moves with them.
+        this.moveSync(slot, elsewhere);
         this.save();
         return { use: id, drop: [slot] };
       }
+      // The other slot goes; its projects are this person's, and stay theirs here.
       drop.push(elsewhere);
+      for (const project of orphans) delete this.state.sync[project];
+      this.moveSync(elsewhere, slot);
     }
-    // Whoever this slot held before is not here any more.
     for (const [other, entry] of Object.entries(this.state.accounts)) if (entry.slot === slot && other !== id) delete this.state.accounts[other];
     this.state.accounts[id] = { slot, name: String(info.name || '').slice(0, 200), email: String(info.email || '').slice(0, 320),
       ...(typeof info.image === 'string' && /^(https:|data:image\/)/.test(info.image) && info.image.length < 200_000 ? { image: info.image } : {}) };
     if (slot === this.state.adding) { this.state.adding = null; this.state.active = id; }
     if (!this.state.active || !this.state.accounts[this.state.active]) this.state.active = id;
     this.save();
-    return { drop };
+    return orphans.length ? { drop, orphans } : { drop };
   }
 
   /** Show an account. */
@@ -164,6 +172,10 @@ class Accounts {
 
   /** Mark an account's sign-in as ended (its device token was refused). */
   signedOut(slot) { return this.here(slot, {}); }
+
+  /** The projects a slot put in Finder / File Explorer. */
+  syncedBy(slot) { return Object.entries(this.state.sync).filter(([, owner]) => owner === slot).map(([project]) => project); }
+  moveSync(from, to) { for (const project of this.syncedBy(from)) this.state.sync[project] = to; }
 
   /** Which slot added a project to Finder / File Explorer (unknown: the default one, as before several accounts). */
   syncOwner(projectId) { return this.state.sync[projectId] ?? DEFAULT; }

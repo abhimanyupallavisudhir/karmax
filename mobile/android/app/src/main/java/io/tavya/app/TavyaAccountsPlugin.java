@@ -8,12 +8,7 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
-import java.io.IOException;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -182,9 +177,10 @@ public class TavyaAccountsPlugin extends Plugin {
 
     /**
      * Forget a slot here (UI thread: WebView profiles): its sign-in on tavya (the
-     * session and the device token, best effort, in the background), its device
-     * token, offline files and browser storage, and the camera backup if it was its.
-     * Its offline edits not yet sent stay on the phone, as when signing out.
+     * device token revoked, else the session signed out; kept to try again until
+     * tavya hears it, PendingRevocations), its device token, offline files and
+     * browser storage, and the camera backup if it was its. Its offline edits not
+     * yet sent stay on the phone, as when signing out.
      */
     private void dropSlot(String gone) {
         Context app = getContext().getApplicationContext();
@@ -200,47 +196,17 @@ public class TavyaAccountsPlugin extends Plugin {
             TavyaServer server = TavyaServer.forSlot(app, gone);
             synchronized (server) {
                 refresh = DeviceToken.read(app, gone);
+                // Kept to end it before it is forgotten here: removed offline, it would stay signed in on tavya.
+                PendingRevocations.of(app).add(refresh, session);
                 DeviceToken.clear(app, gone);
             }
             TavyaServer.drop(gone);
+            PushTokenWorker.forget(app, gone);
             deleteTree(new File(TavyaOfflineFilesPlugin.slotDir(app, gone), "offline-files"));
             deleteTree(new File(app.getCacheDir(), Accounts.DEFAULT.equals(gone) ? "offline-open" : "offline-open-" + gone));
             if (CameraBackup.ownerSlot(app).equals(gone)) CameraBackup.reset(app);
-            signOutOnServer(origin, session, refresh);
+            if (!PendingRevocations.of(app).flush(PendingRevocations.http(origin))) RevocationWorker.enqueue(app);
         });
-    }
-
-    private static void signOutOnServer(String origin, String session, String refresh) {
-        if (session != null && !session.isEmpty()) {
-            post(origin + "/api/logout", "application/json", "{}", session, origin);
-        }
-        if (refresh != null) {
-            try {
-                post(origin + "/oauth/revoke", "application/x-www-form-urlencoded",
-                    "token=" + URLEncoder.encode(refresh, "UTF-8") + "&token_type_hint=refresh_token", null, null);
-            } catch (IOException ignored) { /* UTF-8 is always there */ }
-        }
-    }
-
-    private static void post(String url, String type, String body, String cookie, String origin) {
-        HttpURLConnection connection = null;
-        try {
-            connection = (HttpURLConnection) new URL(url).openConnection();
-            connection.setRequestMethod("POST");
-            connection.setInstanceFollowRedirects(false);
-            connection.setConnectTimeout(10_000);
-            connection.setReadTimeout(10_000);
-            connection.setRequestProperty("content-type", type);
-            if (cookie != null) connection.setRequestProperty("Cookie", cookie);
-            if (origin != null) connection.setRequestProperty("origin", origin);
-            connection.setDoOutput(true);
-            try (OutputStream out = connection.getOutputStream()) { out.write(body.getBytes(StandardCharsets.UTF_8)); }
-            connection.getResponseCode();
-        } catch (IOException ignored) {
-            // Offline: the session ends with its age, the token with its grant's.
-        } finally {
-            if (connection != null) connection.disconnect();
-        }
     }
 
     private static void deleteTree(File file) {

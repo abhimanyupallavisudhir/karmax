@@ -79,6 +79,30 @@ test('For me adds up the accounts signed in; a signed-out account counts nothing
   assert.equal(accounts.list(second).accounts.find((entry) => entry.id === 'u_nisada').signedOut, undefined);
 });
 
+test('the same person in two slots: the one kept also keeps the other’s Finder / File Explorer projects', () => {
+  const accounts = new Accounts({ dir: tmp(), random });
+  accounts.here(DEFAULT, ada);
+  const second = accounts.add();
+  accounts.here(second, nisada);
+  accounts.setSyncOwner('p_ada', DEFAULT);
+  accounts.setSyncOwner('p_nis', second);
+  // The second slot's page now says Ada (signed out and in as her there): the default slot goes, its projects come along.
+  assert.deepEqual(accounts.here(second, ada), { drop: [DEFAULT], orphans: ['p_nis'] });
+  assert.deepEqual(accounts.state.sync, { p_ada: second });
+  assert.equal(accounts.syncOwner('p_ada'), second);
+  // So a new account in the freed default slot inherits nothing.
+  assert.equal(accounts.add(), DEFAULT);
+  accounts.here(DEFAULT, nisada);
+  assert.deepEqual(accounts.syncedBy(DEFAULT), []);
+  assert.deepEqual(accounts.syncedBy(second), ['p_ada']);
+
+  // Adding the same person again: whatever the new slot set up goes back with them.
+  const third = accounts.add();
+  accounts.setSyncOwner('p_new', third);
+  assert.deepEqual(accounts.here(third, ada), { use: 'u_ada', drop: [third] });
+  assert.equal(accounts.syncOwner('p_new'), second);
+});
+
 test('removing one account leaves the others; the default slot is reused by the next Add (what an older app opens)', () => {
   const accounts = new Accounts({ dir: tmp(), random });
   accounts.here(DEFAULT, ada);

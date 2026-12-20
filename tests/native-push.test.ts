@@ -324,6 +324,8 @@ describe.each(storeBackends)('native push delivery ($name)', ({ open }) => {
       // A rotated token replaces only this person's row.
       const rotated = await f.store.savePushSubscription('other', { kind: 'fcm', token: 'shared-phone-2', platform: 'ios', alongside: true,
         signIn: 'grant_other', replaces: theirs.id });
+      // The same row, so the page's remembered device id still names it (turning push off finds it).
+      expect(rotated.id).toBe(theirs.id);
       expect((await f.store.listPushSubscriptions('other')).map((device) => device.id)).toEqual([rotated.id]);
       expect((await f.store.listPushSubscriptions('owner')).map((device) => device.id)).toEqual([mine.id]);
 

@@ -257,4 +257,66 @@ describe.skipIf(!runnable)('the desktop app with several accounts', () => {
     expect(now.shown).toBe(now.accounts[nisada.id]!.slot);
     expect(now.views).toEqual([now.accounts[nisada.id]!.slot]);
   });
+  it('removing one account wipes its storage, token and files, leaves the others as they were, and signs it out on tavya once online', async () => {
+    const ada = people['ada@acme.test']!, nisada = people['nisada@studio.test']!;
+    // Ada again, beside Niṣāda (the freed default slot).
+    await (await pageOf(nisada.id)).evaluate(() => (globalThis as any).Capacitor.Plugins.TavyaAccounts.add());
+    await expect.poll(async () => (await accountsNow()).adding).toBe('default');
+    const addPage = await shownPage();
+    await addPage.locator('#app-sign-in').waitFor();
+    await signInFrom(addPage, ada.email);
+    await expect.poll(async () => (await accountsNow()).accounts[ada.id]?.slot).toBe('default');
+    const nisadaSlot = (await accountsNow()).accounts[nisada.id]!.slot;
+    const adaPage = await pageOf(ada.id), nisadaPage = await pageOf(nisada.id);
+    for (const page of [adaPage, nisadaPage]) await page.evaluate(() => (globalThis as any).localStorage.setItem('draft-test', 'kept?'));
+    // Each account's offline files, and its device token where the keychain keeps one.
+    const dirOf = (slot: string) => desktop<string>('slotDir', slot);
+    const [adaDir, nisadaDir] = [await dirOf('default'), await dirOf(nisadaSlot)];
+    for (const dir of [adaDir, nisadaDir]) {
+      fs.mkdirSync(path.join(dir, 'offline-files'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'offline-files', 'marker'), 'x');
+    }
+    const nisadaToken = fs.existsSync(path.join(nisadaDir, 'device-token.bin'));
+    const desktopGrants = async (cookie: string) => ((await (await fetch(`${g.url}/api/user/app-grants`, { headers: { cookie } })).json()) as { grants: Array<{ clientId: string }> })
+      .grants.filter((grant) => grant.clientId === 'tavya-desktop').length;
+    expect(await desktopGrants(ada.cookie)).toBe(1);
+    const nisadaGrants = await desktopGrants(nisada.cookie);
+
+    // Offline: tavya can't be told at once.
+    await app.evaluate(() => {
+      const pending = (globalThis as any).tavyaDesktop.revocations();
+      pending.online = pending.fetcher;
+      pending.fetcher = async () => { throw new TypeError('fetch failed'); };
+    });
+    await nisadaPage.evaluate((id) => (globalThis as any).Capacitor.Plugins.TavyaAccounts.remove({ id }), ada.id);
+    await expect.poll(async () => Object.keys((await accountsNow()).accounts)).toEqual([nisada.id]);
+    expect((await accountsNow()).views).toEqual([nisadaSlot]);
+    // Ada's: cookies, storage, offline files and token gone.
+    const cookies = () => app.evaluate(async ({ session }, [url, slot]) => [
+      (await session.defaultSession.cookies.get({ url })).length,
+      (await session.fromPartition(`persist:tavya-${slot}`).cookies.get({ url })).length,
+    ], [g.url, nisadaSlot] as const);
+    await expect.poll(cookies).toEqual([0, 1]);
+    await expect.poll(() => fs.existsSync(path.join(adaDir, 'offline-files', 'marker'))).toBe(false);
+    expect(fs.existsSync(path.join(adaDir, 'device-token.bin'))).toBe(false);
+    // Niṣāda's: all as it was, still signed in.
+    expect(fs.existsSync(path.join(nisadaDir, 'offline-files', 'marker'))).toBe(true);
+    expect(fs.existsSync(path.join(nisadaDir, 'device-token.bin'))).toBe(nisadaToken);
+    expect(await nisadaPage.evaluate(() => (globalThis as any).localStorage.getItem('draft-test'))).toBe('kept?');
+    expect(await nisadaPage.evaluate(async () => (await fetch('/api/user/me')).status)).toBe(200);
+    expect(await desktopGrants(nisada.cookie)).toBe(nisadaGrants);
+    // Ada's sign-in is still live on tavya, and kept only to end it.
+    await expect.poll(() => app.evaluate(() => (globalThis as any).tavyaDesktop.revocations().size)).toBe(1);
+    expect(await desktopGrants(ada.cookie)).toBe(1);
+
+    // Back online: the next try ends it, and nothing is left to end.
+    expect(await app.evaluate(async () => {
+      const pending = (globalThis as any).tavyaDesktop.revocations();
+      pending.fetcher = pending.online;
+      return pending.flush();
+    })).toBe(0);
+    expect(await desktopGrants(ada.cookie)).toBe(0);
+    expect(await desktopGrants(nisada.cookie)).toBe(nisadaGrants);
+    expect(await nisadaPage.evaluate(async () => (await fetch('/api/user/me')).status)).toBe(200);
+  });
 });

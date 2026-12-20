@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { appGrantFixture, pkce, type AppGrantFixture } from './helpers/app-grants.js';
+import type { GatewayDeps } from '../src/gateway/server.js';
 
 /**
  * The phone apps sign in through the system browser (wiki features/phone-apps):
@@ -11,7 +12,8 @@ import { appGrantFixture, pkce, type AppGrantFixture } from './helpers/app-grant
  */
 const APP = 'tavya-app', REDIRECT = 'io.tavya.app://signed-in';
 let f: AppGrantFixture;
-beforeAll(async () => { f = await appGrantFixture(); });
+// Push to the phone app is set up (its sending is not under test here: registering is).
+beforeAll(async () => { f = await appGrantFixture({ nativePush: { available: async () => true } as unknown as GatewayDeps['nativePush'] }); });
 afterAll(async () => { await f.g.close(); });
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -261,6 +263,31 @@ describe('the apps\' device token', () => {
     expect((await refresh(revoked.token)).body.error).toBe('invalid_grant');
   });
 
+  it('moves an account\'s push row to the phone\'s new token from the app itself, as the same sign-in its page registered', async () => {
+    // The page (its cookie) registers this account's row for the phone's token, beside its other accounts.
+    const { cookie, token } = await signedInWithToken();
+    const phone = { kind: 'fcm', platform: 'ios', label: 'iPhone', alongside: true };
+    const row = await f.call('POST', '/api/user/push-subscriptions', { cookie }, { ...phone, token: 'a'.repeat(40) });
+    expect(row.status).toBe(200);
+    // FCM rotates the token while another account is on screen: the app sends it with this account's device token.
+    const access = (await refresh(token)).body.access_token;
+    const rotate = (bearer: string, value: string) => f.call('POST', '/api/user/push-subscriptions', { bearer },
+      { kind: 'fcm', platform: 'ios', token: value, rotated: true });
+    const moved = await rotate(access, 'b'.repeat(40));
+    expect(moved).toMatchObject({ status: 200, body: { id: row.body.id, label: 'iPhone' } });
+    const rows = (await f.g.store.listPushSubscriptions(f.user.id)).filter((device) => device.kind === 'fcm' && device.signIn);
+    expect(rows.map((device) => device.kind === 'fcm' && [device.id, device.token])).toEqual([[row.body.id, 'b'.repeat(40)]]);
+    // The page registering the new token itself (at its next start) keeps that one row.
+    expect((await f.call('POST', '/api/user/push-subscriptions', { cookie }, { ...phone, token: 'b'.repeat(40), replaces: row.body.id })).body.id).toBe(row.body.id);
+    // Turning push off from the page takes it away; a later rotation then adds nothing.
+    expect((await f.call('DELETE', `/api/user/push-subscriptions/${row.body.id}`, { cookie })).status).toBe(200);
+    expect((await rotate(access, 'c'.repeat(40))).status).toBe(404);
+    // An account that never turned push on on this phone gets no row from a rotation either.
+    const other = await signedInWithToken();
+    expect((await rotate((await refresh(other.token)).body.access_token, 'c'.repeat(40))).status).toBe(404);
+    expect((await f.g.store.listPushSubscriptions(f.user.id)).filter((device) => device.kind === 'fcm' && device.signIn)).toEqual([]);
+  });
+
   it('dies with the session\'s expiry, and using it does not extend the session', async () => {
     const { cookie, token, grantId } = await signedInWithToken();
     const before = (await grants()).find((grant) => grant.id === grantId);
@@ -315,6 +342,31 @@ describe('an app holding several accounts', () => {
 
     // A hint that is not a user id never starts a sign-in.
     expect(requestOf(await authorize('ada@example.test'))).toBeNull();
+  });
+
+  it('ignores login_hint from every other client, as before: an OIDC-style email hint still signs in', async () => {
+    const client = (await (await fetch(`${f.g.url}/oauth/register`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['http://127.0.0.1/callback'] }) })).json() as any).client_id;
+    const { verifier, challenge } = pkce();
+    const authorize = await fetch(`${f.g.url}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: client,
+      redirect_uri: 'http://127.0.0.1/callback', code_challenge: challenge, code_challenge_method: 'S256', login_hint: 'alice@x.com' })}`,
+    { redirect: 'manual' });
+    const id = requestOf(authorize)!;
+    expect(id).toBeTruthy();
+    const view = (await f.call('GET', `/api/oauth/authorizations/${id}`)).body;
+    expect(view.forAnotherAccount).toBeUndefined();
+    const approved = await f.call('POST', `/api/oauth/authorizations/${id}/approve`, { cookie: f.cookie }, {});
+    expect(approved.status).toBe(200);
+    const code = new URL(approved.body.redirectUri).searchParams.get('code')!;
+    const token = await f.form('/oauth/token', { grant_type: 'authorization_code', client_id: client, code,
+      redirect_uri: 'http://127.0.0.1/callback', code_verifier: verifier });
+    expect(token.body.access_token).toBeTruthy();
+    // A user id as hint is no different for it: someone else's never blocks the person signed in.
+    const other = pkce();
+    const second = requestOf(await fetch(`${f.g.url}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: client,
+      redirect_uri: 'http://127.0.0.1/callback', code_challenge: other.challenge, code_challenge_method: 'S256', login_hint: 'user_someone_else' })}`,
+    { redirect: 'manual' }))!;
+    expect((await f.call('POST', `/api/oauth/authorizations/${second}/approve`, { cookie: f.cookie }, {})).status).toBe(200);
   });
 
   it('answers whether this account can see a link, and nothing about one it cannot', async () => {

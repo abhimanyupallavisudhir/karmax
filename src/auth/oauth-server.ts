@@ -181,7 +181,9 @@ export class OAuthServer {
   async startDevice(input: { clientId?: string; name?: string; scope?: string; resource?: string; loginHint?: string }, verificationUri: string) {
     const client = await this.client(input.clientId);
     if (!client) throw new OAuthError('invalid_client', 'Unknown client_id', 401, false);
-    if (input.loginHint !== undefined && !/^[\w-]{1,128}$/.test(input.loginHint))
+    // As in authorize(): only tavya's own clients name an account by its user id; another client's hint is ignored.
+    const loginHint = [CLI_CLIENT_ID, ...APP_CLIENT_IDS].includes(client.clientId) ? input.loginHint || undefined : undefined;
+    if (loginHint !== undefined && !/^[\w-]{1,128}$/.test(loginHint))
       throw new OAuthError('invalid_request', 'login_hint must be a user id', 400, false);
     await this.maybeSweep();
     const deviceCode = crypto.randomBytes(32).toString('base64url');
@@ -195,7 +197,7 @@ export class OAuthServer {
       ...(input.name?.trim() ? { name: input.name.trim().slice(0, 100) } : {}),
       ...(scopeCeiling(input.scope) ? { requested: scopeCeiling(input.scope) } : {}),
       ...(input.resource ? { resource: input.resource } : {}),
-      ...(input.loginHint ? { loginHint: input.loginHint } : {}),
+      ...(loginHint ? { loginHint } : {}),
       expiresAt: Date.now() + DEVICE_TTL_MS, interval: DEVICE_INTERVAL_S };
     await this.store.kvSet(deviceKey(deviceCode), JSON.stringify(record));
     return { device_code: deviceCode, user_code: userCode, verification_uri: verificationUri,
@@ -286,7 +288,9 @@ export class OAuthServer {
     const resource = params.getAll('resource');
     if (resource.length > 1 || (resource[0] && !resources.includes(resource[0])))
       throw new OAuthError('invalid_target', 'Unknown resource; this server issues tokens only for itself');
-    const loginHint = params.get('login_hint') || undefined;
+    // Only the tavya apps send a user id here ("Sign in again" for one account). Any other client may send what
+    // OIDC suggests (an email, a name): it is a hint, and this server ignores it, as it always has.
+    const loginHint = APP_CLIENT_IDS.includes(client.clientId) ? params.get('login_hint') || undefined : undefined;
     if (loginHint !== undefined && !/^[\w-]{1,128}$/.test(loginHint)) throw new OAuthError('invalid_request', 'login_hint must be a user id');
     await this.maybeSweep();
     const id = crypto.randomBytes(18).toString('base64url');

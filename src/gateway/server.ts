@@ -6081,9 +6081,17 @@ export class Gateway {
             if (b.platform !== 'android' && b.platform !== 'ios') return this.json(res, 400, { error: 'platform must be android or ios' });
             if (b.replaces !== undefined && typeof b.replaces !== 'string') return this.json(res, 400, { error: 'replaces must be a device id' });
             if (b.alongside !== undefined && typeof b.alongside !== 'boolean') return this.json(res, 400, { error: 'alongside must be true or false' });
+            if (b.rotated !== undefined && typeof b.rotated !== 'boolean') return this.json(res, 400, { error: 'rotated must be true or false' });
             // An app holding several accounts (wiki features/apps-multi-account): this account's row beside the phone's
-            // others, lasting as long as this sign-in.
-            const signIn = b.alongside ? session.appGrant?.id ?? session.identitySessionId : undefined;
+            // others, lasting as long as this sign-in. Its page (a cookie) and the app (the grant's device token) name the
+            // same one: the console session the app grant stands for.
+            const signIn = b.alongside || b.rotated ? session.appGrant?.sessionId ?? session.appGrant?.id ?? session.identitySessionId : undefined;
+            // The phone's token rotated while this account was not on screen: the app moves this sign-in's row, if it has one.
+            if (b.rotated) {
+              if (!signIn) return this.json(res, 400, { error: 'rotated needs an app sign-in' });
+              const moved = await store.rotatePushDevice(subject.userId, { token, platform: b.platform, signIn, ...(typeof b.label === 'string' ? { label: b.label } : {}) });
+              return moved ? this.json(res, 200, shown(moved)) : this.json(res, 404, { error: 'Push is not on for this account on this phone.' });
+            }
             return this.json(res, 200, shown(await store.savePushSubscription(subject.userId,
               { kind: 'fcm', token, platform: b.platform, label: b.label, ...(b.replaces ? { replaces: b.replaces } : {}),
                 ...(b.alongside ? { alongside: true, ...(signIn ? { signIn } : {}) } : {}) })));

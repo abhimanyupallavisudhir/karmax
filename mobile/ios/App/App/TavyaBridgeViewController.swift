@@ -12,6 +12,8 @@ import WebKit
 class TavyaBridgeViewController: CAPBridgeViewController {
     /// The account slot this bridge's WebView keeps its storage in.
     private lazy var slot: String = AccountDataStores.supported ? AccountsStore.shared.shown() : DeviceToken.defaultSlot
+    /// Kept here: the notification router holds its handler weakly.
+    private var pushFilter: AccountPushFilter?
 
     override func webViewConfiguration(for instanceConfiguration: InstanceConfiguration) -> WKWebViewConfiguration {
         let configuration = super.webViewConfiguration(for: instanceConfiguration)
@@ -29,6 +31,12 @@ class TavyaBridgeViewController: CAPBridgeViewController {
         bridge?.registerPluginInstance(TavyaOfflineFilesPlugin())
         bridge?.registerPluginInstance(TavyaCameraBackupPlugin())
         bridge?.registerPluginInstance(TavyaAccountsPlugin())
+        // Notifications for an account no longer signed in here are not shown in front (the push plugin set its handler as it loaded).
+        if let router = bridge?.notificationRouter, let inner = router.pushNotificationHandler, !(inner is AccountPushFilter) {
+            let filter = AccountPushFilter(inner)
+            pushFilter = filter
+            router.pushNotificationHandler = filter
+        }
         // Data stores of accounts removed while their WebView was alive.
         TavyaAccountsPlugin.dropLeftovers(except: slot)
         // Links an App Intent made while the app was starting (or a switch of account asked to open).

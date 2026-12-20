@@ -41,16 +41,33 @@ final class DeviceToken {
 
     static synchronized void save(Context context, String slot, String token) {
         if (token == null || !token.startsWith("tvr_")) throw new IllegalArgumentException("not a device token");
+        // commit(), not apply(): the server has already rotated the old token away.
+        prefs(context).edit().putString(entry(slot), seal(token)).commit();
+    }
+
+    /** Encrypted with the Keystore key (also for PendingRevocations: what it keeps is as secret). */
+    static String seal(String text) {
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, key());
             byte[] iv = cipher.getIV();
-            byte[] sealed = cipher.doFinal(token.getBytes(StandardCharsets.UTF_8));
+            byte[] sealed = cipher.doFinal(text.getBytes(StandardCharsets.UTF_8));
             byte[] stored = ByteBuffer.allocate(iv.length + sealed.length).put(iv).put(sealed).array();
-            // commit(), not apply(): the server has already rotated the old token away.
-            prefs(context).edit().putString(entry(slot), Base64.encodeToString(stored, Base64.NO_WRAP)).commit();
+            return Base64.encodeToString(stored, Base64.NO_WRAP);
         } catch (Exception e) {
             throw new IllegalStateException("Could not keep the device token", e);
+        }
+    }
+
+    /** What seal() kept, or null when the key is gone (a restored backup, a reset Keystore). */
+    static String open(String stored) {
+        try {
+            byte[] bytes = Base64.decode(stored, Base64.NO_WRAP);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, bytes, 0, IV_BYTES));
+            return new String(cipher.doFinal(bytes, IV_BYTES, bytes.length - IV_BYTES), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -58,16 +75,10 @@ final class DeviceToken {
     static synchronized String read(Context context, String slot) {
         String stored = prefs(context).getString(entry(slot), null);
         if (stored == null) return null;
-        try {
-            byte[] bytes = Base64.decode(stored, Base64.NO_WRAP);
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, bytes, 0, IV_BYTES));
-            return new String(cipher.doFinal(bytes, IV_BYTES, bytes.length - IV_BYTES), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            // A restored backup or a reset Keystore: the key is gone, so is the token.
-            clear(context, slot);
-            return null;
-        }
+        String token = open(stored);
+        // A restored backup or a reset Keystore: the key is gone, so is the token.
+        if (token == null) clear(context, slot);
+        return token;
     }
 
     static synchronized void clear(Context context, String slot) {

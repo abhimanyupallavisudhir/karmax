@@ -29,6 +29,23 @@ public class MainActivity extends BridgeActivity {
         // so this replaces the stock PushNotifications plugin (same JS name).
         bridgeBuilder.addPluginInstance(new TavyaPushNotificationsPlugin());
         super.onCreate(savedInstanceState);
+        if (savedInstanceState == null && switched == null) catchUp();
+    }
+
+    /**
+     * At start (wiki features/apps-multi-account): removed accounts' sign-ins tavya has not heard end yet, and the
+     * phone's current FCM token for every account here (a rotation missed while the app was not running, or offline).
+     */
+    private void catchUp() {
+        android.content.Context app = getApplicationContext();
+        if (PendingRevocations.of(app).size() > 0) RevocationWorker.enqueue(app);
+        if (!TavyaPushNotificationsPlugin.firebaseConfigured(app)) return;
+        try {
+            com.google.firebase.messaging.FirebaseMessaging.getInstance().getToken()
+                .addOnSuccessListener((token) -> PushTokenWorker.enqueue(app, token));
+        } catch (IllegalStateException notConfigured) {
+            // No Firebase app in this build.
+        }
     }
 
     /**

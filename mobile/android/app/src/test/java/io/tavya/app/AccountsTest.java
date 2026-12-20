@@ -194,4 +194,23 @@ public class AccountsTest {
         assertEquals(Accounts.DEFAULT, Accounts.front(context));
         a.remove("u_ada");
     }
+
+    @Test
+    public void aNotificationForAnAccountNoLongerHereIsNotShown() {
+        Accounts a = accounts();
+        // Updated from the one-account app, before its page said who it is: everything shows, as before.
+        assertTrue(TavyaMessagingService.forAccountHere(a, "u_ada"));
+        ada(a, Accounts.DEFAULT);
+        String added = a.add();
+        nisada(a, added);
+        assertTrue(TavyaMessagingService.forAccountHere(a, "u_ada"));
+        assertTrue(TavyaMessagingService.forAccountHere(a, "u_nisada"));
+        assertTrue(TavyaMessagingService.forAccountHere(a, null));
+        a.remove("u_nisada");
+        assertFalse(TavyaMessagingService.forAccountHere(a, "u_nisada"));
+        assertEquals(Arrays.asList(Accounts.DEFAULT), a.signedInSlots());
+        a.signedOut(Accounts.DEFAULT);
+        assertFalse(TavyaMessagingService.forAccountHere(a, "u_ada"));
+        assertTrue(a.signedInSlots().isEmpty());
+    }
 }

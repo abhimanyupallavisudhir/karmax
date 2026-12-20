@@ -30,6 +30,7 @@ const { ownedSync } = require('./plugins/owned-sync.cjs');
 const { Accounts } = require('./accounts.cjs');
 const { routeLink } = require('./link-route.cjs');
 const { finderPlugin, loadNative: loadFinder } = require('./plugins/finder.cjs');
+const { PendingRevocations } = require('./pending-revocations.cjs');
 const { explorerPlugin, helperAt, helperPath } = require('./plugins/explorer.cjs');
 const { integrateAppImage } = require('./appimage.cjs');
 const { cascadedBounds } = require('./windows.cjs');
@@ -120,6 +121,11 @@ function start() {
     const userData = app.getPath('userData');
     const settings = new Settings(userData);
     accounts = new Accounts({ dir: userData });
+    // Sign-ins of removed accounts that tavya has not heard about yet (offline then): ended at every start, and retried.
+    // Node's fetch, as the device token's: only the headers given here, none of a session's cookies.
+    const revocations = new PendingRevocations({ dir: userData, safeStorage, origin: ORIGIN, log });
+    revocations.flush().catch((error) => log('ending removed sign-ins', error.message));
+    app.on('before-quit', () => revocations.stop());
     // The Store's copy asks Windows for its startup task through tavya-files.exe (src/autostart.cjs).
     const launchAtLogin = createLaunchAtLogin(app, { startup: (args) => helperAt(helperPath())?.run(['startup', ...args]) ?? Promise.resolve(null) });
     if (LINUX && process.env.APPIMAGE && app.isPackaged) {
@@ -360,12 +366,10 @@ function start() {
       accounts.forMe.delete(id);
       if (view) { win?.contentView.removeChildView(view); if (!view.webContents.isDestroyed()) view.webContents.close(); }
       for (const other of BrowserWindow.getAllWindows()) if (other.webContents.session.getStoragePath() === entry.storage) other.destroy();
+      // What it takes to end it on tavya, kept until tavya hears it (offline: retried), then wiped here.
       const refresh = entry.deviceToken.read();
-      await Promise.allSettled([
-        entry.ses.fetch(`${ORIGIN}/api/logout`, { method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json', origin: ORIGIN }, body: '{}' }),
-        refresh ? net.fetch(`${ORIGIN}/oauth/revoke`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({ token: refresh, token_type_hint: 'refresh_token' }).toString() }) : null,
-      ]);
+      const cookie = (await entry.ses.cookies.get({ url: ORIGIN }).catch(() => [])).map(({ name, value }) => `${name}=${value}`).join('; ');
+      revocations.add({ refresh, cookie }).catch((error) => log('ending a removed sign-in', error.message));
       await entry.deviceToken.clear();
       await entry.offline?.methods.wipe().catch(() => {});
       await entry.ses.clearStorageData().catch(() => {});
@@ -428,8 +432,10 @@ function start() {
     // tavya-files.exe): src/plugins/finder.cjs, explorer.cjs. A project's folder belongs to the account that added it.
     const syncOwners = { owner: (projectId) => accounts.syncOwner(projectId), setOwner: (projectId, id) => accounts.setSyncOwner(projectId, id),
       held: () => Object.values(accounts.state.accounts).map((account) => account.slot) };
-    const finder = ownedSync(finderPlugin({ native: loadFinder(), origin: ORIGIN, shell, log }), syncOwners);
-    const explorer = ownedSync(explorerPlugin({ helper: helperAt(helperPath()), origin: ORIGIN, shell, log, notify: (title, body) => notify(title, body) }), syncOwners);
+    const finderRaw = finderPlugin({ native: loadFinder(), origin: ORIGIN, shell, log });
+    const explorerRaw = explorerPlugin({ helper: helperAt(helperPath()), origin: ORIGIN, shell, log, notify: (title, body) => notify(title, body) });
+    const finder = ownedSync(finderRaw, syncOwners);
+    const explorer = ownedSync(explorerRaw, syncOwners);
     /** A plugin whose every method acts for the calling page's account. */
     const perAccount = (methods) => Object.fromEntries(Object.entries(methods).map(([name, run]) =>
       [name, async (options, context) => run(options, slotOf(context.webContents) ?? refuse())]));
@@ -464,7 +470,10 @@ function start() {
         list: async (_options, id) => accounts.list(id),
         here: async (info, id) => {
           const known = info?.id ? { id: String(info.id), name: info.name, email: info.email, ...(info.image ? { image: info.image } : {}) } : {};
-          const { use, drop } = accounts.here(id, known);
+          const { use, drop, orphans = [] } = accounts.here(id, known);
+          // Projects the slot's previous account put in Finder / File Explorer are not this one's.
+          for (const projectId of orphans) for (const plugin of [finderRaw, explorerRaw])
+            await plugin?.methods.remove({ projectId }).catch((error) => log('removing a project of an account gone', error.message));
           if (use) showSlot(accounts.slotOf(use));
           for (const gone of drop) await dropSlot(gone);
           if (known.id && !use) relayOf(id).resume();
@@ -674,6 +683,8 @@ function start() {
       updates: () => updates.status(),
       window: () => win,
       accounts: () => ({ ...accounts.state, shown: shownSlot, views: [...views.keys()] }),
+      revocations: () => revocations,
+      slotDir: (id) => accounts.slotDir(id),
       view: (id = shownSlot) => views.get(id)?.webContents ?? null,
     };
   });

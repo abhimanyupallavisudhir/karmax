@@ -1,4 +1,6 @@
 import Capacitor
+import Network
+import UserNotifications
 import Foundation
 import UIKit
 import WebKit
@@ -102,6 +104,10 @@ final class AccountsStore {
     func accountOf(_ slot: String) -> String? { locked { holder(slot) } }
     func slotOf(_ id: String?) -> String? { locked { id.flatMap { accounts[$0]?.slot } } }
     func signedIn() -> [String] { locked { order.filter { accounts[$0]?.signedOut == false } } }
+    /// The slots of the accounts signed in here.
+    func signedInSlots() -> [String] { locked { order.compactMap { id in accounts[id].flatMap { $0.signedOut ? nil : $0.slot } } } }
+    /// No account listed yet (updated from the one-account app, before its page said who it is).
+    var isEmpty: Bool { locked { accounts.isEmpty } }
 
     /// Every slot with something in it: every account's, the one being added; the default one when there is nothing else.
     func slots() -> [String] {
@@ -464,28 +470,31 @@ public class TavyaAccountsPlugin: CAPPlugin, CAPBridgedPlugin {
         UIView.transition(with: window, duration: 0.2, options: .transitionCrossDissolve, animations: { window.rootViewController = next })
     }
 
-    /// Forget a slot here: its sign-in on tavya (session and device token, best effort), its device
-    /// token, offline files and browser storage, and the camera backup if it was its. Its offline
-    /// edits not yet sent stay on the phone, as when signing out.
+    /// Forget a slot here: its sign-in on tavya (the device token revoked, else the session signed
+    /// out; kept to try again until tavya hears it, PendingRevocations), its device token, offline
+    /// files and browser storage, and the camera backup if it was its. Its offline edits not yet
+    /// sent stay on the phone, as when signing out.
     @MainActor static func dropSlot(_ gone: String) {
         let origin = TavyaServer.configuredOrigin()
-        DispatchQueue.global(qos: .utility).async {
-            // Under its lock: never while a refresh of it is half done.
-            let refresh = DeviceToken.withLock(slot: gone) { () -> String? in
-                let token = DeviceToken.read(slot: gone)
-                DeviceToken.clear(slot: gone)
-                return token
-            }
-            TavyaServer.drop(gone)
-            revoke(origin: origin, refresh: refresh)
-            try? FileManager.default.removeItem(at: TavyaOfflineFilesPlugin.slotFolder(gone).appendingPathComponent("offline-files", isDirectory: true))
-            try? FileManager.default.removeItem(at: TavyaOfflineFilesPlugin.openFolder(gone))
-            if CameraBackupService.shared.ownerSlot == gone { CameraBackupService.shared.reset() }
-        }
         let store = AccountDataStores.store(for: gone)
         Task { @MainActor in
-            let cookies = await store.httpCookieStore.allCookies()
-            logout(origin: origin, cookies: cookies.filter { cookie in origin.host.map { cookie.domain.hasSuffix($0) } ?? false })
+            // Read before the store is emptied: what it takes to end the session on tavya when there is no device token.
+            let cookies = await store.httpCookieStore.allCookies().filter { cookie in origin.host.map { cookie.domain.hasSuffix($0) } ?? false }
+            let session = HTTPCookie.requestHeaderFields(with: cookies)["Cookie"]
+            DispatchQueue.global(qos: .utility).async {
+                // Under its lock: never while a refresh of it is half done. Kept to end it before it is forgotten here:
+                // removed offline, it would stay signed in on tavya.
+                DeviceToken.withLock(slot: gone) {
+                    PendingRevocations.shared.add(refresh: DeviceToken.read(slot: gone), cookie: session)
+                    DeviceToken.clear(slot: gone)
+                }
+                TavyaServer.drop(gone)
+                PushRotation.forget(slot: gone)
+                try? FileManager.default.removeItem(at: TavyaOfflineFilesPlugin.slotFolder(gone).appendingPathComponent("offline-files", isDirectory: true))
+                try? FileManager.default.removeItem(at: TavyaOfflineFilesPlugin.openFolder(gone))
+                if CameraBackupService.shared.ownerSlot == gone { CameraBackupService.shared.reset() }
+                PendingRevocations.shared.flush()
+            }
             if !(await AccountDataStores.clear(gone)) { AccountsStore.shared.dropLater(gone) }
         }
     }
@@ -500,38 +509,224 @@ public class TavyaAccountsPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
     }
+}
 
-    private static func logout(origin: URL, cookies: [HTTPCookie]) {
-        guard !cookies.isEmpty, let url = URL(string: "/api/logout", relativeTo: origin) else { return }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.httpShouldHandleCookies = false
-        for (name, value) in HTTPCookie.requestHeaderFields(with: cookies) { request.setValue(value, forHTTPHeaderField: name) }
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        var site = URLComponents()
-        site.scheme = origin.scheme
-        site.host = origin.host
-        site.port = origin.port
-        request.setValue(site.string, forHTTPHeaderField: "origin")
-        request.httpBody = Data("{}".utf8)
-        send(request)
+/// Sign-ins of accounts removed here that tavya has not yet heard end (wiki
+/// features/apps-multi-account § Remove): removed while offline, an account would
+/// stay signed in on the server, and its notifications keep coming, until its
+/// session ages out. Each entry keeps only what it takes to end it: the device
+/// token (revoking it revokes the app grant, which ends its console session), or,
+/// for a sign-in without one, the session's Cookie header for /api/logout.
+///
+/// One Keychain item (this device only). An entry goes once tavya answered (any
+/// status below 500); otherwise it is tried again at the next start and when the
+/// phone is back online while the app runs (`watch`).
+final class PendingRevocations {
+    static let shared = PendingRevocations()
+    private static let service = "io.tavya.app.revocations"
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "io.tavya.app.revocations")
+    private var entries: [[String: String]]
+    private var monitor: NWPathMonitor?
+    private let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        return URLSession(configuration: configuration)
+    }()
+
+    private init() {
+        var query = Self.query()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data,
+           let list = try? JSONSerialization.jsonObject(with: data) as? [[String: String]] {
+            entries = list
+        } else {
+            entries = []
+        }
     }
 
-    private static func revoke(origin: URL, refresh: String?) {
-        guard let refresh, let url = URL(string: "/oauth/revoke", relativeTo: origin) else { return }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "content-type")
-        var form = URLComponents()
-        form.queryItems = [URLQueryItem(name: "token", value: refresh), URLQueryItem(name: "token_type_hint", value: "refresh_token")]
-        request.httpBody = form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
-        send(request)
+    var isEmpty: Bool { lock.lock(); defer { lock.unlock() }; return entries.isEmpty }
+
+    /// A removed account's sign-in to end: its device token, else its session cookie.
+    func add(refresh: String?, cookie: String?) {
+        var entry: [String: String] = [:]
+        if let refresh, !refresh.isEmpty { entry["refresh"] = refresh }
+        else if let cookie, !cookie.isEmpty { entry["cookie"] = cookie }
+        guard !entry.isEmpty else { return }
+        lock.lock()
+        entries.append(entry)
+        save()
+        lock.unlock()
     }
 
-    /// Best effort: offline, the session ends with its age and the token with its grant's.
-    private static func send(_ request: URLRequest) {
-        let session = URLSession(configuration: .ephemeral)
-        session.dataTask(with: request).resume()
-        session.finishTasksAndInvalidate()
+    /// Try every entry, one flush at a time, off the caller's thread.
+    func flush() {
+        queue.async {
+            self.lock.lock()
+            let now = self.entries
+            self.lock.unlock()
+            for entry in now where self.end(entry) {
+                self.lock.lock()
+                if let at = self.entries.firstIndex(of: entry) { self.entries.remove(at: at) }
+                self.save()
+                self.lock.unlock()
+            }
+        }
+    }
+
+    /// At launch: try now, and again whenever the phone is back online while the app runs.
+    func watch() {
+        flush()
+        guard monitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { path in
+            guard path.status == .satisfied else { return }
+            if !PendingRevocations.shared.isEmpty { PendingRevocations.shared.flush() }
+            PushRotation.retry()
+        }
+        monitor.start(queue: DispatchQueue(label: "io.tavya.app.network"))
+        self.monitor = monitor
+    }
+
+    /// On `queue`: whether tavya answered (it has ended the sign-in, or it was already gone).
+    private func end(_ entry: [String: String]) -> Bool {
+        let origin = TavyaServer.configuredOrigin()
+        var request: URLRequest
+        if let refresh = entry["refresh"], let url = URL(string: "/oauth/revoke", relativeTo: origin) {
+            request = URLRequest(url: url)
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "content-type")
+            var form = URLComponents()
+            form.queryItems = [URLQueryItem(name: "token", value: refresh), URLQueryItem(name: "token_type_hint", value: "refresh_token")]
+            request.httpBody = form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
+        } else if let cookie = entry["cookie"], let url = URL(string: "/api/logout", relativeTo: origin) {
+            request = URLRequest(url: url)
+            request.httpShouldHandleCookies = false
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            request.setValue("application/json", forHTTPHeaderField: "content-type")
+            var site = URLComponents()
+            site.scheme = origin.scheme
+            site.host = origin.host
+            site.port = origin.port
+            request.setValue(site.string, forHTTPHeaderField: "origin")
+            request.httpBody = Data("{}".utf8)
+        } else {
+            return true
+        }
+        request.httpMethod = "POST"
+        let done = DispatchSemaphore(value: 0)
+        var status = 0
+        session.dataTask(with: request) { _, response, _ in
+            status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            done.signal()
+        }.resume()
+        done.wait()
+        return status > 0 && status < 500
+    }
+
+    /// Under `lock`.
+    private func save() {
+        let base = Self.query()
+        if entries.isEmpty { SecItemDelete(base as CFDictionary); return }
+        guard let data = try? JSONSerialization.data(withJSONObject: entries) else { return }
+        if SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecItemNotFound {
+            var add = base
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(add as CFDictionary, nil)
+        }
+    }
+
+    private static func query() -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "pending"]
+    }
+}
+
+/// The phone's FCM token rotated (wiki features/apps-multi-account § Push): it is
+/// one token for every account here, but only the page on screen registers it.
+/// So the app moves each signed-in account's push row to it, as that account
+/// (its own device token): POST /api/user/push-subscriptions {rotated: true}.
+/// The token last sent per slot is remembered, so one already sent is not sent
+/// again; what could not be sent (offline, tavya failing) is retried at the next
+/// start and when the phone is back online.
+enum PushRotation {
+    private static let latestKey = "push-token-latest"
+    private static let lock = NSLock()
+    private static var busy = false
+
+    /// FCM handed the app `token` (at start, or a rotation).
+    static func received(_ token: String) {
+        guard !token.isEmpty else { return }
+        UserDefaults.standard.set(token, forKey: latestKey)
+        retry()
+    }
+
+    /// Send the latest token for every signed-in account not yet sent it.
+    static func retry() {
+        // One run at a time; a token that arrives during it is sent by that run before it ends.
+        lock.lock()
+        if busy { lock.unlock(); return }
+        busy = true
+        lock.unlock()
+        Task.detached(priority: .utility) {
+            defer { lock.lock(); busy = false; lock.unlock() }
+            var token = UserDefaults.standard.string(forKey: latestKey)
+            while let current = token {
+                for slot in AccountsStore.shared.signedInSlots() where UserDefaults.standard.string(forKey: sentKey(slot)) != current {
+                    if await send(current, slot: slot) { UserDefaults.standard.set(current, forKey: sentKey(slot)) }
+                }
+                let latest = UserDefaults.standard.string(forKey: latestKey)
+                token = latest != current ? latest : nil
+            }
+        }
+    }
+
+    /// An account removed here: what was sent for its slot is forgotten.
+    static func forget(slot: String) { UserDefaults.standard.removeObject(forKey: sentKey(slot)) }
+
+    private static func sentKey(_ slot: String) -> String { "push-token-sent:\(slot)" }
+
+    /// Whether this slot is done with `token`: tavya answered (200: its row moved; 404: push isn't on for it here;
+    /// another 4xx: nothing to retry), or it is signed out here. False: offline or tavya failing, tried again later.
+    private static func send(_ token: String, slot: String) async -> Bool {
+        do {
+            _ = try await TavyaServer.forSlot(slot).post("/api/user/push-subscriptions",
+                                                         ["kind": "fcm", "platform": "ios", "token": token, "rotated": true])
+            return true
+        } catch TavyaServerError.signedOut {
+            return false
+        } catch TavyaServerError.http(let status, _) {
+            return status < 500
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Wraps @capacitor/push-notifications' handler (wiki features/apps-multi-account § Push): a
+/// notification for an account no longer signed in here is not shown while the app is in front,
+/// and a tap on one opens nothing. Behind, iOS shows a notification itself, until tavya has heard
+/// the sign-in end (PendingRevocations).
+final class AccountPushFilter: NSObject, NotificationHandlerProtocol {
+    private let inner: NotificationHandlerProtocol
+
+    init(_ inner: NotificationHandlerProtocol) { self.inner = inner }
+
+    /// Whether a notification naming `user` is for an account signed in here (one naming nobody, or an app not yet listing anyone: yes).
+    static func forAccountHere(_ user: String?) -> Bool {
+        guard let user, !user.isEmpty, !AccountsStore.shared.isEmpty else { return true }
+        return AccountsStore.shared.signedIn().contains(user)
+    }
+
+    private static func user(_ notification: UNNotification) -> String? { notification.request.content.userInfo["user"] as? String }
+
+    func willPresent(notification: UNNotification) -> UNNotificationPresentationOptions {
+        Self.forAccountHere(Self.user(notification)) ? inner.willPresent(notification: notification) : []
+    }
+
+    func didReceive(response: UNNotificationResponse) {
+        if Self.forAccountHere(Self.user(response.notification)) { inner.didReceive(response: response) }
     }
 }

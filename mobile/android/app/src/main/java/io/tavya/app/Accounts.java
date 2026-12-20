@@ -188,6 +188,16 @@ final class Accounts {
         return out;
     }
 
+    /** Whether no account is listed yet (an app updated from the one-account one, before its page said who it is). */
+    synchronized boolean isEmpty() { return accounts.isEmpty(); }
+
+    /** The slots of the accounts signed in here. */
+    synchronized List<String> signedInSlots() {
+        List<String> out = new ArrayList<>();
+        for (Entry e : accounts.values()) if (!e.signedOut) out.add(e.slot);
+        return out;
+    }
+
     /** Every slot with something in it: every account's, the one being added; the default one when there is nothing else. */
     synchronized List<String> slots() {
         LinkedHashSet<String> slots = new LinkedHashSet<>();

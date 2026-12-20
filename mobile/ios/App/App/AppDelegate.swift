@@ -4,7 +4,7 @@ import FirebaseCore
 import FirebaseMessaging
 
 @UIApplicationMain
-class AppDelegate: UIResponder, UIApplicationDelegate {
+class AppDelegate: UIResponder, UIApplicationDelegate, MessagingDelegate {
 
     var window: UIWindow?
 
@@ -16,10 +16,21 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         if let path = Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist", inDirectory: "Firebase"),
            let options = FirebaseOptions(contentsOfFile: path) {
             FirebaseApp.configure(options: options)
+            // Every new FCM token, at start and when it rotates, also goes to the accounts not on screen (PushRotation).
+            Messaging.messaging().delegate = self
         }
         // Camera backup's background task must be registered before launch ends (BGTaskScheduler's rule).
         CameraBackupService.shared.register()
+        // Removed accounts' sign-ins tavya has not heard end yet, and tokens not yet sent: now, and when back online.
+        PendingRevocations.shared.watch()
+        PushRotation.retry()
         return true
+    }
+
+    // The phone's FCM token (wiki features/apps-multi-account § Push): the page on screen registers it for its
+    // account (the plugin's "registration" event); the app sends it for every other account signed in here.
+    func messaging(_ messaging: Messaging, didReceiveRegistrationToken fcmToken: String?) {
+        if let fcmToken { PushRotation.received(fcmToken) }
     }
 
     // Camera backup: a background session's parts finished while the app was not running.
