@@ -5,6 +5,7 @@
 // holds ~100 sockets behind Docker's resolver.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import net from 'node:net';
 import path from 'node:path';
 import { claudeModels } from '../src/agent/models.js';
@@ -92,19 +93,17 @@ describe('process reports on a server loop', () => {
     expect(first).toBe(false); // this test machine is glibc
   });
 
-  it('both server processes quiet their reports, and only hostUsesMusl asks for one', () => {
-    const root = path.resolve(import.meta.dirname, '..');
-    expect(fs.readFileSync(path.join(root, 'src/main.ts'), 'utf8')).toMatch(/^\s*quietProcessReport\(\);/m);
-    expect(fs.readFileSync(path.join(root, 'src/temporal/activity-worker-main.ts'), 'utf8')).toMatch(/^quietProcessReport\(\);/m);
-    const callers: string[] = [];
-    const walk = (dir: string) => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const file = path.join(dir, entry.name);
-        if (entry.isDirectory()) walk(file);
-        else if (/\.(?:ts|mts|js|mjs)$/.test(entry.name) && /\bgetReport\s*\(/.test(fs.readFileSync(file, 'utf8'))) callers.push(path.relative(root, file));
-      }
-    };
-    walk(path.join(root, 'src'));
-    expect(callers).toEqual(['src/runtime/process-report.ts']);
+  it('a process that resolves the Claude binary, as every SDK call does first, makes no report resolve names', () => {
+    // A fresh process: this one's report setting is already changed by the tests above.
+    const script = [
+      "const { claudeCodeExecutableOption } = await import('./src/agent/provider-cli.ts');",
+      'const before = process.report.excludeNetwork;',
+      'const option = claudeCodeExecutableOption();',
+      'console.log(JSON.stringify({ before, after: process.report.excludeNetwork, named: !!option.pathToClaudeCodeExecutable }));',
+    ].join('\n');
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script],
+      { cwd: path.resolve(import.meta.dirname, '..'), encoding: 'utf8', timeout: 60_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim().split('\n').pop()!)).toEqual({ before: false, after: true, named: true });
   });
 });

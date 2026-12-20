@@ -24,9 +24,9 @@ let musl: boolean | undefined;
 
 /** Whether this Linux host's C library is musl (Alpine) rather than glibc. */
 export function hostUsesMusl(): boolean {
+  quietProcessReport();
   if (musl !== undefined) return musl;
   if (process.platform !== 'linux') return (musl = false);
-  quietProcessReport();
   try {
     const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
     musl = !!report && !report.header?.glibcVersionRuntime;
