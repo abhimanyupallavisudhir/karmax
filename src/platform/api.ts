@@ -75,7 +75,7 @@ import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
-import { CEO_TEMPLATE_ID, STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
+import { CEO_TEMPLATE_ID, RENEW_LOGIN_TEMPLATE_ID, STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
 import { FILE_EVENT_SOURCE } from '../domain/file-events.js';
@@ -218,6 +218,8 @@ import type { TodoRoute } from '../domain/todos.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
 import { headlineOf } from '../domain/alert-text.js';
+import { MODEL_LOGIN_EVENT_SOURCE, modelLoginEventKey } from '../domain/model-login-sign-in.js';
+import { modelLoginHandle } from '../autonomy/model-logins.js';
 
 export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
@@ -301,6 +303,8 @@ export interface TriggerArmer {
   validationErrors?(task: TaskRecord): string[] | Promise<string[]>;
   /** A project event was recorded in this process (the inbox; see triggers). */
   projectEventRecorded?(event: ProjectEvent): void;
+  /** Offer one recorded event to one series now (its filter, concurrency and claims hold). */
+  offerProjectEventTo?(task: TaskRecord, event: ProjectEvent): Promise<boolean>;
   /** Listen for a started task's follow-up triggers (none: stop listening). */
   armFollowUps?(task: TaskRecord): unknown;
   /** The armed tasks waiting on files landing in a project, with the folder each watches (src/domain/file-events.ts). */
@@ -5501,6 +5505,42 @@ export class KarmaxApi {
     return { event, duplicate: !created };
   }
 
+  /**
+   * A subscription login's sign-in events (src/agent/credential-health.ts):
+   * into the organization's CEO project — logins are the organization's, so
+   * that is where an automation for them lives — each once for good (its key
+   * is unique in the database, so two sweeps or two app processes never both
+   * record it), and offered to its automations at once. None without a CEO project.
+   */
+  async recordModelLoginEvents(organizationId: string, inputs: ProjectEventInput[]): Promise<ProjectEvent[]> {
+    const project = await this.deps.store.organizationCoordinatorProject(organizationId);
+    if (!project || !inputs.length) return [];
+    const records = inputs.map((input) => {
+      const normalized = normalizeEventInput(input, () => newId('key'));
+      if ('error' in normalized) throw new ValidationError(normalized.error);
+      return { organizationId, projectId: project.id, source: MODEL_LOGIN_EVENT_SOURCE, origin: 'external' as const, hops: 0,
+        type: normalized.type, key: normalized.key, ...(normalized.subject ? { subject: normalized.subject } : {}),
+        occurredAt: normalized.occurredAt ?? Date.now(), payload: normalized.payload };
+    });
+    const created = await this.deps.store.recordProjectEventsOnce(records);
+    for (const event of created) this.armer?.projectEventRecorded?.(event);
+    return created;
+  }
+
+  /** A renewal automation installed after a login's warning (or its sign-out)
+   *  was sent still hears it: the events of logins that still need a person
+   *  are offered to it now (each one a task takes once). */
+  private async offerOpenModelLoginEvents(series: TaskRecord): Promise<void> {
+    const project = await this.deps.store.getProject(series.projectId);
+    if (!project?.coordinator || !this.deps.configHomes || !this.armer?.offerProjectEventTo) return;
+    const { credentialNotices } = await import('../agent/credential-health.js');
+    for (const notice of credentialNotices(this.deps.configHomes, project.organizationId ?? 'org_personal')) {
+      const handle = notice.handle ?? modelLoginHandle(project.organizationId ?? 'org_personal', notice.provider, notice.account);
+      const event = await this.deps.store.projectEventByKey(project.id, MODEL_LOGIN_EVENT_SOURCE, modelLoginEventKey(handle, notice.reason, notice.expiresAt));
+      if (event) await this.armer.offerProjectEventTo(series, event);
+    }
+  }
+
   // ─── Task store: ready-made tasks ──────────────────────────────────────────
   // src/domain/task-store.ts. An ordinary one runs at once; a repeatable one
   // installs as an ordinary series.
@@ -5518,6 +5558,9 @@ export class KarmaxApi {
     const judge = (await projectJudge(this.deps.store, projectId));
     const ceo = await projectCeo(this.deps.store, projectId);
     const tasks = (await this.deps.store.listTasks(projectId));
+    // An organization-wide automation lives in the CEO project, wherever it is listed from.
+    const wide = await this.organizationWideProjectFor(project).catch(() => undefined);
+    const wideTasks = !wide ? [] : wide.id === project.id ? tasks : (await this.deps.store.listTasks(wide.id));
     const repositories = (await this.deps.store.listProjectRepositories(projectId));
     const has: Record<StoreNeed, boolean> = {
       repository: repositories.length > 0,
@@ -5533,7 +5576,7 @@ export class KarmaxApi {
         installed: template.id === JUDGE_TEMPLATE_ID ? (judge ? [judge.task.id] : [])
           // So is its CEO: the one it has, started or not, however it came.
           : template.id === CEO_TEMPLATE_ID ? (ceo ? [ceo.id] : [])
-          : tasks.filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
+          : (template.organizationWide ? wideTasks : tasks).filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
             .sort((a, b) => b.createdAt - a.createdAt).map((candidate) => candidate.id),
         missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]),
         ...(template.id === JUDGE_TEMPLATE_ID ? { can: judgeAuthorityText(this.judgeScopeIn(project)), scope: this.judgeScopeIn(project) } : {}) };
@@ -5591,7 +5634,8 @@ export class KarmaxApi {
     if (!asked) throw new NotFoundError(`no project ${projectId}`);
     // Who cannot see the project it was asked from learns nothing of its organization.
     if (scope !== undefined) (await this.require(token, 'list_tasks', { projectId }));
-    const project = templateId === JUDGE_TEMPLATE_ID ? await this.judgeProjectFor(asked, scope) : asked;
+    const project = templateId === JUDGE_TEMPLATE_ID ? await this.judgeProjectFor(asked, scope)
+      : template.organizationWide ? await this.organizationWideProjectFor(asked) : asked;
     projectId = project.id;
     (await this.require(token, 'create_task', { projectId }));
     // The project's Authorizer is one per project: installing it again opens it.
@@ -5603,6 +5647,12 @@ export class KarmaxApi {
       return startCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId,
         { ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}), reason: 'Install the CEO' });
     }
+    // An organization-wide automation is one per organization: installing it again opens it.
+    if (template.organizationWide) {
+      const existing = (await this.deps.store.listTasks(projectId)).filter((candidate) => takenFromStore(candidate, { id: template.id, task: this.storeTaskIn(template, project) })
+        && candidate.params?.repeatable === true);
+      if (existing.length) return existing.sort((a, b) => b.createdAt - a.createdAt)[0]!;
+    }
     const task = this.storeTaskIn(template, project);
     const { params, ...rest } = overrides;
     // The authority its agent needs, in this project (or organization); a caller
@@ -5610,11 +5660,25 @@ export class KarmaxApi {
     const level = task.authorization?.level;
     const authorization = !level ? undefined : task.authorization?.scope === 'organization'
       ? { level, scope: 'organization' as const } : { level, scope: 'projects' as const, projectIds: [projectId] };
-    return this.createTask(token, { projectId, title: task.title, ...(task.workflow ? { workflow: task.workflow } : {}),
+    const created = await this.createTask(token, { projectId, title: task.title, ...(task.workflow ? { workflow: task.workflow } : {}),
       ...(authorization ? { authorization } : {}), ...(task.credentialGrants ? { credentialGrants: task.credentialGrants } : {}),
+      ...(task.permissionGrants ? { permissionGrants: task.permissionGrants } : {}),
       // An Authorizer is saved, never run.
       ...rest, ...(storeTaskIsAvatar(template) ? { draft: true } : {}),
       params: { ...task.params, prompt: task.prompt, ...params, template: template.id } });
+    if (template.id === RENEW_LOGIN_TEMPLATE_ID && created.params?.repeatable === true && !created.params?.draft)
+      await this.offerOpenModelLoginEvents(created).catch((error) => console.error('[task-store] offering open sign-in events:', error));
+    return created;
+  }
+
+  /** An organization-wide store task (one that watches the organization's own
+   *  things, such as its model logins) goes to the organization's CEO project,
+   *  whichever of its projects it was asked from. */
+  private async organizationWideProjectFor(project: Project): Promise<Project> {
+    if (project.coordinator) return project;
+    const ceo = await this.deps.store.organizationCoordinatorProject(project.organizationId ?? 'org_personal');
+    if (!ceo) throw new ValidationError('This organization has no CEO project, where organization-wide automations are installed');
+    return ceo;
   }
 
   /** A run started by an event follows what the event is about: the issue's

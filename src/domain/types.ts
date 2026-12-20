@@ -340,6 +340,8 @@ export interface CredentialNotice {
   account: string;
   reason: 'expiring' | 'signed-out';
   expiresAt: number;
+  /** The login's vault handle (model-login:<org>:<provider>:<account>). */
+  handle?: string;
 }
 
 export interface DeliveryPreferences {

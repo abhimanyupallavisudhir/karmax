@@ -1784,6 +1784,15 @@ export class Store {
       CREATE TABLE IF NOT EXISTS credential_refresh_leases (
         credential TEXT PRIMARY KEY, holder TEXT NOT NULL, expiresAt INTEGER NOT NULL
       );
+      -- Which provider account each subscription login is signed in to, and the
+      -- person who signed it in (task #1624): never a secret, only what a person
+      -- may be shown. handle = the login's vault handle (model-login:<org>:<provider>:<account>).
+      CREATE TABLE IF NOT EXISTS model_login_accounts (
+        handle TEXT PRIMARY KEY, organizationId TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL,
+        accountId TEXT, accountEmail TEXT, accountOrganizationId TEXT, accountOrganizationName TEXT,
+        signedInBy TEXT, signedInAt INTEGER, updatedAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_model_login_accounts_org ON model_login_accounts(organizationId);
       CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(projectId);
       CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parentTaskId);
       CREATE INDEX IF NOT EXISTS idx_org_members_user ON organization_memberships(userId, organizationId);
@@ -6889,6 +6898,54 @@ export class Store {
     return r ? rowToInbox(r) : undefined;
   
     });
+  }
+
+  // ── Model logins' accounts (task #1624) ─────────────────────────────────
+  /** What is known of one login: its provider account and who signed it in. */
+  async modelLoginAccount(handle: string): Promise<ModelLoginAccount | undefined> {
+    const row = await this.db.prepare('SELECT * FROM model_login_accounts WHERE handle=?').get(handle);
+    return row ? modelLoginAccountFromRow(row as Record<string, unknown>) : undefined;
+  }
+
+  /** Every login of an organization that has a record (one indexed read for the credential lists). */
+  async modelLoginAccounts(organizationId: string): Promise<ModelLoginAccount[]> {
+    return ((await this.db.prepare('SELECT * FROM model_login_accounts WHERE organizationId=?').all(organizationId)) as Array<Record<string, unknown>>).map(modelLoginAccountFromRow);
+  }
+
+  /**
+   * Record what a sign-in told: `replace` (a person or a renewal just signed
+   * in) overwrites the account and the signer; otherwise (the one-time fill-in
+   * of logins signed in before this record existed) only what is still unknown
+   * is filled, so running it again changes nothing. Answers whether anything changed.
+   */
+  async recordModelLoginAccount(input: { handle: string; organizationId: string; provider: string; account: string;
+    identity?: { accountId: string; email?: string; organizationId: string; organizationName?: string };
+    signedInBy?: string; signedInAt?: number; replace?: boolean }, now = Date.now()): Promise<boolean> {
+    const id = input.identity;
+    const values = [input.handle, input.organizationId, input.provider, input.account, id?.accountId ?? null, id?.email ?? null,
+      id?.organizationId ?? null, id?.organizationName ?? null, input.signedInBy ?? null, input.signedInAt ?? null, now];
+    const fill = (column: string) => `${column}=COALESCE(model_login_accounts.${column}, excluded.${column})`;
+    // A new sign-in names a new account (or none, when it could not be asked), so the old one never lingers.
+    const replace = (column: string) => `${column}=excluded.${column}`;
+    const identityColumns = ['accountId', 'accountEmail', 'accountOrganizationId', 'accountOrganizationName'];
+    const set = input.replace
+      ? [...identityColumns.map(replace), input.signedInBy ? replace('signedInBy') : fill('signedInBy'),
+        input.signedInAt ? replace('signedInAt') : fill('signedInAt'), 'updatedAt=excluded.updatedAt']
+      : [...(id ? identityColumns.map(fill) : []), fill('signedInBy'), fill('signedInAt'), 'updatedAt=excluded.updatedAt'];
+    const before = await this.modelLoginAccount(input.handle);
+    await this.db.prepare(`INSERT INTO model_login_accounts (handle, organizationId, provider, account, accountId, accountEmail,
+      accountOrganizationId, accountOrganizationName, signedInBy, signedInAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(handle) DO UPDATE SET ${set.join(', ')}`).run(...values);
+    const after = await this.modelLoginAccount(input.handle);
+    const { updatedAt: _a, ...was } = before ?? {} as Partial<ModelLoginAccount>;
+    const { updatedAt: _b, ...is } = after ?? {} as Partial<ModelLoginAccount>;
+    return JSON.stringify(was) !== JSON.stringify(is);
+  }
+
+  /** A login renamed keeps its record; one deleted loses it. */
+  async moveModelLoginAccount(from: string, to?: { handle: string; account: string }): Promise<void> {
+    if (!to) { await this.db.prepare('DELETE FROM model_login_accounts WHERE handle=?').run(from); return; }
+    await this.db.prepare('UPDATE model_login_accounts SET handle=?, account=? WHERE handle=?').run(to.handle, to.account, from);
   }
 
   /** Reconcile an organization's credential notices: each owner gets one critical,
@@ -15919,4 +15976,23 @@ function taskFollowFromRow(row: any): EventFollow {
   const filter = JSON.parse(String(row.filter)) as Omit<EventFollow, 'id' | 'taskId' | 'projectId' | 'once' | 'createdAt'>;
   return { id: String(row.id), taskId: String(row.taskId), projectId: String(row.projectId), ...filter,
     ...(Number(row.once) ? { once: true } : {}), createdAt: Number(row.createdAt) };
+}
+
+/** A login's provider account and signer (model_login_accounts). */
+export interface ModelLoginAccount {
+  handle: string; organizationId: string; provider: string; account: string;
+  accountId?: string; accountEmail?: string; accountOrganizationId?: string; accountOrganizationName?: string;
+  signedInBy?: string; signedInAt?: number; updatedAt: number;
+}
+
+function modelLoginAccountFromRow(row: Record<string, unknown>): ModelLoginAccount {
+  const text = (value: unknown) => typeof value === 'string' && value ? value : undefined;
+  const out: ModelLoginAccount = { handle: String(row.handle), organizationId: String(row.organizationId), provider: String(row.provider),
+    account: String(row.account), updatedAt: Number(row.updatedAt) };
+  for (const key of ['accountId', 'accountEmail', 'accountOrganizationId', 'accountOrganizationName', 'signedInBy'] as const) {
+    const value = text(row[key]);
+    if (value) out[key] = value;
+  }
+  if (row.signedInAt !== null && row.signedInAt !== undefined) out.signedInAt = Number(row.signedInAt);
+  return out;
 }

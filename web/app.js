@@ -9931,7 +9931,7 @@ function judgeWhereHtml(project) {
 // The project a store row is about: on the organization home, the
 // organization's Authorizer is its CEO project's, and every other row's project is chosen.
 function storeItemProjectId(item) {
-  return S.tab === 'home' && storeItemIsAvatar(item) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
+  return S.tab === 'home' && (storeItemIsAvatar(item) || item?.organizationWide) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
 }
 function storeActionHtml(item, projectId) {
   const need = storeNeed(item);
@@ -9956,7 +9956,9 @@ function storeRowHtml(listed) {
   // project's) until asked otherwise; with no CEO project it can only be a
   // project's, chosen like any other row's.
   const ceo = avatar && S.tab === 'home' ? organizationCeoProjectId() : null;
-  const home = storeAsksProject() && (!avatar || !ceo);
+  // An organization-wide automation (the organization's model logins…) is installed in its CEO project, from anywhere.
+  const wide = listed.organizationWide ? projectById(organizationCeoProjectId()) : null;
+  const home = storeAsksProject() && (!avatar || !ceo) && !wide;
   const projectId = storeItemProjectId(listed);
   const item = S.taskStore?.[projectId]?.find((candidate) => candidate.id === listed.id) || listed;
   const installed = !home && storeItemKept(item) ? item.installed?.length || 0 : 0;
@@ -9968,7 +9970,7 @@ function storeRowHtml(listed) {
     : asksWhere ? `<button class="btn sm" data-store-where="${esc(item.id)}" title="Whole organization or a specific project?">Install…</button>`
     : storeActionHtml(item, projectId);
   // Where it decides: under its name, once that is settled.
-  const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
+  const where = wide || (avatar && !home && !asksWhere ? projectById(projectId) : null);
   const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
     : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
   // The project's Authorizer or CEO, once there, opens itself: there is only
@@ -21893,11 +21895,12 @@ async function renderCredentialEditor(el, scope, opts = {}) {
         : label !== c.label ? `From the environment of the machine running ${siteName()}` : '';
       const named = label !== c.label;
       const icon = c.kind === 'key' ? '🔑 ' : '';
-      // A login the provider signed out cannot run until someone signs in again;
-      // a Claude sign-in lapses about four weeks after it was made, so flag it in
-      // its last three days rather than let tasks stall on it. Either way the `!`
+      // A login the provider signed out (or past its sign-in's end) cannot run until
+      // someone signs in again; a Claude sign-in ends about four weeks after it was
+      // made, and the server says when to warn (`signInWarningAt`: the same moment as
+      // the inbox notice and the model_login.expiring event). Either way the `!`
       // starts the sign-in.
-      const renewInDays = !c.signedOut && c.signInExpiresAt && c.signInExpiresAt - Date.now() < 3 * 86_400_000
+      const renewInDays = !c.signedOut && c.signInWarningAt && Date.now() >= c.signInWarningAt
         ? Math.max(0, Math.ceil((c.signInExpiresAt - Date.now()) / 86_400_000)) : undefined;
       const signInAlert = c.signedOut
         ? 'Signed out — click to sign in again'
@@ -21916,7 +21919,7 @@ async function renderCredentialEditor(el, scope, opts = {}) {
         return `<div class="cred-row acct ${esc(c.signedOut ? 'signed-out' : mode)}${open ? ' open' : ''}" data-key="${esc(key)}">
           <span class="cred-drag" draggable="true" title="Drag to reorder" aria-hidden="true">⠿</span>
           ${toggle}
-          <span class="cred-label${named ? '' : ' mono'}">${icon}${esc(label)}${source ? policyTip(source) : ''}${c.signedOut ? '' : alertButton}</span>
+          <span class="cred-label${named ? '' : ' mono'}">${icon}${esc(label)}${c.signedInAs?.email ? `<span class="cred-as" title="${esc(signedInAsText(c))}">${esc(c.signedInAs.email)}</span>` : ''}${source ? policyTip(source) : ''}${c.signedOut ? '' : alertButton}</span>
           ${c.signedOut ? `<span class="acct-state bad"><button type="button" class="btn sm cred-signin" title="${esc(signInAlert)}">Sign in</button></span>` : state}
           ${accountMeterHtml(usage[key])}
           <button type="button" class="icon-btn acct-expand" aria-expanded="${open}" aria-label="Details of ${esc(label)}" title="Details">›</button>
@@ -26408,6 +26411,7 @@ function accountDetailHtml({ credential, account, snap, pollable, manage }) {
   const row = (label, value, actions = '') => `<div class="setting-row"><span class="setting-label">${label}</span>
     <div class="setting-value">${value}</div>${actions ? `<span class="setting-actions">${actions}</span>` : ''}</div>`;
   const rows = [];
+  if (credential.signedInAs || credential.signedInBy) rows.push(row('Signed in as', esc(signedInAsText(credential))));
   if (snap || pollable) rows.push(row('Usage', usageBlock(snap, pollable),
     pollable ? `<button type="button" class="icon-btn usage-recheck" title="Check usage now" aria-label="Check usage now">↻</button>` : ''));
   if (account) {
@@ -26436,6 +26440,15 @@ function accountDetailHtml({ credential, account, snap, pollable, manage }) {
          <button type="button" class="btn sm ghost danger cred-key-del" title="Delete API key">Delete</button>` : '');
   return `<div class="acct-detail setting-rows ruled">${rows.join('')}${actions ? `<div class="acct-actions">${actions}</div>` : ''}
     <div class="cred-login-flow" hidden></div></div>`;
+}
+
+/** Which provider account a login is signed in to, and who signed it in: `x@y (Org) · by Ada, 3 Dec`. */
+function signedInAsText(c) {
+  const as = c.signedInAs || {};
+  const who = as.email ? `${as.email}${as.organization ? ` (${as.organization})` : ''}` : as.organization || 'Unknown account';
+  const when = c.signedInAt ? new Date(c.signedInAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '';
+  const by = c.signedInBy ? `by ${c.signedInBy}${when ? `, ${when}` : ''}` : when;
+  return by ? `${who} · ${by}` : who;
 }
 
 // `datetime-local` wants local wall-clock time without a zone.
@@ -38000,9 +38013,10 @@ function elicitationRows(cards, { history = false } = {}) {
 // Allow once · Deny · Always ▾. Always ▾ is the card's own person's, never on
 // a card their Authorizer decides: each choice changes their Autonomy, answers
 // the card, and offers Undo.
-const ASK_ALLOW = { site: 'Allow once', share: 'Allow once', action: 'Allow once', stale: 'Allow once', resume: 'Resume' };
+const ASK_ALLOW = { site: 'Allow once', share: 'Allow once', action: 'Allow once', stale: 'Allow once', resume: 'Resume', signin: 'Allow' };
 const ASK_ALLOW_TIP = { site: 'This task may use this site until it ends.', share: 'This task may use your browser until it ends.',
-  action: 'Only this action, this once.', resume: 'This task’s agents work in your browser again.' };
+  action: 'Only this action, this once.', resume: 'This task’s agents work in your browser again.',
+  signin: 'Opens Claude’s sign-in in your browser. tavya keeps it only if it is this same account; nothing else changes.' };
 const ASK_SHORTCUT_TIP = { here: 'From now on agents do this here without asking. Undo right after, or change it in Profile → Autonomy.',
   kind: 'Changes this row of your Autonomy for every task.', preset: 'Switches your Autonomy preset for every task.' };
 /** Always ▾ and its menu: a person's shortcuts on an ask card (empty without any). */
