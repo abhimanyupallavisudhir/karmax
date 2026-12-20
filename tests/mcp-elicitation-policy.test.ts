@@ -267,10 +267,11 @@ describe('agents and the policy through the gateway', () => {
     }
     throw new Error('No card appeared');
   };
-  const archive = (thread: string) => request('/api/connections/conn_gmail/execute', { token: own, method: 'POST',
+  // A project's account keeps its answer policy (a person's own account's questions are their Autonomy's: tests/autonomy-apps.test.ts).
+  const archive = (thread: string) => request('/api/connections/conn_shop/execute', { token: own, method: 'POST',
     body: { tool: 'archive_thread', arguments: { thread } } });
-  const putPolicy = (policy: string, options: { token?: string; user?: string } = {}) =>
-    request(`/api/connections/conn_gmail/elicitation-policy?organizationId=${org}`, { method: 'PUT', body: { policy }, ...options });
+  const putPolicy = (policy: string, options: { token?: string; user?: string } = {}, account = 'conn_shop') =>
+    request(`/api/connections/${account}/elicitation-policy?organizationId=${org}`, { method: 'PUT', body: { policy }, ...options });
 
   beforeAll(async () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'elicitation-policy-gateway-'));
@@ -283,6 +284,8 @@ describe('agents and the policy through the gateway', () => {
     own = await agentFor(taskId); otherAgent = await agentFor(other);
     const broker = new CredentialBroker(new Vault(path.join(home, 'vault')));
     await store.kvSet('service-connection:conn_gmail', JSON.stringify({ id: 'conn_gmail', organizationId: org, ownerId: 'alice', toolkit: 'mcp', label: 'Gmail',
+      projectIds: [project], status: 'active', mcp: { type: 'http', url: ELICITING_URL, auth: 'none' }, revision: 'r1', createdAt: 1, updatedAt: 1 }));
+    await store.kvSet('service-connection:conn_shop', JSON.stringify({ id: 'conn_shop', organizationId: org, ownerProjectId: project, toolkit: 'mcp', label: 'Gmail',
       projectIds: [project], status: 'active', mcp: { type: 'http', url: ELICITING_URL, auth: 'none' }, revision: 'r1', createdAt: 1, updatedAt: 1 }));
     const client = { workflow: { getHandle: () => ({ signal: async () => {}, query: async () => ({ status: 'waiting', stage: 'do' }) }) } } as any;
     const worlds = new WorldRegistry();
@@ -315,25 +318,30 @@ describe('agents and the policy through the gateway', () => {
     expect((await mine.json() as any).error).toMatch(/This task's own agent can't answer Gmail's request: it is the one being checked/);
     const theirs = await request(`/api/tasks/${taskId}/elicitations/${card.id}`, { token: otherAgent, method: 'POST', body: { action: 'accept', content: { confirm: true } } });
     expect(theirs.status).toBe(403);
-    expect((await theirs.json() as any).error).toMatch(/Only the account’s owner can answer Gmail's request: its account's answer policy is "Ask me"/);
+    expect((await theirs.json() as any).error).toMatch(/Only a project maintainer can answer Gmail's request: its account's answer policy is "Ask me"/);
     await request(`/api/tasks/${taskId}/elicitations/${card.id}`, { method: 'POST', body: { action: 'decline' } });
     await call;
   }, 30_000);
 
-  it('people choose the policy; an agent may only tighten it, never on someone\'s own account', async () => {
+  it('a person\'s own account: the old policy reads and writes their Autonomy table; no agent sets it', async () => {
+    // Its questions are their table's (wiki features/autonomy § Apps): an unknown server's are Act, Do under Balanced.
     expect(await (await request(`/api/connections/conn_gmail/elicitation-policy?organizationId=${org}`)).json())
-      .toMatchObject({ policy: 'ask', set: false, label: 'Ask me' });
+      .toMatchObject({ policy: 'auto', set: false, label: 'Approve automatically' });
     // Alice's account is hers alone: no agent sets it, whoever it acts for.
-    const byAgent = await putPolicy('ask', { token: otherAgent });
+    const byAgent = await putPolicy('ask', { token: otherAgent }, 'conn_gmail');
     expect(byAgent.status).toBe(403);
     expect((await byAgent.json() as any).error).toMatch(/Only the account’s owner can choose who answers Gmail's requests/);
-    expect((await putPolicy('auto', { user: 'bob' })).status).toBe(403);
-    expect((await putPolicy('sometimes')).status).toBe(400);
-    expect(await (await putPolicy('avatar')).json()).toMatchObject({ policy: 'avatar', set: true, by: 'user:alice', label: 'Let the Authorizer decide' });
+    expect((await putPolicy('auto', { user: 'bob' }, 'conn_gmail')).status).toBe(403);
+    expect((await putPolicy('sometimes', {}, 'conn_gmail')).status).toBe(400);
+    expect(await (await putPolicy('ask', {}, 'conn_gmail')).json()).toMatchObject({ policy: 'ask', set: true, by: 'user:alice', label: 'Ask me' });
+    expect(await (await putPolicy('avatar', {}, 'conn_gmail')).json()).toMatchObject({ policy: 'avatar', set: true, by: 'user:alice', label: 'Let the Authorizer decide' });
     const listed = await (await request(`/api/connections?organizationId=${org}`)).json() as any[];
     expect(listed.find((c) => c.id === 'conn_gmail')).toMatchObject({ elicitationPolicy: 'avatar' });
-    expect((await store.auditRecent(20)).find((row: any) => row.action === 'mcp.elicitation.policy')).toMatchObject({ principalId: 'user:alice' });
-    await putPolicy('ask');
+    // Written as an exception on the app's questions, logged with Undo.
+    const history = await store.autonomyChanges('user', 'alice', { limit: 5 });
+    expect(history.length).toBe(2);
+    expect(JSON.parse(history[0]!.after).exceptions).toEqual([expect.objectContaining({ rows: ['read', 'act', 'sensitive', 'security', 'lending'], place: { kind: 'app', key: 'mcp' }, cell: 'authorizer', kinds: ['answer'] })]);
+    await putPolicy('ask', {}, 'conn_gmail');
   });
 
   it('a project\'s account: its maintainers\' agents may make it ask more, only a person less', async () => {

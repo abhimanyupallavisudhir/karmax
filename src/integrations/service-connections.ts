@@ -15,8 +15,9 @@ import { RefreshLeases } from '../autonomy/refresh-lease.js';
 import { authChallenge, authorizesWithGitHub, openRemoteMcp, remoteMcpAuth, type RemoteMcpTransport } from '../mcp/connections/remote.js';
 import { ProtocolError, InsufficientScopeError, computeScopeUnion } from '@modelcontextprotocol/client';
 import { scopeLabels, scopeList } from '../domain/oauth-scopes.js';
-import { ElicitingCalls } from '../mcp/connections/elicit-call.js';
+import { ElicitingCalls, waitingResult } from '../mcp/connections/elicit-call.js';
 import type { AskInput, McpElicitations } from '../platform/mcp-elicitations.js';
+import type { AppAutonomy } from '../platform/autonomy/apps.js';
 import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { registryServer } from '../mcp/connections/registry.js';
 import { validateTransport } from '../mcp/connections/store.js';
@@ -302,6 +303,8 @@ export class ServiceConnections {
   private client?: ConnectionBackend;
   /** Where an MCP server's questions go (set by the gateway): without it, servers are not told tavya can ask. */
   elicitations?: McpElicitations;
+  /** decide() on a person's account's calls and its server's questions (wiki features/autonomy § Apps; set by the gateway). */
+  autonomy?: AppAutonomy;
   private locks = new Map<string, Promise<unknown>>();
   /** Apps looked up at Composio, by slug, until they are no longer believed (TOOLKIT_*_MS). */
   private toolkitLookups = new Map<string, { until: number; value: Promise<ToolkitLookup> }>();
@@ -1265,20 +1268,38 @@ export class ServiceConnections {
     // the person something (elicitation) and wait for minutes, and nothing it
     // does needs the lock (OAuth refresh has its own lease).
     const native = (await this.authorized(org, id, taskId, projectId));
+    let approved = false;
+    // decide() first (wiki features/autonomy § Apps): a person's account's call may need its owner's yes, on one card.
+    if (this.autonomy && !native.instant) {
+      if (!(native.mcp ? /^[A-Za-z0-9_.\-/]{1,128}$/ : /^[A-Z][A-Z0-9_]{1,199}$/).test(slug)) throw new ConnectionError('Invalid tool name');
+      const gate = await this.autonomy.call({ organizationId: org, projectId, taskId, role: context.role ?? 'do', account: native, tool: slug, args,
+        ...(context.elicitationAvatar ? { avatar: context.elicitationAvatar(native) } : {}), ...(context.signal ? { signal: context.signal } : {}) });
+      if ('refused' in gate) throw new ConnectionError(gate.refused, 403);
+      if ('waiting' in gate) return waitingResult(gate.waiting);
+      approved = !!gate.approved;
+    }
     if (native.mcp) {
       const c = native;
       if (!/^[A-Za-z0-9_.\-/]{1,128}$/.test(slug)) throw new ConnectionError('Invalid tool name');
       (await this.audit(c, `task:${taskId}`, 'execute', slug));
       const elicitations = this.elicitations;
+      const autonomy = this.autonomy;
       // Only where a person can answer is the capability declared (wiki features/mcp-elicitation).
-      const eliciting = elicitations && new ElicitingCalls((params, binding, stop) => elicitations.ask({
-        organizationId: org, projectId, taskId, role: context.role ?? 'do', params, tool: binding?.tool, args: binding?.args,
-        signal: context.signal ? AbortSignal.any([stop, context.signal]) : stop,
-        // The account's answer policy applies (a task's grant uses its owner's account, and so its policy).
-        source: { kind: 'account', connectionId: id, label: c.label, server: hostOf(c.mcp!.url), accountId: c.id },
-        deciders: c.ownerProjectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: c.ownerProjectId } : { userId: c.ownerId! },
-        ...(context.elicitationAvatar ? { avatar: context.elicitationAvatar(c) } : {}),
-      }), (elicitationId) => { void elicitations.completed(taskId, id, elicitationId).catch(() => {}); });
+      const eliciting = elicitations && new ElicitingCalls(async (params, binding, stop) => {
+        // A person's account: the question is the tool's row (decide()); a project's: its answer policy.
+        const routed = autonomy ? await autonomy.question({ organizationId: org, projectId, taskId, role: context.role ?? 'do', account: c,
+          tool: binding?.tool ?? slug, args: (binding?.args ?? args) as Record<string, unknown>, params, approved }) : undefined;
+        if (routed && 'decline' in routed) return { answer: { action: 'decline' as const } };
+        return elicitations.ask({
+          organizationId: org, projectId, taskId, role: context.role ?? 'do', params, tool: binding?.tool, args: binding?.args,
+          signal: context.signal ? AbortSignal.any([stop, context.signal]) : stop,
+          // The account's answer policy applies (a task's grant uses its owner's account, and so its policy).
+          source: { kind: 'account', connectionId: id, label: c.label, server: hostOf(c.mcp!.url), accountId: c.id },
+          deciders: c.ownerProjectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: c.ownerProjectId } : { userId: c.ownerId! },
+          ...(routed ? { policy: routed.policy, autonomy: routed.autonomy } : {}),
+          ...(context.elicitationAvatar && (!routed || routed.policy === 'avatar') ? { avatar: context.elicitationAvatar(c) } : {}),
+        });
+      }, (elicitationId) => { void elicitations.completed(taskId, id, elicitationId).catch(() => {}); });
       const call = () => timed('service.action.remote', () => this.mcpCall(c, taskId, client => eliciting
         ? eliciting.call(client, { name: slug, arguments: args }, { signal: context.signal })
         : client.callTool({ name: slug, arguments: args }, { timeout: 60_000 }), eliciting), undefined, toolFailed);

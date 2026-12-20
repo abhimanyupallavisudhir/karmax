@@ -24,8 +24,9 @@
 import {
   cellAt, looserCell, nextPreset, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, ROW_LABELS, ROWS, strictestTable, strictness, tableOf, taskTable,
   type ActionKind, type AutonomySettings, type Cell, type Place, type Preset, type Row, type Table, type TaskAutonomy,
-  siteKeyProblem,
+  placeKeyProblem,
 } from '../../domain/autonomy.js';
+import { appPlaceName } from '../../domain/app-catalogue.js';
 import type { AutonomyTables } from './tables.js';
 import { pageAmount } from './intents.js';
 
@@ -153,6 +154,15 @@ function card(action: Action, note?: string) {
     ...(action.why ? { why: action.why } : {}), ...(note ? { note } : {}) };
 }
 
+/** “Always allow …” as the card's place reads: a site by its host, an app “in Gmail”, an item by its name. */
+function hereLabel(action: Action): string {
+  const place = action.place!;
+  if (place.kind === 'app') return `Always allow this in ${appPlaceName(place.key)}`;
+  if (place.kind === 'item') return `Always allow ${action.resource?.label ? `“${action.resource.label}”` : 'this item'}`;
+  if (place.kind === 'merchant') return `Always allow ${place.key}`;
+  return action.kind === 'open' ? `Always allow ${place.key}` : `Always allow this on ${place.key}`;
+}
+
 /**
  * The card's "Always ▾" (person-only; the caller hides it on an Authorizer's card and from agents).
  * Each is offered only when it would change something for this action: a stricter task field
@@ -162,8 +172,8 @@ export function shortcutsFor(settings: AutonomySettings, action: Action, authori
   if (input?.sharing) return [];
   if (input?.taskChain && strictness(input.taskChain[action.row]) > 0) return [];
   const out: Shortcut[] = [];
-  // Only a place an exception can name (siteKeyProblem): never a button its route then refuses.
-  if (action.place && !(action.place.kind === 'site' && siteKeyProblem(action.place.key))) out.push({ kind: 'here', label: action.kind === 'open' ? `Always allow ${action.place.key}` : `Always allow this on ${action.place.key}` });
+  // Only a place an exception can name (placeKeyProblem): never a button its route then refuses.
+  if (action.place && !placeKeyProblem({ kind: action.place.kind, key: action.place.key.toLowerCase() })) out.push({ kind: 'here', label: hereLabel(action) });
   const table = tableOf(settings);
   const looser = looserCell(action.row, table[action.row], authorizerChosen);
   if (looser) out.push({ kind: 'kind', label: `${ROW_LABELS[action.row]}: ${looser === 'do' ? 'always allow' : 'your Authorizer decides'}` });

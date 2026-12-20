@@ -24,7 +24,7 @@ export interface CatalogueApp {
   id: string; name: string; domains: string[]; composio: string[]; mcp: string[];
   tools: Record<string, Row | AppToolRule>;
 }
-export const APPS: readonly CatalogueApp[] = (catalogue as { apps: CatalogueApp[] }).apps;
+export const APPS: readonly CatalogueApp[] = (catalogue as unknown as { apps: CatalogueApp[] }).apps;
 const BY_TOOLKIT = new Map<string, CatalogueApp>();
 const BY_HOST = new Map<string, CatalogueApp>();
 for (const app of APPS) {

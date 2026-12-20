@@ -187,6 +187,8 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
+import { AppAutonomy, legacyAnswerPolicy, withAnswerPolicy } from '../platform/autonomy/apps.js';
+import { LooseningRefused } from '../platform/autonomy/tables.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
@@ -1911,6 +1913,8 @@ export class Gateway {
     }
     const service = this.deps.serviceConnections;
     if (service && !service.elicitations) service.elicitations = this.elicitations();
+    // A person's account's calls and questions go through decide() (wiki features/autonomy § Apps).
+    if (service && !service.autonomy) service.autonomy = new AppAutonomy({ store: this.deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations() });
     return service;
   }
   /** " Decided by Authorizer Atlas in task #16 (…)." for an agent's note, when an Authorizer decided `requestId` (avatar-decisions.ts). */
@@ -10863,7 +10867,8 @@ export class Gateway {
                 : c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }])
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
-              const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
+              const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId)
+                ? (c.ownerId && !c.ownerProjectId ? legacyAnswerPolicy(await this.autonomy.deps.tables.get({ kind: 'user', id: c.ownerId }), c) : await elicitationPolicy(store, c.id)).policy : undefined;
               // An Authorizer called in to decide it (avatar-decisions.ts), for its card.
               const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
               return { ...c, canManage, ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
@@ -11033,7 +11038,9 @@ export class Gateway {
               if (c.grantedConnectionId || c.instant || !(c.ownerId || c.ownerProjectId) || !c.mcp)
                 return this.json(res, 400, { error: c.grantedConnectionId ? 'Set the answer policy on the account itself, not on a task’s use of it.'
                   : 'Only an app account connected through its MCP server asks questions, and so has an answer policy.' });
-              const current = await elicitationPolicy(store, c.id);
+              // A person's own account: its questions are their Autonomy table's (wiki features/autonomy § Apps); the old field reads it.
+              const personal = !!c.ownerId && !c.ownerProjectId;
+              const current = personal ? legacyAnswerPolicy(await this.autonomy.deps.tables.get({ kind: 'user', id: c.ownerId! }), c) : await elicitationPolicy(store, c.id);
               const view = (record: typeof current) => ({ connectionId: c.id, ...record, label: ELICITATION_POLICY_LABELS[record.policy] });
               if (method === 'GET') return this.json(res, 200, view(current));
               if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/connections/:id/elicitation-policy {policy: ask|avatar|auto}' });
@@ -11051,6 +11058,14 @@ export class Gateway {
                 return this.json(res, 403, { error: `Only a person can make ${c.label} ask less (from "${ELICITATION_POLICY_LABELS[current.policy]}" to "${ELICITATION_POLICY_LABELS[policy]}"); an agent may only make it ask more.` });
               if (loosens(current.policy, policy)) requireInteractiveHuman(callerIdentity);
               const by = callerTaskId ? decidingPrincipal(authRecord) : `user:${ownerId}`;
+              if (personal) {
+                // The exception it means, through the table's one write path (only the person loosens; every change logged, Undo-able).
+                try {
+                  const { after } = await this.autonomy.deps.tables.change({ kind: 'user', id: c.ownerId! }, (draft) => withAnswerPolicy(draft, c, policy, { by, at: Date.now(), via: 'api' }),
+                    { by, via: 'api', mayLoosen: callerIdentity.actor.kind === 'interactive-human' });
+                  return this.json(res, 200, view(legacyAnswerPolicy(after, c)));
+                } catch (error) { if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message }); throw error; }
+              }
               return this.json(res, 200, view(await setElicitationPolicy(store, { connectionId: c.id, organizationId: org, policy: policy, by, from: current.policy })));
             }
             if (action === 'tools' || action === 'execute') {

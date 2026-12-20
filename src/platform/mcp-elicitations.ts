@@ -116,7 +116,7 @@ export interface McpElicitation {
 
 /** What the one ask card (web/app.js askCard) shows beyond its message. */
 export interface AutonomyCard {
-  row: string; kind?: string; place?: { kind: string; key: string }; what: string; where?: string; amount?: string; why?: string; note?: string;
+  row: string; kind?: string; place?: { kind: string; key: string; label?: string }; what: string; where?: string; amount?: string; why?: string; note?: string;
   shortcuts: Array<{ kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true }>;
   noAuthorizer?: boolean;
 }
@@ -198,8 +198,10 @@ export class McpElicitations {
 
   /** The answer policy for a card: a person's browser's, as it was routed when asked (else the person);
    * else its app account's now; none without an account. */
-  async policy(card: { source: ElicitationSource; policy?: ElicitationPolicy }): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined> {
+  async policy(card: { source: ElicitationSource; policy?: ElicitationPolicy; autonomy?: AutonomyCard }): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined> {
     if (card.source.kind === 'browser') return { policy: card.policy === 'avatar' ? 'avatar' : 'ask', set: true };
+    // Routed by decide() (a person's app account, wiki features/autonomy § Apps): as it was when asked, never re-routed.
+    if (card.autonomy && card.policy) return { policy: card.policy, set: true };
     return card.source.accountId ? elicitationPolicy(this.deps.store, card.source.accountId) : undefined;
   }
 
@@ -223,7 +225,7 @@ export class McpElicitations {
       if (kept) { const answer = await this.use(kept); if (answer) return { answer, ...(kept.decidedBy ? { by: kept.decidedBy } : {}) }; }
     }
     // The account's answer policy (wiki features/mcp-elicitation § Answer policy); a question only the person may answer is theirs whatever it says.
-    const policy = (await this.policy({ source: input.source, ...(input.policy ? { policy: input.policy } : {}) }))?.policy;
+    const policy = (await this.policy({ source: input.source, ...(input.policy ? { policy: input.policy } : {}), ...(input.autonomy ? { autonomy: input.autonomy } : {}) }))?.policy;
     const only = personOnly(request);
     let record = records.find((r) => r.fingerprint === fingerprint && r.status === 'open');
     // A repeat of a call that stopped waiting waits again: its answer goes to this call, not to a message.
@@ -539,6 +541,8 @@ export class McpElicitations {
     if (options.always) {
       if (!('userId' in who) || action !== 'accept') throw new ElicitationError('Only a person accepting can choose "Always allow"', 400);
       if (!record.source.accountId || record.source.kind === 'browser') throw new ElicitationError(`${record.source.label} has no answer policy to set`, 400);
+      // A card decide() routed (a person's account): its Always ▾ changes their Autonomy; no answer policy of its own.
+      if (record.autonomy) throw new ElicitationError('Choose “Always ▾” on the card: it changes your Autonomy', 400);
       if (record.personOnly || !automaticAnswer(record.request))
         throw new ElicitationError(`${record.source.label}'s request can't be answered automatically${record.personOnly ? `: ${PERSON_ONLY_TEXT[record.personOnly.reason]}` : ''}; accept it yourself`, 400);
       const current = await elicitationPolicy(this.deps.store, record.source.accountId);
