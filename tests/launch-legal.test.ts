@@ -302,7 +302,18 @@ describe('paid-launch policies', () => {
     expect(phones).toContain('read your photos only for Camera backup');
     // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped; master shipped
     // 2026-12-17.1 (the browser extension's open sites) without them, so they need a version of their own.
-    expect(POLICY_VERSION).toBe('2026-12-18.3');
+    expect(POLICY_VERSION).toBe('2026-12-20.1');
+  });
+
+  it('says the extension types a saved login only on its own site, keeps nothing of it, and only logins you could see yourself (2026-12-20.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
+    const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(text).toContain('Typing a saved login');
+    expect(text).toContain('only if the field’s own page is on that login’s site, and keeps nothing of it');
+    expect(text).toContain('Only logins you could see yourself are typed into your browser');
+    expect(text).toContain('The agent never sees the value');
+    expect(privacy.version).toBe('2026-12-20.1');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
