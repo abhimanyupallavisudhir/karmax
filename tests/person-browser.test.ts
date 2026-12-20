@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store/db.js';
+import { PersonDevices } from '../src/platform/person-devices.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
@@ -291,7 +292,9 @@ afterEach(async () => {
 type Reply = { ok: true; data: Record<string, unknown> } | ({ ok: false; error: string; code?: string } & Record<string, unknown>);
 /** `fresh`: Ada never chose “Other sites” or “Actions on ordinary sites” (Allow and Don't ask, the defaults); else she chose
  *  “Ask me first” and “Ask first”, as people who used their browser before the defaults changed were pinned, so sites and actions raise cards. */
-async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean; authorizer?: boolean; reconnectWaitMs?: number } = {}) {
+async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean; authorizer?: boolean; reconnectWaitMs?: number;
+  /** With the one mechanism of person-device waiters (wiki features/person-devices); its wakes land in `woke`. */
+  devices?: boolean } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'person-browser-'));
   dirs.push(home);
   const store = await (options.open ?? (() => Store.create(':memory:')))();
@@ -342,7 +345,11 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   // Its events, as the gateway records them (For me lists the cards from them).
   const elicitations = new McpElicitations({ store, broker, waitMs: 400, pollMs: 20, emit: (event) => store.appendEvent(event),
     decided: (record, action, by) => service.decided(record, action, by) });
+  const woke: Array<{ taskId: string; text: string }> = [];
+  const devices = options.devices ? new PersonDevices({ store, wake: async (taskId, text) => { woke.push({ taskId, text }); } }) : undefined;
+  devices?.setPresence('browser', (user) => online.has(user) ? [{ user, kind: 'browser', version: browser.device.version }] : []);
   service = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'], autonomy, ackWaitMs: 30,
+    ...(devices ? { devices } : {}),
     reconnectWaitMs: options.reconnectWaitMs ?? 2_000, tell: async (taskId, text, opts) => { told.push({ taskId, text, opts }); },
     avatar: () => ({ judge: async () => 'avatar_1', call: async (record) => { avatarCalls.push(record.request.message); return true; } }) });
   if (!options.fresh) { await service.setOtherSites('ada', 'ask'); await service.setOrdinaryActions('ada', 'ask'); }
@@ -362,7 +369,7 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
     }
     throw new Error('no card');
   };
-  return { store, org, project, service, elicitations, hub, online, sent, broadcasts, avatarCalls, task, run, card, browser, control, autonomy, told,
+  return { store, org, project, service, elicitations, hub, online, sent, broadcasts, avatarCalls, task, run, card, browser, control, autonomy, told, woke, devices,
     respondWith: (fn: typeof respond) => { respond = fn; },
     /** Ada's browser connects again: the commands waiting for it go on. */
     back: () => { online.add('ada'); for (const arrived of arrivals.splice(0)) arrived(); } };
@@ -458,7 +465,7 @@ describe('when the browser is away (tavya #1644: a VPN switch, an hour “connec
     expect(answer).toMatchObject({ status: 'refused', code: 'offline' });
     expect(answer.reason).toContain(`Ada’s browser (Chrome on macOS) has been offline since ${hhmm(37 * MIN)} UTC (37 min ago)`);
     expect(answer.reason).toMatch(/network or VPN change/);
-    expect(answer.reason).toMatch(/wakes this task when it reconnects/);
+    expect(answer.reason).toMatch(/wakes this task the moment it is back/);
     expect(answer.reason).not.toMatch(/signed out, or the browser is closed/);
     // Gone that long: asleep or closed, so no wait for it.
     expect(Date.now() - started).toBeLessThan(1_000);
@@ -510,6 +517,25 @@ describe('when the browser is away (tavya #1644: a VPN switch, an hour “connec
     expect(f.told[0]).toMatchObject({ text: 'Ada’s browser (Chrome on macOS) is connected to tavya again. Continue the work that needed it.', opts: { wake: true } });
     await f.service.connected(connection(f) as any);
     expect(f.told).toHaveLength(2);
+  });
+
+  it('with the one mechanism (person devices): a refused task is woken once, durably, and another account’s browser wakes nobody', async () => {
+    const f = await fixture({ devices: true });
+    const task = await f.task('ada');
+    await dropped(f, 40 * MIN);
+    expect(await f.run(task.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'offline' });
+    expect((await f.devices!.waitingFor(task.id)).map((row) => [row.user, row.kind])).toEqual([['ada', 'browser']]);
+    // Jane's browser connecting is not Ada's.
+    await f.service.connected({ ...connection(f), userId: 'jane', grantId: 'g2' } as any);
+    expect(f.woke).toEqual([]);
+    f.online.add('ada');
+    await f.service.connected(connection(f) as any);
+    expect(f.woke).toEqual([{ taskId: task.id, text: expect.stringMatching(/^Ada’s browser \(Chrome on macOS\) is connected to tavya again/) }]);
+    await f.service.connected(connection(f) as any);
+    expect(f.woke).toHaveLength(1);
+    // #1645's own tell is not used beside it: one wake, not two.
+    expect(f.told).toEqual([]);
+    expect(await f.devices!.lastSeen('ada', 'browser')).toMatchObject({ version: '1.3.0' });
   });
 
   it('a drop in the middle of a command: a read is sent again on the browser that came back; an action is not repeated', async () => {
