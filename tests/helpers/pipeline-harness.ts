@@ -33,6 +33,9 @@ export interface PipelineGates {
   gatedAttemptIds: Set<string>;
   releaseResourceCandidateTurn?: () => void;
   resourceCandidateTurnReleased: boolean;
+  /** Holds the restart case's resumed turn until the test has seen it in Do. */
+  restartResumeGate?: Promise<void>;
+  releaseRestartResume?: () => void;
 }
 
 export function pipelineGates(): PipelineGates {
@@ -83,6 +86,14 @@ export async function bootPipelineHarness(gates: PipelineGates): Promise<Harness
       const restartCase = input.session === restartSession || input.messages.some((m) => m.text.includes('@restart-regression'));
       if (!restartCase) return mock.runTurn(input, ctx);
       if (input.session === restartSession) {
+        if (gates.restartResumeGate) {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => reject(new Error('aborted'));
+            if (ctx.signal?.aborted) return onAbort();
+            ctx.signal?.addEventListener('abort', onAbort, { once: true });
+            void gates.restartResumeGate!.then(() => { ctx.signal?.removeEventListener('abort', onAbort); resolve(); });
+          });
+        }
         ctx.signalCompletion('resumed after restart');
         return { termination: { kind: 'success', status: 'mock.completed' }, session: restartSession, output: 'resumed and completed' };
       }
@@ -103,5 +114,6 @@ export async function stopPipelineHarness(h: Harness | undefined, gates: Pipelin
   gates.releaseAttemptMerge?.();
   gates.releaseResourceCandidateTurn?.();
   gates.releaseResourceCandidateTurn = undefined;
+  gates.releaseRestartResume?.();
   await h?.stop();
 }
