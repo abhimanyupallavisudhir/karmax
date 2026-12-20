@@ -61,8 +61,8 @@ describe('a waiting world something holds (real Temporal)', () => {
       // …so the agent resumes on time: its next turn ends the task's work (Review).
       Object.assign(PARK_IN_USE_WAIT, { ms: 1_000 }); // Review's own park gives up quickly too.
       await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
-      const resumed = (await view(handle)).messages.find((m: any) => /pause is over/.test(String(m.text)));
-      expect(resumed?.ts ?? Date.now()).toBeLessThan(until + 10_000);
+      // On time: Review came within seconds of the pause's end (a park held 20 minutes before).
+      expect(Date.now()).toBeLessThan(until + 15_000);
       expect(worlds.parked.has(taskId)).toBe(false);
 
       // Waiting in Review, still held: its park gives up too and leaves it running.
@@ -71,10 +71,12 @@ describe('a waiting world something holds (real Temporal)', () => {
 
       // Let go: the sweep hands the world to the same park, outside the task's workflow.
       release(); release = undefined;
-      MISSED_PARK.idleMs = 0;
       const lifecycle = new WorldLifecycleManager(h.store, h.worlds, {} as any, 60_000);
       lifecycle.parkWaiting = sweptParkStarter(h.client, TASK_QUEUE);
-      expect(await lifecycle.parkMissedWaits()).toBe(1);
+      // Review was published seconds ago: still the task's own park's, though the world woke long before.
+      expect(await lifecycle.parkMissedWaits()).toBe(0);
+      MISSED_PARK.idleMs = 2_000; // (5 minutes on tavya.io): swept once that has passed since Review was published.
+      await expect.poll(() => lifecycle.parkMissedWaits(), { timeout: 15_000, interval: 500 }).toBe(1);
       await expect.poll(async () => (await events('world.park-swept')).length, { timeout: 30_000 }).toBe(1);
       expect(worlds.parked.has(taskId)).toBe(true);
       expect(await h.store.worldState(taskId)).toBe('parked');

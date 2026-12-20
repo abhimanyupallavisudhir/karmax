@@ -1202,7 +1202,8 @@ export class WorldLifecycleManager {
 
   /**
    * The safety net under the waiting-world park (tavya#1599): a ready world
-   * whose task has left it idle for `MISSED_PARK.idleMs` (waiting, with no
+   * whose task has left it idle for `MISSED_PARK.idleMs` since it published
+   * its wait (waiting, with no
    * turn, job or retry due in it, and no agent of its own or of a pull request
    * in it working) that nothing uses (no access, no operation, no runner lease
    * but its own) is handed to the task's own park, run outside the task's
@@ -1224,10 +1225,16 @@ export class WorldLifecycleManager {
       if (!provider.parkable) continue;
       const view = (await this.store.taskMetadata(handle.id))?.lastView;
       if (!view || !idleInWorld(view) || view.waitingFor?.kind === 'account' || view.world?.id !== handle.id) continue;
-      const idleMs = now - Math.max(Number(view.updatedAt ?? now), Number(candidate.updatedAt));
-      if (idleMs < MISSED_PARK.idleMs) continue;
+      // Idle since the wait was published (the `view.updated` event its fence
+      // names: a view's own updatedAt counts workflow history, not time) or
+      // the world last changed, whichever is later: the task's own park has
+      // had its chance by then.
       const fence = await this.store.kvGet(`view-lifecycle:${handle.id}`);
       if (typeof fence !== 'string') continue;
+      const publication = await this.store.eventBySeq(handle.id, Number(fence.split(':')[0]));
+      if (publication?.type !== 'view.updated') continue;
+      const idleMs = now - Math.max(Number(publication.ts), Number(candidate.updatedAt));
+      if (idleMs < MISSED_PARK.idleMs) continue;
       const current = (await this.store.currentWorld(handle.id)) as WorldHandle | undefined;
       if (!current || (current.generation ?? 1) !== (handle.generation ?? 1)) continue;
       const ownLease = typeof current.meta?.worldLeaseId === 'string'

@@ -19,9 +19,9 @@ import { storeBackends } from './helpers/store-backends.js';
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe.each(storeBackends)('the sweep parks a waiting task\'s world that a park missed ($name)', ({ open }) => {
-  async function fixture(options: { idleMs?: number; view?: Partial<TaskView> } = {}) {
+  async function fixture(options: { idleMs?: number; view?: Partial<TaskView>; publishedNow?: boolean } = {}) {
     // The task published its wait (and with it the fence its park checks), and
-    // its world last changed, this long ago.
+    // its world last changed, this long ago (unless it published just now).
     const since = Date.now() - (options.idleMs ?? MISSED_PARK.idleMs + 60_000);
     const clock = vi.spyOn(Date, 'now').mockReturnValue(since);
     const store = await open();
@@ -45,7 +45,9 @@ describe.each(storeBackends)('the sweep parks a waiting task\'s world that a par
       checkpoints: { checkpoint } as any });
     const view = { taskId: task.id, title: task.title, workflow: task.workflow, stage: 'do', status: 'waiting',
       waitingFor: { kind: 'timer', detail: 'Waiting 10080 min', until: since + 7 * 86_400_000 }, world: handle, state: {},
-      messages: [], actions: [], updatedAt: since, ...options.view } as TaskView;
+      // As the workflows write it: the workflow's history length, not a time.
+      messages: [], actions: [], updatedAt: 42, ...options.view } as TaskView;
+    if (options.publishedNow) clock.mockRestore();
     await core.publishView(task.id, view, undefined, { separateLifecycle: true });
     clock.mockRestore();
     const parkWaiting = vi.fn((taskId: string, published: any, fence: string, swept: { idleMs: number }) =>
@@ -81,6 +83,15 @@ describe.each(storeBackends)('the sweep parks a waiting task\'s world that a par
 
   it('leaves a world idle for less than MISSED_PARK.idleMs to the task\'s own park', async () => {
     const f = await fixture({ idleMs: MISSED_PARK.idleMs - 60_000 });
+    expect(await f.sweep()).toBe(0);
+    expect(f.parkWaiting).not.toHaveBeenCalled();
+  });
+
+  // A task that worked for an hour in a world woken an hour ago has just
+  // paused: its own park is under way. The idle time counts from the wait's
+  // publication, never from a view's updatedAt (workflow history, not time).
+  it('leaves a wait published just now to the task\'s own park, however long ago its world woke', async () => {
+    const f = await fixture({ idleMs: 60 * 60_000, publishedNow: true });
     expect(await f.sweep()).toBe(0);
     expect(f.parkWaiting).not.toHaveBeenCalled();
   });
