@@ -4,8 +4,12 @@
  * had their browser cards answered by an Authorizer (now Ask me), and how many
  * exceptions their per-site rules become.
  *
- *   npx tsx src/scripts/autonomy-migration-report.ts            (what the next boot would do: a dry run)
- *   npx tsx src/scripts/autonomy-migration-report.ts --done     (what it did: the marker's report)
+ *   npx tsx src/scripts/autonomy-migration-report.ts                (what the next boot would do: a dry run)
+ *   npx tsx src/scripts/autonomy-migration-report.ts --done         (what it did: the marker's report)
+ *   npx tsx src/scripts/autonomy-migration-report.ts --phase 2 [--done]
+ *     phase 2 (Sharing's ownTasks / decides, vault reveal and app answer policies, "Approve all I hold"): per
+ *     organization and per preset, how many people change, how many exceptions each old setting becomes, and how
+ *     many get Lending Do (or keep it asking).
  *
  * KARMAX_DATABASE_URL, else $KARMAX_HOME's SQLite (opened read-only). Writes nothing.
  * Prints organization ids, never names or people.
@@ -17,8 +21,11 @@ import { paths } from '../config/paths.js';
 import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { openSqlDatabase } from '../store/sql.js';
 import { AUTONOMY_MIGRATION_KEY, migrateAutonomyPhase1 } from '../platform/autonomy/migration.js';
+import { AUTONOMY_PHASE2_KEY, migrateAutonomyPhase2 } from '../platform/autonomy/migration-phase2.js';
 
-const { values: args } = parseArgs({ options: { done: { type: 'boolean', default: false } } });
+const { values: args } = parseArgs({ options: { done: { type: 'boolean', default: false }, phase: { type: 'string', default: '1' } } });
+const phase2 = args.phase === '2';
+const marker = phase2 ? AUTONOMY_PHASE2_KEY : AUTONOMY_MIGRATION_KEY;
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
 try { await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
 /** PostgreSQL: a read-only session (every transaction refuses writes), so the report cannot change production even by mistake. */
@@ -31,8 +38,8 @@ const db = openSqlDatabase(process.env.KARMAX_DATABASE_URL ? readOnlyUrl(process
 
 const kvGet = async (k: string) => ((await db.prepare('SELECT v FROM kv WHERE k = ?').get(k)) as { v?: string } | undefined)?.v;
 if (args.done) {
-  const marker = await kvGet(AUTONOMY_MIGRATION_KEY);
-  console.log(marker ? JSON.stringify(JSON.parse(marker), null, 2) : 'Not migrated yet: run without --done for what it would do.');
+  const done = await kvGet(marker);
+  console.log(done ? JSON.stringify(JSON.parse(done), null, 2) : 'Not migrated yet: run without --done for what it would do.');
 } else {
   const store = {
     kvGet,
@@ -42,10 +49,13 @@ if (args.done) {
       .filter((row) => String(row.k).startsWith(prefix)).map((row) => ({ key: String(row.k), value: String(row.v) })),
     listOrganizations: async (userId?: string) => (await db.prepare(`SELECT o.id AS id FROM organizations o JOIN organization_memberships m
         ON m.organizationId = o.id WHERE m.userId = ?`).all(userId ?? '')) as never,
+    listUserCards: async (userId: string) => ((await db.prepare(`SELECT id, label, sharing, status FROM cards WHERE scope='user' AND scopeId = ?`).all(userId)) as Array<Record<string, unknown>>)
+      .map((row) => ({ ...row, sharing: typeof row.sharing === 'string' ? JSON.parse(row.sharing) : row.sharing })) as never,
+    listCardOwners: async () => ((await db.prepare(`SELECT DISTINCT scopeId FROM cards WHERE scope='user'`).all()) as Array<{ scopeId: string }>).map((row) => String(row.scopeId)),
   };
-  const already = await kvGet(AUTONOMY_MIGRATION_KEY);
+  const already = await kvGet(marker);
   if (already) console.log('Already migrated (its report: --done). What a fresh run would do now:');
-  const report = await migrateAutonomyPhase1(store, undefined, { dryRun: true });
+  const report = phase2 ? await migrateAutonomyPhase2(store, undefined, { dryRun: true }) : await migrateAutonomyPhase1(store, undefined, { dryRun: true });
   console.log(JSON.stringify(report, null, 2));
 }
 await db.close?.();

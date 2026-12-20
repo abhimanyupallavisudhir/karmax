@@ -13602,6 +13602,10 @@ export class Store {
   async listUserCards(userId: string): Promise<any[]> {
     return ((await this.db.prepare(`SELECT * FROM cards WHERE scope='user' AND scopeId=? ORDER BY createdAt, id`).all(userId)) as unknown[]).map(cardRow);
   }
+  /** Everyone who has a card of their own (any status): the Autonomy phase 2 migration's people. */
+  async listCardOwners(): Promise<string[]> {
+    return ((await this.db.prepare(`SELECT DISTINCT scopeId FROM cards WHERE scope='user'`).all()) as Array<{ scopeId: string }>).map((row) => String(row.scopeId));
+  }
   /** The active cards of these people (an organization's members), in one read. */
   async listPersonalCards(userIds: string[]): Promise<any[]> {
     if (!userIds.length) return [];

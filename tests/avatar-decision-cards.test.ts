@@ -19,6 +19,8 @@ import { findFreePortFrom } from '../src/util/ports.js';
 import { askingTaskLine, avatarDecision, avatarTitle, oneLineReason, readAvatarCall, recordAvatarCall, recordAvatarDecision } from '../src/platform/avatar-decisions.js';
 import { avatarDecisionWords } from '../src/domain/avatar-decision.js';
 import { requestAsks } from '../src/domain/task-asks.js';
+import { AUTONOMY_PHASE2_KEY, migrateAutonomyPhase2 } from '../src/platform/autonomy/migration-phase2.js';
+import { autonomyFor } from '../src/platform/autonomy/index.js';
 
 /**
  * Task #1205: a request an Authorizer is called in to decide shows the Authorizer at
@@ -261,6 +263,8 @@ describe('an Authorizer whose decision task fails, and a browsing relay it decid
   it('a browsing relay a person’s Authorizer decides: named for what it decides, deciding, then approved for this task with its reason', async () => {
     const avatar = await abhisAvatar();
     await store.kvSet('relay:settings:abhi', JSON.stringify({ sharing: { decides: 'avatar' } }));
+    // (Stored as an old release did: the phase 2 migration puts it on Abhi's table, as a deploy would.)
+    await store.kvDelete(AUTONOMY_PHASE2_KEY); await migrateAutonomyPhase2(store, autonomyFor(store).deps.tables);
     const janes = await running('jane', 'Price check');
     const asked = await api.requestRelay(janes.id, { owner: 'abhi', why: 'The shop blocks cloud servers.' });
     expect(asked.status).toBe('pending');

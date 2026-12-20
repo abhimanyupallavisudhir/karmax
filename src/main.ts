@@ -333,6 +333,14 @@ async function main() {
     const autonomy = await (await import('./platform/autonomy/migration.js')).migrateAutonomyPhase1(store, createAutonomy(store).deps.tables);
     if (autonomy) console.log(`  • Autonomy: ${autonomy.people} person(s) given a table ${JSON.stringify(autonomy.byPreset)}, ${autonomy.customized} customized, ${autonomy.exceptions} exception(s), ${autonomy.answeredByAuthorizer} answered by an Authorizer → Ask me, ${autonomy.kept} kept; per organization ${JSON.stringify(autonomy.byOrganization)}`);
   } catch (error) { console.error(`  • Autonomy migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Autonomy phase 2 (wiki features/autonomy § Migration): Sharing's ownTasks / decides, vault reveal policies, app answer
+  // policies and "Approve all I hold" become each person's table — exactly what they did, never wider. Once; its marker
+  // holds the counts per organization and per preset.
+  try {
+    const { createAutonomy } = await import('./platform/autonomy/index.js');
+    const phase2 = await (await import('./platform/autonomy/migration-phase2.js')).migrateAutonomyPhase2(store, createAutonomy(store).deps.tables);
+    if (phase2) console.log(`  • Autonomy phase 2: ${phase2.people} person(s) ${JSON.stringify(phase2.byPreset)}, exceptions ${JSON.stringify(phase2.exceptions)}, Lending Do ${phase2.lendingDo} (+${phase2.lendingFull} Full), ${phase2.lendingPinned} kept asking, ${phase2.autoApprovePartial} with Approve all in some organizations only; per organization ${JSON.stringify(phase2.byOrganization)}`);
+  } catch (error) { console.error(`  • Autonomy phase 2 migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
   try {
