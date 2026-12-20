@@ -16,7 +16,8 @@ import type { Action, Verdict } from './decide.js';
 export type AskVerdict = Extract<Verdict, { verdict: 'ask' }>;
 
 export function askCardOf(verdict: AskVerdict, action: Pick<Action, 'kind' | 'place' | 'resource' | 'why'>): AutonomyCard {
-  const toAuthorizer = verdict.decider.kind === 'authorizer';
+  // An Authorizer's card offers none (only the card's own person changes their table); a judge's neither.
+  const toAuthorizer = verdict.decider.kind === 'authorizer' || (verdict.decider.kind === 'organization' && !!verdict.decider.avatarId);
   const label = action.place?.kind === 'item' ? action.resource?.label : undefined;
   return {
     row: verdict.row, ...(action.kind ? { kind: action.kind } : {}),
@@ -25,19 +26,29 @@ export function askCardOf(verdict: AskVerdict, action: Pick<Action, 'kind' | 'pl
   };
 }
 
-/** Who answers a card decide() asks: the person (`ask`) or their Authorizer (`avatar`). */
-export const routeOf = (verdict: AskVerdict): 'ask' | 'avatar' => verdict.decider.kind === 'authorizer' ? 'avatar' : 'ask';
+/** Who answers a card decide() asks: the person or the organization's people (`ask`), or their Authorizer or the judge (`avatar`). */
+export const routeOf = (verdict: AskVerdict): 'ask' | 'avatar' => verdict.decider.kind === 'authorizer' || (verdict.decider.kind === 'organization' && verdict.decider.avatarId) ? 'avatar' : 'ask';
 
 /**
  * Where a surface whose request has no record of its own keeps the card's model (a spend, a permission,
  * an authorization, repository access, a new connection): kv `autonomy-card:<kind>:<id>`, kept with the request.
  */
-export type CardKind = 'spend' | 'permission' | 'authorization' | 'repository' | 'connection' | 'relay';
+export type CardKind = 'spend' | 'permission' | 'authorization' | 'repository' | 'connection' | 'relay' | 'credential';
 const cardKey = (kind: CardKind, id: string) => `autonomy-card:${kind}:${id}`;
-export async function keepCard(store: { kvSet(key: string, value: string): Promise<unknown> }, kind: CardKind, id: string, card: AutonomyCard & { decider: 'person' | 'authorizer'; owner: string }): Promise<void> {
+/**
+ * Who decides a kept card: a person (`owner` is them), their Authorizer, or — an organization's or project's thing —
+ * its people or judge (`organization`: `owner` is the organization, `scope` the table its “Always ▾” changes).
+ */
+export type KeptCard = AutonomyCard & { decider: 'person' | 'authorizer' | 'organization'; owner: string; scope?: { kind: 'organization' | 'project'; id: string } };
+export async function keepCard(store: { kvSet(key: string, value: string): Promise<unknown> }, kind: CardKind, id: string, card: KeptCard): Promise<void> {
   await store.kvSet(cardKey(kind, id), JSON.stringify(card));
 }
-export async function keptCard(store: { kvGet(key: string): Promise<string | undefined | null> }, kind: CardKind, id: string): Promise<(AutonomyCard & { decider: 'person' | 'authorizer'; owner: string }) | undefined> {
+/** An organization's thing's card, as kept: its people (or judge) decide; its “Always ▾” is for those who may change its table. */
+export function orgCardModel(verdict: AskVerdict, action: Pick<Action, 'kind' | 'place' | 'resource' | 'why'>, organizationId: string): KeptCard {
+  const scope = verdict.scope && verdict.scope.kind !== 'user' ? { kind: verdict.scope.kind, id: verdict.scope.id } : undefined;
+  return { ...askCardOf(verdict, action), shortcuts: scope ? verdict.shortcuts : [], decider: 'organization', owner: organizationId, ...(scope ? { scope } : {}) };
+}
+export async function keptCard(store: { kvGet(key: string): Promise<string | undefined | null> }, kind: CardKind, id: string): Promise<KeptCard | undefined> {
   const raw = await store.kvGet(cardKey(kind, id));
   if (!raw) return undefined;
   try { return JSON.parse(raw); } catch { return undefined; }
@@ -46,7 +57,7 @@ export async function keptCard(store: { kvGet(key: string): Promise<string | und
 /** The request kinds a card is kept for, as task asks name them (`RawRequest.kind`). */
 export const REQUEST_CARD_KINDS = { credential: 'credential', spend: 'spend', permission: 'permission', authorization: 'authorization', 'repository-access': 'repository', connection: 'connection' } as const;
 export type RequestCardKind = keyof typeof REQUEST_CARD_KINDS;
-export type RequestCard = AutonomyCard & { kind: RequestCardKind; id: string; decider: 'person' | 'authorizer'; owner: string; taskId?: string; organizationId?: string; open: boolean };
+export type RequestCard = KeptCard & { kind: RequestCardKind; id: string; taskId?: string; organizationId?: string; open: boolean };
 
 /**
  * An open request's card model, wherever its surface keeps it: a vault request on itself (`autonomy`, `decider`),
@@ -61,7 +72,9 @@ export async function requestCard(store: { kvGet(key: string): Promise<string | 
   const open = r.status === undefined || r.status === 'pending' || r.status === 'open' || r.status === 'needs_connection';
   const base = { kind, id: r.id, open, ...(r.taskId ? { taskId: r.taskId } : {}), ...(r.organizationId ? { organizationId: r.organizationId } : {}) };
   if (kind === 'credential') {
-    if (!r.autonomy || !r.ownerUserId) return undefined;
+    // An organization's or project's item: kept like the other requests'.
+    if (!r.ownerUserId) { const kept = await keptCard(store, 'credential', r.id); return kept ? { ...kept, ...base } : undefined; }
+    if (!r.autonomy) return undefined;
     return { ...r.autonomy, ...base, decider: r.decider === 'avatar' ? 'authorizer' : 'person', owner: r.ownerUserId };
   }
   const kept = await keptCard(store, REQUEST_CARD_KINDS[kind], r.id);

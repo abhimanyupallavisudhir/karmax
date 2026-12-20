@@ -16,7 +16,7 @@ import { inResolutionOrder, normalizeSharing, possessive, resolutionTier, sharin
   type OwnerView, type PersonalSharing, type ResolutionTier } from '../domain/personal-items.js';
 import { ownerOnlyText, personalAvatar } from '../platform/personal-owner.js';
 import type { Action } from '../platform/autonomy/decide.js';
-import { askCardOf, keepCard, type AskVerdict } from '../platform/autonomy/cards.js';
+import { askCardOf, keepCard, orgCardModel, type AskVerdict } from '../platform/autonomy/cards.js';
 import { itemPlace, sharingInput, withPlaceCell } from '../platform/autonomy/items.js';
 import { CapabilityError, ValidationError } from '../platform/errors.js';
 import { approvalPool, type ApprovalShortfall, type PoolState } from './approval-budgets.js';
@@ -1077,6 +1077,37 @@ export async function personalCardTerms(store: Store, ctx: Pick<SpendCtx, 'taskI
   return { owner, allowed, reason, ...(ask ? { ask } : {}) };
 }
 
+/**
+ * decide() for a payment on an organization's or a project's card (phase 4; wiki features/autonomy § Organizations and
+ * projects): Money of the organization's table and the task's project's (never looser), and the task's own field —
+ * never the person's table (Decision 1: their Money is about their money). Full (and Do) pays within the budget as
+ * before phase 4; any other cell asks the people who approve payments, every payment, in budget too. `paying`: the
+ * payment goes ahead on this verdict now (decide(): logged in its person's log, counted by their burst brake).
+ */
+export async function orgCardTerms(store: Store, ctx: Pick<SpendCtx, 'taskId'> & Partial<Pick<SpendCtx, 'projectId' | 'organizationId' | 'participant'>>, card: Card,
+  spend?: { amount: number; merchant?: string | null; why?: string | null },
+  { paying = false }: { paying?: boolean } = {}): Promise<{ allowed: boolean; blocked?: true; reason: string; ask?: { verdict: AskVerdict; action: Action } } | undefined> {
+  if (card.scope !== 'organization' && card.scope !== 'project') return undefined;
+  const projectId = ctx.projectId || (await store.getTask(ctx.taskId))?.projectId || '';
+  const organizationId = ctx.organizationId || (await store.getProject(projectId))?.organizationId || 'org_personal';
+  const person = await store.taskPersonUserId(ctx.taskId);
+  const { autonomyFor } = await import('../platform/autonomy/index.js');
+  const autonomy = autonomyFor(store);
+  const label = `${card.label}${card.last4 ? ` ••${card.last4}` : ''}`;
+  const action: Action = { surface: 'spend', row: 'money', kind: 'purchase', place: itemPlace(card.id), resource: { id: card.id, label },
+    ...(spend ? { amount: { minor: spend.amount, currency: cardCurrency(card) } } : {}),
+    what: `Pay${spend?.merchant ? ` ${spend.merchant}` : ''} with “${label}”`, ...(spend?.why ? { why: spend.why.slice(0, 500) } : {}), outward: true, org: {} };
+  const actor = { taskId: ctx.taskId, ...(person ? { personUserId: person } : {}), organizationId, projectId, principal: `task:${ctx.taskId}`,
+    ...(ctx.participant ? { participant: ctx.participant } : {}) };
+  const verdict = paying ? await autonomy.decide(actor, action) : await autonomy.evaluate(actor, action);
+  if (verdict.verdict === 'block') return { allowed: false, blocked: true, reason: `“${card.label}”: ${verdict.reason}` };
+  // Beyond the budget is the budget's own ask (as ever): Money's Do never reaches past it.
+  const allowed = verdict.verdict === 'allow' || (verdict.verdict === 'ask' && verdict.cause === 'budget');
+  const whose = verdict.verdict === 'ask' && verdict.scope?.kind === 'project' ? 'The project’s' : 'The organization’s';
+  return { allowed, reason: allowed ? 'within the budget' : `${whose} Autonomy asks before payments with “${card.label}”`,
+    ...(verdict.verdict === 'ask' && !allowed ? { ask: { verdict, action } } : {}) };
+}
+
 /** How long after its approval an agent may still report that its payment didn't go through. */
 export const FAILED_FILL_WINDOW_MS = 24 * 60 * 60_000;
 export { MAX_OPEN_FILL_REPORTS, fillReportKey, fillReportOf, type FillReport } from '../domain/fill-reports.js';
@@ -1218,6 +1249,10 @@ export class BudgetService {
    */
   private personalTerms(ctx: Parameters<typeof personalCardTerms>[1], card: Card, spend?: Parameters<typeof personalCardTerms>[3], opts?: Parameters<typeof personalCardTerms>[4]) {
     return personalCardTerms(this.store, ctx, card, spend, opts);
+  }
+
+  private orgTerms(ctx: Parameters<typeof orgCardTerms>[1], card: Card, spend?: Parameters<typeof orgCardTerms>[3], opts?: Parameters<typeof orgCardTerms>[4]) {
+    return orgCardTerms(this.store, ctx, card, spend, opts);
   }
 
   /** Whether `by` may approve a payment on `owner`'s card here: the owner, while a member and their account open, or the
@@ -1620,6 +1655,7 @@ export class BudgetService {
     const provider = this.provider(card);
     const refreshed = await provider.getCard(card.id) ?? card;
     const personal = await this.personalTerms({ ...ctx, organizationId }, refreshed, args, { paying: true });
+    const organization = personal ? undefined : await this.orgTerms({ ...ctx, organizationId }, refreshed, args, { paying: true });
     const reserved = (await this.store.paymentTransaction(async () => {
       if (!(await this.reaches(ctx, card.id)))
         return { request: { status: 'denied', reason: 'card is no longer selected for this task' }, created: false };
@@ -1639,7 +1675,9 @@ export class BudgetService {
         ? (await this.ownBudgetDecision(ctx, args.amount, cardCurrency(refreshed))) ?? taskDecision : taskDecision;
       // A person's card: past its cap is past its owner's budget for it; within
       // it, a task they do not let pay asks them for every payment.
-      const decision: SpendDecision = !personal ? budgeted
+      // An organization's or project's card: its table may ask people before every payment, in budget too (or refuse it).
+      const decision: SpendDecision = !personal ? (organization?.blocked ? { status: 'denied', reason: organization.reason }
+          : organization && !organization.allowed && budgeted.status !== 'denied' ? { status: 'needs_approval', reason: organization.reason } : budgeted)
         : budgeted.status === 'denied' && budgeted.reason === 'exceeds the card hard cap'
           ? { status: 'denied', reason: await capReason(this.store, refreshed, await this.remainingCap(provider, refreshed)) }
           : !personal.allowed && budgeted.status !== 'denied' ? { status: 'needs_approval', reason: personal.reason } : budgeted;
@@ -1657,6 +1695,8 @@ export class BudgetService {
     if (reserved.created && pending.status === 'pending_approval' && personal?.ask)
       await keepCard(this.store, 'spend', pending.id, { ...askCardOf(personal.ask.verdict, personal.ask.action),
         decider: personal.ask.verdict.decider.kind === 'authorizer' ? 'authorizer' : 'person', owner: personal.owner });
+    if (reserved.created && pending.status === 'pending_approval' && organization?.ask)
+      await keepCard(this.store, 'spend', pending.id, orgCardModel(organization.ask.verdict, organization.ask.action, organizationId));
     if (!reserved.created || pending.status !== 'authorizing') {
       const fundingUrl = pending.status === 'needs_funding' && !personal ? (await provider.balance(organizationId)).fundingUrl : undefined;
       return this.withOwner({ ...this.result(pending), ...(fundingUrl ? { fundingUrl } : {}) });
@@ -1765,6 +1805,8 @@ export class BudgetService {
       // Waiting on a person's say, not on the budget: it holds nothing up.
       const card = request.cardId ? (await this.store.getCard(request.cardId)) as Card | undefined : undefined;
       if (card && !((await this.personalTerms(requester, card, request))?.allowed ?? true)) continue;
+      // Waiting on the people its organization's table asks: the budget never answers for them.
+      if (card && !((await this.orgTerms(requester, card, request))?.allowed ?? true)) continue;
       if (await this.ownBudgetDecision(requester, request.amount, cardCurrency(request))) break;
       if (!request.cardId || !(await this.reaches(requester, request.cardId))) break;
       const result = await this.approve(request.id, 'system:task-budget', true);
@@ -1899,6 +1941,10 @@ export class BudgetService {
       if (!(onlyWithinBudget && resolvedBy === 'system:task-budget') && !(await this.personalDecides(card, resolvedBy, request.organizationId, personal)))
         throw new CapabilityError(await ownerOnlyText(this.store, personal.owner, card.label, 'payments on'));
     }
+    // An organization's or project's card its table asks about: people approve it, never the budget's release loop.
+    const organization = personal ? undefined : await this.orgTerms(request, card, request, { paying: resolvedBy === 'system:task-budget' });
+    if (organization?.blocked) return this.result(await refuse(organization.reason));
+    if (organization && onlyWithinBudget && !organization.allowed) return this.result(request);
     if (granting) await this.grantCard(request, card, opts.grant ?? 'once', resolvedBy);
     const always = opts.always || (granting && opts.grant === 'always');
     if (!request.cardId) (await this.store.setPaymentSpendRequestCard(request.id, card.id, cardCurrency(card)));
