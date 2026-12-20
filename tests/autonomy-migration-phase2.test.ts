@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cellAt, defaultSettings, normalizeSettings, PRESETS_ORDER, ROWS, strictness, tableOf, type AutonomySettings, type Cell, type ExceptionCell, type Row } from '../src/domain/autonomy.js';
+import { cellAt, defaultSettings, EXCEPTIONS_PER_PERSON, normalizeSettings, PRESETS_ORDER, ROWS, strictness, tableOf, type AutonomySettings, type Cell, type ExceptionCell, type Row } from '../src/domain/autonomy.js';
 import { CONNECTION_PREFIX } from '../src/integrations/connection-requests.js';
 import type { ServiceConnection } from '../src/integrations/service-connections.js';
 import { accountPlace } from '../src/platform/autonomy/apps.js';
@@ -171,6 +171,51 @@ describe('the phase 2 mapping', () => {
   });
 });
 
+describe('the phase 2 mapping at scale', () => {
+  const vault = (n: number, sharing: (i: number) => OldThing['sharing'], reveal: (i: number) => OldThing['reveal']): OldThing[] =>
+    Array.from({ length: n }, (_, i) => ({ thing: 'vault' as const, place: itemPlace(`vi_${i}`), label: `Item ${i}`, sharing: sharing(i), reveal: reveal(i) }));
+  const noLooser = (before: AutonomySettings, next: AutonomySettings, things: OldThing[]) => {
+    for (const thing of things) for (const row of ROWS) {
+      const old = before && (thing.thing === 'vault' ? (row === 'read' ? (thing.sharing.ownTasks === 'allow' ? 'do' : thing.sharing.decides === 'avatar' ? 'authorizer' : 'ask')
+        : row === 'security' ? (thing.reveal === 'auto' ? 'do' : thing.reveal === 'never' ? undefined : thing.sharing.decides === 'avatar' ? 'authorizer' : 'ask')
+        : row === 'lending' ? (thing.sharing.decides === 'avatar' ? 'authorizer' : 'ask') : undefined) : undefined);
+      if (old) expect(strictness(after(next, thing, row)), `${thing.label} ${row}`).toBeGreaterThanOrEqual(strictness(old));
+    }
+  };
+
+  it('every one of a kind mapping alike: one exception for all of them (`vi_*`), which a new one meets too', () => {
+    const before = defaultSettings({ kind: 'user', id: 'ada' }, 'full');
+    const things = vault(301, () => ({ ownTasks: 'ask', decides: 'me' }), () => 'ask');
+    const { settings, exceptions } = phase2Settings(before, things, false, 5);
+    noLooser(before, settings, things);
+    expect(settings.exceptions.length).toBeLessThanOrEqual(2);
+    expect(exceptions.vault).toBe(settings.exceptions.length);
+    expect(cellAt(settings, 'read', itemPlace('vi_new'))).toBe('ask');
+    expect(cellAt(settings, 'security', itemPlace('vi_new'))).toBe('ask');
+    // One kind only: an account is not a vault item.
+    expect(cellAt(settings, 'read', itemPlace('conn_1'))).toBe('do');
+  });
+
+  it('more than a person may keep: their rows instead, stricter, never looser (Full, 400 differing items)', () => {
+    const before = defaultSettings({ kind: 'user', id: 'ada' }, 'full');
+    const things = vault(400, (i) => ({ ownTasks: i % 2 ? 'ask' : 'allow', decides: 'me' }), (i) => i % 3 ? 'ask' : 'auto');
+    const mapped = phase2Settings(before, things, false, 5);
+    noLooser(before, mapped.settings, things);
+    expect(mapped.settings.exceptions.length).toBeLessThanOrEqual(EXCEPTIONS_PER_PERSON);
+    expect(mapped.rowLevel).toBe(true);
+    expect(tableOf(mapped.settings)).toMatchObject({ read: 'ask', security: 'ask' });
+  });
+
+  it('Delegated, ~150 items each needing their own rules: rows, never looser', () => {
+    const before = defaultSettings({ kind: 'user', id: 'ada' }, 'delegated');
+    const things = vault(160, (i) => ({ ownTasks: i % 2 ? 'ask' : 'allow', decides: i % 5 ? 'me' : 'avatar' }), (i) => i % 4 ? 'ask' : 'auto');
+    const mapped = phase2Settings(before, things, false, 5);
+    noLooser(before, mapped.settings, things);
+    expect(mapped.settings.exceptions.length).toBeLessThanOrEqual(EXCEPTIONS_PER_PERSON);
+    expect(mapped.rowLevel).toBe(true);
+  });
+});
+
 describe.each(storeBackends)('the phase 2 migration ($name)', ({ open }) => {
 
   async function fixture() {
@@ -225,6 +270,31 @@ describe.each(storeBackends)('the phase 2 migration ($name)', ({ open }) => {
     await tables.change({ kind: 'user', id: 'ada' }, (s) => ({ ...s, exceptions: [] }), { by: 'user:ada', via: 'profile', mayLoosen: true });
     expect(await migrateAutonomyPhase2(store, tables)).toBeUndefined();
     expect((await tables.get({ kind: 'user', id: 'ada' })).exceptions).toEqual([]);
+  });
+
+  it('one person’s table that cannot be written never stops the rest; nobody is left looser, and the marker waits for them', async () => {
+    const { store } = await fixture();
+    // Ada: 400 items needing their own rules (her rows instead); Zed, after her: an item his tasks asked for.
+    await store.kvSet('vault:personal-items:ada', JSON.stringify(Array.from({ length: 400 }, (_, i) => ({ id: `vi_${i}`, label: `Item ${i}`, kind: 'password',
+      sharing: { visibility: 'private', ownTasks: i % 2 ? 'ask' : 'allow', decides: 'me' }, policy: { reveal: i % 3 ? 'ask' : 'auto' } }))));
+    await store.kvSet('vault:personal-items:zed', JSON.stringify([{ id: 'vi_z', label: 'Zed’s', kind: 'password', sharing: { visibility: 'private', ownTasks: 'ask', decides: 'me' } }]));
+    const tables = autonomyFor(store).deps.tables;
+    await tables.change({ kind: 'user', id: 'ada' }, (s) => ({ ...s, preset: 'full', cells: {} }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+    await tables.change({ kind: 'user', id: 'zed' }, (s) => ({ ...s, preset: 'full', cells: {} }), { by: 'user:zed', via: 'profile', mayLoosen: true });
+    // Bob's table cannot be written at all (as if his row were corrupt): the others go on.
+    const change = tables.change.bind(tables);
+    tables.change = (async (scope, fn, opts) => { if (scope.id === 'bob') throw new Error('disk on fire'); return change(scope, fn, opts); }) as typeof tables.change;
+    const report = await migrateAutonomyPhase2(store, tables);
+    expect(report).toMatchObject({ rowLevel: 1, failed: ['bob'] });
+    const ada = await tables.get({ kind: 'user', id: 'ada' });
+    expect(tableOf(ada)).toMatchObject({ read: 'ask', security: 'ask' });
+    expect(cellAt(await tables.get({ kind: 'user', id: 'zed' }), 'read', itemPlace('vi_z'))).toBe('ask');
+    // Bob is retried at the next boot (no marker yet); then it is done.
+    expect(await store.kvGet(AUTONOMY_PHASE2_KEY)).toBeUndefined();
+    tables.change = change;
+    expect(await migrateAutonomyPhase2(store, tables)).toMatchObject({ failed: [] });
+    expect(cellAt(await tables.get({ kind: 'user', id: 'bob' }), 'read', itemPlace('conn_gm'))).toBe('ask');
+    expect(await store.kvGet(AUTONOMY_PHASE2_KEY)).toBeDefined();
   });
 
   it('"Approve all I hold" on in only some of a person’s organizations: kept asking, counted', async () => {

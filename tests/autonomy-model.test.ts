@@ -172,6 +172,39 @@ describe('presets and tables', () => {
     expect(Math.min(...times) / 2).toBeLessThan(50);
   });
 
+  it('an item group (`conn_*`) covers every item its prefix starts, below any item’s own exception; isTighter sees an item no exception names', async () => {
+    const { placeKeyProblem } = await import('../src/domain/autonomy.js');
+    const at = { at: 1, by: 'user:ada', via: 'profile' as const };
+    const group: Exception = { id: 'g', rows: ['read'], place: { kind: 'item', key: 'conn_*' }, cell: 'ask', ...at };
+    const own: Exception = { id: 'o', rows: ['read'], place: { kind: 'item', key: 'conn_mail' }, cell: 'do', ...at };
+    const s = settingsOf('balanced', { exceptions: [group, own] });
+    expect(cellAt(s, 'read', { kind: 'item', key: 'conn_new' })).toBe('ask');
+    expect(cellAt(s, 'read', { kind: 'item', key: 'conn_mail' })).toBe('do');
+    expect(cellAt(s, 'read', { kind: 'item', key: 'card_1' })).toBe('do');
+    expect(placeKeyProblem({ kind: 'item', key: 'conn_*' })).toBeUndefined();
+    for (const key of ['*', 'c*', 'conn_**', 'Conn_*']) expect(placeKeyProblem({ kind: 'item', key }), key).toBeDefined();
+    // Dropping the group, or loosening it, loosens an account no exception names.
+    expect(isTighter(s, { ...s, exceptions: [own] })).toBe(false);
+    expect(isTighter(s, { ...s, exceptions: [{ ...group, cell: 'do' }, own] })).toBe(false);
+    expect(isTighter(settingsOf('balanced', { exceptions: [own] }), s)).toBe(true);
+    // Property: whatever isTighter accepts is no looser at any item, named or not.
+    const r = (() => { let x = 7; return () => { x = (x * 1664525 + 1013904223) >>> 0; return x / 2 ** 32; }; })();
+    const keys = ['conn_*', 'con*', 'conn_a', 'conn_b', 'card_x'];
+    const places = ['conn_a', 'conn_b', 'conn_zz', 'cona', 'card_x'].map((key) => ({ kind: 'item' as const, key }));
+    const cells: ExceptionCell[] = ['do', 'authorizer', 'ask', 'block'];
+    const random = (): AutonomySettings => settingsOf(PRESETS_ORDER[Math.floor(r() * 4)]!, { exceptions: Array.from({ length: Math.floor(r() * 5) }, (_, i) =>
+      ({ id: `e${i}`, rows: r() < 0.3 ? '*' as const : [ROWS[Math.floor(r() * ROWS.length)]!], place: { kind: 'item' as const, key: keys[Math.floor(r() * keys.length)]! }, cell: cells[Math.floor(r() * 4)]!, ...at })) });
+    let accepted = 0;
+    for (let i = 0; i < 3000; i++) {
+      const before = random(), after = { ...random(), preset: before.preset };
+      if (!isTighter(before, after)) continue;
+      accepted++;
+      for (const place of places) for (const row of ROWS)
+        expect(strictness(cellAt(after, row, place)), `${i} ${place.key} ${row}`).toBeGreaterThanOrEqual(strictness(cellAt(before, row, place)));
+    }
+    expect(accepted).toBeGreaterThan(100);
+  });
+
   it('the next preset never skips one: Delegated without an Authorizer says so and links to choosing one', () => {
     expect(nextPreset('careful')).toBe('balanced');
     expect(nextPreset('balanced')).toBe('delegated');

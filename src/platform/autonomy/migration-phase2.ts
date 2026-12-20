@@ -23,12 +23,14 @@
  *   chosen since phase 1, when Lending judged only their browser): Ask, counted.
  *
  * Nothing is looser after than before (`tests/autonomy-migration-phase2.test.ts`
- * proves it for every combination). The old fields stay stored as they were,
- * read by nothing in this release: a rollback finds them untouched.
+ * proves it for every combination). Every thing of a kind needing the same:
+ * one exception for all of them; more than a person may keep: their rows,
+ * stricter (phase2Settings). One person's failure never stops the rest: they
+ * are retried at the next boot (the marker waits for them).
  */
 import type { Store } from '../../store/db.js';
 import {
-  cellAt, normalizeSettings, PRESETS, ROWS, strictness, tableOf,
+  cellAt, EXCEPTIONS_PER_PERSON, normalizeSettings, PRESETS, ROWS, strictness, tableOf,
   type AutonomySettings, type Cell, type Place, type Preset, type Row,
 } from '../../domain/autonomy.js';
 import { normalizeSharing, type PersonalSharing } from '../../domain/personal-items.js';
@@ -55,7 +57,9 @@ export interface OldThing {
 }
 
 export type Source = ThingKind | 'answer';
-export interface Phase2Mapped { settings: AutonomySettings; exceptions: Partial<Record<Source, number>>; lending?: 'do' | 'full' | 'pinned' }
+export interface Phase2Mapped { settings: AutonomySettings; exceptions: Partial<Record<Source, number>>; lending?: 'do' | 'full' | 'pinned';
+  /** More than a person may keep: their rows were made stricter instead. */
+  rowLevel?: true }
 
 /** What its old settings made each of a thing's rows: the cell (and whether only a stricter one counts). */
 export function oldCells(thing: OldThing): Array<{ row: Row; cell: Cell; stricterOnly?: true }> {
@@ -78,10 +82,25 @@ const effective = (settings: AutonomySettings, row: Row, place: Place, base?: Ce
   return row === 'lending' && at === 'do' ? 'ask' : at;
 };
 
-/** One person's table after phase 2: pure (the property test drives it). */
+/** A kind of thing's ids start so (newId): one exception at `<prefix>*` covers all of a person's things of that kind. */
+const ID_PREFIX: Partial<Record<ThingKind, { prefix: string; label: string }>> = {
+  vault: { prefix: 'vi_', label: 'All your vault items' }, card: { prefix: 'card_', label: 'All your cards' }, account: { prefix: 'conn_', label: 'All your app accounts' },
+};
+type Need = { row: Row; cell: Cell };
+const ANSWER_CELL: Record<ElicitationPolicy, Cell> = { auto: 'do', avatar: 'authorizer', ask: 'ask' };
+/** Money is never an Authorizer's: where a stricter row would say so, it asks. */
+const rowCell = (row: Row, cell: Cell): Cell => row === 'money' && cell === 'authorizer' ? 'ask' : cell;
+
+/**
+ * One person's table after phase 2: pure (the property test drives it).
+ * - Each thing keeps its old settings as exceptions at it, where the table says otherwise; when every thing of a
+ *   kind needs the same ones, one exception for all of them (`conn_*`: "All your app accounts"), which a thing of
+ *   that kind added later meets too (stricter than the table, never looser).
+ * - More than a person may keep (EXCEPTIONS_PER_PERSON): their rows instead (`rowLevel`), each at the strictest any of
+ *   their things needed — stricter than the exceptions would have been, never looser.
+ */
 export function phase2Settings(before: AutonomySettings, things: OldThing[], autoApprove: boolean, at = Date.now()): Phase2Mapped {
   let settings: AutonomySettings = { ...before, cells: { ...before.cells }, exceptions: [...before.exceptions] };
-  const exceptions: Partial<Record<Source, number>> = {};
   const who = { by: 'migration', at, via: 'migration' as const };
   let lending: Phase2Mapped['lending'];
   // Approve all I hold: their own tasks' Lending is Do (first, so their things' Lending is judged against it).
@@ -99,18 +118,12 @@ export function phase2Settings(before: AutonomySettings, things: OldThing[], aut
     settings = { ...settings, cells: { ...settings.cells, lending: 'ask' } };
     lending = 'pinned';
   }
-  for (const thing of things) {
-    // A browser's own-task use is not its Read row's (its sites are): Do unless an exception there says otherwise.
-    const base = (row: Row): Cell | undefined => thing.thing === 'browser' && row === USE_ROW.browser ? 'do' : undefined;
-    for (const { row, cell, stricterOnly } of oldCells(thing)) {
-      const now = effective(settings, row, thing.place, base(row));
-      if (now === 'block' || now === cell) continue; // a block of theirs holds; the table already says it
-      if (stricterOnly && strictness(cell) <= strictness(now)) continue;
-      settings = withPlaceCell(settings, thing.place, row, cell, { ...who, label: thing.label }, base(row));
-      if (effective(settings, row, thing.place, base(row)) !== cell) continue; // (never: withPlaceCell sets exactly it)
-      exceptions[thing.thing] = (exceptions[thing.thing] ?? 0) + 1;
-    }
-  }
+  const base = (thing: OldThing, row: Row): Cell | undefined => thing.thing === 'browser' && row === USE_ROW.browser ? 'do' : undefined;
+  /** What a thing's old settings need that `s` does not say yet. */
+  const needs = (s: AutonomySettings, thing: OldThing): Need[] => oldCells(thing).filter(({ row, cell, stricterOnly }) => {
+    const now = effective(s, row, thing.place, base(thing, row));
+    return now !== 'block' && now !== cell && !(stricterOnly && strictness(cell) <= strictness(now)); // a block of theirs holds
+  }).map(({ row, cell }) => ({ row, cell }));
   // Each app's questions: the strictest policy of the person's accounts of it.
   const RANK: Record<ElicitationPolicy, number> = { auto: 0, avatar: 1, ask: 2 };
   const apps = new Map<string, NonNullable<OldThing['answer']>>();
@@ -120,19 +133,68 @@ export function phase2Settings(before: AutonomySettings, things: OldThing[], aut
     const was = apps.get(key);
     if (!was || RANK[answer.policy] > RANK[was.policy]) apps.set(key, answer);
   }
-  for (const answer of apps.values()) {
-    const place = accountPlace(answer.account);
-    const target: Cell = answer.policy === 'auto' ? 'do' : answer.policy === 'avatar' ? 'authorizer' : 'ask';
-    if (ROWS.some((row) => { const now = cellAt(settings, row, place, 'answer'); return now !== 'block' && now !== target; })) {
+
+  /** Exceptions at each thing still needing one; counted. */
+  const atThings = (s: AutonomySettings, exceptions: Partial<Record<Source, number>>, stricter = false) => {
+    for (const thing of things) for (const { row, cell } of needs(s, thing)) {
+      // (Their rows instead: what they had let go is dropped, never what they had asked for.)
+      if (stricter && strictness(cell) <= strictness(effective(s, row, thing.place, base(thing, row)))) continue;
+      s = withPlaceCell(s, thing.place, row, cell, { ...who, label: thing.label }, base(thing, row));
+      exceptions[thing.thing] = (exceptions[thing.thing] ?? 0) + 1;
+    }
+    return s;
+  };
+  /** Each app's questions as one exception (or, `rows`: its rows stricter where they answered with less). */
+  const answers = (s: AutonomySettings, exceptions: Partial<Record<Source, number>>, rows = false) => {
+    for (const answer of apps.values()) {
+      const place = accountPlace(answer.account);
+      const target = ANSWER_CELL[answer.policy];
+      const looser = ROWS.filter((row) => { const now = cellAt(s, row, place, 'answer'); return now !== 'block' && strictness(now) < strictness(rowCell(row, target)); });
+      if (rows) { for (const row of looser) s = { ...s, cells: { ...s.cells, [row]: rowCell(row, target) } }; continue; }
+      if (!ROWS.some((row) => { const now = cellAt(s, row, place, 'answer'); return now !== 'block' && now !== target; })) continue;
       // (Normalized at once: an Authorizer's `*` covers every row but Money, which the table then says.)
-      settings = normalizeSettings(withAnswerPolicy(settings, answer.account, answer.policy, who), settings.scope);
+      s = normalizeSettings(withAnswerPolicy(s, answer.account, answer.policy, who), s.scope);
       // Money's questions are never an Authorizer's: where its row would answer them, they ask.
-      if (target === 'authorizer' && cellAt(settings, 'money', place, 'answer') === 'do')
-        settings = { ...settings, exceptions: [...settings.exceptions, { id: `ex_${Math.random().toString(36).slice(2, 10)}`, rows: ['money'], place, cell: 'ask', kinds: ['answer'], ...who }] };
+      if (target === 'authorizer' && cellAt(s, 'money', place, 'answer') === 'do')
+        s = { ...s, exceptions: [...s.exceptions, { id: `ex_${Math.random().toString(36).slice(2, 10)}`, rows: ['money'], place, cell: 'ask', kinds: ['answer'], ...who }] };
       exceptions.answer = (exceptions.answer ?? 0) + 1;
     }
+    return s;
+  };
+  const fits = (s: AutonomySettings) => s.exceptions.length <= EXCEPTIONS_PER_PERSON || s.exceptions.length <= before.exceptions.length;
+  const done = (s: AutonomySettings, exceptions: Partial<Record<Source, number>>, rowLevel?: true): Phase2Mapped =>
+    ({ settings: normalizeSettings({ ...s, updatedAt: at, updatedBy: 'migration' }, s.scope), exceptions, ...(lending ? { lending } : {}), ...(rowLevel ? { rowLevel } : {}) });
+
+  // 1. Exceptions: one for every thing of a kind when they all need the same ones, else one at each.
+  let grouped = settings;
+  const exceptions: Partial<Record<Source, number>> = {};
+  for (const [kind, id] of Object.entries(ID_PREFIX) as Array<[ThingKind, { prefix: string; label: string }]>) {
+    const ofKind = things.filter((t) => t.thing === kind);
+    if (ofKind.length < 2 || !ofKind.every((t) => t.place.kind === 'item' && t.place.key.startsWith(id.prefix))) continue;
+    const wanted = ofKind.map((t) => JSON.stringify(needs(grouped, t)));
+    if (wanted[0] === '[]' || wanted.some((w) => w !== wanted[0])) continue;
+    for (const { row, cell } of needs(grouped, ofKind[0]!)) {
+      grouped = withPlaceCell(grouped, { kind: 'item', key: `${id.prefix}*` }, row, cell, { ...who, label: id.label });
+      exceptions[kind] = (exceptions[kind] ?? 0) + 1;
+    }
   }
-  return { settings: normalizeSettings({ ...settings, updatedAt: at, updatedBy: 'migration' }, settings.scope), exceptions, ...(lending ? { lending } : {}) };
+  const mapped = answers(atThings(grouped, exceptions), exceptions);
+  if (fits(mapped)) return done(mapped, exceptions);
+
+  // 2. Too many: their rows, each at the strictest any thing needed; exceptions only where a rule at a thing still
+  //    overrides its row; each app's questions still as an exception of their own (few).
+  let rows = settings;
+  for (const thing of things) for (const { row, cell } of needs(settings, thing))
+    if (strictness(rowCell(row, cell)) > strictness(tableOf(rows)[row])) rows = { ...rows, cells: { ...rows.cells, [row]: rowCell(row, cell) } };
+  const left: Partial<Record<Source, number>> = {};
+  const byRows = atThings(rows, left, true);
+  const withAnswers = answers(byRows, left);
+  if (fits(withAnswers)) return done(withAnswers, left, true);
+  // 3. Even those too many: the questions' rows too.
+  const all: Partial<Record<Source, number>> = {};
+  const strictest = atThings(answers(rows, {}, true), all, true);
+  if (fits(strictest)) return done(strictest, all, true);
+  throw new Error(`${strictest.exceptions.length} exceptions after phase 2, more than ${EXCEPTIONS_PER_PERSON}`);
 }
 
 export interface Phase2Report {
@@ -149,6 +211,10 @@ export interface Phase2Report {
   lendingPinned: number;
   /** On in some of their organizations, not all: kept asking. */
   autoApprovePartial: number;
+  /** More exceptions than a person may keep: their rows were made stricter instead. */
+  rowLevel: number;
+  /** People whose table could not be written (retried at the next boot: no marker until none fail). */
+  failed: string[];
   byOrganization: Record<string, { people: number; byPreset: Partial<Record<Preset, number>>; exceptions: number; lendingDo: number }>;
 }
 
@@ -203,7 +269,7 @@ export async function migrateAutonomyPhase2(store: MigrationStore, tables: Auton
   if (!dryRun && (!tables || !store.kvSet)) throw new Error('the migration writes through the tables');
   // A dry run reads the tables as stored (no fallback: phase 1 has run wherever this does).
   const read = tables ?? new AutonomyTables(store as never);
-  const report: Phase2Report = { at: Date.now(), people: 0, byPreset: {}, exceptions: {}, lendingDo: 0, lendingFull: 0, lendingPinned: 0, autoApprovePartial: 0, byOrganization: {} };
+  const report: Phase2Report = { at: Date.now(), people: 0, byPreset: {}, exceptions: {}, lendingDo: 0, lendingFull: 0, lendingPinned: 0, autoApprovePartial: 0, rowLevel: 0, failed: [], byOrganization: {} };
   const accounts = (await store.kvEntries(CONNECTION_PREFIX)).map(({ value }) => parse<ServiceConnection>(value))
     .filter((a): a is ServiceConnection => !!a?.ownerId && !!a.id);
   for (const userId of await people(store, accounts)) {
@@ -214,9 +280,17 @@ export async function migrateAutonomyPhase2(store: MigrationStore, tables: Auton
     if (!autoApprove && on.some(Boolean)) report.autoApprovePartial++;
     const things = await thingsOf(store, userId, accounts);
     let mapped: Phase2Mapped | undefined;
-    if (dryRun) mapped = phase2Settings(await read.get(scope), things, autoApprove, report.at);
-    else await tables!.change(scope, (before) => (mapped = phase2Settings(before, things, autoApprove, report.at)).settings,
-      { by: 'migration', via: 'migration', mayLoosen: true });
+    // One person's failure never stops the rest (nor leaves them looser: they are retried at the next boot).
+    try {
+      if (dryRun) mapped = phase2Settings(await read.get(scope), things, autoApprove, report.at);
+      else await tables!.change(scope, (before) => (mapped = phase2Settings(before, things, autoApprove, report.at)).settings,
+        { by: 'migration', via: 'migration', mayLoosen: true });
+    } catch (error) {
+      report.failed.push(userId);
+      console.error(`  • Autonomy phase 2: ${userId}'s table not written (retried at the next boot): ${(error as Error).message}`);
+      continue;
+    }
+    if (mapped!.rowLevel) report.rowLevel++;
     const added = Object.values(mapped!.exceptions).reduce((sum, n) => sum + (n ?? 0), 0);
     if (!added && !mapped!.lending) continue;
     report.people++;
@@ -234,6 +308,6 @@ export async function migrateAutonomyPhase2(store: MigrationStore, tables: Auton
       if (mapped!.lending === 'do' || mapped!.lending === 'full') counts.lendingDo++;
     }
   }
-  if (!dryRun) await store.kvSet!(AUTONOMY_PHASE2_KEY, JSON.stringify(report));
+  if (!dryRun && !report.failed.length) await store.kvSet!(AUTONOMY_PHASE2_KEY, JSON.stringify(report));
   return report;
 }

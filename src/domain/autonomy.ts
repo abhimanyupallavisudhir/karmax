@@ -117,6 +117,8 @@ const covers = (entry: string, host: string) => host === entry || host.endsWith(
 /** Does an exception's place cover this one? Sites: the key or a subdomain of it (an address with a port: exactly). Others: the same key. */
 export function placeCovers(rule: Place, place: Place): boolean {
   if (rule.kind !== place.kind) return false;
+  // An item key ending in `*` (`conn_*`: every app account of the person): every item whose id starts so.
+  if (rule.kind === 'item' && rule.key.endsWith('*')) return place.key.toLowerCase().startsWith(rule.key.slice(0, -1).toLowerCase());
   if (rule.kind !== 'site') return rule.key.toLowerCase() === place.key.toLowerCase();
   // `*`: every site (the least specific: any site's own exception wins over it).
   if (rule.key === '*') return true;
@@ -127,13 +129,18 @@ export function placeCovers(rule: Place, place: Place): boolean {
 
 const matches = (exception: Exception, row: Row, kind?: ActionKind) => (exception.rows === '*' || exception.rows.includes(row))
   && (!exception.kinds || (!!kind && exception.kinds.includes(kind)));
+/** An item key covering every item it prefixes (`conn_*`). */
+export const isItemGroup = (place: Place) => place.kind === 'item' && place.key.endsWith('*');
+/** How specific an exception's place is: its key's length (an item group's: its prefix's, below any item it covers). */
+const specificity = (place: Place) => isItemGroup(place) ? place.key.length - 1 : place.key.length;
 /** The most specific of `covering` (exceptions already known to cover the place) for `row` and `kind`: the longest key, a narrower `kinds` first on a tie, then the stricter. */
 function mostSpecific(covering: readonly Exception[], row: Row, kind?: ActionKind): Exception | undefined {
   let best: Exception | undefined;
   for (const exception of covering) {
     if (!matches(exception, row, kind)) continue;
-    if (!best || exception.place.key.length > best.place.key.length
-      || (exception.place.key.length === best.place.key.length && (!!exception.kinds && !best.kinds || strictness(exception.cell) > strictness(best.cell)))) best = exception;
+    const length = specificity(exception.place), bestLength = best ? specificity(best.place) : -1;
+    if (!best || length > bestLength
+      || (length === bestLength && (!!exception.kinds && !best.kinds || strictness(exception.cell) > strictness(best.cell)))) best = exception;
   }
   return best;
 }
@@ -161,9 +168,14 @@ const coveringOf = (exceptions: readonly Exception[], place: Place | undefined) 
 /** coveringOf, indexed: a site's covering rules are those keyed by one of its domain suffixes (or `*`), found by lookup, not by a scan. */
 function coveringIndex(exceptions: readonly Exception[]): (place: Place) => Exception[] {
   const byKey = new Map<string, Exception[]>();
-  for (const e of exceptions) { const key = `${e.place.kind}:${e.place.key.toLowerCase()}`; byKey.set(key, [...(byKey.get(key) ?? []), e]); }
+  const groups: Exception[] = [];
+  for (const e of exceptions) {
+    if (isItemGroup(e.place)) { groups.push(e); continue; }
+    const key = `${e.place.kind}:${e.place.key.toLowerCase()}`; byKey.set(key, [...(byKey.get(key) ?? []), e]);
+  }
   return (place) => {
     const host = place.key.toLowerCase();
+    if (place.kind === 'item') return [...(byKey.get(`item:${host}`) ?? []), ...groups.filter((e) => placeCovers(e.place, place))];
     if (place.kind !== 'site') return byKey.get(`${place.kind}:${host}`) ?? [];
     const out = [...(byKey.get('site:*') ?? [])];
     if (host.includes(':')) return [...out, ...(byKey.get(`site:${host}`) ?? [])];
@@ -233,6 +245,8 @@ function exceptionsTighter(before: AutonomySettings, after: AutonomySettings, ta
   for (const e of [...before.exceptions, ...after.exceptions])
     if (e.place.key !== '*' || e.place.kind !== 'site') named.set(`${e.place.kind}:${e.place.key.toLowerCase()}`, e.place);
   if (changed.some((e) => e.place.kind === 'site' && e.place.key === '*')) named.set('site:', UNNAMED_SITE);
+  // An item group that changed: also an item of it no exception names (its prefix and a character no id has).
+  for (const e of changed) if (isItemGroup(e.place)) { const key = `${e.place.key.slice(0, -1).toLowerCase()} `; named.set(`item:${key}`, { kind: 'item', key }); }
   const indexBefore = coveringIndex(before.exceptions), indexAfter = coveringIndex(after.exceptions), indexChanged = coveringIndex(changed);
   const forRow = (list: readonly Exception[], row: Row) => list.filter((e) => e.rows === '*' || e.rows.includes(row));
   for (const place of named.values()) {
@@ -304,11 +318,13 @@ export function siteKeyProblem(key: string): string | undefined {
 
 const APP_KEY = /^[a-z0-9][a-z0-9_.:/-]{0,119}$/;
 const ITEM_KEY = /^[a-z0-9][a-z0-9_:-]{0,79}$/;
+/** An item key, or a group of them: an id's prefix of at least 3 characters and `*` (`conn_*`). */
+const ITEM_GROUP_KEY = /^[a-z0-9][a-z0-9_:-]{2,79}\*$/;
 /** Why a place's key is not one an exception can name, or undefined: a site (siteKeyProblem), an app (its catalogue id, `mcp:<server>` or a toolkit), an item's or a merchant's id. */
 export function placeKeyProblem(place: Place): string | undefined {
   if (place.kind === 'site') return siteKeyProblem(place.key);
   if (place.kind === 'app') return APP_KEY.test(place.key) ? undefined : `${place.key.slice(0, 60)} is not an app an exception can name`;
-  if (place.kind === 'item') return ITEM_KEY.test(place.key) ? undefined : `${place.key.slice(0, 60)} is not an item an exception can name`;
+  if (place.kind === 'item') return ITEM_KEY.test(place.key) || ITEM_GROUP_KEY.test(place.key) ? undefined : `${place.key.slice(0, 60)} is not an item an exception can name`;
   return siteKeyProblem(place.key) && !ITEM_KEY.test(place.key) ? `${place.key.slice(0, 60)} is not a merchant an exception can name` : undefined;
 }
 

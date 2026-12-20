@@ -354,7 +354,7 @@ async function main() {
   try {
     const { createAutonomy } = await import('./platform/autonomy/index.js');
     const phase2 = await (await import('./platform/autonomy/migration-phase2.js')).migrateAutonomyPhase2(store, createAutonomy(store).deps.tables);
-    if (phase2) console.log(`  • Autonomy phase 2: ${phase2.people} person(s) ${JSON.stringify(phase2.byPreset)}, exceptions ${JSON.stringify(phase2.exceptions)}, Lending Do ${phase2.lendingDo} (+${phase2.lendingFull} Full), ${phase2.lendingPinned} kept asking, ${phase2.autoApprovePartial} with Approve all in some organizations only; per organization ${JSON.stringify(phase2.byOrganization)}`);
+    if (phase2) console.log(`  • Autonomy phase 2: ${phase2.people} person(s) ${JSON.stringify(phase2.byPreset)}, exceptions ${JSON.stringify(phase2.exceptions)}, Lending Do ${phase2.lendingDo} (+${phase2.lendingFull} Full), ${phase2.lendingPinned} kept asking, ${phase2.autoApprovePartial} with Approve all in some organizations only, ${phase2.rowLevel} by their rows (too many exceptions), ${phase2.failed.length} retried at the next boot; per organization ${JSON.stringify(phase2.byOrganization)}`);
   } catch (error) { console.error(`  • Autonomy phase 2 migration failed (retried at the next boot): ${(error as Error).message}`); }
   // Stop all lives in the table only: a Stop the browser's record still holds (before Autonomy, or written by a release
   // draining beside this one) moves there, never widening (wiki features/autonomy § Stop all). Every boot.
