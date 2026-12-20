@@ -40846,7 +40846,9 @@ async function enableNativePush() {
 async function saveNativePushToken(token) {
   const previous = nativePushDeviceId();
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'fcm', token,
-    platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}) }) });
+    platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}),
+    // An app that can hold several accounts: this account's row sits beside the others' for the phone's one token.
+    ...(appAccounts() ? { alongside: true } : {}) }) });
   try { localStorage.setItem(NATIVE_PUSH_DEVICE, device.id); } catch {}
   return device;
 }
@@ -40854,7 +40856,8 @@ async function disableNativePush({ signOut = false } = {}) {
   const id = nativePushDeviceId();
   try { localStorage.removeItem(NATIVE_PUSH_DEVICE); if (signOut) localStorage.removeItem(NATIVE_PUSH_ASKED); } catch {}
   if (id) await api(`/api/user/push-subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch((error) => { if (error.status !== 404) throw error; });
-  await nativePlugin('PushNotifications')?.unregister().catch(() => {});
+  // The phone's one token serves every account an app holds: only this account's row goes.
+  if (!appAccounts()) await nativePlugin('PushNotifications')?.unregister().catch(() => {});
 }
 
 // Push in the desktop app (src/collaboration/desktop-push.ts): Electron runs
@@ -42771,6 +42774,9 @@ function wireProfileView() {
     await forgetAppIdentity();
     forgetMyDrafts();
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+    // An app holding several accounts signs out of this one only: it drops this account's storage and shows
+    // the next account, or Sign in when none is left (wiki planned/apps-multi-account).
+    if (appAccounts() && S.user?.id) { try { await appAccounts().remove({ id: S.user.id }); return; } catch {} }
     location.reload();
   });
 }
@@ -48314,6 +48320,9 @@ function wireGrantAs() {
   $('#grant-other')?.addEventListener('click', async (event) => {
     event.preventDefault();
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+    // An app holding several accounts signs out of this one only: it drops this account's storage and shows
+    // the next account, or Sign in when none is left (wiki planned/apps-multi-account).
+    if (appAccounts() && S.user?.id) { try { await appAccounts().remove({ id: S.user.id }); return; } catch {} }
     location.reload();
   });
 }
