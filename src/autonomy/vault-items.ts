@@ -298,6 +298,10 @@ const kvItems = (org: string) => `vault:items:${org}`;
 export const kvPersonalItems = (userId: string) => `vault:personal-items:${userId}`;
 /** Which person a personal item id belongs to (decisions find it by id). */
 export const kvPersonalOwner = (itemId: string) => `vault:personal-owner:${itemId}`;
+/** A person's item put into a task's environment is in their log once per task: claimed here. Deleted with the task
+ * (Store.deleteTask) and with the owner's account (account erasure, by the item's id). */
+export const usedLoggedPrefix = 'vault:used-logged:';
+export const kvUsedLogged = (taskId: string, itemId: string) => `${usedLoggedPrefix}${taskId}:${itemId}`;
 const kvRequests = (org: string) => `vault:requests:${org}`;
 /** Access statistics live beside the index, one key per item: bumping them on
  *  every access used to rewrite the whole organization index (AU-25). */
@@ -1339,7 +1343,7 @@ export class VaultItems {
    */
   private async noteStandingUse(taskId: string, item: VaultItem): Promise<void> {
     try {
-      const key = `vault:used-logged:${taskId}:${item.id}`;
+      const key = kvUsedLogged(taskId, item.id);
       if (this.store.kvClaim ? !(await this.store.kvClaim(key, String(Date.now()))) : (await this.store.kvGet(key)) !== undefined) return;
       if (!this.store.kvClaim) await this.store.kvSet(key, String(Date.now()));
       const { autonomy, actor, action, sharing } = await this.personalAction(taskId, item, 'use');

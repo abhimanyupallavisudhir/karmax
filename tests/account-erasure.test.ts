@@ -97,6 +97,9 @@ it('cleans only personal access/settings and preserves shared work, history and 
     await store.kvSet(`password-managers:user:${id}`, JSON.stringify([{ id: `pm_${id}`, kind: '1password', label: '1Password', ownerUserId: id, createdAt: 1 }]));
     await store.kvSet(`password-manager:pm_${id}`, `password-managers:user:${id}`);
     await broker.registerHandle(`password-manager:pm_${id}:token`, 'ops_fixture', userScope(id));
+    // Their item, put into the task's environment and logged once (vault-items.ts kvUsedLogged).
+    await store.kvSet(`vault:personal-items:${id}`, JSON.stringify([{ id: `vi_${id}` }]));
+    await store.kvSet(`vault:used-logged:${task.id}:vi_${id}`, '1');
   }
   await store.recordPolicyAcceptance({ userId: 'u_1', email: 'person@example.test', context: 'signup', versions: { terms: 'test' } });
   const human = await tokens.mintPrincipal('user:u_1', ['*']);
@@ -143,6 +146,8 @@ it('cleans only personal access/settings and preserves shared work, history and 
   expect(fs.existsSync(path.join(dir, 'vault', 'keys', `${crypto.createHash('sha256').update('user:uX1').digest('hex')}.json`))).toBe(true);
   expect(await store.kvGet('password-managers:user:u_1')).toBeUndefined();
   expect(await store.kvGet('password-manager:pm_u_1')).toBeUndefined();
+  expect(await store.kvGet(`vault:used-logged:${task.id}:vi_u_1`)).toBeUndefined();
+  expect(await store.kvGet(`vault:used-logged:${task.id}:vi_uX1`)).toBe('1');
   expect(await broker.hasHandle('password-manager:pm_u_1:token')).toBe(false);
   expect(await store.kvGet('password-manager:pm_uX1')).toBeDefined();
   expect(await broker.hasHandle('password-manager:pm_uX1:token')).toBe(true);

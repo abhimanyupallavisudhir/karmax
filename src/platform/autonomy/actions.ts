@@ -53,7 +53,8 @@ export interface AgentActionInput {
   amount?: { minor: number; currency: string }; recipients?: string[];
   /** How many of `recipients` were new to the person's agents (the burst brake). */
   fresh?: number;
-  via: 'table' | 'exception' | 'intent' | 'sharing' | 'settings';
+  /** `approval`: a person's (or their Authorizer's) answer granted it where the table asks (Autonomy.used). */
+  via: 'table' | 'exception' | 'intent' | 'sharing' | 'settings' | 'approval';
   by?: string; undo?: UndoHook; at?: number;
 }
 

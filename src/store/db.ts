@@ -9767,6 +9767,8 @@ export class Store {
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-part-stamps:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`,
+        // A person's item in its environment, logged once (vault-items.ts kvUsedLogged).
+        `vault:used-logged:${taskId}:`,
         // An Authorizer called in to decide its requests (src/platform/avatar-decisions.ts), and the holds while it does.
         `avatar-decision:${taskId}:`, requestHoldPrefix(taskId)]) await this.kvDeletePrefix(value);
     }

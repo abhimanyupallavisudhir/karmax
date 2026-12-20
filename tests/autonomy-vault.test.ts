@@ -10,6 +10,7 @@ import { personalAvatarKey } from '../src/autonomy/personal-avatars.js';
 import { autonomyFor } from '../src/platform/autonomy/index.js';
 import { LooseningRefused } from '../src/platform/autonomy/tables.js';
 import { cellAt, PRESETS_ORDER, type Preset } from '../src/domain/autonomy.js';
+import { storeBackends } from './helpers/store-backends.js';
 
 /**
  * A person's vault items on decide() (wiki features/autonomy § Personal items):
@@ -24,10 +25,10 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-async function fixture() {
+async function fixture(open: () => Promise<Store> = () => Store.create(':memory:')) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autonomy-vault-'));
   dirs.push(home);
-  const store = await Store.create(':memory:');
+  const store = await open();
   stores.push(store);
   const org = (await store.createOrganization({ name: 'Firm', ownerUserId: 'owner' })).id;
   for (const user of ['abhi', 'jane']) await store.setOrganizationMembership(org, user, 'member');
@@ -143,6 +144,47 @@ describe('an item put into a task’s environment at turn start', () => {
       [janes.id, 'vault', 'lending', 'Use “Maps key” (in its environment)'], [mine.id, 'vault', 'read', 'Use “Maps key” (in its environment)']].sort());
     // Not in any task tree's window: the burst brake, re-reading it after a restart, counts none of them.
     for (const task of [mine, janes]) expect(await f.store.agentActionsWindow('abhi', task.id, 0)).toEqual([]);
+  });
+});
+
+describe.each(storeBackends)('an item put into a task’s environment under “Allow for this task” ($name)', ({ open }) => {
+  // The surface granted the use although the table asks: the owner sees it all the same, once per task, as approved.
+  it('another person’s task (Lending: Ask me): one row in the owner’s log, however many turns', async () => {
+    const f = await fixture(open);
+    const item = await f.abhi.save({ type: 'api-key', label: 'Maps key', envVar: 'MAPS_KEY', secrets: { secret: 'k' } });
+    const janes = await f.task('jane');
+    const asked = await f.forTask(janes.id).request({ taskId: janes.id, projectId: f.project.id, caps: [], itemId: item.id, mode: 'use' });
+    expect(asked.status).toBe('needs_approval');
+    await f.forTask(janes.id).resolve(asked.requestId!, { action: 'task', by: 'user:abhi' });
+    for (let turn = 0; turn < 2; turn++) expect((await f.forTask(janes.id).envFor(janes.id, [], undefined, undefined, { turn: `j${turn}` })).MAPS_KEY).toBe('k');
+    const actions = autonomyFor(f.store).deps.actions!;
+    await actions.flush();
+    expect((await actions.list('abhi')).actions.map((a) => [a.taskId, a.surface, a.row, a.what, a.via])).toEqual([
+      [janes.id, 'vault', 'lending', 'Use “Maps key” (in its environment)', 'approval']]);
+    expect(await f.store.agentActionsWindow('abhi', janes.id, 0)).toEqual([]);
+  });
+
+  it('the person’s own task, where the item’s “use: ask” asks: logged once, as approved', async () => {
+    const f = await fixture(open);
+    const item = await f.abhi.save({ type: 'api-key', label: 'Maps key', envVar: 'MAPS_KEY', secrets: { secret: 'k' }, policy: { use: 'ask' } }, { by: 'user:abhi', mayLoosen: true });
+    const mine = await f.task('abhi');
+    const asked = await f.forTask(mine.id).request({ taskId: mine.id, projectId: f.project.id, caps: [], itemId: item.id, mode: 'use' });
+    expect(asked.status).toBe('needs_approval');
+    await f.forTask(mine.id).resolve(asked.requestId!, { action: 'task', by: 'user:abhi' });
+    for (let turn = 0; turn < 2; turn++) expect((await f.forTask(mine.id).envFor(mine.id, [], undefined, undefined, { turn: `t${turn}` })).MAPS_KEY).toBe('k');
+    const actions = autonomyFor(f.store).deps.actions!;
+    await actions.flush();
+    expect((await actions.list('abhi')).actions.map((a) => [a.taskId, a.row, a.via])).toEqual([[mine.id, 'read', 'approval']]);
+  });
+
+  it('its once-per-task mark goes with the task (and with the owner’s account: account-erasure.test.ts)', async () => {
+    const f = await fixture(open);
+    await f.abhi.save({ type: 'api-key', label: 'Maps key', envVar: 'MAPS_KEY', secrets: { secret: 'k' } });
+    const mine = await f.task('abhi');
+    await f.forTask(mine.id).envFor(mine.id, [], undefined, undefined, { turn: 't0' });
+    expect((await f.store.kvEntries(`vault:used-logged:${mine.id}:`)).length).toBe(1);
+    await f.store.deleteTask(mine.id);
+    expect(await f.store.kvEntries('vault:used-logged:')).toEqual([]);
   });
 });
 

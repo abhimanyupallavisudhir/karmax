@@ -337,18 +337,20 @@ export class Autonomy {
 
   /**
    * A use that is no outward action of its own but that the person must see (their item put into a task's environment
-   * at turn start): logged in "What agents did as you" where the table allows it, never counted by the burst brake
-   * (the surface logs it once, not on every turn). The log row's id, if logged.
+   * at turn start), which its surface has already granted: logged in "What agents did as you" whatever the table says
+   * now (`via: 'approval'` where the table would ask: a person's "Allow for this task" granted it), never counted by the
+   * burst brake (the surface logs it once, not on every turn). Only a block is not logged (no surface grants one).
+   * The log row's id, if logged.
    */
   async used(actor: Actor, action: Action, extra: Pick<JudgeInput, 'stopped' | 'paused' | 'sharing' | 'intent'> = {}): Promise<string | undefined> {
     const verdict = await this.run(actor, action, extra, false);
-    if (verdict.verdict !== 'allow') return undefined;
+    if (verdict.verdict === 'block') return undefined;
     const owner = action.owner?.userId ?? actor.personUserId!;
     // (No tree root: the brake's window, re-read from the log after a restart, counts only rows with one.)
-    return this.log(owner, actor, action, verdict.via, 0, '');
+    return this.log(owner, actor, action, verdict.verdict === 'allow' ? verdict.via : 'approval', 0, '');
   }
 
-  private log(owner: string, actor: Actor, action: Action, via: Extract<Verdict, { verdict: 'allow' }>['via'], fresh: number, root: string): string | undefined {
+  private log(owner: string, actor: Actor, action: Action, via: Extract<Verdict, { verdict: 'allow' }>['via'] | 'approval', fresh: number, root: string): string | undefined {
     return this.deps.actions?.record({ personId: owner, taskId: actor.taskId, rootId: root, organizationId: actor.organizationId, surface: action.surface,
       row: action.row, ...(action.place ? { place: action.place.key } : {}), what: action.what, ...(action.amount ? { amount: action.amount } : {}),
       ...(action.recipients?.length ? { recipients: action.recipients } : {}), ...(fresh ? { fresh } : {}), via, by: actor.principal });
