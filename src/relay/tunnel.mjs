@@ -461,7 +461,7 @@ export const HEARTBEAT_MS = 10_000;
 export const DEAD_AFTER_MS = 20_000;
 /** A connection tavya has not welcomed by then (a network that swallows the handshake) is given up and tried again. */
 export const CONNECT_TIMEOUT_MS = 15_000;
-/** After tavya restarts (1001) or asks to try again (1013), the first try comes within 4 s (the ceiling of the third try). */
+/** After tavya restarts (1001), is updated (1012) or asks to try again (1013), the first try comes within 4 s (the ceiling of the third try). */
 export const BUSY_RETRY = 2;
 
 /** How long before reconnect try `n` (0-based): full jitter between 0.5 s and min(30 s, 2^n s). */
@@ -483,8 +483,8 @@ const REFUSED_TEXT = 'Stopped: tavya did not accept this computer’s sign-in.';
  * Staying on: it pings tavya every HEARTBEAT_MS and gives a connection up after
  * DEAD_AFTER_MS of silence (only with a tavya that answers: `heartbeat` in its
  * welcome), then reconnects at once. Other drops reconnect after a fully
- * jittered backoff (retryDelay), started higher when tavya restarts (1001) or
- * asks to try again (1013), which never spends the renewal. A refused sign-in is renewed once —
+ * jittered backoff (retryDelay), started higher when tavya restarts (1001), is
+ * updated (1012) or asks to try again (1013), which never spends the renewal. A refused sign-in is renewed once —
  * `headers({ renew: true })` — and tried again before the relay gives up; a
  * `headers` that throws an error marked `refused` ends it (the sign-in is gone).
  *
@@ -699,10 +699,12 @@ export function startRelay(options) {
       }
       if (finalStatus) return setStatus(...finalStatus);
       if (code === 4403) return setStatus('refused', reason || 'tavya refused this relay.');
-      // tavya restarting (1001) or asking to try again (1013: it could not check the sign-in just now): every relay
-      // hears it at once, so they come back spread over a few seconds rather than together; the renewal is not spent.
-      const busy = code === 1001 || code === 1013;
-      setStatus('offline', lost ?? (code === 1001 ? 'tavya is restarting; reconnecting.' : code === 1013 ? 'tavya asked to try again shortly; reconnecting.'
+      // tavya restarting (1001), handing over to a new release (1012: a deploy) or asking to try again (1013: it could not
+      // check the sign-in just now): every relay hears it at once, so they come back spread over a few seconds rather
+      // than together; the renewal is not spent.
+      const busy = code === 1001 || code === 1012 || code === 1013;
+      setStatus('offline', lost ?? (code === 1001 ? 'tavya is restarting; reconnecting.' : code === 1012 ? 'tavya was updated; reconnecting.'
+        : code === 1013 ? 'tavya asked to try again shortly; reconnecting.'
         : opened ? 'Lost the connection to tavya; reconnecting.' : 'Can’t reach tavya; retrying.'));
       schedule(busy ? BUSY_RETRY : 0);
     }

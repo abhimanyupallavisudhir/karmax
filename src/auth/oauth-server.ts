@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
 import { publicFetch } from '../mcp/connections/http.js';
 import { browserRedirectUris } from './browser-extension-ids.js';
+import { matchAccounts } from '../domain/account-match.js';
 import { AppGrantError, AppGrants, ceilingScope, digest, scopeCeiling, type AppGrant, type AppGrantCeiling } from './app-grants.js';
 
 /**
@@ -70,6 +71,8 @@ interface DeviceRecord {
   userCode: string; clientId: string; name?: string; requested?: AppGrantCeiling; resource?: string;
   /** The account the device means to sign in as (`login_hint`, a user id): approving as another is refused. */
   loginHint?: string;
+  /** The account a `tavya relay --account nisada` means, as typed (a name or email; the CLI does not know its id): approving as an account it does not name is refused. */
+  accountHint?: string;
   expiresAt: number; interval: number; lastPolledAt?: number;
   status: 'pending' | 'approved' | 'denied';
   approval?: Approval;
@@ -178,13 +181,17 @@ export class OAuthServer {
   }
 
   // ── device authorization (RFC 8628) ──────────────────────────────────────
-  async startDevice(input: { clientId?: string; name?: string; scope?: string; resource?: string; loginHint?: string }, verificationUri: string) {
+  async startDevice(input: { clientId?: string; name?: string; scope?: string; resource?: string; loginHint?: string; accountHint?: string },
+    verificationUri: string) {
     const client = await this.client(input.clientId);
     if (!client) throw new OAuthError('invalid_client', 'Unknown client_id', 401, false);
     // As in authorize(): only tavya's own clients name an account by its user id; another client's hint is ignored.
     const loginHint = [CLI_CLIENT_ID, ...APP_CLIENT_IDS].includes(client.clientId) ? input.loginHint || undefined : undefined;
     if (loginHint !== undefined && !/^[\w-]{1,128}$/.test(loginHint))
       throw new OAuthError('invalid_request', 'login_hint must be a user id', 400, false);
+    const accountHint = input.accountHint?.trim();
+    if (accountHint !== undefined && (!accountHint || accountHint.length > 200))
+      throw new OAuthError('invalid_request', 'account_hint must be an account name or email', 400, false);
     await this.maybeSweep();
     const deviceCode = crypto.randomBytes(32).toString('base64url');
     let userCode = '';
@@ -198,6 +205,7 @@ export class OAuthServer {
       ...(scopeCeiling(input.scope) ? { requested: scopeCeiling(input.scope) } : {}),
       ...(input.resource ? { resource: input.resource } : {}),
       ...(loginHint ? { loginHint } : {}),
+      ...(accountHint ? { accountHint } : {}),
       expiresAt: Date.now() + DEVICE_TTL_MS, interval: DEVICE_INTERVAL_S };
     await this.store.kvSet(deviceKey(deviceCode), JSON.stringify(record));
     return { device_code: deviceCode, user_code: userCode, verification_uri: verificationUri,
@@ -212,13 +220,15 @@ export class OAuthServer {
     const { record } = found;
     const client = await this.client(record.clientId).catch(() => undefined);
     return { userCode: record.userCode, deviceName: record.name, status: record.status, expiresAt: record.expiresAt,
-      requested: record.requested, client: client && clientView(client), ...(record.loginHint ? { loginHint: record.loginHint } : {}) };
+      requested: record.requested, client: client && clientView(client), ...(record.loginHint ? { loginHint: record.loginHint } : {}),
+      ...(record.accountHint ? { accountHint: record.accountHint } : {}) };
   }
 
-  async decideDevice(rawCode: string, limiter: string[], decision: Approval | 'deny'): Promise<boolean> {
+  async decideDevice(rawCode: string, limiter: string[], decision: Approval | 'deny', approver?: { name?: string; email?: string }): Promise<boolean> {
     const found = await this.findDevice(rawCode, limiter);
     if (!found || found.record.status !== 'pending') return false;
-    if (decision !== 'deny' && found.record.loginHint && found.record.loginHint !== decision.userId)
+    if (decision !== 'deny' && ((found.record.loginHint && found.record.loginHint !== decision.userId)
+      || (found.record.accountHint && !deviceHintNames(found.record.accountHint, { id: decision.userId, ...approver }))))
       throw new OAuthError('access_denied', 'This sign-in was started for another account. Sign in to tavya as that account, then approve it.', 403, false);
     return this.updateRecord<DeviceRecord>(found.key, (record) => record.status !== 'pending' ? undefined
       : decision === 'deny' ? { ...record, status: 'denied' } : { ...record, status: 'approved', approval: decision });
@@ -561,4 +571,9 @@ export function redirectUriMatches(registered: string, requested: string): boole
     return a.protocol === 'http:' && b.protocol === 'http:' && LOOPBACK_HOSTS.has(a.hostname) && a.hostname === b.hostname
       && a.pathname === b.pathname && a.search === b.search && !b.hash && !b.username && !b.password;
   } catch { return false; }
+}
+
+/** Whether a device sign-in's `account_hint` (a name or email as typed) names this account: the CLI's own matcher, so both sides agree. */
+export function deviceHintNames(hint: string, account: { id: string; name?: string | null; email?: string | null }): boolean {
+  return matchAccounts([{ id: account.id, ...(account.name ? { name: account.name } : {}), ...(account.email ? { email: account.email } : {}) }], hint).length === 1;
 }

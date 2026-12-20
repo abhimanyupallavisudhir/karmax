@@ -48686,7 +48686,8 @@ async function renderDeviceApproval() {
       $('#device-continue').hidden = true;
       $('.grant-actions').hidden = false;
       if (request.forAnotherAccount) {
-        message.textContent = 'This sign-in is for another account. Use another account to approve it.';
+        message.textContent = request.signInAs ? `This sign-in is for ${request.signInAs}. Use another account to approve it.`
+          : 'This sign-in is for another account. Use another account to approve it.';
         $('#device-approve').hidden = true;
         $('#device-deny').focus();
         return;
