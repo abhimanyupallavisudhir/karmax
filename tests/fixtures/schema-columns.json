@@ -2174,7 +2174,8 @@
     "taskId": {"notnull":true,"default":false,"type":"TEXT"},
     "steps": {"notnull":true,"default":true,"type":"INTEGER"},
     "conversation": {"notnull":false,"default":false,"type":"TEXT"},
-    "secrets": {"notnull":true,"default":true,"type":"INTEGER"}
+    "secrets": {"notnull":true,"default":true,"type":"INTEGER"},
+    "narration": {"notnull":true,"default":true,"type":"INTEGER"}
    },
    "unique": ["(taskId)"],
    "checks": []
@@ -4816,7 +4817,8 @@
     "taskId": {"notnull":true,"default":false,"type":"TEXT"},
     "steps": {"notnull":true,"default":true,"type":"BIGINT"},
     "conversation": {"notnull":false,"default":false,"type":"TEXT"},
-    "secrets": {"notnull":true,"default":true,"type":"BIGINT"}
+    "secrets": {"notnull":true,"default":true,"type":"BIGINT"},
+    "narration": {"notnull":true,"default":true,"type":"BIGINT"}
    },
    "unique": ["(\"taskId\")"],
    "checks": [],

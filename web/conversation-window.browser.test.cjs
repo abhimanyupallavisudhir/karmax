@@ -1,7 +1,8 @@
 // A long task's page reads the newest messages of its conversation and earlier
 // ones as the reader asks: the Earlier control, scrolling up to it, or Find,
-// which reads all of them. A refresh re-reads the messages only when they
-// changed, and keeps the earlier ones the page already read. Nothing from
+// which reads all of them but draws only the messages around its hit. A
+// refresh re-reads the messages only when they changed, and keeps the earlier
+// ones the page already read. Nothing from
 // before the first message read is drawn (wiki ops/performance-history,
 // pramana#137).
 // Run: node web/conversation-window.browser.test.cjs
@@ -86,15 +87,17 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     assert.equal(await rows(), 451, 'every message read');
     assert.equal(await page.locator('#ck-thread').getByText('Ran the early migration').count(), 1, 'with the early event, now that its messages are here');
 
-    // Find reads the whole conversation of a task opened afresh.
+    // Find reads the whole conversation of a task opened afresh, and draws only its hit with the messages around it.
     await page.goto('http://console.test/org/workspace/tasks/1/checkin');
     await earlier.waitFor();
+    reads.length = 0;
     await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
     await page.locator('#ck-find-input').fill('Question 2:');
-    await page.waitForFunction(() => !document.querySelector('#ck-thread [data-earlier-messages]'));
-    await page.waitForFunction(() => /^1\/1$/.test(document.querySelector('.ck-find-count')?.textContent || ''));
-    assert.equal(await rows(), 451);
-
+    await page.waitForFunction(() => document.querySelector('.ck-find-count')?.textContent === '1 of 1');
+    await page.locator('#ck-thread [data-conversation-key="message:m2"]').waitFor();
+    assert.deepEqual(reads.filter((r) => r.includes('/transcript')), ['/api/tasks/t/transcript?role=do&after=0&limit=351'], `one read of what the page lacked: ${reads}`);
+    assert.equal(await rows(), 100 + 53, 'the newest 100, and the hit with up to 50 either side');
+    assert.equal(await shown('m200'), 0, 'nothing between them is drawn');
     assert.deepEqual(errors, []);
     console.log('Conversation window: ok');
   } finally { await browser.close(); }

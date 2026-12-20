@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Store } from '../src/store/db.js';
-import { HISTORY_ENTRY_MAX, explainHistorySearch, ftsQuery, indexTaskHistory, readTaskHistory, scopeToken, searchTaskHistory, type Scrubbing } from '../src/store/task-history.js';
+import { FIND_HITS_MAX, HISTORY_ENTRY_MAX, explainHistorySearch, findTaskSteps, ftsQuery, historyStepsBehind, indexTaskHistory, readTaskHistory, scopeToken,
+  searchTaskHistory, type Scrubbing } from '../src/store/task-history.js';
 import { storeBackends } from './helpers/store-backends.js';
 
 /**
@@ -76,7 +77,8 @@ describe.each(storeBackends)('task history index ($name)', ({ name, open }) => {
     await f.step(t.id, T + 2_000, 'cmd-1', { title: 'npm run profile', phase: 'completed', detail: 'flamingo p99 812ms' });
     await f.step(t.id, T + 4_000, 'reply', { kind: 'message', title: 'I profiled the flamingo service; the cache misses.' });
 
-    expect(await indexTaskHistory(store, t.id, none, { creator: 'user:owner' })).toMatchObject({ steps: 1, messages: 3 });
+    // The reply is indexed as a step too (find's Reasoning box finds the agent's words), but read and search leave it to the conversation.
+    expect(await indexTaskHistory(store, t.id, none, { creator: 'user:owner' })).toMatchObject({ steps: 2, messages: 3 });
     const read = await readTaskHistory(store, [{ taskId: t.id }], { last: 10 });
     expect(read.entries.map((e) => [e.ref, e.kind, e.who, e.text])).toEqual([
       ['m:m0', 'message', 'user:owner', 'Make the flamingo service faster.'],
@@ -344,5 +346,61 @@ describe('ftsQuery', () => {
     expect(ftsQuery('a OR b')).toBe('("a") OR ("b")');
     expect(ftsQuery('-only')).toBe('');
     expect(ftsQuery('NEAR( "x')).toBe('("NEAR(" AND "x")');
+  });
+});
+
+// The console's find bar in a conversation's steps (wiki features/conversation-find).
+describe.each(storeBackends)('find in steps ($name)', ({ open }) => {
+  it('finds text, not words, case-insensitively, in tool calls or the agent\'s words, oldest first, with counts and where each is', async () => {
+    const store = await open();
+    const f = await fixture(store);
+    const t = await f.task();
+    await f.step(t.id, T, 'cmd-1', { kind: 'command', title: 'grep Walrus', detail: 'walrus.ts: WALRUS walrus' });
+    await f.step(t.id, T + 1_000, 'think-1', { kind: 'reasoning', title: 'The walruses come first' });
+    await f.step(t.id, T + 2_000, 'note-1', { kind: 'message', title: 'Next: the walrus tests.' });
+    await f.step(t.id, T + 3_000, 'tool-1', { kind: 'tool', title: 'Read seal.ts' });
+    await f.say(t.id, [{ id: 'm1', role: 'user', text: 'Walrus please', ts: T }]);
+    expect(await historyStepsBehind(store, t.id)).toBe(true);
+    await indexTaskHistory(store, t.id, none, { conversation: false });
+    expect(await historyStepsBehind(store, t.id)).toBe(false);
+    // Only steps: the conversation is the console's to search.
+    expect(await store.db.prepare("SELECT count(*) AS n FROM task_history WHERE taskId = ? AND kind = 'message'").get(t.id)).toMatchObject({ n: 0 });
+    const tools = await findTaskSteps(store, t.id, 'alru', { words: false, tools: true });
+    expect(tools).toEqual({ more: false, hits: [{ seq: expect.any(Number), ts: T, kind: 'command', count: 4, turn: 'turn-1/1', step: 'cmd-1', role: 'do' }] });
+    const words = await findTaskSteps(store, t.id, 'WALRUS', { words: true, tools: false });
+    expect(words.hits.map((hit) => [hit.kind, hit.step, hit.count])).toEqual([['reasoning', 'think-1', 1], ['message', 'note-1', 1]]);
+    expect((await findTaskSteps(store, t.id, 'walrus', { words: true, tools: true })).hits.map((hit) => hit.step)).toEqual(['cmd-1', 'think-1', 'note-1']);
+    expect((await findTaskSteps(store, t.id, 'walrus', { words: false, tools: false })).hits).toEqual([]);
+    // A query is text: a quote, a percent sign or an underscore is itself.
+    await f.step(t.id, T + 4_000, 'cmd-2', { kind: 'command', title: "echo '50%_done'" });
+    expect(await historyStepsBehind(store, t.id)).toBe(true);
+    await indexTaskHistory(store, t.id, none, { conversation: false });
+    expect((await findTaskSteps(store, t.id, "'50%_", { words: false, tools: true })).hits.map((hit) => hit.step)).toEqual(['cmd-2']);
+    expect((await findTaskSteps(store, t.id, '5_%', { words: false, tools: true })).hits).toEqual([]);
+    // Bounded, saying there are more.
+    expect(FIND_HITS_MAX).toBe(1000);
+    const two = await findTaskSteps(store, t.id, 'walrus', { words: true, tools: true, limit: 2 });
+    expect([two.hits.length, two.more]).toEqual([2, true]);
+    await store.close();
+  });
+
+  it('reads an index made before the agent\'s notes on the way were kept once more, and search_history leaves them out', async () => {
+    const store = await open();
+    const f = await fixture(store);
+    const t = await f.task();
+    await f.step(t.id, T, 'note-1', { kind: 'message', title: 'Looking at the narwhal first.' });
+    await f.step(t.id, T + 1_000, 'cmd-1', { kind: 'command', title: 'ls' });
+    await indexTaskHistory(store, t.id, none);
+    // As an index made by the previous release: past every step, without them.
+    await store.db.prepare("DELETE FROM task_history WHERE taskId = ? AND who = 'message'").run(t.id);
+    await store.db.prepare('UPDATE task_history_state SET narration = 0 WHERE taskId = ?').run(t.id);
+    expect(await historyStepsBehind(store, t.id)).toBe(true);
+    expect((await findTaskSteps(store, t.id, 'narwhal', { words: true, tools: false })).hits).toEqual([]);
+    await indexTaskHistory(store, t.id, none, { conversation: false });
+    expect((await findTaskSteps(store, t.id, 'narwhal', { words: true, tools: false })).hits.map((hit) => hit.step)).toEqual(['note-1']);
+    expect(await historyStepsBehind(store, t.id)).toBe(false);
+    expect((await searchTaskHistory(store, [{ taskId: t.id }], 'narwhal')).hits).toEqual([]);
+    expect((await readTaskHistory(store, [{ taskId: t.id }], { last: 10 })).entries.map((entry) => entry.who)).toEqual(['command']);
+    await store.close();
   });
 });
