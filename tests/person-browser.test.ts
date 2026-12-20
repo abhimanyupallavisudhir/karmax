@@ -291,7 +291,7 @@ afterEach(async () => {
 type Reply = { ok: true; data: Record<string, unknown> } | ({ ok: false; error: string; code?: string } & Record<string, unknown>);
 /** `fresh`: Ada never chose “Other sites” or “Actions on ordinary sites” (Allow and Don't ask, the defaults); else she chose
  *  “Ask me first” and “Ask first”, as people who used their browser before the defaults changed were pinned, so sites and actions raise cards. */
-async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean; authorizer?: boolean } = {}) {
+async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean; authorizer?: boolean; reconnectWaitMs?: number } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'person-browser-'));
   dirs.push(home);
   const store = await (options.open ?? (() => Store.create(':memory:')))();
@@ -310,7 +310,14 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   const browser: any = { userId: 'ada', grantId: 'g1', device: { id: 'd', browser: 'Chrome', version: '1.2.0' }, pages: new Set<string>(), attached: new Map(),
     learned: new Set<string>(), decides: true, policy: { version: 0, json: '', acked: 0, waiters: [] } };
   const control = { acks: true };
+  // Commands waiting for Ada's browser to come back (whenOnline), and what agents were told when it did.
+  const arrivals: Array<() => void> = [];
+  const told: Array<{ taskId: string; text: string; opts: { wake: boolean } }> = [];
   const hub = {
+    whenOnline: (_userId: string, ms: number) => new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), ms);
+      arrivals.push(() => { clearTimeout(timer); resolve(true); });
+    }),
     online: (userId: string) => online.has(userId) ? [browser] : [],
     servingPerson: (userId: string) => online.has('ada') && (userId === 'ada' || [...browser.attached.values()].some((t: any) => t.person === userId)) ? [browser] : [],
     attachedTo: (taskId: string) => browser.attached.has(taskId) ? [browser] : [],
@@ -336,6 +343,7 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   const elicitations = new McpElicitations({ store, broker, waitMs: 400, pollMs: 20, emit: (event) => store.appendEvent(event),
     decided: (record, action, by) => service.decided(record, action, by) });
   service = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'], autonomy, ackWaitMs: 30,
+    reconnectWaitMs: options.reconnectWaitMs ?? 2_000, tell: async (taskId, text, opts) => { told.push({ taskId, text, opts }); },
     avatar: () => ({ judge: async () => 'avatar_1', call: async (record) => { avatarCalls.push(record.request.message); return true; } }) });
   if (!options.fresh) { await service.setOtherSites('ada', 'ask'); await service.setOrdinaryActions('ada', 'ask'); }
   const task = (userId: string | undefined) => store.createTask({ projectId: project.id, title: 'Shop for me', workflow: 'just-do', workflowVersion: '1',
@@ -354,8 +362,10 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
     }
     throw new Error('no card');
   };
-  return { store, org, project, service, elicitations, hub, online, sent, broadcasts, avatarCalls, task, run, card, browser, control, autonomy,
-    respondWith: (fn: typeof respond) => { respond = fn; } };
+  return { store, org, project, service, elicitations, hub, online, sent, broadcasts, avatarCalls, task, run, card, browser, control, autonomy, told,
+    respondWith: (fn: typeof respond) => { respond = fn; },
+    /** Ada's browser connects again: the commands waiting for it go on. */
+    back: () => { online.add('ada'); for (const arrived of arrivals.splice(0)) arrived(); } };
 }
 
 describe('who may use whose browser', () => {
@@ -429,6 +439,113 @@ describe('who may use whose browser', () => {
     expect((await f.card(own.id)).request.message).toBe(`Let your task #${own.num} use your browser?`);
     await f.elicitations.answer(own.id, (await f.card(own.id)).id, 'ada', 'decline');
     expect(await asked).toMatchObject({ status: 'refused', code: 'declined' });
+  });
+});
+
+describe('when the browser is away (tavya #1644: a VPN switch, an hour “connected” and dead)', () => {
+  const MIN = 60_000;
+  /** One of Ada's browsers as the hub hands it over: connected (`helloAt`), last heard `heard` ms ago. */
+  const connection = (f: Awaited<ReturnType<typeof fixture>>, heard = 0) => ({ ...f.browser, id: 'c1', grantId: 'g1',
+    device: { id: 'profile-1', browser: 'Chrome on macOS', version: '1.3.0' }, connectedAt: Date.now() - 3_600_000, helloAt: Date.now() - 3_600_000,
+    lastHeard: Date.now() - heard });
+  /** Ada's browser dropped: its close as the hub reports it. */
+  async function dropped(f: Awaited<ReturnType<typeof fixture>>, heard: number, close: { code: number; reason?: string; endedBy?: string } = { code: 1006 }) {
+    await f.service.disconnected(connection(f, heard) as any, { reason: '', ...close });
+    f.online.delete('ada');
+  }
+  const hhmm = (ms: number) => new Date(Date.now() - ms).toISOString().slice(11, 16);
+
+  it('says when it was last seen and what usually causes it, never “signed out, or the browser is closed”', async () => {
+    const f = await fixture();
+    const task = await f.task('ada');
+    await dropped(f, 37 * MIN);
+    const started = Date.now();
+    const answer = await f.run(task.id, 'list_pages') as any;
+    expect(answer).toMatchObject({ status: 'refused', code: 'offline' });
+    expect(answer.reason).toContain(`Ada’s browser (Chrome on macOS) has been offline since ${hhmm(37 * MIN)} UTC (37 min ago)`);
+    expect(answer.reason).toMatch(/network or VPN change/);
+    expect(answer.reason).toMatch(/wakes this task when it reconnects/);
+    expect(answer.reason).not.toMatch(/signed out, or the browser is closed/);
+    // Gone that long: asleep or closed, so no wait for it.
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(f.sent).toEqual([]);
+  });
+
+  it('a browser signed out, or never seen, says that instead', async () => {
+    const f = await fixture();
+    const task = await f.task('ada');
+    f.online.delete('ada');
+    expect(((await f.run(task.id, 'list_pages')) as any).reason).toMatch(/^Ada’s browser hasn’t connected to tavya recently: its tavya extension must be installed and signed in/);
+    await dropped(f, 2 * MIN, { code: 4003, reason: 'signed out', endedBy: 'signed out' });
+    const started = Date.now();
+    expect(((await f.run(task.id, 'list_pages')) as any).reason).toMatch(/has been offline since .*: its tavya extension was signed out/);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it('a browser that dropped moments ago is waited for: the command runs once it reconnects', async () => {
+    const f = await fixture();
+    const task = await f.task('ada');
+    await dropped(f, 20_000);
+    const answer = f.run(task.id, 'take_snapshot', { page_id: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(f.sent).toEqual([]);
+    f.back();
+    expect(await answer).toMatchObject({ status: 'done' });
+    expect(f.sent.map((s) => s.name)).toEqual(['take_snapshot']);
+  });
+
+  it('…and refused once the wait is over, with the same truthful text', async () => {
+    const f = await fixture({ reconnectWaitMs: 100 });
+    const task = await f.task('ada');
+    await dropped(f, 20_000);
+    const answer = await f.run(task.id, 'list_pages') as any;
+    expect(answer).toMatchObject({ status: 'refused', code: 'offline' });
+    expect(answer.reason).toContain('has been offline since');
+  });
+
+  it('wakes the agents it refused when the browser reconnects, each once', async () => {
+    const f = await fixture();
+    const [one, two] = [await f.task('ada'), await f.task('ada')];
+    await dropped(f, 40 * MIN);
+    await f.run(one.id, 'list_pages');
+    await f.run(two.id, 'take_snapshot');
+    expect(f.told).toEqual([]);
+    f.online.add('ada');
+    await f.service.connected(connection(f) as any);
+    expect(f.told.map((t) => t.taskId).sort()).toEqual([one.id, two.id].sort());
+    expect(f.told[0]).toMatchObject({ text: 'Ada’s browser (Chrome on macOS) is connected to tavya again. Continue the work that needed it.', opts: { wake: true } });
+    await f.service.connected(connection(f) as any);
+    expect(f.told).toHaveLength(2);
+  });
+
+  it('a drop in the middle of a command: a read is sent again on the browser that came back; an action is not repeated', async () => {
+    const f = await fixture();
+    const task = await f.task('ada');
+    let drops = 1;
+    f.respondWith(() => drops-- > 0 ? { ok: false, error: 'The browser disconnected', code: 'offline' }
+      : { ok: true, data: { page_id: 1, url: 'https://shop.example.com/', title: 'Shop', site: 'example.com', snapshot: 'uid=1 button "Go"' } });
+    expect(await f.run(task.id, 'take_snapshot', { page_id: 1 })).toMatchObject({ status: 'done' });
+    expect(f.sent.map((s) => s.name)).toEqual(['take_snapshot', 'take_snapshot']);
+    drops = 1;
+    const click = await f.run(task.id, 'click', { page_id: 1, uid: '1' }) as any;
+    expect(click).toMatchObject({ status: 'refused', code: 'reconnected' });
+    expect(click.reason).toMatch(/may or may not have happened.*take_snapshot/);
+    expect(f.sent.map((s) => s.name)).toEqual(['take_snapshot', 'take_snapshot', 'click']);
+  });
+
+  it('keeps every connect and drop (account, profile, close code and reason, how long it was up), and “Last seen” is when it was last heard', async () => {
+    const f = await fixture();
+    await f.service.connected(connection(f) as any);
+    await dropped(f, 90_000);
+    const history = await f.service.connectionHistory('ada');
+    expect(history).toEqual([
+      expect.objectContaining({ event: 'closed', grant: 'g1', device: 'profile-1', browser: 'Chrome on macOS', version: '1.3.0', code: 1006, closer: 'network', up: 3600 }),
+      expect.objectContaining({ event: 'online', grant: 'g1', device: 'profile-1' }),
+    ]);
+    expect(Math.abs(history[0]!.heard! - (Date.now() - 90_000))).toBeLessThan(1_000);
+    expect((await f.service.device('g1'))?.lastSeenAt).toBe(history[0]!.heard);
+    // Nobody else's: Jane's history is empty.
+    expect(await f.service.connectionHistory('jane')).toEqual([]);
   });
 });
 

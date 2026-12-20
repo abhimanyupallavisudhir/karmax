@@ -39,6 +39,9 @@ import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/de
 import { LooseningRefused, type AutonomyTables } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
 import { legacySettings } from './autonomy/migration.js';
+import { browserBackText, browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
+  type BrowserEvent } from '../domain/browser-connections.js';
+import { appendBrowserEvents, browserEvents, markWaiting, takeWaiting } from './browser-connections.js';
 
 export const PERSON_BROWSER_FLAG = 'person-browser';
 export const BROWSER_CLIENT_ID = 'tavya-browser';
@@ -80,6 +83,12 @@ const ACK_WAIT_MS = 3_000;
 /** A task stays attached to a browser this long after its last command (its pages keep it attached anyway). */
 const ATTACHED_MS = 30 * 60_000;
 const POLICY_CACHE_MS = 60_000;
+/** How long a command waits for a browser that dropped lately to reconnect before it is refused (the extension's backoff and heartbeat fit inside). */
+export const RECONNECT_WAIT_MS = 60_000;
+/** A browser that dropped this recently may be on its way back (a network or VPN change): a command waits for it. Longer gone: asleep or closed. */
+const RECENT_DROP_MS = 10 * 60_000;
+/** Commands that change nothing: sent again on the browser that came back after a drop cut them off. */
+const READS = new Set(['list_pages', 'take_snapshot', 'take_screenshot', 'list_console_messages', 'wait_for']);
 /** Commands that may act (the rest only read): while a browser's policy is unconfirmed, they ask. */
 /** What a browser may still do while it holds a stale policy: listing its pages reads nothing of them. Everything else asks (CEO condition (a)). */
 const STALE_SAFE = new Set(['list_pages']);
@@ -149,6 +158,10 @@ export interface PersonBrowserDeps {
   autonomy: Autonomy;
   /** Tests: how long a command waits for a stricter policy's acknowledgement (default 3 s). */
   ackWaitMs?: number;
+  /** Tests: how long a command waits for a browser to reconnect (default RECONNECT_WAIT_MS). */
+  reconnectWaitMs?: number;
+  /** Tell a task's agent (mid-turn at once; else woken with it when `wake`): api.relayNotice. */
+  tell?(taskId: string, text: string, opts: { wake: boolean }): Promise<void>;
 }
 
 /** The public suffix list's registrable domain; the host for anything else. */
@@ -649,10 +662,13 @@ export class PersonBrowser {
       if (stored.stopped) throw new Refused('stopped', stoppedText(ownerName));
       await this.resumed(context);
       const args = await this.commandArgs(action, input.args);
-      const connection = this.deps.hub.pick(owner, task.id, typeof args.page_id === 'number' ? args.page_id : undefined);
-      if (!connection) throw new Refused('offline', `${possessive(ownerName)} browser isn’t connected to tavya (its tavya extension is signed out, or the browser is closed). Use your own browser (chrome-devtools), or pause and try again later.`);
-      context.connection = connection;
-      connection.attached.set(task.id, { organizationId, projectId: task.projectId, ...(person ? { person } : {}), at: Date.now() });
+      const pageId = typeof args.page_id === 'number' ? args.page_id : undefined;
+      let connection = await this.browserFor(context, pageId);
+      const attach = (to: BrowserConnection) => {
+        context.connection = to;
+        to.attached.set(task.id, { organizationId, projectId: task.projectId, ...(person ? { person } : {}), at: Date.now() });
+      };
+      attach(connection);
       // A page to open: decide() first, before anything is sent.
       if ((action === 'new_page' && args.url && args.url !== 'about:blank') || (action === 'navigate_page' && args.url)) await this.siteAllowed(context, String(args.url));
       let approved: Record<string, unknown> | undefined;
@@ -670,6 +686,15 @@ export class PersonBrowser {
           letGoOn = await this.askStale(context, command.name) || letGoOn;
         const result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
           name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
+        // Its browser dropped while it ran (a silent drop the heartbeat ended, or the same browser reconnecting):
+        // a read goes again once it is back; anything else may have happened, so the agent checks first.
+        if (!result.ok && result.code === 'offline') {
+          connection = await this.browserFor(context, pageId, { dropped: true });
+          attach(connection);
+          if (READS.has(command.name)) continue;
+          await this.record(context, '', 'failed');
+          throw new Refused('reconnected', browserReconnectedText(ownerName));
+        }
         // Claude's code page (or the redirect to it, stopped): its code is tavya's, its page nobody's to see.
         const reached = result.ok ? result.data.url : result.url;
         if (typeof reached === 'string' && namesSignInCallback(reached)) {
@@ -738,6 +763,68 @@ export class PersonBrowser {
       if (error instanceof Refused) return refused(error.code, error.message, error.extra);
       throw error;
     }
+  }
+
+  /**
+   * The browser a command runs in: one of the owner's connected now, else one
+   * that connects within RECONNECT_WAIT_MS — waited for only when one of theirs
+   * dropped lately (or this command's own just did), since a network or VPN
+   * change is then likely and the extension reconnects by itself. Otherwise
+   * refused with what tavya knows (when it was last seen), and the task is
+   * woken when one connects.
+   */
+  private async browserFor(context: Context, pageId: number | undefined, opts: { dropped?: boolean } = {}): Promise<BrowserConnection> {
+    const { store, hub } = this.deps;
+    const { owner, task, ownerName, input } = context;
+    const pick = () => hub.pick(owner, task.id, pageId);
+    let connection = pick();
+    if (connection) return connection;
+    const drop = lastDrop(await browserEvents(store, owner));
+    connection = pick();
+    if (connection) return connection;
+    const recent = !!drop && Date.now() - lastSeenAt(drop) <= RECENT_DROP_MS && !(drop.closer === 'tavya' && drop.reason === 'signed out');
+    if ((opts.dropped || recent) && await hub.whenOnline(owner, this.deps.reconnectWaitMs ?? RECONNECT_WAIT_MS, input.signal)) {
+      connection = pick();
+      if (connection) return connection;
+    }
+    throw new Refused('offline', await this.offlineText(owner, ownerName, task.id));
+  }
+
+  /** Why a person's browser cannot be reached now, from what tavya knows; the task is woken when one of theirs connects. */
+  async offlineText(owner: string, ownerName: string, taskId: string): Promise<string> {
+    await markWaiting(this.deps.store, owner, taskId);
+    const drop = lastDrop(await browserEvents(this.deps.store, owner));
+    return browserOfflineText({ ownerName, ...(drop ? { drop } : {}), now: Date.now() });
+  }
+
+  // ── connections (wiki features/browser-extension § Connection) ─────────────
+  /** A browser said hello: logged and kept, and the tasks refused while it was away are woken. */
+  async connected(connection: BrowserConnection): Promise<void> {
+    const event: BrowserEvent = { at: connection.helloAt ?? Date.now(), event: 'online', grant: connection.grantId, device: connection.device.id,
+      browser: connection.device.browser, version: connection.device.version };
+    console.log(browserLogLine(event, connection.userId));
+    await appendBrowserEvents(this.deps.store, connection.userId, [event]);
+    const waiting = await takeWaiting(this.deps.store, connection.userId);
+    if (!waiting.length || !this.deps.tell) return;
+    const ownerName = (await this.deps.store.userDisplayName(connection.userId)) ?? 'The person';
+    const text = browserBackText({ ownerName, ...(connection.device.browser ? { browser: connection.device.browser } : {}) });
+    for (const taskId of waiting) await this.deps.tell(taskId, text, { wake: true }).catch((error) => console.warn('[browser] wake failed:', error?.message ?? error));
+  }
+
+  /** A browser's socket closed: logged and kept, with when it was last heard (its "Last seen"). */
+  async disconnected(connection: BrowserConnection, close: { code: number; reason: string; endedBy?: string }): Promise<void> {
+    const now = Date.now();
+    const event: BrowserEvent = { at: now, event: 'closed', grant: connection.grantId, device: connection.device.id, browser: connection.device.browser,
+      version: connection.device.version, code: close.code, ...browserCloseOf(close.code, close.reason, close.endedBy),
+      up: Math.round(Math.max(0, now - (connection.helloAt ?? connection.connectedAt)) / 1000), heard: connection.lastHeard };
+    console.log(browserLogLine(event, connection.userId));
+    await appendBrowserEvents(this.deps.store, connection.userId, [event]);
+    if (close.endedBy !== 'replaced') await this.deps.store.kvSet(deviceKey(connection.grantId), JSON.stringify({ ...connection.device, lastSeenAt: connection.lastHeard }));
+  }
+
+  /** A person's browser history (connects and drops), newest first: Profile → Browser. */
+  async connectionHistory(userId: string): Promise<BrowserEvent[]> {
+    return (await browserEvents(this.deps.store, userId)).reverse();
   }
 
   private actor(task: { taskId: string; organizationId: string; projectId: string; person?: string; participant?: string }, owner: string): Actor {

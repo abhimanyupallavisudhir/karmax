@@ -31,8 +31,11 @@ async function render() {
   $('signed-out').hidden = state.signedIn;
   $('signed-in').hidden = !state.signedIn;
   $('sign-out').hidden = !state.signedIn;
-  $('who').textContent = state.signedIn ? (state.user?.name ?? '') + (state.online ? '' : ' · offline') : '';
-  $('who').title = state.signedIn ? `Signed in to ${state.server}${state.online ? '' : ' (reconnecting)'}` : '';
+  // The connection as it really is (live: tavya heard from within 50 s), and since when it is not.
+  const since = state.link?.online === false && state.link.since ? new Date(state.link.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  $('who').textContent = state.signedIn ? (state.user?.name ?? '') + (state.online ? '' : ' · reconnecting…') : '';
+  $('who').title = !state.signedIn ? '' : state.online ? `Connected to ${state.server}`
+    : `Not connected to ${state.server}${since ? ` since ${since}` : ''}. It reconnects by itself; a network or VPN change usually causes this.`;
   if (!state.signedIn) { $('server').value = state.server === 'https://tavya.io' ? '' : state.server; return; }
 
   const groups = $('groups');
