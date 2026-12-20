@@ -221,6 +221,11 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
     const answer = await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '12' });
     expect(answer.body).toMatchObject({ status: 'refused', code: 'update_extension' });
     expect(answer.body.reason).toMatch(/Ada’s tavya extension \(1\.2\.0\) is too old .*version 1\.3\.0.*own browser/);
+    // #1648: the refusal names the one step (ask_person), and the task waits for an updated extension.
+    expect(answer.body.reason).toMatch(/ask_person.*resumes by itself once it is updated.*Do not ask them in a message/);
+    const waits = await f.store.kvEntries(`person-device:wait:ada:browser:${own.id}`);
+    expect(waits).toHaveLength(1);
+    expect(JSON.stringify(waits[0])).toContain('1.3.0');
     expect(f.sent).toEqual([]);
   });
 

@@ -659,7 +659,10 @@ export class PersonBrowser {
       // The person is asked for their browser itself (wiki features/person-devices § The ask): their one step, shared by every waiting task.
       if (action === 'ask_person') {
         const why = typeof input.args.why === 'string' ? input.args.why.trim().slice(0, 500) : '';
-        const answer = await this.deps.devices.ask({ user: owner, kind: 'browser', feature: 'person_browser', ...(why ? { why } : {}) }, task.id, { explicit: true });
+        // A version this task already waits for (a refusal said too old) is what the step asks for: "Update", not "Open Chrome".
+        const minVersion = (await this.deps.devices.waitingFor(task.id)).find((row) => row.user === owner && row.kind === 'browser')?.minVersion;
+        const answer = await this.deps.devices.ask({ user: owner, kind: 'browser', feature: 'person_browser', ...(why ? { why } : {}),
+          ...(minVersion ? { minVersion } : {}) }, task.id, { explicit: true });
         return answer.status === 'online' ? { status: 'done', online: true, note: answer.text } : { status: 'done', asked: true, online: false, note: answer.text };
       }
       await this.resumed(context);
@@ -673,9 +676,14 @@ export class PersonBrowser {
       attach(connection);
       if (credential) {
         // An extension that cannot type a vault value would refuse the command as unknown: said truthfully, nothing resolved or sent.
-        if (!connection.credentials) throw new Refused('update_extension', `${possessive(ownerName)} tavya extension${connection.device.version ? ` (${connection.device.version})` : ''} `
-          + `is too old to fill a saved login: it needs version ${CREDENTIALS_EXTENSION_VERSION} or later. Ask ${ownerName} to update it (chrome://extensions → Update), `
-          + 'or fill it in your own browser instead (fill_credential with a selector).');
+        if (!connection.credentials) {
+          // The one mechanism (wiki features/person-devices): this task waits for an extension new enough, and its hello wakes it.
+          await this.deps.devices.wait({ user: owner, kind: 'browser', minVersion: CREDENTIALS_EXTENSION_VERSION, feature: 'fill_credential' }, task.id);
+          throw new Refused('update_extension', `${possessive(ownerName)} tavya extension${connection.device.version ? ` (${connection.device.version})` : ''} `
+            + `is too old to fill a saved login: it needs version ${CREDENTIALS_EXTENSION_VERSION} or later. Call person_browser {action: "ask_person", why: "Update the tavya extension to fill a saved login"}: `
+            + `${ownerName} gets one step to update it, and this task resumes by itself once it is updated. Or fill it in your own browser instead (fill_credential with a selector). `
+            + 'Do not ask them in a message.');
+        }
         // The vault's own policy, as for every fill (approvals, Autonomy, audit): its answer when not granted now.
         const vault = await credential.access();
         if (vault) throw new Answered(vault);
