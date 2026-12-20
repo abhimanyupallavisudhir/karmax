@@ -278,23 +278,40 @@ describe('browsing through a person’s computer', () => {
     expect((await notes()).join('\n')).not.toMatch(/own connection/);
   });
 
-  it('a relay that is away (turned off, or gone past the hold) is not waited for; the task waits for the computer instead', async () => {
-    const store = fakeStore();
-    const waits: Array<{ need: any; taskId: string }> = [];
-    const devices = { online: async () => 0, offline: async () => undefined, waitingTasks: async () => [], openAsk: async () => undefined,
-      wait: async (need: any, taskId: string) => { waits.push({ need, taskId }); return {}; } };
-    const { url } = await hubServer(store, { devices });
+  it('a relay that is away is not waited for; a fall-back writes no waiter (nothing is blocked), a site turning the task away does', async () => {
+    const store = fakeStore({ tasks: { t1: { person: 'ada', num: 1 }, t2: { person: 'ada', num: 2 } } });
+    const woke: Array<{ taskId: string; text: string }> = [];
+    const devices = new PersonDevices({ store: store as any, wake: async (taskId, text) => { woke.push({ taskId, text }); } });
+    const { url, hub } = await hubServer(store, { devices });
+    devices.setPresence('computer', (user) => hub.devices(user));
     const sitePort = await site();
-    // Never online: the fall-back is at once, and tavya hears this task waits for Ada's computer (once a minute at most).
-    const { port, p, notes } = await proxy(url, 't1', 'always', { holdMs: 5000 });
-    await until(() => p.status().relay.state === 'offline');
+    // Never online: the fall-back is at once, and the page loads through the task's own connection.
+    const routed = await proxy(url, 't1', 'always', { holdMs: 5000 });
+    await until(() => routed.p.status().relay.state === 'offline');
     const asked = Date.now();
-    expect(from(await socksGet(port, SITE, sitePort))).toBe('127.0.0.1');
-    expect(from(await socksGet(port, SITE, sitePort))).toBe('127.0.0.1');
+    expect(from(await socksGet(routed.port, SITE, sitePort))).toBe('127.0.0.1');
+    expect(from(await socksGet(routed.port, SITE, sitePort))).toBe('127.0.0.1');
     expect(Date.now() - asked).toBeLessThan(2000);
-    await until(() => waits.length === 1);
-    expect(waits).toEqual([{ need: { user: 'ada', kind: 'computer' }, taskId: 't1' }]);
-    expect((await notes()).join('\n')).toMatch(/through the task’s own connection/);
+    expect((await routed.notes()).join('\n')).toMatch(/through the task’s own connection/);
+    // …and that is not a wait: no 'waiting' reached tavya, so no waiter (its turn may end, Review is not disturbed).
+    await new Promise((r) => setTimeout(r, 300));
+    await hub.settle();
+    expect(await devices.waitingTasks('ada', 'computer')).toEqual([]);
+    // A site that turns t2's computer away while the relay is offline is blocked: that task waits for the computer.
+    const blocked = await proxy(url, 't2', 'blocked');
+    await until(() => blocked.p.status().relay.state === 'offline');
+    const report = await (await fetch(`http://127.0.0.1:${blocked.port}/blocked`, { method: 'POST', body: JSON.stringify({ host: 'relay-test.example', status: 403 }) })).json();
+    expect(report).toMatchObject({ retry: false, relay: 'offline' });
+    expect((await blocked.notes()).join('\n')).toMatch(/This task is woken when it is back/);
+    await until(async () => { await hub.settle(); return (await devices.waitingTasks('ada', 'computer')).length === 1; });
+    expect(await devices.waitingTasks('ada', 'computer')).toEqual(['t2']);
+    // The relay comes back: only the blocked task is woken; the one that merely fell back hears no wake.
+    const laptop = relay(url, 'ada', { label: 'ThinkPad' });
+    await until(() => laptop.handle.status().status === 'online');
+    await until(async () => { await hub.settle(); return woke.length >= 1; }, 3000);
+    await new Promise((r) => setTimeout(r, 200));
+    await hub.settle();
+    expect(woke.map((w) => w.taskId)).toEqual(['t2']);
   });
 
   it('the task’s tunnel to tavya that falls silent is given up and made again, with jitter', async () => {
