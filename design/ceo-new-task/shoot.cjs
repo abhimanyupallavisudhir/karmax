@@ -38,7 +38,7 @@ const placeholderFit = (page) => page.locator('#new-project-name').evaluate((el)
       const n = p.match(/^\/api\/projects\/([cpqr])\/tasks\/by-num\/(\d+)$/);
       if (n) return tasks.find((t) => t.projectId === n[1] && t.num === Number(n[2]));
       if (p === '/api/tasks/task_ceo') return taskView(ceoTask, { stage: 'do', status: 'running', messages: [{ role: 'agent', text: 'Checked in: all projects on track.', at: Date.now() - 60000 }] });
-      if (/\/templates$/.test(p)) return [];
+      if (p.endsWith('/templates')) return [];
     } });
     context.setDefaultTimeout(8000);
     return { context, page: await context.newPage() };
