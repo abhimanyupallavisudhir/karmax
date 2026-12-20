@@ -157,8 +157,9 @@ export class RepositoryAccessRequests {
     // The repository's admins as GitHub lists them now; the person needing access is not asked about it.
     const admins = await this.approvers(input.repository);
     const approvers = admins.filter((approver) => approver.userId !== input.userId);
-    // Its Authorizer's "Approve all I hold", when it applies to this task now and they administer the repository.
-    const auto = await autoApproverOf(this.deps.store, task, organizationId).catch(() => undefined);
+    // The task's person's Lending row (wiki features/autonomy § Lending), when it lends at once now and they administer the repository.
+    const auto = await autoApproverOf(this.deps.store, task, organizationId, { surface: 'repository',
+      what: `Give ${input.login} push access to ${input.repository.owner}/${input.repository.name}` }).catch(() => undefined);
     const autoApprover = auto && admins.some((admin) => admin.userId === auto.userId) ? auto : undefined;
     if (!approvers.length && !autoApprover) return undefined;
     const request: RepositoryAccessRequest = {

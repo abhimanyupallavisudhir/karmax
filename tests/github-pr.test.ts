@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { setPersonAutoApprove } from '../src/platform/task-authorizer.js';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -3841,7 +3842,7 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
     visible.delete(SLUG);
     // Its creator is its Authorizer (the default), opted in; their other account administers the repository.
     await core.store.claimTaskStart(task.id, { authorizer: ['@creator'] }, 'start');
-    await core.store.kvSet(`auto-approve:member:${organizationId}`, 'on');
+    await setPersonAutoApprove(core.store, 'member', organizationId, true);
     const opened = await core.openPr(handle, 'main', { title: 'Member task' });
     expect(opened.map((pr: TaskPullRequest) => pr.slug)).toEqual([SLUG]);
     expect(gh.prs.map((pr) => pr.repo)).toEqual([SLUG]);

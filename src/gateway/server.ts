@@ -14734,7 +14734,8 @@ export class Gateway {
       const organizations = [];
       for (const organizationId of (await store.personReachAsync(userId)).memberOf)
         organizations.push({ organizationId, name: (await store.getOrganization(organizationId))?.name ?? organizationId,
-          enabled: await personAutoApproves(store, userId, organizationId), allowed: await organizationAllowsAutoApprove(store, organizationId) });
+          // Their Lending row now (wiki features/autonomy § Lending): on = Do.
+          enabled: await personAutoApproves(store, userId), allowed: await organizationAllowsAutoApprove(store, organizationId) });
       return this.json(res, 200, { organizations });
     }
     if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/user/auto-approve' });
@@ -14747,6 +14748,7 @@ export class Gateway {
     if (!(await store.hasOrganizationMembershipAsync(body.organizationId, userId))) return this.json(res, 404, { error: 'not a member of that organization' });
     if (body.enabled && !(await organizationAllowsAutoApprove(store, body.organizationId)))
       return this.json(res, 409, { error: 'This organization turned off automatic approvals.' });
+    // "Approve all I hold" is their Lending row now (one table for every organization).
     await setPersonAutoApprove(store, userId, body.organizationId, body.enabled);
     return this.json(res, 200, { organizationId: body.organizationId, enabled: body.enabled,
       allowed: await organizationAllowsAutoApprove(store, body.organizationId) });

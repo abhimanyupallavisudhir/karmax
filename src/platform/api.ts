@@ -117,7 +117,9 @@ import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTask
 import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type AuthorizerRoute, type AutoApproval } from '../domain/task-authorizer.js';
 import { isTaskAutonomy, PRESET_LABELS, TASK_AUTONOMY_FIELD, taskAutonomyTighter, type TaskAutonomy } from '../domain/autonomy.js';
 import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
-import { authorizerNominees, autoApprovalApplies, autoApprovalOf, autoApprovesNow, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
+import { authorizerNominees, autoApprovalApplies, autoApprovalOf, lendingVerdict, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type LendingAsk, type Nominees } from './task-authorizer.js';
+import type { Action } from './autonomy/decide.js';
+import type { AskVerdict } from './autonomy/cards.js';
 import { defaultAgentProfile } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
@@ -8913,7 +8915,7 @@ Read the task (get_task, get_conversation) before you decide. Resolve the reques
       if (able) avatars.push(able.id);
     }
     const routed = await this.routeByAuthorizer(field, nominees, { users, tasks: [], avatars },
-      await this.deps.store.taskPersonUserId(task.id), organizationId);
+      await this.deps.store.taskPersonUserId(task.id), organizationId, { task, ask: { surface: 'permission', what: `Let task #${task.num ?? task.id} use a vault item`, id: item.id } });
     if (routed.route.fallback) return { authorizerRoute: routed.route };
     return { audience: routed.route.asked, authorizerRoute: routed.route, ...(routed.auto ? { quiet: true } : {}) };
   }
@@ -9202,8 +9204,10 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       if (able && await fits(`avatar:${able.id}`)) avatars.push(able);
     }
     const person = await store.taskPersonUserId(task.id);
-    const auto = person && users.includes(person) && (await autoApprovesNow(store, person, organizationId))
-      && (await fits(`user:${person}`, true)) ? person : undefined;
+    // Their own task's spend past its budget, within their approval budget: their Lending row ("Approve all I hold" before).
+    const auto = person && users.includes(person) && (await fits(`user:${person}`, true))
+      && (await lendingVerdict(store, task, person, organizationId, { surface: 'spend', what: `Approve a payment of task #${task.num ?? task.id} past its budget`, id: request.id })).verdict === 'allow'
+      ? person : undefined;
     const asked = [...users.map((id) => `user:${id}`), ...avatars.map((avatar) => `avatar:${avatar.id}`)];
     const route: AuthorizerRoute = auto ? { field, asked: [`user:${auto}`] } : asked.length ? { field, asked } : { field, asked: [], fallback: true };
     await store.kvSet(`spend-authorizer-route:${request.id}`, JSON.stringify(route));
@@ -9534,7 +9538,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const person = (await this.deps.store.taskPersonUserId(task.id));
     const routed = field && nominees ? await this.routeByAuthorizer(field, nominees, {
       users: grantors.users.map((user) => user.id), tasks: grantors.nominatedTasks ?? [], avatars: grantors.avatars.map((avatar) => avatar.id),
-    }, person, project.organizationId) : undefined;
+    }, person, project.organizationId, { task, ask: { surface: 'permission', what: `Give task #${task.num ?? task.id} ${(projectIds.length ? capabilities : missing).join(', ')}${projectIds.length ? ` in ${projectIds.length} more project${projectIds.length === 1 ? '' : 's'}` : ''}`,
+      ...(args.reason ? { why: String(args.reason) } : {}) } }) : undefined;
     if (routed?.auto) audience = [`user:${routed.auto}`];
     else if (routed?.route.asked.length) audience = [...new Set([...audience, ...routed.route.asked])];
     // What a task without a computer held back is its person's to give back:
@@ -9671,7 +9676,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    * borrowed by naming them.
    */
   private async routeByAuthorizer(field: string[], nominees: Nominees, able: { users: string[]; tasks: string[]; avatars: string[] },
-    person: string | undefined, organizationId: string): Promise<{ route: AuthorizerRoute; auto?: string }> {
+    person: string | undefined, organizationId: string,
+    /** What the task asks of its person's authority: their Lending row decides whether it is approved at once as them. */
+    lend?: { task: TaskRecord; ask: LendingAsk }): Promise<{ route: AuthorizerRoute; auto?: string; /** Their Lending asks: the card's model. */ lending?: { verdict: AskVerdict; action: Pick<Action, 'kind' | 'why'> } }> {
     const users = [...nominees.users.keys()];
     const ableUsers = users.filter((id) => able.users.includes(id));
     // Of the agents up the creator chain (`@creator`), only the nearest that can grant it is asked.
@@ -9679,9 +9686,11 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const ableTasks = nominees.tasks.filter((id) => able.tasks.includes(id) && (!nominees.chain?.includes(id) || id === nearest));
     const ableAvatars = nominees.avatars.filter((id) => able.avatars.includes(id));
     const asked = [...ableUsers.map((id) => `user:${id}`), ...ableTasks.map((id) => `task:${id}`), ...ableAvatars.map((id) => `avatar:${id}`)];
-    if (person && ableUsers.includes(person) && (await autoApprovesNow(this.deps.store, person, organizationId)))
-      return { route: { field, asked: [`user:${person}`] }, auto: person };
-    if (asked.length) return { route: { field, asked } };
+    // Their own task asking for what they hold: their Lending row (wiki features/autonomy § Lending; "Approve all I hold" before).
+    const verdict = person && ableUsers.includes(person) && lend ? await lendingVerdict(this.deps.store, lend.task, person, organizationId, lend.ask) : undefined;
+    if (person && verdict?.verdict === 'allow') return { route: { field, asked: [`user:${person}`] }, auto: person };
+    const lending = verdict?.verdict === 'ask' ? { verdict, action: { kind: 'lend' as const, ...(lend?.ask.why ? { why: lend.ask.why } : {}) } } : undefined;
+    if (asked.length) return { route: { field, asked }, ...(lending ? { lending } : {}) };
     const unable = [...users.map((id) => `user:${id}`), ...nominees.tasks.map((id) => `task:${id}`), ...nominees.avatars.map((id) => `avatar:${id}`)];
     return { route: { field, asked: [], fallback: true, ...(unable.length ? { unable } : {}) } };
   }
@@ -10326,7 +10335,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const nominees = field ? await authorizerNominees(this.deps.store, targetTask, field) : undefined;
     const routed = field && nominees ? await this.routeByAuthorizer(field, nominees,
       { users: targets.users.map((user) => user.id), tasks: [], avatars: targets.avatars.map((avatar) => avatar.id) },
-      await this.deps.store.taskPersonUserId(targetTask.id), project.organizationId) : undefined;
+      await this.deps.store.taskPersonUserId(targetTask.id), project.organizationId,
+      { task: targetTask, ask: { surface: 'authorization', what: `Authorize task #${targetTask.num ?? targetTask.id} with ${targets.missingCapabilities.join(', ')}` } }) : undefined;
     if (routed?.auto) audience = [`user:${routed.auto}`];
     else if (routed?.route.asked.length) audience = routed.route.asked;
     // Still none: the project's Authorizer when it approves requests and can grant
