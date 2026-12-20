@@ -221,7 +221,16 @@ export async function markAutoApprovalRevoked(store: Pick<Store, 'kvGet' | 'kvSe
  * table for every organization they belong to): on = Do (a customized cell), off = their preset's, never Do. The
  * person's own act (the route lets only them). `personAutoApproves` reads it back from the table.
  */
+/** Why an old client may not turn "Approve all I hold" on for one organization: their Lending row is every organization's. */
+export async function autoApproveWiderThan(store: Pick<Store, 'listOrganizations'>, userId: string, organizationId: string): Promise<string | undefined> {
+  const others = (await store.listOrganizations(userId)).filter((o) => o.id !== organizationId);
+  return others.length ? `“Approve all I hold” is your Lending row now, for all ${others.length + 1} of your organizations, not this one alone: set it in Profile → Autonomy.` : undefined;
+}
+
 export async function setPersonAutoApprove(store: Store, userId: string, organizationId: string, on: boolean): Promise<void> {
+  // On for one organization never lends in the person's others (off only tightens: it may).
+  const wider = on ? await autoApproveWiderThan(store, userId, organizationId) : undefined;
+  if (wider) throw new Error(wider);
   const { autonomyFor } = await import('./autonomy/index.js');
   await autonomyFor(store).deps.tables.change({ kind: 'user', id: userId }, (settings) => {
     const cells = { ...settings.cells };
