@@ -1,3 +1,4 @@
+import { creatorChain } from '../domain/creator-chain.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { parseProjectFileRefs, type ProjectFileRef } from '../domain/project-file-ref.js';
 import { GithubRest } from './github-rest.js';
@@ -1876,6 +1877,25 @@ export class KarmaxApi {
       ...(spec?.effort ? { effort: spec.effort } : {}), resumeFrom: { taskId: source.id, role: key }, live: true }] };
   }
 
+  /** The Responder a task `caller`'s agent creates inherits (createTask): its creating task's own, when it
+   * set one and the creator may set it up itself (resumeFrom it may read); undefined otherwise. */
+  private async creatorResponder(token: string, caller: ScopedToken, projectId: string)
+    : Promise<{ responder: Record<string, unknown>; from: string } | undefined> {
+    const creator = creatorRefOf(caller);
+    if (creator?.kind !== 'task-agent') return undefined;
+    const source = await this.deps.store.getTask(creator.taskId);
+    const own = source?.params?.responder;
+    if (!source || !own || typeof own !== 'object' || Array.isArray(own)) return undefined;
+    const responder = structuredClone(own) as Record<string, unknown>;
+    try {
+      await this.validateAndAuthorizeResumeSources(token, { responder }, projectId);
+    } catch (error) {
+      if (error instanceof CapabilityError || error instanceof ValidationError || error instanceof NotFoundError) return undefined;
+      throw error;
+    }
+    return { responder, from: source.id };
+  }
+
   /** Who created `task` and with what, as the reader may see it
    * (TaskView.creator): the task whose agent — or the Authorizer — created it is
    * named only to a reader who may read that task. */
@@ -2875,6 +2895,19 @@ export class KarmaxApi {
       if (review && (!reviewerProject || authorizationReaches(selectionOf(authorization, args.projectId), reviewerProject, args.projectId)
         || (await this.authz.check(token, 'task:create', { projectId: reviewerProject, organizationId })).ok))
         taskOverrides.confirm = review as unknown as ValueMap[string];
+    }
+    // A task an agent creates that names no Responder answers to its creating
+    // task's: the one that task set itself (Task defaults are each project's
+    // own and apply anyway), fixed now and shown in Parameters with where it came
+    // from (`_responderFrom`). Not when the creating agent could not set it up
+    // itself (an agent Responder resuming a conversation it may not read): its
+    // questions then go up the creator chain (wiki features/collaboration-model § Questions).
+    if (!internal.createdBy && !Object.hasOwn(taskOverrides, 'responder') && manifest.params.some((field) => field.name === 'responder')) {
+      const inherited = await this.creatorResponder(token, caller, args.projectId);
+      if (inherited) {
+        taskOverrides.responder = inherited.responder as unknown as ValueMap[string];
+        taskOverrides._responderFrom = inherited.from;
+      }
     }
     // What of each data resource it gets at setup; an agent that does not say
     // gives large resources on demand (wiki features/resource-storage § A task chooses its data).
@@ -5797,7 +5830,7 @@ export class KarmaxApi {
         ...(confirmation ? { mayDecide: confirmation.allow } : {}) };
     }
     const closureRecord = await this.askClosureRecord(task.id);
-    const answeringTasks = this.answeringTasks(task);
+    const answeringTasks = await this.answeringTasks(task);
     return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id),
       closures: readAskClosures(closureRecord), ...(readAsksOpenFrom(closureRecord) !== undefined ? { openFrom: readAsksOpenFrom(closureRecord) } : {}),
       answeringTasks, question, review, ...(responderAnswers ? { responderAnswers } : {}),
@@ -6034,10 +6067,11 @@ export class KarmaxApi {
       rule: item?.ownerProjectId ? DECIDER_RULES.credentialProject : DECIDER_RULES.credential });
   }
 
-  /** Who answers a task's questions: people, and the tasks it reports to — never a task reporting to it. */
-  private answeringTasks(task: TaskRecord): string[] {
-    return [task.parentTaskId, task.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : undefined]
-      .filter((id): id is string => !!id && id !== task.id);
+  /** Who answers a task's questions: people, and the tasks it reports to — its parent and the tasks above
+   * it by who created it, any of which may be asked (ASK_CREATOR_CHAIN) — never a task reporting to it. */
+  private async answeringTasks(task: TaskRecord): Promise<string[]> {
+    const chain = await creatorChain(task, (id) => this.deps.store.taskMetadataAsync(id));
+    return [task.parentTaskId, ...chain.map((above) => above.id)].filter((id): id is string => !!id && id !== task.id);
   }
 
   /**
@@ -6052,7 +6086,7 @@ export class KarmaxApi {
     const record = await this.askClosureRecord(task.id);
     const openFrom = readAsksOpenFrom(record);
     return withFormAnswerRef({ messages: view.messages, waitingFor: view.waitingFor, status: view.status ?? 'active' }, message,
-      { closed: readAskClosures(record), answeringTasks: this.answeringTasks(task), ...(openFrom !== undefined ? { openFrom } : {}) });
+      { closed: readAskClosures(record), answeringTasks: await this.answeringTasks(task), ...(openFrom !== undefined ? { openFrom } : {}) });
   }
 
   /** A task's record of the questions its asker withdrew or replaced (kv `todo-asks-closed:<task>`), as stored. */
@@ -9625,7 +9659,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     person: string | undefined, organizationId: string): Promise<{ route: AuthorizerRoute; auto?: string }> {
     const users = [...nominees.users.keys()];
     const ableUsers = users.filter((id) => able.users.includes(id));
-    const ableTasks = nominees.tasks.filter((id) => able.tasks.includes(id));
+    // Of the agents up the creator chain (`@creator`), only the nearest that can grant it is asked.
+    const nearest = nominees.chain?.find((id) => able.tasks.includes(id));
+    const ableTasks = nominees.tasks.filter((id) => able.tasks.includes(id) && (!nominees.chain?.includes(id) || id === nearest));
     const ableAvatars = nominees.avatars.filter((id) => able.avatars.includes(id));
     const asked = [...ableUsers.map((id) => `user:${id}`), ...ableTasks.map((id) => `task:${id}`), ...ableAvatars.map((id) => `avatar:${id}`)];
     if (person && ableUsers.includes(person) && (await autoApprovesNow(this.deps.store, person, organizationId)))

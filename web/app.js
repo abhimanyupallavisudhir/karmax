@@ -23982,6 +23982,13 @@ function paramSourcePlace(source, rec) {
 // tap, on a phone) says it with a link there.
 function paramSourceHtml(f, v, rec, editable) {
   const e = paramEffective(v, f.name);
+  // A Responder copied from the task whose agent created this one, when it named none (wiki features/collaboration-model § Questions).
+  const from = f.name === 'responder' && rec?.params?._responderFrom;
+  if (from && (!e || e.source === 'task' || e.source === 'start') && !(editable && S.paramEditDrafts?.[v.taskId]?.dirtyNames?.includes(f.name))) {
+    const source = v.creator?.task?.id === from ? v.creator.task : null;
+    const tip = `Copied from ${source ? numberedTaskTitle(source) : 'the task'}, whose agent created this one`;
+    return `<button type="button" class="pf-src" data-source="inherited" data-link-label="Open" data-href="${esc(taskUrl(from, source || undefined))}" title="${esc(tip)}">${esc(source?.num != null ? `from #${source.num}` : 'inherited')}</button>`;
+  }
   if (!e || e.source === 'task' || !PARAM_SOURCE_LABEL[e.source]) return '';
   // An edit made here is the task's own at once, before the next read says so.
   if (editable && S.paramEditDrafts?.[v.taskId]?.dirtyNames?.includes(f.name)) return '';
@@ -23995,7 +24002,7 @@ globalThis.document?.addEventListener('click', (event) => {
   const mark = event.target?.closest?.('.pf-src');
   if (!mark) return;
   event.preventDefault();
-  toast(mark.title, false, { label: 'Task defaults', href: mark.dataset.href });
+  toast(mark.title, false, { label: mark.dataset.linkLabel || 'Task defaults', href: mark.dataset.href });
 });
 // The value a field has in the task's run: its recorded value, the view's
 // for the branches it names, else (before the run's values load) its own or
@@ -27434,7 +27441,7 @@ function operationsHtml(m) {
 
 // ── Your attention (wiki features/attention) ─────────────────────────────────
 // Every time a person had to act for work to go on: the headline (touches per
-// shipped task, and how long work waited on people), its weekly trend, every
+// landed task, and how long work waited on people), its weekly trend, every
 // touch of the period as one tick on a strip, the kinds, and the avoidable
 // causes ranked with example tasks. Data: GET /api/organizations/:id/attention,
 // filtered by project and person here.
@@ -27479,8 +27486,8 @@ function attentionHtml(att) {
   const head = `<div class="att-h"><h2 class="att-title">Your attention ${policyTip(attentionTipText(att))}</h2>${filters}</div>`;
   if (!t.touches) return `<section class="card att att-calm" aria-label="Your attention">${head}
     <div class="att-none"><b>No one had to step in</b><span>in the last ${att.days} days${S.attentionProject || S.attentionPerson ? ' (filtered)' : ''}</span></div></section>`;
-  const perTask = t.perTask != null ? (t.perTask >= 10 ? Math.round(t.perTask) : t.perTask.toFixed(1)) : String(t.touches);
-  const unit = t.perTask != null ? 'touches per shipped task' : `touch${t.touches === 1 ? '' : 'es'}, nothing shipped`;
+  const perTask = t.perTask != null ? attPerTask(t.perTask) : String(t.touches);
+  const unit = t.perTask != null ? 'touches per landed task' : `touch${t.touches === 1 ? '' : 'es'}, nothing landed`;
   const avoidablePct = attPct(t.avoidable, t.touches);
   const legend = ATT_VERDICTS.filter((v) => t[v.key]).map((v) =>
     `<span class="att-key" title="${esc(v.tip)}"><i style="background:${v.color}"></i>${esc(v.label)} <b>${t[v.key]}</b></span>`).join('');
@@ -27509,16 +27516,23 @@ function attentionHtml(att) {
   const necessaryLine = necessary.length ? `<div class="att-necessary"><i style="background:${attVerdict('necessary').color}"></i>${
     necessary.map((cause) => `<button type="button" class="info-dot att-label" title="${esc(cause.tip)}">${esc(cause.label)} <b>${cause.touches}</b></button>`).join('')}</div>` : '';
   const judged = att.judgedBy, all = judged.rule + judged.model + judged.none;
-  const foot = `<div class="att-foot"><span>Judged by rules ${attPct(judged.rule, all)}%${judged.model ? ` · by a model ${attPct(judged.model, all)}%` : ''}${judged.none ? ` · not yet ${attPct(judged.none, all)}%` : ''}</span>${
+  // The model judge failing is said, never left to look like a calm "not yet" (#1627).
+  const stalled = judged.none && att.judge?.failedAt && (!att.judge.okAt || att.judge.failedAt > att.judge.okAt) ? att.judge : null;
+  const notYet = !judged.none ? '' : stalled?.noKey
+    ? ` · <span class="att-nokey" title="Add an OpenRouter API key in Settings → Agents to judge them">not judged: no Explain key</span>`
+    : stalled
+      ? ` · <span class="att-stalled" title="${esc(`The model could not judge them: ${stalled.error || 'it failed'} (${new Date(stalled.failedAt).toLocaleString()})`)}">not judged ${attPct(judged.none, all)}% ⚠</span>`
+      : ` · not yet ${attPct(judged.none, all)}%`;
+  const foot = `<div class="att-foot"><span>Judged by rules ${attPct(judged.rule, all)}%${judged.model ? ` · by a model ${attPct(judged.model, all)}%` : ''}${notYet}</span>${
     policyTip('Rules read what tavya recorded: a crash, a question asked twice, a request approved before, a reviewer that did not decide. A small model, on your Explain settings and key, judges the rest; its word never counts as sure.')}</div>`;
   return `<section class="card att" aria-label="Your attention">${head}
     <div class="att-hero">
       <div class="att-lead">
         <div class="att-n"><span class="att-big">${esc(perTask)}</span>${t.perTask != null ? insDelta(t.perTask, p.perTask, att.days, 'down') : ''}</div>
         <div class="att-unit">${esc(unit)}</div>
-        <div class="att-facts"><span title="Every time someone stepped in"><b>${t.touches}</b> touch${t.touches === 1 ? '' : 'es'}</span><span title="From when people were asked to when they answered; median ${esc(insDuration(t.medianWaitMs))}"><b>${esc(insDuration(t.waitedMs))}</b> waited on people</span><span title="Could have been spared"><b>${avoidablePct}%</b> avoidable</span></div>
+        <div class="att-facts"><span title="${esc(t.inChats ? `Every time someone stepped in; ${t.inChats} in Ask and co-ordinator chats, not counted per task` : 'Every time someone stepped in')}"><b>${t.touches}</b> touch${t.touches === 1 ? '' : 'es'}</span><span title="From when people were asked to when they answered; median ${esc(insDuration(t.medianWaitMs))}"><b>${esc(insDuration(t.waitedMs))}</b> waited on people</span><span title="Could have been spared"><b>${avoidablePct}%</b> avoidable</span></div>
       </div>
-      <div class="att-weeks" role="img" aria-label="${esc(`Touches per shipped task, the last ${att.weeks.length} weeks`)}"></div>
+      <div class="att-weeks" role="img" aria-label="${esc(`Touches per landed task, the last ${att.weeks.length} weeks`)}"></div>
     </div>
     <div class="att-strip" role="img" aria-label="${esc(`Each of the ${t.touches} touches of the last ${att.days} days, taller when work waited longer`)}"></div>
     <div class="att-legend">${legend}</div>
@@ -27547,23 +27561,27 @@ function attTip(box, html, x) {
   tip.style.left = `${x + 14 + tip.offsetWidth > width ? Math.max(0, x - 14 - tip.offsetWidth) : x + 14}px`;
 }
 
+function attPerTask(value) { return value >= 10 ? String(Math.round(value)) : value.toFixed(1); }
+
 function drawAttentionWeeks(box, att) {
   if (!box) return;
   const width = Math.max(160, Math.floor(box.clientWidth)), height = 74, padB = 14, top = 6;
   // Weeks before the record began say nothing: show from the first counted one (at least four).
   const first = att.weeks.findIndex((week) => week.covered);
   const weeks = att.weeks.slice(Math.max(0, Math.min(first < 0 ? 0 : first, att.weeks.length - 4)));
-  const values = weeks.map((week) => week.covered && week.completed ? week.touches / week.completed : 0);
+  // Touches on work per landed task, as the headline counts them: Ask and co-ordinator chats land nothing.
+  const work = (week) => week.work || week;
+  const values = weeks.map((week) => week.covered && week.landed ? work(week).touches / week.landed : 0);
   const max = Math.max(1, ...values);
   const band = width / weeks.length, bar = Math.min(18, band - 4);
   const y = (v) => height - padB - (v / max) * (height - padB - top);
   const bars = weeks.map((week, i) => {
     const x = i * band + (band - bar) / 2;
     if (!week.covered) return `<line class="att-uncovered" x1="${x}" x2="${x + bar}" y1="${height - padB - 0.5}" y2="${height - padB - 0.5}"/>`;
-    if (!week.completed) return week.touches ? `<rect class="att-noship" x="${x + 0.5}" y="${top + 0.5}" width="${bar - 1}" height="${height - padB - top - 1}" rx="3"/>` : '';
+    if (!week.landed) return work(week).touches ? `<rect class="att-noship" x="${x + 0.5}" y="${top + 0.5}" width="${bar - 1}" height="${height - padB - top - 1}" rx="3"/>` : '';
     let base = height - padB;
     return ATT_VERDICTS.map((v) => {
-      const h = (week[v.key] / week.completed / max) * (height - padB - top);
+      const h = (work(week)[v.key] / week.landed / max) * (height - padB - top);
       if (h <= 0) return '';
       const gap = base < height - padB ? 2 : 0;
       const rect = `<rect x="${x}" y="${(base - h).toFixed(1)}" width="${bar}" height="${Math.max(0, h - gap).toFixed(1)}" fill="${v.color}"${base - h <= y(values[i]) + 0.5 ? ' rx="2"' : ''}/>`;
@@ -27584,9 +27602,10 @@ function drawAttentionWeeks(box, att) {
     const week = weeks[i];
     if (!week) return attTip(box, '');
     const rows = !week.covered ? ['<div class="ins-tip-note">Before the record starts</div>']
-      : [`<div><span>Per shipped task</span><b>${week.completed ? esc((week.touches / week.completed).toFixed(1)) : '—'}</b></div>`,
-        ...ATT_VERDICTS.filter((v) => week[v.key]).map((v) => `<div><i style="background:${v.color}"></i><span>${esc(v.label)}</span><b>${week[v.key]}</b></div>`),
-        `<div class="ins-tip-total"><i></i><span>Shipped</span><b>${week.completed}</b></div>`,
+      : [`<div><span>Per landed task</span><b>${week.landed ? esc(attPerTask(week.perTask ?? work(week).touches / week.landed)) : '—'}</b></div>`,
+        ...ATT_VERDICTS.filter((v) => work(week)[v.key]).map((v) => `<div><i style="background:${v.color}"></i><span>${esc(v.label)}</span><b>${work(week)[v.key]}</b></div>`),
+        ...(week.inChats ? [`<div class="ins-tip-extra"><i></i><span>In chats</span><b>${week.inChats}</b></div>`] : []),
+        `<div class="ins-tip-total"><i></i><span>Landed</span><b>${week.landed}</b></div>`,
         `<div class="ins-tip-extra"><i></i><span>Waited</span><b>${esc(insDuration(week.waitedMs))}</b></div>`];
     attTip(box, `<div class="ins-tip-h">${esc(`${fmt(week.from)} – ${fmt(week.to - 1)}`)}</div>${rows.join('')}`, i * band + band / 2);
   };

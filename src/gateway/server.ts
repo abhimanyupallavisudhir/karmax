@@ -236,7 +236,7 @@ import { paths } from '../config/paths.js';
 import { ensureProjectWikiRepositoryAsync } from '../wiki/repository.js';
 import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/project-wiki-remote.js';
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type World, type WorldHandle } from '../world/types.js';
-import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
+import { enumerateCredentials, normalizePolicy, providerKey, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
 import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
 import { avatarDecision, recordAvatarDecision } from '../platform/avatar-decisions.js';
@@ -2081,30 +2081,29 @@ export class Gateway {
 
   /** People's attention (wiki features/attention): the organization's Explain
    * model, with the organization's own key, judges touches no rule could.
+   * Both are the organization's, never one project's or task's: those
+   * switches are about agent sessions, and reading them from whichever touch
+   * led a batch turned the key off for every batch a tavya touch led (#1627).
    * Without a key nothing is sent, and the touches stay "not judged". */
-  async judgeAttention(organizationId: string, touch: { projectId: string; taskId: string }, prompt: string, input: string): Promise<string | undefined> {
-    const settings = { ...(await this.explanationSettings(touch.projectId, organizationId)).effective, prompt };
+  async judgeAttention(organizationId: string, prompt: string, input: string): Promise<string | undefined> {
+    const settings = { ...(await this.explanationSettings(undefined, organizationId)).effective, prompt };
     const provider = explanationProvider(settings.endpoint);
-    const apiKey = await this.explanationApiKey(provider, organizationId, touch.projectId, touch.taskId);
+    const apiKey = await this.explanationApiKey(provider, { organizationId });
     if (!apiKey) return undefined;
     return requestModelText({ settings, apiKey, input, ...(this.deps.hosted ? { fetchImpl: publicModelFetch } : {}) });
   }
 
-  private async explanationApiKey(provider: string, organizationId: string, projectId: string, taskId: string): Promise<string | undefined> {
-    const aliases = credentialAliases(provider);
+  private async explanationApiKey(provider: string, scope: { organizationId: string; projectId?: string; taskId?: string }): Promise<string | undefined> {
     const credentials = enumerateCredentials(await gatherCredentialSources({
       configHomes: this.deps.configHomes,
       broker: this.deps.broker,
-      organizationId,
+      organizationId: scope.organizationId,
     }));
-    const ordered = resolveCredentials(credentials, (await readPolicyLayers(
-      async (key) => (await this.deps.store.kvGet(key)), { organizationId, projectId, taskId },
-    ))).filter((credential) => credential.kind === 'key');
-    const credential = ordered.find((candidate) => aliases.includes(candidate.provider));
+    const credential = providerKey(credentials, await readPolicyLayers(async (key) => (await this.deps.store.kvGet(key)), scope), credentialAliases(provider));
     if (!credential) return undefined;
     if (credential.apiKeyHandle) {
       if (!this.deps.broker) return undefined;
-      return await this.deps.broker.resolve(credential.apiKeyHandle, { taskId, caps: ['use-credential:*'] });
+      return await this.deps.broker.resolve(credential.apiKeyHandle, { ...(scope.taskId ? { taskId: scope.taskId } : {}), caps: ['use-credential:*'] });
     }
     return process.env[apiKeyEnv(credential.provider)];
   }
@@ -10098,7 +10097,7 @@ export class Gateway {
           && !(await this.authz.check(token, 'project:settings:write',
             { projectId: project.id, organizationId: project.organizationId, taskId })).ok)
           return this.json(res, 403, { error: 'Only someone who can change this project\'s explanation settings can use another endpoint' });
-        const apiKey = (await this.explanationApiKey(provider, project.organizationId ?? 'org_personal', project.id, taskId));
+        const apiKey = (await this.explanationApiKey(provider, { organizationId: project.organizationId ?? 'org_personal', projectId: project.id, taskId }));
         if (!apiKey) return this.json(res, 400, {
           error: `API key for ${provider} not found`,
           code: 'explanation_api_key_missing',

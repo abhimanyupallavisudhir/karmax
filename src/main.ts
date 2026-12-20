@@ -707,9 +707,13 @@ async function main() {
   const attention = new AttentionLedger(store);
   const attentionStop = new AbortController();
   const attentionTimer = new AsyncInterval(async () => {
-    const projected = await attention.project({ signal: attentionStop.signal });
-    if (projected.touches && !projected.caughtUp) console.log(`  • Attention: recorded ${projected.touches} touch(es), catching up (event ${projected.seq})`);
-    if (projected.caughtUp) await attention.judge((organizationId, touch, prompt, input) => gateway.judgeAttention(organizationId, touch, prompt, input));
+    try {
+      const projected = await attention.project({ signal: attentionStop.signal });
+      if (projected.touches && !projected.caughtUp) console.log(`  • Attention: recorded ${projected.touches} touch(es), catching up (event ${projected.seq})`);
+    } finally {
+      // Touches already recorded are judged whether or not the record is caught up (#1627).
+      if (!attentionStop.signal.aborted) await attention.judge((organizationId, prompt, input) => gateway.judgeAttention(organizationId, prompt, input));
+    }
   }, 30_000, (error) => console.warn('  • Attention record failed (the next pass retries):', error instanceof Error ? error.message : String(error)));
   attentionTimer.unref();
   const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);

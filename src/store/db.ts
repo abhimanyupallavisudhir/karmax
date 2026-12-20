@@ -1,3 +1,4 @@
+import { creatorChain, type CreatorLink } from '../domain/creator-chain.js';
 import { notPullRequestSql, pullRequestOf, type PullRequestOf } from '../domain/pull-requests.js';
 
 /** A task as a list row or a notification names it. */
@@ -1902,6 +1903,10 @@ export class Store {
     await this.migrateJsonChecks();
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
+    // How often the model failed to judge a touch (wiki features/attention § Avoidable or necessary).
+    const touchCols = await this.db.prepare('PRAGMA table_info(attention_touches)').all() as { name: string }[];
+    if (!touchCols.some((column) => column.name === 'judgeTries'))
+      await this.db.exec('ALTER TABLE attention_touches ADD COLUMN judgeTries INTEGER NOT NULL DEFAULT 0');
     // Files shared with people and by link (wiki planned/files-drive D11; down: revertFileShares).
     await migrateFileShares(this.db, this);
     // What took a deletion out of Trash, and Empty trash (wiki planned/files-drive D4; down: FILE_TRASH_DOWN).
@@ -7861,8 +7866,9 @@ export class Store {
     const record = parse(closures);
     let creator: { kind?: string; taskId?: string } = {};
     try { creator = head.createdBy ? JSON.parse(head.createdBy) : {}; } catch { /* none */ }
-    const answeringTasks = [head.parentTaskId ?? undefined, creator.kind === 'task-agent' ? creator.taskId : undefined]
-      .filter((id): id is string => !!id && id !== taskId);
+    // Its parent and the tasks above it by who created it (any of them may be asked: ASK_CREATOR_CHAIN).
+    const answeringTasks = [head.parentTaskId ?? undefined, ...(await creatorChain({ id: taskId, createdBy: creator as CreatorLink['createdBy'] },
+      (id) => this.taskMetadataAsync(id))).map((above) => above.id)].filter((id): id is string => !!id && id !== taskId);
     const openFrom = readAsksOpenFrom(record);
     const asks = withDismissals(conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
       { closed: readAskClosures(record), answeringTasks, ...(openFrom !== undefined ? { openFrom } : {}) }),

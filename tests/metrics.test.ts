@@ -105,7 +105,7 @@ describe('metrics vocabulary', () => {
       restarts: { enabled: false, factor: 3, min: 5 }, masterRed: { enabled: true, hours: 2 } });
     expect(thresholdProblems({ restarts: { factor: 3 } })).toEqual([]);
     expect(thresholdProblems({ restarts: { hours: 3 }, nope: {}, masterRed: { hours: 'x' } })).toEqual([
-      'restarts has no "hours"', 'unknown rule "nope" (restarts, setupFailures, projectSetup, masterRed, costPerLanded, attentionPerTask, setupTime, successRate)',
+      'restarts has no "hours"', 'unknown rule "nope" (restarts, setupFailures, projectSetup, masterRed, costPerLanded, attentionPerTask, attentionUnjudged, setupTime, successRate)',
       'masterRed.hours must be a positive number']);
   });
 

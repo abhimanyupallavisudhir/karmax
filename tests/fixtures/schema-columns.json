@@ -165,7 +165,8 @@
     "confidence": {"notnull":true,"default":false,"type":"REAL"},
     "judgedBy": {"notnull":true,"default":false,"type":"TEXT"},
     "detail": {"notnull":false,"default":false,"type":"TEXT"},
-    "acts": {"notnull":true,"default":true,"type":"INTEGER"}
+    "acts": {"notnull":true,"default":true,"type":"INTEGER"},
+    "judgeTries": {"notnull":true,"default":true,"type":"INTEGER"}
    },
    "unique": ["(id)"],
    "checks": []
@@ -2789,7 +2790,8 @@
     "confidence": {"notnull":true,"default":false,"type":"REAL"},
     "judgedBy": {"notnull":true,"default":false,"type":"TEXT"},
     "detail": {"notnull":false,"default":false,"type":"TEXT"},
-    "acts": {"notnull":true,"default":true,"type":"BIGINT"}
+    "acts": {"notnull":true,"default":true,"type":"BIGINT"},
+    "judgeTries": {"notnull":true,"default":true,"type":"BIGINT"}
    },
    "unique": ["(id)"],
    "checks": [],

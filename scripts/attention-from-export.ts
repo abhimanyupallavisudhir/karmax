@@ -3,7 +3,7 @@
  * § First numbers): load an export made with `design/attention/export.sql`
  * (read-only, on the production database) into a fresh store, run the
  * projector exactly as production does (30 days backfilled, a week before to
- * learn each task's waits), and print the report: touches per shipped task,
+ * learn each task's waits), and print the report: touches per landed task,
  * waits, kinds, and the avoidable causes ranked with example tasks. Writes the
  * report for design/attention/shoot.cjs.
  *
@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store/db.js';
 import { AttentionLedger, attentionReport } from '../src/platform/attention.js';
+import { MetricsLedger } from '../src/platform/metrics.js';
 
 const [input, output = '/tmp/attention-report.json', daysArg = '30'] = process.argv.slice(2);
 if (!input) throw new Error('usage: attention-from-export.ts export.json [out.json] [days]');
@@ -51,16 +52,20 @@ const now = Number(data.exportedAt);
 const ledger = new AttentionLedger(store, { now: () => now });
 let pass;
 do pass = await ledger.project({ budgetMs: 60_000 }); while (!pass.caughtUp);
+// The denominator: landed tasks, from the metrics record (wiki features/metrics § Outcomes), as production reads them.
+const metrics = new MetricsLedger(store, { now: () => now });
+let metricsPass;
+do metricsPass = await metrics.project({ budgetMs: 60_000 }); while (!metricsPass.caughtUp);
 const days = Number(daysArg);
 const report = await attentionReport(store, organizationId, { days, now, coverageFrom: (await ledger.coverage())?.from });
 fs.writeFileSync(output, JSON.stringify(report, null, 1));
 const t = report.totals;
 const h = (ms: number) => `${(ms / 3_600_000).toFixed(1)} h`;
 console.log(`${organizationId}, last ${days} days to ${new Date(now).toISOString()}: ${(data.events ?? []).length} events read`);
-console.log(`touches ${t.touches} · shipped ${t.completed} · per shipped task ${t.perTask} · waited ${h(t.waitedMs)} (median ${h(t.medianWaitMs ?? 0)})`);
+console.log(`touches ${t.touches} · landed ${t.landed} · per landed task ${t.perTask} · waited ${h(t.waitedMs)} (median ${h(t.medianWaitMs ?? 0)})`);
 console.log(`avoidable ${t.avoidable} · necessary ${t.necessary} · not judged ${t.unsure} · judged by rule ${report.judgedBy.rule}, model ${report.judgedBy.model}, none ${report.judgedBy.none}`);
 console.log('kinds:', report.kinds.map((k) => `${k.label} ${k.touches} (${k.avoidable} avoidable, waited ${h(k.waitedMs)})`).join('; '));
-console.log('weeks:', report.weeks.filter((w) => w.covered).map((w) => `${new Date(w.from).toISOString().slice(5, 10)} ${w.touches}/${w.completed}`).join(' · '));
+console.log('weeks:', report.weeks.filter((w) => w.covered).map((w) => `${new Date(w.from).toISOString().slice(5, 10)} ${w.touches}/${w.landed}`).join(' · '));
 console.log('causes:');
 for (const cause of report.causes)
   console.log(`  ${cause.verdict.padEnd(9)} ${String(cause.touches).padStart(4)}  ${cause.label} (confidence ${cause.confidence}, waited ${h(cause.waitedMs)}) e.g. ${cause.examples.map((e) => `#${e.num ?? '?'} ${e.title ?? ''}`).join(' | ')}`);

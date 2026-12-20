@@ -6,6 +6,7 @@ import {
   defaultEnabled,
   isEnabled,
   normalizePolicy,
+  providerKey,
 } from '../src/platform/credentials.js';
 import { agentAccountHandles, credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../src/platform/credential-sources.js';
 
@@ -148,6 +149,22 @@ describe('enable / disable across scopes (task → project → global)', () => {
     expect(legacy).toEqual({ order: [key], off: [key] });
     expect(keys(resolveCredentials(all, { global: { on: [key] }, project: legacy }))).not.toContain(key);
     expect(keys(resolveCredentials(all, { project: legacy, task: { on: [key] } }))).toContain(key);
+  });
+  it('the organization’s own services find its key whatever a project switched off (#1627)', async () => {
+    // tavya.io, 2026-12-20: the organization turned its OpenRouter key on; one
+    // project still held the retired explainer-only entry, which reads as off.
+    const key = 'key:handle:openrouter:mats';
+    const credentials = enumerateCredentials({ ...sources, logins: [], envKeys: {}, handles: ['openrouter:mats'] });
+    const stored = new Map<string, string>([
+      [credPolicyKey.organization('org_personal'), JSON.stringify({ order: [key], on: [key] })],
+      [credPolicyKey.project('proj_tavya'), JSON.stringify({ on: [], off: [], explainerOnly: [key] })],
+    ]);
+    const layers = (scope: { projectId?: string }) => readPolicyLayers((k) => stored.get(k), { organizationId: 'org_personal', ...scope });
+    // In that project's scope the key is off: the judge, asking there, found none and rested the organization.
+    expect(providerKey(credentials, await layers({ projectId: 'proj_tavya' }), ['openrouter'])).toBeUndefined();
+    // In the organization's scope, where the judge now asks, it is there.
+    expect(providerKey(credentials, await layers({}), ['openrouter'])?.key).toBe(key);
+    expect(providerKey(credentials, await layers({}), ['anthropic'])).toBeUndefined();
   });
   it('normalizePolicy keeps a key that is also on, on, and drops anything that is not a list of ids', () => {
     expect(normalizePolicy({ on: ['a'], off: ['b'], explainerOnly: ['a', 'c'], junk: 1 })).toEqual({ on: ['a'], off: ['b', 'c'] });

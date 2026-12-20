@@ -390,6 +390,14 @@ const LIVE_CREATOR_REVIEW = 'software-dev-live-creator-review-v1';
  * to answer before any person's: a Responder's own question included, which
  * went to the person behind it (#1391). */
 const ASK_CREATOR_AGENT = 'software-dev-ask-creator-agent-v1';
+/** That agent is the nearest one still working up the chain of tasks that
+ * created the task, not only the one that created it: once that task ended,
+ * its question went straight to a person although an agent above it worked
+ * (#1610, 8 h). One whose asked agent stops before answering goes to the next
+ * one above that works, then to people. */
+const ASK_CREATOR_CHAIN = 'software-dev-ask-creator-chain-v1';
+/** At most this many moves up the creator chain for one question (as CREATOR_CHAIN_MAX in src/domain/creator-chain.ts). */
+const CREATOR_ASK_MOVES = 16;
 /** An agent waiting for the answer to its question wakes on any message to it,
  * whoever's pause holds the stage meanwhile: a Responder's or Reviewer's own
  * pause no longer hides it (#1391: two answers sat unread for 46 h). */
@@ -5628,29 +5636,42 @@ async function softwareDevImpl(
    * passes to people with escalate. The wait names that task (`reviewerTask`),
    * which is what lets it escalate. Undefined when a person created the task,
    * its creator no longer works, or it could not be asked: people are asked
-   * (ASK_CREATOR_AGENT).
+   * (ASK_CREATOR_AGENT). Since ASK_CREATOR_CHAIN, "its creator" is the nearest
+   * agent still working up the chain of tasks that created it: people are
+   * asked only when none works.
    */
   async function askCreatorAgent(asker: string, detail: string, items?: string[])
     : Promise<{ kind: 'parent'; reviewerTask: string; detail: string; items?: string[] } | undefined> {
     if (managedByParent || !multiAgent || !patched(ASK_CREATOR_AGENT)) return undefined;
-    const creator = await coreChild.creatorAgent(taskId);
+    const chain = patched(ASK_CREATOR_CHAIN);
+    const creator = chain ? await coreChild.creatorAgent(taskId, { chain: true }) : await coreChild.creatorAgent(taskId);
     if (!creator?.live) return undefined;
+    if (!(await sendCreatorAsk(creator, asker, detail))) return undefined;
+    watchCreatorAsk(creator.taskId, asker, detail, chain);
+    return { kind: 'parent', reviewerTask: creator.taskId, detail, ...(items ? { items } : {}) };
+  }
+
+  /** Put agent `asker`'s question to `creator`'s agent (askCreatorAgent): false when it could not be told. */
+  async function sendCreatorAsk(creator: { taskId: string; role: string; task: string; via?: string[] }, asker: string,
+    detail: string, movedFrom?: string): Promise<boolean> {
     const asking = asker === MAIN_AGENT ? creator.task : `${creator.task}'s ${agentLabel(asker)}`;
+    // Asked of an agent above the one that created it: the ended tasks between, as it reads them.
+    const lineage = creator.via?.length ? `made by ${creator.via.join(', made by ')}, which you made` : 'which you created';
     const ask: Message = {
       id: `u-ask-${taskId}-${workflowInfo().runId}-${++liveReviewAsks}`,
       role: 'user', author: `task:${taskId}`, authorLabel: creator.task,
       to: [agentSelector(creator.role)], ts: Date.now(),
-      text: `${asking} ("${input.title}", which you created) asks you:\n\n${detail}\n\n`
+      text: `${asking} ("${input.title}", ${lineage}) asks you:\n\n${detail}\n\n`
+        + (creator.via?.length ? `You are asked as the nearest agent above it still working${movedFrom ? ` (${movedFrom} stopped before it answered)` : ''}. ` : '')
         + `It waits for your answer: reply with message_agent (task_id: "${taskId}"${asker === MAIN_AGENT ? '' : `, role: "${asker}"`}). `
         + `If only a person can answer, escalate it to them (escalate with task_id: "${taskId}").`,
     };
     try {
       await getExternalWorkflowHandle(creator.taskId).signal(followUpSignal, ask, creator.role);
+      return true;
     } catch {
-      return undefined;
+      return false;
     }
-    watchCreatorAsk(creator.taskId, asker, detail);
-    return { kind: 'parent', reviewerTask: creator.taskId, detail, ...(items ? { items } : {}) };
   }
 
   /**
@@ -5658,21 +5679,49 @@ async function softwareDevImpl(
    * answer, check every LIVE_REVIEW_CHECK_MS that its task still works, as a
    * live Review does: once it does not (finished, cancelled, failed), nothing
    * would ever answer, so the question goes to the person behind it ("the
-   * creator"), and the wait is theirs from then on.
+   * creator"), and the wait is theirs from then on. With `chain`
+   * (ASK_CREATOR_CHAIN) it first goes to the next agent above that still
+   * works, and is watched there: only upward, so at most once per task in the
+   * chain (CREATOR_ASK_MOVES bounds it besides).
    */
-  function watchCreatorAsk(creatorTask: string, asker: string, detail: string): void {
+  function watchCreatorAsk(firstAsked: string, asker: string, detail: string, chain = false): void {
+    let creatorTask = firstAsked;
     const own = (view: TaskView['waitingFor'] | undefined) => view?.kind === 'parent' && view.reviewerTask === creatorTask
       && (view.participant ?? MAIN_AGENT) === asker;
     const asked = () => !cancelled && (asker === MAIN_AGENT ? own(waitingFor)
       : participantWaits[asker]?.ask?.kind === 'parent' && (participantWaits[asker]!.ask as { reviewerTask?: string }).reviewerTask === creatorTask);
     const checkMs = input.liveReviewCheckMs ?? LIVE_REVIEW_CHECK_MS;
     const withoutReviewer = ({ reviewerTask: _gone, ...rest }: NonNullable<TaskView['waitingFor']>) => rest;
+    let moves = 0;
     void (async () => {
       // The wait on it is set up just after it is asked (parked, or the asker's own entry).
       if (!(await condition(asked, checkMs))) return;
       while (asked()) {
         if (await condition(() => !asked(), checkMs)) return;
-        if ((await coreChild.creatorAgent(taskId))?.live !== false || !asked()) continue;
+        const now = chain ? await coreChild.creatorAgent(taskId, { chain: true, asked: creatorTask }) : await coreChild.creatorAgent(taskId);
+        if (!asked()) return;
+        if (now?.live !== false && (!chain || !now || now.taskId === creatorTask)) continue;
+        if (chain && now?.live && moves < CREATOR_ASK_MOVES) {
+          // The agent asked stopped before it answered: the next one above that works is asked instead.
+          if (await sendCreatorAsk(now, asker, detail, 'the agent asked before you')) {
+            moves++;
+            const previous = creatorTask;
+            creatorTask = now.taskId;
+            if (asker !== MAIN_AGENT) {
+              const entry = participantWaits[asker]!;
+              entry.ask = { ...entry.ask!, reviewerTask: now.taskId } as typeof entry.ask;
+              const view = participantWaitViews[asker];
+              if (view) participantWaitViews[asker] = { ...view, reviewerTask: now.taskId };
+              participantWaitsVersion++;
+            }
+            if (waitingFor?.kind === 'parent' && waitingFor.reviewerTask === previous && (waitingFor.participant ?? MAIN_AGENT) === asker)
+              waitingFor = { ...waitingFor, reviewerTask: now.taskId };
+            msgs.push({ id: `ask-moved-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+              text: `The agent asked stopped working before it answered, so the question goes to ${now.creator}, the nearest agent above still working.` });
+            await publish();
+            continue;
+          }
+        }
         const human = { kind: 'human' as const, audience: ['@creator'], detail };
         if (asker !== MAIN_AGENT) {
           const question = msgs.findLast((m) => m.role === 'agent' && messageAuthor(m) === asker && m.asks);
@@ -5685,7 +5734,8 @@ async function softwareDevImpl(
         }
         if (own(waitingFor)) waitingFor = { ...withoutReviewer(waitingFor!), ...human };
         msgs.push({ id: `ask-moved-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-          text: 'The task that created this one stopped working before it answered, so the question goes to people.' });
+          text: chain ? 'The agent asked stopped working before it answered, and no agent above it still works, so the question goes to people.'
+            : 'The task that created this one stopped working before it answered, so the question goes to people.' });
         await publish();
         return;
       }
