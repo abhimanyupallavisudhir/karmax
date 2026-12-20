@@ -17,11 +17,11 @@ function page(server) {
       taskApprovalsFor: 't', taskApprovalsCount: 1 },
     taskRecord: () => ({ projectId: 'p' }), projectById: () => ({ organizationId: 'o' }), pendingCancellationView: v => v,
     renderTaskPage: () => {}, scheduleTaskPageRender: () => {}, showDraftPage: () => {},
-    CONVERSATION_WINDOW: 100,
+    CONVERSATION_WINDOW: 100, setTimeout, clearTimeout,
     // The task's view is read as a window of its conversation (taskViewUrl).
     api: (url) => { reads.push(url.replace(/\?.*/, '')); return Promise.resolve(server(url.replace(/\?messages=\d+(?:&known=[^&]*)?$/, ''))); },
   });
-  vm.runInContext(['refreshTask', 'fetchTaskView', 'taskViewUrl', 'adoptConversation', 'isSeries', 'showsTaskApprovals', 'ensureTaskApprovals'].map(fn).join('\n'), ctx);
+  vm.runInContext(['refreshTask', 'fetchTaskView', 'taskViewUrl', 'adoptConversation', 'isSeries', 'showsTaskApprovals', 'holdUntil', 'rereadAtHoldEnd', 'ensureTaskApprovals'].map(fn).join('\n'), ctx);
   return { ctx, reads };
 }
 const settle = async (ctx) => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
@@ -81,7 +81,7 @@ test('a GitHub access request offers its decision only to the admins it was rout
   const ctx = vm.createContext({ withStatusPending: v => v, statusClock: 0, S: { user: 'owner' }, esc: (value) => String(value),
     principalLabel: (principal) => ({ owner: 'Ann Owner' })[principal.userId] ?? principal.userId, authorizerLabel: (principal) => principal });
   vm.runInContext(src.slice(src.indexOf('const APPROVAL_PRINCIPAL ='), src.indexOf('function approvalOrg(', src.indexOf('const APPROVAL_PRINCIPAL ='))), ctx); // the approver's budget pill beside "Decided by"
-  vm.runInContext(['repositoryAccessRequestRows', 'ignoredChip', 'ignoreRequestButton', 'mayApproveRequest', 'authorizerRouteHtml', 'deciderLineHtml', 'policyTip'].map(fn).join('\n'), ctx);
+  vm.runInContext(['repositoryAccessRequestRows', 'ignoredChip', 'ignoreRequestButton', 'holdUntil', 'requestHeld', 'mayApproveRequest', 'authorizerRouteHtml', 'deciderLineHtml', 'policyTip'].map(fn).join('\n'), ctx);
   // The server says who may decide (the permission engine's mayApprove); the page shows what it says.
   const request = { id: 'r1', status: 'pending', login: 'dharmaarthamaxxer-damx', slug: 'srajma/dam-videos',
     recipients: ['owner'], approvers: [{ userId: 'owner', login: 'srajma' }], mayApprove: true, mayDeny: true };

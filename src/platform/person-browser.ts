@@ -40,6 +40,7 @@ import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/de
 import { LooseningRefused } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
 import { legacySettings } from './autonomy/migration.js';
+import { deviceAsideText } from '../domain/person-devices.js';
 import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
   type BrowserEvent } from '../domain/browser-connections.js';
 import { appendBrowserEvents, browserEvents } from './browser-connections.js';
@@ -664,7 +665,8 @@ export class PersonBrowser {
         const minVersion = (await this.deps.devices.waitingFor(task.id)).find((row) => row.user === owner && row.kind === 'browser')?.minVersion;
         const answer = await this.deps.devices.ask({ user: owner, kind: 'browser', feature: 'person_browser', ...(why ? { why } : {}),
           ...(minVersion ? { minVersion } : {}) }, task.id, { explicit: true });
-        return answer.status === 'online' ? { status: 'done', online: true, note: answer.text } : { status: 'done', asked: true, online: false, note: answer.text };
+        return answer.status === 'online' ? { status: 'done', online: true, note: answer.text }
+          : { status: 'done', asked: answer.status === 'asked', online: false, note: answer.text };
       }
       await this.resumed(context);
       const args = await this.commandArgs(action, input.args);
@@ -830,10 +832,11 @@ export class PersonBrowser {
   /** Why a person's browser cannot be reached now, from what tavya knows; the task is woken when one of theirs connects. */
   async offlineText(owner: string, ownerName: string, taskId: string, need: { minVersion?: string; feature?: string } = {}): Promise<string> {
     // Written before it is said; a browser that connected meanwhile is said instead.
-    const { online } = await this.deps.devices.wait({ user: owner, kind: 'browser', ...need }, taskId);
+    const { online, aside } = await this.deps.devices.wait({ user: owner, kind: 'browser', ...need }, taskId);
     if (online) return `${possessive(ownerName)} browser${online.label ? ` (${online.label})` : ''} just connected to tavya: repeat your call.`;
     const drop = lastDrop(await browserEvents(this.deps.store, owner));
-    return browserOfflineText({ ownerName, ...(drop ? { drop } : {}), now: Date.now() });
+    return browserOfflineText({ ownerName, ...(drop ? { drop } : {}), now: Date.now(),
+      ...(aside ? { aside: deviceAsideText({ kind: 'browser', ownerName, title: aside.title, at: aside.at }) } : {}) });
   }
 
   // ── connections (wiki features/browser-extension § Connection) ─────────────

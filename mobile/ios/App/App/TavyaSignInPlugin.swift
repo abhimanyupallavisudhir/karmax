@@ -69,14 +69,16 @@ public class TavyaSignInPlugin: CAPPlugin, CAPBridgedPlugin, ASWebAuthentication
 
     /// The device token for Siri and Shortcuts (wiki planned/native-apps-round-2
     /// § contracts 3): kept in the Keychain (DeviceToken), used only by
-    /// TavyaServer, never handed back to the page.
+    /// TavyaServer, never handed back to the page. Each account keeps its own
+    /// (wiki features/apps-multi-account): these act on the page's account.
     @objc func saveDeviceToken(_ call: CAPPluginCall) {
         guard let token = call.getString("token"), token.hasPrefix("tvr_") else {
             return call.reject("token must be a device token", "invalid")
         }
         do {
-            try DeviceToken.withLock { try DeviceToken.save(token) }
-            TavyaServer.shared.forget()
+            let slot = AccountsStore.front
+            try DeviceToken.withLock(slot: slot) { try DeviceToken.save(token, slot: slot) }
+            TavyaServer.forSlot(slot).forget()
             call.resolve()
         } catch {
             call.reject(error.localizedDescription, "unavailable")
@@ -84,8 +86,9 @@ public class TavyaSignInPlugin: CAPPlugin, CAPBridgedPlugin, ASWebAuthentication
     }
 
     @objc func clearDeviceToken(_ call: CAPPluginCall) {
-        DeviceToken.withLock { DeviceToken.clear() }
-        TavyaServer.shared.forget()
+        let slot = AccountsStore.front
+        DeviceToken.withLock(slot: slot) { DeviceToken.clear(slot: slot) }
+        TavyaServer.forSlot(slot).forget()
         PhoneContext.organizationId = nil
         call.resolve()
     }

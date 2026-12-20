@@ -11,8 +11,11 @@ import { PersonDevices, deletePersonDeviceData } from '../src/platform/person-de
 import { deleteBrowserConnectionData } from '../src/platform/browser-connections.js';
 import { openRelayRequest, relayRequest } from '../src/platform/relays.js';
 import { matchAccounts } from '../src/cli/config.js';
+import { relayDevice } from '../src/gateway/relay-hub.js';
+import { storeBackends } from './helpers/store-backends.js';
 import {
-  DEVICE_KINDS, DEVICE_STEP_AFTER_MS, DEVICE_WAIT_KEPT_MS, accountSelector, deviceMeanwhileText, deviceStepText, relayCommand, versionAtLeast,
+  DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_STEP_AFTER_MS, DEVICE_WAIT_KEPT_MS, accountSelector, cliVersionOfRelay, deviceMeanwhileText, deviceStepShowAt, deviceStepText,
+  endedBlocked, parseRelayVersion, relayCommand, versionAtLeast,
   type DeviceCause, type DeviceKind, type DeviceSeen,
 } from '../src/domain/person-devices.js';
 
@@ -315,9 +318,9 @@ describe('a wake that fails is never lost (CEO, 2026-12-20)', () => {
   });
 });
 
-describe('one step per person and device kind, shared by every task waiting on it', () => {
+describe.each(storeBackends)('one step per person and device kind, shared by every task waiting on it ($name)', ({ open }) => {
   it('never set up: shown at once, one row and one ring for two tasks; it ticks itself and wakes both', async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     const devices = f.devices();
     const rings: boolean[] = [];
     const sync = f.store.syncDeviceInbox.bind(f.store);
@@ -345,7 +348,7 @@ describe('one step per person and device kind, shared by every task waiting on i
   });
 
   it('another account’s device never ticks it; already online answers “repeat your call”, with no step', async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     const devices = f.devices();
     const task = await f.task();
     await devices.ask({ user: 'nisada', kind: 'browser' }, task.id, { explicit: true });
@@ -358,12 +361,13 @@ describe('one step per person and device kind, shared by every task waiting on i
   });
 
   it('a drop that heals inside the threshold shows nothing and pings no one; still away past it, one ring', async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     let now = 1_000_000;
     const devices = f.devices(() => now);
     await devices.offline(chrome('ada'), now - 60_000);
     const task = await f.task();
-    const asked = await devices.ask({ user: 'ada', kind: 'browser' }, task.id, { explicit: true });
+    // Not asked by the agent (tavya's own ask): the threshold holds.
+    const asked = await devices.ask({ user: 'ada', kind: 'browser' }, task.id);
     expect(asked).toMatchObject({ status: 'asked', ask: { cause: 'dropped', title: 'Open Chrome', showAt: now - 60_000 + DEVICE_STEP_AFTER_MS } });
     expect(asked.text).toMatch(/only if it is still offline at/);
     const rows = async () => (await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device');
@@ -379,7 +383,7 @@ describe('one step per person and device kind, shared by every task waiting on i
     // Another person's drop comes back inside it: never shown, the task just woken.
     const quick = await f.task();
     await devices.offline(chrome('nisada'), now - 30_000);
-    await devices.ask({ user: 'nisada', kind: 'browser' }, quick.id, { explicit: true });
+    await devices.ask({ user: 'nisada', kind: 'browser' }, quick.id);
     now += 60_000;
     await devices.online(f.connect(chrome('nisada')));
     now += 10 * 60_000;
@@ -389,7 +393,7 @@ describe('one step per person and device kind, shared by every task waiting on i
   });
 
   it('too old: “Update”; a hello of the old version does not tick it, the new one does', async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     const devices = f.devices();
     f.connect(chrome('ada', '1.2.0'));
     const task = await f.task();
@@ -401,23 +405,49 @@ describe('one step per person and device kind, shared by every task waiting on i
     expect(await devices.openAsk('ada', 'browser')).toBeUndefined();
   });
 
-  it('“Not now” wakes every waiting task to carry on without it, and a later ask opens it again', async () => {
-    const f = await fixture();
-    const devices = f.devices();
-    const [one, two] = [await f.task(), await f.task()];
+  it('“Not now” wakes every waiting task to carry on without it, and sticks for a day: no new step, no ring, the agents told', async () => {
+    const f = await fixture(open);
+    let now = 5_000_000;
+    const devices = f.devices(() => now);
+    const rings: boolean[] = [];
+    const sync = f.store.syncDeviceInbox.bind(f.store);
+    f.store.syncDeviceInbox = async (...args) => { const fresh = await sync(...args); if (args[2]) rings.push(fresh); return fresh; };
+    const [one, two, three] = [await f.task(), await f.task(), await f.task()];
     for (const task of [one, two]) await devices.ask({ user: 'ada', kind: 'computer' }, task.id, { explicit: true });
+    expect(rings).toEqual([true, false]);
     expect(await devices.putAside('ada', 'computer')).toBe(2);
-    expect(f.woke.map((w) => w.text)).toEqual([expect.stringMatching(/^Ada put aside “Turn on browsing through your computer” for now\. Carry on without their computer, or ask again later \(use_person_computer \{ask: "person"\}\)/),
+    expect(f.woke.map((w) => w.text)).toEqual([expect.stringMatching(/^Ada said not now to “Turn on browsing through your computer”\. Carry on without their computer; tavya will not ask them again about it for a day, so do not ask/),
       expect.any(String)]);
     expect(await devices.waitingFor(one.id)).toEqual([]);
-    // Coming back now wakes nobody again; asking again opens it again (never a silent no-op).
-    expect(await devices.online(f.connect({ user: 'ada', kind: 'computer', version: '1.5.0' }))).toBe(0);
-    f.online['ada:computer'] = [];
+    // Any task asking again within the day: nothing opened, nobody rung, and the agent is told why.
+    now += 3_600_000;
+    const again = await devices.ask({ user: 'ada', kind: 'computer' }, three.id, { explicit: true });
+    expect(again).toMatchObject({ status: 'aside', text: expect.stringMatching(/^Ada said not now to “Turn on browsing through your computer” at .* UTC; tavya does not ask them again before .* do not ask them/) });
+    expect(await devices.openAsk('ada', 'computer')).toBeUndefined();
+    expect(rings).toEqual([true, false]);
+    expect((await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device')).toEqual([]);
+    // …but the task still waits on the computer, and is woken if it comes back.
+    expect((await devices.waitingFor(three.id)).map((w) => w.kind)).toEqual(['computer']);
+    // A day later, asking opens it again (and rings once).
+    now += DEVICE_ASIDE_MS;
     expect(await devices.ask({ user: 'ada', kind: 'computer' }, one.id, { explicit: true })).toMatchObject({ status: 'asked' });
+    expect(rings).toEqual([true, false, true]);
+    expect(await devices.online(f.connect({ user: 'ada', kind: 'computer', version: '1.5.0', app: 'cli' }))).toBe(2);
+  });
+
+  it('“Not now” ends when the device connects: a later ask may ring again', async () => {
+    const f = await fixture(open);
+    const devices = f.devices();
+    const task = await f.task();
+    await devices.ask({ user: 'ada', kind: 'browser' }, task.id, { explicit: true });
+    await devices.putAside('ada', 'browser');
+    expect(await devices.aside('ada', 'browser')).toBeDefined();
+    await devices.online(chrome('ada'));
+    expect(await devices.aside('ada', 'browser')).toBeUndefined();
   });
 
   it('“I did it” looks again: offline says what is missing, online ticks it and wakes the task', async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     const devices = f.devices();
     const task = await f.task();
     await devices.ask({ user: 'nisada', kind: 'computer' }, task.id, { explicit: true });
@@ -431,7 +461,7 @@ describe('one step per person and device kind, shared by every task waiting on i
   });
 
   it('a turn that ends on a refusal that cannot heal by itself opens the step by itself, once; a drop does not', async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     const devices = f.devices();
     const [never, dropped] = [await f.task(), await f.task()];
     await devices.wait({ user: 'ada', kind: 'browser' }, never.id);
@@ -445,6 +475,139 @@ describe('one step per person and device kind, shared by every task waiting on i
     await devices.wait({ user: 'nisada', kind: 'computer' }, dropped.id);
     expect(await atTurnEnd.askIfStuck(dropped.id)).toBe(false);
     expect(await atTurnEnd.asksFor(dropped.id)).toEqual([]);
+  });
+
+  it('refused, then finished another way: the turn did not end blocked, so nobody is asked or rung', async () => {
+    const f = await fixture(open);
+    let now = 9_000_000;
+    const devices = f.devices(() => now);
+    const atTurnEnd = new PersonDevices({ store: f.store, wake: async () => { throw new Error('not from here'); }, now: () => now });
+    let rang = 0;
+    const sync = f.store.syncDeviceInbox.bind(f.store);
+    f.store.syncDeviceInbox = async (...args) => { if (args[2]) rang++; return sync(...args); };
+    const step = (taskId: string, at: number, activity: Record<string, unknown>) =>
+      f.store.appendEvent({ taskId, type: 'agent.activity', ts: at, payload: { id: `a${at}`, phase: 'completed', ...activity } });
+    const [carried, stuck] = [await f.task(), await f.task()];
+    // No extension: refused; the agent then used its own browser (chrome-devtools) and wrote its report.
+    await devices.wait({ user: 'ada', kind: 'browser' }, carried.id);
+    await step(carried.id, now + 200, { kind: 'tool', title: 'mcp__karmax_control__person_browser' });
+    await step(carried.id, now + 30_000, { kind: 'tool', title: 'mcp__chrome-devtools__navigate_page' });
+    await step(carried.id, now + 60_000, { kind: 'tool', title: 'mcp__karmax_control__update_status' });
+    expect(await atTurnEnd.askIfStuck(carried.id)).toBe(false);
+    expect(await atTurnEnd.asksFor(carried.id)).toEqual([]);
+    expect(await devices.openAsk('ada', 'browser')).toBeUndefined();
+    expect(rang).toBe(0);
+    // Refused after its last real step, then only notes and a pause: it ended blocked, so the step opens (once).
+    now += 120_000;
+    await step(stuck.id, now - 5_000, { kind: 'command', title: 'npm test' });
+    await devices.wait({ user: 'ada', kind: 'browser' }, stuck.id);
+    await step(stuck.id, now + 300, { kind: 'tool', title: 'mcp__karmax_control__person_browser' });
+    await step(stuck.id, now + 20_000, { kind: 'tool', title: 'mcp__karmax_control__update_working_memory' });
+    await step(stuck.id, now + 25_000, { kind: 'message', title: 'Waiting for the extension' });
+    expect(await atTurnEnd.askIfStuck(stuck.id)).toBe(true);
+    expect(rang).toBe(1);
+    // A later refusal resets it: carried on before it, blocked after it.
+    expect(endedBlocked(1_000, [{ at: 500, kind: 'command', phase: 'completed', title: 'ls' }])).toBe(true);
+    expect(endedBlocked(1_000, [{ at: 5_000, kind: 'command', phase: 'completed', title: 'ls' }])).toBe(false);
+    expect(endedBlocked(1_000, [{ at: 5_000, kind: 'command', phase: 'failed', title: 'ls' }])).toBe(true);
+  });
+
+  it('a task woken by an older device is not parked on the step its other tasks still wait on (A needs 1.3.0, B any)', async () => {
+    const f = await fixture(open);
+    const devices = f.devices();
+    const nudged: string[] = [];
+    const withNudge = new PersonDevices({ store: f.store, wake: async (taskId, text) => { f.woke.push({ taskId, text }); }, nudge: async (taskId) => { nudged.push(taskId); } });
+    for (const kind of ['browser', 'computer'] as DeviceKind[]) withNudge.setPresence(kind, (user) => (f.online[`${user}:${kind}`] ?? []));
+    const [a, b] = [await f.task(), await f.task()];
+    await withNudge.ask({ user: 'ada', kind: 'browser', minVersion: '1.3.0', feature: 'blind fill' }, a.id, { explicit: true });
+    await withNudge.ask({ user: 'ada', kind: 'browser' }, b.id, { explicit: true });
+    // 1.2 connects: B wakes (it needs any); A hears it is too old and keeps waiting.
+    expect(await withNudge.online(f.connect(chrome('ada', '1.2.0')))).toBe(1);
+    expect(f.woke.map((w) => w.taskId)).toEqual([a.id, b.id]);
+    expect(f.woke[0]!.text).toMatch(/too|1\.3\.0 or later/);
+    // B's turn ends: it holds no step (its waiter was claimed), so it does not park; A still does.
+    expect(await withNudge.asksFor(b.id)).toEqual([]);
+    expect((await withNudge.asksFor(a.id)).length).toBe(1);
+    expect((await withNudge.openAsk('ada', 'browser'))!.tasks.map((t) => t.taskId)).toEqual([a.id]);
+    // B is refused again later and listed again without a waiter of its own (a row written by an older release):
+    await f.store.kvSet(`person-device:asked:${b.id}:ada:browser`, (await withNudge.openAsk('ada', 'browser'))!.id);
+    const raw = await f.store.kvGet('person-device:ask:ada:browser');
+    const ask = JSON.parse(raw!);
+    await f.store.kvSet('person-device:ask:ada:browser', JSON.stringify({ ...ask, tasks: [...ask.tasks, { taskId: b.id, at: 1 }] }));
+    // 1.3 arrives: the step ticks, A wakes, and B — listed but with nothing to wake — is nudged to look again.
+    f.online['ada:browser'] = [];
+    expect(await withNudge.online(f.connect(chrome('ada', '1.3.0')))).toBe(1);
+    expect(f.woke.map((w) => w.taskId)).toEqual([a.id, b.id, a.id]);
+    expect(nudged).toEqual([b.id]);
+    expect(await withNudge.asksFor(b.id)).toEqual([]);
+    void devices;
+  });
+
+  it('a waiter given up on after 7 days frees its task from the step, and a step nobody waits on closes', async () => {
+    const f = await fixture(open);
+    let now = 1_000_000;
+    const devices = f.devices(() => now);
+    const [old, fresh] = [await f.task(), await f.task()];
+    await devices.ask({ user: 'ada', kind: 'browser' }, old.id, { explicit: true });
+    now += DEVICE_WAIT_KEPT_MS - 60_000;
+    await devices.ask({ user: 'ada', kind: 'browser' }, fresh.id, { explicit: true });
+    now += 2 * 60_000;
+    expect((await devices.sweep()).gaveUp).toBe(1);
+    expect(await devices.asksFor(old.id)).toEqual([]);
+    expect((await devices.openAsk('ada', 'browser'))!.tasks.map((t) => t.taskId)).toEqual([fresh.id]);
+    const rows = async () => (await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device');
+    expect((await rows())[0]!.subject).toMatchObject({ tasks: [{ id: fresh.id }] });
+    now += DEVICE_WAIT_KEPT_MS;
+    expect((await devices.sweep()).gaveUp).toBe(1);
+    expect(await devices.openAsk('ada', 'browser')).toBeUndefined();
+    expect(await rows()).toEqual([]);
+  });
+
+  it('an explicit ask is shown at once, also for a device that may come back by itself', async () => {
+    const f = await fixture(open);
+    const now = 2_000_000;
+    const devices = f.devices(() => now);
+    await devices.offline(chrome('ada'), now - 60_000);
+    expect(deviceStepShowAt('dropped', { lastSeenAt: now - 60_000, explicit: true, now })).toBe(now);
+    expect(deviceStepShowAt('dropped', { lastSeenAt: now - 60_000, explicit: false, now })).toBe(now - 60_000 + DEVICE_STEP_AFTER_MS);
+    const task = await f.task();
+    const asked = await devices.ask({ user: 'ada', kind: 'browser' }, task.id, { explicit: true });
+    expect(asked).toMatchObject({ status: 'asked', ask: { cause: 'dropped', showAt: now } });
+    expect((await devices.openAsk('ada', 'browser'))?.shownAt).toBe(now);
+    expect(asked.text).not.toMatch(/only if it is still offline/);
+    expect((await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device')).toHaveLength(1);
+  });
+
+  it('a step its person was rung for already (carried over) is shown later without ringing', async () => {
+    const f = await fixture(open);
+    let now = 3_000_000;
+    const devices = f.devices(() => now);
+    const rings: boolean[] = [];
+    const sync = f.store.syncDeviceInbox.bind(f.store);
+    f.store.syncDeviceInbox = async (user, kind, notice, at, options) => { if (notice) rings.push(options?.ring !== false); return sync(user, kind, notice, at, options); };
+    await devices.offline({ user: 'ada', kind: 'computer', version: '1.5.0', app: 'cli' }, now - 30_000);
+    const task = await f.task();
+    expect(await devices.ask({ user: 'ada', kind: 'computer' }, task.id, { quiet: true })).toMatchObject({ status: 'asked', ask: { quiet: true } });
+    expect(rings).toEqual([]);
+    now += DEVICE_STEP_AFTER_MS;
+    expect((await devices.sweepAsks()).shown).toBe(1);
+    expect(rings).toEqual([false]);
+  });
+
+  it('two steps shown in the same millisecond each keep their row (unique event seq)', async () => {
+    const f = await fixture(open);
+    const at = 1_700_000_000_000;
+    const notice = (askId: string) => ({ organizationId: 'org_personal', askId, cause: 'never', title: 'x', how: 'y', tasks: [] });
+    expect(await f.store.syncDeviceInbox('ada', 'browser', notice('dev_a'), at, { ring: false })).toBe(true);
+    expect(await f.store.syncDeviceInbox('ada', 'computer', notice('dev_b'), at, { ring: false })).toBe(true);
+    const rows = (await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device');
+    expect(rows.map((row) => (row.subject as any).device).sort()).toEqual(['browser', 'computer']);
+    expect(new Set(rows.map((row) => row.eventSeq)).size).toBe(2);
+    // The same step again: its row updated in place, not a second one, not a ring.
+    expect(await f.store.syncDeviceInbox('ada', 'browser', { ...notice('dev_a'), title: 'z' }, at + 5, { ring: false })).toBe(false);
+    expect((await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device')).toHaveLength(2);
+    await f.store.syncDeviceInbox('ada', 'browser', undefined);
+    expect((await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device').map((row) => (row.subject as any).device)).toEqual(['computer']);
   });
 
   it('survives a restart: a new process wakes the step’s tasks when the device connects', async () => {
@@ -464,7 +627,7 @@ describe('one step per person and device kind, shared by every task waiting on i
   });
 
   it('account erasure deletes the steps too', async () => {
-    const f = await fixture();
+    const f = await fixture(open);
     const devices = f.devices();
     const task = await f.task();
     await devices.ask({ user: 'ada', kind: 'computer' }, task.id, { explicit: true });
@@ -509,12 +672,35 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     }
   });
 
+  it('reads the relay hello strings the hub stores: CLI service, CLI in the foreground, the desktop app', () => {
+    const seen = (version: string) => relayDevice({ userId: 'nisada', version, label: 'Laptop' });
+    expect(seen('cli 1.5.0 service')).toEqual({ user: 'nisada', kind: 'computer', version: '1.5.0', app: 'cli', label: 'Laptop' });
+    expect(seen('cli 1.5.0')).toMatchObject({ version: '1.5.0', app: 'cli' });
+    expect(seen('desktop 1.0.2')).toMatchObject({ version: '1.0.2', app: 'desktop' });
+    expect(cliVersionOfRelay(seen('cli 1.5.0 service'))).toBe('1.5.0');
+    expect(cliVersionOfRelay(seen('cli 1.5.0'))).toBe('1.5.0');
+    // The desktop app's version is not a CLI's: the command keeps the CLI install first.
+    expect(cliVersionOfRelay(seen('desktop 1.0.2'))).toBeUndefined();
+    // A version an earlier release stored without its word: no program, so no CLI version is assumed.
+    expect(parseRelayVersion('1.5.0 service')).toEqual({ version: '1.5.0' });
+    expect(cliVersionOfRelay({ version: '1.5.0 service' })).toBeUndefined();
+  });
+
+  it('the command follows the program last seen: a current CLI service needs no update; the desktop app’s person gets the install', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    await devices.offline(relayDevice({ userId: 'nisada', version: 'cli 1.5.0 service', label: 'Server' }));
+    expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('tavya relay --account nisada');
+    await devices.offline(relayDevice({ userId: 'nisada', version: 'desktop 1.0.2', label: 'Laptop' }));
+    expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+  });
+
   it('the step shown to a person uses their own account, as the server knows it', async () => {
     const f = await fixture();
     const devices = f.devices();
     const step = await devices.stepText('nisada', 'computer', { cause: 'never' });
     expect(step.command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
-    await devices.offline({ user: 'nisada', kind: 'computer', version: '1.5.0' });
+    await devices.offline({ user: 'nisada', kind: 'computer', version: '1.5.0', app: 'cli' });
     expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('tavya relay --account nisada');
   });
 });

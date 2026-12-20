@@ -56,8 +56,8 @@ const opened = () => app.evaluate(() => (globalThis as any).__opened as string[]
  * runner the first launch draws that frame about 1.4 s after the page has loaded (software GL under Xvfb, cold);
  * later launches draw it at load. So wait for the event itself (the test's own timeout still bounds it).
  */
-const mainWindowShown = () => app.evaluate(({ BrowserWindow }) => {
-  const main = BrowserWindow.getAllWindows()[0]!;
+const mainWindowShown = () => app.evaluate(() => {
+  const main = (globalThis as any).tavyaDesktop.window();
   return main.isVisible() || new Promise<boolean>((resolve) => main.once('show', () => resolve(main.isVisible())));
 });
 
@@ -88,7 +88,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
         desktop: Object.keys(cap.Plugins.TavyaDesktop).sort(), signIn: Object.keys(cap.Plugins.TavyaSignIn).sort(),
         offline: cap.isPluginAvailable('TavyaOfflineFiles'), ua: (globalThis as any).navigator.userAgent, node: typeof (globalThis as any).require };
     });
-    expect(bridge).toMatchObject({ native: true, platform: 'electron', plugins: ['TavyaSignIn', 'TavyaRelay', 'TavyaDesktop', 'TavyaOfflineFiles'], offline: true, node: 'undefined' });
+    expect(bridge).toMatchObject({ native: true, platform: 'electron', plugins: ['TavyaSignIn', 'TavyaRelay', 'TavyaAccounts', 'TavyaDesktop', 'TavyaOfflineFiles'], offline: true, node: 'undefined' });
     expect(bridge.desktop).toEqual(['addListener', 'checkForUpdates', 'getHotkey', 'getLaunchAtLogin', 'getUpdateStatus', 'installUpdate',
       'removeAllListeners', 'setBadge', 'setHotkey', 'setLaunchAtLogin', 'show']);
     // The device token is offered only where the OS keychain can keep it (not under a bare Xvfb).
@@ -104,12 +104,12 @@ describe.skipIf(!runnable)('the desktop app', () => {
   it('opens a console page in a new tab (a tapped Shift, a Ctrl-click) as another tavya window, with the bridge', async () => {
     // A slow runner draws the main window's first frame only after the first test.
     expect(await mainWindowShown()).toBe(true);
-    const opener = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getNormalBounds());
+    const opener = await app.evaluate(() => (globalThis as any).tavyaDesktop.window().getNormalBounds());
     const [child] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => { (globalThis as any).open('/profile', '_blank', 'noopener'); })]);
     await child.waitForLoadState('domcontentloaded');
     expect(child.url()).toBe(`${g.url}/profile`);
     expect(await child.evaluate(() => (globalThis as any).Capacitor?.isNativePlatform())).toBe(true);
-    const shown = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => ({ bounds: w.getNormalBounds(), menu: w.isMenuBarAutoHide() })));
+    const shown = await app.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().map((w: any) => ({ bounds: w.getNormalBounds(), menu: w.isMenuBarAutoHide() })));
     expect(shown).toHaveLength(2);
     const opened = shown.find((w: any) => w.bounds.x !== opener.x || w.bounds.y !== opener.y)!;
     expect(opened.bounds).toMatchObject({ width: opener.width, height: opener.height });
@@ -117,20 +117,21 @@ describe.skipIf(!runnable)('the desktop app', () => {
     // Close Window picked from the second window's own menu bar closes that window, whichever has the focus:
     // Electron hands the item the window it was used from, as here. Focus is pinned to the main window
     // (a bare Xvfb gives none, a desktop may give it to either), so acting on the focus instead fails.
-    await app.evaluate(({ BrowserWindow, Menu }) => {
+    await app.evaluate(({ BaseWindow, BrowserWindow, Menu }) => {
       const other = BrowserWindow.getAllWindows().find((w: any) => w.webContents.getURL().endsWith('/profile'))!;
-      const main = BrowserWindow.getAllWindows().find((w: any) => w !== other)!;
-      const focused = BrowserWindow.getFocusedWindow;
-      BrowserWindow.getFocusedWindow = () => main;
+      const main = (globalThis as any).tavyaDesktop.window();
+      const focused = BaseWindow.getFocusedWindow;
+      BaseWindow.getFocusedWindow = () => main;
       try {
         const items = Menu.getApplicationMenu()!.items.flatMap((item: any) => item.submenu?.items || []);
         const close = items.find((item: any) => item.label === 'Close Window'); // Linux's File menu; a Mac's Window menu closes natively
         if (close) close.click(undefined, other, other.webContents); else other.close();
-      } finally { BrowserWindow.getFocusedWindow = focused; }
+      } finally { BaseWindow.getFocusedWindow = focused; }
     });
-    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => w.webContents.getURL())))
-      .toEqual([`${g.url}/`]);
-    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+    // The other window closed; the main one, a window holding each account's view, stays on the console.
+    await expect.poll(() => app.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)).toBe(1);
+    expect(await app.evaluate(() => (globalThis as any).tavyaDesktop.view().getURL())).toBe(`${g.url}/`);
+    await expect.poll(() => app.evaluate(() => (globalThis as any).tavyaDesktop.window().isVisible())).toBe(true);
   });
 
   it('shows the For-me count the console reports in the tray', async () => {
@@ -178,11 +179,11 @@ describe.skipIf(!runnable)('the desktop app', () => {
   });
 
   it('keeps running in the tray when the window is closed, and a second launch shows it again', async () => {
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.close());
-    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((shown: any) => shown.isVisible()))).toEqual([false]);
+    await app.evaluate(() => (globalThis as any).tavyaDesktop.window().close());
+    expect(await app.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().map((shown: any) => shown.isVisible()))).toEqual([false]);
     const second = await launchAgain();
     expect(second.code, `the second instance ended with ${second.code ?? second.signal}:\n${second.stderr}`).toBe(0);
-    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+    await expect.poll(() => app.evaluate(() => (globalThis as any).tavyaDesktop.window().isVisible())).toBe(true);
   });
 
   it('keeps the window on the console: other sites, links and new windows open in the system browser', async () => {
@@ -305,10 +306,10 @@ describe.skipIf(!runnable)('the desktop app', () => {
     if (spawnSync('xdotool', ['--version']).status !== 0) return;
     await page.goto(g.url);
     await page.locator('.rail').first().waitFor();
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.hide());
+    await app.evaluate(() => (globalThis as any).tavyaDesktop.window().hide());
     spawnSync('xdotool', ['key', 'ctrl+alt+space']);
     await page.locator('.ask-dialog[open] textarea').waitFor();
-    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+    expect(await app.evaluate(() => (globalThis as any).tavyaDesktop.window().isVisible())).toBe(true);
     await page.locator('.ask-dialog textarea').fill('What’s waiting on me?');
     await shot('ask');
     await page.keyboard.press('Escape');
@@ -342,8 +343,8 @@ describe.skipIf(!runnable)('the desktop app', () => {
       }, { permission: Real.permission, requestPermission: Real.requestPermission.bind(Real) });
     });
     // The window closed (to the tray): the app and its connection keep running.
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.close());
-    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((shown: any) => shown.isVisible()))).toEqual([false]);
+    await app.evaluate(() => (globalThis as any).tavyaDesktop.window().close());
+    expect(await app.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().map((shown: any) => shown.isVisible()))).toEqual([false]);
     expect(sockets.connected(device!.id)).toBe(1);
     const adapter = new PushDeliveryAdapter({ store: g.store, keys: async () => { throw new Error('no web devices'); }, siteName: async () => 'tavya', desktop: sockets });
     // Queued past the two-minute grace, quiet hours off: it rings now (#1546). One per task: its tag is the task's.
@@ -363,7 +364,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
     await page.evaluate(() => { const w = globalThis as any; w.__opened = []; const real = w.history.pushState.bind(w.history);
       w.history.pushState = (...args: any[]) => { w.__opened.push(String(args[2])); return real(...args); }; });
     await page.evaluate(() => (globalThis as any).__shown[0].onclick?.(new Event('click')));
-    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+    await expect.poll(() => app.evaluate(() => (globalThis as any).tavyaDesktop.window().isVisible())).toBe(true);
     await expect.poll(() => page.evaluate(() => (globalThis as any).__opened as string[])).toContain(`/acme/website/tasks/${task.num}/status`);
     // Turned off in Profile: gone, and starting the console again does not turn it back on.
     await page.goto(`${g.url}/profile#notifications`);

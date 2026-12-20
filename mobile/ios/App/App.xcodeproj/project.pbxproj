@@ -46,6 +46,7 @@
 		A980C983962473D440A4E0F6 /* TavyaShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED616E53B6517B6DC4DC9580 /* TavyaShared.swift */; };
 		B1A20F8A35C2466C40E8CD21 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1EF58EB0998D5F1BAE377033 /* Foundation.framework */; };
 		EBE6FD06648CA0A946F565E4 /* TavyaServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84878673431CE7BAED6878F6 /* TavyaServer.swift */; };
+		13779CEB02900934C92502C2 /* TavyaAccounts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99302F24D24FE3D28102530F /* TavyaAccounts.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -107,6 +108,7 @@
 		7A5A00000000000000000008 /* Firebase */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Firebase; sourceTree = "<group>"; };
 		8293428E179B59A307C9B391 /* DeviceToken.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DeviceToken.swift; sourceTree = "<group>"; };
 		84878673431CE7BAED6878F6 /* TavyaServer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TavyaServer.swift; sourceTree = "<group>"; };
+		99302F24D24FE3D28102530F /* TavyaAccounts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TavyaAccounts.swift; sourceTree = "<group>"; };
 		9582B6822FE993A50072D4E8 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		958DCC722DB07C7200EA8C5F /* debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = debug.xcconfig; path = ../debug.xcconfig; sourceTree = SOURCE_ROOT; };
 		A69D6952493A3887DA14E25A /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -216,6 +218,7 @@
 				457DEAFFF4D3EB4C21825452 /* CameraBackupService.swift */,
 				ADC1BFBA2314C29809A3E58F /* PhotoKitLibrary.swift */,
 				84878673431CE7BAED6878F6 /* TavyaServer.swift */,
+				99302F24D24FE3D28102530F /* TavyaAccounts.swift */,
 				63E3A96AE0E67887D83847BA /* TavyaIntents.swift */,
 				7A5A0000000000000000A001 /* PrivacyInfo.xcprivacy */,
 			);
@@ -366,6 +369,7 @@
 				4CD996854F365ADDBA046FDE /* TavyaPhonePlugin.swift in Sources */,
 				0FF1F11E5A7E4C0D9B1A0001 /* TavyaOfflineFilesPlugin.swift in Sources */,
 				EBE6FD06648CA0A946F565E4 /* TavyaServer.swift in Sources */,
+				13779CEB02900934C92502C2 /* TavyaAccounts.swift in Sources */,
 				156F859504DDCEB6E3C7A968 /* TavyaIntents.swift in Sources */,
 				3E273E4E72E9DF047BA63AC8 /* TavyaShared.swift in Sources */,
 				918A5267EA74C1936A89A8EC /* DeviceToken.swift in Sources */,

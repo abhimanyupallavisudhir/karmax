@@ -43,13 +43,19 @@ public class TavyaCameraBackupPlugin: CAPPlugin, CAPBridgedPlugin {
 
     deinit { if let listener { service.unlisten(listener) } }
 
+    /// The backup belongs to another account here (wiki features/apps-multi-account):
+    /// this account's console sees it off, can't change or reset it, and can turn
+    /// on its own once the owner's is off.
+    private var othersBackup: Bool { service.ownerSlot != AccountsStore.front }
+
     private func state(status: BackupStatus? = nil, count: Bool = false) -> [String: Any] {
-        let settings = service.settings
+        let others = othersBackup
+        let settings = others ? BackupSettings() : service.settings
         var out = settings.json()
         let access = PhotoKitLibrary.currentAccess
         out["access"] = access.rawValue
-        out["running"] = service.running
-        out["status"] = (status ?? service.status).json()
+        out["running"] = !others && service.running
+        out["status"] = (others ? BackupStatus() : status ?? service.status).json()
         if count && (access == .granted || access == .limited) { out["photos"] = PhotoKitLibrary.count() }
         return out
     }
@@ -61,6 +67,13 @@ public class TavyaCameraBackupPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func configure(_ call: CAPPluginCall) {
         var settings = service.settings
+        if othersBackup {
+            if settings.enabled { return call.reject("Camera backup is on for another account here. Turn it off there first.", "conflict") }
+            // Off: this account's from now on (the other's records of what it sent stay, per project).
+            service.ownerSlot = AccountsStore.front
+            settings.owner = nil
+            settings.grant = CameraBackupService.currentGrant()
+        }
         let before = settings.projectId
         let options = call.options ?? [:]
         if options["enabled"] != nil { settings.enabled = call.getBool("enabled") ?? false }
@@ -111,7 +124,7 @@ public class TavyaCameraBackupPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func reset(_ call: CAPPluginCall) {
-        service.reset()
+        if !othersBackup { service.reset() }
         call.resolve(state())
     }
 
