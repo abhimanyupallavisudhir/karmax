@@ -35,6 +35,14 @@ freeze a laptop. The config prevents that:
   light. Override with `KARMAX_MAX_CACHED_WORKFLOWS`, `KARMAX_MAX_WFT`,
   `KARMAX_MAX_ACT` if you want more throughput on a big machine.
 
+One process means whatever a file leaves behind reaches every later file, in
+whatever order the shards put them. The setup files clean or refuse the known
+cases (`tests/helpers/file-isolation.ts`); `tests/helpers/held-files.ts` fails
+a file that removes a temporary directory while still holding a file in it
+open (a SQLite store and its WAL, typically). A test that reopens a database
+file takes it from `tempDatabase()` (`tests/helpers/temp-database.ts`), which
+closes every store opened on it before removing it, pass or fail.
+
 **Do not** re-enable parallelism for the integration tests (don't pass
 `--no-file-parallelism=false`, `--pool=threads`, or raise `maxConcurrency`) on a
 memory-constrained machine — that is what makes the suite overwhelm a laptop.

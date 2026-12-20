@@ -17154,6 +17154,10 @@ function reviewActionBtn(a, i, v) {
       : `<span class="review-resolved" role="status">${a.resolved === 'denied' ? '✕ Spend denied' : '✓ Spend approved'}</span>` : '';
   const isRun = a.kind === 'run';
   const isPayment = a.kind === 'payment';
+  // A spend's buttons are its deciders' alone (the server's `mayDecide`, the answer its route gives a click):
+  // anyone else reads whom it waits on, and opens it in their own account that decides it (pramana#292).
+  if (isPayment && a.mayDecide === false)
+    return a.operation === 'approve' ? `<span class="review-waiting">${waitingOnHtml(a)}${linkedDeciderHtml(a.linkedDecider)}</span>` : '';
   const icon = isPayment ? (a.operation === 'deny' ? '✕' : '✓') : isRun ? (a.server ? '▶' : '⚡') : '↗';
   const label = `${icon} ${esc(a.label || (isPayment ? 'Resolve spend' : isRun ? 'Run' : 'Open'))}`;
   const title = isPayment ? `Payment request ${esc(a.requestId || '')}` : isRun ? esc(a.command || '') : esc(a.target || '');
@@ -23543,7 +23547,7 @@ function statusTabItemHtml(v, item, state) {
         : askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const askAct = act && item.actions?.length && statusAskCardAttrs(item) ? `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${act}${statusAskAlways(item)}</span>` : act;
-    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
+    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}` : '';
     // The question (or failure) the task waits on now can be passed to someone who can answer it (it was the Input requested card's).
     const escalate = statusEscalatable(v, item) && !readOnly
       ? `<button type="button" class="btn sm ghost" data-status-escalate title="${esc(`Pass this to someone who can answer. ${conceptText('escalation')}`)}">Escalate…</button>` : '';
@@ -23566,7 +23570,7 @@ function statusTabItemHtml(v, item, state) {
     </div>`;
   }
   const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
+    item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
     statusFailure(v.taskId, item.id)?.message]);
@@ -37665,6 +37669,14 @@ globalThis.document?.addEventListener('click', (event) => {
 function waitingOnHtml(request) {
   return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
 }
+// The reader's own other account that decides an ask (#1596's linked accounts): this page, marked `?as=`,
+// says it is that account's and gives its link to open there, as a linked account's alert does.
+function linkedDeciderHtml(linked) {
+  if (!linked?.userId) return '';
+  const url = new URL(location.href);
+  url.searchParams.set('as', linked.userId);
+  return ` <a class="linked-decider" href="${esc(`${url.pathname}${url.search}${url.hash}`)}" title="You decide this there">Open in your ${esc(linked.name || 'other account')} window</a>`;
+}
 // Who decides a request, as one muted line at the foot of its card, and why in
 // its ⓘ (wiki reviews/concept-consolidation CC-2): the server's `decider`
 // (src/platform/request-decider.ts), else what its buttons were judged by —
@@ -38493,6 +38505,22 @@ const BROWSER_ACTION_WORDS = { new_page: 'opened', navigate_page: 'went to', clo
 const BROWSER_SITE_OBJECT = new Set(['new_page', 'navigate_page', 'take_snapshot']);
 const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'],
   breach: ['without asking', 'failed'] };
+// A browser's connects and drops (wiki features/browser-extension § Connection), in plain words; the details in the tip.
+function browserHistoryWhat(e) {
+  if (e.event === 'online') return 'Connected';
+  if (e.closer === 'network' || e.reason === 'heartbeat') return 'Dropped (network, VPN or sleep)';
+  if (e.closer === 'tavya') return { replaced: 'Reconnected', restarting: 'tavya restarted', 'signed out': 'Signed out' }[e.reason] || 'Closed by tavya';
+  if (e.reason === 'no heartbeat' || e.reason === 'network changed') return 'Reconnected (network changed)';
+  return e.reason === 'going away' ? 'Browser closed' : 'Closed';
+}
+function browserHistoryRows(history) {
+  const when = (at) => new Date(at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return history.map((e) => {
+    const detail = [e.count > 1 && e.first ? `${e.count} times since ${when(e.first)}` : '', e.version, e.code ? `code ${e.code}` : '',
+      e.up != null ? `up ${insDuration(e.up * 1000)}` : '', e.heard && e.at - e.heard > 5000 ? `last heard ${when(e.heard)}` : ''].filter(Boolean).join(' · ');
+    return `<tr><td class="setting-muted">${esc(when(e.at))}</td><td title="${esc(e.browser || '')}">${esc(e.browser || 'Browser')}</td><td title="${esc(detail)}">${esc(browserHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
+  }).join('');
+}
 async function hydratePersonalBrowser(card) {
   const box = card.querySelector('.personal-browser');
   if (!box) return;
@@ -38543,7 +38571,9 @@ async function hydratePersonalBrowser(card) {
         <span class="setting-actions">${view.stopped ? '<button type="button" class="btn sm" data-browser-stop="resume">Let agents back in</button>'
           : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="Stop every agent in all your browsers now">Stop agents</button>`}</span></div>
       ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
-      <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>`;
+      <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>
+      ${view.history?.length ? `<details class="relay-history browser-history"><summary>Connection</summary>
+        <table class="relay-history-table"><thead><tr><th>When</th><th>Browser</th><th>What</th></tr></thead><tbody>${browserHistoryRows(view.history)}</tbody></table></details>` : ''}`;
   box.querySelectorAll('[data-browser-signout]').forEach((button) => button.addEventListener('click', () =>
     send(`/api/user/browser/devices/${encodeURIComponent(button.dataset.browserSignout)}`, { method: 'DELETE' }, 'Signed out')));
   box.querySelector('[data-browser-stop]')?.addEventListener('click', (event) => {

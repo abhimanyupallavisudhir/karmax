@@ -67,6 +67,8 @@ export class GitTimes {
   /** Walks started (cache misses), for tests and measurements. */
   walks = 0;
   private readonly cache = new Map<string, Walk>();
+  /** Walks not finished yet, cached or not. */
+  private readonly unfinished = new Set<Promise<void>>();
   private held = 0;
   private running = 0;
   private readonly queue: Array<() => void> = [];
@@ -76,6 +78,13 @@ export class GitTimes {
 
   /** Names the cache holds now. */
   get size(): number { return this.held; }
+
+  /** Resolves once no walk runs or waits: each releases its hold on its mirror
+   * by then. A walk is bounded (`budgetMs`), so this always resolves; whoever
+   * removes the mirrors (a test's teardown) waits for it first. */
+  async settled(): Promise<void> {
+    while (this.unfinished.size) await Promise.allSettled(this.unfinished);
+  }
 
   /** When each of `names` (entries directly in `dir`, `/`-separated, '' = the
    * root, whose tree at `commit` is `tree`) last changed. Call it while the
@@ -114,7 +123,8 @@ export class GitTimes {
         finally { this.release(); }
       } catch { forget(); }
       finally { release?.(); }
-    })().finally(() => { walk.finished = true; });
+    })().finally(() => { walk.finished = true; this.unfinished.delete(walk.settled); });
+    this.unfinished.add(walk.settled);
     return walk;
   }
 

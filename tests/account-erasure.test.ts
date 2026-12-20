@@ -468,3 +468,19 @@ describe('closing an account with its browsing relay connected', () => {
     expect(await leftOf(store)).toEqual([]);
   });
 });
+
+// ── tavya #1644: a person's browser history (connects and drops) and the tasks waiting on their browser go with their account ──
+describe('closing an account with a browser history', () => {
+  it('deletes the history and the waiting tasks; a browser closing afterwards writes nothing for them', async () => {
+    const { store, service } = await fixture();
+    const { appendBrowserEvents, markWaiting, browserEvents } = await import('../src/platform/browser-connections.js');
+    const event = { at: Date.now(), event: 'online' as const, grant: 'g1', device: 'p1', browser: 'Chrome on macOS', version: '1.3.0' };
+    await appendBrowserEvents(store, 'u_1', [event]);
+    await markWaiting(store, 'u_1', 'task_1');
+    expect(await browserEvents(store, 'u_1')).toHaveLength(1);
+    const closed = await service.close('u_1', { fingerprint: (await service.preview('u_1')).fingerprint, confirmation: 'CLOSE u_1', exportHandled: true }, 'user:admin');
+    expect(closed.state).toBe('closed');
+    await appendBrowserEvents(store, 'u_1', [{ ...event, event: 'closed', code: 1006, closer: 'network' }]);
+    expect((await store.kvEntries('person-browser:')).filter(({ key }) => key.includes('u_1') && /events|waiting/.test(key))).toEqual([]);
+  });
+});

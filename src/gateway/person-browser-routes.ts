@@ -99,7 +99,10 @@ export class PersonBrowserRoutes {
         const name = (await store.userDisplayName(connection.userId)) ?? '';
         void settings;
         await service.welcome(connection, { id: connection.userId, name });
+        // Kept in its history, and the tasks refused while it was away woken (not awaited: commands waiting for it go on now).
+        void service.connected(connection).catch((error) => console.warn('[browser] connect not recorded:', error?.message ?? error));
       },
+      closed: (connection: BrowserConnection, close: { code: number; reason: string; endedBy?: string }) => service.disconnected(connection, close),
       message: async (connection: BrowserConnection, message: Record<string, unknown>) => {
         const by = `user:${connection.userId}`;
         const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: by, action: `person-browser.${action}`,
@@ -293,7 +296,9 @@ export class PersonBrowserRoutes {
       authorizerDecisions: await this.decisionsView(userId, 100),
       ...(people.length ? { peopleNames: Object.fromEntries(await Promise.all(people.map(async (id) => [id, (await store.userDisplayName(id)) ?? 'a former member'] as const))) } : {}),
       ...(this.deps.handovers ? { signIns: await this.deps.handovers.list(userId) } : {}),
-      log: await this.logView(userId, 50) };
+      log: await this.logView(userId, 50),
+      // Connects and drops, newest first (wiki features/browser-extension § Connection).
+      history: (await service.connectionHistory(userId)).slice(0, 50) };
   }
 
   /** Whether the person chose an Authorizer for their own items in any organization of theirs (else every card comes to them). */
