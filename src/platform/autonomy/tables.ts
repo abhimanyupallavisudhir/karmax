@@ -124,7 +124,7 @@ export class AutonomyTables {
       if (!who.force && JSON.stringify({ ...edited, version: 0, updatedAt: 0, updatedBy: '' }) === JSON.stringify({ ...before, version: 0, updatedAt: 0, updatedBy: '' }))
         return { before, after: before, changed: false };
       // Bounded before it is judged (plausible keys, at most 300 exceptions, an agent's change at most 20 of them), then judged once.
-      const problem = changeProblem(before, edited, { mayLoosen: who.mayLoosen, restoring: !!who.restoring });
+      const problem = changeProblem(before, edited, { mayLoosen: who.mayLoosen, restoring: !!who.restoring, migrating: who.via === 'migration' });
       if (problem) throw new ValidationError(problem);
       const looser = who.mayLoosen ? undefined : loosening(before, edited);
       if (looser) throw new LooseningRefused(looser);

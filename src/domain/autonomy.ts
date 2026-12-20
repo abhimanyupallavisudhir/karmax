@@ -333,12 +333,14 @@ export function placeKeyProblem(place: Place): string | undefined {
  * keeps at most EXCEPTIONS_PER_PERSON exceptions, and someone who may only tighten changes at most
  * EXCEPTIONS_PER_AGENT_CHANGE (added, removed or edited) at a time. These bound isTighter's work.
  */
-export function changeProblem(before: AutonomySettings, after: AutonomySettings, { mayLoosen, restoring = false }: { mayLoosen: boolean;
+export function changeProblem(before: AutonomySettings, after: AutonomySettings, { mayLoosen, restoring = false, migrating = false }: { mayLoosen: boolean;
   /** Undo: back to a table that was stored before (its keys and size were accepted then, or by the migration). */
-  restoring?: boolean }): string | undefined {
+  restoring?: boolean;
+  /** A migration keeping what someone's old settings asked: never refused for size (it keeps the strictest it can). */
+  migrating?: boolean }): string | undefined {
   const { added, removed } = exceptionChanges(before, after);
   if (!restoring) for (const e of added) { const problem = placeKeyProblem(e.place); if (problem) return problem; }
-  if (!restoring && after.exceptions.length > EXCEPTIONS_PER_PERSON && after.exceptions.length > before.exceptions.length)
+  if (!restoring && !migrating && after.exceptions.length > EXCEPTIONS_PER_PERSON && after.exceptions.length > before.exceptions.length)
     return `At most ${EXCEPTIONS_PER_PERSON} exceptions: remove some first (Profile → Autonomy), or set the table instead`;
   if (!mayLoosen && Math.max(added.length, removed.length) > EXCEPTIONS_PER_AGENT_CHANGE)
     return `At most ${EXCEPTIONS_PER_AGENT_CHANGE} exceptions changed at a time`;

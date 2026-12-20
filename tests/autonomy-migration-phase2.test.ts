@@ -46,7 +46,9 @@ function randomThings(r: () => number): OldThing[] {
   const sharing = () => ({ ownTasks: pick(r, ['allow', 'ask'] as const), decides: pick(r, ['me', 'avatar'] as const) });
   const things: OldThing[] = [
     { thing: 'vault', place: itemPlace('vi_1'), label: 'Bank', sharing: sharing(), reveal: pick(r, ['auto', 'ask', 'never'] as const) },
+    { thing: 'vault', place: itemPlace('vi_2'), label: 'Mail', sharing: sharing(), reveal: pick(r, ['auto', 'ask', 'never'] as const) },
     { thing: 'card', place: itemPlace('card_1'), label: 'Visa', sharing: sharing() },
+    { thing: 'card', place: itemPlace('card_2'), label: 'Amex', sharing: sharing() },
     { thing: 'relay', place: { kind: 'item', key: 'relay' }, label: 'Browsing relay', sharing: sharing() },
     { thing: 'browser', place: { kind: 'item', key: 'browser' }, label: 'Your browser', sharing: sharing() },
   ];
@@ -74,6 +76,12 @@ function after(settings: AutonomySettings, thing: OldThing, row: Row): Exception
   const at = cellAt(thing.thing === 'browser' && row === 'read' ? viewedAt(settings, row, 'do') : settings, row, thing.place);
   return row === 'lending' && at === 'do' ? 'ask' : at;
 }
+
+/** What decide() meets at a place (someone else's task never by Do). */
+const effectiveAt = (settings: AutonomySettings, row: Row, place: OldThing['place']): ExceptionCell => {
+  const at = cellAt(settings, row, place);
+  return row === 'lending' && at === 'do' ? 'ask' : at;
+};
 
 describe('the phase 2 mapping', () => {
   it('never widens: for every old setting, whatever is allowed after was allowed before', () => {
@@ -104,6 +112,10 @@ describe('the phase 2 mapping', () => {
       for (const row of ROWS) if (row !== 'lending') expect(tableOf(next)[row], where).toBe(tableOf(settings)[row]);
       for (const site of ['example.com', 'bank.com']) for (const row of ROWS)
         if (row !== 'lending') expect(cellAt(next, row, { kind: 'site', key: site }), where).toBe(cellAt(settings, row, { kind: 'site', key: site }));
+      // A thing added after the migration (no rule of its own) meets nothing looser than it would have before: an
+      // "All your …" exception is never looser than the table.
+      for (const key of ['vi_new', 'card_new', 'conn_new']) for (const row of ROWS)
+        expect(strictness(effectiveAt(next, row, itemPlace(key))), `${where}: new ${key} ${row}`).toBeGreaterThanOrEqual(strictness(effectiveAt(settings, row, itemPlace(key))));
       // A block of theirs holds.
       for (const e of settings.exceptions) if (e.cell === 'block') for (const row of e.rows === '*' ? ROWS : e.rows)
         expect(cellAt(next, row, e.place), where).toBe('block');
@@ -196,6 +208,66 @@ describe('the phase 2 mapping at scale', () => {
     expect(cellAt(settings, 'read', itemPlace('conn_1'))).toBe('do');
   });
 
+  const accounts = (n: number, sharing: (i: number) => OldThing['sharing']): OldThing[] =>
+    Array.from({ length: n }, (_, i) => ({ thing: 'account' as const, place: itemPlace(`conn_${i}`), label: `Account ${i}`, sharing: sharing(i) }));
+
+  it('most of a kind needing the same: one exception for the kind, one at each thing that differs (the item’s wins)', () => {
+    const before = defaultSettings({ kind: 'user', id: 'ada' }, 'balanced');
+    // 17 accounts: 16 their tasks asked for, one they let go.
+    const things = accounts(17, (i) => ({ ownTasks: i === 16 ? 'allow' : 'ask', decides: 'me' }));
+    const { settings, exceptions } = phase2Settings(before, things, false, 5);
+    expect(settings.exceptions).toHaveLength(2);
+    expect(exceptions.account).toBe(2);
+    expect(settings.exceptions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ place: { kind: 'item', key: 'conn_*' }, rows: ['read'], cell: 'ask' }),
+      expect.objectContaining({ place: { kind: 'item', key: 'conn_16' }, rows: ['read'], cell: 'do' }),
+    ]));
+    for (let i = 0; i < 16; i++) expect(cellAt(settings, 'read', itemPlace(`conn_${i}`))).toBe('ask');
+    expect(cellAt(settings, 'read', itemPlace('conn_16'))).toBe('do');
+    // A new account asks (stricter than the table's Read, never looser).
+    expect(cellAt(settings, 'read', itemPlace('conn_new'))).toBe('ask');
+    // Half and half: no group (it would save nothing).
+    const split = phase2Settings(before, accounts(4, (i) => ({ ownTasks: i % 2 ? 'allow' : 'ask', decides: 'me' })), false, 5);
+    expect(split.settings.exceptions.map((e) => e.place.key).sort()).toEqual(['conn_0', 'conn_2']);
+  });
+
+  it('never an "All your …" exception looser than the table: a vault item stored later still asks', () => {
+    const before = defaultSettings({ kind: 'user', id: 'ada' }, 'balanced');
+    // Every item revealed automatically and decided by their Authorizer: each keeps that, the kind does not.
+    const things = vault(5, () => ({ ownTasks: 'allow', decides: 'avatar' }), () => 'auto');
+    const { settings } = phase2Settings(before, things, false, 5);
+    noLooser(before, settings, things);
+    expect(settings.exceptions.some((e) => e.place.key.endsWith('*'))).toBe(false);
+    for (const thing of things) {
+      expect(cellAt(settings, 'security', thing.place)).toBe('do');
+      expect(cellAt(settings, 'lending', thing.place)).toBe('authorizer');
+    }
+    expect(cellAt(settings, 'security', itemPlace('vi_new'))).toBe('ask');
+    expect(cellAt(settings, 'lending', itemPlace('vi_new'))).toBe('ask');
+  });
+
+  it('a person at the most exceptions they may keep, whose browser still asks: never refused, never looser', () => {
+    const before = defaultSettings({ kind: 'user', id: 'ada' }, 'full');
+    before.exceptions = Array.from({ length: EXCEPTIONS_PER_PERSON }, (_, i) => ({ id: `e${i}`, rows: ['read'] as Row[], place: { kind: 'site' as const, key: `s${i}.example.com` },
+      cell: 'ask' as Cell, at: 1, by: 'user:ada', via: 'profile' as const }));
+    const browser: OldThing = { thing: 'browser', place: { kind: 'item', key: 'browser' }, label: 'Your browser', sharing: { ownTasks: 'ask', decides: 'me' } };
+    const mapped = phase2Settings(before, [browser], false, 5);
+    expect(mapped.rowLevel).toBe(true);
+    expect(after(mapped.settings, browser, 'read')).toBe('ask');
+    expect(tableOf(mapped.settings).read).toBe('ask');
+  });
+
+  it('an item whose id no exception can name: its rows instead, stricter, never refused', () => {
+    const before = defaultSettings({ kind: 'user', id: 'ada' }, 'full');
+    const odd: OldThing = { thing: 'vault', place: itemPlace('vi_a.b'), label: 'Odd', sharing: { ownTasks: 'ask', decides: 'me' }, reveal: 'ask' };
+    const plain: OldThing = { thing: 'vault', place: itemPlace('vi_c'), label: 'Plain', sharing: { ownTasks: 'ask', decides: 'me' }, reveal: 'ask' };
+    const mapped = phase2Settings(before, [odd, plain], false, 5);
+    expect(mapped.rowLevel).toBe(true);
+    expect(mapped.settings.exceptions.every((e) => !e.place.key.includes('.'))).toBe(true);
+    noLooser(before, mapped.settings, [odd, plain]);
+    expect(tableOf(mapped.settings)).toMatchObject({ read: 'ask', security: 'ask' });
+  });
+
   it('more than a person may keep: their rows instead, stricter, never looser (Full, 400 differing items)', () => {
     const before = defaultSettings({ kind: 'user', id: 'ada' }, 'full');
     const things = vault(400, (i) => ({ ownTasks: i % 2 ? 'ask' : 'allow', decides: 'me' }), (i) => i % 3 ? 'ask' : 'auto');
@@ -206,13 +278,14 @@ describe('the phase 2 mapping at scale', () => {
     expect(tableOf(mapped.settings)).toMatchObject({ read: 'ask', security: 'ask' });
   });
 
-  it('Delegated, ~150 items each needing their own rules: rows, never looser', () => {
+  it("Delegated, ~150 items each needing their own rules: the kind's commonest cells and the rest at each, never looser", () => {
     const before = defaultSettings({ kind: 'user', id: 'ada' }, 'delegated');
     const things = vault(160, (i) => ({ ownTasks: i % 2 ? 'ask' : 'allow', decides: i % 5 ? 'me' : 'avatar' }), (i) => i % 4 ? 'ask' : 'auto');
     const mapped = phase2Settings(before, things, false, 5);
     noLooser(before, mapped.settings, things);
     expect(mapped.settings.exceptions.length).toBeLessThanOrEqual(EXCEPTIONS_PER_PERSON);
-    expect(mapped.rowLevel).toBe(true);
+    expect(mapped.rowLevel).toBeUndefined();
+    expect(mapped.settings.exceptions.filter((e) => e.place.key === 'vi_*').map((e) => [e.rows, e.cell])).toEqual([[['security'], 'ask'], [['lending'], 'ask']]);
   });
 });
 
@@ -295,6 +368,40 @@ describe.each(storeBackends)('the phase 2 migration ($name)', ({ open }) => {
     expect(await migrateAutonomyPhase2(store, tables)).toMatchObject({ failed: [] });
     expect(cellAt(await tables.get({ kind: 'user', id: 'bob' }), 'read', itemPlace('conn_gm'))).toBe('ask');
     expect(await store.kvGet(AUTONOMY_PHASE2_KEY)).toBeDefined();
+  });
+
+  it('a retry migrates only people never migrated: what someone changed since stays exactly as they left it', async () => {
+    const { store } = await fixture();
+    const tables = autonomyFor(store).deps.tables;
+    const change = tables.change.bind(tables);
+    tables.change = (async (scope, fn, opts) => { if (scope.id === 'bob') throw new Error('disk on fire'); return change(scope, fn, opts); }) as typeof tables.change;
+    expect(await migrateAutonomyPhase2(store, tables)).toMatchObject({ failed: ['bob'] });
+    tables.change = change;
+    // Ada, since: her Lending asks again (stricter) and she removed the item's rules (looser at its Read).
+    await tables.change({ kind: 'user', id: 'ada' }, (s) => ({ ...s, cells: { ...s.cells, lending: 'ask' }, exceptions: [] }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+    const stored = await store.kvGet('autonomy-table:user:ada');
+    const history = (await tables.history({ kind: 'user', id: 'ada' })).length;
+    const report = await migrateAutonomyPhase2(store, tables);
+    expect(report).toMatchObject({ failed: [], people: 1 });
+    expect(await store.kvGet('autonomy-table:user:ada')).toBe(stored);
+    expect((await tables.history({ kind: 'user', id: 'ada' })).length).toBe(history);
+    expect(cellAt(await tables.get({ kind: 'user', id: 'bob' }), 'read', itemPlace('conn_gm'))).toBe('ask');
+    expect(await store.kvGet(AUTONOMY_PHASE2_KEY)).toBeDefined();
+  });
+
+  it('a person the table could not hold before (at the most exceptions, an id no exception names) is migrated, not failed', async () => {
+    const { store } = await fixture();
+    const tables = autonomyFor(store).deps.tables;
+    await tables.change({ kind: 'user', id: 'zed' }, (s) => ({ ...s, preset: 'full', cells: {}, exceptions: Array.from({ length: EXCEPTIONS_PER_PERSON }, (_, i) => ({
+      id: `e${i}`, rows: ['read'] as Row[], place: { kind: 'site' as const, key: `s${i}.example.com` }, cell: 'ask' as Cell, at: 1, by: 'user:zed', via: 'profile' as const })) }),
+    { by: 'user:zed', via: 'profile', mayLoosen: true });
+    await store.kvSet('person-browser:settings:zed', JSON.stringify({ sharing: { visibility: 'private', ownTasks: 'ask', decides: 'me' } }));
+    await store.kvSet('vault:personal-items:zed', JSON.stringify([{ id: 'vi_a.b', label: 'Odd', kind: 'password', sharing: { visibility: 'private', ownTasks: 'ask', decides: 'me' } }]));
+    const report = await migrateAutonomyPhase2(store, tables);
+    expect(report).toMatchObject({ failed: [], rowLevel: 1 });
+    const zed = await tables.get({ kind: 'user', id: 'zed' });
+    expect(cellAt(zed, 'read', { kind: 'item', key: 'browser' })).toBe('ask');
+    expect(cellAt(zed, 'read', itemPlace('vi_a.b'))).toBe('ask');
   });
 
   it('"Approve all I hold" on in only some of a person’s organizations: kept asking, counted', async () => {

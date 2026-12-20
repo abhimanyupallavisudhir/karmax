@@ -26,11 +26,13 @@
  * proves it for every combination). Every thing of a kind needing the same:
  * one exception for all of them; more than a person may keep: their rows,
  * stricter (phase2Settings). One person's failure never stops the rest: they
- * are retried at the next boot (the marker waits for them).
+ * are retried at the next boot (the marker waits for them), and only they: each
+ * person migrated has a marker of their own, so a retry never rewrites a table
+ * its person has changed since.
  */
 import type { Store } from '../../store/db.js';
 import {
-  cellAt, EXCEPTIONS_PER_PERSON, normalizeSettings, PRESETS, ROWS, strictness, tableOf,
+  cellAt, EXCEPTIONS_PER_PERSON, normalizeSettings, placeKeyProblem, PRESETS, ROWS, strictness, tableOf,
   type AutonomySettings, type Cell, type Place, type Preset, type Row,
 } from '../../domain/autonomy.js';
 import { normalizeSharing, type PersonalSharing } from '../../domain/personal-items.js';
@@ -43,6 +45,8 @@ import { itemPlace, USE_ROW, viewedAt, withPlaceCell, type ThingKind } from './i
 import { AutonomyTables } from './tables.js';
 
 export const AUTONOMY_PHASE2_KEY = 'migration:autonomy:phase2:v1';
+/** One person migrated (written right after their table): a later boot, retrying someone else, never touches them again. */
+export const phase2PersonKey = (userId: string) => `${AUTONOMY_PHASE2_KEY}:${userId}`;
 
 /** One of a person's things as its old settings left it. */
 export interface OldThing {
@@ -93,13 +97,16 @@ const rowCell = (row: Row, cell: Cell): Cell => row === 'money' && cell === 'aut
 
 /**
  * One person's table after phase 2: pure (the property test drives it).
- * - Each thing keeps its old settings as exceptions at it, where the table says otherwise; when every thing of a
- *   kind needs the same ones, one exception for all of them (`conn_*`: "All your app accounts"), which a thing of
- *   that kind added later meets too (stricter than the table, never looser).
- * - More than a person may keep (EXCEPTIONS_PER_PERSON): their rows instead (`rowLevel`), each at the strictest any of
- *   their things needed — stricter than the exceptions would have been, never looser.
+ * - Each thing keeps its old settings as exceptions at it, where the table says otherwise. Where most things of a
+ *   kind need the same cell at a row, one exception for the kind (`conn_*`: "All your app accounts") and one at each
+ *   thing that differs (a thing's own exception wins over its kind's) — only when that cell is at least as strict as
+ *   the table's there, since a thing of that kind added later meets it too (stricter than the table, never looser).
+ * - A thing whose id no exception can name, or more than a person may keep (EXCEPTIONS_PER_PERSON): their rows
+ *   instead (`rowLevel`), each at the strictest any of their things needed — stricter, never looser.
+ * - Never refused for size: what still needs an exception after that (their browser, whose own tasks' base is Do; one
+ *   of their own exceptions looser than what a thing asked) is kept above the limit rather than dropped.
  */
-export function phase2Settings(before: AutonomySettings, things: OldThing[], autoApprove: boolean, at = Date.now()): Phase2Mapped {
+export function phase2Settings(before: AutonomySettings, all: OldThing[], autoApprove: boolean, at = Date.now()): Phase2Mapped {
   let settings: AutonomySettings = { ...before, cells: { ...before.cells }, exceptions: [...before.exceptions] };
   const who = { by: 'migration', at, via: 'migration' as const };
   let lending: Phase2Mapped['lending'];
@@ -124,10 +131,20 @@ export function phase2Settings(before: AutonomySettings, things: OldThing[], aut
     const now = effective(s, row, thing.place, base(thing, row));
     return now !== 'block' && now !== cell && !(stricterOnly && strictness(cell) <= strictness(now)); // a block of theirs holds
   }).map(({ row, cell }) => ({ row, cell }));
+  /** Their rows, each at least as strict as every cell these things need (a row never looser than it was). */
+  const strictRows = (s: AutonomySettings, of: OldThing[]) => {
+    for (const thing of of) for (const { row, cell } of needs(s, thing))
+      if (strictness(rowCell(row, cell)) > strictness(tableOf(s)[row])) s = { ...s, cells: { ...s.cells, [row]: rowCell(row, cell) } };
+    return s;
+  };
+  // A thing whose id no exception can name (stored before ids were checked): its needs go to their rows.
+  const unnamed = all.filter((t) => placeKeyProblem(t.place));
+  const things = all.filter((t) => !placeKeyProblem(t.place));
+  if (unnamed.length) settings = strictRows(settings, unnamed);
   // Each app's questions: the strictest policy of the person's accounts of it.
   const RANK: Record<ElicitationPolicy, number> = { auto: 0, avatar: 1, ask: 2 };
   const apps = new Map<string, NonNullable<OldThing['answer']>>();
-  for (const { answer } of things) {
+  for (const { answer } of all) {
     if (!answer) continue;
     const key = accountPlace(answer.account).key;
     const was = apps.get(key);
@@ -144,13 +161,16 @@ export function phase2Settings(before: AutonomySettings, things: OldThing[], aut
     }
     return s;
   };
-  /** Each app's questions as one exception (or, `rows`: its rows stricter where they answered with less). */
+  /** Each app's questions as one exception (or, `rows`, or an app no exception can name: its rows stricter where they answered with less). */
+  let unnamedApp = false;
   const answers = (s: AutonomySettings, exceptions: Partial<Record<Source, number>>, rows = false) => {
     for (const answer of apps.values()) {
       const place = accountPlace(answer.account);
       const target = ANSWER_CELL[answer.policy];
       const looser = ROWS.filter((row) => { const now = cellAt(s, row, place, 'answer'); return now !== 'block' && strictness(now) < strictness(rowCell(row, target)); });
-      if (rows) { for (const row of looser) s = { ...s, cells: { ...s.cells, [row]: rowCell(row, target) } }; continue; }
+      const unnamable = !!placeKeyProblem(place);
+      if (unnamable) unnamedApp = true;
+      if (rows || unnamable) { for (const row of looser) s = { ...s, cells: { ...s.cells, [row]: rowCell(row, target) } }; continue; }
       if (!ROWS.some((row) => { const now = cellAt(s, row, place, 'answer'); return now !== 'block' && now !== target; })) continue;
       // (Normalized at once: an Authorizer's `*` covers every row but Money, which the table then says.)
       s = normalizeSettings(withAnswerPolicy(s, answer.account, answer.policy, who), s.scope);
@@ -162,20 +182,43 @@ export function phase2Settings(before: AutonomySettings, things: OldThing[], aut
     return s;
   };
   const fits = (s: AutonomySettings) => s.exceptions.length <= EXCEPTIONS_PER_PERSON || s.exceptions.length <= before.exceptions.length;
-  const done = (s: AutonomySettings, exceptions: Partial<Record<Source, number>>, rowLevel?: true): Phase2Mapped =>
-    ({ settings: normalizeSettings({ ...s, updatedAt: at, updatedBy: 'migration' }, s.scope), exceptions, ...(lending ? { lending } : {}), ...(rowLevel ? { rowLevel } : {}) });
+  const done = (s: AutonomySettings, exceptions: Partial<Record<Source, number>>, rowLevel?: boolean): Phase2Mapped =>
+    ({ settings: normalizeSettings({ ...s, updatedAt: at, updatedBy: 'migration' }, s.scope), exceptions, ...(lending ? { lending } : {}),
+      ...(rowLevel || unnamed.length || unnamedApp ? { rowLevel: true as const } : {}) });
 
-  // 1. Exceptions: one for every thing of a kind when they all need the same ones, else one at each.
+  // 1. Exceptions: at each row, one for a kind where it saves some (most of its things needing the same cell, which is
+  //    no looser than the table's there), and one at each thing that still differs.
   let grouped = settings;
   const exceptions: Partial<Record<Source, number>> = {};
   for (const [kind, id] of Object.entries(ID_PREFIX) as Array<[ThingKind, { prefix: string; label: string }]>) {
     const ofKind = things.filter((t) => t.thing === kind);
-    if (ofKind.length < 2 || !ofKind.every((t) => t.place.kind === 'item' && t.place.key.startsWith(id.prefix))) continue;
-    const wanted = ofKind.map((t) => JSON.stringify(needs(grouped, t)));
-    if (wanted[0] === '[]' || wanted.some((w) => w !== wanted[0])) continue;
-    for (const { row, cell } of needs(grouped, ofKind[0]!)) {
-      grouped = withPlaceCell(grouped, { kind: 'item', key: `${id.prefix}*` }, row, cell, { ...who, label: id.label });
-      exceptions[kind] = (exceptions[kind] ?? 0) + 1;
+    // (A thing of the kind whose id no exception can name would meet the group without a rule of its own to win.)
+    if (ofKind.length < 2 || !ofKind.every((t) => t.place.kind === 'item' && t.place.key.startsWith(id.prefix))
+      || unnamed.some((t) => t.place.key.startsWith(id.prefix))) continue;
+    const group: Place = { kind: 'item', key: `${id.prefix}*` };
+    for (const row of ROWS) {
+      // What each thing should meet at this row: its old setting's cell where it needs one, else what it meets now.
+      const now = ofKind.map((t) => effective(grouped, row, t.place));
+      const wanted = ofKind.map((t, i) => needs(grouped, t).find((n) => n.row === row)?.cell ?? now[i]!);
+      const needing = ofKind.filter((_, i) => wanted[i] !== now[i]).length;
+      if (needing < 2) continue;
+      const table = effective(grouped, row, { kind: 'item', key: `${id.prefix}\u0000new` });
+      const counts = new Map<Cell, number>();
+      for (const cell of wanted) if (cell !== 'block') counts.set(cell as Cell, (counts.get(cell as Cell) ?? 0) + 1);
+      // The commonest first (a tie: the stricter); never one looser than the table (a thing added later meets it).
+      const candidates = [...counts].filter(([cell]) => strictness(rowCell(row, cell)) >= strictness(table))
+        .sort((a, b) => b[1] - a[1] || strictness(b[0]) - strictness(a[0])).map(([cell]) => rowCell(row, cell));
+      for (const cell of candidates) {
+        let trial = withPlaceCell(grouped, group, row, cell, { ...who, label: id.label });
+        const differ = ofKind.filter((t, i) => effective(trial, row, t.place) !== wanted[i]);
+        if (1 + differ.length >= needing) continue;
+        for (const t of differ) trial = withPlaceCell(trial, t.place, row, wanted[ofKind.indexOf(t)] as Cell, { ...who, label: t.label });
+        // (Every thing now meets what it wanted: an outlier's own rule wins over its kind's.)
+        if (ofKind.some((t, i) => effective(trial, row, t.place) !== wanted[i])) continue;
+        grouped = trial;
+        exceptions[kind] = (exceptions[kind] ?? 0) + 1 + differ.length;
+        break;
+      }
     }
   }
   const mapped = answers(atThings(grouped, exceptions), exceptions);
@@ -183,18 +226,15 @@ export function phase2Settings(before: AutonomySettings, things: OldThing[], aut
 
   // 2. Too many: their rows, each at the strictest any thing needed; exceptions only where a rule at a thing still
   //    overrides its row; each app's questions still as an exception of their own (few).
-  let rows = settings;
-  for (const thing of things) for (const { row, cell } of needs(settings, thing))
-    if (strictness(rowCell(row, cell)) > strictness(tableOf(rows)[row])) rows = { ...rows, cells: { ...rows.cells, [row]: rowCell(row, cell) } };
+  const rows = strictRows(settings, things);
   const left: Partial<Record<Source, number>> = {};
   const byRows = atThings(rows, left, true);
   const withAnswers = answers(byRows, left);
   if (fits(withAnswers)) return done(withAnswers, left, true);
-  // 3. Even those too many: the questions' rows too.
-  const all: Partial<Record<Source, number>> = {};
-  const strictest = atThings(answers(rows, {}, true), all, true);
-  if (fits(strictest)) return done(strictest, all, true);
-  throw new Error(`${strictest.exceptions.length} exceptions after phase 2, more than ${EXCEPTIONS_PER_PERSON}`);
+  // 3. Even those too many: the questions' rows too. What still needs an exception (their browser; one of their own
+  //    looser than a thing asked) is kept, above the limit if need be: stricter, never refused.
+  const strict: Partial<Record<Source, number>> = {};
+  return done(atThings(answers(rows, {}, true), strict, true), strict, true);
 }
 
 export interface Phase2Report {
@@ -215,6 +255,8 @@ export interface Phase2Report {
   rowLevel: number;
   /** People whose table could not be written (retried at the next boot: no marker until none fail). */
   failed: string[];
+  /** Migrated at an earlier boot (that one had someone fail): left exactly as they are. */
+  done: number;
   byOrganization: Record<string, { people: number; byPreset: Partial<Record<Preset, number>>; exceptions: number; lendingDo: number }>;
 }
 
@@ -269,11 +311,13 @@ export async function migrateAutonomyPhase2(store: MigrationStore, tables: Auton
   if (!dryRun && (!tables || !store.kvSet)) throw new Error('the migration writes through the tables');
   // A dry run reads the tables as stored (no fallback: phase 1 has run wherever this does).
   const read = tables ?? new AutonomyTables(store as never);
-  const report: Phase2Report = { at: Date.now(), people: 0, byPreset: {}, exceptions: {}, lendingDo: 0, lendingFull: 0, lendingPinned: 0, autoApprovePartial: 0, rowLevel: 0, failed: [], byOrganization: {} };
+  const report: Phase2Report = { at: Date.now(), people: 0, byPreset: {}, exceptions: {}, lendingDo: 0, lendingFull: 0, lendingPinned: 0, autoApprovePartial: 0, rowLevel: 0, failed: [], done: 0, byOrganization: {} };
   const accounts = (await store.kvEntries(CONNECTION_PREFIX)).map(({ value }) => parse<ServiceConnection>(value))
     .filter((a): a is ServiceConnection => !!a?.ownerId && !!a.id);
   for (const userId of await people(store, accounts)) {
     const scope = { kind: 'user' as const, id: userId };
+    // Migrated at an earlier boot: what they changed since is theirs (the old fields are stale by now).
+    if (await store.kvGet(phase2PersonKey(userId))) { report.done++; continue; }
     const organizations = await store.listOrganizations(userId);
     const on = await Promise.all(organizations.map(async (o) => !!(await store.kvGet(autoApproveKey(userId, o.id)))));
     const autoApprove = on.length > 0 && on.every(Boolean);
@@ -283,8 +327,12 @@ export async function migrateAutonomyPhase2(store: MigrationStore, tables: Auton
     // One person's failure never stops the rest (nor leaves them looser: they are retried at the next boot).
     try {
       if (dryRun) mapped = phase2Settings(await read.get(scope), things, autoApprove, report.at);
-      else await tables!.change(scope, (before) => (mapped = phase2Settings(before, things, autoApprove, report.at)).settings,
-        { by: 'migration', via: 'migration', mayLoosen: true });
+      else {
+        await tables!.change(scope, (before) => (mapped = phase2Settings(before, things, autoApprove, report.at)).settings,
+          { by: 'migration', via: 'migration', mayLoosen: true });
+        // (A crash between the two re-runs this one person at the next boot, against the table just written.)
+        await store.kvSet!(phase2PersonKey(userId), JSON.stringify({ at: report.at }));
+      }
     } catch (error) {
       report.failed.push(userId);
       console.error(`  • Autonomy phase 2: ${userId}'s table not written (retried at the next boot): ${(error as Error).message}`);
