@@ -1504,6 +1504,10 @@ export class Gateway {
     this.autonomyRoutes = new AutonomyRoutes({ store: deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations(),
       breaches: (userId) => this.personBrowser.personBreaches(userId),
       setStopped: (userId, stopped, by, who) => this.personBrowser.setStopped(userId, stopped, by, who),
+      mayReadTask: async (token, taskId) => {
+        const task = await deps.store.taskMetadata(taskId);
+        return !!task && !!deps.api && 'engine' in deps.api && deps.api.engine.can(token, 'task:read', { projectId: task.projectId, taskId });
+      },
       tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers, ...(renewals ? { renewals } : {}) });
@@ -3759,7 +3763,7 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
-      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
+      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.

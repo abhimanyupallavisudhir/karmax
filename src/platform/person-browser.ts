@@ -36,7 +36,7 @@ import { PERSON_BROWSER_ACTIONS } from '../domain/person-browser-tool.js';
 import { RENEWAL_SITES, namesSignInCallback, scrubSignInCodes, signInCodeFrom, type RenewalState } from '../domain/model-login-sign-in.js';
 import { PRESETS, tableOf, UNNAMED_SITE, type ActionKind, type AutonomySettings, type Cell, type Place, type Row } from '../domain/autonomy.js';
 import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/decide.js';
-import { LooseningRefused } from './autonomy/tables.js';
+import { LooseningRefused, type AutonomyTables } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
 import { legacySettings } from './autonomy/migration.js';
 
@@ -47,7 +47,12 @@ export type BrowserAction = typeof BROWSER_ACTIONS[number];
 export type Consequence = keyof typeof CONSEQUENCES;
 export const CONSEQUENCE_KINDS = Object.keys(CONSEQUENCES) as Consequence[];
 
-const settingsKey = (userId: string) => `person-browser:settings:${userId}`;
+const SETTINGS_PREFIX = 'person-browser:settings:';
+const settingsKey = (userId: string) => `${SETTINGS_PREFIX}${userId}`;
+/** The browser's stored record (unreadable: nothing stored). */
+function parseStored(raw: string | undefined): Partial<StoredBrowser> {
+  try { return raw ? JSON.parse(raw) as Partial<StoredBrowser> : {}; } catch { return {}; }
+}
 const grantKey = (owner: string, taskId: string) => `person-browser:grant:${owner}:${taskId}`;
 const taskOwnerKey = (taskId: string) => `person-browser:task-owner:${taskId}`;
 const logPrefix = (userId: string) => `person-browser:log:${userId}:`;
@@ -291,13 +296,21 @@ export class PersonBrowser {
   }
 
   // ── settings ─────────────────────────────────────────────────────────────
-  /** What is stored per person, with Stop all from their Autonomy table (a Stop stored here before Autonomy still counts). */
+  /**
+   * What is stored per person, with Stop all from their Autonomy table: the one place it lives (a Stop stored
+   * here before Autonomy was moved there once, migrateLegacyStops; this record never holds one again).
+   */
   private async stored(userId: string): Promise<StoredBrowser> {
     const [raw, table] = await Promise.all([this.deps.store.kvGet(settingsKey(userId)), this.tables.get({ kind: 'user', id: userId })]);
-    let value: Partial<StoredBrowser> = {};
-    try { value = raw ? JSON.parse(raw) as Partial<StoredBrowser> : {}; } catch { value = {}; }
-    const stopped = table.stopped ?? value.stopped;
-    return { ...value, sharing: normalizeSharing(value.sharing), ...(stopped ? { stopped } : {}) } as StoredBrowser;
+    const { stopped: _legacy, ...value } = parseStored(raw);
+    return { ...value, sharing: normalizeSharing(value.sharing), ...(table.stopped ? { stopped: table.stopped } : {}) } as StoredBrowser;
+  }
+
+  /** A Stop stored in the browser's record before Autonomy becomes the table's (migrateLegacyStops); how many moved. */
+  async migrateLegacyStops(): Promise<number> {
+    const moved = await migrateLegacyStops(this.deps.store, this.tables);
+    if (moved) this.epoch++;
+    return moved;
   }
 
   /** A person's browser settings: sharing and Stop as stored; sites and the rest from their Autonomy table. */
@@ -319,7 +332,9 @@ export class PersonBrowser {
       const raw = await this.deps.store.kvGet(key);
       const stored = await this.stored(userId);
       edit(stored);
-      if (await this.deps.store.kvCompareAndSet(key, raw, JSON.stringify(stored))) {
+      // Stop all is the table's (setStopped): never copied into this record, so an Undo of it there is the browser's too.
+      const { stopped: _table, ...record } = stored;
+      if (await this.deps.store.kvCompareAndSet(key, raw, JSON.stringify(record))) {
         await this.pushPolicies(userId);
         return this.settings(userId);
       }
@@ -422,11 +437,11 @@ export class PersonBrowser {
    * reaches every browser of theirs (its policy says `stopped`).
    */
   async setStopped(userId: string, stopped: boolean, by: string, { mayLoosen }: { mayLoosen: boolean }): Promise<BrowserSettings> {
+    // Resume loosens: refused before anything is touched, whatever holds the Stop.
+    if (!stopped && !mayLoosen) throw new LooseningRefused('let agents act for you again');
     await this.tables.change({ kind: 'user', id: userId }, (settings) => {
       if (stopped) settings.stopped = settings.stopped ?? { by, at: Date.now() }; else delete settings.stopped;
     }, { by, via: 'browser', mayLoosen });
-    // A Stop stored here before Autonomy goes with the Resume too.
-    if (!stopped && (await this.legacy(userId))?.stopped) return this.change(userId, (settings) => { delete settings.stopped; });
     await this.pushPolicies(userId);
     return this.settings(userId);
   }
@@ -1053,6 +1068,30 @@ function blockedText(verdict: SiteAccess, ownerName: string): string {
 }
 
 /** Stop all (the person's, from Profile → Autonomy, the extension or an agent's Stop): what the agent is told. */
+/**
+ * A Stop stored in a person's browser record before Autonomy becomes their table's Stop all (never widening: a
+ * table already stopped keeps its own), and leaves the record, which never holds one again. Every boot (a release
+ * draining beside this one may still write one there); how many moved.
+ */
+export async function migrateLegacyStops(store: Pick<Store, 'kvEntries' | 'kvGet' | 'kvCompareAndSet'>, tables: AutonomyTables): Promise<number> {
+  let moved = 0;
+  for (const { key, value } of await store.kvEntries(SETTINGS_PREFIX)) {
+    const legacy = parseStored(value).stopped;
+    if (!legacy) continue;
+    const userId = key.slice(SETTINGS_PREFIX.length);
+    await tables.change({ kind: 'user', id: userId }, (settings) => {
+      settings.stopped = settings.stopped ?? { by: legacy.by || `user:${userId}`, at: Number(legacy.at) || Date.now() };
+    }, { by: 'migration', via: 'migration', mayLoosen: false });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const raw = await store.kvGet(key);
+      const { stopped, ...rest } = parseStored(raw);
+      if (!stopped || await store.kvCompareAndSet(key, raw, JSON.stringify(rest))) break;
+    }
+    moved++;
+  }
+  return moved;
+}
+
 function stoppedText(ownerName: string): string {
   return `${ownerName} stopped every agent acting as them (Stop all). Don’t retry: tell them, or pause until they let agents act again (only they can).`;
 }

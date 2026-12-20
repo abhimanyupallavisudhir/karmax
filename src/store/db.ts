@@ -15114,10 +15114,11 @@ export class Store {
    * A person's agent actions, newest first, filtered and paged: `before` is the last row of the previous page
    * (at, id), so rows of the same millisecond are neither lost nor repeated. Served by (person_id, at).
    */
-  async agentActions(personId: string, filter: { taskId?: string; surface?: string; row?: string; since?: number; before?: { at: number; id: string }; limit?: number } = {}): Promise<AgentActionRow[]> {
+  async agentActions(personId: string, filter: { taskId?: string; organizationId?: string; surface?: string; row?: string; since?: number; before?: { at: number; id: string }; limit?: number } = {}): Promise<AgentActionRow[]> {
     const where = ['person_id = ?'];
     const args: unknown[] = [personId];
     if (filter.taskId) { where.push('task_id = ?'); args.push(filter.taskId); }
+    if (filter.organizationId) { where.push('organization_id = ?'); args.push(filter.organizationId); }
     if (filter.surface) { where.push('surface = ?'); args.push(filter.surface); }
     if (filter.row) { where.push('action_row = ?'); args.push(filter.row); }
     if (filter.since !== undefined) { where.push('at >= ?'); args.push(filter.since); }

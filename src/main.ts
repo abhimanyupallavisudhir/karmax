@@ -348,6 +348,13 @@ async function main() {
     const autonomy = await (await import('./platform/autonomy/migration.js')).migrateAutonomyPhase1(store, createAutonomy(store).deps.tables);
     if (autonomy) console.log(`  • Autonomy: ${autonomy.people} person(s) given a table ${JSON.stringify(autonomy.byPreset)}, ${autonomy.customized} customized, ${autonomy.exceptions} exception(s), ${autonomy.answeredByAuthorizer} answered by an Authorizer → Ask me, ${autonomy.kept} kept; per organization ${JSON.stringify(autonomy.byOrganization)}`);
   } catch (error) { console.error(`  • Autonomy migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Stop all lives in the table only: a Stop the browser's record still holds (before Autonomy, or written by a release
+  // draining beside this one) moves there, never widening (wiki features/autonomy § Stop all). Every boot.
+  try {
+    const { createAutonomy } = await import('./platform/autonomy/index.js');
+    const stops = await (await import('./platform/person-browser.js')).migrateLegacyStops(store, createAutonomy(store).deps.tables);
+    if (stops) console.log(`  • Stop all: ${stops} Stop(s) stored in a browser's settings moved into the person's Autonomy table`);
+  } catch (error) { console.error(`  • Stop all migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
   try {

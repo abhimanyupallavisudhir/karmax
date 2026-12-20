@@ -126,12 +126,12 @@ export class AgentActions {
   }
 
   /** One page of a person's log, newest first; `cursor` is the previous page's `next`. */
-  async list(personId: string, filter: { task?: string; surface?: string; row?: string; since?: number; cursor?: string; limit?: number } = {}):
+  async list(personId: string, filter: { task?: string; organizationId?: string; surface?: string; row?: string; since?: number; cursor?: string; limit?: number } = {}):
     Promise<{ actions: AgentAction[]; next?: string }> {
     await this.flush();
     const limit = Math.max(1, Math.min(filter.limit ?? 50, 200));
     const before = cursorOf(filter.cursor);
-    const rows = await this.store.agentActions(personId, { ...(filter.task ? { taskId: filter.task } : {}), ...(filter.surface ? { surface: filter.surface } : {}),
+    const rows = await this.store.agentActions(personId, { ...(filter.task ? { taskId: filter.task } : {}), ...(filter.organizationId ? { organizationId: filter.organizationId } : {}), ...(filter.surface ? { surface: filter.surface } : {}),
       ...(filter.row ? { row: filter.row } : {}), ...(filter.since !== undefined ? { since: filter.since } : {}), ...(before ? { before } : {}), limit: limit + 1 });
     const page = rows.slice(0, limit);
     const last = page.at(-1);

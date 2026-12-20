@@ -374,3 +374,109 @@ describe('phase 3: What agents did as you, Stop all, the burst brake (gateway)',
     await f.call('PATCH', '/api/user/autonomy', me, { burstBrake: true });
   });
 });
+
+describe('phase 3 review: a legacy Stop, the log by organization and task, Undo by agents (gateway)', () => {
+  const actorFor = (taskId: string, organizationId = f.organization.id, projectId = f.site.id) =>
+    ({ taskId, personUserId: f.user.id, organizationId, projectId, principal: `task:${taskId}` });
+  const send = (n: number) => ({ surface: 'app' as const, row: 'act' as const, kind: 'send' as const, place: { kind: 'app' as const, key: 'slack' }, what: `Send message ${n}`, outward: true });
+  beforeEach(async () => { await f.call('PATCH', '/api/user/autonomy', { cookie: f.cookie }, { preset: 'balanced', cells: {}, exceptions: [], burstBrake: true }); });
+
+  it('a Stop stored before Autonomy: migrated into the table once, an agent’s Resume is refused and leaves it, the person’s Resume ends it everywhere', async () => {
+    const key = `person-browser:settings:${f.user.id}`;
+    const before = await f.g.store.kvGet(key);
+    try {
+      // Their table is stored (as the phase 1 migration left everyone's); the old record still holds a Stop.
+      await f.g.gateway.autonomy.deps.tables.change({ kind: 'user', id: f.user.id }, (t) => ({ ...t, preset: 'balanced', cells: {} }),
+        { by: `user:${f.user.id}`, via: 'profile', mayLoosen: true, force: true });
+      await f.g.store.kvSet(key, JSON.stringify({ ...(before ? JSON.parse(before) : {}), sharing: { ownTasks: 'allow' }, stopped: { by: `user:${f.user.id}`, at: 5 } }));
+      const { bearer } = await delegatedAgent(f.user.id);
+      // The agent's Resume is refused before anything is touched: the old record keeps its Stop.
+      const refused = await f.call('POST', '/api/user/autonomy/stop', { bearer }, { stopped: false });
+      expect(refused.status).toBe(403);
+      expect(refused.body.error).toMatch(/Only you can let agents act for you again/);
+      expect(JSON.parse((await f.g.store.kvGet(key))!).stopped).toBeTruthy();
+      expect((await f.call('POST', '/api/user/browser/stop', { bearer }, { stopped: false })).status).toBe(403);
+      expect(JSON.parse((await f.g.store.kvGet(key))!).stopped).toBeTruthy();
+      // Migrated (every boot): the table holds it, the browser's record no longer does (one switch, one place).
+      expect(await f.g.gateway.personBrowser.migrateLegacyStops()).toBe(1);
+      expect((await f.g.gateway.autonomy.deps.tables.get({ kind: 'user', id: f.user.id })).stopped).toMatchObject({ at: 5 });
+      expect(JSON.parse((await f.g.store.kvGet(key))!).stopped).toBeUndefined();
+      expect(JSON.parse((await f.g.store.kvGet(key))!).sharing).toMatchObject({ ownTasks: 'allow' });
+      expect(await f.g.gateway.personBrowser.migrateLegacyStops()).toBe(0);
+      // Stopped on every surface, and still not the agent's to resume.
+      expect((await f.call('GET', '/api/user/autonomy')).body.stopped).toMatchObject({ at: 5 });
+      expect((await f.call('GET', '/api/user/browser')).body.stopped).toMatchObject({ at: 5 });
+      expect((await f.g.gateway.autonomy.decide(actorFor('task_legacy'), send(1))).verdict).toBe('block');
+      expect((await f.call('POST', '/api/user/autonomy/stop', { bearer }, { stopped: false })).status).toBe(403);
+      // The person resumes: nothing stops anywhere.
+      expect((await f.call('POST', '/api/user/autonomy/stop', { cookie: f.cookie }, { stopped: false })).body.stopped).toBeNull();
+      expect((await f.call('GET', '/api/user/browser')).body.stopped).toBeNull();
+      expect((await f.g.gateway.autonomy.decide(actorFor('task_legacy'), send(2))).verdict).toBe('allow');
+    } finally {
+      if (before) await f.g.store.kvSet(key, before); else await f.g.store.kvDelete(key);
+      await f.call('POST', '/api/user/autonomy/stop', { cookie: f.cookie }, { stopped: false });
+    }
+  });
+
+  it('Undo of a Stop (History or the log) lets the browser go on too: the browser never keeps a Stop the table dropped', async () => {
+    const { bearer } = await delegatedAgent(f.user.id);
+    expect((await f.call('POST', '/api/user/autonomy/stop', { bearer }, {})).status).toBe(200);
+    // Another browser setting changes meanwhile (sharing is the browser's own record).
+    expect((await f.call('PATCH', '/api/user/browser', { cookie: f.cookie }, { sharing: { ownTasks: 'allow' } })).status).toBeLessThan(300);
+    const [stop] = (await f.call('GET', '/api/user/autonomy/actions?surface=settings&limit=1')).body.actions;
+    expect(stop.what).toBe('Stopped all agents');
+    expect((await f.call('POST', `/api/user/autonomy/actions/${stop.id}/undo`, { cookie: f.cookie })).status).toBe(200);
+    expect((await f.call('GET', '/api/user/autonomy')).body.stopped).toBeNull();
+    expect((await f.call('GET', '/api/user/browser')).body.stopped).toBeNull();
+    const raw = await f.g.store.kvGet(`person-browser:settings:${f.user.id}`);
+    expect(raw ? JSON.parse(raw).stopped : undefined).toBeUndefined();
+  });
+
+  it('an agent reads only its own organization’s rows, of tasks it may read; the person reads all; another person reads none of them', async () => {
+    const autonomy = f.g.gateway.autonomy;
+    const { bearer, task } = await delegatedAgent(f.user.id);
+    const hidden = await f.g.store.createTask({ projectId: f.docs.id, title: 'Elsewhere', workflow: 'just-do', workflowVersion: '1', createdBy: { kind: 'user', userId: f.user.id }, params: { prompt: 'x' } });
+    await autonomy.decide(actorFor(task.id), { ...send(1), what: 'Mine, here' });
+    await autonomy.decide(actorFor('task_other_org', 'org_elsewhere', 'proj_elsewhere'), { ...send(2), what: 'Another organization' });
+    await autonomy.decide(actorFor(hidden.id, f.organization.id, f.docs.id), { ...send(3), what: 'A project the agent cannot read' });
+    const asAgent = (await f.call('GET', '/api/user/autonomy/actions?limit=200', { bearer })).body.actions.map((a: any) => a.what);
+    expect(asAgent).toContain('Mine, here');
+    expect(asAgent).not.toContain('Another organization');
+    expect(asAgent).not.toContain('A project the agent cannot read');
+    // Not even named: a task it may not read has no title in its answer.
+    expect((await f.call('GET', `/api/user/autonomy/actions?task=${hidden.id}`, { bearer })).body.actions).toEqual([]);
+    const asPerson = (await f.call('GET', '/api/user/autonomy/actions?limit=200', { cookie: f.cookie })).body.actions.map((a: any) => a.what);
+    expect(asPerson).toEqual(expect.arrayContaining(['Mine, here', 'Another organization', 'A project the agent cannot read']));
+    // Someone else (an agent acting for another person, in the same organization) sees none of Ada's.
+    const bea = await f.g.owner({ name: 'Bea', email: 'bea-review@example.test', password: 'long-fixture-password', organization: 'Bea Co' });
+    const beaSite = await f.g.store.createProject('Bea site', undefined, bea.organization.id);
+    const beaTask = await f.g.store.createTask({ projectId: beaSite.id, title: 'Bea work', workflow: 'just-do', workflowVersion: '1', createdBy: { kind: 'user', userId: bea.user.id }, params: { prompt: 'x' } });
+    const caps = ['task:read', 'task:edit'] as never[];
+    const person = (await f.g.tokens.mintPrincipal(`user:${bea.user.id}`, caps, beaSite.id, 60_000, bea.organization.id)).token;
+    const delegation = (await f.g.tokens.delegateHuman(person, { taskId: beaTask.id, projectId: beaSite.id, organizationId: bea.organization.id }))!;
+    const beaBearer = (await f.g.tokens.mint({ taskId: beaTask.id, profileId: 'do', role: 'do', principal: `user:${bea.user.id}`, projectId: beaSite.id,
+      organizationId: bea.organization.id, ceiling: caps, grantorCaps: caps, delegationId: delegation.id })).token;
+    await autonomy.decide({ ...actorFor(beaTask.id, bea.organization.id, beaSite.id), personUserId: bea.user.id }, { ...send(4), what: 'Bea’s own' });
+    const theirs = (await f.call('GET', '/api/user/autonomy/actions?limit=200', { bearer: beaBearer })).body.actions;
+    expect(theirs.map((a: any) => a.what)).toEqual(['Bea’s own']);
+  });
+
+  it('an agent undoes only its own task’s rows', async () => {
+    const autonomy = f.g.gateway.autonomy;
+    const actions = autonomy.deps.actions!;
+    const undone: string[] = [];
+    const off = actions.onUndo('app', async (row) => { undone.push(row.id); });
+    try {
+      const a = await delegatedAgent(f.user.id);
+      const b = await delegatedAgent(f.user.id);
+      const sent = await autonomy.decide(actorFor(a.task.id), send(1));
+      const id = sent.verdict === 'allow' ? sent.logged! : '';
+      await actions.undoable(id, { kind: 'app', connection: 'slack', tool: 'delete_message', args: { ts: '1' } });
+      const other = await f.call('POST', `/api/user/autonomy/actions/${id}/undo`, { bearer: b.bearer });
+      expect(other.status).toBe(403);
+      expect(undone).toEqual([]);
+      expect((await f.call('POST', `/api/user/autonomy/actions/${id}/undo`, { bearer: a.bearer })).status).toBe(200);
+      expect(undone).toEqual([id]);
+    } finally { off(); }
+  });
+});

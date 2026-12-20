@@ -42,6 +42,8 @@ export interface AutonomyRouteDeps {
   breaches?(userId: string): Promise<number>;
   /** Stop all and Resume (the browser's Stop is the same switch: PersonBrowser.setStopped); default: the table alone. */
   setStopped?(userId: string, stopped: boolean, by: string, who: { mayLoosen: boolean }): Promise<unknown>;
+  /** May this bearer read this task (an agent's view of the log names only tasks it may read)? */
+  mayReadTask?(token: string, taskId: string): Promise<boolean>;
   /** Tell a task's agent something (wakes it): a paused task let go on from Profile. */
   tell?(taskId: string, text: string): Promise<unknown>;
 }
@@ -85,7 +87,23 @@ export class AutonomyRoutes {
     return records.map((r) => ({ version: r.version, at: r.at, by: r.by, via: r.via, what: changeSummary(r.before, r.after) }));
   }
 
-  async handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: { identity: CallerIdentity; json: Json; body: Body }): Promise<boolean> {
+  /**
+   * What of the person's log an agent acting for them may see: its own organization's rows, of tasks it may read
+   * (the person sees all of theirs). `undefined`: the person.
+   */
+  private async agentScope(identity: CallerIdentity, token: string | undefined): Promise<{ taskId: string; organizationId: string; reads(taskId: string): Promise<boolean> } | 'none' | undefined> {
+    if (identity.actor.kind === 'interactive-human') return undefined;
+    if (identity.actor.kind !== 'task-agent' || !token || !this.deps.mayReadTask) return 'none';
+    const taskId = identity.actor.taskId;
+    const task = await this.deps.store.taskMetadata(taskId);
+    const organizationId = task ? (await this.deps.store.getProject(task.projectId))?.organizationId : undefined;
+    if (!organizationId) return 'none';
+    const known = new Map<string, Promise<boolean>>();
+    const reads = (id: string) => { let v = known.get(id); if (!v) known.set(id, v = id === taskId ? Promise.resolve(true) : this.deps.mayReadTask!(token, id).catch(() => false)); return v; };
+    return { taskId, organizationId, reads };
+  }
+
+  async handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: { identity: CallerIdentity; json: Json; body: Body; token?: string }): Promise<boolean> {
     const p = url.pathname;
     if (!autonomyRouteCapability(p)) return false;
     const method = req.method ?? 'GET';
@@ -131,6 +149,8 @@ export class AutonomyRoutes {
         if (method !== 'POST') return json(res, 405, { error: 'POST /api/user/autonomy/stop {stopped}' }), true;
         const b = (await ctx.body(req)) ?? {};
         const stopped = b.stopped !== false;
+        // Resume loosens: the person's own, refused before anything is touched (whatever holds the Stop).
+        if (!stopped && !themself) throw new LooseningRefused('let agents act for you again');
         if (this.deps.setStopped) await this.deps.setStopped(userId, stopped, by, { mayLoosen: themself });
         else await this.tables.change(scope, (draft) => { if (stopped) draft.stopped = draft.stopped ?? { by, at: Date.now() }; else delete draft.stopped; },
           { by, via: themself ? 'profile' : 'api', mayLoosen: themself });
@@ -143,9 +163,14 @@ export class AutonomyRoutes {
         if (!actions) return json(res, 200, { actions: [] }), true;
         const q = url.searchParams;
         const since = q.get('since') ? Number(q.get('since')) : undefined;
-        const page = await actions.list(userId, { ...(q.get('task') ? { task: q.get('task')! } : {}), ...(q.get('surface') ? { surface: q.get('surface')! } : {}),
+        const agent = await this.agentScope(identity, ctx.token);
+        if (agent === 'none') return json(res, 200, { actions: [] }), true;
+        const listed = await actions.list(userId, { ...(q.get('task') ? { task: q.get('task')! } : {}), ...(agent ? { organizationId: agent.organizationId } : {}),
+          ...(q.get('surface') ? { surface: q.get('surface')! } : {}),
           ...(q.get('row') ? { row: q.get('row')! } : {}), ...(since !== undefined && Number.isFinite(since) ? { since } : {}),
           ...(q.get('cursor') ? { cursor: q.get('cursor')! } : {}), limit: Math.min(Number(q.get('limit')) || 50, 200) });
+        // An agent: only rows of tasks it may read (a page may come back shorter; its cursor still goes on from where it stopped).
+        const page = agent ? { ...listed, actions: (await Promise.all(listed.actions.map(async (a) => a.taskId && await agent.reads(a.taskId) ? a : undefined))).filter((a) => !!a) } : listed;
         const labels = new Map<string, Awaited<ReturnType<AutonomyRoutes['taskLabel']>>>();
         for (const id of new Set(page.actions.map((a) => a.taskId).filter((id): id is string => !!id))) labels.set(id, await this.taskLabel(id));
         return json(res, 200, { ...page, actions: page.actions.map((a) => ({ ...a, ...(a.taskId ? labels.get(a.taskId) : {}) })) }), true;
@@ -155,7 +180,15 @@ export class AutonomyRoutes {
         if (method !== 'POST') return json(res, 405, { error: 'POST /api/user/autonomy/actions/:id/undo' }), true;
         const actions = this.deps.autonomy.deps.actions;
         if (!actions) return json(res, 404, { error: 'No such action of yours' }), true;
-        const action = await actions.undo(userId, decodeURIComponent(undoAction[1]!), { by, mayLoosen: themself });
+        const id = decodeURIComponent(undoAction[1]!);
+        // An agent undoes only what its own task did (the person: anything of theirs).
+        if (!themself) {
+          const agent = await this.agentScope(identity, ctx.token);
+          const row = agent === 'none' ? undefined : await actions.get(userId, id);
+          if (!agent || agent === 'none' || !row || row.taskId !== agent.taskId)
+            return json(res, 403, { error: 'An agent may undo only what its own task did; the person undoes the rest.' }), true;
+        }
+        const action = await actions.undo(userId, id, { by, mayLoosen: themself });
         return json(res, 200, { action, autonomy: await this.view(userId, organizationId) }), true;
       }
       if (p === '/api/user/autonomy/release') {
