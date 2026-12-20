@@ -463,7 +463,7 @@ async function main() {
     siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
     log: (line) => console.warn(`[push] ${line}`) });
   const deliveryAdapters = {
-    browser: new BrowserDeliveryAdapter(),
+    browser: new BrowserDeliveryAdapter((userIds) => gateway.inboxChanged(userIds)),
     push: pushDelivery,
     ...(process.env.KARMAX_EMAIL_DELIVERY_URL ? { email: new WebhookDeliveryAdapter(process.env.KARMAX_EMAIL_DELIVERY_URL, 'email') } : {}),
     ...(process.env.KARMAX_SLACK_DELIVERY_URL ? { slack: new WebhookDeliveryAdapter(process.env.KARMAX_SLACK_DELIVERY_URL, 'slack') } : {}),

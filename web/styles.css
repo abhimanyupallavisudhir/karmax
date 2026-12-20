@@ -1516,6 +1516,10 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 .status-sec + .status-sec { margin-top: 7px; }
 .status-sh { display: flex; align-items: center; justify-content: space-between; margin: 0 0 1px; color: var(--ink-3); font-size: var(--fs-11); font-weight: 600; letter-spacing: .02em; }
 .status-sec[data-section="you"] .status-sh { color: var(--attention, var(--ink-3)); }
+/* Authorizer first: a held request's answers wait behind a quiet "Decide yourself"; what the Authorizer decided stays as a muted line. */
+.decide-yourself { color: var(--ink-3); font-weight: 400; }
+.decide-yourself:hover { color: var(--ink); }
+.authorizer-decided .approval-request-title { color: var(--ink-2); }
 .status-seen-all { padding: 0 4px; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); font: 500 var(--fs-11)/1.5 var(--font-ui); cursor: pointer; }
 .status-seen-all:hover, .status-seen-all:focus-visible { background: var(--tint); color: var(--ink); }
 .status-glyph { flex: none; width: 14px; margin-top: 1px; color: var(--ink-3); font: 700 var(--fs-12)/1.3 var(--font-ui); text-align: center; }

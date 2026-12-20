@@ -1,6 +1,6 @@
 # Authorizer first — design for approval (task #1632)
 
-This is a design only: nothing here ships. The screens were rendered by the real console (`web/`, through `tests/helpers/fake-console.cjs`) with fixtures, plus a design prototype, [prototype.js](prototype.js), appended to `app.js` by [shoot.cjs](shoot.cjs). Rebuild them with `node design/authorizer-first/shoot.cjs && node design/authorizer-first/sheet.cjs`.
+Built on task #1632 after the owner approved these screens (2026-12-20). The screens are rendered by the real console (`web/`, through `tests/helpers/fake-console.cjs`) with fixtures by [shoot.cjs](shoot.cjs); `before/` is the same fixture drawn by the console before the change (`CONSOLE_APP_JS`). Rebuild them with `node design/authorizer-first/shoot.cjs && node design/authorizer-first/sheet.cjs`, and the before shots with `git show <base>:web/app.js > /tmp/before.js && CONSOLE_APP_JS=/tmp/before.js ONLY=deciding node design/authorizer-first/shoot.cjs design/authorizer-first/before`. The shipped behaviour is described in the wiki's features/authorizer-first.
 
 ## Evidence (read from #1563, #1566 and #1496's events)
 

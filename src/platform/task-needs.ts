@@ -3,6 +3,7 @@ import type { KarmaxEvent, TaskNeeds } from '../domain/types.js';
 import { DEFAULT_URGENCY, urgencyRank } from '../domain/types.js';
 import { DECISION_KIND_NAMES } from '../domain/decision-kinds.js';
 import type { RequestRecord } from '../domain/task-asks.js';
+import { activeHold, readRequestHold, requestHoldKey } from '../domain/authorizer-hold.js';
 import { taskRequests, type TaskRequestsOptions } from './task-asks.js';
 
 /**
@@ -63,8 +64,11 @@ export async function computeTaskNeeds(store: Store, taskId: string): Promise<{ 
     ...requests.map((request) => urgencies.get(request.id) ?? urgencyRank(DEFAULT_URGENCY['approval-requested'])),
     // A Status card's step asks no louder than normal; a request, as it was asked.
     ...(steps ? [urgencyRank('normal')] : []));
+  // Authorizer first: the requests people are not told of yet, while their Authorizer decides.
+  const holds = await Promise.all(asking.map(async (request) => activeHold(readRequestHold(await store.kvGet(requestHoldKey(taskId, request.id))))));
+  const until = holds.flatMap((hold) => hold ? [hold.until] : []);
   return { scope, open: requests, needs: { kinds: orderKinds([...asking.map((request) => request.kind), ...(steps || asking.length < requests.length ? ['step'] : [])]),
-    open: asking.length, urgency } };
+    open: asking.length, urgency, ...(until.length ? { held: until.length, heldUntil: Math.min(...until) } : {}) } };
 }
 
 /**
@@ -77,7 +81,7 @@ export function coarseNeeds(needs: TaskNeeds): TaskNeeds {
 }
 
 /** The event types after which a task's requests or steps may have opened or closed. */
-const NEEDS_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^mcp\.elicitation-(?:requested|resolved|dismissed)$|^spend\.|^review\.updated$|^status\.updated$|^ask\.(?:dismissed|withdrawn)$|^task\.(?:cancelled|deleted)$/;
+const NEEDS_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^mcp\.elicitation-(?:requested|resolved|dismissed)$|^spend\.|^review\.updated$|^status\.updated$|^ask\.(?:dismissed|withdrawn)$|^task\.(?:cancelled|deleted)$|^avatar\.decision-(?:called|missing)$/;
 export function affectsNeeds(event: Pick<KarmaxEvent, 'type' | 'payload'>): boolean {
   if (event.type === 'view.updated') return SETTLED.has(String((event.payload as Record<string, unknown> | undefined)?.status ?? ''));
   return NEEDS_EVENT.test(event.type);

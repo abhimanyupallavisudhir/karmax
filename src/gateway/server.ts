@@ -9671,6 +9671,17 @@ export class Gateway {
             { organizationId, requestId: repositoryAccessResolution[1]!, action }));
         } catch (error) { return this.badRequest(res, error); }
       }
+      // An Authorizer asks people to decide a request it was called in for (Authorizer first, KarmaxApi.deferAvatarDecision).
+      const avatarDefer = p.match(/^\/api\/tasks\/([^/]+)\/requests\/([^/]+)\/defer$/);
+      if (avatarDefer && method === 'POST') {
+        const b = await this.body(req);
+        try {
+          return this.json(res, 200, await api.deferAvatarDecision(token, { taskId: decodeURIComponent(avatarDefer[1]!),
+            requestId: decodeURIComponent(avatarDefer[2]!), reason: b.reason }));
+        } catch (error) {
+          return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       const permissionResolution = p.match(/^\/api\/permission-requests\/([^/]+)\/resolve$/);
       if (permissionResolution && method === 'POST') {
         const organizationId = String(url.searchParams.get('organizationId') ?? '');

@@ -42,6 +42,7 @@ function extractConst(name) {
     extractFn('needsYou'),
     extractFn('accountWaitReason'),
     extractFn('waitDeadline'),
+    extractFn('heldOnly'),
     extractFn('conversationPresence'),
     ...['setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText'].map(extractFn),
     'var S = { taskEvents: [] };',
