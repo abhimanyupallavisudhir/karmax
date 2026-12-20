@@ -2,7 +2,12 @@
  * decide() latency (wiki features/autonomy § decide(); the phase-1 targets:
  * p50 < 50 µs, p95 < 2 ms). One person with a customized table and 200
  * exceptions; a task with its own field, created by another task with one;
- * a browser action on a site with an exception.
+ * a browser action on a site with an exception, and one action of each surface
+ * phase 2 put on decide() (wiki features/autonomy § Surfaces): an app read and a
+ * Gmail send through a person's account (the catalogue's classification inside the
+ * timed call, as AppAutonomy.call does it), a vault item's use, a payment from the
+ * person's own card (Money at the card, within budget) and a Lending ask (an
+ * own task's permission request, Lending: Do).
  *
  * - warm: the person's table, the task chain and the Authorizer cached (what a
  *   working task sees: every read is a Map lookup).
@@ -22,6 +27,8 @@ import pg from 'pg';
 import { Store } from '../src/store/db.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
 import type { Action, Actor } from '../src/platform/autonomy/decide.js';
+import { classifyAppTool } from '../src/domain/app-catalogue.js';
+import { itemPlace } from '../src/platform/autonomy/items.js';
 
 const calls = Number(process.argv[2] ?? 20_000);
 const postgresUrl = process.argv[3] ?? process.env.KARMAX_TEST_POSTGRES_URL;
@@ -45,37 +52,62 @@ const { store, done, name } = await open();
 try {
   const org = (await store.createOrganization({ name: 'Bench', ownerUserId: 'ada' })).id;
   const project = await store.createProject('Bench', {}, org);
-  const autonomy = createAutonomy(store);
+  // (A fixed budget: the spend surface read its task's budget before phase 2 too; the cold numbers leave that read out.)
+  const autonomy = createAutonomy(store, { budget: async () => ({ remaining: 1_000_000, currency: 'usd' }) });
   const tables = autonomy.deps.tables;
   await tables.change({ kind: 'user', id: 'ada' }, (t) => ({
-    ...t, preset: 'balanced', cells: { act: 'ask' },
+    ...t, preset: 'balanced',
     exceptions: Array.from({ length: 200 }, (_, i) => ({ id: `e${i}`, rows: ['act' as const], place: { kind: 'site' as const, key: `site${i}.example` },
-      cell: i % 3 ? 'do' as const : 'block' as const, kinds: ['send' as const], at: 0, by: 'user:ada', via: 'profile' as const })),
+      cell: i % 3 ? 'do' as const : 'block' as const, kinds: ['send' as const], at: 0, by: 'user:ada', via: 'profile' as const })).concat([
+      // The kinds of exception phase 2 writes: an app's "Always allow this here", an item's, a card's Money and Lending: Do.
+      { id: 'gmail', rows: ['sensitive'], place: { kind: 'app', key: 'gmail' }, cell: 'do', kinds: ['send'], at: 0, by: 'user:ada', via: 'card' },
+      { id: 'card', rows: ['money'], place: itemPlace('card_1'), cell: 'do', at: 0, by: 'user:ada', via: 'card' },
+    ] as never[]),
+    cells: { act: 'ask', lending: 'do' },
   }), { by: 'user:ada', via: 'profile', mayLoosen: true });
   const parent = await store.createTask({ projectId: project.id, title: 'Parent', workflow: 'just-do', workflowVersion: '1',
-    createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', autonomy: 'balanced' } });
+    createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', autonomy: 'full' } }); // (a field of its own; Balanced's would ask what the person's exceptions allow)
   const task = await store.createTask({ projectId: project.id, title: 'Child', workflow: 'just-do', workflowVersion: '1',
     createdBy: { kind: 'user', userId: 'ada' }, parentTaskId: parent.id, params: { prompt: '', autonomy: 'same' } } as never);
   const actor: Actor = { taskId: task.id, personUserId: 'ada', organizationId: org, projectId: project.id, principal: `task:${task.id}` };
-  const action: Action = { surface: 'browser', row: 'act', kind: 'send', place: { kind: 'site', key: 'site100.example' }, what: 'Send', outward: true };
+  const owner = { kind: 'user' as const, userId: 'ada' };
+  const account = { id: 'conn_1', label: 'ada@gmail' };
+  const app = (tool: string, args: Record<string, unknown>) => () => {
+    const cls = classifyAppTool({ toolkit: 'gmail' }, tool, args);
+    return { surface: 'app', row: cls.row, ...(cls.kind ? { kind: cls.kind } : {}), place: cls.place, ...(cls.recipients ? { recipients: cls.recipients } : {}),
+      resource: account, owner, what: tool, outward: !cls.read } as Action;
+  };
+  const surfaces: Record<string, () => Action> = {
+    browser: () => ({ surface: 'browser', row: 'act', kind: 'send', place: { kind: 'site', key: 'site100.example' }, what: 'Send', outward: true }),
+    'app read': app('GMAIL_FETCH_EMAILS', { query: 'invoice' }),
+    'app send (Gmail, Always here)': app('GMAIL_SEND_EMAIL', { recipient_email: 'Bob@example.com', subject: 'Hi', body: 'Hello' }),
+    'vault use': () => ({ surface: 'vault', row: 'read', kind: 'use', place: itemPlace('vi_1'), resource: { id: 'vi_1', label: 'GitHub' }, owner, what: 'Use “GitHub”', outward: false }),
+    'spend (own card)': () => ({ surface: 'spend', row: 'money', kind: 'purchase', place: itemPlace('card_1'), resource: { id: 'card_1', label: 'Visa ••4242' }, owner,
+      amount: { minor: 1_500, currency: 'usd' }, what: 'Pay Example with “Visa ••4242”', outward: true }),
+    'lending (permission)': () => ({ surface: 'permission', row: 'lending', kind: 'lend', owner, what: 'Lend project:write', outward: true }),
+  };
 
-  const run = async (cold: boolean, n: number) => {
+  const run = async (make: () => Action, cold: boolean, n: number) => {
     const samples: number[] = [];
     for (let i = 0; i < n; i++) {
       if (cold) { tables.forget(); autonomy.forgetTask(); autonomy.forgetAuthorizer(); }
       const start = process.hrtime.bigint();
-      const verdict = await autonomy.decide(actor, action);
+      const verdict = await autonomy.decide(actor, make());
       samples.push(micros(process.hrtime.bigint() - start));
       if (verdict.verdict !== 'allow') throw new Error(`unexpected verdict ${JSON.stringify(verdict)}`);
     }
     samples.sort((a, b) => a - b);
     return { calls: n, p50_us: +percentile(samples, 0.5).toFixed(2), p95_us: +percentile(samples, 0.95).toFixed(2), p99_us: +percentile(samples, 0.99).toFixed(2) };
   };
-  await run(false, 2_000); // JIT warm-up
-  const warm = await run(false, calls);
-  const cold = await run(true, Math.min(calls, 5_000));
-  const result = { store: name, at: new Date().toISOString(), node: process.version, exceptions: 200, warm, cold,
-    targets: { p50_us: 50, p95_us: 2_000 }, met: warm.p50_us < 50 && warm.p95_us < 2_000 && cold.p95_us < 2_000 };
+  const bySurface: Record<string, { warm: Awaited<ReturnType<typeof run>>; cold: Awaited<ReturnType<typeof run>> }> = {};
+  for (const [surface, make] of Object.entries(surfaces)) {
+    await run(make, false, 2_000); // JIT warm-up
+    bySurface[surface] = { warm: await run(make, false, calls), cold: await run(make, true, Math.min(calls, 5_000)) };
+  }
+  const { warm, cold } = bySurface.browser!;
+  const met = Object.values(bySurface).every((r) => r.warm.p50_us < 50 && r.warm.p95_us < 2_000 && r.cold.p95_us < 2_000);
+  const result = { store: name, at: new Date().toISOString(), node: process.version, exceptions: 202, warm, cold, surfaces: bySurface,
+    targets: { p50_us: 50, p95_us: 2_000 }, met };
   console.log(JSON.stringify(result, null, 2));
   const out = path.join('benchmarks', 'results', `autonomy-decide-${name}.json`);
   fs.mkdirSync(path.dirname(out), { recursive: true });
