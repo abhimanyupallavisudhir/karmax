@@ -5867,7 +5867,11 @@ export class KarmaxApi {
     if (!decided.mayDecide || decided.shortcuts) return decided;
     const shortcuts = await this.requestShortcuts(speakingUser(reader), raw, task.id, organizationId);
     // The one ask card: Allow once · Deny · Always ▾ together, Allow once and Deny through the request's own route.
-    return shortcuts ? { ...decided, ...shortcuts, ...(decided.actions?.length ? {} : { actions: requestCardActions(raw, organizationId) }) } : decided;
+    if (!shortcuts) return decided;
+    // Its answers are the card's Allow once · Deny (a payment's old Approve · Always · Deny too: Always ▾ is its Always now),
+    // unless it asks something else first (a card the task may not use yet, money to add).
+    const card = decided.actions?.some((action) => ['Pay once', 'Retry'].includes(action.label)) ? [] : requestCardActions(raw, organizationId);
+    return { ...decided, ...shortcuts, ...(card.length ? { actions: card } : {}) };
   }
 
   /**
@@ -7925,7 +7929,7 @@ export class KarmaxApi {
     view: TaskView,
     resumeStage: Stage,
     pausedForHuman = false,
-    humanWait?: { audience: string[]; detail: string },
+    humanWait?: { audience: string[]; detail: string; reason?: 'request' },
     reviewConfirmed = false,
   ): Promise<TaskRecoveryCheckpoint> {
     const saved = view.state?.transitionCheckpoint as TaskRecoveryCheckpoint | undefined;
@@ -7963,6 +7967,7 @@ export class KarmaxApi {
       ? {
           audience: view.waitingFor.audience?.length ? [...view.waitingFor.audience] : ['@creator'],
           detail: view.waitingFor.detail ?? `Paused during ${resumeStage}`,
+          ...(view.waitingFor.reason === 'request' ? { reason: 'request' as const } : {}),
         }
       : { audience: ['@creator'], detail: `Paused during ${resumeStage}` });
     const preservesHeldQuestion = pausedForHuman
@@ -8016,7 +8021,7 @@ export class KarmaxApi {
           }
         : {}),
       ...(pausedForHuman ? { pausedForHuman: true } : {}),
-      ...(preservesHeldQuestion ? { humanWait: { audience: [...held.audience], detail: held.detail } } : {}),
+      ...(preservesHeldQuestion ? { humanWait: { audience: [...held.audience], detail: held.detail, ...(held.reason ? { reason: held.reason } : {}) } } : {}),
       ...(reviewConfirmed ? { reviewConfirmed: true } : {}),
     };
   }
@@ -8226,7 +8231,7 @@ export class KarmaxApi {
     view: TaskView,
     resumeStage: Stage,
     pausedForHuman = false,
-    humanWait?: { audience: string[]; detail: string },
+    humanWait?: { audience: string[]; detail: string; reason?: 'request' },
     reviewConfirmed = false,
   ): Promise<TaskView> {
     await this.waitForTerminalCleanup(task, view);
@@ -8272,6 +8277,7 @@ export class KarmaxApi {
             kind: 'human',
             audience: input.recovery.humanWait?.audience ?? ['@creator'],
             detail: input.recovery.humanWait?.detail ?? `Paused during ${resumeStage}`,
+            ...(input.recovery.humanWait?.reason ? { reason: input.recovery.humanWait.reason } : {}),
           }
         : undefined,
       agentTurn: undefined,
@@ -9667,6 +9673,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
         await this.startTransitionReplacement(task, view, view.stage, true, {
           audience: request.audience,
           detail: `${(await this.permissionAskOf(request, taskAgent(task))).question} — ${request.reason}`,
+          // Its Status item is the request itself (one card per intent): the wait is not listed again.
+          reason: 'request',
         });
       }
       const approved = autoUser ? await this.autoApprovePermission(request, task, autoUser, project.organizationId) : false;

@@ -22596,7 +22596,7 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
 // question or a failure opens in the Status tab instead.
 function statusCardActionsHtml(item) {
   if (S.publicView || !askDecidable(item) || item.form || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
-  return `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${item.actions.map((action, index) =>
+  return `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${statusAskWhy(item)}${item.actions.map((action, index) =>
     askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}${statusAskAlways(item)}</span>`;
 }
 // A browser ask decide() raised is the one ask card wherever it is answered: its
@@ -22606,6 +22606,12 @@ function statusAskCardAttrs(item) {
   if (!item.shortcuts?.length && !item.noAuthorizer) return '';
   const body = item.shortcuts?.[0]?.route?.body || {};
   return ` data-ask-card="${esc(body.card || item.requestId || '')}" data-ask-task="${esc(body.task || S.view?.taskId || '')}"`;
+}
+// An ask card says why, in the agent's own words (its item's body), as askCard does.
+function statusAskWhy(item) {
+  if ((!item.shortcuts?.length && !item.noAuthorizer) || !item.body || item.done) return '';
+  const why = String(item.body).replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
+  return why ? `<div class="ask-why" title="The agent’s own words">“${esc(why)}”</div>` : '';
 }
 function statusAskAlways(item) {
   return askAlwaysHtml(item.shortcuts) + (item.noAuthorizer ? `<span class="ask-note">${askNoAuthorizerHtml()}</span>` : '');
@@ -41756,7 +41762,8 @@ const AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read freely and ask bef
   ['delegated', 'Delegated', 'Like Balanced, but your Authorizer decides sensitive places, security and lending. Money still asks you.'],
   ['full', 'Full', 'Agents do everything without asking, money within each task’s budget.']];
 const AUTONOMY_CELLS = [['do', 'Do'], ['authorizer', 'Authorizer'], ['ask', 'Ask me']];
-const AUTONOMY_KIND_WORDS = { open: 'open', download: 'downloads', upload: 'uploads', send: 'send', post: 'post', delete: 'delete', purchase: 'pay', account: 'account changes', share: 'lend' };
+const AUTONOMY_KIND_WORDS = { open: 'open', download: 'downloads', upload: 'uploads', send: 'send', post: 'post', delete: 'delete', purchase: 'pay', account: 'account changes', share: 'lend',
+  use: 'use', reveal: 'see', answer: 'its questions', lend: 'lend', connect: 'connect' };
 function profileAutonomyPane() {
   return `<div class="personal-section autonomy-pane" id="profile-autonomy" data-personal="autonomy">
       <div class="section-sub">Autonomy ${conceptTip('autonomy')}</div>

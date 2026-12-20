@@ -1413,7 +1413,7 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 /* A one-click request's buttons, on their own line under its title. */
 .todo-item:has(> .todo-ask-actions) { flex-wrap: wrap; }
 .todo-ask-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; padding: 2px 0 2px 21px; }
-.todo-ask-actions .ask-note { flex-basis: 100%; }
+.todo-ask-actions .ask-note, .todo-ask-actions .ask-why { flex-basis: 100%; margin-top: 0; }
 .todo-item.done .todo-text { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .todo-item.muted .todo-text, .todo-ov-item.muted .todo-ov-title { color: var(--ink-3); }
 .todo-h-tools { display: inline-flex; gap: 2px; }
@@ -6559,6 +6559,11 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 #profile-personal .personal-sites { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #profile-personal .personal-sites { font-size: var(--fs-12); font-weight: normal; }
 #profile-personal .personal-row .setting-value { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+/* A phone: the item's name on its line, who sees it and its buttons on the next. */
+@media (max-width:560px) {
+  #profile-personal .personal-row .setting-label, #profile-personal .personal-avatars .setting-label { width: 100%; }
+  #profile-personal .personal-row { flex-wrap: wrap; }
+}
 #profile-personal .personal-select { font-size: var(--fs-12); padding: 2px 4px; width: auto; max-width: 14rem; }
 #profile-personal .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 #profile-personal .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }

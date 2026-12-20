@@ -71,6 +71,9 @@ export function requestCardActions(raw: { kind: string; request: { id: string } 
       : raw.kind === 'authorization' ? [`/api/authorization-requests/${id}/resolve`, 'approve', 'deny']
         : raw.kind === 'repository-access' ? [`/api/repository-access-requests/${id}/resolve`, 'approve', 'deny']
           : raw.kind === 'connection' ? [`/api/connections/${id}/allow`, 'task', 'deny'] : [];
+  // A payment: its own approve and deny routes (every rule of its budget, card and merchant still holds there).
+  if (raw.kind === 'spend') return [{ label: 'Allow once', primary: true, route: { method: 'POST', path: `/api/payments/requests/${id}/approve`, body: {} } },
+    { label: 'Deny', route: { method: 'POST', path: `/api/payments/requests/${id}/deny`, body: {} } }];
   if (!base) return [];
   return [{ label: 'Allow once', primary: true, route: { method: 'POST', path: base + org, body: { action: allow } } },
     { label: 'Deny', route: { method: 'POST', path: base + org, body: { action: deny } } }];

@@ -2618,7 +2618,8 @@ export interface TaskRecoveryCheckpoint {
   pausedForHuman?: boolean;
   /** Exact routing and question for a cross-cutting human hold. This belongs to
    * the checkpoint because the replacement workflow republishes its own view. */
-  humanWait?: { audience: string[]; detail: string };
+  /** `reason: 'request'`: it waits on a request listed as itself (a permission), so its question is not listed again. */
+  humanWait?: { audience: string[]; detail: string; reason?: 'request' };
   /** The human already approved the Review represented by this checkpoint.
    * The replacement must still verify that the reopened PR heads match. */
   reviewConfirmed?: boolean;

@@ -91,7 +91,7 @@ export class AppAutonomy {
     if (!elicitations) return { refused: 'tavya cannot ask the account’s owner here (no vault): not done.' };
     const task = await this.deps.store.getTask(call.taskId).catch(() => undefined);
     const ref = task?.num != null ? `task #${task.num}` : 'this task';
-    const message = `Let ${ref} **${action.what}**?`;
+    const message = `Let ${ref} **${action.what.replace(/^./, (c) => c.toLowerCase())}**?`;
     const outcome = await elicitations.ask({
       organizationId: call.organizationId, projectId: call.projectId, taskId: call.taskId, role: call.role,
       source: { kind: 'account', connectionId: call.account.id, label: cls.app?.name ?? call.account.label,
