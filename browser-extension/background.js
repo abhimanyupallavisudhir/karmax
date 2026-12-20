@@ -279,7 +279,11 @@ async function onMessage(ws, data) {
     clearTimeout(waiting.timer);
     return message.ok ? waiting.resolve(message.data) : waiting.reject(new Error(message.error || 'failed'));
   }
-  if (message.type === 'result-of') return reply(ws, { type: 'result', id: message.id, ok: true, data: await receiptOf(String(message.of ?? '')) });
+  if (message.type === 'result-of') {
+    // Storage failing to read is no receipt: tavya then says "check the page" (the safe side).
+    const data = await receiptOf(String(message.of ?? '')).catch((error) => { console.warn('[tavya] receipt unreadable', error); return { receipt: 'unknown' }; });
+    return reply(ws, { type: 'result', id: message.id, ok: true, data });
+  }
   if (message.type === 'welcome' || message.type === 'policy') {
     await setLocal({ user: message.user ?? (await local('user')).user, policy: message.policy, consoleHosts: message.consoleHosts ?? [] });
     // tavya has spoken on stopping: a Resume made while away is settled (taken, or a newer stop made elsewhere wins).
@@ -293,7 +297,7 @@ async function onMessage(ws, data) {
   if (message.type === 'command') {
     const started = Date.now();
     const kept = typeof message.id === 'string' && !READS.has(message.name) && message.task?.id;
-    if (kept) await keepReceipt(message.id, { state: 'running' });
+    if (kept) await keepReceiptOrSay(message.id, { state: 'running' });
     let answer;
     try {
       answer = { type: 'result', id: message.id, ok: true, data: await run(message) };
@@ -302,7 +306,7 @@ async function onMessage(ws, data) {
     } finally {
       if (Date.now() - started > 0) void badge();
     }
-    if (kept) await keepReceipt(message.id, { state: 'done', answer });
+    if (kept) await keepReceiptOrSay(message.id, { state: 'done', answer });
     // On the socket it came on: if that one died meanwhile, tavya asks the one that is back (`result-of`).
     reply(ws, answer);
   }
@@ -328,6 +332,15 @@ function keepReceipt(id, receipt) {
   });
   receiptsWrite = next.catch(() => {});
   return next;
+}
+
+// A receipt that cannot be written (session storage full, a storage error) never
+// keeps a command from running or its answer from being sent. 'running' not kept =
+// no receipt: a later result-of says 'unknown' and the agent checks the page;
+// 'done' not kept leaves 'running' = 'interrupted', the same. Neither sends a click twice.
+async function keepReceiptOrSay(id, receipt) {
+  try { await keepReceipt(id, receipt); }
+  catch (error) { console.warn(`[tavya] receipt ${receipt.state} of ${id} not kept`, error); }
 }
 
 async function receiptOf(id) {

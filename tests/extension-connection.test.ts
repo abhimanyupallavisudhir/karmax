@@ -301,6 +301,44 @@ describe('the extension comes back by itself, and nothing is done twice (tavya #
     expect(asked('never-sent')!.data).toEqual({ receipt: 'unknown' });
   });
 
+  it('a receipt that cannot be written never swallows the answer: the command runs, answers, and a later result-of says unknown', async () => {
+    await start();
+    const ws = FakeSocket.all[0]!;
+    await welcomed(ws);
+    // The task's page 7 is tab 7 in its group; closing it is a command that acts.
+    sessionArea.agents = { tabs: { 7: { taskId: 'task_1', pageId: 7 } }, tasks: { task_1: { groupId: 3, selected: 7 } }, windowId: 1 };
+    const removed: number[] = [];
+    overrides['tabs.get'] = async (id: number) => ({ id, groupId: 3 });
+    overrides['tabs.remove'] = async (id: number) => { removed.push(id); };
+    overrides['debugger.sendCommand'] = async (_target: unknown, method: string) => (method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'main' } } } : {});
+    // Session storage refuses the receipts (its quota is full); everything else is written as usual.
+    const session = (globalThis as any).chrome.storage.session;
+    const set = session.set;
+    overrides['storage.session'] = { ...session, set: async (values: Record<string, unknown>) => {
+      if ('receipts' in values) throw new Error('QUOTA_BYTES quota exceeded');
+      return set(values);
+    } };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    ws.from({ type: 'command', id: 'cmd-1', name: 'close_page', args: { page_id: 7 }, task: { id: 'task_1', num: 1 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(removed).toEqual([7]);
+    expect(ws.sent.find((m) => m.type === 'result' && m.id === 'cmd-1')).toEqual({ type: 'result', id: 'cmd-1', ok: true, data: { closed: 7 } });
+    expect(sessionArea.receipts).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('receipt running of cmd-1 not kept'), expect.any(Error));
+    // No receipt: tavya is told 'unknown' (the agent checks the page), never that it can send the click again.
+    ws.from({ type: 'result-of', id: 'q-1', of: 'cmd-1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.sent.find((m) => m.type === 'result' && m.id === 'q-1')!.data).toEqual({ receipt: 'unknown' });
+    // Receipts that cannot even be read answer the same, and still answer.
+    overrides['storage.session'] = { ...session, get: async (keys?: string | string[]) => {
+      if (keys === 'receipts') throw new Error('storage unavailable');
+      return session.get(keys);
+    } };
+    ws.from({ type: 'result-of', id: 'q-2', of: 'cmd-1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.sent.find((m) => m.type === 'result' && m.id === 'q-2')).toEqual({ type: 'result', id: 'q-2', ok: true, data: { receipt: 'unknown' } });
+  });
+
   it('keeps the last 50 receipts only', async () => {
     await start();
     const ws = FakeSocket.all[0]!;
