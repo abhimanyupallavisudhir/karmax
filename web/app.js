@@ -6546,10 +6546,21 @@ async function signInRefusal(res) {
   return /[.!?]$/.test(said) ? said : `${said.charAt(0).toUpperCase()}${said.slice(1)}.`;
 }
 
+// ── Toasts ───────────────────────────────────────────────────────────────────
+// One component for every passing message (wiki features/settings-design § Toasts).
+// How long each kind stays, in ms: an error is often a form's only feedback and
+// may need reading twice; an action (Undo, Reload, Report…) needs time to decide.
+// Twice what they were until 2026-12 (3.2 s, 6.5 s, 9 s): people could not read them.
+const TOAST_MS = { info: 6400, action: 13000, error: 18000 };
+// At most this many at once: a burst of failures drops the oldest, never the page.
+const TOAST_LIMIT = 5;
 function toast(msg, err = false, action) {
   const t = document.createElement('div');
   t.className = 'toast' + (err ? ' err' : '');
+  // Errors interrupt (assertive); the rest wait their turn in #toasts' polite region.
+  if (err) t.setAttribute('role', 'alert');
   const span = document.createElement('span');
+  span.className = 'toast-text';
   span.textContent = err ? plainError(msg) : msg;
   if (msg?.exact || span.textContent !== String(msg)) span.title = String(msg?.exact ?? msg); // the exact text, for whoever reports it
   t.appendChild(span);
@@ -6558,9 +6569,7 @@ function toast(msg, err = false, action) {
   // and is never done for them (it would lose a half-typed message) (pramana#292).
   if (err && !action) action = (S.consoleOutdated ? { label: 'Reload', fn: () => location.reload() } : undefined)
     ?? setupFix(String(msg?.message ?? msg ?? '')) ?? reportAction(msg);
-  // An optional action (e.g. Undo) — gives the toast a clickable button and more
-  // dwell time. Backward-compatible: existing toast(msg[, err]) calls are unchanged.
-  // An action with an `href` is a link (so it opens in a new tab too) instead.
+  // An optional action (e.g. Undo): a button, or a link when it has an `href` (so it opens in a new tab too).
   if (action) {
     const btn = document.createElement(action.href ? 'a' : 'button');
     btn.className = 'toast-action';
@@ -6573,20 +6582,56 @@ function toast(msg, err = false, action) {
     btn.addEventListener('click', () => { setTimeout(() => t.remove()); action.fn?.(); });
     t.appendChild(btn);
   }
-  if (err) {
-    // An error is often a form's only feedback and may need reading twice, so it
-    // dwells longer than a "Saved" and can be dismissed by hand, whatever it offers (Reload, Report).
-    const close = document.createElement('button');
-    close.className = 'toast-dismiss';
-    close.type = 'button';
-    close.setAttribute('aria-label', 'Dismiss');
-    close.textContent = '×';
-    close.addEventListener('click', () => t.remove());
-    t.appendChild(close);
-  }
-  $('#toasts').appendChild(t);
-  setTimeout(() => t.remove(), err ? 9000 : action ? 6500 : 3200);
+  // Only × (or Esc on it) puts a toast away: its text stays selectable for copying.
+  const close = document.createElement('button');
+  close.className = 'toast-dismiss';
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Dismiss');
+  close.textContent = '×';
+  close.addEventListener('click', () => t.remove());
+  t.appendChild(close);
+  t.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); t.remove(); } });
+  const stack = $('#toasts');
+  stack.appendChild(t);
+  const shown = stack.querySelectorAll(':scope > .toast');
+  for (let i = 0; i < shown.length - TOAST_LIMIT; i++) shown[i].remove();
+  dwell(t, err ? TOAST_MS.error : action ? TOAST_MS.action : TOAST_MS.info);
 }
+
+// A message that leaves by itself (a toast, a finished Files tray): a thin bar
+// along its bottom edge runs down its time, and it goes when the bar is empty.
+// The bar's animation is the timer, so the two never drift. It holds while the
+// pointer is on it, focus is in it, text in it is selected or the tab is hidden
+// (WCAG 2.2.1), and resumes with the time that was left.
+const dwelling = new Set();
+function dwell(box, ms, leave = () => box.remove()) {
+  const bar = document.createElement('div'); // not a span: tests read a toast's text as its spans
+  bar.className = 'dwell-bar';
+  bar.setAttribute('aria-hidden', 'true');
+  box.appendChild(bar);
+  const clock = bar.animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0)' }], { duration: ms, easing: 'linear', fill: 'forwards' });
+  const holds = new Set();
+  const entry = { box, sync };
+  function sync() {
+    if (!box.isConnected) { dwelling.delete(entry); clock.cancel(); return; }
+    holds.delete('hidden'); holds.delete('selected');
+    if (document.hidden) holds.add('hidden');
+    const selection = document.getSelection?.();
+    if (selection && !selection.isCollapsed && selection.rangeCount && box.contains(selection.getRangeAt(0).commonAncestorContainer)) holds.add('selected');
+    if (holds.size) { if (clock.playState === 'running') clock.pause(); }
+    else if (clock.playState === 'paused') clock.play();
+  }
+  const hold = (why, on) => { if (on) holds.add(why); else holds.delete(why); sync(); };
+  box.addEventListener('pointerenter', () => hold('pointer', true));
+  box.addEventListener('pointerleave', () => hold('pointer', false));
+  box.addEventListener('focusin', () => hold('focus', true));
+  box.addEventListener('focusout', (event) => { if (!box.contains(event.relatedTarget)) hold('focus', false); });
+  clock.finished.then(() => { dwelling.delete(entry); if (box.isConnected) leave(); }, () => {});
+  dwelling.add(entry);
+  sync();
+  return clock;
+}
+for (const type of ['visibilitychange', 'selectionchange']) globalThis.document?.addEventListener(type, () => { for (const entry of dwelling) entry.sync(); });
 
 // A request that failed where nothing caught it (a handler without its own
 // error path) is still told, instead of failing silently. Only failed
@@ -29662,8 +29707,9 @@ function filesTray(title, { cancel, background = false } = {}) {
         `<ul class="files-tray-list">${items.map((item) => typeof item === 'string' ? `<li title="${esc(item)}">${esc(item)}</li>`
           : `<li><span title="${esc(item.name)}">${esc(item.name)}</span>${item.tip ? policyTip(item.tip) : ''}</li>`).join('')}</ul>`);
       const close = $t('.files-tray-close');
-      close.setAttribute('aria-label', 'Dismiss'); close.title = 'Dismiss';
-      if (!failed) setTimeout(() => box.remove(), 3500);
+      close.setAttribute('aria-label', 'Dismiss'); close.title = 'Dismiss'; close.hidden = false;
+      // Twice the 3.5 s it once had, like every toast; held while read (dwell).
+      if (!failed) dwell(box, 7000);
     },
     remove() { ended = true; filesTrays.delete(tray); box.remove(); },
     // Nothing moving: no bar.
