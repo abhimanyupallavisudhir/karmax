@@ -1,18 +1,29 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Context } from '@temporalio/activity';
 import { WorldRegistry } from '../src/world/registry.js';
-import { MISSED_PARK_IDLE_MS, WorldLifecycleManager } from '../src/world/runners.js';
-import { branchUnpublished, checkpointStale } from '../src/world/checkpoint-staleness.js';
+import { MISSED_PARK, WorldLifecycleManager } from '../src/world/runners.js';
+import { checkpointStale } from '../src/world/checkpoint-staleness.js';
+import { makeCoreActivities } from '../src/activities/core.js';
+import { ProfileResolver } from '../src/agent/profiles.js';
 import type { TaskView } from '../src/domain/types.js';
 import { storeBackends } from './helpers/store-backends.js';
 
 /**
  * tavya#1599: the waiting-world park gave up when something held the world
  * for a moment, and nothing parked the world later: an E2B sandbox ran on
- * through a 7-day timer. The lifecycle sweep is the safety net: it parks a
- * waiting task's world left ready and idle for over 30 minutes, and says so.
+ * through a 7-day timer. The lifecycle sweep is the safety net: it hands a
+ * waiting task's world left ready and idle to the task's own park (here the
+ * activity itself; on tavya.io the parkWaitingTaskWorld workflow runs it), which
+ * checkpoints and parks it as any park does and says the sweep made it.
  */
+afterEach(() => { vi.restoreAllMocks(); });
+
 describe.each(storeBackends)('the sweep parks a waiting task\'s world that a park missed ($name)', ({ open }) => {
   async function fixture(options: { idleMs?: number; view?: Partial<TaskView> } = {}) {
+    // The task published its wait (and with it the fence its park checks), and
+    // its world last changed, this long ago.
+    const since = Date.now() - (options.idleMs ?? MISSED_PARK.idleMs + 60_000);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(since);
     const store = await open();
     const project = await store.createProject('Missed parks');
     const task = await store.createTask({ projectId: project.id, title: 'Wait', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'work' } });
@@ -23,43 +34,55 @@ describe.each(storeBackends)('the sweep parks a waiting task\'s world that a par
     const lease = await store.requestWorldLease({ runnerPoolId: 'test', organizationId: project.organizationId!,
       projectId: project.id, taskId: task.id, worldId: handle.id });
     await store.updateWorldMeta(handle, { worldLeaseId: lease.id });
-    const since = Date.now();
-    await store.saveView(task.id, { taskId: task.id, title: task.title, workflow: task.workflow, stage: 'do', status: 'waiting',
-      waitingFor: { kind: 'timer', detail: 'Waiting 10080 min', until: since + 7 * 86_400_000 }, world: handle, state: {},
-      messages: [], actions: [], updatedAt: since, ...options.view } as TaskView);
     const worlds = new WorldRegistry();
     let parked = false;
     const park = vi.fn(async () => { parked = true; return handle; });
-    worlds.register({ kind: 'e2b', capabilities: { remote: true }, parkable: true, open: vi.fn(), park,
+    worlds.register({ kind: 'e2b', capabilities: { remote: true }, parkable: true, open: vi.fn(async () => ({ handle }) as any), park,
       status: async () => parked ? 'parked' : 'ready' } as any);
     const runners = { release: vi.fn(async (id: string) => store.releaseWorldLease(id)), acquire: vi.fn(), reconcileWorldLeases: vi.fn() };
+    const checkpoint = vi.fn(async () => ({ id: 'checkpoint', generation: 1 }));
+    const core = makeCoreActivities({ store, worlds, runners: runners as any, adapters: new Map(), profiles: new ProfileResolver(store, 'mock'),
+      checkpoints: { checkpoint } as any });
+    const view = { taskId: task.id, title: task.title, workflow: task.workflow, stage: 'do', status: 'waiting',
+      waitingFor: { kind: 'timer', detail: 'Waiting 10080 min', until: since + 7 * 86_400_000 }, world: handle, state: {},
+      messages: [], actions: [], updatedAt: since, ...options.view } as TaskView;
+    await core.publishView(task.id, view, undefined, { separateLifecycle: true });
+    clock.mockRestore();
+    const parkWaiting = vi.fn((taskId: string, published: any, fence: string, swept: { idleMs: number }) =>
+      core.parkWaitingWorld(taskId, published, fence, swept));
     const lifecycle = new WorldLifecycleManager(store, worlds, {} as any, 60_000, undefined, runners as any);
-    const sweep = () => (lifecycle as any).parkMissedWaits(since + (options.idleMs ?? MISSED_PARK_IDLE_MS + 60_000));
-    const swept = async () => (await store.eventsSince(task.id, 0)).filter(event => event.type === 'world.park-swept');
-    return { store, project, task, handle, lease, worlds, park, runners, sweep, swept };
+    lifecycle.parkWaiting = parkWaiting;
+    const sweep = () => lifecycle.parkMissedWaits();
+    const events = async (type: string) => (await store.eventsSince(task.id, 0)).filter(event => event.type === type);
+    return { store, project, task, handle, lease, worlds, park, runners, checkpoint, core, view, lifecycle, parkWaiting, sweep, events,
+      setParked: () => { parked = true; } };
   }
 
-  it('parks it, frees its lease, and records world.park-swept with the wait and the idle time', async () => {
+  it('parks it through the task\'s own park: checkpoint, lease freed, world.parked and world.park-swept', async () => {
     const f = await fixture();
-    // The world was last used before the wait began: idle as long as the wait.
-    await f.sweep();
+    // The sweep's park runs in a workflow of its own, not the task's run.
+    await f.store.patchTaskParams(f.task.id, { _workflowRunId: 'the-task-run' });
+    vi.spyOn(Context, 'current').mockReturnValue({ info: { workflowExecution: { runId: 'the-sweep-run' }, activityType: 'parkWaitingWorld' },
+      cancellationSignal: new AbortController().signal, heartbeat: () => undefined } as any);
+    expect(await f.sweep()).toBe(1);
+    expect(f.parkWaiting).toHaveBeenCalledWith(f.task.id, expect.objectContaining({ status: 'waiting', updatedAt: f.view.updatedAt }),
+      expect.any(String), { idleMs: expect.any(Number) });
+    expect(f.checkpoint).toHaveBeenCalledOnce();
     expect(f.park).toHaveBeenCalledOnce();
     expect(await f.store.worldState(f.handle.id)).toBe('parked');
     expect((await f.store.worldLease(f.lease.id))?.state).not.toBe('active');
     expect((await f.store.currentWorld(f.handle.id))?.meta?.worldLeaseId).toBeFalsy();
-    expect((await f.swept()).map(event => event.payload)).toEqual([expect.objectContaining({
+    expect(await checkpointStale(f.store, f.handle)).toBe(false);
+    expect((await f.events('world.parked')).map(event => event.payload)).toEqual([expect.objectContaining({ reason: 'timer' })]);
+    expect((await f.events('world.park-swept')).map(event => event.payload)).toEqual([expect.objectContaining({
       task: f.task.id, waitingFor: 'timer', idleMs: expect.any(Number) })]);
-    expect(((await f.swept())[0]!.payload as any).idleMs).toBeGreaterThanOrEqual(MISSED_PARK_IDLE_MS);
-    // No checkpoint and no push were made: hibernation must save it first, not trust older state.
-    expect(await checkpointStale(f.store, f.handle)).toBe(true);
-    expect(await branchUnpublished(f.store, f.handle)).toBeTruthy();
+    expect(((await f.events('world.park-swept'))[0]!.payload as any).idleMs).toBeGreaterThanOrEqual(MISSED_PARK.idleMs);
   });
 
-  it('leaves a world idle for less than 30 minutes to the task\'s own park', async () => {
-    const f = await fixture({ idleMs: MISSED_PARK_IDLE_MS - 60_000 });
-    await f.sweep();
-    expect(f.park).not.toHaveBeenCalled();
-    expect(await f.swept()).toEqual([]);
+  it('leaves a world idle for less than MISSED_PARK.idleMs to the task\'s own park', async () => {
+    const f = await fixture({ idleMs: MISSED_PARK.idleMs - 60_000 });
+    expect(await f.sweep()).toBe(0);
+    expect(f.parkWaiting).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -67,33 +90,75 @@ describe.each(storeBackends)('the sweep parks a waiting task\'s world that a par
     ['a job wait', { waitingFor: { kind: 'job', detail: 'Waiting for job-0000000a', until: Date.now() + 60_000 } }],
     ['a wait for a model login (jobs may still run there)', { waitingFor: { kind: 'account', detail: 'Held for higher-priority work' } }],
     ['a turn about to start', { waitingFor: { kind: 'agentSlot', detail: 'Starting agent' } }],
+    ['a turn running beside the wait', { agentTurn: { turnId: 'turn-1', role: 'do', state: 'running' } }],
+    ['a Reviewer at work while the task waits in Review', { stage: 'review', waitingFor: { kind: 'human', audience: ['@creator'] },
+      participants: [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 1 },
+        { key: 'confirm', label: 'Reviewer', role: 'confirm', state: 'running', messages: 0 }] }],
   ] as const)('leaves alone the world of %s', async (_name, view) => {
     const f = await fixture({ view: view as Partial<TaskView> });
-    await f.sweep();
+    expect(await f.sweep()).toBe(0);
     expect(f.park).not.toHaveBeenCalled();
     expect(await f.store.worldState(f.handle.id)).toBe('ready');
+  });
+
+  // SPEC §11.1: a branch's pull request is a task of its own whose agents work in its parent's world.
+  it('leaves alone a world whose pull request\'s agent is working in it, and parks it once that is idle too', async () => {
+    const f = await fixture();
+    const pr = await f.store.createTask({ projectId: f.project.id, parentTaskId: f.task.id, title: 'PR', workflow: 'software-dev',
+      workflowVersion: '1.0.0', params: { prompt: 'review', _shippedFrom: { taskId: f.task.id, checkout: 'karmax' } } } as any);
+    const prView = { taskId: pr.id, title: pr.title, workflow: pr.workflow, stage: 'review', status: 'active',
+      agentTurn: { turnId: 'turn-pr', role: 'confirm', state: 'running' }, world: { ...f.handle, meta: { ...f.handle.meta, pullRequest: 'karmax' } },
+      state: {}, messages: [], actions: [], updatedAt: f.view.updatedAt } as TaskView;
+    await f.store.saveView(pr.id, prView);
+    expect(await f.sweep()).toBe(0);
+    expect(f.park).not.toHaveBeenCalled();
+    await f.store.saveView(pr.id, { ...prView, status: 'waiting', agentTurn: undefined, waitingFor: { kind: 'human', audience: ['@creator'] } });
+    expect(await f.sweep()).toBe(1);
+    expect(f.park).toHaveBeenCalledOnce();
   });
 
   it('leaves alone a world something holds, or another lease uses', async () => {
     const held = await fixture();
     const release = await held.worlds.holdAccess(held.handle.id, 'GET /api/tasks/:id/files');
-    await held.sweep();
+    expect(await held.sweep()).toBe(0);
     release();
     expect(held.park).not.toHaveBeenCalled();
 
     const borrowed = await fixture();
     await borrowed.store.requestWorldLease({ runnerPoolId: 'test', organizationId: borrowed.project.organizationId!,
       projectId: borrowed.project.id, taskId: borrowed.task.id, worldId: borrowed.handle.id });
-    await borrowed.sweep();
+    expect(await borrowed.sweep()).toBe(0);
     expect(borrowed.park).not.toHaveBeenCalled();
-    expect(await borrowed.swept()).toEqual([]);
   });
 
-  it('runs as a step of every sweep', async () => {
+  // The sweep may reach a world the task's own park is still parking (it waited
+  // for the operation lock): that park did the accounting and said so.
+  it('says nothing when the task\'s own park got there first', async () => {
     const f = await fixture();
-    const lifecycle = new WorldLifecycleManager(f.store, f.worlds, {} as any, 60_000, undefined, f.runners as any);
-    await lifecycle.sweep(Date.now() + MISSED_PARK_IDLE_MS + 60_000);
+    f.setParked();
+    expect(await f.sweep()).toBe(1);
+    expect(f.park).not.toHaveBeenCalled();
+    expect(await f.events('world.parked')).toEqual([]);
+    expect(await f.events('world.park-swept')).toEqual([]);
+  });
+
+  it('parks nothing once the task has published again', async () => {
+    const f = await fixture();
+    const fence = await f.store.kvGet(`view-lifecycle:${f.task.id}`);
+    await f.core.publishView(f.task.id, { ...f.view, updatedAt: f.view.updatedAt + 1 }, undefined, { separateLifecycle: true });
+    await f.core.parkWaitingWorld(f.task.id, { ...f.view } as any, fence as string, { idleMs: MISSED_PARK.idleMs });
+    expect(f.park).not.toHaveBeenCalled();
+  });
+
+  it('runs as a step of every sweep, and only where a park can run', async () => {
+    const f = await fixture();
+    await f.lifecycle.sweep();
     expect(f.park).toHaveBeenCalledOnce();
-    expect(await f.swept()).toHaveLength(1);
+    expect(await f.events('world.park-swept')).toHaveLength(1);
+
+    const g = await fixture();
+    g.lifecycle.parkWaiting = undefined; // No worker to run it (a store-only tool).
+    await g.lifecycle.sweep();
+    expect(g.park).not.toHaveBeenCalled();
   });
 });

@@ -69,7 +69,7 @@ import { activityDrain } from '../temporal/drain-signals.js';
 import { hostStats, hostMemoryTight } from './agent-slots.js';
 import { Store, type ViewPublicationOrder } from '../store/db.js';
 import { WorldRegistry } from '../world/registry.js';
-import { WORLD_OPERATION_WAIT, WorldBusy } from '../world/shared-coordination.js';
+import { WorldBusy } from '../world/shared-coordination.js';
 import { ProcessAnchorUnavailable, thisProcessOwner } from '../util/process-liveness.js';
 import { World, WorldHandle, WorldKind, WorldSpec, type WorldRepo, worldWorkingDirectory, type WorldDiagnosis } from '../world/types.js';
 import { finalizeMerge, MergeResult } from '../world/merge.js';
@@ -978,10 +978,20 @@ export function prCheckoutPhrase(handle: WorldHandle, pr: Pick<TaskPullRequest, 
 
 /** How long a waiting world's park waits for an access that holds the world
  * (a request reading it, an activity still in it) before it gives up and says
- * so (`world.park-deferred`, reason `in-use`), and how often it looks again.
- * Before tavya#1599 such a park gave up at once and silently: nothing parks a
- * waiting task's ready world later, so its machine ran on. */
-export const PARK_IN_USE_WAIT = { ms: WORLD_OPERATION_WAIT.activityMs, roundMs: 1_000 };
+ * so (`world.park-deferred`, reason `in-use`, naming the holder), and how
+ * often it looks again. Short, and never past the wait's own end (its
+ * `until`): the task's workflow awaits this park before its timers run on
+ * (publishTaskView), so a long wait here held up a timed pause, a sub-task's
+ * news and every other publication of the task. A world still held is the
+ * lifecycle sweep's (`MISSED_PARK.idleMs`, src/world/runners.ts), which runs
+ * this same park outside the task's workflow once nothing holds it. Before
+ * tavya#1599 such a park gave up at once and silently, and nothing parked the
+ * world later. */
+export const PARK_IN_USE_WAIT = { ms: 60_000, roundMs: 1_000 };
+
+/** A park the lifecycle sweep started for a wait whose own park missed it
+ * (tavya#1599): run by the `parkWaitingTaskWorld` workflow, not the task's. */
+export interface SweptPark { idleMs: number }
 
 export function makeCoreActivities(deps: CoreActivityDeps) {
   const { store, worlds, profiles } = deps;
@@ -2616,7 +2626,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return (await runOwnsTask(handle.id)) ? current : handle;
   }
 
-  async function maintainWaitingWorld(taskId: string, view: LifecyclePublication, fence: string, retryFailure = true): Promise<void> {
+  async function maintainWaitingWorld(taskId: string, view: LifecyclePublication, fence: string, retryFailure = true,
+    swept?: SweptPark): Promise<void> {
     const recorded = (view.world ?? view.state.recoveryWorld) as WorldHandle | undefined;
     const waitingWorld = recorded && await ownWorld(recorded);
     // A job wait needs the world running: parking would freeze the job.
@@ -2671,7 +2682,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return (await store.kvGet(`view-lifecycle:${taskId}`)) === fence
         && saved?.updatedAt === view.updatedAt && saved.status === view.status && saved.stage === view.stage
         && JSON.stringify(saved.waitingFor) === JSON.stringify(view.waitingFor)
-        && (!task?.params._workflowRunId || !ctx
+        // The sweep's park runs in a workflow of its own: the fence (renewed by
+        // every publication of any run) is what says the wait is still current.
+        && (swept || !task?.params._workflowRunId || !ctx
           || task.params._workflowRunId === ctx.info.workflowExecution?.runId);
     };
     const deferred = new Error('waiting-world maintenance superseded');
@@ -2679,6 +2692,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const maintain = async () => {
       if (!(await valid())) return;
       const before = await parkingTrace.measure('lifecycle.status', () => worlds.status(waitingWorld));
+      // The task's own park got there first (the sweep waited for its
+      // operation lock): it already did the accounting and said so.
+      if (swept && before !== 'ready') return;
       if (!(await valid())) return;
       // A wait for a model login comes between the end of the agent's pause
       // and its next turn: nobody chose it, and the jobs that pause watched
@@ -2753,23 +2769,30 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         (await store.setWorldState(((await store.currentWorld(waitingWorld.id)) ?? waitingWorld) as WorldHandle, 'parked'));
         (await worldEvent('world.parked', { provider: waitingWorld.kind, reason: view.waitingFor?.kind ?? view.stage,
           ...(accessWait ? { waitedForAccessMs: accessWait.waitedMs, heldBy: accessWait.holders } : {}) }));
+        // A park only the sweep made: a miss of any kind stays visible.
+        if (swept && before === 'ready') (await worldEvent('world.park-swept', { task: taskId,
+          waitingFor: view.waitingFor?.kind ?? view.status, idleMs: swept.idleMs }));
       }
     };
     try {
       // Keep quick replies and Review decisions out of expensive checkpoint work.
       // Do not hold the world's operation lock during this interruptible grace.
-      const idleUntil = Math.min(view.updatedAt + 15_000, Date.now() + 15_000);
+      // Neither the grace nor the wait for an access outlasts the wait itself:
+      // the workflow's timer runs on only once this park returns.
+      const waitEnds = typeof view.waitingFor?.until === 'number' ? view.waitingFor.until : Infinity;
+      const idleUntil = Math.min(view.updatedAt + 15_000, Date.now() + 15_000, waitEnds);
       while (Date.now() < idleUntil) {
         if (!(await valid()) && !inUse) return;
         await new Promise(resolve => setTimeout(resolve, Math.min(250, idleUntil - Date.now())));
       }
+      if (Date.now() >= waitEnds) return; // Over before it could park: nothing to save.
       // An access that holds the world (a request reading it, an activity
-      // still in it) is waited out, not taken as the end of the wait: nothing
-      // else parks a waiting task's ready world (tavya#1599). The wait is
-      // outside the operation lock, which its holder may need to finish (an
-      // opener pins the world, then opens it under that lock).
+      // still in it) is waited out briefly, not taken as the end of the wait
+      // (tavya#1599); one that outlasts PARK_IN_USE_WAIT is left to the sweep.
+      // The wait is outside the operation lock, which its holder may need to
+      // finish (an opener pins the world, then opens it under that lock).
       const waitStarted = Date.now();
-      const deadline = waitStarted + PARK_IN_USE_WAIT.ms;
+      const deadline = Math.min(waitStarted + PARK_IN_USE_WAIT.ms, waitEnds);
       for (;;) {
         while (!(await valid())) {
           if (!inUse) return;
@@ -9729,12 +9752,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
     },
 
-    async parkWaitingWorld(taskId: string, view: LifecyclePublication, fence: string): Promise<void> {
+    async parkWaitingWorld(taskId: string, view: LifecyclePublication, fence: string, swept?: SweptPark): Promise<void> {
       let ctx: ReturnType<typeof activityContext.current> | undefined;
       try { ctx = activityContext.current(); } catch { /* direct tests */ }
       ctx?.heartbeat({ phase: 'waiting-world' });
       const timer = ctx ? setInterval(() => ctx!.heartbeat({ phase: 'waiting-world' }), 5_000) : undefined;
-      try { await maintainWaitingWorld(taskId, view, fence); }
+      try { await maintainWaitingWorld(taskId, view, fence, true, swept); }
       finally { if (timer) clearInterval(timer); }
     },
 

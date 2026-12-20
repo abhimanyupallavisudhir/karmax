@@ -243,6 +243,28 @@ describe('separate waiting-world maintenance', () => {
       heldBy: ['GET /api/tasks/:id/agent-diagnostics'], waitedMs: expect.any(Number) })]);
   });
 
+  // The task's workflow awaits this park before its timers run on
+  // (publishTaskView): a park that waited 20 minutes for an access held up a
+  // timed pause, a sub-task's news and every other publication of the task
+  // (aa63a4bb2, CEO review). A world still held is the sweep's.
+  it('never waits for an access past the end of the wait it parks for, so a timed pause resumes on time', async () => {
+    const f = (await fixture('e2b'));
+    const pause = { ...f.view, waitingFor: { kind: 'timer' as const, detail: 'Waiting 1 min', until: Date.now() + 700 } };
+    const fence = await f.publish(pause);
+    const release = await f.worlds.holdAccess(f.handle.id, 'GET /api/tasks/:id/terminal');
+    const started = Date.now();
+    try { await f.core.parkWaitingWorld(f.task.id, lifecyclePublication(pause), fence!); }
+    finally { release(); }
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(f.park).not.toHaveBeenCalled();
+    const deferred = (await f.store.eventsSince(f.task.id, 0)).filter(event => event.type === 'world.park-deferred');
+    expect(deferred.map(event => event.payload)).toEqual([expect.objectContaining({ reason: 'in-use', heldBy: ['GET /api/tasks/:id/terminal'] })]);
+  });
+
+  it('waits for an access at most a minute, whatever the wait', () => {
+    expect(PARK_IN_USE_WAIT.ms).toBeLessThanOrEqual(60_000);
+  });
+
   it('keeps the world running while its agent waits on a job, even while asking for input, but parks a timed pause', async () => {
     const f = (await fixture());
     const onJob = { ...f.view, waitingFor: { kind: 'job' as const, detail: 'Waiting for job-0000000a', until: Date.now() + 60_000 } };

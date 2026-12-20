@@ -388,6 +388,9 @@ async function main() {
   const readyImages = readyImagesFor({ store, worlds, resources, githubApp, providerConnections,
     log: (line) => console.log(`[ready images] ${line}`) });
   worldLifecycle.readyImages = readyImages;
+  // A waiting world its task's own park left running is parked by that same park, in a workflow of its own (tavya#1599).
+  const { sweptParkStarter } = await import('./temporal/swept-park.js');
+  worldLifecycle.parkWaiting = sweptParkStarter(client, TASK_QUEUE);
   // The project Files page and the wiki's view of a parked task read through
   // one service, so a saved task world is read the same way everywhere.
   const { ProjectFiles, projectRepositoryCredential } = await import('./world/project-files.js');

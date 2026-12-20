@@ -114,7 +114,9 @@ export class SharedWorldCoordination {
   /** Who holds `worldId`'s access, in any process: each process that holds it
    * says so in `holders/<world>.<process>.json` while it does (tavya#1599: a
    * park in the worker could not tell which gateway request held a world).
-   * A file whose process is gone is removed. Never throws: labels are evidence,
+   * A file whose process is gone is removed here, when it is read: a process
+   * that dies holding a world leaves its file until someone asks who holds
+   * that world (its lock went with it). Never throws: labels are evidence,
    * never a decision. */
   accessHolders(worldId: string): string[] {
     const prefix = `${this.hash(worldId)}.`;
@@ -143,8 +145,10 @@ export class SharedWorldCoordination {
     const file = path.join(this.holdersDirectory, `${this.hash(worldId)}.${pidNamespace() ?? 'host'}-${process.pid}.json`);
     try {
       if (!labels.size) { fs.rmSync(file, { force: true }); return; }
+      // An owner another container cannot judge (no namespace, no anchor)
+      // would read as dead there and be removed: write no label instead.
       let owner: ProcessOwner;
-      try { owner = thisProcessOwner(); } catch { owner = { owner: process.pid }; }
+      try { owner = thisProcessOwner(); } catch { return; }
       fs.mkdirSync(this.holdersDirectory, { recursive: true, mode: 0o700 });
       const temporary = `${file}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       fs.writeFileSync(temporary, JSON.stringify({ owner, labels: [...labels.keys()] }), { mode: 0o600 });

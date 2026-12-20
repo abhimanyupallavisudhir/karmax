@@ -34,3 +34,14 @@ export async function publishTaskView(
     await core.recordEvent(taskId, 'world.warning', { warning: 'Waiting-world maintenance exhausted its retries' });
   }
 }
+
+/** The lifecycle sweep's park of a waiting task's world that the task's own
+ * park left running (an access held it past PARK_IN_USE_WAIT, or it was
+ * missed; tavya#1599): the same activity, with the task's last publication and
+ * its fence, in a workflow of its own so the task waits on nothing. It parks
+ * only if that publication is still the task's latest, and records
+ * `world.park-swept`. Started by src/temporal/swept-park.ts. */
+export async function parkWaitingTaskWorld(taskId: string, view: Parameters<coreActivities['parkWaitingWorld']>[1],
+  fence: string, swept: { idleMs: number }): Promise<void> {
+  await lifecycle.parkWaitingWorld(taskId, view, fence, swept);
+}
