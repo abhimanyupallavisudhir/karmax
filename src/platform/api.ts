@@ -9075,6 +9075,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     const answer = await this.personDevices.ask({ user: args.owner, kind: 'computer', feature: 'use_person_computer', ...(args.why ? { why: args.why } : {}) },
       taskId, { explicit: true });
     if (answer.status === 'online') return { status: 'allowed', online: true, message: answer.text };
+    // "Not now" holds: nothing pending (no step to wait on); the agent carries on and is woken if it comes back.
+    if (answer.status === 'aside') return { status: 'pending', online: false, message: answer.text };
     return { status: 'pending', requestId: answer.ask.id, online: false, message: answer.text };
   }
 

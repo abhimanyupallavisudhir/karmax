@@ -271,7 +271,7 @@ describe('browsing relays through the gateway', () => {
     expect(await store.kvGet(`todo-ask-notices:${done.id}`)).toBeUndefined();
   });
 
-  it('“Not now” closes the step for every task waiting on it, each woken to carry on without the computer; asking again opens it again', async () => {
+  it('“Not now” closes the step for every task waiting on it, each woken to carry on without the computer; it sticks for a day, then asking opens it again', async () => {
     const own = await task('abhi', 'Book a table');
     const other = await task('abhi', 'Price check');
     for (const t of [own, other]) await waitInDo(t);
@@ -284,8 +284,15 @@ describe('browsing relays through the gateway', () => {
     expect((await call(await person('abhi'), 'POST', '/api/user/devices/computer/dismiss', {})).body).toMatchObject({ ok: true, told: 2 });
     expect(await deviceRows()).toEqual([]);
     await until(() => backs(own.id).length === 1 && backs(other.id).length === 1);
-    expect(backs(own.id)[0]).toMatch(/^Abhimanyu put aside “Turn on browsing through your computer” for now\. Carry on without their computer/);
-    // Asked again later: a new step, shown again (never a silent no-op after Not now).
+    expect(backs(own.id)[0]).toMatch(/^Abhimanyu said not now to “Turn on browsing through your computer”\. Carry on without their computer; tavya will not ask them again about it for a day/);
+    // Asked again within the day: “Not now” sticks — told so, nothing opened or rung (the task still waits).
+    expect((await call(await agent(own.id, 'abhi'), 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Still blocked.' })).body)
+      .toMatchObject({ status: 'pending', message: expect.stringMatching(/^Abhimanyu said not now to “Turn on browsing through your computer” at .*do not ask them/) });
+    expect(await deviceRows()).toEqual([]);
+    // A day later: asking opens a new step again (never a silent no-op).
+    const asideKey = 'person-device:aside:abhi:computer';
+    const aside = JSON.parse((await store.kvGet(asideKey))!) as { at: number; title: string };
+    await store.kvSet(asideKey, JSON.stringify({ ...aside, at: aside.at - 25 * 3600_000 }));
     expect((await call(await agent(own.id, 'abhi'), 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Still blocked.' })).body)
       .toMatchObject({ status: 'pending', message: expect.stringMatching(/^Asked Abhimanyu/) });
     expect(await deviceRows()).toHaveLength(1);

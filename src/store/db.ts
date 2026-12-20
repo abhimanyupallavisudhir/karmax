@@ -7080,14 +7080,20 @@ export class Store {
       }
       if (!notice || !id) return false;
       const subject = JSON.stringify({ ...notice, kind: 'device', device });
+      if (Number((await this.db.prepare('UPDATE inbox SET subject=? WHERE id=?').run(subject, id)).changes)) return false;
+      // (userId, eventSeq, kind) is unique: two steps shown in the same millisecond (a browser's and a computer's) take
+      // the next free seq of that millisecond, never one already taken (INSERT OR IGNORE would drop the row unseen).
+      const base = createdAt * 1000;
+      const taken = new Set(((await this.db.prepare(`SELECT eventSeq FROM inbox WHERE userId=? AND kind='escalated' AND eventSeq >= ? AND eventSeq < ?`)
+        .all(userId, base, base + 1000)) as Array<{ eventSeq: number }>).map((row) => Number(row.eventSeq)));
+      let seq = base;
+      while (taken.has(seq)) seq++;
       const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
         (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, subject)
         VALUES (?, ?, ?, ?, ?, 'escalated', ?, 1, 1, ?, ?)`).run(
-        id, notice.organizationId, userId, createdAt * 1000, `device:${userId}:${device}`, urgencyRank('high'), createdAt, subject));
-      if (!Number(inserted.changes)) {
-        (await this.db.prepare('UPDATE inbox SET subject=? WHERE id=?').run(subject, id));
-        return false;
-      }
+        id, notice.organizationId, userId, seq, `device:${userId}:${device}`, urgencyRank('high'), createdAt, subject));
+      // Not written at all: said, so the step is not marked shown (PersonDevices.show) and the next sweep tries again.
+      if (!Number(inserted.changes)) throw new Error(`the step's inbox row could not be written (${id})`);
       if (options.ring !== false) (await this.queueDeliveries(id, userId, (await this.getDeliveryPreferences(userId, notice.organizationId)), 'high', createdAt, { email: false }));
       return true;
     });

@@ -23,7 +23,7 @@
  * access token it presented, and a re-check that fails keeps it (§ Sign-in).
  */
 import type { PersonDevices } from '../platform/person-devices.js';
-import type { DeviceSeen } from '../domain/person-devices.js';
+import { parseRelayVersion, type DeviceSeen } from '../domain/person-devices.js';
 import type { WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 import { decodeFrame, encodeFrame, frameJson, FRAME, normalizeCaps } from '../relay/tunnel.mjs';
@@ -94,9 +94,13 @@ interface TaskConn {
 
 interface Pair { task: TaskConn; taskSid: number; relay: RelayConn; relaySid: number; host: string; port: number; bytes: number; opened: boolean }
 
-/** A relay as a device tasks wait on: its version without the `cli `/`desktop ` word, so it compares. */
-function relayDevice(conn: Pick<RelayConn, 'userId' | 'version' | 'label'>): DeviceSeen {
-  return { user: conn.userId, kind: 'computer', version: conn.version.replace(/^[a-z]+\s+/i, ''), ...(conn.label ? { label: conn.label } : {}) };
+/**
+ * A relay as a device tasks wait on: its program (CLI or desktop app) kept
+ * apart and its version alone (`cli 1.5.0 service` → cli, 1.5.0), so it compares.
+ */
+export function relayDevice(conn: Pick<RelayConn, 'userId' | 'version' | 'label'>): DeviceSeen {
+  const { app, version } = parseRelayVersion(conn.version);
+  return { user: conn.userId, kind: 'computer', version, ...(app ? { app } : {}), ...(conn.label ? { label: conn.label } : {}) };
 }
 
 /** What the hub tells tasks' agents (the gateway's KarmaxApi): notes, never wakes — waking is the one mechanism's (PersonDevices). */

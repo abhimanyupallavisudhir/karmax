@@ -1483,7 +1483,9 @@ export class Gateway {
     const noticeApi = deps.api && 'relayNotice' in deps.api ? deps.api : undefined;
     // Work waiting on a person's browser or computer is woken when it is back (wiki features/person-devices): one mechanism, durable.
     this.personDevices = new PersonDevices({ store: deps.store,
-      wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
+      wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve(),
+      // A step a task is parked on closed: it looks again (core.pendingRelayAsk) and goes on.
+      nudge: async (taskId) => { if (deps.api && 'connectionsChanged' in deps.api) await deps.api.connectionsChanged(taskId); } });
     if (deps.api && 'setPersonDevices' in deps.api) deps.api.setPersonDevices(this.personDevices);
     this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined)
       .map((c) => ({ user, kind: 'browser' as const, version: c.device.version, ...(c.device.browser ? { label: c.device.browser } : {}) })));
