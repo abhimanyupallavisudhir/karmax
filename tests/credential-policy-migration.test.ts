@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { storeBackends } from './helpers/store-backends.js';
 import { enumerateCredentials, resolveCredentials, type CredPolicy } from '../src/platform/credentials.js';
-import { credPolicyKey, readPolicyLayers } from '../src/platform/credential-sources.js';
+import { credPolicyKey, readPolicyLayers, type PolicyScope } from '../src/platform/credential-sources.js';
 import {
   EXPLAINER_ONLY_MIGRATION_KEY, retireExplainerOnly, retireExplainerOnlyPolicies,
 } from '../src/platform/credential-policy-migration.js';
@@ -45,7 +45,7 @@ const BEFORE: Record<string, string> = {
   [TASK_GONE]: JSON.stringify({ on: [], off: [KEY], explainerOnly: [] }),
 };
 /** Every scope an agent resolves its credentials in, over these rows. */
-const SCOPES: Array<{ organizationId: string; projectId?: string; taskId?: string }> = [
+const SCOPES: Array<PolicyScope & { organizationId: string }> = [
   { organizationId: 'org_personal' },
   { organizationId: 'org_personal', projectId: 'proj_tavya' },
   ...['task_off', 'task_on', 'task_gone', 'task_plain'].flatMap((taskId) => [
