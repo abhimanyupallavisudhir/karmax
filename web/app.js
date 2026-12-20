@@ -17397,7 +17397,10 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
         toast(`Could not open ${item.name}`, true);
       });
     }
-    if (gallery) dialog.querySelector('.artifact-reader-count').textContent = `${gallery.at + 1} / ${gallery.order.length}`;
+    count();
+    // Focus on something this replaced (a tool, a link in the file) would fall
+    // out of the card, where ← → and Esc no longer reach it: it goes to the file.
+    if (dialog.open && !dialog.contains(document.activeElement)) content.focus({ preventScroll: true });
   };
   // A browser too old for pdf.js hands the file to its own viewer; a signed
   // URL that expired is asked for again, once.
@@ -17427,20 +17430,66 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
       });
     }, handoff);
   }
-  let stepping = 0;
+  // A step answers at once: every press moves the place (the count says where),
+  // and only the newest place's file ever shows. Loading one can take a round
+  // trip (a Review file asks which copy it shows), so the places either side of
+  // the one shown load ahead and show the moment they are stepped to. What
+  // shows is still asked as it opens, never assumed: a file attached again
+  // since it loaded ahead is shown anew once the answer names the new copy.
+  const total = gallery?.order.length || 0;
+  const ahead = new Map(); // place → Promise of its file, as last asked
+  const ask = (place) => {
+    const item = Promise.resolve().then(() => gallery.load(gallery.order[place]));
+    item.catch(() => { if (ahead.get(place) === item) ahead.delete(place); });
+    ahead.set(place, item);
+    return item;
+  };
+  const loadAround = (place) => {
+    const near = new Set([place, (place + 1) % total, (place + total - 1) % total]);
+    for (const key of ahead.keys()) if (!near.has(key)) ahead.delete(key);
+    for (const key of near) {
+      if (key === place || ahead.has(key)) continue;
+      // An image's bytes too, so it shows as soon as it is stepped to.
+      ask(key).then((item) => { if (!closed && item.view === 'image' && item.url) Object.assign(new Image(), { decoding: 'async', src: item.url }); }, () => {});
+    }
+  };
+  const sameFile = (a, b) => a.view === b.view && a.url === b.url && a.text === b.text;
+  let stepping = 0, shownAt = gallery?.at;
+  const count = () => { if (gallery) dialog.querySelector('.artifact-reader-count').textContent = `${gallery.at + 1} / ${total}`; };
+  const loading = (on) => { dialog.classList.toggle('stepping', on); if (on) dialog.setAttribute('aria-busy', 'true'); else dialog.removeAttribute('aria-busy'); };
   const step = async (delta) => {
     if (!gallery) return;
-    const at = (gallery.at + delta + gallery.order.length) % gallery.order.length;
+    const place = (gallery.at + delta + total) % total;
     const ticket = ++stepping;
+    const live = () => !closed && ticket === stepping;
+    const show = (item) => { mount(item); shownAt = place; content.scrollTo?.(0, 0); loading(false); loadAround(place); };
+    gallery.at = place;
+    count();
+    loading(true);
+    const early = ahead.get(place);
+    const asked = ask(place);
+    let shown = null;
     try {
-      const item = await gallery.load(gallery.order[at]);
-      if (closed || ticket !== stepping) return;
-      gallery.at = at;
-      mount(item);
-      content.scrollTo?.(0, 0);
-    } catch (error) { toast(error.message, true); }
+      if (early) {
+        shown = await early.catch(() => null);
+        if (!live()) return;
+        if (shown) show(shown);
+      }
+      const item = await asked;
+      if (!live()) return;
+      if (!shown || !sameFile(shown, item)) show(item);
+    } catch (error) {
+      if (!live()) return;
+      // What could not load is not stepped to: the place goes back to what shows.
+      if (!shown) { gallery.at = shownAt; count(); }
+      toast(error.message, true);
+    } finally {
+      if (ticket === stepping) loading(false);
+    }
   };
-  mount({ name, path, url, view, text, images, refresh, links: places, writer, tex, share });
+  const first = { name, path, url, view, text, images, refresh, links: places, writer, tex, share };
+  mount(first);
+  if (gallery) { ahead.set(gallery.at, Promise.resolve(first)); loadAround(gallery.at); }
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
   // The name, cut to one line, shows whole on a tap (its path is its tooltip).
@@ -17519,7 +17568,9 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
   if (current.view === 'image' && media) await Promise.race([media.decode().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 1000))]);
   document.body.appendChild(dialog);
   dialog.showModal();
-  dialog.querySelector('[data-close]').focus();
+  // The file has the focus, as a reader's page does: the keys are the viewer's
+  // (← → step, ↑ ↓ scroll, Esc closes) and no button lights up at the first one.
+  content.focus({ preventScroll: true });
   return dialog;
 }
 
