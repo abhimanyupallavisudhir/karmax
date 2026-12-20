@@ -114,6 +114,7 @@ import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjec
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, organizationProfileId, profileVisibleTo, projectProfileId } from '../agent/profiles.js';
 import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTaskParams, type ParamSource } from './effective-params.js';
 import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type AuthorizerRoute, type AutoApproval } from '../domain/task-authorizer.js';
+import { isTaskAutonomy, PRESET_LABELS, TASK_AUTONOMY_FIELD, taskAutonomyTighter, type TaskAutonomy } from '../domain/autonomy.js';
 import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
 import { authorizerNominees, autoApprovalApplies, autoApprovalOf, autoApprovesNow, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
 import { defaultAgentProfile } from './readiness.js';
@@ -2772,6 +2773,15 @@ export class KarmaxApi {
     // Who decides its requests (wiki features/task-authorizer): checked as it is set.
     if (args.params?.[AUTHORIZER_FIELD] !== undefined && args.params[AUTHORIZER_FIELD] !== null)
       args = { ...args, params: { ...args.params, [AUTHORIZER_FIELD]: await this.assertAuthorizerSetting(token, caller, args.params[AUTHORIZER_FIELD], { projectId: project.id }) } };
+    // How much its agents do without asking (wiki features/autonomy): a preset or `same`.
+    if (args.params?.[TASK_AUTONOMY_FIELD] !== undefined && args.params[TASK_AUTONOMY_FIELD] !== null && !isTaskAutonomy(args.params[TASK_AUTONOMY_FIELD]))
+      throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
+    // An agent may name one only as strict as Task defaults' or stricter (a person may choose any).
+    if (caller.kind === 'agent' && isTaskAutonomy(args.params?.[TASK_AUTONOMY_FIELD])) {
+      const defaults = (await this.resolveTaskParams(manifest, project, {}).catch(() => ({} as Record<string, unknown>)))[TASK_AUTONOMY_FIELD];
+      if (isTaskAutonomy(defaults) && !taskAutonomyTighter(defaults, args.params![TASK_AUTONOMY_FIELD] as TaskAutonomy))
+        throw new CapabilityError('Only a person can give a task an Autonomy looser than Task defaults; an agent may only make it stricter.');
+    }
     const judge = args.params ? (await this.assertJudgeSetting(project, args.params)) : undefined;
     if (judge && !args.draft) throw new ValidationError('The project’s Authorizer is saved without running: create it with draft: true');
     if (judge && (args.attempts ?? 1) > 1) throw new ValidationError('The project’s Authorizer has no alternate attempts');
@@ -3819,6 +3829,50 @@ export class KarmaxApi {
       }
     }
     return selectors;
+  }
+
+  /**
+   * PUT /api/tasks/:id/autonomy {autonomy}: a task's Autonomy field (wiki
+   * features/autonomy § The task's field). Before its first start it is an
+   * ordinary parameter; once started it is fixed and may only become stricter
+   * (`same` → a preset, a preset → a stricter one), by a person or an agent
+   * that may edit the task. Logged in the task's project audit.
+   */
+  async setTaskAutonomy(token: string, taskId: string, value: unknown): Promise<{ autonomy: TaskAutonomy; before: TaskAutonomy }> {
+    const task = await this.deps.store.getTask(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const caller = await this.require(token, 'edit_task', { projectId: task.projectId, taskId });
+    if (!isTaskAutonomy(value)) throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
+    const field = await this.taskAutonomy(task);
+    const started = !unstarted(task);
+    if ((started || caller.kind === 'agent') && !taskAutonomyTighter(field, value)) {
+      const what = value === 'same' ? 'Same as mine' : PRESET_LABELS[value];
+      throw (caller.kind === 'agent'
+        ? new CapabilityError(`Only a person can loosen a task’s Autonomy (to ${what}); an agent may only make it stricter.`)
+        : new ValidationError(`This task has started: its Autonomy can only become stricter, not ${what}.`));
+    }
+    await this.deps.store.patchTaskParams(taskId, { [TASK_AUTONOMY_FIELD]: value });
+    await this.deps.store.appendAudit({ principalId: decidingPrincipal(caller), action: 'task.autonomy.set',
+      scopeKey: `project:${task.projectId}`, detail: { taskId, before: field, autonomy: value } });
+    return { autonomy: value, before: field };
+  }
+
+  /** A task's Autonomy field as it applies now: its own, else its start record's, else (not started) Task defaults; `same` when none says. */
+  async taskAutonomy(task: TaskRecord): Promise<TaskAutonomy> {
+    const own = task.params?.[TASK_AUTONOMY_FIELD];
+    if (isTaskAutonomy(own)) return own;
+    const start = await this.deps.store.taskStart(task.id);
+    if (start) return isTaskAutonomy(start.values[TASK_AUTONOMY_FIELD]) ? start.values[TASK_AUTONOMY_FIELD] as TaskAutonomy : 'same';
+    const now = await this.taskAutonomyDefault(task).catch(() => undefined);
+    return isTaskAutonomy(now) ? now : 'same';
+  }
+
+  /** Task defaults' Autonomy for a task not started yet. */
+  async taskAutonomyDefault(task: TaskRecord): Promise<unknown> {
+    const project = await this.deps.store.getProject(task.projectId);
+    const start = project ? this.resolveStart(task.workflow, (await this.workflowPinFor(task.projectId, task.workflow)), project.organizationId) : undefined;
+    if (!project || !start?.manifest.params.some((field) => field.name === TASK_AUTONOMY_FIELD)) return undefined;
+    return (await this.resolveTaskParams(start.manifest, project, {}))[TASK_AUTONOMY_FIELD];
   }
 
   /**
@@ -5376,7 +5430,7 @@ export class KarmaxApi {
    * trigger. A started task is cancelled instead: deleting it would pull its
    * record out from under a running workflow.
    */
-  /** Make a project run itself (wiki features/autonomy): an Authorizer with the
+  /** Make a project run itself (wiki features/autonomous-projects): an Authorizer with the
    * project's — or, `organization`, the organization's — full authority that
    * approves requests, plain agent Responder and Reviewer, a `default` wiki page
    * saying there is no human, and a permanent co-ordinator draft holding the same authority. */
@@ -5804,7 +5858,7 @@ export class KarmaxApi {
    * show — else whom it waits on, and its Ignore if they may use it.
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'afterActions'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -5868,7 +5922,12 @@ export class KarmaxApi {
             ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }])).map((holder) => holder.slice('user:'.length)) }, r) : decision.whoCanGrantText;
         // Its one-click answers (a browser card's Allow and Deny), through its own route, for its item and For you rows.
         const answers = may ? elicitationAnswers(r) : undefined;
-        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
+        // Its “Always ▾” (wiki features/autonomy § Cards): the card's own person only, never on an Authorizer's card.
+        const shortcuts = may && r.autonomy?.shortcuts.length && r.policy !== 'avatar' && 'userId' in deciders && deciders.userId === userId
+          ? r.autonomy.shortcuts.map((s) => ({ ...s, route: { method: 'POST' as const, path: '/api/autonomy/shortcut', body: { card: r.id, task: r.taskId, kind: s.kind } } }))
+          : undefined;
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(shortcuts ? { shortcuts } : {}),
+          ...(r.autonomy?.noAuthorizer ? { noAuthorizer: true } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}),
           ...(answers ? { actions: answers } : {}) };
       }
@@ -6845,6 +6904,21 @@ export class KarmaxApi {
     if (params[AUTHORIZER_FIELD] !== undefined && params[AUTHORIZER_FIELD] !== null
       && !isDeepStrictEqual(params[AUTHORIZER_FIELD], task.params?.[AUTHORIZER_FIELD]))
       params = { ...params, [AUTHORIZER_FIELD]: await this.assertAuthorizerSetting(token, caller, params[AUTHORIZER_FIELD], task) };
+    // Autonomy (wiki features/autonomy): a preset or `same`. A full replace that does not name it keeps it.
+    if (opts.replace && !Object.hasOwn(params, TASK_AUTONOMY_FIELD) && task.params?.[TASK_AUTONOMY_FIELD] !== undefined)
+      params[TASK_AUTONOMY_FIELD] = task.params[TASK_AUTONOMY_FIELD];
+    if (Object.hasOwn(params, TASK_AUTONOMY_FIELD) && !isDeepStrictEqual(params[TASK_AUTONOMY_FIELD], task.params?.[TASK_AUTONOMY_FIELD])) {
+      const next = params[TASK_AUTONOMY_FIELD];
+      if (next !== null && next !== undefined && !isTaskAutonomy(next)) throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
+      // An agent may only make it stricter than the value in force (its own, else Task defaults'); clearing it
+      // falls back to Task defaults, judged the same way.
+      if (caller.kind === 'agent') {
+        const defaults = await this.taskAutonomyDefault(task).catch(() => undefined);
+        const after: TaskAutonomy = isTaskAutonomy(next) ? next : isTaskAutonomy(defaults) ? defaults : 'same';
+        if (!taskAutonomyTighter(await this.taskAutonomy(task), after))
+          throw new CapabilityError('Only a person can loosen a task’s Autonomy; an agent may only make it stricter.');
+      }
+    }
     // Platform metadata is written by the platform only, exactly as at creation
     // (PL-2) — a legacy task with no stored `_authorization` would otherwise
     // adopt the caller's.

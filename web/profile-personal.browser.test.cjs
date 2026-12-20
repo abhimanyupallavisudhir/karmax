@@ -69,7 +69,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     const avatars = card.locator('.personal-avatars');
     await avatars.locator('select[data-avatar-org="o"]').waitFor();
     assert.equal(await avatars.locator('select[data-avatar-org="o"]').inputValue(), 'tA');
-    assert.match(await avatars.textContent(), /Side project\s*No Authorizer of yours yet/);
+    assert.match(await avatars.textContent(), /Side project[\s\S]*No Authorizer of yours yet/);
 
     if (shots) await card.screenshot({ path: path.join(shots, 'profile-personal.png') });
 

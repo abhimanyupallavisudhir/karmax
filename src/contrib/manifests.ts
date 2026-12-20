@@ -66,6 +66,17 @@ const authorizerField = (): FieldSpec => ({
   help: 'Who approves this task’s requests for more access, credentials or spending. If they can’t grant something, everyone who can is asked.',
   scopes: ALL, bind: 'top', default: ['@creator'],
 });
+// How much its agents do without asking (wiki features/autonomy § The task's field):
+// `same` follows the person's own table; a preset only adds checks (decide()
+// takes the row-wise strictest of the person, this field and every task that
+// created it). Fixed at first start; afterwards only stricter (PUT /api/tasks/:id/autonomy).
+const autonomyField = (): FieldSpec => ({
+  name: 'autonomy', type: 'select', label: 'Autonomy',
+  options: ['same', 'careful', 'balanced', 'delegated', 'full'],
+  optionLabels: { same: 'Same as mine', careful: 'Careful', balanced: 'Balanced', delegated: 'Delegated', full: 'Full' },
+  help: 'How much this task’s agents do as you without asking. A preset here can only add checks: your own Autonomy still applies.',
+  scopes: ALL, bind: 'top', default: 'same',
+});
 const baseField = (): FieldSpec => ({ name: 'base', type: 'branch', label: 'Base branch', help: 'The branch the work starts from.', default: 'main', placeholder: 'Repository default', scopes: ALL, bind: 'top' });
 // `untilUsed`: editable in-flight until the target becomes load-bearing (a PR
 // opened against it or the merge enqueue). software-dev re-reads `target` at
@@ -512,6 +523,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       ...(RESOLVE_AGENT_ENABLED ? [agentField('resolve', 'Resolve agent', 'always')] : []),
       responderField(),
       authorizerField(),
+      autonomyField(),
       confirmerField(),
     ],
   },
@@ -532,7 +544,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       { key: 'review', label: 'Review' },
       { key: 'done', label: 'Done' },
     ],
-    params: [promptField(), agentField('do', 'Agent'), baseField(), computerField(), reposField(), confirmerField()],
+    params: [promptField(), agentField('do', 'Agent'), baseField(), computerField(), reposField(), autonomyField(), confirmerField()],
   },
   {
     name: 'script-exec',
@@ -569,7 +581,7 @@ export const MANIFESTS: WorkflowManifest[] = [
     // goal delegates to softwareDev, so it shares the Do/Review machinery.
     roles: [DO_ROLE, ...(RESOLVE_AGENT_ENABLED ? [LEGACY_RESOLVE_ROLE] : []), RESPONDER_ROLE, CONFIRM_ROLE],
     stages: SOFTWARE_DEV_STAGES,
-    params: [promptField(), agentField('do', 'Agent'), commandField(), onCommandFailureField(), baseField(), targetField(), repoBranchesField(), computerField(), reposField(), copyGlobsField(), remoteField(), landingAuthorityField(), responderField(), authorizerField(), confirmerField()],
+    params: [promptField(), agentField('do', 'Agent'), commandField(), onCommandFailureField(), baseField(), targetField(), repoBranchesField(), computerField(), reposField(), copyGlobsField(), remoteField(), landingAuthorityField(), responderField(), authorizerField(), autonomyField(), confirmerField()],
   },
   {
     name: 'merge-only',

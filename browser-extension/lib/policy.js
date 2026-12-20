@@ -56,7 +56,9 @@ export function sensitive(sites, host, siteOf = approxSite) {
  *   whatever they chose for other sites.
  * - `rule`: the person's own rule that decided it (its site key), if any.
  *
- * `policy`: {sites: {<site>: {access: 'allowed'|'blocked', …}}, otherSites: 'ask'|'allow'}.
+ * `policy`: {sites: {<site>: {access: 'allowed'|'blocked'|'ask', …}}, otherSites: 'ask'|'allow'}. An `ask` key
+ * (tavya's broadcast: decide() does not open it for every task here) asks there, under an allowed
+ * shorter key too; an extension older than that reads it as blocked, and the server asks instead.
  * `consoleHosts`: tavya's own hosts, never usable (an agent in the console would act as the person).
  * A rule covers its site and subdomains; the longest covering rule wins. An
  * allow does not reach a sensitive entry longer than it (mail.google.com under
@@ -80,7 +82,7 @@ export function siteAccess(sites, policy, url, { consoleHosts = [], siteOf } = {
   const risky = sensitive(sites, host, siteOf);
   const kind = risky ? { category: risky.category, label: risky.label } : {};
   if (rule && (rule.value.access !== 'allowed' || !risky || rule.key.length >= risky.entry.length))
-    return { access: rule.value.access === 'allowed' ? 'allowed' : 'blocked', site: rule.key, rule: rule.key, ...kind };
+    return { access: rule.value.access === 'allowed' ? 'allowed' : rule.value.access === 'ask' ? 'ask' : 'blocked', site: rule.key, rule: rule.key, ...kind };
   if (risky) return { access: 'ask', site: risky.entry, ...kind };
   return { access: policy?.otherSites === 'allow' ? 'allowed' : 'ask', site };
 }

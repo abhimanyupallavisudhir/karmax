@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "tavya",
   "short_name": "tavya",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Your tavya agents work in your own browser, in their own tab group, and ask before sensitive sites, payments and account changes.",
   "homepage_url": "https://tavya.io/docs/browser-extension",
   "minimum_chrome_version": "125",

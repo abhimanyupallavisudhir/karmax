@@ -5,7 +5,7 @@
  * - `ask`: the person (or, for a project's account, its maintainers) answers
  *   on the card. The default — but for an autonomous project's own account
  *   (or one of a project of an autonomous organization), `avatar`: nobody is
- *   there to answer (wiki features/autonomy).
+ *   there to answer (wiki features/autonomous-projects).
  * - `avatar`: the project's Authorizer decides, when it approves requests
  *   (src/platform/judge.ts); people may still answer first. Without one, it asks.
  * - `auto`: tavya accepts at once with the server's defaults (and a required
