@@ -60,6 +60,7 @@ describe('the computer in the World section', () => {
     const at = (meta: Record<string, unknown>) => assemblePrompt({ profile, role: 'do', task: task({ kind: 'human', audience: ['@creator'] }),
       world: { ...world, kind: 'e2b', meta: { computer: { cpu: 2, memoryMb: 4096 }, ...meta } } as any });
     expect(at({ environmentFlavor: 'desktop' })).toContain('people watch and take over through the Desktop button on this task\'s page (shortcut d)');
+    expect(at({ environmentFlavor: 'desktop' })).not.toContain('a human check');
     expect(at({ environmentFlavor: 'headless' })).not.toContain('Desktop button');
   });
 
