@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { COMMANDS, GLOBAL_FLAGS, commandFlags, commandWord, descendants, findCommand, parseOptions, type CommandSpec } from '../src/cli/spec.js';
 
 /**
@@ -85,10 +86,24 @@ describe('the command spec covers the CLI (drift)', () => {
     const spec = new Set(COMMANDS.filter((command) => !['help', '__complete', '__refresh-completion'].includes(command.name)).flatMap(words));
     expect([...dispatched].filter((word) => !spec.has(word)), 'dispatched, not in the spec').toEqual([]);
     expect([...spec].filter((word) => !dispatched.has(word)), 'in the spec, not dispatched').toEqual([]);
-    // The spec's internal commands are handled before parsing, and `help` in main.
-    expect(main).toMatch(/argv\[0\] === '__complete'/);
-    expect(main).toMatch(/argv\[0\] === '__refresh-completion'/);
-    expect(main).toMatch(/command === 'help'/);
+  });
+
+  it('runs the commands it names outside dispatch: help, __complete and __refresh-completion', () => {
+    const tavya = (args: string[], env: NodeJS.ProcessEnv = {}) =>
+      spawnSync(process.execPath, [path.join(root, 'bin', 'tavya.js'), ...args], { encoding: 'utf8', env: { ...process.env, ...env }, timeout: 20_000 });
+    const helped = tavya(['help']);
+    expect(helped.status).toBe(0);
+    expect(helped.stdout).toBe(help);
+    // Answered before any parsing: flags on the line are words to complete, never refused.
+    const completed = tavya(['__complete', 'zsh', 'task', '--no-such-flag', 'l']);
+    expect(completed.status).toBe(0);
+    expect(completed.stdout.split('\n')).toEqual(expect.arrayContaining(['list\tOpen tasks', 'logs\tIts events', ':none']));
+    // With no account it has nothing to refresh: it ends at once, silently.
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-refresh-'));
+    try {
+      const refreshed = tavya(['__refresh-completion', 'https://tavya.test', 'user_none', 'projects'], { TAVYA_CONFIG_DIR: empty, TAVYA_COMPLETION_DIR: empty });
+      expect([refreshed.status, refreshed.stdout, refreshed.stderr]).toEqual([0, '', '']);
+    } finally { fs.rmSync(empty, { recursive: true, force: true }); }
   });
 
   for (const handler of HANDLERS) {
