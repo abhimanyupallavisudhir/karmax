@@ -22,6 +22,7 @@ import { AuthorizationService, DEFAULT_AUTHORIZATION_PROFILES } from '../../src/
 import { Derivations } from '../../src/platform/derivations.js';
 import type { FilesActivity } from '../../src/platform/files-activity.js';
 import type { ProjectFiles } from '../../src/world/project-files.js';
+import { GIT_TIMES } from '../../src/world/git-times.js';
 
 // A project for the Files page (wiki features/project-files): two "GitHub"
 // repositories that are bare repositories on disk (through url.insteadOf),
@@ -74,6 +75,9 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   corpus?: Array<{ path: string; data: Buffer }> } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-project-files-'));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A listing's dating walk may go on after its answer, holding its mirror (in
+  // KARMAX_HOME, which goes with the file): it ends before the test does.
+  cleanups.push(() => GIT_TIMES.settled());
   // `git@github.com:acme/x.git` is the bare repository under `remotes/`.
   const remotes = path.join(dir, 'remotes');
   const gitconfig = path.join(dir, 'gitconfig');
@@ -123,8 +127,23 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   const gateway = await Gateway.create({ api, store, tokens, client, worlds, taskQueue: 'test', resources, broker, objects, ...(authorization ? { authorization } : {}),
     bus: new KarmaxBus(), contributions: new ContributionRegistry(), overlays: new Overlays(), staticDir: 'web',
     agentInfo: { provider: 'mock', reason: 'project files test' }, ...extra.gateway });
+  // Closing the gateway drops its connections, not the requests it is still
+  // answering (a listing holding its Git mirror in KARMAX_HOME, which goes with
+  // the file): the test waits for them too.
+  const answering = new Set<Promise<unknown>>();
+  const handled = gateway as unknown as { handle(req: unknown, res: unknown): Promise<unknown> };
+  const handle = handled.handle.bind(gateway);
+  handled.handle = (req, res) => {
+    const answer = handle(req, res);
+    answering.add(answer);
+    answer.finally(() => answering.delete(answer)).catch(() => undefined);
+    return answer;
+  };
   const server = await gateway.listen(await findFreePortFrom(49_800));
-  cleanups.push(() => server.close());
+  cleanups.push(async () => {
+    await server.close();
+    while (answering.size) await Promise.allSettled(answering);
+  });
   let derivations: Derivations | undefined;
   if (extra.derive) {
     const reach = gateway as unknown as { projectFiles(): ProjectFiles; filesActivity(): FilesActivity; derivationsService?: Derivations };
