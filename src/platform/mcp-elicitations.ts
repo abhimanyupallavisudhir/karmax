@@ -639,13 +639,15 @@ export async function openElicitations(store: Pick<Store, 'kvEntries'>, taskId: 
 
 export { elicitationFields };
 
-/** A browser card's Allow, by what it asks: a site from now on, another person's task for as long as it runs, or one action
+/** A browser card's Allow, by what it asks: a site, another person's task for as long as it runs, one action,
+ * resuming agents' work in the browser, or signing a model login back in (renew_model_login, task #1624)
  * (the task page's own words, web/app.js BROWSER_ASK_ALLOW; wiki features/browser-extension § Cards). */
-export const BROWSER_CARD_ALLOW: Readonly<Record<'site' | 'share' | 'action' | 'resume', { label: string; tip: string }>> = {
+export const BROWSER_CARD_ALLOW: Readonly<Record<'site' | 'share' | 'action' | 'resume' | 'signin', { label: string; tip: string }>> = {
   site: { label: 'Allow once', tip: 'This task may use this site until it ends. Always ▾ allows it for every task.' },
   share: { label: 'Allow once', tip: 'This task may use your browser until it ends.' },
   action: { label: 'Allow once', tip: 'Only this action, this once.' },
   resume: { label: 'Resume', tip: 'This task’s agents work in your browser again.' },
+  signin: { label: 'Allow', tip: 'Opens Claude’s sign-in in your browser. tavya keeps it only if it is this same account; nothing else changes.' },
 };
 
 /**
@@ -661,7 +663,7 @@ export function elicitationAnswers(record: Pick<McpElicitation, 'id' | 'taskId' 
   const path = `/api/tasks/${encodeURIComponent(record.taskId)}/elicitations/${encodeURIComponent(record.id)}`;
   const route = (action: 'accept' | 'decline') => ({ method: 'POST' as const, path, body: { action } });
   if (record.source.kind === 'browser') {
-    const kind = record.source.connectionId.match(/^browser-(site|share|action|resume):/)?.[1] as keyof typeof BROWSER_CARD_ALLOW | undefined;
+    const kind = record.source.connectionId.match(/^browser-(site|share|action|resume|signin):/)?.[1] as keyof typeof BROWSER_CARD_ALLOW | undefined;
     const allow = BROWSER_CARD_ALLOW[kind ?? 'action'];
     return [{ label: allow.label, primary: true, tip: allow.tip, route: route('accept') }, { label: 'Deny', route: route('decline') }];
   }

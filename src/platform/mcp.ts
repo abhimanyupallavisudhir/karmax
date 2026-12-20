@@ -34,6 +34,7 @@ import { continuedReply } from '../domain/forks.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, type CloudWorldProvider } from '../domain/computer.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
+import { RENEW_MODEL_LOGIN_DESCRIPTION } from '../domain/model-login-sign-in.js';
 import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** person_browser's arguments as zod (its JSON Schema is PERSON_BROWSER_PARAMETERS). */
@@ -1240,6 +1241,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         return { content: [{ type: 'text' as const, text: JSON.stringify(text) }, { type: 'image' as const, data: png as string, mimeType: 'image/png' }] };
       } catch (error) { return wrap(async () => { throw error; }); }
     },
+  );
+  server.registerTool(
+    'renew_model_login',
+    { description: RENEW_MODEL_LOGIN_DESCRIPTION, inputSchema: { login: z.string() } },
+    async (a: { login: string }) => wrap(async () => ops.platformRequest('POST', '/api/model-logins/renew', { login: a.login })),
   );
   server.registerTool(
     'describe_platform',

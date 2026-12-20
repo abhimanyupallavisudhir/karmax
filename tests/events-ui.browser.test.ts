@@ -260,7 +260,7 @@ describe('events in the console', () => {
     const listing = (await api.listTaskStore(token, project.id)).filter((item) => !item.installed?.length && !item.task.params?.avatar && item.id !== 'ceo');
     const ready = listing.filter((item) => !item.missing?.length).map((item) => item.id);
     const waiting = listing.filter((item) => item.missing?.length).map((item) => item.id);
-    expect(ready).toEqual(['project-wiki', 'tag-tasks']);
+    expect(ready).toEqual(['project-wiki', 'tag-tasks', 'renew-claude-login']);
     expect(waiting.length).toBe(6);
     expect(await recs.locator('[data-store-task]').evaluateAll((rows) => rows.map((row) => row.getAttribute('data-store-task'))))
       .toEqual([...ready, ...waiting]);
@@ -514,7 +514,7 @@ describe('events in the console', () => {
     const row = (id: string) => page.locator(`.store-row[data-store-task="${id}"]`);
     await row('build-planned-issues').waitFor();
     expect(await page.locator('.view-chip[data-view="__store__"]').getAttribute('class')).toContain('active');
-    expect(await page.locator('.store-row').count()).toBe(10);
+    expect(await page.locator('.store-row').count()).toBe(11);
     // Without a GitHub repository there is nothing for it to hear yet.
     expect(await row('build-planned-issues').locator('[data-store-run]').isDisabled()).toBe(true);
     expect(await row('build-planned-issues').textContent()).toContain('Needs GitHub');
