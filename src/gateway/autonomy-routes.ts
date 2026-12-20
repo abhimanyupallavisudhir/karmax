@@ -197,12 +197,8 @@ export class AutonomyRoutes {
         if (!themself) return json(res, 403, { error: 'Only you can let a paused task go on, from your own session; an agent cannot.' }), true;
         const b = (await ctx.body(req)) ?? {};
         if (typeof b.task !== 'string' || !b.task) return json(res, 400, { error: 'task: the paused task' }), true;
+        // Its open card is answered too (the brake's released hook: one place to say it; the agent is told).
         await this.deps.autonomy.deps.brake?.release(userId, b.task, by);
-        // Its open card is answered too (one place to say it; the agent is told).
-        const elicitations = this.deps.elicitations();
-        const paused = (await elicitations?.records(b.task))?.filter((r) => r.status === 'open' && r.source.kind === 'autonomy' && 'userId' in r.deciders && r.deciders.userId === userId) ?? [];
-        for (const card of paused) await elicitations!.answer(b.task, card.id, userId, 'accept').catch(() => undefined);
-        if (!paused.length) await this.deps.tell?.(b.task, 'The person let this task go on acting as them (the burst brake had paused it). Repeat what was refused, once; keep to what they asked.').catch(() => undefined);
         return json(res, 200, await this.view(userId, organizationId)), true;
       }
       if (p === '/api/autonomy/shortcut') {

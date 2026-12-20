@@ -1734,17 +1734,19 @@ export class Store {
       -- version, or an app's inverse named by its surface); \`fresh\`: recipients new to the person's agents
       -- (the burst brake counts them). agent_recipients: everyone the person's agents wrote to, last when.
       CREATE TABLE IF NOT EXISTS agent_actions (
-        id TEXT PRIMARY KEY, person_id TEXT NOT NULL, at INTEGER NOT NULL, task_id TEXT, organization_id TEXT,
+        id TEXT PRIMARY KEY, person_id TEXT NOT NULL, at INTEGER NOT NULL, task_id TEXT, root_id TEXT, organization_id TEXT,
         surface TEXT NOT NULL, action_row TEXT, place TEXT, what TEXT NOT NULL, amount INTEGER, currency TEXT,
         recipients TEXT, fresh INTEGER NOT NULL DEFAULT 0, via TEXT NOT NULL, by TEXT,
         undo TEXT, undone_at INTEGER, undone_by TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_agent_actions_person_at ON agent_actions(person_id, at);
-      CREATE INDEX IF NOT EXISTS idx_agent_actions_task_at ON agent_actions(task_id, at);
+      CREATE INDEX IF NOT EXISTS idx_agent_actions_root_at ON agent_actions(root_id, at);
+      CREATE INDEX IF NOT EXISTS idx_agent_actions_at ON agent_actions(at);
       CREATE TABLE IF NOT EXISTS agent_recipients (
         person_id TEXT NOT NULL, recipient TEXT NOT NULL, last_at INTEGER NOT NULL,
         PRIMARY KEY (person_id, recipient)
       );
+      CREATE INDEX IF NOT EXISTS idx_agent_recipients_last_at ON agent_recipients(last_at);
       CREATE TABLE IF NOT EXISTS saved_views (
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL,
         query TEXT NOT NULL, icon TEXT, ord INTEGER NOT NULL, createdAt INTEGER NOT NULL
@@ -15095,9 +15097,9 @@ export class Store {
     await this.db.transaction(async () => {
       for (let start = 0; start < rows.length; start += CHUNK) {
         const chunk = rows.slice(start, start + CHUNK);
-        await this.db.prepare(`INSERT INTO agent_actions (id, person_id, at, task_id, organization_id, surface, action_row, place, what, amount, currency,
-          recipients, fresh, via, by, undo) VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ')} ON CONFLICT(id) DO NOTHING`)
-          .run(...chunk.flatMap((row) => [row.id, row.personId, row.at, row.taskId ?? null, row.organizationId ?? null, row.surface, row.row ?? null, row.place ?? null,
+        await this.db.prepare(`INSERT INTO agent_actions (id, person_id, at, task_id, root_id, organization_id, surface, action_row, place, what, amount, currency,
+          recipients, fresh, via, by, undo) VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ')} ON CONFLICT(id) DO NOTHING`)
+          .run(...chunk.flatMap((row) => [row.id, row.personId, row.at, row.taskId ?? null, row.rootId ?? null, row.organizationId ?? null, row.surface, row.row ?? null, row.place ?? null,
             row.what, row.amount?.minor ?? null, row.amount?.currency ?? null, row.recipients?.length ? JSON.stringify(row.recipients) : null, row.fresh ?? 0,
             row.via, row.by ?? null, row.undo ? JSON.stringify(row.undo) : null]));
       }
@@ -15133,17 +15135,16 @@ export class Store {
     return row ? agentActionOf(row) : undefined;
   }
 
-  /** The burst brake's window for one task: when its actions were, and how many new recipients each had. */
   /**
-   * A task's newest outward actions for `personId` since `since` (at most `limit`; oldest first), for the burst brake.
-   * Filtered on the task and time alone, then here: so only (task_id, at) can serve it (a planner without statistics
-   * once chose (person_id, at) and read every row of a busy person's window).
+   * A task tree's newest outward actions for `personId` since `since` (at most `limit`, counted after every filter;
+   * oldest first), for the burst brake. `root_id = ?` with a range on `at` and an ORDER BY at: only (root_id, at)
+   * serves it (a planner without statistics once chose (person_id, at) and read every row of a busy person's window).
    */
-  async agentActionsWindow(personId: string, taskId: string, since: number, limit = 200): Promise<Array<{ id: string; at: number; fresh: number; recipients?: string[] }>> {
-    const rows = (await this.db.prepare('SELECT id, person_id, surface, at, fresh, recipients FROM agent_actions WHERE task_id = ? AND at >= ? ORDER BY at DESC LIMIT ?')
-      .all(taskId, since, limit) as Array<Record<string, unknown>>).reverse();
-    return rows.filter((row) => row.person_id === personId && row.surface !== 'settings')
-      .map((row) => ({ id: String(row.id), at: Number(row.at), fresh: Number(row.fresh) || 0, ...(row.recipients ? { recipients: JSON.parse(String(row.recipients)) as string[] } : {}) }));
+  async agentActionsWindow(personId: string, root: string, since: number, limit = 200): Promise<Array<{ id: string; at: number; fresh: number; recipients?: string[] }>> {
+    const rows = (await this.db.prepare(`SELECT id, at, fresh, recipients FROM agent_actions
+      WHERE root_id = ? AND at >= ? AND person_id = ? AND surface <> 'settings' ORDER BY at DESC LIMIT ?`)
+      .all(root, since, personId, limit) as Array<Record<string, unknown>>).reverse();
+    return rows.map((row) => ({ id: String(row.id), at: Number(row.at), fresh: Number(row.fresh) || 0, ...(row.recipients ? { recipients: JSON.parse(String(row.recipients)) as string[] } : {}) }));
   }
 
   /** Which of `recipients` the person's agents already wrote to. */
@@ -16096,7 +16097,7 @@ function taskFollowFromRow(row: any): EventFollow {
 
 /** One row of "What agents did as you" (agent_actions). */
 export interface AgentActionRow {
-  id: string; personId: string; at: number; taskId?: string; organizationId?: string;
+  id: string; personId: string; at: number; taskId?: string; rootId?: string; organizationId?: string;
   surface: string; row?: string; place?: string; what: string; amount?: { minor: number; currency: string }; recipients?: string[]; fresh?: number;
   via: string; by?: string; undo?: Record<string, unknown>; undone?: { by: string; at: number };
 }
@@ -16105,7 +16106,7 @@ function agentActionOf(row: Record<string, unknown>): AgentActionRow {
   const text = (value: unknown) => value === null || value === undefined ? undefined : String(value);
   const json = (value: unknown) => { try { return value ? JSON.parse(String(value)) : undefined; } catch { return undefined; } };
   return { id: String(row.id), personId: String(row.person_id), at: Number(row.at),
-    ...(text(row.task_id) ? { taskId: text(row.task_id) } : {}), ...(text(row.organization_id) ? { organizationId: text(row.organization_id) } : {}),
+    ...(text(row.task_id) ? { taskId: text(row.task_id) } : {}), ...(text(row.root_id) ? { rootId: text(row.root_id) } : {}), ...(text(row.organization_id) ? { organizationId: text(row.organization_id) } : {}),
     surface: String(row.surface), ...(text(row.action_row) ? { row: text(row.action_row) } : {}), ...(text(row.place) ? { place: text(row.place) } : {}),
     what: String(row.what), ...(row.amount !== null && row.amount !== undefined ? { amount: { minor: Number(row.amount), currency: String(row.currency ?? '') } } : {}),
     ...(json(row.recipients) ? { recipients: json(row.recipients) } : {}), ...(Number(row.fresh) ? { fresh: Number(row.fresh) } : {}),

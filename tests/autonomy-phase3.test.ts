@@ -292,3 +292,153 @@ describe.each(storeBackends)('phase 3 on $name', ({ open }) => {
     } finally { await store.close(); }
   });
 });
+
+describe.each(storeBackends)('phase 3 review: the brake across processes, cancel, switch-off, the budget, trees, the window, pruning ($name)', ({ open }) => {
+  const burst = async (autonomy: Awaited<ReturnType<typeof wired>>['autonomy'], actor: Actor, from = 1, to: number = BURST.actions) => {
+    for (let n = from; n <= to; n++) expect([n, (await autonomy.decide(actor, send(n))).verdict]).toEqual([n, 'allow']);
+  };
+  const later = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it('a trip, Keep paused or release in one process reaches another within a second', async () => {
+    const store = await open();
+    try {
+      const a = await wired(store, 'full');
+      const b = await wired(store, 'full');
+      const actor = actorOf('task_x');
+      // B has counted this task already (its pause state cached).
+      expect((await b.autonomy.decide(actor, send(0))).verdict).toBe('allow');
+      await b.actions.flush();
+      await burst(a.autonomy, actor, 1, BURST.actions - 1);
+      await a.actions.flush();
+      const tripped = await a.autonomy.decide(actor, send(21));
+      expect(tripped).toMatchObject({ verdict: 'ask', cause: 'brake', asked: { card: 'card_1' } });
+      await later(1_100);
+      expect(await b.autonomy.decide(actor, send(22))).toMatchObject({ verdict: 'ask', cause: 'brake', asked: { card: 'card_1' } });
+      // Kept paused on A: refused on B.
+      await a.brake.answered('ada', 'task_x', 'decline', 'user:ada', 'card_1');
+      await later(1_100);
+      expect((await b.autonomy.decide(actor, send(23))).verdict).toBe('block');
+      // Released on B: A lets it go on.
+      await b.brake.release('ada', 'task_x', 'user:ada');
+      await later(1_100);
+      expect((await a.autonomy.decide(actor, send(24))).verdict).toBe('allow');
+    } finally { await store.close(); }
+  });
+
+  it('a release landing while the card is made is never overwritten by the card', async () => {
+    const store = await open();
+    try {
+      const cards: string[] = [];
+      const autonomy = createAutonomy(store, {
+        // Another process releases it while this one makes the card.
+        brakeCard: async ({ owner, root }) => {
+          const now = Date.now();
+          await store.kvSet(`autonomy:brake:${owner}:${root}`, JSON.stringify({ owner, taskId: root, state: 'clear', at: now, since: now, by: `user:${owner}` }));
+          cards.push(root); return { id: 'card_late', text: 'Waiting' };
+        },
+      });
+      await autonomy.deps.tables.change(ada, (t) => ({ ...t, preset: 'full', cells: {} }), asPerson);
+      const actor = actorOf('task_y');
+      for (let n = 1; n <= BURST.actions + 1; n++) await autonomy.decide(actor, send(n));
+      expect(cards).toEqual(['task_y']);
+      expect(await autonomy.deps.brake!.pausedFor('ada')).toEqual([]);
+    } finally { await store.close(); }
+  });
+
+  it('cancel on the card is no answer: the next outward action asks again, with a fresh card', async () => {
+    const store = await open();
+    try {
+      const { autonomy, cards, brake } = await wired(store, 'full');
+      const actor = actorOf('task_c');
+      await burst(autonomy, actor);
+      expect(await autonomy.decide(actor, send(21))).toMatchObject({ asked: { card: 'card_1' } });
+      await brake.answered('ada', 'task_c', 'cancel', 'user:ada', 'card_1');
+      expect(await autonomy.decide(actor, send(22))).toMatchObject({ verdict: 'ask', cause: 'brake', asked: { card: 'card_2' } });
+      expect(await autonomy.decide(actor, send(23))).toMatchObject({ asked: { card: 'card_2' } });
+      expect(cards).toHaveLength(2);
+      // A stale answer to the cancelled card changes nothing.
+      await brake.answered('ada', 'task_c', 'decline', 'user:ada', 'card_1');
+      expect(await autonomy.decide(actor, send(24))).toMatchObject({ verdict: 'ask', asked: { card: 'card_2' } });
+    } finally { await store.close(); }
+  });
+
+  it('the person switching the brake off lets every paused and kept-paused task go on', async () => {
+    const store = await open();
+    try {
+      const released: string[] = [];
+      const { autonomy, brake } = await wired(store, 'full');
+      brake.setReleased(async (record) => { released.push(record.taskId); });
+      await burst(autonomy, actorOf('task_p'));
+      await autonomy.decide(actorOf('task_p'), send(21));
+      await burst(autonomy, actorOf('task_h'));
+      await autonomy.decide(actorOf('task_h'), send(21));
+      await brake.answered('ada', 'task_h', 'decline', 'user:ada');
+      expect((await brake.pausedFor('ada')).map((p) => p.state).sort()).toEqual(['held', 'paused']);
+      await autonomy.deps.tables.change(ada, (t) => ({ ...t, burstBrake: false }), asPerson);
+      expect(await brake.pausedFor('ada')).toEqual([]);
+      expect(released.sort()).toEqual(['task_h', 'task_p']);
+      expect((await autonomy.decide(actorOf('task_h'), send(30))).verdict).toBe('allow');
+    } finally { await store.close(); }
+  });
+
+  it('an action refused for the budget is not counted', async () => {
+    const store = await open();
+    try {
+      const { autonomy, cards } = await wired(store, 'full');
+      const broke = new (autonomy.constructor as typeof import('../src/platform/autonomy/decide.js').Autonomy)({ ...autonomy.deps,
+        budget: async () => ({ remaining: 10_000, currency: 'usd' }), ledger: { used: async () => 0, reserve: async () => false } });
+      const actor = actorOf('task_m');
+      for (let n = 0; n < 25; n++) expect((await broke.decide(actor, { surface: 'spend', row: 'money', what: 'Pay 1 USD', amount: { minor: 100, currency: 'usd' }, outward: true })).verdict).toBe('ask');
+      await burst(broke as never, actor);
+      expect(cards).toEqual([]);
+    } finally { await store.close(); }
+  });
+
+  it('a task’s sub-tasks count with it (at its root), and the whole tree waits on one card naming the root', async () => {
+    const store = await open();
+    try {
+      const project = await store.createProject('Tree');
+      const parent = await store.createTask({ projectId: project.id, title: 'Lead', workflow: 'just-do', workflowVersion: '1', params: { prompt: '' } });
+      const child = await store.createTask({ projectId: project.id, title: 'Phase', workflow: 'just-do', workflowVersion: '1', params: { prompt: '' }, parentTaskId: parent.id,
+        createdBy: { kind: 'task-agent', taskId: parent.id } as never });
+      const grandchild = await store.createTask({ projectId: project.id, title: 'Fork', workflow: 'just-do', workflowVersion: '1', params: { prompt: '' }, parentTaskId: child.id,
+        createdBy: { kind: 'task-agent', taskId: child.id } as never });
+      const { autonomy, cards, brake } = await wired(store, 'full');
+      await burst(autonomy, actorOf(parent.id), 1, 10);
+      await burst(autonomy, actorOf(child.id), 11, 15);
+      await burst(autonomy, actorOf(grandchild.id), 16, 20);
+      expect(await autonomy.decide(actorOf(grandchild.id), send(21))).toMatchObject({ verdict: 'ask', cause: 'brake', asked: { card: 'card_1' } });
+      expect(cards).toEqual([expect.objectContaining({ taskId: grandchild.id })]);
+      expect((await brake.pausedFor('ada')).map((p) => [p.taskId, p.cardTask])).toEqual([[parent.id, grandchild.id]]);
+      for (const task of [parent, child]) expect(await autonomy.decide(actorOf(task.id), send(22))).toMatchObject({ verdict: 'ask', asked: { card: 'card_1' } });
+      // Logged with its root; the person lets the tree go on.
+      expect((await autonomy.deps.actions!.list('ada', { task: grandchild.id, limit: 1 })).actions[0]).toMatchObject({ rootId: parent.id });
+      await brake.answered('ada', parent.id, 'accept', 'user:ada', 'card_1');
+      expect((await autonomy.decide(actorOf(child.id), send(23))).verdict).toBe('allow');
+    } finally { await store.close(); }
+  });
+
+  it('the brake’s window counts its limit after the person filter; prune drops old rows by time and released brake records past their window', async () => {
+    const store = await open();
+    try {
+      const now = Date.now();
+      const row = (personId: string, n: number, at = now - n) => ({ id: `aa_${personId}_${String(n).padStart(4, '0')}`, personId, at, taskId: 'r1', rootId: 'r1', organizationId: 'org_1',
+        surface: 'app', row: 'act', what: `x${n}`, via: 'table' });
+      await store.appendAgentActions([...Array.from({ length: 250 }, (_, n) => row('bea', n)), ...Array.from({ length: 5 }, (_, n) => row('ada', 300 + n))]);
+      expect(await store.agentActionsWindow('ada', 'r1', now - 60_000, 200)).toHaveLength(5);
+      // Prune: rows older than the bound go (the (at) index serves it), newer stay.
+      await store.appendAgentActions([row('ada', 9_000, now - ACTIONS_KEPT_MS - 1)]);
+      expect(await store.pruneAgentActions(now - ACTIONS_KEPT_MS)).toBe(1);
+      expect((await store.agentActions('ada', { limit: 500 })).length).toBe(5);
+      // Released records past their window go; paused ones and recent releases stay.
+      const { brake } = await wired(store, 'full');
+      await store.kvSet('autonomy:brake:ada:old', JSON.stringify({ owner: 'ada', taskId: 'old', state: 'clear', at: now - BURST.windowMs - 5, since: now - BURST.windowMs - 5 }));
+      await store.kvSet('autonomy:brake:ada:recent', JSON.stringify({ owner: 'ada', taskId: 'recent', state: 'clear', at: now, since: now }));
+      await store.kvSet('autonomy:brake:ada:held', JSON.stringify({ owner: 'ada', taskId: 'held', state: 'held', at: now - BURST.windowMs * 10 }));
+      expect(await brake.prune()).toBe(1);
+      expect(await store.kvGet('autonomy:brake:ada:old')).toBeUndefined();
+      expect(await store.kvGet('autonomy:brake:ada:recent')).toBeTruthy();
+      expect(await store.kvGet('autonomy:brake:ada:held')).toBeTruthy();
+    } finally { await store.close(); }
+  });
+});

@@ -38,6 +38,8 @@ export type UndoExecutor = (row: AgentActionRow & { undo: UndoHook }, by: string
 
 export interface AgentActionInput {
   personId: string; taskId?: string; organizationId?: string;
+  /** The root of the task's tree (the burst brake counts the tree as one). */
+  rootId?: string;
   surface: string; row?: Row; place?: string; what: string;
   amount?: { minor: number; currency: string }; recipients?: string[];
   /** How many of `recipients` were new to the person's agents (the burst brake). */
@@ -83,6 +85,7 @@ export class AgentActions {
     const at = input.at ?? this.now();
     const recipients = normalizeRecipients(input.recipients);
     const row: AgentActionRow = { id: this.id(at), personId: input.personId, at, ...(input.taskId ? { taskId: input.taskId } : {}),
+      ...(input.rootId ? { rootId: input.rootId } : {}),
       ...(input.organizationId ? { organizationId: input.organizationId } : {}), surface: input.surface, ...(input.row ? { row: input.row } : {}),
       ...(input.place ? { place: input.place.slice(0, 300) } : {}), what: input.what.replace(/\s+/g, ' ').trim().slice(0, 300),
       ...(input.amount ? { amount: input.amount } : {}), ...(recipients.length ? { recipients } : {}), ...(input.fresh ? { fresh: input.fresh } : {}),
@@ -176,14 +179,14 @@ export class AgentActions {
   }
 
   /**
-   * The burst brake's view of one task's recent actions, written or queued: the queue is read first, then
+   * The burst brake's view of one task tree's recent actions (by its root), written or queued: the queue is read first, then
    * every write under way is awaited, then the store (a row moves from the queue to a write, never back).
    */
-  async window(personId: string, taskId: string, since: number): Promise<Array<{ at: number; fresh: number; recipients?: string[] }>> {
+  async window(personId: string, root: string, since: number): Promise<Array<{ at: number; fresh: number; recipients?: string[] }>> {
     // Not yet written (queued, or being written) first, then the table: a row is in one or the other, never neither.
-    const queued = [...this.queue, ...this.inflight].filter((row) => row.personId === personId && row.taskId === taskId && row.at >= since && row.surface !== 'settings');
-    // More than the brake's threshold is all it needs to know (a task with its brake off may have thousands).
-    const written = await this.store.agentActionsWindow(personId, taskId, since, 200);
+    const queued = [...this.queue, ...this.inflight].filter((row) => row.personId === personId && row.rootId === root && row.at >= since && row.surface !== 'settings');
+    // More than the brake's threshold is all it needs to know (a tree with its brake off may have thousands).
+    const written = await this.store.agentActionsWindow(personId, root, since, 200);
     const ids = new Set(written.map((row) => row.id));
     return [...written, ...queued.filter((row) => !ids.has(row.id)).map((row) => ({ id: row.id, at: row.at, fresh: row.fresh ?? 0, ...(row.recipients ? { recipients: row.recipients } : {}) }))];
   }

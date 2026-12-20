@@ -223,7 +223,7 @@ const CHAIN_DEPTH = 12;
 const ALL_ASK = Object.fromEntries(ROWS.map((row) => [row, 'ask'])) as Table;
 
 export class Autonomy {
-  private chains = new Map<string, { at: number; table?: Table }>();
+  private chains = new Map<string, { at: number; table?: Table; root: string }>();
   private authorizers = new Map<string, { at: number; id?: string }>();
   constructor(readonly deps: AutonomyDeps) {}
 
@@ -233,26 +233,39 @@ export class Autonomy {
 
   /** The task's field and every creating task's, row-wise strictest (undefined: none sets one). */
   async taskChain(taskId: string): Promise<Table | undefined> {
+    return (await this.chainOf(taskId)).table;
+  }
+
+  /**
+   * The task's chain: its strictest table, and its root — the topmost task above it (following the task that created
+   * it, else the one it is a sub-task of), whose tree the burst brake counts as one.
+   */
+  async chainOf(taskId: string): Promise<{ table?: Table; root: string }> {
     const cached = this.chains.get(taskId);
-    if (cached && Date.now() - cached.at < CHAIN_MS) return cached.table;
+    if (cached && Date.now() - cached.at < CHAIN_MS) return cached;
     // Every task above it: the one that created it and the one it is a sub-task of, theirs in turn, and so on.
     const tables: Array<Table | undefined> = [];
     const seen = new Set<string>([taskId]);
+    const up = new Map<string, string>();
     let level = [taskId];
     for (let depth = 0; level.length; depth++) {
       // Deeper than it reads (or a fan too wide): every row asks — a limit it cannot see is never dropped.
       if (depth >= CHAIN_DEPTH || seen.size > CHAIN_DEPTH * 4) { tables.push(ALL_ASK); break; }
       const next: string[] = [];
-      for (const field of await Promise.all(level.map((id) => this.deps.taskField(id)))) {
+      const fields = await Promise.all(level.map((id) => this.deps.taskField(id)));
+      fields.forEach((field, i) => {
         tables.push(taskTable(field?.value));
+        if (field?.above?.[0]) up.set(level[i]!, field.above[0]);
         for (const above of field?.above ?? []) if (!seen.has(above)) { seen.add(above); next.push(above); }
-      }
+      });
       level = next;
     }
+    let root = taskId;
+    for (let hops = 0, next = up.get(root); next && hops < CHAIN_DEPTH; hops++, next = up.get(root)) root = next;
     const present = tables.filter((t): t is Table => !!t);
-    const table = present.length ? strictestTable(...present) : undefined;
-    this.chains.set(taskId, { at: Date.now(), table });
-    return table;
+    const chain = { at: Date.now(), table: present.length ? strictestTable(...present) : undefined, root };
+    this.chains.set(taskId, chain);
+    return chain;
   }
 
   async authorizerOf(userId: string, organizationId: string): Promise<string | undefined> {
@@ -285,15 +298,36 @@ export class Autonomy {
     return this.run(actor, action, extra, false);
   }
 
+  /**
+   * An outward action that already happened (a surface reports it after the fact) while the table allowed it but the
+   * task is in a spike: it is logged and counted for the brake all the same, never paused (the brake pauses what
+   * follows). Anything the table would not allow is the surface's breach, not this. The log row's id, if logged.
+   */
+  async happened(actor: Actor, action: Action, extra: Pick<JudgeInput, 'stopped' | 'paused' | 'sharing' | 'intent'> = {}): Promise<string | undefined> {
+    const verdict = await this.run(actor, action, extra, false);
+    if (verdict.verdict !== 'allow' || !outwardAllow(action)) return undefined;
+    const owner = action.owner?.userId ?? actor.personUserId!;
+    const [settings, { root }] = await Promise.all([this.deps.tables.get({ kind: 'user', id: owner }), this.chainOf(actor.taskId)]);
+    const counted = this.deps.brake ? await this.deps.brake.check(owner, actor, action.recipients, settings.burstBrake, { root, happened: true }) : { fresh: 0 };
+    return this.log(owner, actor, action, verdict.via, 'fresh' in counted ? counted.fresh : 0, root);
+  }
+
+  private log(owner: string, actor: Actor, action: Action, via: Extract<Verdict, { verdict: 'allow' }>['via'], fresh: number, root: string): string | undefined {
+    return this.deps.actions?.record({ personId: owner, taskId: actor.taskId, rootId: root, organizationId: actor.organizationId, surface: action.surface,
+      row: action.row, ...(action.place ? { place: action.place.key } : {}), what: action.what, ...(action.amount ? { amount: action.amount } : {}),
+      ...(action.recipients?.length ? { recipients: action.recipients } : {}), ...(fresh ? { fresh } : {}), via, by: actor.principal });
+  }
+
   private async run(actor: Actor, action: Action, extra: Pick<JudgeInput, 'stopped' | 'paused' | 'sharing' | 'intent'>, acting: boolean): Promise<Verdict> {
     const owner = action.owner?.userId ?? actor.personUserId;
     if (!owner) return judge({ actor, action, owner, settings: undefined as never });
-    const [settings, taskChain, authorizer] = await Promise.all([
+    const chained = this.chainOf(actor.taskId);
+    const [settings, { table: taskChain, root }, authorizer] = await Promise.all([
       this.deps.tables.get({ kind: 'user', id: owner }),
-      this.taskChain(actor.taskId),
+      chained,
       this.authorizerOf(owner, actor.organizationId),
-      // The brake's count, read beside them when the action may be counted (a cold task: no second round trip).
-      acting && outwardAllow(action) ? this.deps.brake?.prime(owner, actor.taskId) : undefined,
+      // The brake's count of the task's tree, read beside them as soon as its root is known (when the action may be counted).
+      acting && outwardAllow(action) ? chained.then((chain) => this.deps.brake?.prime(owner, chain.root)) : undefined,
     ]);
     const left = action.row === 'money' && this.deps.budget ? await this.deps.budget(actor.taskId, actor.participant).catch(() => undefined) : undefined;
     const used = left && this.deps.ledger ? await this.deps.ledger.used(actor.taskId, left.currency) : 0;
@@ -307,21 +341,22 @@ export class Autonomy {
       ...(budget ? { budget } : {}), ...extra };
     const verdict = judge(input);
     if (!acting || verdict.verdict !== 'allow' || !outwardAllow(action)) return verdict;
-    // 5. The burst brake: this task in a spike waits on its one card (counted per task: brake.ts).
-    let fresh = 0;
+    // 5. The burst brake: a task whose tree is in a spike waits on its one card (counted per tree: brake.ts).
+    let counted: { fresh: number; at: number } | undefined;
     if (this.deps.brake) {
-      const checked = await this.deps.brake.check(owner, actor, action.recipients, settings.burstBrake);
+      const checked = await this.deps.brake.check(owner, actor, action.recipients, settings.burstBrake, { root });
       if ('pause' in checked) return judge({ ...input, brake: checked.pause });
-      fresh = checked.fresh;
+      counted = checked;
     }
     // Money's Do on the step that commits it: reserved against the budget at once, so the next payment sees it spent
-    // (a card's fields, before its Pay, reserve nothing; an approved intent is a payment record already).
+    // (a card's fields, before its Pay, reserve nothing; an approved intent is a payment record already). Refused for
+    // the budget, it does not happen: its count is taken back.
     if (action.row === 'money' && verdict.via !== 'intent' && action.amount && left && this.deps.ledger
-      && action.intent?.commits !== false && !(await this.deps.ledger.reserve(actor.taskId, left.currency, action.amount.minor, left.remaining)))
+      && action.intent?.commits !== false && !(await this.deps.ledger.reserve(actor.taskId, left.currency, action.amount.minor, left.remaining))) {
+      if (counted) await this.deps.brake!.uncount(owner, root, counted.at, counted.fresh);
       return judge({ ...input, budget: { ...left, remaining: 0 } });
-    const logged = this.deps.actions?.record({ personId: owner, taskId: actor.taskId, organizationId: actor.organizationId, surface: action.surface,
-      row: action.row, ...(action.place ? { place: action.place.key } : {}), what: action.what, ...(action.amount ? { amount: action.amount } : {}),
-      ...(action.recipients?.length ? { recipients: action.recipients } : {}), ...(fresh ? { fresh } : {}), via: verdict.via, by: actor.principal });
+    }
+    const logged = this.log(owner, actor, action, verdict.via, counted?.fresh ?? 0, root);
     return logged ? { ...verdict, logged } : verdict;
   }
 }

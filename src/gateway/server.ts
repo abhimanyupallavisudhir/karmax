@@ -191,7 +191,7 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
-import { brakeCards, brakeDecided } from '../platform/autonomy/cards.js';
+import { brakeCards, brakeDecided, brakeReleased } from '../platform/autonomy/cards.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
@@ -1479,7 +1479,8 @@ export class Gateway {
       return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
     },
       // The burst brake's one card per spike (wiki features/autonomy § Burst brake).
-      brakeCard: brakeCards({ store: deps.store, elicitations: () => this.elicitations() }) });
+      brakeCard: brakeCards({ store: deps.store, elicitations: () => this.elicitations() }),
+      brakeReleased: brakeReleased({ elicitations: () => this.elicitations(), tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) }) });
     // Stop all, or the person letting agents act again: every task working for them hears it at once (wiki features/autonomy § Stop all).
     this.autonomy.deps.tables.onChange(async (scope, before, after) => {
       if (scope.kind !== 'user' || !before.stopped === !after.stopped || !deps.api || !('tellTasksActingFor' in deps.api)) return;
@@ -2561,7 +2562,8 @@ export class Gateway {
     this.connectionTimer = setInterval(() => this.sweepConnections(), 5000);
     this.connectionTimer.unref();
     // "What agents did as you" keeps 90 days (wiki features/autonomy § What agents did as you).
-    const pruneActions = () => void this.autonomy.deps.actions?.prune().catch((error) => console.warn('[autonomy] pruning agent actions failed:', error instanceof Error ? error.message : error));
+    const pruneActions = () => void Promise.all([this.autonomy.deps.actions?.prune(), this.autonomy.deps.brake?.prune()])
+      .catch((error) => console.warn('[autonomy] pruning agent actions failed:', error instanceof Error ? error.message : error));
     this.autonomyPrune = setInterval(pruneActions, 6 * 3600_000);
     this.autonomyPrune.unref();
     this.autonomyFirstPrune = setTimeout(pruneActions, 60_000);

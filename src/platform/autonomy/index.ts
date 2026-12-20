@@ -10,7 +10,7 @@ import { personalAvatar } from '../personal-owner.js';
 import { Autonomy, type MoneyLedger } from './decide.js';
 import { AutonomyTables } from './tables.js';
 import { AgentActions } from './actions.js';
-import { BurstBrake, type BrakeCard } from './brake.js';
+import { BurstBrake, type BrakeCard, type BrakeReleased } from './brake.js';
 import { legacySettings, OWNER_BALANCED, type LegacyBrowser } from './migration.js';
 
 export interface AutonomyWiring {
@@ -21,6 +21,8 @@ export interface AutonomyWiring {
   authorizer?(userId: string, organizationId: string): Promise<string | undefined>;
   /** The burst brake's one card per spike (the gateway's approval cards); without it a spike still pauses, with no card to answer. */
   brakeCard?: BrakeCard;
+  /** A tree the person let go on: its open card answered, its task told (the gateway). */
+  brakeReleased?: BrakeReleased;
 }
 
 /** The task an agent's principal acts in (`task-agent:<task>:<role>`, `task:<task>`), if it is one. */
@@ -57,7 +59,11 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
     },
   });
   const actions = new AgentActions(store, { tables });
-  const brake = new BurstBrake(store, actions, wiring.brakeCard ? { card: wiring.brakeCard } : {});
+  const brake = new BurstBrake(store, actions, { ...(wiring.brakeCard ? { card: wiring.brakeCard } : {}), ...(wiring.brakeReleased ? { released: wiring.brakeReleased } : {}) });
+  // The person switched the brake off: whatever it paused goes on (only they can; it is loosening).
+  tables.onChange(async (scope, before, after) => {
+    if (scope.kind === 'user' && before.burstBrake && !after.burstBrake) await brake.releaseAll(scope.id, `user:${scope.id}`);
+  });
   // What an agent changed in the person's settings is something it did as them (a tightening; agents never loosen): logged, with its Undo.
   tables.onChange((scope, before, after) => {
     if (scope.kind !== 'user' || !after.updatedBy || after.updatedBy === `user:${scope.id}` || after.updatedBy === 'migration') return;
