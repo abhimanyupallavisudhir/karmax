@@ -9879,7 +9879,9 @@ export class Gateway {
         // workflow must replay. Anything else is resolved from the AUTHORITATIVE
         // live view (the stored lastView can lag the workflow), by index — the
         // client never supplies the command, so only agent-authored actions are runnable.
-        const record = await store.getTask(taskId);
+        // Its metadata only: the stored view without the conversation, which a long task
+        // holds megabytes of (#1666: 5.4 MB parsed per arrow key on the CEO task).
+        const record = await store.taskMetadataAsync(taskId);
         const stored = record?.lastView;
         const shown = stored && (await store.withPendingReviewInfoAsync(taskId, stored));
         const target = typeof b.target === 'string' ? b.target : undefined;
@@ -9907,7 +9909,6 @@ export class Gateway {
             action.operation === 'deny' ? 'deny' : 'approve', { always: action.operation === 'always' });
           return this.json(res, decided.status, decided.status === 200 ? { kind: 'payment', ...decided.body } : decided.body);
         }
-        const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (action.kind === 'open') {
           const target = String(action.target ?? '');
           if (!target) return this.json(res, 400, { error: 'open action has no target' });
@@ -9916,6 +9917,7 @@ export class Gateway {
         }
         // kind: 'run'
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
+        const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
         const rec = await this.reviewActions.start({
           taskId,
