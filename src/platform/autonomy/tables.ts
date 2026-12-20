@@ -11,7 +11,7 @@
  * session (their console or CLI) has; the routes decide that.
  */
 import type { Store } from '../../store/db.js';
-import { changeProblem, defaultSettings, loosening, normalizeSettings, type AutonomySettings, type Preset } from '../../domain/autonomy.js';
+import { changeProblem, defaultSettings, loosening, normalizeSettings, ownerDoAdded, ROW_LABELS, type AutonomySettings, type Preset, type Row } from '../../domain/autonomy.js';
 import { ValidationError } from '../errors.js';
 
 export type Scope = AutonomySettings['scope'];
@@ -22,6 +22,16 @@ export const CACHE_MS = 1_000;
 /** A write that would loosen, by someone who may only tighten (403 at the routes). */
 export class LooseningRefused extends Error {
   constructor(what: string) { super(`Only you can ${what}, from your own session or the CLI; an agent acting for you may only tighten it.`); }
+}
+
+/**
+ * A Do on Security or Lending at an organization's or project's table by anyone but an owner of the organization in
+ * their own session (planned/autonomy § Decisions 2): never an agent, an admin, a card's shortcut or the migration.
+ */
+export class OwnerDoRefused extends Error {
+  constructor(readonly rows: Row[]) {
+    super(`Only an owner of the organization, from their own session, can let every member’s agent do ${rows.map((row) => ROW_LABELS[row]).join(' and ')} without a check.`);
+  }
 }
 
 export interface ChangeRecord { version: number; before?: AutonomySettings; after: AutonomySettings; by: string; via: string; at: number }
@@ -83,6 +93,15 @@ export class AutonomyTables {
     }
   }
 
+  /** The scope's settings only when it has a stored table (a project without one adds nothing to its organization's). Cached as `get`. */
+  async getStored(scope: Scope): Promise<AutonomySettings | undefined> {
+    const key = tableKey(scope);
+    const cached = this.cache.get(key);
+    if (cached && this.now() - cached.at < CACHE_MS) return cached.raw === undefined ? undefined : cached.settings;
+    const entry = this.remember(key, await this.store.kvGet(key), scope);
+    return entry.raw === undefined ? undefined : entry.settings;
+  }
+
   /** Whether the scope has a stored table (a person who never had one gets the default). */
   async stored(scope: Scope): Promise<boolean> { return (await this.store.kvGet(tableKey(scope))) !== undefined; }
 
@@ -106,7 +125,9 @@ export class AutonomyTables {
    * `expectVersion`: refuse if the table moved on since the caller read it (Undo).
    */
   async change(scope: Scope, edit: (settings: AutonomySettings) => AutonomySettings | void,
-    who: { by: string; via: string; mayLoosen: boolean; expectVersion?: number; force?: boolean; restoring?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
+    who: { by: string; via: string; mayLoosen: boolean; expectVersion?: number; force?: boolean; restoring?: boolean;
+      /** An owner of the organization, interactively: may set Do on Security or Lending of an organization's or project's table. */
+      ownerDo?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
     const key = tableKey(scope);
     // A Stop still in an older release's record is the table's first (so a Resume here ends it everywhere).
     if (who.via !== 'migration') {
@@ -128,6 +149,8 @@ export class AutonomyTables {
       if (problem) throw new ValidationError(problem);
       const looser = who.mayLoosen ? undefined : loosening(before, edited);
       if (looser) throw new LooseningRefused(looser);
+      const ownerOnly = ownerDoAdded(before, edited);
+      if (ownerOnly.length && !who.ownerDo) throw new OwnerDoRefused(ownerOnly);
       const after: AutonomySettings = { ...edited, version: before.version + 1, updatedAt: this.now(), updatedBy: who.by };
       const json = JSON.stringify(after);
       if (!(await this.store.kvCompareAndSet(key, raw, json))) continue;
@@ -157,11 +180,11 @@ export class AutonomyTables {
    * Undo version `version`: back to what it replaced, if nobody changed the
    * table since. An undo that loosens (undoing a tightening) needs `mayLoosen`.
    */
-  async undo(scope: Scope, version: number, who: { by: string; mayLoosen: boolean }) {
+  async undo(scope: Scope, version: number, who: { by: string; mayLoosen: boolean; ownerDo?: boolean }) {
     const [row] = await this.store.autonomyChanges(scope.kind, scope.id, { version });
     if (!row) throw new ValidationError(`No change ${version} to undo`);
     const change = this.record(scope, row);
     const back = change.before ?? defaultSettings(scope, this.options.defaultPreset?.(scope));
-    return this.change(scope, () => ({ ...back }), { by: who.by, via: 'undo', mayLoosen: who.mayLoosen, expectVersion: version, force: true, restoring: true });
+    return this.change(scope, () => ({ ...back }), { by: who.by, via: 'undo', mayLoosen: who.mayLoosen, ownerDo: !!who.ownerDo, expectVersion: version, force: true, restoring: true });
   }
 }

@@ -27,8 +27,8 @@
  * `Autonomy.evaluate` is the same verdict without those effects (previews).
  */
 import {
-  cellAt, looserCell, nextPreset, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, ROW_LABELS, ROWS, strictestTable, strictness, tableOf, taskTable,
-  type ActionKind, type AutonomySettings, type Cell, type Place, type Preset, type Row, type Table, type TaskAutonomy,
+  cellAt, cellAtThing, looserCell, nextPreset, OWNER_DO_ROWS, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, ROW_LABELS, ROWS, strictestTable, strictness, tableOf, taskTable,
+  type ActionKind, type AutonomySettings, type Cell, type ExceptionCell, type Place, type Preset, type Row, type Table, type TaskAutonomy,
   placeKeyProblem,
 } from '../../domain/autonomy.js';
 import { appPlaceName } from '../../domain/app-catalogue.js';
@@ -63,8 +63,20 @@ export interface Action {
   outward: boolean;
   /** The surface's own state that makes everything ask until it settles (a browser holding an unacknowledged stricter policy). */
   stale?: boolean;
+  /**
+   * An organization's or a project's thing (phase 4: an organization or project card, vault item, app account, or
+   * authority no person lends): judged by the organization's table and the task's project's (row-wise strictest) and
+   * the task's own field — never by a person's table. `cell`: the thing's own setting (a vault item's policy), which
+   * stands in for the row where those tables name no exception at it.
+   */
+  org?: { cell?: ExceptionCell };
 }
-export type Decider = { kind: 'person'; userId: string } | { kind: 'authorizer'; avatarId: string; for: string };
+/**
+ * Who answers an ask. `organization`: the people with the authority over the thing (today's routing for it), or —
+ * with `avatarId` — the organization's or project's judge first (an Authorizer cell where one approves requests).
+ */
+export type Decider = { kind: 'person'; userId: string } | { kind: 'authorizer'; avatarId: string; for: string }
+  | { kind: 'organization'; organizationId: string; projectId?: string; avatarId?: string };
 export type ShortcutKind = 'here' | 'kind' | 'preset';
 /** A card's “Always ▾” entry; `needsAuthorizer`: not a switch but a link to choosing one (Profile → Autonomy). */
 export interface Shortcut { kind: ShortcutKind; label: string; preview?: string; needsAuthorizer?: true }
@@ -74,6 +86,8 @@ export type Verdict =
       logged?: string }
   | { verdict: 'ask'; row: Row; decider: Decider; card: { what: string; where?: string; amount?: string; why?: string; note?: string };
       shortcuts: Shortcut[]; noAuthorizer?: boolean; cause?: 'cell' | 'stale' | 'paused' | 'budget' | 'personOnly' | 'brake';
+      /** An organization's thing: the table its “Always ▾” changes (the one that asks; none when the task's field does, or both do). */
+      scope?: AutonomySettings['scope'];
       /** A card that already asks this (the burst brake's one card per spike): the surface makes no other; the agent waits on it. */
       asked?: { card: string; text: string } }
   | { verdict: 'block'; row: Row; reason: string; changedBy: string;
@@ -101,6 +115,8 @@ export interface JudgeInput {
   intent?: { spend?: string };
   /** Step 5: the task is in a spike (brake.ts): the card that asks about it, or that the person kept it paused. */
   brake?: { card?: { id: string; text: string }; held?: true; summary?: string };
+  /** An organization's thing (`action.org`): the organization's table and the project's when it has one, and the judge that approves requests there. */
+  org?: { tables: AutonomySettings[]; judge?: string };
 }
 
 const placeName = (place?: Place) => place?.key;
@@ -120,6 +136,7 @@ export function judge(input: JudgeInput): Verdict {
 }
 
 function judgeCell(input: JudgeInput): Verdict {
+  if (input.action.org) return judgeOrgCell(input);
   const { action, owner, settings } = input;
   const row = action.row;
   // 1. invariants
@@ -178,6 +195,66 @@ function judgeCell(input: JudgeInput): Verdict {
 
 const stricterCell = (a: Cell, b: Cell): Cell => strictness(a) >= strictness(b) ? a : b;
 
+/**
+ * An organization's or a project's thing (phase 4; wiki features/autonomy § Organizations and projects): the
+ * organization's table and the project's (row-wise strictest: a project never looser than its organization), at the
+ * thing's place (its own setting standing in for the row), made stricter by the task's field and its chain. A person's
+ * table never applies (lead's ruling, 2026-12-20): only their Stop all, and their burst brake on what is let go.
+ * Cells: Do → allow (Money within the budget); Authorizer → the judge that approves requests there, else people;
+ * Ask → the people with the authority (the judge skipped).
+ */
+function judgeOrgCell(input: JudgeInput): Verdict {
+  const { action, actor } = input;
+  const row = action.row;
+  if (action.place?.category === 'tavya') return { verdict: 'block', row, reason: 'tavya itself is never open to agents', changedBy: 'tavya' };
+  if (input.owner && (input.stopped || input.settings?.stopped)) return { verdict: 'block', row, reason: 'stopped', changedBy: input.settings?.stopped?.by || `user:${input.owner}`, cause: 'stopped' };
+  let cell: ExceptionCell = 'do';
+  let binding: AutonomySettings | undefined, tie = false;
+  for (const table of input.org?.tables ?? []) {
+    const at = cellAtThing(table, row, action.place, action.kind, action.org?.cell);
+    if (!binding || strictness(at) > strictness(cell)) { cell = at; binding = table; tie = false; }
+    else if (strictness(at) === strictness(cell) && strictness(at) > 0) tie = true;
+  }
+  if (cell === 'block') return { verdict: 'block', row, reason: `blocked ${placeName(action.place) ?? ''} by ${binding?.scope.kind === 'project' ? 'the project' : 'the organization'}`.replace(/ {2}/, ' '), changedBy: `${binding!.scope.kind}:${binding!.scope.id}` };
+  const people = { kind: 'organization' as const, organizationId: actor.organizationId, ...(actor.projectId ? { projectId: actor.projectId } : {}) };
+  if (action.personOnly) return { verdict: 'ask', row, decider: people, card: card(action, 'Only a person can answer this'), shortcuts: [], cause: 'personOnly' };
+  if (input.paused) return { verdict: 'ask', row, decider: people, card: card(action, 'Agents of this task were paused'), shortcuts: [], cause: 'paused' };
+  if (action.stale) return { verdict: 'ask', row, decider: people, card: card(action), shortcuts: [], cause: 'stale' };
+  let effective: Cell = cell;
+  const chained = !!input.taskChain && strictness(input.taskChain[row]) > strictness(cell);
+  if (input.taskChain) effective = stricterCell(effective, input.taskChain[row]);
+  if (effective !== 'do' && input.intent) return { verdict: 'allow', row, via: 'intent', ...(input.intent.spend ? { spend: input.intent.spend } : {}) };
+  // “Always ▾” changes the one table that asks: none when the task's own field asks, or both tables do.
+  const shortcuts = () => (!chained && !tie && binding ? orgShortcutsFor(binding, action, !!input.org?.judge) : []);
+  const scope = !chained && !tie && binding ? { scope: binding.scope } : {};
+  if (effective === 'do') {
+    if (row === 'money') {
+      const fits = action.amount && input.budget && input.budget.currency.toLowerCase() === action.amount.currency.toLowerCase()
+        && action.amount.minor <= input.budget.remaining;
+      if (!fits) return { verdict: 'ask', row, decider: people, card: card(action, action.amount ? 'Beyond this task’s budget' : 'The amount isn’t known'), shortcuts: [], cause: 'budget' };
+    }
+    return { verdict: 'allow', row, via: binding && cell !== tableOf(binding)[row] ? 'exception' : 'table' };
+  }
+  if (effective === 'authorizer' && input.org?.judge)
+    return { verdict: 'ask', row, decider: { ...people, avatarId: input.org.judge }, card: card(action), shortcuts: shortcuts(), cause: 'cell', ...scope };
+  return { verdict: 'ask', row, decider: people, card: card(action), shortcuts: shortcuts(), cause: 'cell', ...scope };
+}
+
+/**
+ * “Always ▾” on an organization's card, for the people who may change its table: never a Do on Security or Lending
+ * (an owner sets that in the table itself, interactively: Decision 2), never Money's Authorizer.
+ */
+export function orgShortcutsFor(settings: AutonomySettings, action: Action, judge: boolean): Shortcut[] {
+  const out: Shortcut[] = [];
+  const ownerOnly = OWNER_DO_ROWS.includes(action.row);
+  if (!ownerOnly && action.place && !placeKeyProblem({ kind: action.place.kind, key: action.place.key.toLowerCase() })) out.push({ kind: 'here', label: hereLabel(action) });
+  const looser = looserCell(action.row, tableOf(settings)[action.row], judge);
+  if (looser && !(looser === 'do' && ownerOnly)) out.push({ kind: 'kind', label: `${ROW_LABELS[action.row]}: ${looser === 'do' ? 'always allow' : 'the judge decides'}` });
+  const next = nextPreset(settings.preset);
+  if (next) out.push({ kind: 'preset', label: `Switch to ${PRESET_LABELS[next]}`, preview: presetPreview(settings, next) });
+  return out;
+}
+
 function card(action: Action, note?: string) {
   return { what: action.what, ...(action.place ? { where: action.place.key } : {}),
     ...(action.amount ? { amount: `${(action.amount.minor / 100).toFixed(2)} ${action.amount.currency.toUpperCase()}` } : {}),
@@ -226,6 +303,8 @@ export interface AutonomyDeps {
   taskField(taskId: string): Promise<{ value?: TaskAutonomy; above?: string[] } | undefined>;
   /** The person's chosen Authorizer in an organization, if live. */
   authorizer(userId: string, organizationId: string): Promise<string | undefined>;
+  /** The judge that approves a project's requests (its own, else the organization's), if any: an organization's Authorizer cell. */
+  judgeOf?(projectId: string): Promise<string | undefined>;
   /** What is left of a task's budget for one of its agents (none set: undefined, and Money's Do asks). */
   budget?(taskId: string, participant?: string): Promise<{ remaining: number; currency: string } | undefined>;
   /** What Money's Do already allowed a task (not yet a payment record), reserved atomically: the budget is cumulative. */
@@ -246,6 +325,7 @@ export class Autonomy {
   /** Each task's root, kept past its chain: who created a task, and whose sub-task it is, never change. */
   private roots = new Map<string, string>();
   private authorizers = new Map<string, { at: number; id?: string }>();
+  private judges = new Map<string, { at: number; id?: string }>();
   constructor(readonly deps: AutonomyDeps) {}
 
   /** Drop a task's cached chain (its field changed). */
@@ -289,6 +369,25 @@ export class Autonomy {
     if (this.roots.size >= ROOTS_KEPT) this.roots.clear();
     this.roots.set(taskId, root);
     return chain;
+  }
+
+  /** The judge deciding a project's requests (cached as an Authorizer is). */
+  async judgeOf(projectId: string): Promise<string | undefined> {
+    if (!this.deps.judgeOf || !projectId) return undefined;
+    const cached = this.judges.get(projectId);
+    if (cached && Date.now() - cached.at < CHAIN_MS) return cached.id;
+    const id = await this.deps.judgeOf(projectId).catch(() => undefined);
+    if (this.judges.size >= ROOTS_KEPT) this.judges.clear();
+    this.judges.set(projectId, { at: Date.now(), id });
+    return id;
+  }
+  forgetJudge(projectId?: string) { if (projectId) this.judges.delete(projectId); else this.judges.clear(); }
+
+  /** The organization's table and its project's (when stored): what an organization's thing in that project is judged by. */
+  async orgTables(organizationId: string, projectId?: string): Promise<AutonomySettings[]> {
+    const [organization, project] = await Promise.all([this.deps.tables.get({ kind: 'organization', id: organizationId }),
+      projectId ? this.deps.tables.getStored({ kind: 'project', id: projectId }) : undefined]);
+    return project ? [organization, project] : [organization];
   }
 
   async authorizerOf(userId: string, organizationId: string): Promise<string | undefined> {
@@ -357,6 +456,7 @@ export class Autonomy {
   }
 
   private async run(actor: Actor, action: Action, extra: Pick<JudgeInput, 'stopped' | 'paused' | 'sharing' | 'intent'>, acting: boolean): Promise<Verdict> {
+    if (action.org) return this.runOrg(actor, action, extra, acting);
     const owner = action.owner?.userId ?? actor.personUserId;
     if (!owner) return judge({ actor, action, owner, settings: undefined as never });
     const chained = this.chainOf(actor.taskId);
@@ -401,6 +501,40 @@ export class Autonomy {
     // The log's writes far behind (a stalled database): wait for room rather than grow the backlog (actions.ts PENDING_MAX).
     if (this.deps.actions?.full) await this.deps.actions.room();
     const logged = this.log(owner, actor, action, verdict.via, counted?.fresh ?? 0, root);
+    return logged ? { ...verdict, logged } : verdict;
+  }
+
+  /**
+   * An organization's or a project's thing: its tables, the task's chain and the judge, read together; the person the
+   * task acts for only for their Stop all and, on an outward allow, their burst brake and their log (a spike is a
+   * spike, whoever's thing it uses). A task acting for nobody: neither (no one to stop, count or tell).
+   */
+  private async runOrg(actor: Actor, action: Action, extra: Pick<JudgeInput, 'stopped' | 'paused' | 'sharing' | 'intent'>, acting: boolean): Promise<Verdict> {
+    const person = actor.personUserId;
+    const chained = this.chainOf(actor.taskId);
+    const counts = acting && outwardAllow(action) && this.deps.brake && person;
+    const [tables, settings, { table: taskChain, root }, judgeId] = await Promise.all([
+      this.orgTables(actor.organizationId, actor.projectId),
+      person ? this.deps.tables.get({ kind: 'user', id: person }) : undefined,
+      chained,
+      this.judgeOf(actor.projectId),
+      counts ? (this.roots.has(actor.taskId) ? this.deps.brake!.prime(person, this.roots.get(actor.taskId)!) : chained.then((chain) => this.deps.brake?.prime(person, chain.root))) : undefined,
+    ]);
+    const left = action.row === 'money' && this.deps.budget ? await this.deps.budget(actor.taskId, actor.participant).catch(() => undefined) : undefined;
+    const used = left && this.deps.ledger && action.surface !== 'spend' ? await this.deps.ledger.used(actor.taskId, left.currency) : 0;
+    const budget = left ? { ...left, remaining: Math.max(0, left.remaining - used) } : undefined;
+    const input: JudgeInput = { actor, action, owner: person, settings: settings as AutonomySettings, org: { tables, ...(judgeId ? { judge: judgeId } : {}) },
+      ...(taskChain ? { taskChain } : {}), ...(budget ? { budget } : {}), ...extra };
+    const verdict = judge(input);
+    if (!acting || verdict.verdict !== 'allow' || !outwardAllow(action) || !person) return verdict;
+    let counted: { fresh: number; at: number } | undefined;
+    if (this.deps.brake) {
+      const checked = await this.deps.brake.check(person, actor, action.recipients, settings!.burstBrake, { root });
+      if ('pause' in checked) return judge({ ...input, brake: checked.pause });
+      counted = checked;
+    }
+    if (this.deps.actions?.full) await this.deps.actions.room();
+    const logged = this.log(person, actor, action, verdict.via, counted?.fresh ?? 0, root);
     return logged ? { ...verdict, logged } : verdict;
   }
 }

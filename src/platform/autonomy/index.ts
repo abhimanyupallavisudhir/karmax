@@ -17,6 +17,8 @@ export interface AutonomyWiring {
   /** A task's Autonomy field from Task defaults now (a task not started yet). */
   defaultFor?(taskId: string): Promise<unknown>;
   budget?(taskId: string, participant?: string): Promise<{ remaining: number; currency: string } | undefined>;
+  /** Tests: the judge deciding a project's requests (default: approvingJudges, the project's own then the organization's). */
+  judgeOf?(projectId: string): Promise<string | undefined>;
   /** Tests: who a person's Authorizer is (default: the one they chose, live). */
   authorizer?(userId: string, organizationId: string): Promise<string | undefined>;
   /** The burst brake's one card per spike (the gateway's approval cards); without it a spike still pauses, with no card to answer. */
@@ -99,6 +101,7 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
     tables, actions, brake,
     taskField: (taskId) => taskAutonomyField(store, taskId, wiring.defaultFor),
     authorizer: wiring.authorizer ?? (async (userId, organizationId) => (await personalAvatar(store, userId, organizationId))?.id),
+    judgeOf: wiring.judgeOf ?? (async (projectId) => (await (await import('../judge.js')).approvingJudges(store, projectId))[0]?.id),
     ...(wiring.budget ? { budget: wiring.budget, ledger: moneyLedger(store) } : {}),
   });
 }

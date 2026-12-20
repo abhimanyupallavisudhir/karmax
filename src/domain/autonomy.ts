@@ -32,6 +32,30 @@ export const PRESETS: Readonly<Record<Preset, Readonly<Table>>> = {
 };
 export const DEFAULT_PRESET: Preset = 'balanced';
 
+/** Whose table: a person's, an organization's or a project's (phase 4: wiki features/autonomy § Organizations and projects). */
+export type ScopeKind = 'user' | 'organization' | 'project';
+/**
+ * An organization's or a project's presets: a person's, except that Full keeps the Authorizer (the organization's or
+ * project's judge) on Security and Lending (planned/autonomy § Decisions 2) — with Do, every member's agent would take
+ * maintainer-level permissions and organization secrets unchecked. Only an owner, as a person, may set those cells to Do.
+ */
+export const ORG_PRESETS: Readonly<Record<Preset, Readonly<Table>>> = {
+  ...PRESETS,
+  full: { ...PRESETS.full, security: 'authorizer', lending: 'authorizer' },
+};
+/** The presets of a scope's table. */
+export const presetsFor = (kind?: ScopeKind): Readonly<Record<Preset, Readonly<Table>>> => kind === 'organization' || kind === 'project' ? ORG_PRESETS : PRESETS;
+/** A preset's rows in a scope's table. */
+export const presetTable = (preset: Preset, kind?: ScopeKind): Readonly<Table> => presetsFor(kind)[preset];
+/** An organization's (or project's) things: their table, never a person's (phase 4). */
+export const isOrgScope = (kind?: ScopeKind) => kind === 'organization' || kind === 'project';
+/** Rows whose Do an organization's or project's table takes only from an owner, interactively (Decision 2). */
+export const OWNER_DO_ROWS: readonly Row[] = ['security', 'lending'];
+/** What the console says beside such a Do. */
+export const OWNER_DO_WARNING = 'Every member’s agent gets this without a check';
+/** A missing organization table: what happened before phase 4 (Full, the judge — else people — on Security and Lending). */
+export const ORG_DEFAULT_PRESET: Preset = 'full';
+
 /** The glossary's words for the console (web/app.js mirrors them). */
 export const ROW_LABELS: Readonly<Record<Row, string>> = {
   read: 'Read and browse', act: 'Act', sensitive: 'Sensitive places', security: 'Security', money: 'Money', lending: 'Lending access',
@@ -61,7 +85,7 @@ export interface Exception {
 }
 
 export interface AutonomySettings {
-  scope: { kind: 'user' | 'organization' | 'project'; id: string };
+  scope: { kind: ScopeKind; id: string };
   preset: Preset;
   /** Customize: cells that differ from the preset. */
   cells: Partial<Table>;
@@ -69,6 +93,8 @@ export interface AutonomySettings {
   burstBrake: boolean;
   /** Stop all (wiki features/autonomy § Stop all): every agent acting for the person is refused, on every surface, until they resume. */
   stopped?: { by: string; at: number };
+  /** An organization's: the preset a person who joins it afterwards starts with, when they have no table yet (absent: Balanced). */
+  newMembers?: Preset;
   version: number;
   updatedAt: number;
   updatedBy: string;
@@ -85,13 +111,13 @@ export const stricter = <C extends ExceptionCell>(a: C, b: C): C => strictness(a
 /** Presets from strictest (careful) to loosest (full). */
 export const presetStrictness = (preset: Preset): number => PRESETS_ORDER.length - 1 - PRESETS_ORDER.indexOf(preset);
 
-export function defaultSettings(scope: AutonomySettings['scope'], preset: Preset = DEFAULT_PRESET): AutonomySettings {
+export function defaultSettings(scope: AutonomySettings['scope'], preset: Preset = isOrgScope(scope.kind) ? ORG_DEFAULT_PRESET : DEFAULT_PRESET): AutonomySettings {
   return { scope, preset, cells: {}, exceptions: [], burstBrake: true, version: 0, updatedAt: 0, updatedBy: '' };
 }
 
-/** The table a settings record gives: its preset, with Customize's cells over it. */
-export function tableOf(settings: Pick<AutonomySettings, 'preset' | 'cells'>): Table {
-  const out = { ...PRESETS[settings.preset] };
+/** The table a settings record gives: its preset (its scope's: an organization's Full differs), with Customize's cells over it. */
+export function tableOf(settings: Pick<AutonomySettings, 'preset' | 'cells'> & { scope?: { kind: ScopeKind } }): Table {
+  const out = { ...presetTable(settings.preset, settings.scope?.kind) };
   for (const row of ROWS) { const cell = settings.cells?.[row]; if (isCell(cell)) out[row] = cell; }
   return out;
 }
@@ -104,11 +130,11 @@ export function strictestTable(...tables: Array<Partial<Table> | undefined>): Ta
 }
 
 /** The preset a table matches exactly, else undefined ("· customized"). */
-export const presetOf = (table: Table): Preset | undefined => PRESETS_ORDER.find((preset) => ROWS.every((row) => PRESETS[preset][row] === table[row]));
+export const presetOf = (table: Table, kind?: ScopeKind): Preset | undefined => PRESETS_ORDER.find((preset) => ROWS.every((row) => presetTable(preset, kind)[row] === table[row]));
 
 /** The nearest preset at least as strict as `table` in every row (rounded stricter): the loosest such preset. */
-export function nearestStricterPreset(table: Table): Preset {
-  for (const preset of [...PRESETS_ORDER].reverse()) if (ROWS.every((row) => strictness(PRESETS[preset][row]) >= strictness(table[row]))) return preset;
+export function nearestStricterPreset(table: Table, kind?: ScopeKind): Preset {
+  for (const preset of [...PRESETS_ORDER].reverse()) if (ROWS.every((row) => strictness(presetTable(preset, kind)[row]) >= strictness(table[row]))) return preset;
   return 'careful';
 }
 
@@ -199,6 +225,31 @@ export function cellAt(settings: Pick<AutonomySettings, 'preset' | 'cells' | 'ex
   return cellFrom(coveringOf(settings.exceptions, place), tableOf(settings), row, place?.specific, kind);
 }
 
+/**
+ * The cell at an organization's or project's thing (phase 4): as cellAt, but where no exception of the table covers
+ * the place for this row and kind, the thing's own setting (`own`: a vault item's use/reveal policy) stands in for the
+ * row — it is the thing's exception, kept on the thing.
+ */
+export function cellAtThing(settings: Pick<AutonomySettings, 'preset' | 'cells' | 'exceptions'> & { scope?: { kind: ScopeKind } }, row: Row,
+  place: (Place & { specific?: string }) | undefined, kind: ActionKind | undefined, own: ExceptionCell | undefined): ExceptionCell {
+  const parts = cellParts(coveringOf(settings.exceptions, place), row, kind);
+  if (own !== undefined && !parts.block && !parts.best) return own;
+  return cellOfParts(parts, tableOf(settings), row, place?.specific?.length ?? 0);
+}
+
+/**
+ * The rows `after` newly lets go without a check that only an owner may (OWNER_DO_ROWS at an organization's or
+ * project's table: a Do cell, or an exception Do covering one): empty for a person's table, or none added.
+ */
+export function ownerDoAdded(before: AutonomySettings, after: AutonomySettings): Row[] {
+  if (!isOrgScope(after.scope.kind)) return [];
+  const was = tableOf(before), now = tableOf(after);
+  const rows = new Set<Row>(OWNER_DO_ROWS.filter((row) => now[row] === 'do' && was[row] !== 'do'));
+  for (const e of exceptionChanges(before, after).added)
+    if (e.cell === 'do') for (const row of OWNER_DO_ROWS) if (e.rows === '*' || e.rows.includes(row)) rows.add(row);
+  return [...rows];
+}
+
 // ── tighter / looser ───────────────────────────────────────────────────────
 const exceptionSignature = (e: Exception) => JSON.stringify([e.rows === '*' ? '*' : [...e.rows].sort(), e.place.kind, e.place.key.toLowerCase(), e.cell, e.kinds ? [...e.kinds].sort() : null]);
 /**
@@ -280,6 +331,7 @@ export function loosening(before: AutonomySettings, after: AutonomySettings): st
   if (presetStrictness(after.preset) < presetStrictness(before.preset)) return `switch to ${PRESET_LABELS[after.preset]}`;
   if (before.stopped && !after.stopped) return 'let agents act for you again';
   if (before.burstBrake && !after.burstBrake) return 'turn the burst brake off';
+  if (presetStrictness(after.newMembers ?? DEFAULT_PRESET) < presetStrictness(before.newMembers ?? DEFAULT_PRESET)) return `start new members on ${PRESET_LABELS[after.newMembers!]}`;
   const tableBefore = tableOf(before), tableAfter = tableOf(after);
   const row = ROWS.find((r) => strictness(tableAfter[r]) < strictness(tableBefore[r]));
   if (row) return `let agents ${ROW_LABELS[row].toLowerCase()} with less checking`;
@@ -360,8 +412,8 @@ export function looserCell(row: Row, cell: Cell, authorizerChosen: boolean): Cel
 export function nextPreset(preset: Preset): Preset | undefined {
   return PRESETS_ORDER[PRESETS_ORDER.indexOf(preset) + 1];
 }
-/** Does switching to this preset need an Authorizer first (its rows name one)? */
-export const presetNeedsAuthorizer = (preset: Preset) => ROWS.some((row) => PRESETS[preset][row] === 'authorizer');
+/** Does switching to this preset need an Authorizer first (its rows name one)? An organization's never: with no judge, people decide. */
+export const presetNeedsAuthorizer = (preset: Preset, kind?: ScopeKind) => !isOrgScope(kind) && ROWS.some((row) => PRESETS[preset][row] === 'authorizer');
 
 const CELL_PHRASE: Record<Cell, string> = { do: 'Do', authorizer: 'Authorizer', ask: 'Ask me' };
 /** One line saying which rows change between two tables, grouped by their new cell ("Sensitive places, Security, Lending access: Authorizer"). */
@@ -389,13 +441,15 @@ export function changeSummary(before: AutonomySettings | undefined, after: Auton
   for (const e of after.exceptions) if (!ids.has(e.id)) parts.push(`Exception: ${e.place.key} · ${rows(e)} · ${CELL_LABELS[e.cell]}`);
   for (const e of before.exceptions) if (!kept.has(e.id)) parts.push(`Exception removed: ${e.place.key} · ${rows(e)}`);
   if (before.burstBrake !== after.burstBrake) parts.push(`Burst brake ${after.burstBrake ? 'on' : 'off'}`);
+  if ((before.newMembers ?? DEFAULT_PRESET) !== (after.newMembers ?? DEFAULT_PRESET))
+    parts.push(`New members: ${PRESET_LABELS[before.newMembers ?? DEFAULT_PRESET]} → ${PRESET_LABELS[after.newMembers ?? DEFAULT_PRESET]}`);
   if (!before.stopped !== !after.stopped) parts.push(after.stopped ? 'Stopped all agents' : 'Let agents act again');
   return parts.join(' · ') || 'No change';
 }
 
 /** The preview of switching presets, as the card shows it. */
-export function presetPreview(settings: Pick<AutonomySettings, 'preset' | 'cells'>, to: Preset): string {
-  return tableDiff(tableOf(settings), PRESETS[to]);
+export function presetPreview(settings: Pick<AutonomySettings, 'preset' | 'cells'> & { scope?: { kind: ScopeKind } }, to: Preset): string {
+  return tableDiff(tableOf(settings), presetTable(to, settings.scope?.kind));
 }
 
 // ── validation ─────────────────────────────────────────────────────────────
@@ -404,18 +458,22 @@ export class AutonomyValidationError extends Error {}
 /** A settings record as stored or sent, made safe: unknown values refused, Money never `authorizer`. */
 export function normalizeSettings(raw: unknown, scope: AutonomySettings['scope']): AutonomySettings {
   const value = (raw && typeof raw === 'object' ? raw : {}) as Partial<AutonomySettings>;
-  const out = defaultSettings(scope, isPreset(value.preset) ? value.preset : DEFAULT_PRESET);
+  const out = defaultSettings(scope, isPreset(value.preset) ? value.preset : isOrgScope(scope.kind) ? ORG_DEFAULT_PRESET : DEFAULT_PRESET);
   for (const row of ROWS) {
     const cell = value.cells?.[row];
     if (cell === undefined) continue;
     if (!isCell(cell)) throw new AutonomyValidationError(`${row} must be do, authorizer or ask`);
     if (row === 'money' && cell === 'authorizer') throw new AutonomyValidationError('Money is never decided by an Authorizer: do or ask');
-    if (cell !== PRESETS[out.preset][row]) out.cells[row] = cell;
+    if (cell !== presetTable(out.preset, scope.kind)[row]) out.cells[row] = cell;
   }
   const exceptions = Array.isArray(value.exceptions) ? value.exceptions : [];
   if (exceptions.length > EXCEPTIONS_MAX) throw new AutonomyValidationError(`At most ${EXCEPTIONS_MAX} exceptions`);
   out.exceptions = exceptions.map(normalizeException);
   out.burstBrake = value.burstBrake !== false;
+  if (scope.kind === 'organization' && value.newMembers !== undefined) {
+    if (!isPreset(value.newMembers)) throw new AutonomyValidationError('newMembers must be careful, balanced, delegated or full');
+    if (value.newMembers !== DEFAULT_PRESET) out.newMembers = value.newMembers;
+  }
   const stopped = value.stopped as { by?: unknown; at?: unknown } | undefined;
   if (stopped && typeof stopped === 'object') out.stopped = { by: typeof stopped.by === 'string' ? stopped.by : '', at: Number(stopped.at) || 0 };
   out.version = Number.isInteger(value.version) ? value.version! : 0;
@@ -481,12 +539,12 @@ export function applyShortcut(settings: AutonomySettings, card: CardSubject, sho
     const looser = looserCell(card.row, tableOf(settings)[card.row], authorizerChosen);
     if (!looser) throw new AutonomyValidationError(`${ROW_LABELS[card.row]} is already Do`);
     next.cells = { ...next.cells, [card.row]: looser };
-    if (PRESETS[next.preset][card.row] === looser) delete next.cells[card.row];
+    if (presetTable(next.preset, settings.scope.kind)[card.row] === looser) delete next.cells[card.row];
     return next;
   }
   const preset = nextPreset(settings.preset);
   if (!preset) throw new AutonomyValidationError('There is no looser preset');
-  if (presetNeedsAuthorizer(preset) && !authorizerChosen) throw new AutonomyValidationError(`${PRESET_LABELS[preset]} needs an Authorizer: choose one first`);
+  if (presetNeedsAuthorizer(preset, settings.scope.kind) && !authorizerChosen) throw new AutonomyValidationError(`${PRESET_LABELS[preset]} needs an Authorizer: choose one first`);
   next.preset = preset;
   next.cells = {};
   return next;
