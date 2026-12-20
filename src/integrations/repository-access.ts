@@ -62,6 +62,15 @@ const prefix = (organizationId: string, taskId?: string) =>
 const keyOf = (request: Pick<RepositoryAccessRequest, 'organizationId' | 'taskId' | 'id'>) =>
   `${prefix(request.organizationId, request.taskId)}${request.id}`;
 
+/** One request of an organization's, by its id (the gateway scopes a decision by it: wiki features/permission-engine § A decision's scope). */
+export async function repositoryAccessRequest(store: Pick<Store, 'kvEntries'>, organizationId: string, id: string): Promise<RepositoryAccessRequest | undefined> {
+  for (const { key, value } of await store.kvEntries(prefix(organizationId))) {
+    if (!key.endsWith(`:${id}`)) continue;
+    try { return JSON.parse(value) as RepositoryAccessRequest; } catch { return undefined; }
+  }
+  return undefined;
+}
+
 /** A task's pending requests (to one repository), withdrawn once no decision
  * could matter: the task is done or cancelled, or the access arrived without one. */
 export async function withdrawRepositoryAccessRequests(store: Pick<Store, 'transaction' | 'lock' | 'kvGet' | 'kvSet' | 'kvEntries'>,

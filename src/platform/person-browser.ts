@@ -572,6 +572,20 @@ export class PersonBrowser {
    * `person_browser` for a task (`taskId`, its agent `role`, `token` for the Authorizer's call):
    * checks who and where with decide(), asks when it says so, and runs `action` in their browser.
    */
+  /**
+   * fill_credential with a uid (the gateway's /api/vault/fill): a vault value typed into a field of the person's
+   * browser without the agent holding it. Who may (`mayFillFor`: the person can see the item themselves), the
+   * extension's version, the vault's own policy (`access`), then the same checks and cards as `fill`; the extension
+   * checks the field's own frame against `domains` as it writes. The value is resolved only once the extension found
+   * the field fillable, and it is in no answer, log or error.
+   */
+  async fillCredential(input: Omit<RunInput, 'action'>, fill: CredentialFill): Promise<Record<string, unknown>> {
+    let value: string | undefined;
+    const credential: CredentialFill = { ...fill, resolve: async () => value ??= await fill.resolve() };
+    const answered = scrubSignInCodes(await this.runCommand({ ...input, action: 'fill_credential' }, { credential }));
+    return value ? withoutValue(answered, value) : answered;
+  }
+
   async run(input: RunInput): Promise<BrowserAnswer> {
     // Claude's sign-in code never leaves tavya: not in an answer, its notes or a refusal.
     return scrubSignInCodes(await this.runCommand(input));
@@ -599,10 +613,12 @@ export class PersonBrowser {
     return renewalPageUrl(url);
   }
 
-  private async runCommand(input: RunInput, internal: { opensRenewal?: boolean } = {}): Promise<BrowserAnswer> {
+  private async runCommand(input: RunInput, internal: { opensRenewal?: boolean; credential?: CredentialFill } = {}): Promise<BrowserAnswer> {
     const { store } = this.deps;
     const action = input.action as BrowserAction;
-    if (!BROWSER_ACTIONS.includes(action)) return refused('bad_request', `action must be one of ${BROWSER_ACTIONS.join(', ')}`);
+    // fill_credential is tavya's own (the vault's value): never an action an agent sends with a value of its own.
+    const credential = (action as string) === 'fill_credential' ? internal.credential : undefined;
+    if (!BROWSER_ACTIONS.includes(action) && !credential) return refused('bad_request', `action must be one of ${BROWSER_ACTIONS.join(', ')}`);
     const task = await store.getTask(input.taskId);
     if (!task) return refused('bad_request', 'No such task');
     const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
@@ -616,7 +632,7 @@ export class PersonBrowser {
     // A renewal its owner allowed on its card covers its own page and nothing else
     // (onRenewalPage): the page it opens, and commands on that page while it shows
     // Claude's consent page. Every other command is the task's own, as without one.
-    const renewalPage = !!renewal && (!named || named === renewal.owner)
+    const renewalPage = !credential && !!renewal && (!named || named === renewal.owner)
       && ((internal.opensRenewal === true && action === 'new_page') || await this.onRenewalPage(renewal, task.id, action, input.args));
     const owner = named ?? (renewalPage ? renewal!.owner : undefined) ?? (await store.kvGet(taskOwnerKey(task.id))) ?? person;
     if (!owner) return refused('no_person', 'This task acts for nobody, so no person’s browser is its to use.');
@@ -629,6 +645,11 @@ export class PersonBrowser {
       // The renewal's page goes nowhere else: its card covered Claude's consent page only.
       if (renewing && !internal.opensRenewal && action === 'navigate_page' && typeof input.args.url === 'string' && !renewalPageUrl(input.args.url))
         throw new Refused('renewal_page', 'This page is Claude’s sign-in for the renewal: it cannot go to another site. Use the consent page as it is, or call renew_model_login.');
+      // A vault value typed into a person's page is theirs to read (devtools): only an item they may see themselves.
+      if (credential) {
+        const why = await credential.mayFillFor(owner, ownerName);
+        if (why) throw new Refused('not_theirs', why);
+      }
       const stored = await this.stored(owner);
       // The renewal's card is this page's lending: no other card for it.
       if (!renewing) await this.mayUse(context, stored);
@@ -650,6 +671,17 @@ export class PersonBrowser {
         to.attached.set(task.id, { organizationId, projectId: task.projectId, ...(person ? { person } : {}), at: Date.now() });
       };
       attach(connection);
+      if (credential) {
+        // An extension that cannot type a vault value would refuse the command as unknown: said truthfully, nothing resolved or sent.
+        if (!connection.credentials) throw new Refused('update_extension', `${possessive(ownerName)} tavya extension${connection.device.version ? ` (${connection.device.version})` : ''} `
+          + `is too old to fill a saved login: it needs version ${CREDENTIALS_EXTENSION_VERSION} or later. Ask ${ownerName} to update it (chrome://extensions → Update), `
+          + 'or fill it in your own browser instead (fill_credential with a selector).');
+        // The vault's own policy, as for every fill (approvals, Autonomy, audit): its answer when not granted now.
+        const vault = await credential.access();
+        if (vault) throw new Answered(vault);
+        args.domains = credential.domains;
+        args.secret = credential.secret;
+      }
       // A page to open: decide() first, before anything is sent.
       if ((action === 'new_page' && args.url && args.url !== 'about:blank') || (action === 'navigate_page' && args.url)) await this.siteAllowed(context, String(args.url));
       let approved: Record<string, unknown> | undefined;
@@ -660,7 +692,7 @@ export class PersonBrowser {
       let went: string | undefined;
       // The person (or their Authorizer) let this command go on while the browser held an older policy: what it does is theirs.
       let letGoOn = false;
-      for (let round = 0; round < 4; round++) {
+      for (let round = 0; round < (credential ? 6 : 4); round++) {
         // The browser holds this task's policy before it acts: a stricter one it has not confirmed makes this ask (a stale policy is never looser).
         await this.syncPolicy(connection);
         if (!approved && judgedStale(command.name) && !(await this.deps.hub.policyHeld(connection, this.deps.ackWaitMs ?? ACK_WAIT_MS)))
@@ -683,6 +715,11 @@ export class PersonBrowser {
           if (renewal && renewal.owner === owner && signInCodeFrom(reached)) await this.renewals!.capture(task.id, reached);
           await this.record(context, siteFromUrl(reached), 'done');
           return { status: 'done', ...(typeof args.page_id === 'number' ? { page_id: args.page_id } : {}), note: CODE_PAGE_NOTE };
+        }
+        // The field is fillable (checked without the value): now the value is resolved, and sent to be written.
+        if (result.ok && credential && command.name === 'fill_credential' && result.data.checked === true && command.args.value === undefined) {
+          command = { name: command.name, args: { ...command.args, value: await credential.resolve() } };
+          continue;
         }
         if (result.ok) {
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
@@ -735,11 +772,12 @@ export class PersonBrowser {
         const blocked = code === 'blocked' && typeof result.url === 'string' ? await this.siteVerdict(context, result.url) : undefined;
         throw new Refused(code, blocked ? blockedText({ access: 'blocked', site: blocked.where.site, category: blocked.where.category,
           rule: blocked.verdict.verdict === 'block' ? blocked.verdict.reason.replace(/^blocked /, '') : undefined }, ownerName)
-          : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes']));
+          : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes', 'origin']));
       }
       throw new Refused('failed', 'The browser kept asking; try again.');
     } catch (error) {
       if (error instanceof Waiting) return { status: 'waiting', card: error.card, reason: error.message };
+      if (error instanceof Answered) return error.answer as BrowserAnswer;
       if (error instanceof Refused) return refused(error.code, error.message, error.extra);
       throw error;
     }
@@ -976,7 +1014,7 @@ export class PersonBrowser {
 
   /** A consequential action decide() asks about: the card names what, where and what it does. */
   private async approve(context: Context, action: string, what: { kind: Consequence; label: string; site: string }, verdict: Extract<Verdict, { verdict: 'ask' }>, place?: Place): Promise<void> {
-    const verb = action === 'type_text' ? 'Press' : action === 'upload_file' ? 'Upload' : action === 'fill' ? 'Fill' : 'Click';
+    const verb = action === 'type_text' ? 'Press' : action === 'upload_file' ? 'Upload' : action === 'fill' || action === 'fill_credential' ? 'Fill' : 'Click';
     const thing = action === 'upload_file' ? `**${what.label}** to` : `**“${what.label}”** on`;
     const message = `${verb} ${thing} **${what.site}** in your browser? It ${CONSEQUENCES[what.kind]}.`;
     await this.ask(context, 'action', message, what, verdict, what.site, place);
@@ -1072,6 +1110,11 @@ export class PersonBrowser {
     if (out.mime !== undefined) { out.type = out.mime; delete out.mime; }
     if (action === 'navigate_page' && out.type === undefined) out.type = out.url ? 'url' : 'reload';
     if ((action === 'click' || action === 'upload_file') && !out.uid) throw new Refused('bad_request', `${action} needs a uid from take_snapshot`);
+    // The value of a fill_credential is the vault's, added only once the field was found fillable.
+    if ((action as string) === 'fill_credential') {
+      for (const key of Object.keys(out)) if (!['uid', 'page_id'].includes(key)) delete out[key];
+      if (!out.uid) throw new Refused('bad_request', 'fill_credential needs a uid from person_browser take_snapshot');
+    }
     if (action === 'new_page' && typeof out.url !== 'string') out.url = 'about:blank';
     return out;
   }
@@ -1100,6 +1143,34 @@ type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organ
   connection?: BrowserConnection };
 
 class Waiting extends Error { constructor(readonly card: string, message: string) { super(message); } }
+/** The vault's own answer to a fill (needs_approval, denied…): the agent gets it as fill_credential's answer. */
+class Answered extends Error { constructor(readonly answer: Record<string, unknown>) { super('answered'); } }
+
+/** The extension that types vault values (its hello says `capabilities: {credentials: 1}`). */
+export const CREDENTIALS_EXTENSION_VERSION = '1.3.0';
+
+/** A vault value to type into a person's browser: fill_credential with a uid (the gateway's /api/vault/fill). */
+export interface CredentialFill {
+  /** The item's domains: the field's own frame must be on one of them (the extension checks as it writes). */
+  domains: string[];
+  /** A secret (password, one-time code, key): masked in the browser once written. A username is not. */
+  secret: boolean;
+  /** Whether the browser's person may see this item themselves; the refusal's words when not. */
+  mayFillFor(owner: string, ownerName: string): Promise<string | undefined>;
+  /** The vault's answer when the item may not be used now (needs_approval, denied…), else undefined. */
+  access(): Promise<Record<string, unknown> | undefined>;
+  /** The value (a once approval spent), only when it is about to be sent. */
+  resolve(): Promise<string>;
+}
+
+/** An answer with the value nowhere in it (a page that echoed it into its title, say). */
+function withoutValue<T>(answer: T, value: string): T {
+  if (value.length < 4) return answer;
+  const scrub = (item: unknown): unknown => typeof item === 'string' ? item.split(value).join('••••')
+    : Array.isArray(item) ? item.map(scrub)
+    : item && typeof item === 'object' ? Object.fromEntries(Object.entries(item).map(([key, inner]) => [key, scrub(inner)])) : item;
+  return scrub(answer) as T;
+}
 
 export { totalsFit } from './autonomy/intents.js';
 
