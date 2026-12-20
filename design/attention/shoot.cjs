@@ -70,6 +70,8 @@ const SIZES = [{ name: 'desktop', width: 1280, height: 1000, scale: 2 }, { name:
           if (url.includes('/attention?')) return data.attention;
           if (url.endsWith('/accounts/usage')) return { pollable: [], usage: {} };
           if (url.endsWith('/accounts/status')) return { accounts: [] };
+          // Operations (metrics) has its own screens: left out here.
+          if (url.includes('/metrics')) return null;
           return {};
         };
       }, { data, days: data.days });
