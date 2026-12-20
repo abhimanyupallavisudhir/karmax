@@ -157,8 +157,8 @@ export class ModelLoginRenewals {
       startedAt: Date.now(), allowed };
     await store.kvSet(renewalKey(s.task.id), JSON.stringify(state));
     for (const site of allowed) await browser.setSite(s.owner, site, { access: 'allowed' }, `renewal:${s.task.id}`);
-    const opened = await browser.run({ taskId: s.task.id, role: s.input.role, token: s.input.token, action: 'new_page',
-      args: { url: started.loginUrl, person: s.owner }, ...(s.input.signal ? { signal: s.input.signal } : {}) });
+    const opened = await browser.openRenewalPage({ taskId: s.task.id, role: s.input.role, token: s.input.token, url: started.loginUrl,
+      owner: s.owner, ...(s.input.signal ? { signal: s.input.signal } : {}) });
     if (opened.status !== 'done') {
       await this.end(s.task.id, state);
       return opened.status === 'refused' ? refused(String(opened.code), String(opened.reason)) : refused('failed', 'The sign-in page did not open.');
@@ -166,7 +166,7 @@ export class ModelLoginRenewals {
     const pageId = typeof opened.page_id === 'number' ? opened.page_id : undefined;
     await store.kvSet(renewalKey(s.task.id), JSON.stringify({ ...state, ...(pageId !== undefined ? { pageId } : {}) }));
     return { status: 'opened', ...(pageId !== undefined ? { page_id: pageId } : {}), account: s.label,
-      next: `In ${possessive(s.ownerName)} browser (person_browser, page ${pageId ?? 'just opened'}): take_snapshot. If it shows Claude’s consent page for ${s.label}, click its Authorize button, `
+      next: `In ${possessive(s.ownerName)} browser (person_browser with page_id ${pageId ?? '(just opened)'} on every call): take_snapshot. If it shows Claude’s consent page for ${s.label}, click its Authorize button, `
         + 'then call renew_model_login again. If it shows another account, a sign-in form, or anything else, stop: do not type or click anything there.' };
   }
 

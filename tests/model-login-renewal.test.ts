@@ -385,6 +385,59 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
     expect(await f.elicitations.records(f.task.id)).toEqual([]);
   });
 
+  /** A renewal Ada allowed, its consent page open as page 1 (Bo's task, Ada's browser). */
+  async function opened(f: Awaited<ReturnType<typeof fixture>>, pageUrl = 'https://claude.ai/oauth/authorize') {
+    const consent = f.consentPage('GOOD');
+    f.respondWith((command) => command.name === 'list_pages'
+      ? { ok: true, data: { pages: [{ page_id: 1, url: pageUrl }] } } : consent(command));
+    await f.renew();
+    await f.elicitations.answer(f.task.id, (await f.card()).id, 'ada', 'accept');
+    expect(await f.renew()).toMatchObject({ status: 'opened', page_id: 1 });
+    f.sent.length = 0;
+  }
+  const toAda = (f: Awaited<ReturnType<typeof fixture>>, name: string) => f.sent.filter((c) => c.userId === 'ada' && c.name === name);
+
+  it('the renewal’s card lends no other page of the signer’s browser', async () => {
+    const f = await fixture();
+    await opened(f);
+    // Another page in Ada's browser, though she allows every site: asked or refused as without a renewal.
+    await f.browser.setOtherSites('ada', 'allow');
+    const other = await f.run('new_page', { url: 'https://example.com/', person: 'ada' });
+    expect(['waiting', 'refused']).toContain(other.status);
+    expect(toAda(f, 'new_page')).toEqual([]);
+    // Unnamed, a command is the task's own person's (Bo's), not the signer's.
+    const unnamed = await f.run('new_page', { url: 'https://example.com/' });
+    expect(unnamed.status).toBe('done');
+    expect(toAda(f, 'new_page')).toEqual([]);
+    expect(f.sent.filter((c) => c.name === 'new_page').map((c) => c.userId)).toEqual(['bo']);
+    // The renewal's page cannot be sent to another site.
+    expect(await f.run('navigate_page', { type: 'url', url: 'https://example.com/', page_id: 1 })).toMatchObject({ status: 'refused', code: 'renewal_page' });
+    expect(toAda(f, 'navigate_page')).toEqual([]);
+  });
+
+  it('once the renewal’s page left claude.ai, its card covers nothing there', async () => {
+    const f = await fixture();
+    await opened(f, 'https://example.com/account');
+    const consent = f.consentPage('GOOD');
+    f.respondWith((command) => command.name === 'list_pages' ? { ok: true, data: { pages: [{ page_id: 1, url: 'https://example.com/account' }] } }
+      : command.name === 'click' && !command.approved ? { ok: false, code: 'needs_approval', kind: 'account', label: 'Delete account', site: 'example.com' }
+      : consent(command));
+    const clicked = await f.run('click', { uid: '9', page_id: 1, person: 'ada' });
+    // Not done on its say-so: the sharing card (or a refusal) first, and no approved click reaches the browser.
+    expect(clicked.status).not.toBe('done');
+    expect(toAda(f, 'click')).toEqual([]);
+    expect(f.sent.some((c) => c.approved)).toBe(false);
+  });
+
+  it('on the renewal’s own consent page, Authorize needs no second card', async () => {
+    const f = await fixture({ otherSites: 'ask' });
+    await opened(f);
+    expect(await f.run('click', { uid: '7', page_id: 1 })).toMatchObject({ status: 'done', note: expect.stringContaining('tavya took the code itself') });
+    expect(toAda(f, 'click')).toHaveLength(2);
+    expect((await f.elicitations.records(f.task.id)).filter((record) => record.status === 'open')).toEqual([]);
+    expect(await f.renew()).toMatchObject({ status: 'renewed' });
+  });
+
   it('another task never sees Claude’s code page either', async () => {
     const f = await fixture();
     f.respondWith(() => ({ ok: true, data: { page_id: 3, url: 'https://platform.claude.com/oauth/code/callback?code=SECRETCODE&state=STATE', site: 'claude.com',

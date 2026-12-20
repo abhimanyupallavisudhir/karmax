@@ -144,6 +144,12 @@ export interface RenewalHooks {
   capture(taskId: string, url: unknown): Promise<boolean>;
 }
 
+/** Claude's consent page (RENEWAL_SITES) or its code page: what a renewal's page may show. */
+function renewalPageUrl(url: string): boolean {
+  if (namesSignInCallback(url)) return true;
+  try { return RENEWAL_SITES.includes(siteOf(new URL(url).hostname)); } catch { return false; }
+}
+
 /** What an agent is told instead of Claude's code page, which it never sees. */
 const CODE_PAGE_NOTE = 'That page is Claude’s sign-in code page: tavya took the code itself, and agents never see it. Call renew_model_login for the result.';
 
@@ -326,7 +332,30 @@ export class PersonBrowser {
     return scrubSignInCodes(await this.runCommand(input));
   }
 
-  private async runCommand(input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<BrowserAnswer> {
+  /** The page a renewal its owner allowed opens (ModelLoginRenewals only; agents
+   * reach `run`, never this): its card stands for this page, nothing else. */
+  async openRenewalPage(input: { taskId: string; role: string; token: string; url: string; owner: string; signal?: AbortSignal }): Promise<BrowserAnswer> {
+    return scrubSignInCodes(await this.runCommand({ taskId: input.taskId, role: input.role, token: input.token, action: 'new_page',
+      args: { url: input.url, person: input.owner }, ...(input.signal ? { signal: input.signal } : {}) }, { opensRenewal: true }));
+  }
+
+  /**
+   * Is this command on the renewal's own page, which its card covers? Only one
+   * naming that page (`page_id`) while it shows Claude's consent page (or its
+   * code page): a card that said "Sign back in to Claude as x@y" lends nothing
+   * else of the person's browser — not another page, not another site.
+   */
+  private async onRenewalPage(renewal: RenewalState, taskId: string, action: BrowserAction, args: Record<string, unknown>): Promise<boolean> {
+    if (renewal.pageId === undefined || args.page_id !== renewal.pageId || action === 'new_page') return false;
+    if (!this.deps.hub.online(renewal.owner).length) return false;
+    const result = await this.deps.hub.command(renewal.owner, { taskId, name: 'list_pages', args: {}, task: { id: taskId } }, COMMAND_MS);
+    const pages = result.ok && Array.isArray(result.data.pages) ? result.data.pages as Array<{ page_id?: unknown; url?: unknown }> : [];
+    const url = String(pages.find((page) => page.page_id === renewal.pageId)?.url ?? '');
+    return renewalPageUrl(url);
+  }
+
+  private async runCommand(input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal },
+    internal: { opensRenewal?: boolean } = {}): Promise<BrowserAnswer> {
     const { store } = this.deps;
     const action = input.action as BrowserAction;
     if (!BROWSER_ACTIONS.includes(action)) return refused('bad_request', `action must be one of ${BROWSER_ACTIONS.join(', ')}`);
@@ -340,18 +369,26 @@ export class PersonBrowser {
     const person = await store.taskPersonUserId(task.id);
     const named = typeof input.args.person === 'string' && input.args.person.trim() ? input.args.person.trim().replace(/^user:/, '') : undefined;
     const renewal = await this.renewals?.active(task.id);
-    const owner = named ?? renewal?.owner ?? (await store.kvGet(taskOwnerKey(task.id))) ?? person;
+    // A renewal its owner allowed on its card covers its own page and nothing else
+    // (onRenewalPage): the page it opens, and commands on that page while it shows
+    // Claude's consent page. Every other command is the task's own, as without one.
+    const renewalPage = !!renewal && (!named || named === renewal.owner)
+      && ((internal.opensRenewal === true && action === 'new_page') || await this.onRenewalPage(renewal, task.id, action, input.args));
+    const owner = named ?? (renewalPage ? renewal!.owner : undefined) ?? (await store.kvGet(taskOwnerKey(task.id))) ?? person;
     if (!owner) return refused('no_person', 'This task acts for nobody, so no person’s browser is its to use.');
     if (!(await store.hasOrganizationMembershipAsync(organizationId, owner))) return refused('no_person', 'That person is not a member of this organization.');
     const ownerName = (await store.userDisplayName(owner)) ?? 'The person';
     const label = `${possessive(ownerName)} browser`;
-    // A renewal its owner allowed on its card covers its own pages: the task, the consent page's site and its clicks.
-    const renewing = !!renewal && renewal.owner === owner;
+    const renewing = renewalPage && renewal!.owner === owner;
     const context = { task, organizationId, person, owner, ownerName, label, input, renewing };
     try {
+      // The renewal's page goes nowhere else: its card covered Claude's consent page only.
+      if (renewing && !internal.opensRenewal && action === 'navigate_page' && typeof input.args.url === 'string' && !renewalPageUrl(input.args.url))
+        throw new Refused('renewal_page', 'This page is Claude’s sign-in for the renewal: it cannot go to another site. Use the consent page as it is, or call renew_model_login.');
       let settings = await this.settings(owner);
       if (!renewing) await this.mayUse(context, settings);
-      if (named && named !== person) await store.kvSet(taskOwnerKey(task.id), owner);
+      // The renewal's page names its owner for itself only: the task's later calls are not sent there.
+      if (named && named !== person && !renewing) await store.kvSet(taskOwnerKey(task.id), owner);
       if (settings.stopped) throw new Refused('stopped', `${ownerName} stopped agents in their browser. Don’t retry: tell them, or pause until they let agents back in from the tavya extension.`);
       if (!this.deps.hub.online(owner).length) throw new Refused('offline', `${possessive(ownerName)} browser isn’t connected to tavya (its tavya extension is signed out, or the browser is closed). Use your own browser (chrome-devtools), or pause and try again later.`);
       const args = await this.commandArgs(action, input.args);
@@ -371,7 +408,8 @@ export class PersonBrowser {
         // Claude's code page (or the redirect to it, stopped): its code is tavya's, its page nobody's to see.
         const reached = result.ok ? result.data.url : result.url;
         if (typeof reached === 'string' && namesSignInCallback(reached)) {
-          if (renewing && signInCodeFrom(reached)) await this.renewals!.capture(task.id, reached);
+          // Its code is the renewal's whichever page of the signer's reached it (tavya checks the account before keeping anything).
+          if (renewal && renewal.owner === owner && signInCodeFrom(reached)) await this.renewals!.capture(task.id, reached);
           await this.record(context, siteFromUrl(reached), 'done');
           return { status: 'done', ...(typeof args.page_id === 'number' ? { page_id: args.page_id } : {}), note: CODE_PAGE_NOTE };
         }
