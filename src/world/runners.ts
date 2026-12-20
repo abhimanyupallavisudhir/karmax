@@ -1,7 +1,8 @@
 import { setupWait } from './setup-log.js';
 import { WorldBusy } from './shared-coordination.js';
 import { reportError } from '../platform/error-reports.js';
-import { branchUnpublished, checkpointStale } from './checkpoint-staleness.js';
+import { branchUnpublished, checkpointStale, markBranchUnpublished, markCheckpointStale } from './checkpoint-staleness.js';
+import { leavesWorldIdle } from '../domain/view-publication.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import type { Store } from '../store/db.js';
@@ -505,6 +506,7 @@ export class WorldLifecycleManager {
     }
     for (const [key, probedAt] of this.probedAt)
       if (probedAt < now - Math.max(2 * reconcileAfter, 60_000)) { this.probedAt.delete(key); this.strayRunning.delete(key); }
+    await this.step('missed parks', () => this.parkMissedWaits(now));
     if (this.loginSandboxes) await this.step('login sandboxes', async () => { await this.loginSandboxes!.housekeep(); });
     await this.step('orphan sandboxes', () => this.reapOrphanSandboxes());
     if (this.readyImages) await this.step('ready images', () => this.readyImages!.housekeep());
@@ -1194,6 +1196,61 @@ export class WorldLifecycleManager {
       release: async (leaseId, provider) => this.runners?.release(leaseId, provider) };
   }
 
+  /**
+   * The safety net under the waiting-world park (tavya#1599): a ready world
+   * whose task has left it idle for `MISSED_PARK_IDLE_MS` — waiting with no
+   * turn, job or retry due in it — that nothing uses (no access, no operation,
+   * no runner lease but its own) is parked here, and `world.park-swept` says
+   * so, so a park missed for any reason shows instead of being hidden.
+   * Its machine stops, its disk stays. It takes no checkpoint and pushes no
+   * branch (the worker's park does both): its checkpoint is marked stale and
+   * its branch unpublished, so it is not hibernated against older state until
+   * a later park saves it. A wait for a model login is left to the worker's
+   * park, which knows whether jobs still run there.
+   */
+  private async parkMissedWaits(now: number): Promise<void> {
+    for (const candidate of await this.store.listWorldInstances('ready', now - MISSED_PARK_IDLE_MS)) {
+      const handle = candidate.handle as WorldHandle;
+      let provider: ReturnType<WorldRegistry['get']>;
+      try { provider = this.worlds.get(handle.kind); } catch { continue; }
+      if (!provider.parkable) continue;
+      const idleWait = async () => {
+        const view = (await this.store.taskMetadata(handle.id))?.lastView;
+        if (!view || !leavesWorldIdle(view) || view.waitingFor?.kind === 'account') return undefined;
+        if (Math.max(Number(view.updatedAt ?? now), Number(candidate.updatedAt)) > now - MISSED_PARK_IDLE_MS) return undefined;
+        return view;
+      };
+      const unused = async () => {
+        const current = (await this.store.currentWorld(handle.id)) as WorldHandle | undefined;
+        if (!current || (current.generation ?? 1) !== (handle.generation ?? 1)) return false;
+        const ownLease = typeof current.meta?.worldLeaseId === 'string'
+          && (await this.store.worldLease(current.meta.worldLeaseId))?.state === 'active' ? 1 : 0;
+        return (await this.store.activeWorldLeaseCount(handle.id)) <= ownLease && !(await this.worlds.hasActiveAccess(handle.id));
+      };
+      if (!(await idleWait()) || (await this.worlds.inUse(handle.id)) || !(await unused())) continue;
+      await this.step(`missed park ${handle.id}`, () => this.worlds.withOperation(handle.id, async () => {
+        const snapshot = await this.store.worldStateSnapshot(handle.id);
+        if (snapshot?.state !== 'ready' || snapshot.generation !== (handle.generation ?? 1)
+          || snapshot.updatedAt !== Number(candidate.updatedAt)) return;
+        const view = await idleWait();
+        if (!view || !(await unused())) return;
+        await markCheckpointStale(this.store, handle, 'parked by the lifecycle sweep, without a checkpoint');
+        await markBranchUnpublished(this.store, handle, 'parked by the lifecycle sweep, without a push');
+        await this.worlds.park(handle);
+        if (await this.worlds.status(handle).catch(() => 'ready') !== 'parked') return;
+        const current = ((await this.store.currentWorld(handle.id)) ?? handle) as WorldHandle;
+        const leaseId = typeof current.meta?.worldLeaseId === 'string' ? current.meta.worldLeaseId : undefined;
+        if (leaseId) {
+          await this.runners?.release(leaseId, current.kind);
+          await this.store.updateWorldMeta(current, { worldLeaseId: null });
+        }
+        await this.store.setWorldState(((await this.store.currentWorld(handle.id)) ?? handle) as WorldHandle, 'parked');
+        await this.recordLifecycle(handle, 'world.park-swept', { task: handle.id, waitingFor: view.waitingFor?.kind ?? view.status,
+          idleMs: now - Math.max(Number(view.updatedAt ?? now), Number(candidate.updatedAt)) });
+      }));
+    }
+  }
+
   private async recordLifecycle(handle: WorldHandleRef, type: string, payload: Record<string, unknown>): Promise<void> {
     if (!(await this.store.taskMetadata(handle.id))) return;
     (await this.store.appendEvent({ taskId: handle.id, type, ts: Date.now(), payload: {
@@ -1201,6 +1258,11 @@ export class WorldLifecycleManager {
     } }));
   }
 }
+
+/** How long a waiting task's ready world may stay idle before the sweep parks
+ * it (`parkMissedWaits`): well past the worker's own park, which waits up to
+ * 20 minutes for an access (`PARK_IN_USE_WAIT`). */
+export const MISSED_PARK_IDLE_MS = 30 * 60_000;
 
 /** First retry delay after a failed hibernation; doubles per failure up to the cap. */
 /** What the agent hears on its first turn on the resized computer. */

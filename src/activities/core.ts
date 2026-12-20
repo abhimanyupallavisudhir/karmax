@@ -69,7 +69,7 @@ import { activityDrain } from '../temporal/drain-signals.js';
 import { hostStats, hostMemoryTight } from './agent-slots.js';
 import { Store, type ViewPublicationOrder } from '../store/db.js';
 import { WorldRegistry } from '../world/registry.js';
-import { WorldBusy } from '../world/shared-coordination.js';
+import { WORLD_OPERATION_WAIT, WorldBusy } from '../world/shared-coordination.js';
 import { ProcessAnchorUnavailable, thisProcessOwner } from '../util/process-liveness.js';
 import { World, WorldHandle, WorldKind, WorldSpec, type WorldRepo, worldWorkingDirectory, type WorldDiagnosis } from '../world/types.js';
 import { finalizeMerge, MergeResult } from '../world/merge.js';
@@ -975,6 +975,13 @@ export function prCheckoutPhrase(handle: WorldHandle, pr: Pick<TaskPullRequest, 
   const checkout = worldRepos(handle).find((candidate) => candidate.name === pr.repo);
   return checkout?.branch ? ` (checkout "${checkout.name}", branch ${checkout.branch})` : '';
 }
+
+/** How long a waiting world's park waits for an access that holds the world
+ * (a request reading it, an activity still in it) before it gives up and says
+ * so (`world.park-deferred`, reason `in-use`), and how often it looks again.
+ * Before tavya#1599 such a park gave up at once and silently: nothing parks a
+ * waiting task's ready world later, so its machine ran on. */
+export const PARK_IN_USE_WAIT = { ms: WORLD_OPERATION_WAIT.activityMs, roundMs: 1_000 };
 
 export function makeCoreActivities(deps: CoreActivityDeps) {
   const { store, worlds, profiles } = deps;
@@ -2630,7 +2637,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // fences lack a cursor and retain their original behavior.
     const publicationSeq = Number(fence.split(':')[0]);
     const parkingTrace = await installationTiming(store, { taskId }, row => record(taskId, 'timing', { ...row }));
+    // Whether the last `valid()` said no only because something holds the world
+    // (an access): that is waited out, never taken for a superseded wait.
+    let inUse = false;
+    /** The access the park waited for, recorded with the park. */
+    let accessWait: { waitedMs: number; holders: string[] } | undefined;
     const valid = async () => {
+      inUse = false;
       ctx?.cancellationSignal.throwIfAborted();
       const superseding = Number.isSafeInteger(publicationSeq)
         ? (await store.eventsSince(taskId, publicationSeq, undefined, true)).find(event =>
@@ -2641,7 +2654,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ? 'accepted-cancellation' : superseding.type === 'task.transition-requested' ? 'accepted-transition' : 'accepted-follow-up' });
         return false;
       }
-      if (await worlds.hasActiveAccess?.(waitingWorld.id)) return false;
+      if (await worlds.hasActiveAccess?.(waitingWorld.id)) { inUse = true; return false; }
       if (sharedWith) {
         const owner = (await store.taskMetadata(sharedWith))?.lastView;
         if (!owner || !leavesWorldIdle(owner)) return false;
@@ -2738,7 +2751,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           (await store.updateWorldMeta(current, { worldLeaseId: null }));
         }
         (await store.setWorldState(((await store.currentWorld(waitingWorld.id)) ?? waitingWorld) as WorldHandle, 'parked'));
-        (await worldEvent('world.parked', { provider: waitingWorld.kind, reason: view.waitingFor?.kind ?? view.stage }));
+        (await worldEvent('world.parked', { provider: waitingWorld.kind, reason: view.waitingFor?.kind ?? view.stage,
+          ...(accessWait ? { waitedForAccessMs: accessWait.waitedMs, heldBy: accessWait.holders } : {}) }));
       }
     };
     try {
@@ -2746,10 +2760,32 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // Do not hold the world's operation lock during this interruptible grace.
       const idleUntil = Math.min(view.updatedAt + 15_000, Date.now() + 15_000);
       while (Date.now() < idleUntil) {
-        if (!(await valid())) return;
+        if (!(await valid()) && !inUse) return;
         await new Promise(resolve => setTimeout(resolve, Math.min(250, idleUntil - Date.now())));
       }
-      await parkingTrace.measure('lifecycle.waiting-publication', () => worlds.withOperation ? worlds.withOperation(waitingWorld.id, maintain) : maintain());
+      // An access that holds the world (a request reading it, an activity
+      // still in it) is waited out, not taken as the end of the wait: nothing
+      // else parks a waiting task's ready world (tavya#1599). The wait is
+      // outside the operation lock, which its holder may need to finish (an
+      // opener pins the world, then opens it under that lock).
+      const waitStarted = Date.now();
+      const deadline = waitStarted + PARK_IN_USE_WAIT.ms;
+      for (;;) {
+        while (!(await valid())) {
+          if (!inUse) return;
+          const holders = await worlds.accessHolders?.(waitingWorld.id).catch(() => []) ?? [];
+          accessWait = { waitedMs: Date.now() - waitStarted, holders };
+          if (Date.now() >= deadline) {
+            await worldEvent('world.park-deferred', { reason: 'in-use', waitedMs: accessWait.waitedMs, heldBy: holders });
+            return;
+          }
+          ctx?.heartbeat({ phase: 'waiting-world', waitingFor: 'world-access' });
+          await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(PARK_IN_USE_WAIT.roundMs, deadline - Date.now()))));
+        }
+        await parkingTrace.measure('lifecycle.waiting-publication', () => worlds.withOperation ? worlds.withOperation(waitingWorld.id, maintain) : maintain());
+        // Something took the world while the park worked toward it: wait for it again.
+        if (!inUse) return;
+      }
     } catch (error) {
       if (ctx?.cancellationSignal.aborted) throw error;
       if (retryFailure) throw error; // Separate maintenance retries without republishing status.
