@@ -27,7 +27,7 @@ import type { ElicitAction } from '../mcp/elicitation.js';
 import { actionRow, siteAccess, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
 import { CONSEQUENCES, RULES, classifyAction, judgeReported, reportedWhy } from '../../browser-extension/lib/classify.js';
 import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
-import { DEFAULT_SHARING, normalizeSharing, possessive, sharingShows, type PersonalSharing } from '../domain/personal-items.js';
+import { normalizeSharing, possessive, sharingShows, type PersonalSharing } from '../domain/personal-items.js';
 import { applyLegacySharing, legacySharing, storedSharing, viewedAt } from './autonomy/items.js';
 
 /** A person's browser on their table (one per person). */
