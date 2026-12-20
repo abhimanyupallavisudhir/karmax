@@ -40,10 +40,12 @@ export async function sharingInput(tables: Pick<AutonomyTables, 'get'>, owner: s
 export interface ThingUse {
   taskId: string; organizationId: string; owner: string; thing: ThingKind; place: Place; resource: { id: string; label: string };
   sharing: PersonalSharing; what: string; surface: Action['surface']; mode?: PersonalMode; why?: string;
+  /** The use happens now (decide(): logged, counted by the burst brake); else only what it would say (evaluate(): routing, a rule's check). */
+  using?: boolean;
 }
 
 /** decide() for a task's use of a person's thing: their own task at its use row, anyone else's at Lending through its Sharing. */
-export async function judgeThing(autonomy: Pick<Autonomy, 'decide' | 'deps'>, store: Pick<Store, 'getTask' | 'taskPersonUserId'>, use: ThingUse): Promise<{ verdict: Verdict; action: Action; person?: string }> {
+export async function judgeThing(autonomy: Pick<Autonomy, 'decide' | 'evaluate' | 'deps'>, store: Pick<Store, 'getTask' | 'taskPersonUserId'>, use: ThingUse): Promise<{ verdict: Verdict; action: Action; person?: string }> {
   const task = await store.getTask(use.taskId).catch(() => undefined);
   const person = (await store.taskPersonUserId(use.taskId).catch(() => undefined)) ?? undefined;
   const own = person === use.owner;
@@ -51,7 +53,8 @@ export async function judgeThing(autonomy: Pick<Autonomy, 'decide' | 'deps'>, st
     resource: use.resource, owner: { kind: 'user', userId: use.owner }, what: use.what, ...(use.why ? { why: use.why } : {}), outward: use.mode === 'reveal' || !own };
   const actor = { taskId: use.taskId, ...(person ? { personUserId: person } : {}), organizationId: use.organizationId, projectId: task?.projectId ?? '', principal: `task:${use.taskId}` };
   const sharing = await sharingInput(autonomy.deps.tables, use.owner, person, use.sharing, use.mode ?? 'use');
-  return { verdict: await autonomy.decide(actor, action, sharing), action, ...(person ? { person } : {}) };
+  const verdict = use.using ? await autonomy.decide(actor, action, sharing) : await autonomy.evaluate(actor, action, sharing);
+  return { verdict, action, ...(person ? { person } : {}) };
 }
 
 /** May the owner's Authorizer answer this (decide() sends it to them, or would let it go anyway)? */

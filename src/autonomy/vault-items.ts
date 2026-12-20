@@ -1294,7 +1294,7 @@ export class VaultItems {
       .map((item) => `use-credential:item:${item.id}`);
   }
 
-  /** A person's item as `taskId` meets it, by decide() (no side effects): `auto` where it would go without asking. */
+  /** A person's item as `taskId` meets it, by evaluate() (no side effects): `auto` where it would go without asking. */
   private async personalPolicy(taskId: string | undefined, item: VaultItem): Promise<VaultItemPolicy> {
     const at = async (mode: AccessMode) => (await this.judgePersonal(taskId, item, mode)).verdict.verdict === 'allow' ? 'auto' as const : 'ask' as const;
     const override = taskId ? (await this.taskPolicies(taskId))[item.id] : undefined;
@@ -1306,7 +1306,9 @@ export class VaultItems {
    * decide() for one access to a person's item (wiki features/autonomy § Personal items): the owner's own task uses it
    * at Read and reveals it at Security; anyone else's task at Lending, through its Sharing, within their own limits.
    */
-  private async judgePersonal(taskId: string | undefined, item: VaultItem, mode: AccessMode): Promise<{ verdict: Verdict; action: Action }> {
+  private async judgePersonal(taskId: string | undefined, item: VaultItem, mode: AccessMode,
+    /** The access happens now (decide(): a reveal logged, counted by the burst brake); else only what it would say (evaluate()). */
+    using = false): Promise<{ verdict: Verdict; action: Action }> {
     const { autonomyFor } = await import('../platform/autonomy/index.js');
     const autonomy = autonomyFor(this.store as unknown as Store);
     const owner = item.ownerUserId!;
@@ -1318,7 +1320,7 @@ export class VaultItems {
     const actor = { taskId: taskId!, ...(person ? { personUserId: person } : {}), organizationId: this.organizationId, projectId: this.projectId ?? '', principal: `task:${taskId}`,
       ...(this.participant ? { participant: this.participant } : {}) };
     const sharing = await sharingInput(autonomy.deps.tables, owner, person, normalizeSharing(item.sharing), mode);
-    return { verdict: await autonomy.decide(actor, action, sharing), action };
+    return { verdict: using ? await autonomy.decide(actor, action, sharing) : await autonomy.evaluate(actor, action, sharing), action };
   }
 
   /** May the owner's Authorizer decide `taskId`'s ask for their item now? Where decide() routes it to them (or would let it go anyway). */
@@ -1342,7 +1344,8 @@ export class VaultItems {
       return { status: 'denied', reason: `"${item.label}" is never revealed in plaintext (${owner}'s policy)` };
     if (!opts.ambient && (await this.takePass(taskId, item.id, mode, opts.consume ?? false))) return { status: 'granted' };
     if (!opts.ambient && (await this.turnPassUse(taskId, item.id, mode, opts))) return { status: 'granted' };
-    const { verdict, action } = await this.judgePersonal(taskId, item, mode);
+    // Only the actual use (`consume`) is the access itself; a peek, a check or an injection's look only evaluates.
+    const { verdict, action } = await this.judgePersonal(taskId, item, mode, !!opts.consume && !opts.ambient);
     if (verdict.verdict === 'block') return { status: 'denied', reason: `"${item.label}" is ${owner}'s: ${verdict.reason}` };
     const taskAsks = (mode === 'reveal' ? override?.reveal : override?.use) === 'ask';
     if (verdict.verdict === 'allow' && !taskAsks) return { status: 'granted' };

@@ -15192,7 +15192,8 @@ export class Gateway {
     const store = this.deps.store;
     const task = await store.getTask(request.taskId);
     if (!task || !this.deps.paymentRegistry && !this.deps.payments) return undefined;
-    if (!(await api.autoApprovalStillApplies(task, userId, request.organizationId))) return undefined;
+    if (!(await api.autoApprovalStillApplies(task, userId, request.organizationId,
+      { surface: 'spend', what: `Approve a payment of task #${task.num ?? task.id} past its budget`, id: request.id }))) return undefined;
     const token = await api.autoApproverToken(userId, task, request.organizationId);
     if (!token) return undefined;
     try {
@@ -15726,7 +15727,8 @@ export class Gateway {
     const userId = raised.authorizerRoute?.asked[0]?.startsWith('user:') ? raised.authorizerRoute.asked[0].slice(5) : undefined;
     const task = await store.getTask(raised.taskId);
     let approved = false;
-    if (userId && task && (await api.autoApprovalStillApplies(task, userId, organizationId))) {
+    if (userId && task && (await api.autoApprovalStillApplies(task, userId, organizationId,
+      { surface: 'permission', what: `Let task #${task.num ?? task.id} use a vault item`, id: raised.itemId }))) {
       const token = await api.autoApproverToken(userId, task, organizationId);
       const record = token ? await this.deps.tokens.verify(token) : undefined;
       try {

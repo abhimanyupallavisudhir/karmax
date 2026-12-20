@@ -132,7 +132,7 @@ export class AppAutonomy {
   }
 }
 
-/** decide() for a task opening a person's account (a connection request offering it): Read for their own task, Lending for anyone else's. */
+/** What decide() would say of a task opening a person's account (a connection request offering it; routing and a rule's check, no effect): Read for their own task, Lending for anyone else's. */
 export async function judgeAccount(store: Store, taskId: string, account: ServiceConnection & { ownerId: string }, why?: string) {
   const { autonomyFor } = await import('./index.js');
   return judgeThing(autonomyFor(store), store, { taskId, organizationId: account.organizationId, owner: account.ownerId, thing: 'account',

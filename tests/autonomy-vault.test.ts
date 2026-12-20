@@ -107,6 +107,26 @@ describe('a person’s own task', () => {
   });
 });
 
+describe('only the access itself is decided (logged, counted by the burst brake)', () => {
+  it('showing the policy, a peek, a rule’s check: no row in “What agents did as you”, nothing counted; the reveal itself: one', async () => {
+    const f = await fixture();
+    await f.preset('abhi', 'full');
+    const mine = await f.task('abhi');
+    const vault = f.forTask(mine.id);
+    // The credential summary shows the policy (25 times: the console polls), peeks, the Authorizer rule's check.
+    for (let i = 0; i < 25; i++) expect(await vault.effectivePolicy(mine.id, f.item)).toMatchObject({ reveal: 'auto' });
+    for (let i = 0; i < 5; i++) expect((await vault.access([], mine.id, f.item, 'reveal')).status).toBe('granted');
+    await vault.authorizerDecides(mine.id, f.item, 'reveal');
+    const actions = autonomyFor(f.store).deps.actions!;
+    await actions.flush();
+    expect((await actions.list('abhi')).actions).toEqual([]);
+    // The reveal itself goes (the brake counted none of those), logged once.
+    expect((await vault.access([], mine.id, f.item, 'reveal', { consume: true })).status).toBe('granted');
+    await actions.flush();
+    expect((await actions.list('abhi')).actions.map((a) => [a.surface, a.row, a.what])).toEqual([['vault', 'security', 'See “GitHub”']]);
+  });
+});
+
 describe('the item’s old settings are exceptions at it', () => {
   it('“use: ask” / “own tasks: ask” asks; “reveal: auto” allows; both read back as the table says', async () => {
     const f = await fixture();

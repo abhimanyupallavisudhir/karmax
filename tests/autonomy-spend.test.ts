@@ -71,6 +71,26 @@ describe.each(storeBackends)('a person’s card on decide() ($name)', ({ open })
     });
   }
 
+  it('a payment released when the budget frees up is decided once: one row, one count (the release loop only looks)', async () => {
+    const f = await fixture();
+    // As the gateway wires it: Money's Do knows what is left of the task's budget.
+    const { budgetLeft, createAutonomy, useAutonomy } = await import('../src/platform/autonomy/index.js');
+    useAutonomy(f.store, createAutonomy(f.store, { budget: (taskId, participant) => budgetLeft(f.budget, f.project.id, taskId, participant) }));
+    await f.preset('abhi', 'full');
+    const mine = await f.task('abhi');
+    expect(await f.budget.request(f.ctx(mine.id), { amount: 800, why: 'hosting', merchant: 'host.example' })).toMatchObject({ status: 'granted' });
+    const waiting = await f.budget.request(f.ctx(mine.id), { amount: 600, why: 'domain', merchant: 'names.example' });
+    expect(waiting.status).not.toBe('granted');
+    // The Authorizer rule's check and the routing look at the card's terms (no effect): nothing logged, nothing counted.
+    const { personalCardTerms } = await import('../src/autonomy/payments.js');
+    for (let i = 0; i < 25; i++) await personalCardTerms(f.store, f.ctx(mine.id), f.card as never, { amount: 100 });
+    await f.store.patchTaskParams(mine.id, { paymentPolicy: { cardIds: [], budget: 2_000, currency: 'usd' } });
+    expect((await f.budget.reconcileTask(f.ctx(mine.id))).map((r) => r.status)).toEqual(['granted']);
+    const actions = autonomyFor(f.store).deps.actions!;
+    await actions.flush();
+    expect((await actions.list('abhi')).actions.map((a) => a.what)).toEqual(['Pay names.example with “Visa ••4242”', 'Pay host.example with “Visa ••4242”']);
+  });
+
   it('Money’s “always” never goes past the budget; caps still hold', async () => {
     const f = await fixture();
     await f.preset('abhi', 'full');

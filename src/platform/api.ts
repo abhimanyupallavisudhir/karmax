@@ -9908,7 +9908,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    * did not (the request then waits for them as any request does).
    */
   private async autoApprovePermission(request: PermissionRequest, task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
-    if (!(await this.autoApprovalStillApplies(task, userId, organizationId))) return false;
+    const grant = (await this.permissionAskOf(request, 'its agent')).grant;
+    if (!(await this.autoApprovalStillApplies(task, userId, organizationId, { surface: 'permission', what: `Give task #${task.num ?? task.id} ${request.capabilities.join(', ')}`,
+      id: request.id, ...(request.reason ? { why: request.reason } : {}) }))) return false;
     const token = await this.autoApproverToken(userId, task, organizationId);
     if (!token) return false;
     try {
@@ -9919,14 +9921,15 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const at = Date.now();
     await new PermissionRequests(this.deps.store, organizationId).markAuto(request.id, { userId, at });
     await this.noteAutoApproval({ kind: 'permission', requestId: request.id, taskId: task.id, projectId: task.projectId, organizationId,
-      userId, at, what: (await this.permissionAskOf(request, 'its agent')).grant });
+      userId, at, what: grant });
     return true;
   }
 
-  /** Whether `userId`'s "Approve all I hold" still applies to `task` now: they opted in, the
-   *  organization allows it, and the task acts for them. Read at every request. */
-  async autoApprovalStillApplies(task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
-    return autoApprovalApplies(this.deps.store, task, userId, organizationId);
+  /** Whether `userId`'s Lending row ("Approve all I hold" before) still approves `task`'s `ask` now: Do, the
+   *  organization allows it, and the task acts for them. Read right before the approval, as its one decide()
+   *  (logged in "What agents did as you", counted by the burst brake): routing only evaluated it. */
+  async autoApprovalStillApplies(task: TaskRecord, userId: string, organizationId: string, ask: LendingAsk): Promise<boolean> {
+    return autoApprovalApplies(this.deps.store, task, userId, organizationId, ask, { approving: true });
   }
 
   /** Keep an automatic approval: the person's list, and the audit log. No notification. */
@@ -10611,7 +10614,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    *  "Approve all I hold", as their click would (autoApprovePermission). Its
    *  vault credentials too only when they hold them all; else it waits for them. */
   private async autoApproveAuthorization(request: AuthorizationRequest, task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
-    if (!(await this.autoApprovalStillApplies(task, userId, organizationId))) return false;
+    if (!(await this.autoApprovalStillApplies(task, userId, organizationId, { surface: 'authorization', id: request.id,
+      what: `Authorize task #${task.num ?? task.id} with ${(request.missingCapabilities?.length ? request.missingCapabilities : request.capabilities).join(', ')}` }))) return false;
     if ((request.credentialGrants ?? []).some((grant) => grant.startsWith('use-card:'))) return false;
     const token = await this.autoApproverToken(userId, task, organizationId);
     if (!token) return false;

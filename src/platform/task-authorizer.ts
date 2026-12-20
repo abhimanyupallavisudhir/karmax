@@ -129,22 +129,35 @@ export interface LendingAsk { surface: 'permission' | 'authorization' | 'reposit
  * and Ask me ask. The organization's switch stays an invariant (off: Do asks). Someone else's task never reaches here:
  * nobody lends to it by Do (Decision 3).
  */
-export async function lendingVerdict(store: Store, task: TaskRecord, userId: string, organizationId: string, ask: LendingAsk): Promise<Verdict> {
+export async function lendingVerdict(store: Store, task: TaskRecord, userId: string, organizationId: string, ask: LendingAsk,
+  /** The approval happens now (decide(): logged, counted by the burst brake); else only what it would say (evaluate()). */
+  { approving = false }: { approving?: boolean } = {}): Promise<Verdict> {
   const { autonomyFor } = await import('./autonomy/index.js');
   const action: Action = { surface: ask.surface, row: 'lending', kind: 'lend', owner: { kind: 'user', userId },
     ...(ask.id ? { resource: { id: ask.id, ...(ask.label ? { label: ask.label } : {}) } } : {}), what: ask.what.slice(0, 300),
     ...(ask.why ? { why: ask.why.slice(0, 500) } : {}), outward: true };
-  const verdict = await autonomyFor(store).decide({ taskId: task.id, personUserId: userId, organizationId, projectId: task.projectId, principal: `task:${task.id}` }, action);
+  const autonomy = autonomyFor(store);
+  const actor = { taskId: task.id, personUserId: userId, organizationId, projectId: task.projectId, principal: `task:${task.id}` };
+  // (The organization's switch first: an approval it holds back is no action of theirs.)
+  if (approving && !(await organizationAllowsAutoApprove(store, organizationId))) {
+    const peek = await autonomy.evaluate(actor, action);
+    if (peek.verdict === 'allow') return { verdict: 'ask', row: 'lending', decider: { kind: 'person', userId }, card: { what: action.what, note: 'Your organization turned automatic approval off' }, shortcuts: [], cause: 'cell' };
+    return peek;
+  }
+  const verdict = approving ? await autonomy.decide(actor, action) : await autonomy.evaluate(actor, action);
   if (verdict.verdict === 'allow' && !(await organizationAllowsAutoApprove(store, organizationId)))
     return { verdict: 'ask', row: 'lending', decider: { kind: 'person', userId }, card: { what: action.what, note: 'Your organization turned automatic approval off' }, shortcuts: [], cause: 'cell' };
   return verdict;
 }
 
-/** Whether `userId`'s Lending lets `task` have what it asks at once now (Do; their own task only; the organization allows it). Read at every request. */
+/**
+ * Whether `userId`'s Lending lets `task` have what it asks at once now (Do; their own task only; the organization allows
+ * it). Read at every request. `approving`: the approval happens now, if so — the one decide() of it (logged, counted).
+ */
 export async function autoApprovalApplies(store: Store, task: TaskRecord, userId: string,
-  organizationId: string, ask: LendingAsk = { surface: 'permission', what: 'Lend your access' }): Promise<boolean> {
+  organizationId: string, ask: LendingAsk = { surface: 'permission', what: 'Lend your access' }, opts: { approving?: boolean } = {}): Promise<boolean> {
   if ((await store.taskPersonUserId(task.id)) !== userId) return false;
-  return (await lendingVerdict(store, task, userId, organizationId, ask)).verdict === 'allow';
+  return (await lendingVerdict(store, task, userId, organizationId, ask, opts)).verdict === 'allow';
 }
 
 /**

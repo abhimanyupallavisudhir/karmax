@@ -1049,7 +1049,9 @@ const CARD_GRANT_SCOPES: readonly CardGrantScope[] = ['once', 'task', 'always'];
 export const isCardGrantScope = (value: unknown): value is CardGrantScope => CARD_GRANT_SCOPES.includes(value as CardGrantScope);
 /** decide() for a payment on a person's card (BudgetService.personalTerms says how; the authorization rule asks it live). */
 export async function personalCardTerms(store: Store, ctx: Pick<SpendCtx, 'taskId'> & Partial<Pick<SpendCtx, 'projectId' | 'organizationId' | 'participant'>>, card: Card,
-  spend?: { amount: number; merchant?: string | null; why?: string | null }): Promise<{ owner: string; allowed: boolean; reason: string; ask?: { verdict: AskVerdict; action: Action } } | undefined> {
+  spend?: { amount: number; merchant?: string | null; why?: string | null },
+  /** The payment goes ahead on this verdict now (decide(): logged, counted by the burst brake); else only what it would say. */
+  { paying = false }: { paying?: boolean } = {}): Promise<{ owner: string; allowed: boolean; reason: string; ask?: { verdict: AskVerdict; action: Action } } | undefined> {
   if (card.scope !== 'user' || !card.scopeId) return undefined;
   const owner = card.scopeId;
   const person = await store.taskPersonUserId(ctx.taskId);
@@ -1065,7 +1067,8 @@ export async function personalCardTerms(store: Store, ctx: Pick<SpendCtx, 'taskI
     what: `Pay${spend?.merchant ? ` ${spend.merchant}` : ''} with “${label}”`, ...(spend?.why ? { why: spend.why.slice(0, 500) } : {}), outward: true };
   const actor = { taskId: ctx.taskId, ...(person ? { personUserId: person } : {}), organizationId: ctx.organizationId ?? '', projectId: ctx.projectId ?? '',
     principal: `task:${ctx.taskId}`, ...(ctx.participant ? { participant: ctx.participant } : {}) };
-  const verdict = await autonomy.decide(actor, action, await sharingInput(autonomy.deps.tables, owner, person ?? undefined, normalizeSharing(card.sharing)));
+  const sharing = await sharingInput(autonomy.deps.tables, owner, person ?? undefined, normalizeSharing(card.sharing));
+  const verdict = paying ? await autonomy.decide(actor, action, sharing) : await autonomy.evaluate(actor, action, sharing);
   // Beyond the budget is the budget's to ask (as ever): Money's Do never reaches past it, and nothing here passes it.
   const allowed = verdict.verdict === 'allow' || (verdict.verdict === 'ask' && verdict.cause === 'budget');
   if (verdict.verdict === 'block') return { owner, allowed: false, reason: `${name}’s “${card.label}”: ${verdict.reason}` };
@@ -1213,8 +1216,8 @@ export class BudgetService {
    * is never an Authorizer's. `allowed`: it pays without asking them, within the budget, caps and merchant locks, which
    * still hold (a payment beyond the budget asks as ever). Otherwise `ask` is the card decide() would show.
    */
-  private personalTerms(ctx: Parameters<typeof personalCardTerms>[1], card: Card, spend?: Parameters<typeof personalCardTerms>[3]) {
-    return personalCardTerms(this.store, ctx, card, spend);
+  private personalTerms(ctx: Parameters<typeof personalCardTerms>[1], card: Card, spend?: Parameters<typeof personalCardTerms>[3], opts?: Parameters<typeof personalCardTerms>[4]) {
+    return personalCardTerms(this.store, ctx, card, spend, opts);
   }
 
   /** Whether `by` may approve a payment on `owner`'s card here: the owner, while a member and their account open, or the
@@ -1616,7 +1619,7 @@ export class BudgetService {
     }
     const provider = this.provider(card);
     const refreshed = await provider.getCard(card.id) ?? card;
-    const personal = await this.personalTerms({ ...ctx, organizationId }, refreshed, args);
+    const personal = await this.personalTerms({ ...ctx, organizationId }, refreshed, args, { paying: true });
     const reserved = (await this.store.paymentTransaction(async () => {
       if (!(await this.reaches(ctx, card.id)))
         return { request: { status: 'denied', reason: 'card is no longer selected for this task' }, created: false };
@@ -1887,7 +1890,8 @@ export class BudgetService {
       granting = true;
     }
     if (!card) return this.result(await refuse('card no longer exists'));
-    const personal = await this.personalTerms(request, card, request);
+    // Released by the budget (the release loop only looked): the payment goes ahead on this verdict, its one decide().
+    const personal = await this.personalTerms(request, card, request, { paying: resolvedBy === 'system:task-budget' });
     if (personal) {
       // Within the task's budget, a task its owner lets pay is released by the
       // budget; anything else on it is the owner's to approve, never authority's.
