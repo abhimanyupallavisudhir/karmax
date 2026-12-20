@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -238,7 +238,7 @@ describe('opening', () => {
     const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
     for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
     let budget = 1024 * 1024 * 1024;
-    const pool = new RepositoryPool(() => budget);
+    const pool = new RepositoryPool(() => budget, { idleMs: 0 });
     const first = await pool.get('one', () => NativeRepository.open(one.backend, PASSWORD));
     await pool.get('two', () => NativeRepository.open(two.backend, PASSWORD));
     expect(pool.size).toBe(2);
@@ -254,7 +254,7 @@ describe('opening', () => {
   it('serves a repository already open while another one is still opening', async () => {
     const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
     for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
-    const pool = new RepositoryPool(() => 1);
+    const pool = new RepositoryPool(() => 1, { idleMs: 0 });
     const first = await pool.get('one', () => NativeRepository.open(one.backend, PASSWORD));
     let release!: () => void;
     const slow = new Promise<void>((resolve) => { release = resolve; });
@@ -267,6 +267,44 @@ describe('opening', () => {
     await opening;
     // Once it is open its index counts: over the budget, the other closes.
     expect(pool.size).toBe(1);
+  });
+
+  it('never closes a repository in use to make room: two read in turn each open once (#1666)', async () => {
+    // tavya.io, 2026-12-20: the deriver read a 163 GB resource and another
+    // organization's in turn; each read closed the other repository (together
+    // over the budget), so the big one's whole index was read again every ~18 s.
+    const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
+    for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
+    let now = 1_000_000;
+    const pool = new RepositoryPool(() => 1, { idleMs: 60_000, now: () => now });
+    const opens = { one: 0, two: 0 };
+    const read = (name: 'one' | 'two') => pool.get(name, () => { opens[name]++; return NativeRepository.open((name === 'one' ? one : two).backend, PASSWORD); });
+    for (let turn = 0; turn < 10; turn++) {
+      await read('one'); now += 5_000;
+      await read('two'); now += 5_000;
+    }
+    expect(opens).toEqual({ one: 1, two: 1 });
+    expect(pool.size).toBe(2);
+    // Once one falls idle, the budget applies again: the next read closes it.
+    now += 61_000;
+    await read('two');
+    expect(pool.size).toBe(1);
+    await read('one');
+    expect(opens).toEqual({ one: 2, two: 1 });
+  });
+
+  it('closes repositories over the budget once they fall idle, without another read', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
+      for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
+      const pool = new RepositoryPool(() => 1, { idleMs: 60_000 });
+      await pool.get('one', () => NativeRepository.open(one.backend, PASSWORD));
+      await pool.get('two', () => NativeRepository.open(two.backend, PASSWORD));
+      expect(pool.size).toBe(2);
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(pool.size).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 });
 

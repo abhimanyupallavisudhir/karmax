@@ -36,6 +36,8 @@ services:
       # and a free-disk floor of max(10%, 20 GiB) of the data volume's filesystem.
       KARMAX_GIT_MIRROR_MAX_BYTES: ${KARMAX_GIT_MIRROR_MAX_BYTES:-}
       KARMAX_GIT_MIRROR_MIN_FREE_BYTES: ${KARMAX_GIT_MIRROR_MIN_FREE_BYTES:-}
+      # MiB of restic indexes idle repositories keep open (src/world/restic-native/pool.ts); empty: 256.
+      KARMAX_RESTIC_NATIVE_INDEX_MB: ${KARMAX_RESTIC_NATIVE_INDEX_MB:-}
       # PostgreSQL-backed production cells isolate workflow work from HTTP.
       KARMAX_WORKER_MODE: ${KARMAX_WORKER_MODE:-process}
       # Empty uses the release's public prebuilt image; org/project choices win.
