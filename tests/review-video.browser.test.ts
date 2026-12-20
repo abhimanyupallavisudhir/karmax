@@ -17,6 +17,7 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { seedProfiles } from '../src/agent/profiles.js';
 import { preserveReviewArtifacts } from '../src/store/review-artifacts.js';
 import type { TaskView } from '../src/domain/types.js';
+import { trackAnswers } from './helpers/gateway-answers.js';
 
 const MB = 1024 * 1024;
 
@@ -103,6 +104,7 @@ it('a ~100 MB saved video starts playing in the Review viewer', async () => {
   const gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, objects, bus: new KarmaxBus(),
     contributions: new ContributionRegistry(), overlays: new Overlays(), taskQueue: 'test', staticDir: path.resolve('web'),
     agentInfo: { provider: 'mock', reason: 'review video test' } });
+  const answers = trackAnswers(gateway);
   const running = await gateway.listen(await findFreePortFrom(48_960));
   const browser = await chromium.launch({ headless: true });
   try {
@@ -217,6 +219,7 @@ it('a ~100 MB saved video starts playing in the Review viewer', async () => {
   } finally {
     await browser.close();
     await running.close();
+    await answers.settled(); // the video stream the viewer dropped stops reading its file
     await store.close();
     if (priorHome === undefined) delete process.env.KARMAX_HOME;
     else process.env.KARMAX_HOME = priorHome;
