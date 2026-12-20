@@ -1,12 +1,12 @@
 import * as __asyncCollections from '../src/util/async-collections.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { Store, isReviewRequestEvent, deleteRows } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
+import { tempDatabase } from './helpers/temp-database.js';
 
 describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   let store: Store;
@@ -305,18 +305,15 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('backfills indexed scopes on legacy durable tokens', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-token-scope-'));
-    const file = path.join(dir, 'store.db');
-    const legacy = new DatabaseSync(file);
+    const db = tempDatabase('karmax-token-scope-');
+    const legacy = new DatabaseSync(db.path);
     legacy.exec(`CREATE TABLE scoped_tokens (tokenHash TEXT PRIMARY KEY, tokenId TEXT NOT NULL UNIQUE,
       json TEXT NOT NULL, expiresAt INTEGER NOT NULL, revokedAt INTEGER)`);
     legacy.prepare('INSERT INTO scoped_tokens VALUES (?,?,?,?,NULL)')
       .run('old-token', 'old-id', JSON.stringify({ principal: 'user:old', projectIds: ['project-old'] }), Date.now() + 60_000);
     legacy.close();
-    const migrated = await Store.create(file);
-    try {
-      expect(await migrated.revokeScopedTokens({ projectId: 'project-old' })).toBe(1);
-    } finally { await migrated.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+    const migrated = await db.open();
+    expect(await migrated.revokeScopedTokens({ projectId: 'project-old' })).toBe(1);
   });
 
   it('deletes a task\'s kv rows through the primary-key range (PS-8)', async () => {
@@ -368,12 +365,11 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('reads hosted projects as PR delivery (push on tavya\'s repositories) while rejecting new local-only writes', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-hosted-remote-'));
-    const dbPath = path.join(dir, 'karmax.db');
+    const db = tempDatabase('karmax-hosted-remote-');
     const previous = process.env.KARMAX_DEPLOYMENT;
     try {
       delete process.env.KARMAX_DEPLOYMENT;
-      const legacy = (await Store.create(dbPath));
+      const legacy = (await db.open());
       const oldDefault = (await legacy.createProject('Old default'));
       const oldNone = (await legacy.createProject('Old explicit none', { remote: 'none' }));
       (await legacy.setSettings(oldNone.id, '__common__', { remote: 'none', target: 'main' }));
@@ -382,7 +378,7 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
       (await legacy.close());
 
       process.env.KARMAX_DEPLOYMENT = 'hosted';
-      const hosted = (await Store.create(dbPath));
+      const hosted = (await db.open());
       // An absent policy is the hosted default where it is read, not written down.
       expect((await hosted.getProject(oldDefault.id))?.config.remote).toBeUndefined();
       expect((await hosted.effectiveProjectConfig(oldDefault.id)).remote).toBe('pr');
@@ -402,7 +398,6 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     } finally {
       if (previous === undefined) delete process.env.KARMAX_DEPLOYMENT;
       else process.env.KARMAX_DEPLOYMENT = previous;
-      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -599,13 +594,12 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('moves shared fields out of old workflow rows, keeping what software-dev showed', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-shared-settings-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const legacy = (await Store.create(dbPath));
+    const db = tempDatabase('karmax-shared-settings-mig-');
+    const legacy = (await db.open());
     const project = (await legacy.createProject('Old rows'));
     (await legacy.kvDelete('migration:shared-settings-in-common')); // Simulate a pre-migration database.
     (await legacy.close());
-    const raw = new DatabaseSync(dbPath);
+    const raw = new DatabaseSync(db.path);
     const put = raw.prepare('INSERT INTO settings (scopeKey, workflow, json) VALUES (?, ?, ?)');
     put.run(project.id, '__common__', JSON.stringify({ otherAttempts: 'cancel', target: 'shared' }));
     put.run(project.id, 'software-dev', JSON.stringify({ multiPr: false, otherAttempts: 'ask', onCommandFailure: 'continue' }));
@@ -620,7 +614,7 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     put.run('organization:org_personal', 'software-dev', JSON.stringify({ onCommandFailure: 'fail' }));
     raw.close();
 
-    const migrated = (await Store.create(dbPath));
+    const migrated = (await db.open());
     // software-dev's stale value wins (it was what the form showed), the shared
     // row keeps the rest, and another workflow fills only what neither had.
     expect((await migrated.getSettings(project.id, '__common__'))).toEqual({ otherAttempts: 'ask', target: 'shared', multiPr: false, remote: 'push' });
@@ -634,13 +628,11 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     expect((await migrated.getSettings('organization:org_personal', 'payments'))).toEqual({ budget: 7 });
     expect((await migrated.getSettings('organization:org_personal', 'timing'))).toBeUndefined();
     (await migrated.close());
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it.skipIf(name !== 'SQLite')('removes legacy E2B lease estimates while preserving reconciled executions', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-e2b-usage-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const legacy = (await Store.create(dbPath));
+    const db = tempDatabase('karmax-e2b-usage-mig-');
+    const legacy = (await db.open());
     (await legacy.recordUsage({ id: 'legacy-lease', organizationId: 'org_personal', provider: 'e2b',
       kind: 'world.active', quantity: 10 * 24 * 60 * 60, unit: 'second', costMicros: 29_911_680,
       startedAt: 1, endedAt: 2, metadata: { runnerPoolId: 'old' } }));
@@ -650,7 +642,7 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     (await legacy.kvDelete('migration:data-2026-09-26')); // Simulate a pre-migration database.
     (await legacy.close());
 
-    const migrated = (await Store.create(dbPath));
+    const migrated = (await db.open());
     expect((await migrated.usageSummary('org_personal'))).toEqual({
       costMicros: 9_075, events: 1, byKind: { 'world.active': 9_075 },
       incurredCostMicros: 9_075, estimatedCostMicros: 0, activeReservationsMicros: 0,
@@ -660,7 +652,6 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
       active: { agentTurns: 0, worlds: 0, executions: 0 },
     });
     (await migrated.close());
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('prorates provider executions that cross a monthly query boundary', async () => {
@@ -674,27 +665,24 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('preserves configured turn caps when migrating role-default profiles', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
+    const db = tempDatabase('karmax-mig-');
     // an older build persisted a role default with maxTurns
-    const s1 = (await Store.create(dbPath));
+    const s1 = (await db.open());
     (await s1.upsertProfile({ id: 'do-default', name: 'Do', role: 'do', provider: 'claude',
       capabilities: ['create-sub-task', 'create-review-info', 'signal-completion', 'save-skill'], maxTurns: 24 } as any));
     (await s1.upsertProfile({ id: 'custom-big', name: 'Big', role: 'do', provider: 'claude', capabilities: [], maxTurns: 99 } as any));
     (await s1.kvDelete('migration:data-2026-09-26'));
     // reopening runs migrateData
-    const s2 = (await Store.create(dbPath));
+    const s2 = (await db.open());
     expect((await s2.getProfile('do-default'))!.maxTurns).toBe(24); // explicit cap preserved
     expect((await s2.getProfile('do-default'))!.capabilities).toEqual(expect.arrayContaining(['task:git:publish', 'task:git:import']));
     expect((await s2.getProfile('do-default'))!.capabilities).not.toContain('task:world:read');
     expect((await s2.getProfile('custom-big'))!.maxTurns).toBe(99); // non-default profiles untouched
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it.skipIf(name !== 'SQLite')('backfills folder-as-domain metadata on legacy pass-connector vault items', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-vault-domain-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const s1 = (await Store.create(dbPath));
+    const db = tempDatabase('karmax-vault-domain-mig-');
+    const s1 = (await db.open());
     const org = 'org_personal';
     const item = (o: any) => ({ type: 'login', fields: ['password'], policy: { use: 'auto', reveal: 'ask' }, ...o });
     (await s1.kvSet(`vault:items:${org}`, JSON.stringify([
@@ -713,7 +701,7 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     ])));
     (await s1.kvDelete('migration:data-2026-09-26'));
     // reopening runs migrateData
-    const s2 = (await Store.create(dbPath));
+    const s2 = (await db.open());
     const byId: Record<string, any> = Object.fromEntries(
       (JSON.parse((await s2.kvGet(`vault:items:${org}`))!) as any[]).map((i) => [i.id, i]));
     expect(byId.vi_a.domains).toEqual(['bbm.glidestudent.co.uk']);
@@ -723,19 +711,17 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     expect(byId.vi_c.domains).toEqual(['secrets']); // nothing derivable
     expect(byId.vi_c.username).toBeUndefined();
     expect(byId.vi_d.domains).toEqual(['demo.realworld.show']); // task item untouched
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it.skipIf(name !== 'SQLite')('migrates expanded legacy project infrastructure defaults back to organization inheritance', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-project-policy-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
+    const db = tempDatabase('karmax-project-policy-mig-');
     const legacy = {
       defaultBase: 'main', repos: ['/repo'], worldProvider: 'worktree', runnerPoolId: null,
       resources: { cpu: 2, memoryMb: 2048 },
       network: { allowDomains: [], allowCidrs: [], unrestricted: false },
       environment: {}, monthlyBudgetMicros: null, hibernateAfterMs: 7 * 24 * 60 * 60 * 1000,
     };
-    const s1 = (await Store.create(dbPath));
+    const s1 = (await db.open());
     const migrated = (await s1.createProject('Legacy', legacy as any));
     const intentional = (await s1.createProject('Intentional restriction', {
       ...legacy, network: { unrestricted: false, allowDomains: ['internal.example'], allowCidrs: [] },
@@ -743,7 +729,7 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     (await s1.kvDelete('migration:data-2026-09-26'));
     (await s1.close());
 
-    const s2 = (await Store.create(dbPath));
+    const s2 = (await db.open());
     expect((await s2.getProject(migrated.id))!.config).toEqual({
       defaultBase: 'main', repos: ['/repo'], worldProvider: 'worktree',
     });
@@ -752,31 +738,27 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
       unrestricted: false, allowDomains: ['internal.example'], allowCidrs: [],
     });
     (await s2.close());
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it.skipIf(name !== 'SQLite')('adds tag descriptions to an existing tag catalogue', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-tag-description-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const legacy = (await Store.create(dbPath));
+    const db = tempDatabase('karmax-tag-description-mig-');
+    const legacy = (await db.open());
     const project = (await legacy.createProject('Legacy tags'));
     const tag = (await legacy.createTag({ projectId: project.id, name: 'frontend' }));
     // Recreate the pre-description schema while preserving its catalogue rows.
     (await legacy.db.exec('ALTER TABLE tags DROP COLUMN description'));
     (await legacy.close());
 
-    const migrated = (await Store.create(dbPath));
+    const migrated = (await db.open());
     expect(((await migrated.db.prepare('PRAGMA table_info(tags)').all()) as any[]).map((column) => column.name)).toContain('description');
     expect((await migrated.getTag(tag.id))).toMatchObject({ name: 'frontend' });
     expect((await migrated.updateTag(tag.id, { description: 'Client-facing work.' }))?.description).toBe('Client-facing work.');
     (await migrated.close());
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it.skipIf(name !== 'SQLite')('backfills kind-less tags to topic on an existing catalogue', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-tag-kind-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const legacy = (await Store.create(dbPath));
+    const db = tempDatabase('karmax-tag-kind-mig-');
+    const legacy = (await db.open());
     const project = (await legacy.createProject('Legacy kinds'));
     const bare = (await legacy.createTag({ projectId: project.id, name: 'orphan' }));
     const typed = (await legacy.createTag({ projectId: project.id, name: 'bug', kind: 'type' }));
@@ -786,13 +768,12 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     (await legacy.kvDelete('migration:data-2026-09-26'));
     (await legacy.close());
 
-    const migrated = (await Store.create(dbPath));
+    const migrated = (await db.open());
     expect((await migrated.getTag(bare.id))!.kind).toBe('topic');
     // A tag that already declares a kind is never reclassified.
     expect((await migrated.getTag(typed.id))!.kind).toBe('type');
     expect((await migrated.getTag(flagged.id))!.kind).toBe('flag');
     (await migrated.close());
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('defaults a new tag to the topic kind', async () => {
@@ -946,19 +927,17 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('keeps creation order for projects that predate the sidebar ordering column', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-project-ord-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const legacy = (await Store.create(dbPath));
+    const db = tempDatabase('karmax-project-ord-mig-');
+    const legacy = (await db.open());
     const ids = (await __asyncCollections.map(['A', 'B', 'C'], async (n) => (await legacy.createProject(n)).id));
     // Undo the column so the reopened store has to migrate a pre-`ord` schema.
     (legacy as any).db.exec('ALTER TABLE projects DROP COLUMN ord');
 
-    const store2 = (await Store.create(dbPath));
+    const store2 = (await db.open());
     expect((await store2.listProjects()).map((p) => p.name)).toEqual(['A', 'B', 'C']);
     // …and the first drag still works off that implicit order.
     (await store2.reorderProject(ids[2]!, ids[0]!));
     expect((await store2.listProjects()).map((p) => p.name)).toEqual(['C', 'A', 'B']);
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('rejects reserved routing names for projects and organizations', async () => {
@@ -1035,31 +1014,26 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('disambiguates organization names that predate the unique-name index', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-org-name-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    try {
-      const legacy = (await Store.create(dbPath));
-      const oldest = (await legacy.createOrganization({ name: 'Acme' }));
-      (await legacy.db.exec('DROP INDEX idx_organizations_name_nocase'));
-      (await legacy.db.prepare(`INSERT INTO organizations (id, name, slug, kind, createdAt)
-        VALUES ('org_duplicate', 'ACME', 'acme-2', 'team', ?)`).run(oldest.createdAt + 1));
-      const project = (await legacy.createProject('Legacy project', {}, 'org_duplicate'));
-      (await legacy.close());
+    const db = tempDatabase('karmax-org-name-mig-');
+    const legacy = (await db.open());
+    const oldest = (await legacy.createOrganization({ name: 'Acme' }));
+    (await legacy.db.exec('DROP INDEX idx_organizations_name_nocase'));
+    (await legacy.db.prepare(`INSERT INTO organizations (id, name, slug, kind, createdAt)
+      VALUES ('org_duplicate', 'ACME', 'acme-2', 'team', ?)`).run(oldest.createdAt + 1));
+    const project = (await legacy.createProject('Legacy project', {}, 'org_duplicate'));
+    (await legacy.close());
 
-      const migrated = (await Store.create(dbPath));
-      expect((await migrated.getOrganization(oldest.id))?.name).toBe('Acme');
-      expect((await migrated.getOrganization('org_duplicate'))?.name).toBe('acme-2');
-      expect((await migrated.getProject(project.id))?.organizationId).toBe('org_duplicate');
-      expect((await migrated.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_organizations_name_nocase'").get()))
-        .toBeTruthy();
-      (await migrated.close());
+    const migrated = (await db.open());
+    expect((await migrated.getOrganization(oldest.id))?.name).toBe('Acme');
+    expect((await migrated.getOrganization('org_duplicate'))?.name).toBe('acme-2');
+    expect((await migrated.getProject(project.id))?.organizationId).toBe('org_duplicate');
+    expect((await migrated.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_organizations_name_nocase'").get()))
+      .toBeTruthy();
+    (await migrated.close());
 
-      const reopened = (await Store.create(dbPath));
-      expect((await reopened.getOrganization('org_duplicate'))?.name).toBe('acme-2');
-      (await reopened.close());
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+    const reopened = (await db.open());
+    expect((await reopened.getOrganization('org_duplicate'))?.name).toBe('acme-2');
+    (await reopened.close());
   });
 
   it('creates and lists tasks in order', async () => {
@@ -1130,16 +1104,15 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('does not turn persisted attempts into top-level tasks on restart', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-attempt-mig-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const s1 = (await Store.create(dbPath));
+    const db = tempDatabase('karmax-attempt-mig-');
+    const s1 = (await db.open());
     const p = (await s1.createProject('Acme'));
     const first = (await s1.createTask({ projectId: p.id, title: 'Intent', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'first' } }));
     const second = (await s1.createTask({ projectId: p.id, title: 'Intent', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'second' }, intentId: first.intentId }));
     (await s1.close());
 
     // Re-running schema migrations must create an intent only for the root task.
-    const s2 = (await Store.create(dbPath));
+    const s2 = (await db.open());
     expect((await s2.db.prepare('SELECT id FROM task_intents WHERE id=?').get(second.id))).toBeUndefined();
     expect((await s2.listTasks(p.id)).map((t) => t.id)).toEqual([first.id]);
 
@@ -1147,12 +1120,11 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     (await s2.db.prepare('INSERT INTO task_intents (id, principalAttemptId, createdAt) VALUES (?, ?, ?)')
       .run(second.id, second.id, second.createdAt));
     (await s2.close());
-    const s3 = (await Store.create(dbPath));
+    const s3 = (await db.open());
     expect((await s3.db.prepare('SELECT id FROM task_intents WHERE id=?').get(second.id))).toBeUndefined();
     expect((await s3.listTasks(p.id)).map((t) => t.id)).toEqual([first.id]);
     expect((await s3.attemptsOf(first.id))).toHaveLength(2);
     (await s3.close());
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('grants exactly one Merge commitment and makes the winner principal', async () => {
@@ -1221,9 +1193,8 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('backfills per-project task numbers for rows created before the column existed', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-num-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const s1 = (await Store.create(dbPath));
+    const db = tempDatabase('karmax-num-');
+    const s1 = (await db.open());
     const a = (await s1.createProject('Acme'));
     const b = (await s1.createProject('Beta'));
     const a1 = (await s1.createTask({ projectId: a.id, title: 'A older', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: '1' } }));
@@ -1234,7 +1205,7 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     (s1 as any).db.exec('DROP INDEX IF EXISTS idx_tasks_num_project');
     (s1 as any).db.exec('ALTER TABLE tasks DROP COLUMN num');
     (await s1.close());
-    const s2 = (await Store.create(dbPath)); // reopen → migrate() re-numbers per project in creation order
+    const s2 = (await db.open()); // reopen → migrate() re-numbers per project in creation order
     expect((await s2.getTask(a1.id))!.num).toBe(1);
     expect((await s2.getTask(a2.id))!.num).toBe(2);
     expect((await s2.getTask(b1.id))!.num).toBe(1); // project B starts fresh at #1
@@ -1242,7 +1213,6 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     // brand-new tasks continue each project's sequence
     expect((await s2.createTask({ projectId: a.id, title: 'A next', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: '4' } })).num).toBe(3);
     expect((await s2.createTask({ projectId: b.id, title: 'B next', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: '5' } })).num).toBe(2);
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('stores and clears cosmetic human notes on a task', async () => {
@@ -1265,9 +1235,8 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('adds the notes column to a pre-existing database on reopen', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-notes-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const s1 = (await Store.create(dbPath));
+    const db = tempDatabase('karmax-notes-');
+    const s1 = (await db.open());
     const p = (await s1.createProject('Acme'));
     const t = (await s1.createTask({
       projectId: p.id,
@@ -1278,10 +1247,9 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     }));
     // simulate an install that predates the column, then reopen (runs migrate)
     (await s1.db.exec('ALTER TABLE tasks DROP COLUMN notes'));
-    const s2 = (await Store.create(dbPath));
+    const s2 = (await db.open());
     (await s2.setTaskNotes(t.id, 'jotted after upgrade'));
     expect((await s2.getTask(t.id))!.notes).toBe('jotted after upgrade');
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('tracks parent/child relationships', async () => {
@@ -1619,17 +1587,16 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
   });
 
   it.skipIf(name !== 'SQLite')('a write waits out another process holding the write lock (no "database is locked")', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-lock-'));
-    const dbPath = path.join(dir, 'karmax.db');
-    const s = (await Store.create(dbPath));
-    const sentinel = path.join(dir, 'locked');
+    const db = tempDatabase('karmax-lock-');
+    const s = (await db.open());
+    const sentinel = path.join(db.dir, 'locked');
     // A second process takes the write lock and holds it for ~800ms — the window
     // a tsx-watch restart creates when the incoming app boots (migrations,
     // credential writes) while the outgoing one is still appending events.
     const child = spawn(process.execPath, [
       '-e',
       `const { DatabaseSync } = require('node:sqlite');
-       const db = new DatabaseSync(${JSON.stringify(dbPath)});
+       const db = new DatabaseSync(${JSON.stringify(db.path)});
        db.exec('BEGIN IMMEDIATE');
        require('node:fs').writeFileSync(${JSON.stringify(sentinel)}, '1');
        setTimeout(() => { db.exec('COMMIT'); }, 800);`,
@@ -1641,7 +1608,6 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
       expect((await s.getProfile('p-lock'))!.name).toBe('P');
     } finally {
       child.kill();
-      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

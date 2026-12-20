@@ -26,6 +26,8 @@ export interface BrowserConnection {
   helloAt?: number;
   /** The extension speaks the decide protocol (`policy: {decide: 1}` in its hello): it acknowledges each policy version itself. */
   decides: boolean;
+  /** It types vault values tavya sends (`capabilities: {credentials: 1}` in its hello, extension 1.3.0): fill_credential. */
+  credentials?: boolean;
   /** The policy this browser holds (wiki features/autonomy § Old extensions): the version last sent, the JSON sent, the version it acknowledged. */
   policy: { version: number; json: string; acked: number; waiters: Array<() => void> };
   /** Tasks attached to it (they hold pages or sent it a command), each with what decide() needs to judge for it; sites decide() allowed for one of them. */
@@ -80,6 +82,7 @@ export class BrowserHub {
         const device = message.device ?? {};
         connection.device = { id: String(device.id ?? '').slice(0, 64), browser: String(device.browser ?? '').slice(0, 80), version: String(device.version ?? '').slice(0, 20) };
         connection.decides = Number(message.policy?.decide) >= 1;
+        connection.credentials = Number(message.capabilities?.credentials) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);
@@ -212,7 +215,10 @@ export class BrowserHub {
 
   /** Every connected extension of a person, newest first. */
   online(userId: string): BrowserConnection[] {
-    return [...(this.connections.get(userId) ?? [])].sort((a, b) => b.connectedAt - a.connectedAt);
+    // A socket tavya is closing (a close handshake lasts up to 30 s) stays in the set until it ends, but carries
+    // nothing: a command or policy sent to it would vanish, and every action after it would ask.
+    return [...(this.connections.get(userId) ?? [])].filter((c) => c.ws.readyState !== 2 && c.ws.readyState !== 3)
+      .sort((a, b) => b.connectedAt - a.connectedAt);
   }
 
   /** Every connected extension with a task of this person's attached (a task of theirs in someone else's browser too), or theirs. */

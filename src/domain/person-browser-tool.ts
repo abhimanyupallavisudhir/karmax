@@ -21,6 +21,7 @@ export const PERSON_BROWSER_DESCRIPTION =
   + 'ask_person {why}: their browser is not connected (never set up, too old, closed) and the work needs it: asks them once with one step they see '
   + '(install, update or open it, with the exact account to sign in as), shared by every task waiting on it; it ticks itself and this task resumes by itself, so end your turn then. '
   + 'Ask with it at once when a refusal says the browser is not there and you cannot do the work another way; never ask them in a message, and never give them a generic instruction instead of the step. '
+  + 'To type a saved login (username, password, one-time code, key) never use fill: call fill_credential {item_id|domain, field, uid, page_id?} — the value never reaches you. '
   + 'Only sites the person allows: a new one, or a sensitive one (email, banking, payments, password managers, government, sign-in such as accounts.google.com), '
   + 'raises a request card for them, each sensitive site on its own even under an allowed one; a page that goes to such a site asks too. Only tavya itself is never open. The person is asked first for the one step that commits money (Place order, Pay, Buy now, Subscribe for a price, Donate, card fields) '
   + 'and for security or identity changes (password, email, phone, 2FA, API keys, authorizing an app, adding or removing members, deleting an account); '

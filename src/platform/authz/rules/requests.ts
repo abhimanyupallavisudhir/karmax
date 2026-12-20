@@ -183,9 +183,15 @@ async function spend(engine: AuthorizationEngine, principal: Principal, action: 
   }
   const projectId = request.projectId ?? await engine.store?.taskProjectIdAsync(request.taskId);
   const held = await may(engine, principal, 'payment:write', { organizationId, ...(projectId ? { projectId } : {}), taskId: request.taskId });
-  return held ? allowed(step('capability', true, `payment:write is held in {project:${projectId}}`))
-    : engine.withGrantors(refused([step('capability', false, `payment:write is not held in {project:${projectId}}`)], { capability: 'payment:write', text: 'payment:write' }),
-      () => engine.holders(organizationId, [{ capabilities: ['payment:write'], ...(projectId ? { projectId } : {}) }]));
+  if (held) return allowed(step('capability', true, `payment:write is held in {project:${projectId}}`));
+  // Its refusal says who can, in plain words (pramana#292: "Payment:write is not held in a project you can't see. Niṣāda can.",
+  // to Niṣāda): the capability stays in its reasons, for the audit log and explain, never in what the person reads.
+  const decided = await engine.withGrantors(refused([step('capability', false, `payment:write is not held in {project:${projectId}}`)],
+    { capability: 'payment:write', text: 'payment:write' }),
+  async () => (await engine.holders(organizationId, [{ capabilities: ['payment:write'], ...(projectId ? { projectId } : {}) }]))
+    .filter((holder) => holder !== principal.id));
+  const what = `${verb === 'deny' ? 'decline' : 'approve'} payments on this card`;
+  return { ...decided, summary: decided.whoCanGrantText ? `only {grantors} can ${what}` : `nobody here can ${what} yet` };
 }
 
 /** A task's app request: a person's own account is its owner's; a new connection, whoever may edit the task. */

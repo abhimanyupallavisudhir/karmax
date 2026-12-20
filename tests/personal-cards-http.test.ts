@@ -130,7 +130,8 @@ describe('a payment with another person’s card', () => {
     const judge = await store.createTask({ projectId: shop.id, title: 'Org Authorizer', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'judge', avatar: { callableBy: ['@everyone'], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'owner' } });
     const judgeFork = await task('owner', 'decide');
-    for (const token of [await person('owner'), await person('admin'), await person('jane'), await agent(judgeFork.id, 'owner', `avatar:${judge.id}`),
+    // Jane's as her session holds it now: minted for the request's project (wiki features/permission-engine § A decision's scope).
+    for (const token of [await person('owner'), await person('admin'), await person('jane', shop.id), await agent(judgeFork.id, 'owner', `avatar:${judge.id}`),
       await agent((await task('abhi')).id, 'abhi')]) {
       for (const route of [`/api/payments/requests/${id}/approve`, `/api/organizations/${org}/payments/requests/${id}/approve`]) {
         const refused = await call(token, 'POST', route, {});
@@ -138,6 +139,8 @@ describe('a payment with another person’s card', () => {
         expect(refused.body.error).toMatch(/Only Abhimanyu .*payments on their “Visa”/);
       }
     }
+    // A token that cannot read the asking task learns nothing of it.
+    expect(await call(await person('jane'), 'POST', `/api/payments/requests/${id}/approve`, {})).toEqual({ status: 404, body: { error: 'Not found' } });
     expect((await store.getPaymentSpendRequest(id)).status).toBe('pending_approval');
     const approved = await call(await person('abhi'), 'POST', `/api/payments/requests/${id}/approve`, { always: true });
     expect(approved.status, JSON.stringify(approved.body)).toBe(200);

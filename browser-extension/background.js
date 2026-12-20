@@ -212,6 +212,8 @@ async function connect(now = false) {
       const map = await agents();
       // `policy.decide`: it asks tavya (decide()) before every action its rules flag, and acknowledges each policy it is sent.
       ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped, policy: { decide: 1 },
+        // `credentials`: it types vault values tavya sends (fill_credential), checking the field's own frame first.
+        capabilities: { credentials: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => {
@@ -465,6 +467,14 @@ async function needsApproval(verdict, site, extra = {}, tabId) {
     { code: 'needs_approval', kind: verdict.kind, label: verdict.label, site, rules: RULES, ...(Array.isArray(totals) ? { totals } : {}), ...extra });
 }
 
+/** What an action would land on (DESCRIBE), with a value tavya filled from the vault never among its words (a card or the log shows them). */
+async function describe(tabId, backendNodeId) {
+  const described = await cdp.callOn(tabId, backendNodeId, cdp.DESCRIBE);
+  if (described?.label) described.label = await cdp.shown(tabId, described.label);
+  if (described?.form?.submitLabel) described.form.submitLabel = await cdp.shown(tabId, described.form.submitLabel);
+  return described;
+}
+
 async function node(tabId, uid) {
   const id = cdp.state(tabId).uids.get(String(uid ?? ''));
   if (!id) throw refuse(`No element uid=${uid} in the last snapshot: take_snapshot again.`, { code: 'stale_uid' });
@@ -570,7 +580,7 @@ async function act(name, args, task, approved, logged) {
       const { tabId, pageId } = await page(task, args.page_id);
       const { site } = await checkPage(tabId);
       const target = await node(tabId, args.uid);
-      const described = await cdp.callOn(tabId, target, cdp.DESCRIBE);
+      const described = await describe(tabId, target);
       const verdict = classifyAction('click', described, args.consequence);
       if (verdict && verdict.kind === 'upload') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
       if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
@@ -586,7 +596,7 @@ async function act(name, args, task, approved, logged) {
       const targets = [];
       for (const element of elements) {
         const target = await node(tabId, element.uid);
-        const described = await cdp.callOn(tabId, target, cdp.DESCRIBE);
+        const described = await describe(tabId, target);
         // Ticking a box is a click on it.
         const verdict = classifyAction('fill', described, undefined)
           ?? (/^(checkbox|radio)$/.test(described.inputType ?? '') || /checkbox|switch|radio/.test(described.role ?? '') ? classifyAction('click', described, undefined) : undefined);
@@ -597,6 +607,34 @@ async function act(name, args, task, approved, logged) {
       await logged(site, 'done');
       return { ...(await pageInfo(tabId, pageId)), filled: targets.length };
     }
+    case 'fill_credential': {
+      // A vault value tavya sends (never the agent): typed only into a text field whose own frame is on one of the
+      // item's domains, checked in that frame at the moment of writing. Refused → the value is dropped, nothing typed.
+      // Without `value`, only checked (tavya then resolves the value and sends it).
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      const target = await node(tabId, args.uid);
+      const domains = Array.isArray(args.domains) ? args.domains.map(String).filter(Boolean) : [];
+      if (!domains.length) throw refuse('No domains to check the field against.', { code: 'bad_request' });
+      const described = await describe(tabId, target).catch(() => undefined);
+      if (!described) throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
+      // Asked about as typing it would be: a sign-in form's password never asks, a change-password form does.
+      const verdict = classifyAction('fill', described, undefined);
+      if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
+      const value = typeof args.value === 'string' ? args.value : null;
+      const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true);
+      if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
+      if (written?.error === 'not_text') throw refuse('That element is not a text field.', { code: 'bad_request' });
+      if (written?.error === 'insecure') throw refuse(`Refused: the field's page (${written.origin}) is not https.`, { code: 'origin_mismatch', origin: written.origin });
+      if (written?.error || !written?.origin) {
+        throw refuse(`Refused: the field is on ${written?.origin ?? 'another page'}, which is not one of the credential's sites (${domains.join(', ')}).`,
+          { code: 'origin_mismatch', origin: written?.origin ?? '' });
+      }
+      if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin };
+      if (args.secret === true) await cdp.remember(tabId, target, value);
+      await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
+      return { ...(await pageInfo(tabId, pageId)), filled: true, origin: written.origin, ...(written.masked ? { masked: true } : {}), ...did(verdict, site) };
+    }
     case 'type_text': {
       const { tabId, pageId } = await page(task, args.page_id);
       const { site } = await checkPage(tabId);
@@ -604,7 +642,7 @@ async function act(name, args, task, approved, logged) {
       if (args.key) {
         const { key, modifiers } = cdp.parseKey(args.key);
         const active = await cdp.activeNode(tabId);
-        const described = active ? await cdp.callOn(tabId, active, cdp.DESCRIBE) : { tag: 'body' };
+        const described = active ? await describe(tabId, active) : { tag: 'body' };
         const verdict = classifyAction('key', { ...described, key, modifiers }, args.consequence);
         if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, args.text ? { typed: true } : {}, tabId);
         await cdp.press(tabId, args.key);
@@ -681,6 +719,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     // The page itself opens a tab (a link to a new tab, window.open): tabs.onCreated claims it for the agent.
     entry.openedAt = Date.now();
     for (const waiter of entry.openWaiters.splice(0)) waiter();
+  } else if (method === 'Page.frameNavigated' && !params.frame?.parentId) {
+    // Another document in the tab (a reload too): what was filled there is gone with it.
+    cdp.forgetSecrets(tabId);
   } else if (method === 'Page.frameStartedLoading' && params.frameId === entry.mainFrameId) {
     entry.loading = true;
   } else if ((method === 'Page.loadEventFired') || (method === 'Page.frameStoppedLoading' && params.frameId === entry.mainFrameId)) {
