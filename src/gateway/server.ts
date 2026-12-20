@@ -194,6 +194,7 @@ import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } fro
 import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
+import { slug } from '../cli/ref-syntax.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
 import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
@@ -486,6 +487,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // their linked accounts' asks and links. The handlers take the human subject; nothing names an organization's data.
   if (p === '/api/inbox/unalerted' || p === '/api/inbox/receipts' || p === '/api/inbox/linked' || p === '/api/user/alert-test'
     || p === '/api/user/alert-receipts' || /^\/api\/user\/account-links(?:\/[^/]+(?:\/accept)?)?$/.test(p)) return 'none';
+  // Whether this account can see a console address (the apps holding several accounts ask each one, wiki
+  // features/apps-multi-account): the handler answers only for the caller and reads only what they could.
+  if (p === '/api/user/link-access' && read) return 'none';
   if (p === '/api/invitations/accept') return 'none';
   if (p.startsWith('/api/inbox')) return read ? 'inbox:read' : 'inbox:write';
   if (p === '/api/organization-directory' && read) return 'none';
@@ -2003,6 +2007,35 @@ export class Gateway {
   /** A list row says what it waits for now — a machine, or why a model login is not given yet — as the task's page does (KarmaxApi.withLiveWait). */
   private async liveWait(taskId: string, view: TaskView | undefined, waits: Map<string, MachineWait>): Promise<TaskView | undefined> {
     return view ? this.deps.api.withLiveWait(taskId, view, waits) : view;
+  }
+
+  /**
+   * What a console address names, if this person can see it (wiki features/apps-multi-account): an organization
+   * they belong to, a project they may read, a task of one (with whom it acts for), or a page every account has
+   * (`/inbox`, `/profile`, an invitation: opened where the person is). Undefined for anything else, existing or not.
+   */
+  private async linkAccess(session: Session, userId: string, path: string): Promise<{ kind: 'page' | 'organization' | 'project' | 'task'; actsFor?: string } | undefined> {
+    let url: URL;
+    try { url = new URL(path, 'http://link.invalid'); } catch { return undefined; }
+    if (!path.startsWith('/') || url.origin !== 'http://link.invalid') return undefined;
+    let parts: string[];
+    try { parts = url.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part)); } catch { return undefined; }
+    if (!parts.length || LINK_PAGES.has(parts[0]!)) return { kind: 'page' };
+    const organization = await this.deps.store.organizationBySlug(parts[0]!);
+    if (!organization) return undefined;
+    const grantOrganization = session.appGrant?.ceiling?.organizationId;
+    if (grantOrganization && grantOrganization !== organization.id) return undefined;
+    const member = (await this.deps.store.listOrganizations(userId)).some((candidate) => candidate.id === organization.id);
+    if (parts.length === 1) return member ? { kind: 'organization' } : undefined;
+    // A project named like one of the organization's pages (made before the word was reserved) keeps its address.
+    const project = (await this.deps.store.listOrganizationProjects(organization.id)).find((candidate) => slug(candidate.name) === parts[1]);
+    if (!project) return member && ORGANIZATION_PAGES.has(parts[1]!) ? { kind: 'organization' } : undefined;
+    if (!allows(await this.personCaps(session, project.id, organization.id), 'project:read')) return undefined;
+    const number = parts[2] === 'tasks' && /^\d{1,9}$/.test(parts[3] ?? '') ? Number(parts[3]) : undefined;
+    if (number === undefined) return { kind: 'project' };
+    const attempt = url.searchParams.get('attempt');
+    const task = await this.deps.store.taskPointerByNumAsync(project.id, number, attempt && /^[1-9]\d{0,8}$/.test(attempt) ? Number(attempt) : undefined);
+    return task ? { kind: 'task', ...(await this.actsFor(task.id)) } : undefined;
   }
 
   /** The person a task acts for, as `{actsFor}` (nothing for a task acting for nobody). */
@@ -6073,13 +6106,21 @@ export class Gateway {
         if (!sent.length) return this.json(res, 409, { error: 'No device of yours has push on: turn on Push to this device first.' });
         return this.json(res, 200, { sent });
       }
+      // Can this account see a console address? (wiki features/apps-multi-account § Deep/share links). An app holding
+      // several accounts asks each one, reads only, before opening a link: 200 {kind, actsFor?} for one it can see,
+      // 404 otherwise, the same 404 whether the thing exists or not.
+      if (p === '/api/user/link-access' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        const access = await this.linkAccess(session, subject.userId, url.searchParams.get('path') ?? '');
+        return this.json(res, access ? 200 : 404, access ?? { error: 'not visible to this account' });
+      }
       const pushSubscription = p.match(/^\/api\/user\/push-subscriptions(?:\/([^/]+))?$/);
       if (pushSubscription) {
         const subject = requireHumanSubject(callerIdentity);
         // Neither a browser's keys, a phone's FCM token nor a desktop's key is read back: each is how the server reaches that device.
         const shown = (device: PushSubscriptionRecord) => {
           const { userId: _userId, ...rest } = device;
-          if (rest.kind === 'fcm') { const { token: _token, ...phone } = rest; return phone; }
+          if (rest.kind === 'fcm') { const { token: _token, signIn: _signIn, ...phone } = rest; return phone; }
           if (rest.kind === 'desktop') { const { key: _key, ...desktop } = rest; return desktop; }
           const { keys: _keys, ...browser } = rest;
           return browser;
@@ -6097,8 +6138,21 @@ export class Gateway {
             if (!/^[A-Za-z0-9_:.-]{20,4096}$/.test(token)) return this.json(res, 400, { error: 'token must be an FCM registration token' });
             if (b.platform !== 'android' && b.platform !== 'ios') return this.json(res, 400, { error: 'platform must be android or ios' });
             if (b.replaces !== undefined && typeof b.replaces !== 'string') return this.json(res, 400, { error: 'replaces must be a device id' });
+            if (b.alongside !== undefined && typeof b.alongside !== 'boolean') return this.json(res, 400, { error: 'alongside must be true or false' });
+            if (b.rotated !== undefined && typeof b.rotated !== 'boolean') return this.json(res, 400, { error: 'rotated must be true or false' });
+            // An app holding several accounts (wiki features/apps-multi-account): this account's row beside the phone's
+            // others, lasting as long as this sign-in. Its page (a cookie) and the app (the grant's device token) name the
+            // same one: the console session the app grant stands for.
+            const signIn = b.alongside || b.rotated ? session.appGrant?.sessionId ?? session.appGrant?.id ?? session.identitySessionId : undefined;
+            // The phone's token rotated while this account was not on screen: the app moves this sign-in's row, if it has one.
+            if (b.rotated) {
+              if (!signIn) return this.json(res, 400, { error: 'rotated needs an app sign-in' });
+              const moved = await store.rotatePushDevice(subject.userId, { token, platform: b.platform, signIn, ...(typeof b.label === 'string' ? { label: b.label } : {}) });
+              return moved ? this.json(res, 200, shown(moved)) : this.json(res, 404, { error: 'Push is not on for this account on this phone.' });
+            }
             return this.json(res, 200, shown(await store.savePushSubscription(subject.userId,
-              { kind: 'fcm', token, platform: b.platform, label: b.label, ...(b.replaces ? { replaces: b.replaces } : {}) })));
+              { kind: 'fcm', token, platform: b.platform, label: b.label, ...(b.replaces ? { replaces: b.replaces } : {}),
+                ...(b.alongside ? { alongside: true, ...(signIn ? { signIn } : {}) } : {}) })));
           }
           // A desktop app (wiki features/desktop-apps): reached over its own /ws connection while it runs.
           if (b.kind === 'desktop') {
@@ -18873,3 +18927,8 @@ async function firstBytes(read: { stream: Readable; done: Promise<void> }): Prom
   await read.done;
   return Buffer.concat(chunks);
 }
+
+/** Console addresses every account has (wiki features/apps-multi-account): a link to one opens in the account in front. */
+const LINK_PAGES = new Set(['inbox', 'profile', 'installation', 'invite', 'device', 'oauth', 'dashboard', 'settings', 'organization', 'projects']);
+/** An organization's own pages beside its projects (`/<org>/settings`): seeing them is belonging to it. */
+const ORGANIZATION_PAGES = new Set(['settings', 'insights', 'dashboard', 'files', 'memory', 'wiki', 'inbox', 'profile']);

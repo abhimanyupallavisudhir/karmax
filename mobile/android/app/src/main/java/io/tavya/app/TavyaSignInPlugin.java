@@ -78,7 +78,9 @@ public class TavyaSignInPlugin extends Plugin {
     /**
      * The device token for native surfaces (wiki planned/native-apps-round-2
      * § contracts 3): kept encrypted with a Keystore key (DeviceToken), used
-     * only by TavyaServer, never handed back to the page.
+     * only by TavyaServer, never handed back to the page. Each account keeps
+     * its own (wiki features/apps-multi-account): these act on the account of
+     * the page asking, under its TavyaServer's lock (never mid-refresh).
      */
     @PluginMethod
     public void saveDeviceToken(PluginCall call) {
@@ -88,8 +90,12 @@ public class TavyaSignInPlugin extends Plugin {
             return;
         }
         try {
-            DeviceToken.save(getContext(), token);
-            TavyaServer.of(getContext()).forget();
+            String slot = Accounts.front(getContext());
+            TavyaServer server = TavyaServer.forSlot(getContext(), slot);
+            synchronized (server) {
+                DeviceToken.save(getContext(), slot, token);
+                server.forget();
+            }
             call.resolve();
         } catch (RuntimeException e) {
             call.reject(e.getMessage(), "unavailable");
@@ -98,8 +104,12 @@ public class TavyaSignInPlugin extends Plugin {
 
     @PluginMethod
     public void clearDeviceToken(PluginCall call) {
-        DeviceToken.clear(getContext());
-        TavyaServer.of(getContext()).forget();
+        String slot = Accounts.front(getContext());
+        TavyaServer server = TavyaServer.forSlot(getContext(), slot);
+        synchronized (server) {
+            DeviceToken.clear(getContext(), slot);
+            server.forget();
+        }
         call.resolve();
     }
 

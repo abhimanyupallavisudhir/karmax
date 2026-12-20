@@ -32,7 +32,13 @@ import java.util.TimeZone;
  * through TavyaCameraBackupPlugin.
  *
  * Everything lives in no-backup files (never in a backup): settings.json,
- * status.json and records-<project>.log.
+ * status.json, records-<project>.log and slot.
+ *
+ * With several accounts (wiki features/apps-multi-account) the backup is the
+ * account's that turned it on (`slot`; none = `default`, the one account of
+ * before): its runs use that account's device token, whichever account is in
+ * front, and stop when it signs out. The other accounts' consoles see it off
+ * (TavyaCameraBackupPlugin).
  */
 final class CameraBackup {
 
@@ -81,9 +87,20 @@ final class CameraBackup {
     /** Stops the run in progress between files (WorkManager stopped its job): what was sent is still written. */
     static void cancel() { Engine engine = current; if (engine != null) engine.cancel(); }
 
-    /** The device token's grant (`tvr_<grant>.<secret>`; it stays the same as the secret rotates), or null when signed out. */
+    /** The account (slot) the backup belongs to. */
+    static synchronized String ownerSlot(Context context) {
+        String slot = read(new File(dir(context), "slot"));
+        slot = slot == null ? "" : slot.trim();
+        return Accounts.SLOT.matcher(slot).matches() ? slot : Accounts.DEFAULT;
+    }
+
+    static synchronized void setOwnerSlot(Context context, String slot) {
+        write(new File(dir(context), "slot"), slot, true);
+    }
+
+    /** The owner's device token's grant (`tvr_<grant>.<secret>`; it stays the same as the secret rotates), or null when signed out. */
     static String currentGrant(Context context) {
-        String token = DeviceToken.read(context);
+        String token = DeviceToken.read(context, ownerSlot(context));
         if (token == null || !token.startsWith("tvr_")) return null;
         int dot = token.indexOf('.');
         return dot > 4 ? token.substring(4, dot) : null;
@@ -114,7 +131,7 @@ final class CameraBackup {
                     publish(app, off);
                     return off;
                 }
-                TavyaServer tavya = TavyaServer.of(app);
+                TavyaServer tavya = TavyaServer.forSlot(app, ownerSlot(app));
                 Tokens tokens = new Tokens() {
                     @Override public String token() throws IOException {
                         try { return tavya.accessToken(); }
