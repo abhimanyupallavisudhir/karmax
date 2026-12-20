@@ -11,7 +11,7 @@
  * waiter, the device's hello wakes it.
  */
 import { possessive } from './personal-items.js';
-import { fold, matchAccounts, type AccountUser } from './account-match.js';
+import { matchAccounts, type AccountUser } from './account-match.js';
 
 export type DeviceKind = 'browser' | 'computer';
 export const DEVICE_KINDS: readonly DeviceKind[] = ['browser', 'computer'];
@@ -172,10 +172,12 @@ const SHELL_SAFE = /^[A-Za-z0-9._@+-]+$/;
 
 /**
  * The `--account` selector for a person's own account (CEO, 2026-12-20: stable,
- * certain to resolve to that account): their name's first word without accents
- * (`nisada`), else their whole name, else their email, else their id — the first
- * that the CLI's own matcher (src/domain/account-match.ts) resolves to this
- * account alone among all their linked accounts, and that needs no quoting. It
+ * certain to resolve to that account, and `tavya relay --account` refusing any
+ * other): their email, else their id. Never a name: a name may match another
+ * account signed in on the same computer, and the CLI's matcher
+ * (src/domain/account-match.ts) resolves an email only to the account with that
+ * very email. So the command either runs as this person or, when their account
+ * is not signed in there, starts a sign-in that refuses every other account. It
  * only ever names the person's own account: the command is shown to them alone.
  */
 export function accountSelector(self: AccountUser, linked: readonly AccountUser[] = []): string {
@@ -184,9 +186,8 @@ export function accountSelector(self: AccountUser, linked: readonly AccountUser[
     const found = matchAccounts(all, selector);
     return found.length === 1 && found[0]!.id === self.id;
   };
-  const name = fold(self.name ?? '');
-  const candidates = [name.split(/\s+/)[0] ?? '', name, self.email ?? ''];
-  for (const selector of candidates) if (selector && SHELL_SAFE.test(selector) && resolves(selector)) return selector;
+  const email = self.email?.trim();
+  if (email && SHELL_SAFE.test(email) && resolves(email)) return email;
   return self.id;
 }
 
