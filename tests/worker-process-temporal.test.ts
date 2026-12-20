@@ -9,6 +9,7 @@ import { makeClient } from '../src/temporal/client.js';
 import { WorkerProcessManager } from '../src/temporal/worker-process.js';
 import { bump, finish, countQuery, pingWorkflow, pingStallWorkflow } from '../src/workflows/ping.js';
 import { temporal } from '@temporalio/proto';
+import { queryCoordinator } from '../src/activities/coordinator-query.js';
 
 const test = process.platform === 'linux' ? it : it.skip;
 test('resumes durable workflow history in a replacement supervised worker process', async () => {
@@ -40,7 +41,9 @@ test('resumes durable workflow history in a replacement supervised worker proces
     expect(first.failure).toBeUndefined();
     const second = create();
     await second.start();
-    expect(await handle.query(countQuery)).toBe(3);
+    // A query right after the replacement can wait out the old worker's sticky
+    // queue past its deadline on a busy runner (CI #4943): wait as production does.
+    expect(await queryCoordinator(() => handle.query(countQuery), { budgetMs: 75_000 })).toBe(3);
     await handle.signal(bump, 4);
     await handle.signal(finish);
     expect(await handle.result()).toMatchObject({ started: 'isolated', count: 7 });
@@ -52,7 +55,7 @@ test('resumes durable workflow history in a replacement supervised worker proces
     await server.stop();
     fs.rmSync(home, { recursive: true, force: true });
   }
-}, 90_000);
+}, 150_000);
 
 // RT-35: the child reports its workflow thread's heap and cache, and under
 // pressure on that heap it rolls to a smaller cache instead of aborting; the
