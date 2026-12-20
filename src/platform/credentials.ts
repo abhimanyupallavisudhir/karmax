@@ -171,6 +171,15 @@ export function resolveCredentials(
   });
 }
 
+/** The first enabled API key of these providers under these layers. A
+ * service the organization runs for itself (the attention judge) passes the
+ * organization's layer alone: a project's or a task's `off` keeps a key out of
+ * agent sessions, and says nothing about it (#1627). */
+export function providerKey(all: Credential[], layers: { global?: CredPolicy; project?: CredPolicy; task?: CredPolicy },
+  providers: readonly string[]): Credential | undefined {
+  return resolveCredentials(all, layers).find((credential) => credential.kind === 'key' && providers.includes(credential.provider));
+}
+
 /** The ordered, enabled credentials for one provider (the lease allow-list). */
 export function credentialsForProvider(
   all: Credential[],

@@ -193,6 +193,50 @@ export function parseJudgment(text: string, count: number): Array<Judgment | und
   return out;
 }
 
+/** How often the model may fail to judge one touch before it is left "Not judged" for good. */
+export const JUDGE_MAX_TRIES = 3;
+/** How long an organization's judge rests after a failure that is not the touches' own. */
+export const JUDGE_HOLD_MS = 3600_000;
+
+/** How the judge of one organization fares (kv `attention:judge:<org>`): what people and the CEO's alert read. */
+export interface JudgeStatus {
+  /** The last call that judged something. */
+  okAt?: number;
+  /** The last call that judged nothing, and why. */
+  failedAt?: number;
+  error?: string;
+  /** That failure was that the organization has no Explain key at all: nothing to fix in tavya, nothing to alert on
+   * unless judging worked before (wiki features/attention § Avoidable or necessary). */
+  noKey?: boolean;
+  /** No call before this (no key, the provider refusing the organization). */
+  heldUntil?: number;
+}
+
+/**
+ * Whether a failed call of the judge says nothing about the touches it
+ * carried: no key, the key refused or out of credit, rate limits, the model
+ * missing, the provider or the network down. Those hold the organization and
+ * count against no touch. Anything else (a 400, an empty or unreadable
+ * answer) may be the touches' own, so it counts against each of them, and a
+ * touch that failed before is tried alone: one the model cannot judge never
+ * holds back the rest (#1627: one batch failing every hour, newest first,
+ * starved 64 touches for five days).
+ */
+export function judgeOutage(error: unknown): boolean {
+  const status = Number((error as { status?: unknown } | null)?.status);
+  if (Number.isFinite(status) && status > 0) return status !== 400 && status !== 413 && status !== 422;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return !/returned no text|unreadable/i.test(message);
+}
+
+/** Whether touches left unjudged should wake the CEO: the judge's last call failed, and either the
+ * organization has a key that is failing or judging worked before (a key removed). An organization
+ * that never had an Explain key is told on its page, not alerted on every check. */
+export function judgeAlarming(judge: JudgeStatus, workedBefore: boolean): boolean {
+  if (!judge.failedAt || (judge.okAt != null && judge.okAt > judge.failedAt)) return false;
+  return !judge.noKey || workedBefore;
+}
+
 /** How sure a confidence reads to people. */
 export function confidenceBand(confidence: number): 'sure' | 'likely' | 'guess' {
   return confidence >= 0.8 ? 'sure' : confidence >= 0.6 ? 'likely' : 'guess';

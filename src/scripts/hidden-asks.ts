@@ -20,6 +20,7 @@
  * undoes it. Without `--tasks` it applies to every task that would reopen one.
  * KARMAX_DATABASE_URL, else $KARMAX_HOME's SQLite (read-only unless --apply).
  */
+import { creatorChain, type CreatorLink } from '../domain/creator-chain.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -56,10 +57,14 @@ for (const row of rows) {
   const record = raw?.v ? JSON.parse(raw.v) as Record<string, unknown> : undefined;
   const closed = readAskClosures(record);
   const input = { messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' };
-  // As KarmaxApi.todoAsks: its parent and the task that created it answer its questions.
+  // As KarmaxApi.todoAsks: its parent and the tasks above it by who created it answer its questions.
   let creator: { kind?: string; taskId?: string } = {};
   try { creator = row.createdBy ? JSON.parse(row.createdBy) : {}; } catch { /* none */ }
-  const answeringTasks = [row.parentTaskId, creator.kind === 'task-agent' ? creator.taskId : undefined].filter((id): id is string => !!id && id !== row.id);
+  const chain = await creatorChain({ id: row.id, createdBy: creator as CreatorLink['createdBy'] }, async (id) => {
+    const above = await db.prepare('SELECT id, createdBy FROM tasks WHERE id = ?').get(id) as { id: string; createdBy?: string | null } | undefined;
+    return above ? { id: above.id, createdBy: above.createdBy ? JSON.parse(above.createdBy) as CreatorLink['createdBy'] : undefined } : undefined;
+  });
+  const answeringTasks = [row.parentTaskId, ...chain.map((above) => above.id)].filter((id): id is string => !!id && id !== row.id);
   const now = conversationAsks(input, { closed, answeringTasks, ...(readAsksOpenFrom(record) !== undefined ? { openFrom: readAsksOpenFrom(record) } : {}) });
   const listed = new Map(now.map((ask) => [ask.id, ask]));
   const recent = (ask: Pick<TodoAsk, 'createdAt'>) => ask.createdAt >= since;
