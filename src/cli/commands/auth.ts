@@ -21,12 +21,17 @@ export async function login(server: string, out: Output, options: { name?: strin
   credentials?: Credentials }): Promise<Account> {
   const credentials = options.credentials ?? new Credentials();
   const known = credentials.accounts(server);
-  const wanted = options.account ? pickAccount(known, options.account, server, { signedOutToo: true }) : undefined;
+  // `--account nisada` for an account this computer never held (`tavya relay --account nisada` from any state): the browser
+  // is asked for that account by name, and an approval as any other is refused here too (nothing saved for it).
+  const named = options.account ? matchAccounts(known, options.account) : [];
+  const wanted = named.length || !options.account ? (options.account ? pickAccount(known, options.account, server, { signedOutToo: true }) : undefined) : undefined;
+  const expect = options.account && !wanted ? options.account : undefined;
   const name = options.name ?? `tavya CLI on ${os.hostname()}`;
   const form = (fields: Record<string, string>) => ({ method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
     body: new URLSearchParams(fields) });
   let response: Response;
-  try { response = await fetch(new URL('/oauth/device', server), form({ client_id: CLI_CLIENT_ID, name, ...(wanted ? { login_hint: wanted.id } : {}) })); }
+  try { response = await fetch(new URL('/oauth/device', server), form({ client_id: CLI_CLIENT_ID, name, ...(wanted ? { login_hint: wanted.id } : {}),
+    ...(expect ? { account_hint: expect } : {}) })); }
   catch (error) { throw new CliError(`cannot reach ${server}: ${(error as Error & { cause?: Error }).cause?.message ?? (error as Error).message}`); }
   if (response.status === 429 || response.status >= 500) throw new CliError(`cannot sign in yet: ${statusWords(response.status, response.headers)}`);
   if (!response.ok) throw new CliError(`${server} does not offer CLI sign-in; is it a tavya server?`);
@@ -35,6 +40,7 @@ export async function login(server: string, out: Output, options: { name?: strin
   const signedIn = known.filter((account) => !account.signedOut);
   const wantedName = wanted ? accountName(wanted, known) : '';
   const as = wanted ? `\nConfirm in a browser signed in to tavya as ${wantedName}${wanted.email && !wantedName.includes(wanted.email) ? ` (${wanted.email})` : ''}.`
+    : expect ? `\nConfirm in a browser signed in to tavya as ${expect} (the page’s “Use another account” switches).`
     : signedIn.length ? `\nTo add another account, confirm in a browser signed in as it (the page’s “Use another account” switches).`
       + `\nSigned in here: ${signedIn.map((account) => accountName(account, known)).join(', ')}.` : '';
   process.stderr.write(`\nOpen ${link}\nand confirm the code ${device.user_code}${as}\n\n`);
@@ -46,7 +52,7 @@ export async function login(server: string, out: Output, options: { name?: strin
     const polled = await fetch(new URL('/oauth/token', server), form({ grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
       device_code: device.device_code, client_id: CLI_CLIENT_ID }));
     const body = await polled.json().catch(() => ({})) as Record<string, unknown>;
-    if (polled.ok && typeof body.access_token === 'string') return added(server, out, credentials, tokenCredential(body, CLI_CLIENT_ID), wanted);
+    if (polled.ok && typeof body.access_token === 'string') return added(server, out, credentials, tokenCredential(body, CLI_CLIENT_ID), wanted, expect);
     // The network's limit, not an answer about this code: wait as it says.
     if (polled.status === 429 && body.error !== 'slow_down') { await new Promise((resolve) => setTimeout(resolve, (retryAfterSeconds(polled.headers) ?? 5) * 1000)); continue; }
     if (body.error === 'authorization_pending') continue;
@@ -59,7 +65,7 @@ export async function login(server: string, out: Output, options: { name?: strin
 }
 
 /** A confirmed sign-in: who it is, stored as that account (a new one, or the same one renewed in place), made active. */
-async function added(server: string, out: Output, credentials: Credentials, credential: StoredCredential, wanted?: Account): Promise<Account> {
+async function added(server: string, out: Output, credentials: Credentials, credential: StoredCredential, wanted?: Account, expect?: string): Promise<Account> {
   const user = await me(new Api(server, credentials, credential.accessToken)).catch(() => undefined);
   if (!user?.id) {
     await revokeCredential(server, credential);
@@ -70,6 +76,12 @@ async function added(server: string, out: Output, credentials: Credentials, cred
     await revokeCredential(server, credential);
     throw new CliError(`that was ${user.name ?? user.email ?? user.id}, not ${accountName(wanted, credentials.accounts(server))}; `
       + 'confirm in a browser signed in as the account you mean (“Use another account” on the page)', EXIT.auth);
+  }
+  if (expect && matchAccounts([{ id: user.id, ...(user.name ? { name: user.name } : {}), ...(user.email ? { email: user.email } : {}) }], expect).length !== 1) {
+    // Never relay (or act) as an account the command did not name: an older server ignores the hint, so the CLI checks too.
+    await revokeCredential(server, credential);
+    throw new CliError(`that was ${user.name ?? user.email ?? user.id}, not “${expect}”; nothing was saved. Confirm in a browser signed in as ${expect} `
+      + '(“Use another account” on the page)', EXIT.auth);
   }
   const before = credentials.accounts(server);
   const previous = before.find((account) => account.id === user.id);
