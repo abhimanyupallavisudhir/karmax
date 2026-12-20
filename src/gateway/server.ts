@@ -3002,7 +3002,10 @@ export class Gateway {
           const gitOnboarding = (await this.deps.store.kvGet(onboardingKey)) === 'pending';
           if (gitOnboarding) (await this.deps.store.kvSet(onboardingKey, 'seen'));
           const missedAlert = await this.missedAlertView(current.user.id);
+          // Stop all is on: the console shows one banner on every page (wiki features/autonomy § Stop all).
+          const autonomyStopped = (await this.autonomy.deps.tables.get({ kind: 'user', id: current.user.id }).catch(() => undefined))?.stopped;
           return this.json(res, 200, { authRequired: true, authenticated: true, user: current.user, gitOnboarding,
+          ...(autonomyStopped ? { autonomyStopped } : {}),
           preferences: (await this.deps.store.userPreferences(current.user.id)),
           // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
           ...(missedAlert ? { missedAlert } : {}),
