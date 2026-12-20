@@ -45,8 +45,21 @@ export const MESSAGE_WORDS = ['send', 'reply', 'forward', 'email', 'emails', 'ma
 /** Where a message's recipients are in its args, when the catalogue names none. */
 const RECIPIENT_ARGS = ['to', 'recipient', 'recipients', 'recipient_email', 'to_email', 'email', 'cc', 'bcc', 'channel', 'channel_id', 'chat_id', 'phone_number', 'user', 'users'];
 const has = (words: string[], list: readonly string[]) => words.some((w) => (list as readonly string[]).includes(w));
-/** A read by its name: a read verb, and no write verb anywhere. */
-const readByName = (words: string[]) => has(words, READ_VERBS) && !has(words, WRITE_VERBS);
+/** Words that join two actions in one name (find-and-buy): the word after one is a verb again. */
+const JOINS = ['and', 'then', 'or', 'plus'];
+/**
+ * A read by its name — an allow-list, since a name is a hint: every action in it starts with a read verb (its first
+ * word, and the first after each "and", "then", "or"), and no write verb is anywhere in it. So find-and-buy, run,
+ * sync, deploy… are no reads, nor "search issues and pull requests" (stricter than it is: "pull" may be a verb).
+ */
+function readByName(words: string[]): boolean {
+  if (!words.length || has(words, WRITE_VERBS)) return false;
+  for (let i = 0; i < words.length; i++) {
+    const starts = i === 0 || JOINS.includes(words[i - 1]!);
+    if (starts && !(READ_VERBS as readonly string[]).includes(words[i]!)) return false;
+  }
+  return true;
+}
 
 /** The app an account is: by its Composio toolkit, or its MCP server's host (a subdomain of a known host counts). */
 export function appOf(account: { toolkit?: string; mcpHost?: string }): CatalogueApp | undefined {
@@ -77,14 +90,19 @@ export function toolWords(tool: string, toolkit?: string): string[] {
   if (toolkit && name.toUpperCase().startsWith(`${toolkit.toUpperCase()}_`)) name = name.slice(toolkit.length + 1);
   return name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
+/** Verbs that say what a call does, before the nouns of what it does it to (delete an email is a delete, not a send). */
+const DELETE_VERBS = ['delete', 'trash', 'remove', 'archive', 'destroy', 'purge', 'empty', 'clear'];
+const SEND_VERBS = ['send', 'reply', 'forward', 'invite', 'tweet', 'sms', 'dm', 'broadcast', 'notify'];
 function inferredKind(words: string[], row: Row): ActionKind | undefined {
   if (row === 'read') return undefined;
   if (row === 'money') return 'purchase';
-  if (words.some((w) => ['send', 'reply', 'forward', 'message', 'invite', 'tweet', 'email', 'mail', 'sms', 'dm'].includes(w))) return 'send';
-  if (words.some((w) => ['delete', 'trash', 'remove', 'archive', 'destroy'].includes(w))) return 'delete';
-  if (words.some((w) => ['upload'].includes(w))) return 'upload';
-  if (words.some((w) => ['download', 'export'].includes(w))) return 'download';
-  if (words.some((w) => ['share', 'permission', 'permissions'].includes(w))) return 'share';
+  if (has(words, DELETE_VERBS)) return 'delete';
+  if (has(words, SEND_VERBS)) return 'send';
+  if (has(words, ['upload'])) return 'upload';
+  if (has(words, ['download', 'export'])) return 'download';
+  if (has(words, ['share', 'permission', 'permissions'])) return 'share';
+  // Only the nouns of a message left (POST_MESSAGE, COMPOSE_EMAIL): a send.
+  if (has(words, ['message', 'messages', 'email', 'emails', 'mail'])) return 'send';
   return row === 'security' ? 'account' : 'post';
 }
 
@@ -130,7 +148,12 @@ export function classifyAppTool(account: { toolkit: string; mcpHost?: string }, 
   }
   const category = appCategory(app);
   const place = { kind: 'app' as const, key: app.id, ...(category ? { category } : {}) };
-  const words = toolWords(tool, account.mcpHost ? undefined : app.composio.find((slug) => tool.toUpperCase().startsWith(`${slug.toUpperCase()}_`)));
+  const named = toolWords(tool, account.mcpHost ? undefined : app.composio.find((slug) => tool.toUpperCase().startsWith(`${slug.toUpperCase()}_`)));
+  // (An MCP server's tools named after it, `notion-search`: its name is no verb.)
+  const own = new Set([app.id, ...app.composio, ...toolWords(app.name)].map((w) => w.toLowerCase()));
+  let skip = 0;
+  while (skip < named.length - 1 && own.has(named[skip]!)) skip++;
+  const words = named.slice(skip);
   const readVerb = readByName(words);
   let rule: AppToolRule | undefined;
   for (const [pattern, value] of Object.entries(app.tools)) {
@@ -149,8 +172,10 @@ export function classifyAppTool(account: { toolkit: string; mcpHost?: string }, 
 }
 
 function messageAction(app: AppAction['app'], place: AppAction['place'], words: string[], args?: Record<string, unknown>): AppAction {
-  const recipients = recipientsOf(args, RECIPIENT_ARGS);
-  return { ...(app ? { app } : {}), row: 'sensitive', kind: inferredKind(words, 'sensitive') ?? 'send', place, ...(recipients.length ? { recipients } : {}), read: false };
+  const kind = inferredKind(words, 'sensitive') ?? 'send';
+  // (Recipients only for what goes to someone: deleting an email sends nothing.)
+  const recipients = kind === 'send' ? recipientsOf(args, RECIPIENT_ARGS) : [];
+  return { ...(app ? { app } : {}), row: 'sensitive', kind, place, ...(recipients.length ? { recipients } : {}), read: false };
 }
 
 /** "in Gmail" — an app place as a card and Profile name it. */

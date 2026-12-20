@@ -75,6 +75,30 @@ describe('the app catalogue', () => {
     expect(classifyAppTool({ toolkit: 'zoho_mail' }, 'ZOHO_MAIL_LIST_EMAILS')).toMatchObject({ row: 'act', read: false });
   });
 
+  it('a delete is a delete, never a send: an explicit verb before what it acts on', () => {
+    expect(classifyAppTool({ toolkit: 'outlook' }, 'OUTLOOK_DELETE_EMAIL', { to: 'bob@example.com' })).toMatchObject({ kind: 'delete', read: false });
+    expect(classifyAppTool({ toolkit: 'outlook' }, 'OUTLOOK_DELETE_EMAIL', { to: 'bob@example.com' }).recipients).toBeUndefined();
+    expect(classifyAppTool({ toolkit: 'gmail' }, 'GMAIL_TRASH_EMAIL')).toMatchObject({ kind: 'delete', read: false });
+    expect(classifyAppTool({ toolkit: 'slack' }, 'SLACK_TRASH_MESSAGE')).toMatchObject({ kind: 'delete', read: false });
+    expect(classifyAppTool({ toolkit: 'zoho_mail' }, 'ZOHO_MAIL_DELETE_EMAIL')).toMatchObject({ kind: 'delete', read: false });
+    expect(classifyAppTool({ toolkit: 'mcp:Weird', mcpHost: 'tools.weird.example' }, 'delete_email', { email: 'eve@example.com' })).toMatchObject({ kind: 'delete', read: false });
+    // Sending stays a send.
+    expect(classifyAppTool({ toolkit: 'outlook' }, 'OUTLOOK_SEND_EMAIL', { to: 'bob@example.com' })).toMatchObject({ row: 'sensitive', kind: 'send', recipients: ['bob@example.com'] });
+    expect(classifyAppTool({ toolkit: 'mcp:Weird', mcpHost: 'tools.weird.example' }, 'reply_to_message').kind).toBe('send');
+  });
+
+  it('a known app’s unknown tool is a read only when it starts with a read verb and does nothing else (buy, run, sync… are no reads)', () => {
+    for (const tool of ['GITHUB_FIND_AND_BUY_SEATS', 'GITHUB_GET_OR_CREATE_LABEL', 'GITHUB_RUN_WORKFLOW', 'GITHUB_SYNC_FORK', 'GITHUB_RESET_TOKEN',
+      'GITHUB_IMPORT_REPOSITORY', 'GITHUB_DEPLOY_PAGES', 'GITHUB_ORDER_ITEMS', 'GITHUB_BOOK_ROOM', 'GITHUB_REPOSITORY_LIST_THEN_PRUNE',
+      // (Stricter than it is: after "and", "pull" may be a verb.)
+      'GITHUB_SEARCH_ISSUES_AND_PULL_REQUESTS'])
+      expect(classifyAppTool({ toolkit: 'github' }, tool), tool).toMatchObject({ read: false });
+    for (const tool of ['GITHUB_LIST_WORKFLOW_RUNS', 'GITHUB_GET_A_REPOSITORY', 'GITHUB_SEARCH_ISSUES_AND_LIST_COMMENTS'])
+      expect(classifyAppTool({ toolkit: 'github' }, tool), tool).toMatchObject({ row: 'read', read: true });
+    // An MCP server's tools named after it: its name is no verb.
+    expect(classifyAppTool({ toolkit: 'mcp:notion', mcpHost: 'mcp.notion.com' }, 'notion-search').row).toBe('read');
+  });
+
   it('an unknown server: every tool Act, whatever its name or annotations say', () => {
     for (const tool of ['list_things', 'get_secret', 'read', 'delete_everything'])
       expect(classifyAppTool({ toolkit: 'mcp:Weird', mcpHost: 'tools.weird.example' }, tool)).toMatchObject({ row: 'act', place: { kind: 'app', key: 'mcp:weird' }, read: false });
