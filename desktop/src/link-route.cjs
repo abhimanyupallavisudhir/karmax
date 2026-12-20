@@ -39,7 +39,7 @@ async function routeLink({ path, as, current, accounts, check }) {
   if (seeing.length === 1) return { id: seeing[0] };
   if (seeing.length > 1) return { choose: seeing };
   // An account that could not be asked (offline) might see it: open where the person is; the page says what it can.
-  const unknown = (await Promise.all([...asked.values()])).some((entry) => entry.error);
+  const unknown = (await Promise.all(asked.values())).some((entry) => entry.error);
   if (unknown && current) return { id: current };
   return { none: true };
 }

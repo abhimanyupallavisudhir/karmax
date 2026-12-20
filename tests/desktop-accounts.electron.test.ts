@@ -36,7 +36,7 @@ const accountsNow = () => desktop<{ active: string | null; adding: string | null
 async function pageOf(userId: string): Promise<Page> {
   for (let tries = 0; tries < 100; tries++) {
     for (const page of app.windows()) {
-      const me = await page.evaluate(async () => { try { const r = await fetch('/api/user/me'); return r.ok ? (await r.json()).id : null; } catch { return null; } }).catch(() => null);
+      const me = await page.evaluate(async () => { try { const r = await fetch('/api/user/me'); return r.ok ? ((await r.json()) as { id: string }).id : null; } catch { return null; } }).catch(() => null);
       if (me === userId) return page;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -197,7 +197,7 @@ describe.skipIf(!runnable)('the desktop app with several accounts', () => {
       .toEqual(['online', 'online']);
     for (const id of [ada.id, nisada.id]) {
       const page = await pageOf(id);
-      await expect.poll(async () => (await page.evaluate(async () => (await fetch('/api/user/relay')).json())).relay.online).toBe(true);
+      await expect.poll(async () => (await page.evaluate(async () => (await fetch('/api/user/relay')).json() as Promise<{ relay: { online: boolean } }>)).relay.online).toBe(true);
     }
     // The tray: each account's switch under one item, each For me a switcher.
     const tray = await desktop<{ items: string[] }>('tray');

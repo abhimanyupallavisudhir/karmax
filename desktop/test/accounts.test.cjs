@@ -140,7 +140,7 @@ test('a link opens in the account that can see it, read first', async () => {
   const check = async (id, path) => {
     calls.push(id);
     if (id === 'u_offline') throw new Error('offline');
-    return seen[id]?.includes(path) ? { ...(acts[path] ? { actsFor: acts[path] } : {}) } : null;
+    return seen[id]?.includes(path) ? (acts[path] ? { actsFor: acts[path] } : {}) : null;
   };
   const route = (path, current, as, accounts = ['u_ada', 'u_nisada', 'u_grace']) => { calls.length = 0; return routeLink({ path, as, current, accounts, check }); };
   // This account sees it: here, asking nobody else.
