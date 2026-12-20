@@ -7,7 +7,7 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
 import { makeCoreActivities } from '../src/activities/core.js';
 import { conversationPage, conversationPublisher, type PublishedView } from '../src/domain/view-publication.js';
-import type { TaskView } from '../src/domain/types.js';
+import type { Message, TaskView } from '../src/domain/types.js';
 import { reconcilePullRequestView } from '../src/integrations/github-pr.js';
 
 describe('durable conversation publication', () => {
@@ -487,7 +487,7 @@ describe('durable conversation publication', () => {
         await old(f.view('do', 2, 'second'));
         // The platform stops run-one and stores the conversation the next run starts from.
         await f.store.retireViewRun(f.task.id, 'run-one');
-        const conversation = { messages: [{ id: 'm', role: 'agent' as const, text: 'second', ts: 0 }, { id: 'q', role: 'agent' as const, text: 'Asked?', ts: 1, asks: true }] };
+        const conversation: { messages: Message[] } = { messages: [{ id: 'm', role: 'agent', text: 'second', ts: 0 }, { id: 'q', role: 'agent', text: 'Asked?', ts: 1, asks: true }] };
         const reference = await f.store.publishLifecycleConversation(f.task.id, conversation);
         expect(reference).toMatch(/^lifecycle-.+:0$/);
         expect(await snapshots(f)).toEqual([reference]);
@@ -500,11 +500,11 @@ describe('durable conversation publication', () => {
         f.useRun('run-two');
         const next = conversationPublisher('run-two', (view, ref) => f.core.publishView(f.task.id, view, ref), { patches: () => true });
         next.seed(reference, conversation);
-        const answered = [...conversation.messages, { id: 'a', role: 'user' as const, text: 'Yes', ts: 2 }];
+        const answered: Message[] = [...conversation.messages, { id: 'a', role: 'user', text: 'Yes', ts: 2 }];
         await next({ ...f.view('do', 1), messages: answered });
         expect(await snapshots(f)).toEqual(expect.arrayContaining([reference, 'run-two:0']));
         expect(await f.stored()).toMatchObject({ messages: answered });
-        await next({ ...f.view('do', 2), messages: [...answered, { id: 'b', role: 'agent' as const, text: 'Done', ts: 3 }] });
+        await next({ ...f.view('do', 2), messages: [...answered, { id: 'b', role: 'agent', text: 'Done', ts: 3 }] });
         expect(await snapshots(f)).toEqual(['run-two:0', 'run-two:1']);
       } finally { await f.close(); }
     });
