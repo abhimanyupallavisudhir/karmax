@@ -38,15 +38,14 @@ export interface CredPolicy {
   off?: string[];
 }
 
-/** A policy as stored or sent, made canonical. Policies saved before
- * explanation models were retired may hold `explainerOnly`: keys kept out of
- * agent sessions. That is exactly what `off` means now, so they read as off. */
+/** A policy as stored or sent, made canonical: the three lists of ids, nothing
+ * else. (`explainerOnly`, from before explanation models were retired, was
+ * rewritten as `off` once: src/platform/credential-policy-migration.ts.) */
 export function normalizePolicy(raw: unknown): CredPolicy {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const value = raw as Record<string, unknown>;
   const list = (field: unknown) => Array.isArray(field) ? field.filter((item): item is string => typeof item === 'string') : undefined;
-  const order = list(value.order), on = list(value.on), legacy = list(value.explainerOnly) ?? [];
-  const off = [...new Set([...(list(value.off) ?? []), ...legacy.filter((key) => !on?.includes(key))])];
+  const order = list(value.order), on = list(value.on), off = [...new Set(list(value.off) ?? [])];
   return {
     ...(order ? { order } : {}),
     ...(on ? { on } : {}),

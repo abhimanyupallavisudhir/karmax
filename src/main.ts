@@ -284,6 +284,15 @@ async function main() {
     const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
     if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
   } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Credential policies from before explanation models were retired: `explainerOnly` (read as off since
+  // db1a9a99) is written as `off`, so nothing reads it any more and no agent's credentials change (once).
+  try {
+    const policies = await (await import('./platform/credential-policy-migration.js')).retireExplainerOnlyPolicies(store);
+    if (policies) {
+      for (const row of policies.rows) console.log(`  • Credential policy ${row.key}: ${row.before} → ${row.after}`);
+      console.log(`  • Credential policies: ${policies.rows.length} explainerOnly row(s) written as off${policies.failures.length ? `; ${policies.failures.length} failed (retried at the next boot): ${policies.failures.join('; ')}` : ''}`);
+    }
+  } catch (error) { console.error(`  • Credential policy migration failed (retried at the next boot): ${(error as Error).message}`); }
   // The "Agent got it wrong" rule reads "still …" as a correction only beside a word about the agent's own work
   // (#1633): touches it judged that the new rule does not are given back to the model, or dropped on chats (once).
   try {
