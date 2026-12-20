@@ -1,0 +1,135 @@
+/**
+ * Autonomy tables in the store (wiki features/autonomy § Storage): kv
+ * `autonomy-table:<scope_kind>:<scope_id>` holds the settings JSON, written by
+ * compare-and-set on its `version`; every write appends a row to
+ * `autonomy_changes` (the history and Undo). Reads are one primary-key lookup,
+ * cached in this process and dropped on every write here (a second app, during
+ * a deploy drain, sees another's write within `CACHE_MS`).
+ *
+ * Agents may tighten, never loosen (planned/autonomy § Decisions 6): a write
+ * that is not `isTighter` needs `mayLoosen`, which only an interactive person
+ * session (their console or CLI) has; the routes decide that.
+ */
+import type { Store } from '../../store/db.js';
+import { changeProblem, defaultSettings, loosening, normalizeSettings, type AutonomySettings, type Preset } from '../../domain/autonomy.js';
+import { ValidationError } from '../errors.js';
+
+export type Scope = AutonomySettings['scope'];
+export const tableKey = (scope: Scope) => `autonomy-table:${scope.kind}:${scope.id}`;
+/** How long a cached table may serve without a re-read (bounds another app's write being unseen). */
+export const CACHE_MS = 1_000;
+
+/** A write that would loosen, by someone who may only tighten (403 at the routes). */
+export class LooseningRefused extends Error {
+  constructor(what: string) { super(`Only you can ${what}, from your own session or the CLI; an agent acting for you may only tighten it.`); }
+}
+
+export interface ChangeRecord { version: number; before?: AutonomySettings; after: AutonomySettings; by: string; via: string; at: number }
+export type ChangeListener = (scope: Scope, before: AutonomySettings, after: AutonomySettings) => void | Promise<void>;
+
+export class AutonomyTables {
+  private cache = new Map<string, { at: number; raw: string | undefined; settings: AutonomySettings }>();
+  private listeners: ChangeListener[] = [];
+  /** Default preset for a scope that has none stored (new people: Balanced; phase 4: the organization's choice). */
+  constructor(private store: Pick<Store, 'kvGet' | 'kvCompareAndSet' | 'appendAutonomyChange' | 'autonomyChanges'>,
+    private options: { defaultPreset?: (scope: Scope) => Preset; now?: () => number;
+      /** A scope with no stored table but older settings that say more (a person's browser before Autonomy): judged by them, never looser. */
+      fallback?: (scope: Scope) => Promise<AutonomySettings | undefined> } = {}) {}
+
+  onChange(listener: ChangeListener): () => void {
+    this.listeners.push(listener);
+    return () => { this.listeners = this.listeners.filter((l) => l !== listener); };
+  }
+
+  private now() { return this.options.now?.() ?? Date.now(); }
+
+  /** The scope's settings (a missing row: the default preset, version 0). */
+  async get(scope: Scope): Promise<AutonomySettings> {
+    const key = tableKey(scope);
+    const cached = this.cache.get(key);
+    if (cached && this.now() - cached.at < CACHE_MS) return cached.settings;
+    const raw = await this.store.kvGet(key);
+    if (raw === undefined && this.options.fallback) {
+      const legacy = await this.options.fallback(scope).catch(() => defaultSettings(scope, 'careful'));
+      if (legacy) { const settings = Object.freeze({ ...legacy, version: 0 }); this.cache.set(key, { at: this.now(), raw, settings }); return settings; }
+    }
+    return this.remember(key, raw, scope).settings;
+  }
+
+  /** Whether the scope has a stored table (a person who never had one gets the default). */
+  async stored(scope: Scope): Promise<boolean> { return (await this.store.kvGet(tableKey(scope))) !== undefined; }
+
+  /** Drop what this process cached (another process wrote; tests). */
+  forget(scope?: Scope): void { if (scope) this.cache.delete(tableKey(scope)); else this.cache.clear(); }
+
+  private remember(key: string, raw: string | undefined, scope: Scope) {
+    let settings: AutonomySettings;
+    try { settings = raw ? normalizeSettings(JSON.parse(raw), scope) : defaultSettings(scope, this.options.defaultPreset?.(scope)); }
+    catch { settings = defaultSettings(scope, 'careful'); /* unreadable: the strictest, never looser */ }
+    Object.freeze(settings);
+    const entry = { at: this.now(), raw, settings };
+    this.cache.set(key, entry);
+    return entry;
+  }
+
+  /**
+   * Change a scope's table: `edit` returns the new settings (from a copy).
+   * Refused (`LooseningRefused`) when it loosens and `mayLoosen` is false.
+   * Compare-and-set on the stored JSON; retried on a concurrent write.
+   * `expectVersion`: refuse if the table moved on since the caller read it (Undo).
+   */
+  async change(scope: Scope, edit: (settings: AutonomySettings) => AutonomySettings | void,
+    who: { by: string; via: string; mayLoosen: boolean; expectVersion?: number; force?: boolean; restoring?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
+    const key = tableKey(scope);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const raw = await this.store.kvGet(key);
+      const legacy = raw === undefined && this.options.fallback ? await this.options.fallback(scope).catch(() => defaultSettings(scope, 'careful')) : undefined;
+      const before = legacy ? { ...legacy, version: 0 } : this.remember(key, raw, scope).settings;
+      if (who.expectVersion !== undefined && before.version !== who.expectVersion)
+        throw new ValidationError('Your autonomy settings changed since; nothing was undone');
+      const draft = structuredClone(before) as AutonomySettings;
+      const edited = normalizeSettings(edit(draft) ?? draft, scope);
+      if (!who.force && JSON.stringify({ ...edited, version: 0, updatedAt: 0, updatedBy: '' }) === JSON.stringify({ ...before, version: 0, updatedAt: 0, updatedBy: '' }))
+        return { before, after: before, changed: false };
+      // Bounded before it is judged (plausible keys, at most 300 exceptions, an agent's change at most 20 of them), then judged once.
+      const problem = changeProblem(before, edited, { mayLoosen: who.mayLoosen, restoring: !!who.restoring });
+      if (problem) throw new ValidationError(problem);
+      const looser = who.mayLoosen ? undefined : loosening(before, edited);
+      if (looser) throw new LooseningRefused(looser);
+      const after: AutonomySettings = { ...edited, version: before.version + 1, updatedAt: this.now(), updatedBy: who.by };
+      const json = JSON.stringify(after);
+      if (!(await this.store.kvCompareAndSet(key, raw, json))) continue;
+      this.remember(key, json, scope);
+      // The first table written from older settings records them as its "before" (Undo returns to them).
+      const beforeJson = raw ?? (legacy ? JSON.stringify(before) : undefined);
+      await this.store.appendAutonomyChange({ scopeKind: scope.kind, scopeId: scope.id, version: after.version,
+        ...(beforeJson ? { before: beforeJson } : {}), after: json, by: who.by, via: who.via, at: after.updatedAt });
+      for (const listener of this.listeners) await Promise.resolve(listener(scope, before, after)).catch((error) =>
+        console.warn('[autonomy] a listener failed:', error instanceof Error ? error.message : String(error)));
+      return { before, after, changed: true };
+    }
+    throw new ValidationError('Your autonomy settings kept changing meanwhile; try again');
+  }
+
+  /** The change history, newest first. */
+  async history(scope: Scope, limit = 50): Promise<ChangeRecord[]> {
+    return (await this.store.autonomyChanges(scope.kind, scope.id, { limit })).map((row) => this.record(scope, row));
+  }
+
+  private record(scope: Scope, row: { version: number; before?: string; after: string; by: string; via: string; at: number }): ChangeRecord {
+    const parse = (text: string) => { try { return normalizeSettings(JSON.parse(text), scope); } catch { return defaultSettings(scope, 'careful'); } };
+    return { version: row.version, ...(row.before ? { before: parse(row.before) } : {}), after: parse(row.after), by: row.by, via: row.via, at: row.at };
+  }
+
+  /**
+   * Undo version `version`: back to what it replaced, if nobody changed the
+   * table since. An undo that loosens (undoing a tightening) needs `mayLoosen`.
+   */
+  async undo(scope: Scope, version: number, who: { by: string; mayLoosen: boolean }) {
+    const [row] = await this.store.autonomyChanges(scope.kind, scope.id, { version });
+    if (!row) throw new ValidationError(`No change ${version} to undo`);
+    const change = this.record(scope, row);
+    const back = change.before ?? defaultSettings(scope, this.options.defaultPreset?.(scope));
+    return this.change(scope, () => ({ ...back }), { by: who.by, via: 'undo', mayLoosen: who.mayLoosen, expectVersion: version, force: true, restoring: true });
+  }
+}

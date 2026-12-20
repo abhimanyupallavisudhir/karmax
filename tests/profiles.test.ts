@@ -128,6 +128,36 @@ describe('profile + account management settings backend', () => {
     expect((await h.store.kvGet(`credpolicy:project:${betaProject.id}`))).toBeUndefined();
   });
 
+  it('resolves a task’s credentials under its own project’s switches, asked by taskId alone (#1633)', async () => {
+    const lab = await h.store.createOrganization({ name: 'Task Scope Lab' });
+    const labBase = `${base}/api/organizations/${lab.id}`;
+    const saved = await fetch(`${labBase}/accounts`, { method: 'POST', headers: auth(),
+      body: JSON.stringify({ provider: 'openrouter', account: 'shared', apiKey: 'sk-or-lab' }) }).then(J);
+    const key = `key:handle:${saved.handle}`;
+    const project = await h.store.createProject('Switched off', {}, lab.id);
+    const other = await h.store.createProject('Left alone', {}, lab.id);
+    const task = await h.store.createTask({ projectId: project.id, title: 'Uses the key?', workflow: 'software-dev',
+      workflowVersion: '1.0.0', params: { prompt: 'x' } as any });
+    const policy = (body: object) => fetch(`${labBase}/credentials/policy`, { method: 'POST', headers: auth(), body: JSON.stringify(body) });
+    // The organization's only OpenRouter key is on by default; the project switches it off for its agents.
+    expect((await policy({ scope: 'project', projectId: project.id, policy: { off: [key] } })).status).toBe(200);
+
+    const byTask = await fetch(`${labBase}/credentials?taskId=${task.id}`, { headers: auth() }).then(J);
+    expect(byTask.global.enabled).toContain(key);
+    expect(byTask.project).toEqual({ own: { off: [key] }, enabled: expect.not.arrayContaining([key]) });
+    expect(byTask.task.enabled).not.toContain(key);
+    // The same answer as asking with the project too, which is what the console does.
+    const byBoth = await fetch(`${labBase}/credentials?projectId=${project.id}&taskId=${task.id}`, { headers: auth() }).then(J);
+    expect({ project: byTask.project, task: byTask.task }).toEqual({ project: byBoth.project, task: byBoth.task });
+    // A task's own "on" still wins over its project's "off".
+    expect((await policy({ scope: 'task', taskId: task.id, policy: { on: [key] } })).status).toBe(200);
+    expect((await fetch(`${labBase}/credentials?taskId=${task.id}`, { headers: auth() }).then(J)).task.enabled).toContain(key);
+
+    // Another project's switches never stand in for the task's own, and an unknown task is not the organization.
+    expect((await fetch(`${labBase}/credentials?projectId=${other.id}&taskId=${task.id}`, { headers: auth() })).status).toBe(403);
+    expect((await fetch(`${labBase}/credentials?taskId=task_missing`, { headers: auth() })).status).toBe(404);
+  });
+
   it('rejects a profile without a role', async () => {
     const res = await fetch(`${base}/api/profiles`, { method: 'PUT', headers: auth(), body: JSON.stringify({ provider: 'claude' }) });
     expect(res.status).toBe(400);

@@ -75,7 +75,9 @@ async function render() {
     const name = text('span', site, 'site mono'); name.title = site;
     const access = document.createElement('select');
     access.setAttribute('aria-label', `Agents on ${site}`);
-    for (const [value, label] of [['allowed', 'Allowed'], ['blocked', 'Blocked']]) access.append(new Option(label, value, false, rule.access === value));
+    // `ask`: tavya's settings ask there (for at least one task in this browser).
+    for (const [value, label] of [['allowed', 'Allowed'], ...(rule.access === 'ask' ? [['ask', 'Asks']] : []), ['blocked', 'Blocked']])
+      access.append(new Option(label, value, false, rule.access === value));
     access.onchange = () => save(site, { ...rule, access: access.value });
     const toggle = (key, glyph, tip) => {
       const button = text('button', glyph, 'toggle');

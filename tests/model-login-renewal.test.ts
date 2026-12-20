@@ -14,7 +14,8 @@ import { ModelLogins, modelLoginHandle } from '../src/autonomy/model-logins.js';
 import { RefreshLeases } from '../src/autonomy/refresh-lease.js';
 import { LoginManager } from '../src/autonomy/login.js';
 import { McpElicitations, elicitationAnswers } from '../src/platform/mcp-elicitations.js';
-import { PersonBrowser } from '../src/platform/person-browser.js';
+import { PersonBrowser, siteOkKey } from '../src/platform/person-browser.js';
+import { createAutonomy } from '../src/platform/autonomy/index.js';
 import { ModelLoginRenewals } from '../src/platform/model-login-renewal.js';
 import { ModelLoginAccounts, ACCOUNTS_FILLED_MARKER } from '../src/platform/model-login-accounts.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
@@ -231,15 +232,26 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
     const online = new Set(options.online ?? ['ada', 'bo']);
     const sent: Array<{ userId: string; name: string; args: Record<string, unknown>; approved?: unknown }> = [];
     let respond: (command: any) => any = () => ({ ok: true, data: { page_id: 1, url: 'https://claude.ai/oauth/authorize', title: 'Claude', site: 'claude.ai' } });
+    // One browser per person, speaking the decide protocol and acknowledging each policy at once.
+    const connections = new Map<string, any>();
+    const connection = (userId: string) => connections.get(userId) ?? connections.set(userId, { userId, grantId: `g-${userId}`,
+      device: { id: `d-${userId}`, browser: 'Chrome', version: '1.2.0' }, pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true,
+      policy: { version: 0, json: '', acked: 0, waiters: [] } }).get(userId);
     const hub = {
-      online: (userId: string) => online.has(userId) ? [{ grantId: 'g1' } as any] : [],
+      online: (userId: string) => online.has(userId) ? [connection(userId)] : [],
+      servingPerson: (userId: string) => online.has(userId) ? [connection(userId)] : [],
+      attachedTo: (taskId: string) => [...connections.values()].filter((c) => c.attached.has(taskId)),
+      pick: (userId: string) => online.has(userId) ? connection(userId) : undefined,
       command: async (userId: string, command: any) => { sent.push({ userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
+      commandOn: async (c: any, command: any) => { sent.push({ userId: c.userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
+      pushPolicy: (c: any, policy: any) => { const json = JSON.stringify(policy); if (json !== c.policy.json) { c.policy.version++; c.policy.json = json; } c.policy.acked = c.policy.version; return c.policy.version; },
+      policyHeld: async () => true,
       broadcast: () => {}, send: () => {},
     } as any;
     let browser!: PersonBrowser;
     const elicitations = new McpElicitations({ store, broker, waitMs: 300, pollMs: 20, emit: (event) => store.appendEvent(event),
       decided: (record, action, by) => browser.decided(record, action, by) });
-    browser = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'] });
+    browser = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'], autonomy: createAutonomy(store), ackWaitMs: 30 });
     if (options.otherSites) await browser.setOtherSites('ada', options.otherSites);
     const renewals = new ModelLoginRenewals({ store, login, browser, elicitations: () => elicitations,
       online: (userId) => online.has(userId), consoleHosts: () => ['tavya.io'] });
@@ -299,16 +311,18 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
     // Ada's browser: the sign-in that fills in her email; claude.ai allowed for this renewal only.
     expect(f.sent[0]).toMatchObject({ userId: 'ada', name: 'new_page' });
     expect(String(f.sent[0]!.args.url)).toMatch(/^https:\/\/claude\.ai\/oauth\/authorize/);
-    expect((await f.browser.settings('ada')).sites['claude.ai']).toMatchObject({ access: 'allowed', by: `renewal:${f.task.id}` });
+    // An Allow once for this task, as a site card's; Ada's own settings stay as they were.
+    expect(JSON.parse((await f.store.kvGet(siteOkKey('ada', f.task.id, 'claude.ai')))!)).toMatchObject({ by: `renewal:${f.task.id}` });
+    expect((await f.browser.settings('ada')).sites['claude.ai']).toBeUndefined();
     // The agent clicks Authorize: no second card, and tavya takes the code from the stopped redirect.
     const clicked = await f.run('click', { uid: '7', page_id: 1 });
     expect(clicked).toMatchObject({ status: 'done', note: expect.stringContaining('tavya took the code itself') });
     expect((await f.elicitations.records(f.task.id)).filter((record) => record.status === 'open')).toEqual([]);
     expect(await f.renew()).toMatchObject({ status: 'renewed', account: 'ada@example.com (Team)' });
     expect(await f.stored()).toBe('tok-GOOD');
-    // Recorded again, with Ada as its signer; the renewal's site rule put back.
+    // Recorded again, with Ada as its signer; the renewal's Allow once taken back.
     expect(await f.store.modelLoginAccount(f.handle)).toMatchObject({ accountId: 'acc-1', accountOrganizationId: 'corg-1', signedInBy: 'ada' });
-    expect((await f.browser.settings('ada')).sites['claude.ai']).toBeUndefined();
+    expect(await f.store.kvGet(siteOkKey('ada', f.task.id, 'claude.ai'))).toBeUndefined();
     expect(f.sent.some((command) => command.name === 'close_page')).toBe(true);
     await noCode(f, logged);
   });

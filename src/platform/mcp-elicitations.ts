@@ -110,6 +110,15 @@ export interface McpElicitation {
   decidedBy?: string;
   decidedAt?: number;
   createdAt: number;
+  /** A card decide() asked (wiki features/autonomy § Cards): its row, place and kind, the person's "Always ▾" shortcuts, and that no Authorizer was there to ask. */
+  autonomy?: AutonomyCard;
+}
+
+/** What the one ask card (web/app.js askCard) shows beyond its message. */
+export interface AutonomyCard {
+  row: string; kind?: string; place?: { kind: string; key: string }; what: string; where?: string; amount?: string; why?: string; note?: string;
+  shortcuts: Array<{ kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true }>;
+  noAuthorizer?: boolean;
 }
 
 /** What people (and the agent's own task) read of a card: never an answer's values. */
@@ -120,6 +129,8 @@ export interface McpElicitationView {
   avatarDecision?: AvatarDecision;
   /** Form mode: the message-form source the console draws. */
   form?: string;
+  /** decide()'s card model (row, place, Always ▾ for its own person). */
+  autonomy?: AutonomyCard;
   /** URL mode: where the person is sent, and that page's host. */
   url?: string; host?: string;
   waiting?: boolean; completed?: boolean; dismissed?: boolean; decidedBy?: string; decidedAt?: number;
@@ -172,6 +183,8 @@ export interface AskInput {
    * Authorizer that may (or none), `call` calls it in for the card (false: it
    * could not be, and the people are asked). */
   avatar?: { judge(): Promise<string | undefined>; call(record: McpElicitation): Promise<boolean> };
+  /** decide()'s card model, kept on the card. */
+  autonomy?: AutonomyCard;
 }
 /** The server's answer (`by`: who gave it, when someone did), or "not done yet" for the agent (`text`, which names the card and whom it waits on). */
 export type AskOutcome = { answer: ElicitAnswer; by?: string } | { waiting: { id: string; text: string } };
@@ -221,7 +234,7 @@ export class McpElicitations {
       record = { id: `el_${crypto.randomBytes(9).toString('hex')}`, organizationId: input.organizationId, projectId: input.projectId,
         taskId: input.taskId, role: input.role, source: input.source, deciders: input.deciders, ...(input.tool ? { tool: input.tool } : {}),
         request, fingerprint, status: 'open', createdAt: Date.now(), ...(policy ? { policy } : {}), ...(only ? { personOnly: only } : {}),
-        ...(avatar ? { route: { avatar } } : {}) };
+        ...(avatar ? { route: { avatar } } : {}), ...(input.autonomy ? { autonomy: input.autonomy } : {}) };
       await this.deps.store.kvSet(recordKey(record.taskId, record.id), JSON.stringify(record));
       if (policy === 'auto' && automaticAnswer(request)) {
         // Approved automatically: nobody is asked, and the card shows it was.
@@ -371,6 +384,9 @@ export class McpElicitations {
       ...(record.waiting ? { waiting: true } : {}), ...(record.completed ? { completed: true } : {}), ...(record.dismissed ? { dismissed: true } : {}),
       ...(record.decidedBy ? { decidedBy: record.decidedBy } : {}), ...(record.decidedAt ? { decidedAt: record.decidedAt } : {}),
       ...(decidedAs ? { decidedAs } : {}), ...(policy ? { policy: policy.policy } : {}),
+      // Always ▾ is the person's own: hidden on a card routed to their Authorizer, and from anyone else (an agent, an admin).
+      ...(record.autonomy ? { autonomy: { ...record.autonomy, shortcuts: open && record.policy !== 'avatar' && typeof reader === 'string'
+        && 'userId' in record.deciders && reader === record.deciders.userId ? record.autonomy.shortcuts : [] } } : {}),
       ...(record.personOnly ? { personOnly: record.personOnly.reason } : {}), ...(record.route ? { avatar: record.route.avatar } : {}),
       ...(may !== undefined ? { mayDecide: may } : {}), ...(waitingOn ? { waitingOn } : {}),
       ...(open && may && typeof reader === 'string' && policy && !policy.set && automaticAnswer(record.request) ? { mayAlwaysAllow: true } : {}),
@@ -623,12 +639,14 @@ export async function openElicitations(store: Pick<Store, 'kvEntries'>, taskId: 
 
 export { elicitationFields };
 
-/** A browser card's Allow, by what it asks: a site from now on, another person's task for as long as it runs, one action,
- * or signing a model login back in (renew_model_login, task #1624) (the task page's own words, web/app.js BROWSER_ASK_ALLOW; wiki features/browser-extension § Cards). */
-export const BROWSER_CARD_ALLOW: Readonly<Record<'site' | 'share' | 'action' | 'signin', { label: string; tip: string }>> = {
-  site: { label: 'Allow site', tip: 'Agents may use this site in your browser from now on. Change it in the extension or Profile → Personal.' },
-  share: { label: 'Allow for this task', tip: 'This task may use your browser until it ends.' },
+/** A browser card's Allow, by what it asks: a site, another person's task for as long as it runs, one action,
+ * resuming agents' work in the browser, or signing a model login back in (renew_model_login, task #1624)
+ * (the task page's own words, web/app.js BROWSER_ASK_ALLOW; wiki features/browser-extension § Cards). */
+export const BROWSER_CARD_ALLOW: Readonly<Record<'site' | 'share' | 'action' | 'resume' | 'signin', { label: string; tip: string }>> = {
+  site: { label: 'Allow once', tip: 'This task may use this site until it ends. Always ▾ allows it for every task.' },
+  share: { label: 'Allow once', tip: 'This task may use your browser until it ends.' },
   action: { label: 'Allow once', tip: 'Only this action, this once.' },
+  resume: { label: 'Resume', tip: 'This task’s agents work in your browser again.' },
   signin: { label: 'Allow', tip: 'Opens Claude’s sign-in in your browser. tavya keeps it only if it is this same account; nothing else changes.' },
 };
 
@@ -645,7 +663,7 @@ export function elicitationAnswers(record: Pick<McpElicitation, 'id' | 'taskId' 
   const path = `/api/tasks/${encodeURIComponent(record.taskId)}/elicitations/${encodeURIComponent(record.id)}`;
   const route = (action: 'accept' | 'decline') => ({ method: 'POST' as const, path, body: { action } });
   if (record.source.kind === 'browser') {
-    const kind = record.source.connectionId.match(/^browser-(site|share|action|signin):/)?.[1] as keyof typeof BROWSER_CARD_ALLOW | undefined;
+    const kind = record.source.connectionId.match(/^browser-(site|share|action|resume|signin):/)?.[1] as keyof typeof BROWSER_CARD_ALLOW | undefined;
     const allow = BROWSER_CARD_ALLOW[kind ?? 'action'];
     return [{ label: allow.label, primary: true, tip: allow.tip, route: route('accept') }, { label: 'Deny', route: route('decline') }];
   }

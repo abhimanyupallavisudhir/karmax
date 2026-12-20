@@ -145,7 +145,8 @@ export class ModelLoginRenewals {
       const verdict = access(settings, `https://${site}/`, this.deps.consoleHosts());
       if (verdict.access === 'blocked')
         return refused('blocked', `${s.ownerName} blocked ${site} for agents in their browser: they can sign ${s.account} in themselves in Settings → Agents.`);
-      if (verdict.access === 'ask') allowed.push(site);
+      // Allowed already or not: a sign-in site may ask on its own row, and the card stands for that too.
+      allowed.push(site);
     }
     const started = await this.deps.login.connect(s.provider, s.account,
       { force: true, expect: s.expect, by: `user:${s.owner}`, ...(s.email ? { email: s.email } : {}) }, s.organizationId);
@@ -153,10 +154,11 @@ export class ModelLoginRenewals {
       this.deps.login.cancel(s.provider, s.account, s.organizationId);
       return refused('failed', `Claude’s sign-in did not start${started.detail ? ` (${started.detail})` : ''}. Try again later.`);
     }
+    // Allow once for this task, as a site card's: the person's own settings are not changed.
+    const granted = await browser.grantRenewalSites(s.owner, s.task.id, allowed);
     const state: RenewalState = { handle: s.handle, organizationId: s.organizationId, provider: s.provider, account: s.account, owner: s.owner,
-      startedAt: Date.now(), allowed };
+      startedAt: Date.now(), allowed: granted };
     await store.kvSet(renewalKey(s.task.id), JSON.stringify(state));
-    for (const site of allowed) await browser.setSite(s.owner, site, { access: 'allowed' }, `renewal:${s.task.id}`);
     const opened = await browser.openRenewalPage({ taskId: s.task.id, role: s.input.role, token: s.input.token, url: started.loginUrl,
       owner: s.owner, ...(s.input.signal ? { signal: s.input.signal } : {}) });
     if (opened.status !== 'done') {
@@ -227,7 +229,7 @@ export class ModelLoginRenewals {
   private async end(taskId: string, state: RenewalState): Promise<void> {
     const provider = state.provider as Provider;
     if (this.deps.login.isPending(provider, state.account, state.organizationId)) this.deps.login.cancel(provider, state.account, state.organizationId);
-    for (const site of state.allowed) await this.deps.browser.unsetSite(state.owner, site, `renewal:${taskId}`).catch(() => undefined);
+    if (state.allowed.length) await this.deps.browser.revokeRenewalSites(state.owner, taskId, state.allowed).catch(() => undefined);
     await this.deps.store.kvDelete(renewalKey(taskId));
   }
 

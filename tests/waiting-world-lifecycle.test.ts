@@ -9,7 +9,7 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { WorldBusy } from '../src/world/shared-coordination.js';
 import { WorldAccessService } from '../src/world/access.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
-import { makeCoreActivities } from '../src/activities/core.js';
+import { makeCoreActivities, PARK_IN_USE_WAIT } from '../src/activities/core.js';
 import { lifecyclePublication } from '../src/domain/view-publication.js';
 import { saveFailure } from '../src/world/save-failure.js';
 import type { TaskView } from '../src/domain/types.js';
@@ -194,6 +194,77 @@ describe('separate waiting-world maintenance', () => {
     expect((await f.store.worldState(f.task.id))).toBe('parked');
   });
 
+  // tavya#1599 (2026-12-19, after PR1 of #1371 made hasActiveAccess see other
+  // accessors of the same container): an access overlapping the park's check
+  // cancelled the park for good, with no event and no retry, and nothing else
+  // parks a waiting task's ready world (2 of 128 E2B waits; tavya#1621's
+  // sandbox stayed up through a 7-day timer).
+  it('parks once an access that overlapped the wait has ended, instead of giving up silently', async () => {
+    const f = (await fixture('e2b'));
+    const fence = await f.publish();
+    const release = await f.worlds.holdAccess(f.handle.id);
+    const parking = f.core.parkWaitingWorld(f.task.id, lifecyclePublication(f.view), fence!);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(f.park).not.toHaveBeenCalled(); // never under the access
+    release();
+    await parking;
+    expect(f.park).toHaveBeenCalledOnce();
+    expect((await f.store.worldState(f.task.id))).toBe('parked');
+    const parked = (await f.store.eventsSince(f.task.id, 0)).filter(event => event.type === 'world.parked');
+    expect(parked.map(event => event.payload)).toEqual([expect.objectContaining({ waitedForAccessMs: expect.any(Number), heldBy: ['unnamed'] })]);
+  });
+
+  it('does not hold the world\'s operation lock while it waits, so the accessor it waits for can finish', async () => {
+    const f = (await fixture('e2b'));
+    const fence = await f.publish();
+    // An accessor pins the world first, then needs its operation lock (as openWorld and WorldAccessService do).
+    const release = await f.worlds.holdAccess(f.handle.id);
+    const parking = f.core.parkWaitingWorld(f.task.id, lifecyclePublication(f.view), fence!);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await Promise.race([f.worlds.withOperation(f.handle.id, async () => undefined),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('the park held the operation lock while waiting')), 2_000))]);
+    release();
+    await parking;
+    expect(f.park).toHaveBeenCalledOnce();
+  });
+
+  it('says so when the world stays in use for the whole wait, and leaves it running', async () => {
+    const f = (await fixture('e2b'));
+    const fence = await f.publish();
+    const wait = { ...PARK_IN_USE_WAIT };
+    Object.assign(PARK_IN_USE_WAIT, { ms: 500, roundMs: 50 });
+    const release = await f.worlds.holdAccess(f.handle.id, 'GET /api/tasks/:id/agent-diagnostics');
+    try { await f.core.parkWaitingWorld(f.task.id, lifecyclePublication(f.view), fence!); }
+    finally { release(); Object.assign(PARK_IN_USE_WAIT, wait); }
+    expect(f.park).not.toHaveBeenCalled();
+    const deferred = (await f.store.eventsSince(f.task.id, 0)).filter(event => event.type === 'world.park-deferred');
+    // What held it is named, so the next miss can be traced.
+    expect(deferred.map(event => event.payload)).toEqual([expect.objectContaining({ reason: 'in-use',
+      heldBy: ['GET /api/tasks/:id/agent-diagnostics'], waitedMs: expect.any(Number) })]);
+  });
+
+  // The task's workflow awaits this park before its timers run on
+  // (publishTaskView): a park that waited 20 minutes for an access held up a
+  // timed pause, a sub-task's news and every other publication of the task
+  // (aa63a4bb2, CEO review). A world still held is the sweep's.
+  it('never waits for an access past the end of the wait it parks for, so a timed pause resumes on time', async () => {
+    const f = (await fixture('e2b'));
+    const pause = { ...f.view, waitingFor: { kind: 'timer' as const, detail: 'Waiting 1 min', until: Date.now() + 700 } };
+    const fence = await f.publish(pause);
+    const release = await f.worlds.holdAccess(f.handle.id, 'GET /api/tasks/:id/terminal');
+    const started = Date.now();
+    try { await f.core.parkWaitingWorld(f.task.id, lifecyclePublication(pause), fence!); }
+    finally { release(); }
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(f.park).not.toHaveBeenCalled();
+    const deferred = (await f.store.eventsSince(f.task.id, 0)).filter(event => event.type === 'world.park-deferred');
+    expect(deferred.map(event => event.payload)).toEqual([expect.objectContaining({ reason: 'in-use', heldBy: ['GET /api/tasks/:id/terminal'] })]);
+  });
+
+  it('waits for an access at most a minute, whatever the wait', () => {
+    expect(PARK_IN_USE_WAIT.ms).toBeLessThanOrEqual(60_000);
+  });
+
   it('keeps the world running while its agent waits on a job, even while asking for input, but parks a timed pause', async () => {
     const f = (await fixture());
     const onJob = { ...f.view, waitingFor: { kind: 'job' as const, detail: 'Waiting for job-0000000a', until: Date.now() + 60_000 } };
@@ -248,10 +319,11 @@ describe('separate waiting-world maintenance', () => {
     expect(await f.store.worldState(f.handle.id)).toBe('parked');
   });
 
-  it.each(['publication', 'status', 'generation', 'run', 'access'])('rejects an obsolete or busy world: %s', async change => {
+  // A world held by an access is waited for, not rejected (tavya#1599): see
+  // 'says so when the world stays in use for the whole wait' above.
+  it.each(['publication', 'status', 'generation', 'run'])('rejects an obsolete world: %s', async change => {
     const f = (await fixture());
     const fence = await f.publish();
-    let release: (() => void) | undefined;
     if (change === 'publication') await f.publish();
     if (change === 'status') (await f.store.saveView(f.task.id, { ...f.view, status: 'active' }));
     if (change === 'generation') (await f.store.registerWorld({ ...f.handle, generation: 2 }, f.project.id));
@@ -260,9 +332,7 @@ describe('separate waiting-world maintenance', () => {
       vi.spyOn(Context, 'current').mockReturnValue({ heartbeat() {}, cancellationSignal: new AbortController().signal,
         info: { workflowExecution: { runId: 'old-run' } } } as any);
     }
-    if (change === 'access') release = await f.worlds.holdAccess(f.handle.id);
-    try { await f.core.parkWaitingWorld(f.task.id, lifecyclePublication(f.view), fence!); }
-    finally { release?.(); }
+    await f.core.parkWaitingWorld(f.task.id, lifecyclePublication(f.view), fence!);
     expect(f.checkpoint).not.toHaveBeenCalled();
     expect(f.park).not.toHaveBeenCalled();
   });
