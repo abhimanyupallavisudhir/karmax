@@ -2,6 +2,18 @@ import { AgentActivity, AgentProfile, AgentRole, AgentWait, Message, Provider, R
 import type { Transition } from '../resolve/transitions.js';
 import { World } from '../world/types.js';
 
+/** What one of a turn's endings replaced (wiki incidents/lessons, tavya-error
+ *  bc2171db88797086). A turn ends one way: `open_pr` (finished, to Review) or
+ *  `pause` (resume me later). Each replaces the other chosen earlier in the
+ *  same turn, so the workflow never acts on an ending the agent moved past
+ *  (a 24 h pause taken before a message, held an open_pr called after it). */
+export interface TurnEnding {
+  /** open_pr: the pause it replaced. */
+  replacedWait?: AgentWait;
+  /** pause: an open_pr it withdrew. */
+  replacedOpenPr?: boolean;
+}
+
 /**
  * The provider-adapter interface (SPEC §7.1). A profile is translated by an
  * adapter into a concrete invocation. The agent runs ONE turn per activity
@@ -19,8 +31,10 @@ export interface PlatformToolContext {
   agent?: string;
   /** The main agent's finish: declare that the completed, committed proposal
    *  is ready to publish and enter Review. This is deliberately distinct from
-   *  merely ending a model turn or asking a human for input. */
-  openPr(description?: string): void | Promise<void>;
+   *  merely ending a model turn or asking a human for input. A turn ends one
+   *  way, the last its agent chose: this replaces a pause asked earlier in the
+   *  turn, and says which (`replacedWait`), so the tool can tell the agent. */
+  openPr(description?: string): void | TurnEnding | Promise<void | TurnEnding>;
   /** Optional structured completion summary; provider terminal success is authoritative. */
   signalCompletion(summary?: string): void | Promise<void>;
   /** Optionally attach terse, click-to-verify actions/outputs for the Review stage. */
@@ -42,8 +56,10 @@ export interface PlatformToolContext {
    *  working — sub-tasks run in the background either way. */
   waitForSubtasks(): void | Promise<void>;
   /** End the turn and resume later: when the listed durable jobs exit, when a
-   *  message arrives, or after `minutes` (the fallback), whichever is first. */
-  requestWait(wait: AgentWait): void | Promise<void>;
+   *  message arrives, or after `minutes` (the fallback), whichever is first.
+   *  The last ending chosen stands: this replaces an `open_pr` called earlier
+   *  in the turn (`replacedOpenPr`), or an earlier pause. */
+  requestWait(wait: AgentWait): void | TurnEnding | Promise<void | TurnEnding>;
   /** A durable job was started this turn (see src/world/jobs.ts). */
   jobStarted(id: string): void | Promise<void>;
   /** Persist a reusable skill (content, freely editable; SPEC §4.4). */

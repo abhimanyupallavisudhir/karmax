@@ -854,7 +854,9 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .has-row-link .queue-actions,
 .has-row-link .drag-handle,
 .has-row-link [data-move],
+.has-row-link .ask-always,
 .has-row-link a:not(.row-link) { position: relative; z-index: 2; }
+.has-row-link .ask-always[open] { z-index: 40; } /* its menu above the rows below */
 .icon-btn svg { display: block; } /* archive/unarchive glyphs sit flush in the icon button */
 
 /* Undo action inside a toast — so an accidental archive is one click to reverse. */
@@ -1411,6 +1413,7 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 /* A one-click request's buttons, on their own line under its title. */
 .todo-item:has(> .todo-ask-actions) { flex-wrap: wrap; }
 .todo-ask-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; padding: 2px 0 2px 21px; }
+.todo-ask-actions .ask-note { flex-basis: 100%; }
 .todo-item.done .todo-text { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .todo-item.muted .todo-text, .todo-ov-item.muted .todo-ov-title { color: var(--ink-3); }
 .todo-h-tools { display: inline-flex; gap: 2px; }
@@ -2047,6 +2050,8 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .review-info-caption { white-space: pre-wrap; }
 .review-info .review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 5px; }
 .review-info .review-resolved { font-size: 12px; color: var(--ink-3); padding: 0 4px; }
+.review-info .review-waiting { font-size: 12px; color: var(--ink-3); padding: 0 4px; }
+.linked-decider { font-size: 12px; white-space: nowrap; }
 .review-info #review-action-out { max-height: 180px; overflow: auto; margin: 5px 0 0; }
 /* Review files: a gallery of thumbnails (images, videos) and file tiles. */
 .review-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; width: 100%; margin: 4px 0 6px; }
@@ -2893,6 +2898,8 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .git-identity-dialog { width: min(480px, calc(100vw - 28px)); }
 .git-identity-dialog textarea { width: 100%; resize: vertical; }
 @media (max-width: 560px) {
+  /* A phone's Profile uses the screen's width: its cards are ruled sections, not boxes inside the page's margin. */
+  .profile-page > .card { padding: 14px 0; border-width: 1px 0 0; border-radius: 0; background: none; }
   .profile-row-action { align-items: flex-start; }
   .profile-row-control { flex-wrap: wrap; }
   .profile-row-value { max-width: 100%; }
@@ -3736,6 +3743,8 @@ html[data-theme="dark"] .github-signin-btn:active,
 .cred-row.acct.off :is(.cred-label, .acct-state, .acct-meter) { opacity: .45; }
 .cred-row.acct .cred-drag { font-size: var(--fs-13); padding: 4px 0; }
 .cred-row.acct .cred-label { overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; gap: 6px; }
+/* The provider account a login is signed in to: beside its name on wide screens, in its details on a phone. */
+.cred-as { color: var(--ink-3); font-family: var(--font-sans, inherit); font-size: .92em; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .acct-state { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; color: var(--ink-2); font-size: var(--fs-12h); }
 .acct-state.warn { color: var(--working); }
 .acct-state.bad { color: var(--danger); }
@@ -3772,6 +3781,7 @@ html[data-theme="dark"] .github-signin-btn:active,
   .cred-list.acct-list { grid-template-columns: auto auto minmax(0, 1fr) auto; }
   .cred-row.acct { row-gap: 2px; padding: 8px 2px; }
   .cred-row.acct .cred-label { grid-column: 3; }
+  .cred-row.acct .cred-as { display: none; }
   .cred-row.acct .acct-state { grid-column: 3; grid-row: 2; }
   .cred-row.acct .acct-meter { grid-column: 3; grid-row: 3; }
   .cred-row.acct .acct-meter:empty, .cred-row.acct > span:empty { display: none; }
@@ -6666,6 +6676,8 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .att-necessary .info-dot.att-label { color: var(--ink-2); font-size: var(--fs-11); }
 .att-necessary .info-dot.att-label b { font-weight: 600; color: var(--ink); margin-left: 3px; }
 .att-foot { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: var(--fs-11); color: var(--ink-3); }
+.att-foot .att-stalled { color: var(--warn, #c60); font-weight: 600; cursor: help; }
+.att-foot .att-nokey { cursor: help; }
 .att-none { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; padding: 6px 0 4px; font-size: var(--fs-12); color: var(--ink-3); }
 .att-none b { font-size: var(--fs-14); font-weight: 600; color: var(--merged); }
 .att .ins-tip { top: auto; bottom: calc(100% + 6px); z-index: 3; max-width: 280px; }
@@ -7059,3 +7071,31 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .app-sign-in-ended { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--ink-2); }
 @media (max-width: 760px) { .account-menu { right: -42px; } }
 .app-sign-in-more { display: flex; gap: 6px; justify-content: center; }
+
+/* ── Ask card: Allow once · Deny · Always ▾ (wiki features/autonomy § Cards) ── */
+.ask-always { position: relative; display: inline-block; }
+.ask-always > summary { list-style: none; cursor: pointer; }
+.ask-always > summary::-webkit-details-marker { display: none; }
+.ask-always-menu { position: fixed; z-index: 99; /* placed under its button by placeAskMenu: lists clip what overflows them */ min-width: 220px; max-width: 320px; padding: 4px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: 0 6px 20px rgb(0 0 0 / .14); display: grid; gap: 2px; }
+.ask-always-item { display: grid; gap: 2px; text-align: left; padding: 6px 8px; border: 0; border-radius: 6px; background: none; color: var(--ink); cursor: pointer; font-size: var(--fs-12h); }
+.ask-always-item:hover, .ask-always-item:focus-visible { background: var(--surface-2); }
+.ask-always-preview { color: var(--ink-3); font-size: var(--fs-12); }
+a.ask-always-item { text-decoration: none; }
+.ask-always-item.armed { background: var(--surface-2); font-weight: 600; }
+.ask-always-item.armed .ask-always-preview { font-weight: 400; }
+.ask-why { color: var(--ink-3); font-size: var(--fs-12h); font-style: italic; margin-top: 2px; }
+.ask-note { color: var(--ink-3); font-size: var(--fs-12h); margin-top: 2px; }
+.row-ask-q .ask-why, .row-ask-q .ask-note { display: block; }
+
+/* ── Profile → Autonomy ── */
+.autonomy-pane .setting-value { flex-wrap: wrap; }
+.autonomy-table { display: grid; grid-template-columns: max-content max-content; gap: 4px 16px; align-items: center; padding: 6px 0 2px; }
+.autonomy-table select, .autonomy-exceptions select { padding: 3px 8px; }
+.autonomy-exceptions .setting-row { min-height: 0; }
+.autonomy-add-site { width: 100%; min-width: 0; box-sizing: border-box; } /* inside its 152-px label column, never over the selects beside it */
+.autonomy-customized { color: var(--ink-3); font-size: var(--fs-12h); margin-left: 6px; }
+.autonomy-pane details > summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-12h); padding: 4px 0; }
+.autonomy-pane .autonomy-more { display: flex; gap: 0 24px; flex-wrap: wrap; }
+.autonomy-pane .autonomy-more > details[open] { flex-basis: 100%; }
+[data-row="autonomy"] select { max-width: 240px; } /* Autonomy [Same as mine ▾]: one short choice */

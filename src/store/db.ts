@@ -1,3 +1,4 @@
+import { creatorChain, type CreatorLink } from '../domain/creator-chain.js';
 import { notPullRequestSql, pullRequestOf, type PullRequestOf } from '../domain/pull-requests.js';
 
 /** A task as a list row or a notification names it. */
@@ -1718,6 +1719,15 @@ export class Store {
       CREATE TABLE IF NOT EXISTS task_tags (
         taskId TEXT NOT NULL, tagId TEXT NOT NULL, PRIMARY KEY (taskId, tagId)
       );
+      -- Autonomy (wiki features/autonomy): every change of a person's (later an organization's or
+      -- project's) table, \`before\` and \`after\` as JSON, for the change history and Undo (revert to
+      -- \`version - 1\` if nobody changed it since). \`by\`: who (user:<id>, or the task an agent acted in);
+      -- \`via\`: profile | card | api | migration | extension | undo. The table itself lives in kv (autonomy-table:…).
+      CREATE TABLE IF NOT EXISTS autonomy_changes (
+        scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, version INTEGER NOT NULL,
+        before TEXT, after TEXT NOT NULL, by TEXT NOT NULL, via TEXT NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (scope_kind, scope_id, version)
+      );
       CREATE TABLE IF NOT EXISTS saved_views (
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL,
         query TEXT NOT NULL, icon TEXT, ord INTEGER NOT NULL, createdAt INTEGER NOT NULL
@@ -1774,6 +1784,15 @@ export class Store {
       CREATE TABLE IF NOT EXISTS credential_refresh_leases (
         credential TEXT PRIMARY KEY, holder TEXT NOT NULL, expiresAt INTEGER NOT NULL
       );
+      -- Which provider account each subscription login is signed in to, and the
+      -- person who signed it in (task #1624): never a secret, only what a person
+      -- may be shown. handle = the login's vault handle (model-login:<org>:<provider>:<account>).
+      CREATE TABLE IF NOT EXISTS model_login_accounts (
+        handle TEXT PRIMARY KEY, organizationId TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL,
+        accountId TEXT, accountEmail TEXT, accountOrganizationId TEXT, accountOrganizationName TEXT,
+        signedInBy TEXT, signedInAt INTEGER, updatedAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_model_login_accounts_org ON model_login_accounts(organizationId);
       CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(projectId);
       CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parentTaskId);
       CREATE INDEX IF NOT EXISTS idx_org_members_user ON organization_memberships(userId, organizationId);
@@ -1893,6 +1912,10 @@ export class Store {
     await this.migrateJsonChecks();
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
+    // How often the model failed to judge a touch (wiki features/attention § Avoidable or necessary).
+    const touchCols = await this.db.prepare('PRAGMA table_info(attention_touches)').all() as { name: string }[];
+    if (!touchCols.some((column) => column.name === 'judgeTries'))
+      await this.db.exec('ALTER TABLE attention_touches ADD COLUMN judgeTries INTEGER NOT NULL DEFAULT 0');
     // Files shared with people and by link (wiki planned/files-drive D11; down: revertFileShares).
     await migrateFileShares(this.db, this);
     // What took a deletion out of Trash, and Empty trash (wiki planned/files-drive D4; down: FILE_TRASH_DOWN).
@@ -6882,6 +6905,54 @@ export class Store {
     });
   }
 
+  // ── Model logins' accounts (task #1624) ─────────────────────────────────
+  /** What is known of one login: its provider account and who signed it in. */
+  async modelLoginAccount(handle: string): Promise<ModelLoginAccount | undefined> {
+    const row = await this.db.prepare('SELECT * FROM model_login_accounts WHERE handle=?').get(handle);
+    return row ? modelLoginAccountFromRow(row as Record<string, unknown>) : undefined;
+  }
+
+  /** Every login of an organization that has a record (one indexed read for the credential lists). */
+  async modelLoginAccounts(organizationId: string): Promise<ModelLoginAccount[]> {
+    return ((await this.db.prepare('SELECT * FROM model_login_accounts WHERE organizationId=?').all(organizationId)) as Array<Record<string, unknown>>).map(modelLoginAccountFromRow);
+  }
+
+  /**
+   * Record what a sign-in told: `replace` (a person or a renewal just signed
+   * in) overwrites the account and the signer; otherwise (the one-time fill-in
+   * of logins signed in before this record existed) only what is still unknown
+   * is filled, so running it again changes nothing. Answers whether anything changed.
+   */
+  async recordModelLoginAccount(input: { handle: string; organizationId: string; provider: string; account: string;
+    identity?: { accountId: string; email?: string; organizationId: string; organizationName?: string };
+    signedInBy?: string; signedInAt?: number; replace?: boolean }, now = Date.now()): Promise<boolean> {
+    const id = input.identity;
+    const values = [input.handle, input.organizationId, input.provider, input.account, id?.accountId ?? null, id?.email ?? null,
+      id?.organizationId ?? null, id?.organizationName ?? null, input.signedInBy ?? null, input.signedInAt ?? null, now];
+    const fill = (column: string) => `${column}=COALESCE(model_login_accounts.${column}, excluded.${column})`;
+    // A new sign-in names a new account (or none, when it could not be asked), so the old one never lingers.
+    const replace = (column: string) => `${column}=excluded.${column}`;
+    const identityColumns = ['accountId', 'accountEmail', 'accountOrganizationId', 'accountOrganizationName'];
+    const set = input.replace
+      ? [...identityColumns.map(replace), input.signedInBy ? replace('signedInBy') : fill('signedInBy'),
+        input.signedInAt ? replace('signedInAt') : fill('signedInAt'), 'updatedAt=excluded.updatedAt']
+      : [...(id ? identityColumns.map(fill) : []), fill('signedInBy'), fill('signedInAt'), 'updatedAt=excluded.updatedAt'];
+    const before = await this.modelLoginAccount(input.handle);
+    await this.db.prepare(`INSERT INTO model_login_accounts (handle, organizationId, provider, account, accountId, accountEmail,
+      accountOrganizationId, accountOrganizationName, signedInBy, signedInAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(handle) DO UPDATE SET ${set.join(', ')}`).run(...values);
+    const after = await this.modelLoginAccount(input.handle);
+    const { updatedAt: _a, ...was } = before ?? {} as Partial<ModelLoginAccount>;
+    const { updatedAt: _b, ...is } = after ?? {} as Partial<ModelLoginAccount>;
+    return JSON.stringify(was) !== JSON.stringify(is);
+  }
+
+  /** A login renamed keeps its record; one deleted loses it. */
+  async moveModelLoginAccount(from: string, to?: { handle: string; account: string }): Promise<void> {
+    if (!to) { await this.db.prepare('DELETE FROM model_login_accounts WHERE handle=?').run(from); return; }
+    await this.db.prepare('UPDATE model_login_accounts SET handle=?, account=? WHERE handle=?').run(to.handle, to.account, from);
+  }
+
   /** Reconcile an organization's credential notices: each owner gets one critical,
    * actionable item per notice (a repeat sweep never re-notifies), and notices that
    * no longer apply — the login was renewed or removed — are withdrawn. */
@@ -7869,8 +7940,9 @@ export class Store {
     const record = parse(closures);
     let creator: { kind?: string; taskId?: string } = {};
     try { creator = head.createdBy ? JSON.parse(head.createdBy) : {}; } catch { /* none */ }
-    const answeringTasks = [head.parentTaskId ?? undefined, creator.kind === 'task-agent' ? creator.taskId : undefined]
-      .filter((id): id is string => !!id && id !== taskId);
+    // Its parent and the tasks above it by who created it (any of them may be asked: ASK_CREATOR_CHAIN).
+    const answeringTasks = [head.parentTaskId ?? undefined, ...(await creatorChain({ id: taskId, createdBy: creator as CreatorLink['createdBy'] },
+      (id) => this.taskMetadataAsync(id))).map((above) => above.id)].filter((id): id is string => !!id && id !== taskId);
     const openFrom = readAsksOpenFrom(record);
     const asks = withDismissals(conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
       { closed: readAskClosures(record), answeringTasks, ...(openFrom !== undefined ? { openFrom } : {}) }),
@@ -15039,6 +15111,22 @@ export class Store {
     });
   }
 
+  /** Record one change of an autonomy table (its new version), in the same order as the kv write that made it. */
+  async appendAutonomyChange(change: { scopeKind: string; scopeId: string; version: number; before?: string; after: string; by: string; via: string; at: number }): Promise<void> {
+    await this.db.prepare('INSERT INTO autonomy_changes (scope_kind, scope_id, version, before, after, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(change.scopeKind, change.scopeId, change.version, change.before ?? null, change.after, change.by, change.via, change.at);
+  }
+
+  /** An autonomy table's changes, newest first (or the one at `version`). */
+  async autonomyChanges(scopeKind: string, scopeId: string, options: { limit?: number; version?: number } = {}): Promise<Array<{ version: number; before?: string; after: string; by: string; via: string; at: number }>> {
+    const rows = (options.version !== undefined
+      ? await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? AND version=?').all(scopeKind, scopeId, options.version)
+      : await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? ORDER BY version DESC LIMIT ?')
+        .all(scopeKind, scopeId, Math.max(1, Math.min(options.limit ?? 50, 500)))) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({ version: Number(row.version), ...(row.before ? { before: String(row.before) } : {}), after: String(row.after),
+      by: String(row.by), via: String(row.via), at: Number(row.at) }));
+  }
+
   async kvHas(k: string): Promise<boolean> { return !!(await this.db.prepare('SELECT 1 FROM kv WHERE k=?').get(k)); }
 
   async kvGet(k: string): Promise<string | undefined> {
@@ -15954,4 +16042,23 @@ function taskFollowFromRow(row: any): EventFollow {
   const filter = JSON.parse(String(row.filter)) as Omit<EventFollow, 'id' | 'taskId' | 'projectId' | 'once' | 'createdAt'>;
   return { id: String(row.id), taskId: String(row.taskId), projectId: String(row.projectId), ...filter,
     ...(Number(row.once) ? { once: true } : {}), createdAt: Number(row.createdAt) };
+}
+
+/** A login's provider account and signer (model_login_accounts). */
+export interface ModelLoginAccount {
+  handle: string; organizationId: string; provider: string; account: string;
+  accountId?: string; accountEmail?: string; accountOrganizationId?: string; accountOrganizationName?: string;
+  signedInBy?: string; signedInAt?: number; updatedAt: number;
+}
+
+function modelLoginAccountFromRow(row: Record<string, unknown>): ModelLoginAccount {
+  const text = (value: unknown) => typeof value === 'string' && value ? value : undefined;
+  const out: ModelLoginAccount = { handle: String(row.handle), organizationId: String(row.organizationId), provider: String(row.provider),
+    account: String(row.account), updatedAt: Number(row.updatedAt) };
+  for (const key of ['accountId', 'accountEmail', 'accountOrganizationId', 'accountOrganizationName', 'signedInBy'] as const) {
+    const value = text(row[key]);
+    if (value) out[key] = value;
+  }
+  if (row.signedInAt !== null && row.signedInAt !== undefined) out.signedInAt = Number(row.signedInAt);
+  return out;
 }

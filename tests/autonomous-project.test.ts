@@ -16,7 +16,7 @@ import { BRAND } from '../src/domain/brand.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
 
 /**
- * An autonomous project (wiki features/autonomy): nobody is asked anything.
+ * An autonomous project (wiki features/autonomous-projects): nobody is asked anything.
  * One Authorizer holding the project's full authority approves requests, the
  * Responder and the Reviewer are plain agents, a `default` wiki page says
  * there is no human, and a permanent co-ordinator draft — holding the same

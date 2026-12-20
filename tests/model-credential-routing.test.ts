@@ -163,7 +163,7 @@ describe('model-agnostic harness credential routing', () => {
       task: { projectId: project.id, agents: { do: { provider: 'opencode', model } } } as any });
     const argon = 'openrouter/google/gemini-4-argon';
     expect(await order(argon)).toEqual([`key:handle:${handle}`]);
-    await store.kvSet(credPolicyKey.project(project.id), JSON.stringify({ explainerOnly: [`key:handle:${handle}`] }));
+    await store.kvSet(credPolicyKey.project(project.id), JSON.stringify({ off: [`key:handle:${handle}`] }));
     expect(await order(argon)).toEqual([`missing:${organization.id}:openrouter:off`]);
     expect(await order('google/gemini-4-argon')).toEqual([`missing:${organization.id}:google`]);
   });

@@ -38,10 +38,16 @@ for (let i = 0; i < 70; i++) {
   touches.push({ at, raisedAt: at - wait, kind, cause, verdict, confidence, acts: 1, ...task, ...(task.num ? {} : { title: undefined }),
     userId: rand() < 0.8 ? 'user:owner' : 'user:dev', detail: kind === 'question' ? 'Which region should the bucket live in?' : undefined });
 }
+// A co-ordinator chat this week: people's attention, but no landed task, so not per task.
+const CHAT = { taskId: 't7', projectId: 'web', num: 2, title: 'CEO' };
+for (const days of [1, 2, 3]) touches.push({ at: to - days * DAY, raisedAt: to - days * DAY - 20 * MIN, kind: 'question', cause: 'decision', verdict: 'necessary',
+  confidence: 0.7, acts: 1, ...CHAT, userId: 'user:owner' });
 touches.sort((a, b) => a.at - b.at);
 const count = (list, key) => list.filter((t) => t.verdict === key).length;
-const total = (list, completed) => ({ touches: list.length, avoidable: count(list, 'avoidable'), necessary: count(list, 'necessary'), unsure: count(list, 'unsure'),
-  waitedMs: list.reduce((s, t) => s + t.at - t.raisedAt, 0), medianWaitMs: 40 * MIN, completed, perTask: completed ? +(list.length / completed).toFixed(2) : null });
+const verdicts = (list) => ({ touches: list.length, avoidable: count(list, 'avoidable'), necessary: count(list, 'necessary'), unsure: count(list, 'unsure') });
+const total = (list, landed) => { const work = list.filter((t) => t.taskId !== CHAT.taskId);
+  return { ...verdicts(list), waitedMs: list.reduce((s, t) => s + t.at - t.raisedAt, 0), medianWaitMs: 40 * MIN, landed, inChats: list.length - work.length,
+    perTask: landed ? +(work.length / landed).toFixed(2) : null, work: verdicts(work) }; };
 const weeks = Array.from({ length: 12 }, (_, i) => {
   const wTo = to - (11 - i) * 7 * DAY, wFrom = wTo - 7 * DAY;
   const list = touches.filter((t) => t.at >= wFrom && t.at < wTo);
@@ -61,7 +67,7 @@ const window = touches;
 const attention = {
   days: 30, from, to, utcOffsetMinutes: 0, filter: {},
   totals: total(window, 24), previous: { ...total(window, 24), touches: 92, perTask: 3.6, avoidable: 60 },
-  weeks, kinds, causes, judgedBy: { rule: 58, model: 9, none: 3 }, touches,
+  weeks, kinds, causes, judgedBy: { rule: 58, model: 9, none: 3 }, judge: { okAt: to - 3600_000, gaveUp: 0 }, touches,
   projects: [{ id: 'web', name: 'Storefront', touches: 40 }, { id: 'api', name: 'Payments API', touches: 30 }],
   people: [{ id: 'user:owner', name: 'Abhimanyu', touches: 56 }, { id: 'user:dev', name: 'Robin', touches: 14 }],
   coverage: { from, notBackfilled: ['Who pressed Retry or Send to Review (counted, the person unknown; an agent may have)', 'Why a retried task had failed (its error was not in its events)'] },

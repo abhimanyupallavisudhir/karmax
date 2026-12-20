@@ -38,15 +38,14 @@ export interface CredPolicy {
   off?: string[];
 }
 
-/** A policy as stored or sent, made canonical. Policies saved before
- * explanation models were retired may hold `explainerOnly`: keys kept out of
- * agent sessions. That is exactly what `off` means now, so they read as off. */
+/** A policy as stored or sent, made canonical: the three lists of ids, nothing
+ * else. (`explainerOnly`, from before explanation models were retired, was
+ * rewritten as `off` once: src/platform/credential-policy-migration.ts.) */
 export function normalizePolicy(raw: unknown): CredPolicy {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const value = raw as Record<string, unknown>;
   const list = (field: unknown) => Array.isArray(field) ? field.filter((item): item is string => typeof item === 'string') : undefined;
-  const order = list(value.order), on = list(value.on), legacy = list(value.explainerOnly) ?? [];
-  const off = [...new Set([...(list(value.off) ?? []), ...legacy.filter((key) => !on?.includes(key))])];
+  const order = list(value.order), on = list(value.on), off = [...new Set(list(value.off) ?? [])];
   return {
     ...(order ? { order } : {}),
     ...(on ? { on } : {}),
@@ -169,6 +168,15 @@ export function resolveCredentials(
     const [rb0, rb1, rb2] = rankOf(b);
     return ra0 - rb0 || ra1 - rb1 || (typeof ra2 === 'string' ? ra2.localeCompare(rb2 as string) : 0);
   });
+}
+
+/** The first enabled API key of these providers under these layers. A
+ * service the organization runs for itself (the attention judge) passes the
+ * organization's layer alone: a project's or a task's `off` keeps a key out of
+ * agent sessions, and says nothing about it (#1627). */
+export function providerKey(all: Credential[], layers: { global?: CredPolicy; project?: CredPolicy; task?: CredPolicy },
+  providers: readonly string[]): Credential | undefined {
+  return resolveCredentials(all, layers).find((credential) => credential.kind === 'key' && providers.includes(credential.provider));
 }
 
 /** The ordered, enabled credentials for one provider (the lease allow-list). */

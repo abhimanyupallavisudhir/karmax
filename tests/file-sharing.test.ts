@@ -342,10 +342,14 @@ describe('by link: latest, snapshot and upload only, with expiry', () => {
     await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
     const latest = await f.link('site/docs', 'latest');
     expect(latest.status).toBe(200);
-    const snapshot = await f.link('site/docs', 'snapshot', { expiresAt: Date.now() + 2_000 });
+    // Made with an expiry far enough ahead that no runner, however slow, reaches it before the checks below;
+    // the expiry itself is tested by moving it close (PATCH) and waiting until it has passed.
+    const madeExpiry = Date.now() + 10 * 60_000;
+    const snapshot = await f.link('site/docs', 'snapshot', { expiresAt: madeExpiry });
     expect(snapshot.status).toBe(200);
     const dialog = await f.dialog('site/docs');
     expect(dialog.body.links.map((entry: any) => entry.kind)).toEqual(['latest', 'snapshot']);
+    expect(dialog.body.links[1].expiresAt).toBe(madeExpiry);
     const [latestId, snapshotId] = dialog.body.links.map((entry: any) => linkId(entry.url));
     expect((await f.change(f.maintainer, [{ op: 'write', path: 'site/docs/later.md', text: 'later\n', expect: null }])).status).toBe(200);
     expect((await f.shared(latestId)).body.entries.map((entry: any) => entry.name)).toEqual(['guide.md', 'later.md']);
@@ -357,7 +361,9 @@ describe('by link: latest, snapshot and upload only, with expiry', () => {
       expect((await f.shared(id, '/raw?path=../src/app.ts')).status).toBe(404);
     }
     // Its expiry: gone, page and API, with nothing running.
-    await new Promise((resolve) => setTimeout(resolve, 2_100));
+    const endsAt = Date.now() + 2_000;
+    expect((await f.call('PATCH', f.projectRoute('/file-shares?path=site/docs&kind=snapshot'), f.maintainer, { expiresAt: endsAt })).body.expiresAt).toBe(endsAt);
+    while (Date.now() <= endsAt) await new Promise((resolve) => setTimeout(resolve, endsAt - Date.now() + 50));
     expect((await f.shared(snapshotId)).status).toBe(404);
     expect((await fetch(`${f.server.url}/share/files/${snapshotId}`)).status).toBe(404);
     expect((await f.shared(latestId)).status).toBe(200);

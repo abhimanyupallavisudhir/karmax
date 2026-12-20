@@ -11,6 +11,7 @@ import {
   autoApproveOrganizationKey, storedAuthorizer, type AutoApproval,
 } from '../domain/task-authorizer.js';
 import type { Store } from '../store/db.js';
+import { creatorChain } from '../domain/creator-chain.js';
 
 type AuthorizerStore = Pick<Store, 'getTask' | 'taskStart' | 'taskPersonUserId' | 'humanAudience' | 'kvGet' | 'kvSet' | 'kvEntries'>;
 /** What deciding whether "Approve all I hold" applies, and keeping what it approved, reads and writes. */
@@ -58,17 +59,25 @@ export interface Nominees {
   tasks: string[];
   /** Authorizers (`avatar:<id>`). */
   avatars: string[];
+  /** Of `tasks`, those only `@creator` named: the tasks up its creator chain
+   * whose agents still work, nearest first. Only the nearest that can grant a
+   * request is asked (KarmaxApi.routeByAuthorizer). */
+  chain?: string[];
 }
 
 /**
- * Whom `field` names for `task`. `@creator` is its creator: a person; or the
- * task whose agent made it while that task still answers (in Do, not ended);
- * once it no longer does, the person that task acted for — never an agent
- * that cannot answer (owner, 2026-12-13). A `task:` nominee that no longer
- * answers names nobody. The task itself is never one.
+ * Whom `field` names for `task`. `@creator` is its creator: a person; or, for
+ * a task an agent made, the tasks up its creator chain whose agents still
+ * answer (in Do, not ended; src/domain/creator-chain.ts), of which the nearest
+ * that can grant a request is asked (`chain`); once none answers, the person
+ * the chain acted for — never an agent that cannot answer (owner, 2026-12-13).
+ * A `task:` nominee that no longer answers names nobody. The task itself is
+ * never one.
  */
 export async function authorizerNominees(store: AuthorizerStore, task: TaskRecord, field: string[]): Promise<Nominees> {
   const out: Nominees = { users: new Map(), tasks: [], avatars: [] };
+  const chain: string[] = [];
+  const named = new Set<string>();
   const addUser = (userId: string | undefined, selector: string) => { if (userId && !out.users.has(userId)) out.users.set(userId, selector); };
   const addTask = (taskId: string) => { if (taskId !== task.id && !out.tasks.includes(taskId)) out.tasks.push(taskId); };
   for (const selector of field) {
@@ -76,12 +85,13 @@ export async function authorizerNominees(store: AuthorizerStore, task: TaskRecor
       const creator = task.createdBy;
       if (creator?.kind === 'user') addUser(creator.userId, selector);
       else if (creator?.kind === 'task-agent' && creator.taskId !== task.id) {
-        const source = await store.getTask(creator.taskId);
-        if (answersNow(source)) addTask(source!.id);
-        else addUser(source ? await store.taskPersonUserId(source.id) : await store.taskPersonUserId(task.id), selector);
+        const working = (await creatorChain(task, (id) => store.getTask(id))).filter(answersNow).map((above) => above.id);
+        for (const id of working) { addTask(id); if (!chain.includes(id)) chain.push(id); }
+        if (!working.length) addUser(await store.taskPersonUserId(task.id), selector);
       } else addUser(await store.taskPersonUserId(task.id), selector);
     } else if (selector.startsWith('task:')) {
       const id = selector.slice(5);
+      named.add(id);
       if (id !== task.id && answersNow(await store.getTask(id))) addTask(id);
     } else if (selector.startsWith('avatar:')) {
       const id = selector.slice(7);
@@ -90,6 +100,9 @@ export async function authorizerNominees(store: AuthorizerStore, task: TaskRecor
       for (const userId of await store.humanAudience(task.id, [selector])) addUser(userId, selector);
     }
   }
+  // A task the field also names by `task:` is asked whenever it can grant, not only as the nearest.
+  const onlyChain = chain.filter((id) => !named.has(id));
+  if (onlyChain.length) out.chain = onlyChain;
   return out;
 }
 

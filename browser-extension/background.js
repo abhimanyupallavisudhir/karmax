@@ -17,6 +17,18 @@ const GROUP_COLOR = 'yellow';
 const IDLE_DETACH_MS = 120_000;
 const LOG_KEPT = 300;
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+// The connection's own checks (wiki features/browser-extension § Connection). tavya pings every 20 s:
+// nothing at all heard for this long and the socket is dead, however "open" Chrome says it is (a VPN
+// switched, the Wi-Fi changed: tavya #1644). Two missed pings and a half, so one late ping is no reconnect.
+const HEARD_WITHIN_MS = 50_000;
+/** After Chrome says the network changed: an answer to our own ping within this, or the socket is dead. */
+const PROBE_MS = 5_000;
+/** A socket that has not opened by then is given up (a handshake into a dead route can hang for minutes). */
+const OPEN_WITHIN_MS = 15_000;
+/** A token request that has not answered by then is given up (it held every later reconnect hostage). */
+const TOKEN_MS = 15_000;
+/** How often the heartbeat looks, while the service worker runs (the 30 s alarm looks too when it was asleep). */
+const CHECK_MS = 10_000;
 const VERSION = chrome.runtime.getManifest().version;
 
 let sitesList;
@@ -81,7 +93,7 @@ async function signIn(server) {
 
 async function tokenRequest(server, params) {
   const response = await fetch(`${server}/oauth/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ client_id: CLIENT_ID, ...params }) });
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...params }), signal: AbortSignal.timeout(TOKEN_MS) });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(new Error(body.error_description || body.error || `HTTP ${response.status}`), { code: body.error });
   return { access: body.access_token, refresh: body.refresh_token, expiresAt: Date.now() + (body.expires_in ?? 3600) * 1000 - 60_000 };
@@ -103,7 +115,7 @@ async function accessToken() {
 async function signedOut() {
   // remove(), not set({auth: undefined}): chrome.storage skips undefined values, which kept the tokens.
   await chrome.storage.local.remove(['auth', 'user']);
-  try { socket?.close(); } catch {}
+  if (socket) drop(socket, 1000, 'signed out', false);
   await releaseAll('signed out');
   await badge();
 }
@@ -116,32 +128,100 @@ async function signOut() {
 }
 
 // ── the connection to tavya ───────────────────────────────────────────────
-let socket, connecting, retryMs = 1000, retryTimer;
+// One socket, reconnected with a backoff (1 s doubling to 60 s). Chrome's
+// `readyState` says OPEN for a socket whose route died (a VPN or network
+// change closes nothing): so the connection counts as live only while tavya
+// is heard from (`lastHeard`), and a socket that goes quiet, does not open in
+// time, or does not answer our ping after Chrome reports a network change is
+// dropped here and replaced through the same backoff.
+let socket, connecting, retryMs = 1000, retryTimer, lastHeard = 0, probing;
+/** Whether tavya is really there: an open socket heard from within HEARD_WITHIN_MS (the popup, the badge and the requests read this). */
+const live = () => socket?.readyState === 1 && Date.now() - lastHeard <= HEARD_WITHIN_MS;
+
+/** What the popup shows (it re-renders on every storage change): connected, or since when not, and why. */
+async function linkState(online, why) {
+  const { link } = await chrome.storage.session.get('link');
+  if (online === !!link?.online && (online || link?.why === why)) return;
+  await chrome.storage.session.set({ link: online ? { online, since: Date.now() } : { online, since: link?.online === false ? link.since : Date.now(), why } });
+}
+
+function retry() {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => { retryTimer = undefined; void connect(); }, retryMs);
+  retryMs = Math.min(retryMs * 2, 60_000);
+}
+
+/**
+ * Give up on this socket now: its handlers go first, so a dead socket that
+ * finishes closing minutes later changes nothing, and the next one is tried
+ * through the backoff (unless signed out). What waited on it fails at once.
+ */
+function drop(ws, code, why, again = true) {
+  if (socket !== ws) return;
+  socket = undefined;
+  ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+  try { ws.close(code, why); } catch {}
+  for (const [id, waiting] of asked) { clearTimeout(waiting.timer); waiting.reject(new Error('Not connected to tavya')); asked.delete(id); }
+  void linkState(false, why);
+  void badge();
+  if (again) retry();
+}
+
+/** The heartbeat: a socket open but silent past HEARD_WITHIN_MS, or still opening past OPEN_WITHIN_MS, is dead. */
+function check() {
+  const ws = socket;
+  // None: the backoff's next try is pending (or, the worker having slept, gone with it).
+  if (!ws) { if (!retryTimer) void connect(); return; }
+  if (ws.readyState === 0 && Date.now() - ws.startedAt > OPEN_WITHIN_MS) drop(ws, 4000, 'did not open');
+  else if (ws.readyState === 1 && Date.now() - lastHeard > HEARD_WITHIN_MS) drop(ws, 4000, 'no heartbeat');
+  else if (ws.readyState > 1) drop(ws, 4000, 'closed');
+}
+
+/**
+ * Chrome says the network changed (back online, another connection type): the
+ * old route may be gone. Our own ping must be answered within PROBE_MS, or the
+ * socket is replaced. A socket that still works is kept (a false alarm costs
+ * one round trip, not a reconnect).
+ */
+function networkChanged() {
+  const ws = socket;
+  if (!ws || ws.readyState !== 1) return void connect(true);
+  if (probing) return;
+  const sent = Date.now();
+  probing = setTimeout(() => { probing = undefined; if (socket === ws && lastHeard < sent) drop(ws, 4000, 'network changed'); }, PROBE_MS);
+  try { ws.send(JSON.stringify({ type: 'ping' })); } catch { drop(ws, 4000, 'network changed'); }
+}
+
 async function connect(now = false) {
   if (connecting || (socket && socket.readyState <= 1)) return;
   connecting = true;
   try {
     const { server } = await local('server');
     const token = await accessToken().catch(() => undefined);
-    if (!token || !server) return;
+    if (!server) return;
+    // Signed in, but no token now (no network, tavya unreachable): tried again through the backoff.
+    if (!token) { if ((await local('auth')).auth?.refresh) { void linkState(false, 'unreachable'); retry(); } return; }
+    if (socket && socket.readyState <= 1) return;
     const url = `${server.replace(/^http/, 'ws')}/ws/browser`;
     const ws = new WebSocket(url, [PROTOCOL, token]);
+    ws.startedAt = Date.now();
     socket = ws;
     ws.onopen = async () => {
-      retryMs = 1000;
+      lastHeard = Date.now();
       const { stopped = false } = await local('stopped');
       const map = await agents();
-      ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped,
+      // `policy.decide`: it asks tavya (decide()) before every action its rules flag, and acknowledges each policy it is sent.
+      ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped, policy: { decide: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
-    ws.onmessage = (event) => { void onMessage(ws, event.data); };
-    ws.onclose = () => {
-      if (socket === ws) socket = undefined;
-      void badge();
-      clearTimeout(retryTimer);
-      retryTimer = setTimeout(() => connect(), retryMs);
-      retryMs = Math.min(retryMs * 2, 60_000);
+    ws.onmessage = (event) => {
+      lastHeard = Date.now();
+      // tavya's first answer: connected for real (and the backoff starts over).
+      if (retryMs !== 1000) retryMs = 1000;
+      void linkState(true);
+      void onMessage(ws, event.data);
     };
+    ws.onclose = (event) => drop(ws, 1000, event.code === 1000 ? 'closed' : `closed (${event.code})`);
   } finally { connecting = false; if (now) void badge(); }
 }
 
@@ -150,7 +230,7 @@ const reply = (ws, message) => { if (ws.readyState === 1) ws.send(JSON.stringify
 /** Ask tavya something over the socket and wait for its answer. */
 const asked = new Map();
 function request(op, args = {}, ms = 30_000) {
-  if (socket?.readyState !== 1) return Promise.reject(new Error('Not connected to tavya'));
+  if (!live()) return Promise.reject(new Error('Not connected to tavya'));
   const id = crypto.randomUUID();
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { asked.delete(id); reject(new Error('tavya did not answer in time')); }, ms);
@@ -163,6 +243,7 @@ async function onMessage(ws, data) {
   let message;
   try { message = JSON.parse(data); } catch { return; }
   if (message.type === 'ping') return reply(ws, { type: 'pong' });
+  if (message.type === 'pong') return;
   if (message.type === 'response' && asked.has(message.id)) {
     const waiting = asked.get(message.id);
     asked.delete(message.id);
@@ -173,6 +254,8 @@ async function onMessage(ws, data) {
     await setLocal({ user: message.user ?? (await local('user')).user, policy: message.policy, consoleHosts: message.consoleHosts ?? [] });
     if (message.policy?.stopped && !(await local('stopped')).stopped) await stopAll('stopped from tavya', false);
     if (message.policy && !message.policy.stopped && (await local('stopped')).stopped) await setLocal({ stopped: false });
+    // Held from now on: until tavya hears this, it treats every action from this browser as one to ask about.
+    if (message.policy?.policyVersion !== undefined) reply(ws, { type: 'policy-ack', version: message.policy.policyVersion });
     return badge();
   }
   if (message.type === 'command') {
@@ -300,7 +383,7 @@ async function badge() {
   const { auth, stopped } = await local(['auth', 'stopped']);
   const map = await agents();
   const count = Object.keys(map.tabs).length;
-  const online = socket?.readyState === 1;
+  const online = live();
   let text = '', color = '#7A6A3A', title = 'tavya';
   if (!auth?.refresh) title = 'tavya — signed out';
   else if (stopped) { text = '■'; color = '#B3261E'; title = 'tavya — agents stopped'; }
@@ -370,6 +453,9 @@ async function unapproved(verdict, site, approved) {
   const { policy } = await local('policy');
   return actionAsks(await sensitiveSites(), policy, verdict, site);
 }
+
+/** What a flagged action did, for tavya's audit (it checks what ran without its approval). */
+const did = (verdict, site) => verdict ? { did: { kind: verdict.kind, label: verdict.label, site } } : {};
 
 /** `rules`: these rules judged it (tavya re-judges an older extension's). A payment says what totals the page shows, for a spend the person approved. */
 async function needsApproval(verdict, site, extra = {}, tabId) {
@@ -491,7 +577,7 @@ async function act(name, args, task, approved, logged) {
       await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
       const result = await outcome(tabId, pageId);
       await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-      return { ...result, clicked: described.label || described.tag };
+      return { ...result, clicked: described.label || described.tag, ...did(verdict, site) };
     }
     case 'fill': {
       const { tabId, pageId } = await page(task, args.page_id);
@@ -524,7 +610,7 @@ async function act(name, args, task, approved, logged) {
         await cdp.press(tabId, args.key);
         const result = await outcome(tabId, pageId);
         await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-        return result;
+        return { ...result, ...did(verdict, site) };
       }
       await logged(site);
       return await pageInfo(tabId, pageId);
@@ -570,7 +656,7 @@ async function act(name, args, task, approved, logged) {
       if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
       await cdp.upload(tabId, target, name, String(args.type ?? ''), String(args.data ?? ''));
       await logged(site, approved ? 'done (approved)' : 'done', 'upload');
-      return { ...(await pageInfo(tabId, pageId)), uploaded: name };
+      return { ...(await pageInfo(tabId, pageId)), uploaded: name, ...did(verdict, site) };
     }
     default:
       throw refuse(`Unknown action ${name}`, { code: 'bad_request' });
@@ -611,7 +697,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     void (async () => {
       const { site } = await checkPage(tabId).catch(() => ({ site: '' }));
       const { policy } = await local('policy');
-      if (site && siteRule(policy, site).downloads) return;
+      // `downloads: 'allow'`: tavya's decide() lets every task here download, on any site it may open.
+      if (site && (policy?.downloads === 'allow' || siteRule(policy, site).downloads)) return;
       entry.notes.push(`A download (${params.suggestedFilename || 'a file'}) was stopped: downloads are off for ${site || 'this site'}. The person can turn them on for it in the extension.`);
       blockDownload(params.url);
     })();
@@ -695,11 +782,16 @@ chrome.windows.onRemoved.addListener((windowId) => { void changeAgents((value) =
 // Idle tabs are detached, so Chrome's debugging bar shows only while an agent is at work.
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== 'tick') return;
-  void connect();
+  check();
   for (const [tabId, entry] of cdp.tabs) if (entry.attached && Date.now() - (entry.lastAt ?? 0) > IDLE_DETACH_MS) void cdp.detach(tabId);
 });
 chrome.alarms.create('tick', { periodInMinutes: 0.5 });
 chrome.runtime.onStartup.addListener(() => { void connect(); void badge(); });
+// The heartbeat while the worker runs (tavya's pings every 20 s keep it running while connected; the alarm wakes it otherwise).
+setInterval(check, CHECK_MS);
+// Chrome noticed the network change (back online; another network, or a VPN switched): check the socket now.
+self.addEventListener('online', networkChanged);
+navigator.connection?.addEventListener?.('change', networkChanged);
 chrome.runtime.onInstalled.addListener(() => { void connect(); void badge(); });
 
 // ── giving a site's sign-in to a task (wiki features/browser-extension § Sign-in handover) ──
@@ -782,7 +874,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const { auth, user, server, stopped, policy, log = [] } = await local(['auth', 'user', 'server', 'stopped', 'policy', 'log']);
         const map = await agents();
         const here = message.url ? await access(message.url) : undefined;
-        return { signedIn: !!auth?.refresh, user, server: server ?? DEFAULT_SERVER, online: socket?.readyState === 1, stopped: !!stopped,
+        return { signedIn: !!auth?.refresh, user, server: server ?? DEFAULT_SERVER, online: live(), link: (await chrome.storage.session.get('link')).link ?? null, stopped: !!stopped,
           tabs: Object.keys(map.tabs).length, tasks: Object.values(map.tasks).map((t) => ({ num: t.num, title: t.title })),
           policy: policy ?? { sites: {}, otherSites: 'allow' }, here, log: log.slice(0, 30) };
       }
@@ -810,7 +902,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         return answer;
       }
       case 'set-site': case 'set-other-sites': {
-        if (socket?.readyState !== 1) throw new Error('Not connected to tavya');
+        if (!live()) throw new Error('Not connected to tavya');
         socket.send(JSON.stringify(message.type === 'set-site' ? { type: 'set-site', site: message.site, rule: message.rule } : { type: 'set-other-sites', value: message.value }));
         return { ok: true };
       }

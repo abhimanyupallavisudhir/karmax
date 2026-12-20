@@ -322,6 +322,7 @@ export const THRESHOLD_RULES = {
   masterRed: { label: 'Default branch red', tip: 'A CI workflow has failed on the newest commit of a repository’s default branch for longer than this (push runs; manual release runs do not count).' },
   costPerLanded: { label: 'Cost per landed task', tip: 'Model and compute spend per landed task rose this much against the 7 days before.' },
   attentionPerTask: { label: 'People’s attention per task', tip: 'Times people had to step in, per landed task, rose this much against the 7 days before.' },
+  attentionUnjudged: { label: 'Attention not judged', tip: 'At least this many times people stepped in, answered more than these hours ago, are still not judged avoidable or necessary: the model that judges them is failing.' },
   setupTime: { label: 'Setup time', tip: 'Computer time spent setting up (starting computers, checking out, restoring data, setup commands; not waiting for a machine) per task started rose this much, and by at least these minutes, against the 7 days before.' },
   successRate: { label: 'Landed share', tip: 'Of the tasks that ended, the share that landed (Done, with a pull request or as a report) rather than failed fell by this many points against the 7 days before. Each task counts once, by how it ended; cancellations and open tasks are left out.' },
 } as const;
@@ -335,6 +336,7 @@ export const DEFAULT_THRESHOLDS: Thresholds = {
   masterRed: { enabled: true, hours: 2 },
   costPerLanded: { enabled: true, factor: 1.5, min: 10 },
   attentionPerTask: { enabled: true, factor: 1.5, min: 10 },
+  attentionUnjudged: { enabled: true, min: 5, hours: 6 },
   // `min`: tasks started in each week; `minutes`: the least rise per task (wiki features/metrics § Setup time).
   // 20, not 10: at 10, 75 minutes of restores in one organization's quiet week (10 tasks started) would have fired (wiki § Setup time).
   setupTime: { enabled: true, factor: 1.5, min: 20, minutes: 5 },

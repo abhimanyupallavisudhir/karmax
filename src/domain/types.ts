@@ -340,6 +340,8 @@ export interface CredentialNotice {
   account: string;
   reason: 'expiring' | 'signed-out';
   expiresAt: number;
+  /** The login's vault handle (model-login:<org>:<provider>:<account>). */
+  handle?: string;
 }
 
 export interface DeliveryPreferences {
@@ -1851,6 +1853,11 @@ export interface ReviewAction {
   resolved?: 'approved' | 'denied';
   /** Set when served: the Authorizer called in to decide its spend request (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
+  /** `payment`, set when served for its reader (KarmaxApi.spendDecision): whether they may decide it, else whom it
+   * waits on, and the reader's linked account that decides it (wiki features/permission-engine § A decision's scope). */
+  mayDecide?: boolean;
+  waitingOn?: string;
+  linkedDecider?: { userId: string; name: string };
   /** Set when served: the saved copy (its artifact id, which names its content)
    * an `open` file shows now, so a page can tell that it was attached again. */
   artifact?: string;
@@ -2079,7 +2086,7 @@ export interface ParticipantWait {
   /** Its question, when it asked: whom, and the ask items it opened. */
   ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[]; route?: 'responder' }
     | { kind: 'parent' | 'responder'; detail: string; items?: string[];
-      /** A top-level task's question put to the agent that created it: that task (#1391). */
+      /** A top-level task's question put to the agent that created it, or the nearest one above still working (#1391, ASK_CREATOR_CHAIN): that task. */
       reviewerTask?: string };
   /** `wait_for_subtasks`: the sub-tasks it waits for (any finishing resumes it). */
   subTasks?: string[];

@@ -1,3 +1,4 @@
+import { creatorChain } from '../domain/creator-chain.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { parseProjectFileRefs, type ProjectFileRef } from '../domain/project-file-ref.js';
 import { GithubRest } from './github-rest.js';
@@ -74,7 +75,7 @@ import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
-import { CEO_TEMPLATE_ID, STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
+import { CEO_TEMPLATE_ID, RENEW_LOGIN_TEMPLATE_ID, STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
 import { FILE_EVENT_SOURCE } from '../domain/file-events.js';
@@ -113,6 +114,7 @@ import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjec
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, organizationProfileId, profileVisibleTo, projectProfileId } from '../agent/profiles.js';
 import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTaskParams, type ParamSource } from './effective-params.js';
 import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type AuthorizerRoute, type AutoApproval } from '../domain/task-authorizer.js';
+import { isTaskAutonomy, PRESET_LABELS, TASK_AUTONOMY_FIELD, taskAutonomyTighter, type TaskAutonomy } from '../domain/autonomy.js';
 import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
 import { authorizerNominees, autoApprovalApplies, autoApprovalOf, autoApprovesNow, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
 import { defaultAgentProfile } from './readiness.js';
@@ -216,6 +218,8 @@ import type { TodoRoute } from '../domain/todos.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
 import { headlineOf } from '../domain/alert-text.js';
+import { MODEL_LOGIN_EVENT_SOURCE, modelLoginEventKey } from '../domain/model-login-sign-in.js';
+import { modelLoginHandle } from '../autonomy/model-logins.js';
 
 export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
@@ -299,6 +303,8 @@ export interface TriggerArmer {
   validationErrors?(task: TaskRecord): string[] | Promise<string[]>;
   /** A project event was recorded in this process (the inbox; see triggers). */
   projectEventRecorded?(event: ProjectEvent): void;
+  /** Offer one recorded event to one series now (its filter, concurrency and claims hold). */
+  offerProjectEventTo?(task: TaskRecord, event: ProjectEvent): Promise<boolean>;
   /** Listen for a started task's follow-up triggers (none: stop listening). */
   armFollowUps?(task: TaskRecord): unknown;
   /** The armed tasks waiting on files landing in a project, with the folder each watches (src/domain/file-events.ts). */
@@ -1872,6 +1878,25 @@ export class KarmaxApi {
       ...(spec?.effort ? { effort: spec.effort } : {}), resumeFrom: { taskId: source.id, role: key }, live: true }] };
   }
 
+  /** The Responder a task `caller`'s agent creates inherits (createTask): its creating task's own, when it
+   * set one and the creator may set it up itself (resumeFrom it may read); undefined otherwise. */
+  private async creatorResponder(token: string, caller: ScopedToken, projectId: string)
+    : Promise<{ responder: Record<string, unknown>; from: string } | undefined> {
+    const creator = creatorRefOf(caller);
+    if (creator?.kind !== 'task-agent') return undefined;
+    const source = await this.deps.store.getTask(creator.taskId);
+    const own = source?.params?.responder;
+    if (!source || !own || typeof own !== 'object' || Array.isArray(own)) return undefined;
+    const responder = structuredClone(own) as Record<string, unknown>;
+    try {
+      await this.validateAndAuthorizeResumeSources(token, { responder }, projectId);
+    } catch (error) {
+      if (error instanceof CapabilityError || error instanceof ValidationError || error instanceof NotFoundError) return undefined;
+      throw error;
+    }
+    return { responder, from: source.id };
+  }
+
   /** Who created `task` and with what, as the reader may see it
    * (TaskView.creator): the task whose agent — or the Authorizer — created it is
    * named only to a reader who may read that task. */
@@ -2752,6 +2777,15 @@ export class KarmaxApi {
     // Who decides its requests (wiki features/task-authorizer): checked as it is set.
     if (args.params?.[AUTHORIZER_FIELD] !== undefined && args.params[AUTHORIZER_FIELD] !== null)
       args = { ...args, params: { ...args.params, [AUTHORIZER_FIELD]: await this.assertAuthorizerSetting(token, caller, args.params[AUTHORIZER_FIELD], { projectId: project.id }) } };
+    // How much its agents do without asking (wiki features/autonomy): a preset or `same`.
+    if (args.params?.[TASK_AUTONOMY_FIELD] !== undefined && args.params[TASK_AUTONOMY_FIELD] !== null && !isTaskAutonomy(args.params[TASK_AUTONOMY_FIELD]))
+      throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
+    // An agent may name one only as strict as Task defaults' or stricter (a person may choose any).
+    if (caller.kind === 'agent' && isTaskAutonomy(args.params?.[TASK_AUTONOMY_FIELD])) {
+      const defaults = (await this.resolveTaskParams(manifest, project, {}).catch(() => ({} as Record<string, unknown>)))[TASK_AUTONOMY_FIELD];
+      if (isTaskAutonomy(defaults) && !taskAutonomyTighter(defaults, args.params![TASK_AUTONOMY_FIELD] as TaskAutonomy))
+        throw new CapabilityError('Only a person can give a task an Autonomy looser than Task defaults; an agent may only make it stricter.');
+    }
     const judge = args.params ? (await this.assertJudgeSetting(project, args.params)) : undefined;
     if (judge && !args.draft) throw new ValidationError('The project’s Authorizer is saved without running: create it with draft: true');
     if (judge && (args.attempts ?? 1) > 1) throw new ValidationError('The project’s Authorizer has no alternate attempts');
@@ -2871,6 +2905,19 @@ export class KarmaxApi {
       if (review && (!reviewerProject || authorizationReaches(selectionOf(authorization, args.projectId), reviewerProject, args.projectId)
         || (await this.authz.check(token, 'task:create', { projectId: reviewerProject, organizationId })).ok))
         taskOverrides.confirm = review as unknown as ValueMap[string];
+    }
+    // A task an agent creates that names no Responder answers to its creating
+    // task's: the one that task set itself (Task defaults are each project's
+    // own and apply anyway), fixed now and shown in Parameters with where it came
+    // from (`_responderFrom`). Not when the creating agent could not set it up
+    // itself (an agent Responder resuming a conversation it may not read): its
+    // questions then go up the creator chain (wiki features/collaboration-model § Questions).
+    if (!internal.createdBy && !Object.hasOwn(taskOverrides, 'responder') && manifest.params.some((field) => field.name === 'responder')) {
+      const inherited = await this.creatorResponder(token, caller, args.projectId);
+      if (inherited) {
+        taskOverrides.responder = inherited.responder as unknown as ValueMap[string];
+        taskOverrides._responderFrom = inherited.from;
+      }
     }
     // What of each data resource it gets at setup; an agent that does not say
     // gives large resources on demand (wiki features/resource-storage § A task chooses its data).
@@ -3786,6 +3833,50 @@ export class KarmaxApi {
       }
     }
     return selectors;
+  }
+
+  /**
+   * PUT /api/tasks/:id/autonomy {autonomy}: a task's Autonomy field (wiki
+   * features/autonomy § The task's field). Before its first start it is an
+   * ordinary parameter; once started it is fixed and may only become stricter
+   * (`same` → a preset, a preset → a stricter one), by a person or an agent
+   * that may edit the task. Logged in the task's project audit.
+   */
+  async setTaskAutonomy(token: string, taskId: string, value: unknown): Promise<{ autonomy: TaskAutonomy; before: TaskAutonomy }> {
+    const task = await this.deps.store.getTask(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const caller = await this.require(token, 'edit_task', { projectId: task.projectId, taskId });
+    if (!isTaskAutonomy(value)) throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
+    const field = await this.taskAutonomy(task);
+    const started = !unstarted(task);
+    if ((started || caller.kind === 'agent') && !taskAutonomyTighter(field, value)) {
+      const what = value === 'same' ? 'Same as mine' : PRESET_LABELS[value];
+      throw (caller.kind === 'agent'
+        ? new CapabilityError(`Only a person can loosen a task’s Autonomy (to ${what}); an agent may only make it stricter.`)
+        : new ValidationError(`This task has started: its Autonomy can only become stricter, not ${what}.`));
+    }
+    await this.deps.store.patchTaskParams(taskId, { [TASK_AUTONOMY_FIELD]: value });
+    await this.deps.store.appendAudit({ principalId: decidingPrincipal(caller), action: 'task.autonomy.set',
+      scopeKey: `project:${task.projectId}`, detail: { taskId, before: field, autonomy: value } });
+    return { autonomy: value, before: field };
+  }
+
+  /** A task's Autonomy field as it applies now: its own, else its start record's, else (not started) Task defaults; `same` when none says. */
+  async taskAutonomy(task: TaskRecord): Promise<TaskAutonomy> {
+    const own = task.params?.[TASK_AUTONOMY_FIELD];
+    if (isTaskAutonomy(own)) return own;
+    const start = await this.deps.store.taskStart(task.id);
+    if (start) return isTaskAutonomy(start.values[TASK_AUTONOMY_FIELD]) ? start.values[TASK_AUTONOMY_FIELD] as TaskAutonomy : 'same';
+    const now = await this.taskAutonomyDefault(task).catch(() => undefined);
+    return isTaskAutonomy(now) ? now : 'same';
+  }
+
+  /** Task defaults' Autonomy for a task not started yet. */
+  async taskAutonomyDefault(task: TaskRecord): Promise<unknown> {
+    const project = await this.deps.store.getProject(task.projectId);
+    const start = project ? this.resolveStart(task.workflow, (await this.workflowPinFor(task.projectId, task.workflow)), project.organizationId) : undefined;
+    if (!project || !start?.manifest.params.some((field) => field.name === TASK_AUTONOMY_FIELD)) return undefined;
+    return (await this.resolveTaskParams(start.manifest, project, {}))[TASK_AUTONOMY_FIELD];
   }
 
   /**
@@ -5343,7 +5434,7 @@ export class KarmaxApi {
    * trigger. A started task is cancelled instead: deleting it would pull its
    * record out from under a running workflow.
    */
-  /** Make a project run itself (wiki features/autonomy): an Authorizer with the
+  /** Make a project run itself (wiki features/autonomous-projects): an Authorizer with the
    * project's — or, `organization`, the organization's — full authority that
    * approves requests, plain agent Responder and Reviewer, a `default` wiki page
    * saying there is no human, and a permanent co-ordinator draft holding the same authority. */
@@ -5414,6 +5505,42 @@ export class KarmaxApi {
     return { event, duplicate: !created };
   }
 
+  /**
+   * A subscription login's sign-in events (src/agent/credential-health.ts):
+   * into the organization's CEO project — logins are the organization's, so
+   * that is where an automation for them lives — each once for good (its key
+   * is unique in the database, so two sweeps or two app processes never both
+   * record it), and offered to its automations at once. None without a CEO project.
+   */
+  async recordModelLoginEvents(organizationId: string, inputs: ProjectEventInput[]): Promise<ProjectEvent[]> {
+    const project = await this.deps.store.organizationCoordinatorProject(organizationId);
+    if (!project || !inputs.length) return [];
+    const records = inputs.map((input) => {
+      const normalized = normalizeEventInput(input, () => newId('key'));
+      if ('error' in normalized) throw new ValidationError(normalized.error);
+      return { organizationId, projectId: project.id, source: MODEL_LOGIN_EVENT_SOURCE, origin: 'external' as const, hops: 0,
+        type: normalized.type, key: normalized.key, ...(normalized.subject ? { subject: normalized.subject } : {}),
+        occurredAt: normalized.occurredAt ?? Date.now(), payload: normalized.payload };
+    });
+    const created = await this.deps.store.recordProjectEventsOnce(records);
+    for (const event of created) this.armer?.projectEventRecorded?.(event);
+    return created;
+  }
+
+  /** A renewal automation installed after a login's warning (or its sign-out)
+   *  was sent still hears it: the events of logins that still need a person
+   *  are offered to it now (each one a task takes once). */
+  private async offerOpenModelLoginEvents(series: TaskRecord): Promise<void> {
+    const project = await this.deps.store.getProject(series.projectId);
+    if (!project?.coordinator || !this.deps.configHomes || !this.armer?.offerProjectEventTo) return;
+    const { credentialNotices } = await import('../agent/credential-health.js');
+    for (const notice of credentialNotices(this.deps.configHomes, project.organizationId ?? 'org_personal')) {
+      const handle = notice.handle ?? modelLoginHandle(project.organizationId ?? 'org_personal', notice.provider, notice.account);
+      const event = await this.deps.store.projectEventByKey(project.id, MODEL_LOGIN_EVENT_SOURCE, modelLoginEventKey(handle, notice.reason, notice.expiresAt));
+      if (event) await this.armer.offerProjectEventTo(series, event);
+    }
+  }
+
   // ─── Task store: ready-made tasks ──────────────────────────────────────────
   // src/domain/task-store.ts. An ordinary one runs at once; a repeatable one
   // installs as an ordinary series.
@@ -5431,6 +5558,9 @@ export class KarmaxApi {
     const judge = (await projectJudge(this.deps.store, projectId));
     const ceo = await projectCeo(this.deps.store, projectId);
     const tasks = (await this.deps.store.listTasks(projectId));
+    // An organization-wide automation lives in the CEO project, wherever it is listed from.
+    const wide = await this.organizationWideProjectFor(project).catch(() => undefined);
+    const wideTasks = !wide ? [] : wide.id === project.id ? tasks : (await this.deps.store.listTasks(wide.id));
     const repositories = (await this.deps.store.listProjectRepositories(projectId));
     const has: Record<StoreNeed, boolean> = {
       repository: repositories.length > 0,
@@ -5446,7 +5576,7 @@ export class KarmaxApi {
         installed: template.id === JUDGE_TEMPLATE_ID ? (judge ? [judge.task.id] : [])
           // So is its CEO: the one it has, started or not, however it came.
           : template.id === CEO_TEMPLATE_ID ? (ceo ? [ceo.id] : [])
-          : tasks.filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
+          : (template.organizationWide ? wideTasks : tasks).filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
             .sort((a, b) => b.createdAt - a.createdAt).map((candidate) => candidate.id),
         missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]),
         ...(template.id === JUDGE_TEMPLATE_ID ? { can: judgeAuthorityText(this.judgeScopeIn(project)), scope: this.judgeScopeIn(project) } : {}) };
@@ -5504,7 +5634,8 @@ export class KarmaxApi {
     if (!asked) throw new NotFoundError(`no project ${projectId}`);
     // Who cannot see the project it was asked from learns nothing of its organization.
     if (scope !== undefined) (await this.require(token, 'list_tasks', { projectId }));
-    const project = templateId === JUDGE_TEMPLATE_ID ? await this.judgeProjectFor(asked, scope) : asked;
+    const project = templateId === JUDGE_TEMPLATE_ID ? await this.judgeProjectFor(asked, scope)
+      : template.organizationWide ? await this.organizationWideProjectFor(asked) : asked;
     projectId = project.id;
     (await this.require(token, 'create_task', { projectId }));
     // The project's Authorizer is one per project: installing it again opens it.
@@ -5516,6 +5647,12 @@ export class KarmaxApi {
       return startCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId,
         { ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}), reason: 'Install the CEO' });
     }
+    // An organization-wide automation is one per organization: installing it again opens it.
+    if (template.organizationWide) {
+      const existing = (await this.deps.store.listTasks(projectId)).filter((candidate) => takenFromStore(candidate, { id: template.id, task: this.storeTaskIn(template, project) })
+        && candidate.params?.repeatable === true);
+      if (existing.length) return existing.sort((a, b) => b.createdAt - a.createdAt)[0]!;
+    }
     const task = this.storeTaskIn(template, project);
     const { params, ...rest } = overrides;
     // The authority its agent needs, in this project (or organization); a caller
@@ -5523,11 +5660,25 @@ export class KarmaxApi {
     const level = task.authorization?.level;
     const authorization = !level ? undefined : task.authorization?.scope === 'organization'
       ? { level, scope: 'organization' as const } : { level, scope: 'projects' as const, projectIds: [projectId] };
-    return this.createTask(token, { projectId, title: task.title, ...(task.workflow ? { workflow: task.workflow } : {}),
+    const created = await this.createTask(token, { projectId, title: task.title, ...(task.workflow ? { workflow: task.workflow } : {}),
       ...(authorization ? { authorization } : {}), ...(task.credentialGrants ? { credentialGrants: task.credentialGrants } : {}),
+      ...(task.permissionGrants ? { permissionGrants: task.permissionGrants } : {}),
       // An Authorizer is saved, never run.
       ...rest, ...(storeTaskIsAvatar(template) ? { draft: true } : {}),
       params: { ...task.params, prompt: task.prompt, ...params, template: template.id } });
+    if (template.id === RENEW_LOGIN_TEMPLATE_ID && created.params?.repeatable === true && !created.params?.draft)
+      await this.offerOpenModelLoginEvents(created).catch((error) => console.error('[task-store] offering open sign-in events:', error));
+    return created;
+  }
+
+  /** An organization-wide store task (one that watches the organization's own
+   *  things, such as its model logins) goes to the organization's CEO project,
+   *  whichever of its projects it was asked from. */
+  private async organizationWideProjectFor(project: Project): Promise<Project> {
+    if (project.coordinator) return project;
+    const ceo = await this.deps.store.organizationCoordinatorProject(project.organizationId ?? 'org_personal');
+    if (!ceo) throw new ValidationError('This organization has no CEO project, where organization-wide automations are installed');
+    return ceo;
   }
 
   /** A run started by an event follows what the event is about: the issue's
@@ -5733,7 +5884,7 @@ export class KarmaxApi {
         ...(confirmation ? { mayDecide: confirmation.allow } : {}) };
     }
     const closureRecord = await this.askClosureRecord(task.id);
-    const answeringTasks = this.answeringTasks(task);
+    const answeringTasks = await this.answeringTasks(task);
     return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id),
       closures: readAskClosures(closureRecord), ...(readAsksOpenFrom(closureRecord) !== undefined ? { openFrom: readAsksOpenFrom(closureRecord) } : {}),
       answeringTasks, question, review, ...(responderAnswers ? { responderAnswers } : {}),
@@ -5766,12 +5917,64 @@ export class KarmaxApi {
   }
 
   /**
+   * Whether `caller` may decide a spend, and else whom it waits on, and which
+   * of their linked accounts could (wiki features/permission-engine § A
+   * decision's scope). The one answer every place a spend's Approve is drawn
+   * gives — the task page's buttons (withSpendDeciders), its Status ask and
+   * For me's row (decideTaskRequest), an organization's payments — and its
+   * route judges a click by (the gateway's decideSpend): pramana#292 showed an
+   * Approve its route refused. `card` is the card that would pay, when the
+   * caller has bound it already.
+   */
+  async spendDecision(token: string, caller: ScopedToken,
+    request: { id: string; taskId: string; projectId?: string; organizationId: string; cardId?: string | null },
+    opts: { verb?: 'approve' | 'deny'; card?: import('../autonomy/payments.js').Card } = {}) {
+    const card = opts.card ?? (request.cardId ? await this.deps.store.getCard(request.cardId).catch(() => undefined) : undefined);
+    const asker = await this.authz.principalOf(caller, token);
+    const projectId = request.projectId ?? await this.deps.store.taskProjectIdAsync(request.taskId);
+    const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'spend', verb: opts.verb ?? 'approve',
+      organizationId: request.organizationId, request: { ...request, ...(projectId ? { projectId } : {}) }, ...(card ? { card } : {}) } as never);
+    if (decision.allow) return { card, asker, decision };
+    const waitingOn = decision.whoCanGrantText ?? (decision.whoCanGrant?.length ? await this.authz.names(decision.whoCanGrant) : undefined);
+    // One of the person's own other accounts that decides it: they open it there (#1596's linked accounts).
+    const userId = speakingUser(caller);
+    const deciders = new Set(decision.whoCanGrant ?? []);
+    const linkedId = userId ? (await this.deps.store.linkedAccounts(userId)).find((id) => deciders.has(`user:${id}`)) : undefined;
+    const linked = linkedId ? { userId: linkedId, name: (await this.deps.store.userDisplayName(linkedId)) ?? 'your other account' } : undefined;
+    return { card, asker, decision, ...(waitingOn ? { waitingOn } : {}), ...(linked ? { linked } : {}) };
+  }
+
+  /**
+   * A task's spend buttons, as `reader` may use them (wiki features/permission-engine § A decision's scope):
+   * an open spend's Approve and Deny carry `mayDecide`, and else whom it waits on and the reader's linked
+   * account that decides it. The console draws them from it, never for someone their route refuses.
+   */
+  private async withSpendDeciders(token: string, reader: ScopedToken, view: TaskView): Promise<TaskView> {
+    const actions = view.reviewInfo?.actions;
+    if (!actions?.some((action) => action.kind === 'payment' && action.requestId && !action.resolved)) return view;
+    const decided = new Map<string, Awaited<ReturnType<KarmaxApi['spendDecision']>> | undefined>();
+    for (const action of actions) {
+      if (action.kind !== 'payment' || !action.requestId || action.resolved || decided.has(action.requestId)) continue;
+      const request = await this.deps.store.getPaymentSpendRequest(action.requestId).catch(() => undefined);
+      decided.set(action.requestId, request && request.taskId === view.taskId
+        ? await this.spendDecision(token, reader, request).catch(() => undefined) : undefined);
+    }
+    return { ...view, reviewInfo: { ...view.reviewInfo!, actions: actions.map((action) => {
+      const answer = action.kind === 'payment' && action.requestId && !action.resolved ? decided.get(action.requestId) : undefined;
+      if (action.kind !== 'payment' || !action.requestId || action.resolved) return action;
+      if (!answer) return { ...action, mayDecide: false };
+      return { ...action, mayDecide: answer.decision.allow, ...(answer.waitingOn ? { waitingOn: answer.waitingOn } : {}),
+        ...(answer.linked ? { linkedDecider: answer.linked } : {}) };
+    }) } };
+  }
+
+  /**
    * `reader`'s part in one open request of a task (task #1093): whether they
    * may decide it — the same answer its own route gives, and its buttons
    * show — else whom it waits on, and its Ignore if they may use it.
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'afterActions'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -5835,18 +6038,21 @@ export class KarmaxApi {
             ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }])).map((holder) => holder.slice('user:'.length)) }, r) : decision.whoCanGrantText;
         // Its one-click answers (a browser card's Allow and Deny), through its own route, for its item and For you rows.
         const answers = may ? elicitationAnswers(r) : undefined;
-        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
+        // Its “Always ▾” (wiki features/autonomy § Cards): the card's own person only, never on an Authorizer's card.
+        const shortcuts = may && r.autonomy?.shortcuts.length && r.policy !== 'avatar' && 'userId' in deciders && deciders.userId === userId
+          ? r.autonomy.shortcuts.map((s) => ({ ...s, route: { method: 'POST' as const, path: '/api/autonomy/shortcut', body: { card: r.id, task: r.taskId, kind: s.kind } } }))
+          : undefined;
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(shortcuts ? { shortcuts } : {}),
+          ...(r.autonomy?.noAuthorizer ? { noAuthorizer: true } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}),
           ...(answers ? { actions: answers } : {}) };
       }
       case 'spend': {
         // A person's card: its owner (or the Authorizer they chose for it) alone decides — never payment:write;
         // an organization's or a project's card: payment:write there (wiki features/personal-items § Cards).
-        const card = raw.request.cardId ? await this.deps.store.getCard(raw.request.cardId).catch(() => undefined) : undefined;
-        const asker = await this.authz.principalOf(reader, token);
-        const decide = await this.authz.authorize(asker, { kind: 'decide-request', type: 'spend', verb: 'approve', organizationId,
-          request: { ...raw.request, projectId: task.projectId }, ...(card ? { card } : {}) } as never);
-        const waitingOn = decide.allow ? undefined : decide.whoCanGrantText ?? (decide.whoCanGrant?.length ? await this.authz.names(decide.whoCanGrant) : undefined);
+        // The one answer every Approve gives (spendDecision): the task page's, this card's, and its route's.
+        const { card, asker, decision: decide, waitingOn, linked } = await this.spendDecision(token, reader,
+          { ...raw.request, taskId: raw.request.taskId ?? task.id, projectId: task.projectId, organizationId });
         // A spend has no Ignore of its own: it is put aside on the list, as a question is.
         // Its answers are the task page's (src/agent/runtime.ts requestSpend): Approve (Retry once funded), on a person's
         // card also Always, and Deny — each through the spend's own route, which keeps every rule (budgets, the card's owner).
@@ -5889,7 +6095,8 @@ export class KarmaxApi {
           { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } },
           // Waiting on money: where to add it (it was the Summary card's "Fund in Stripe").
           ...(funding ? await this.budgets().fundingUrl({ ...raw.request, organizationId }).then((href) => href ? [{ label: 'Fund in Stripe', href }] : [], () => []) : [])];
-        return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}),
+        return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(linked ? { linkedDecider: linked } : {}),
+          ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}),
           ...(actions ? { actions } : {}) };
       }
       case 'relay': {
@@ -5970,10 +6177,11 @@ export class KarmaxApi {
       rule: item?.ownerProjectId ? DECIDER_RULES.credentialProject : DECIDER_RULES.credential });
   }
 
-  /** Who answers a task's questions: people, and the tasks it reports to — never a task reporting to it. */
-  private answeringTasks(task: TaskRecord): string[] {
-    return [task.parentTaskId, task.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : undefined]
-      .filter((id): id is string => !!id && id !== task.id);
+  /** Who answers a task's questions: people, and the tasks it reports to — its parent and the tasks above
+   * it by who created it, any of which may be asked (ASK_CREATOR_CHAIN) — never a task reporting to it. */
+  private async answeringTasks(task: TaskRecord): Promise<string[]> {
+    const chain = await creatorChain(task, (id) => this.deps.store.taskMetadataAsync(id));
+    return [task.parentTaskId, ...chain.map((above) => above.id)].filter((id): id is string => !!id && id !== task.id);
   }
 
   /**
@@ -5988,7 +6196,7 @@ export class KarmaxApi {
     const record = await this.askClosureRecord(task.id);
     const openFrom = readAsksOpenFrom(record);
     return withFormAnswerRef({ messages: view.messages, waitingFor: view.waitingFor, status: view.status ?? 'active' }, message,
-      { closed: readAskClosures(record), answeringTasks: this.answeringTasks(task), ...(openFrom !== undefined ? { openFrom } : {}) });
+      { closed: readAskClosures(record), answeringTasks: await this.answeringTasks(task), ...(openFrom !== undefined ? { openFrom } : {}) });
   }
 
   /** A task's record of the questions its asker withdrew or replaced (kv `todo-asks-closed:<task>`), as stored. */
@@ -6811,6 +7019,21 @@ export class KarmaxApi {
     if (params[AUTHORIZER_FIELD] !== undefined && params[AUTHORIZER_FIELD] !== null
       && !isDeepStrictEqual(params[AUTHORIZER_FIELD], task.params?.[AUTHORIZER_FIELD]))
       params = { ...params, [AUTHORIZER_FIELD]: await this.assertAuthorizerSetting(token, caller, params[AUTHORIZER_FIELD], task) };
+    // Autonomy (wiki features/autonomy): a preset or `same`. A full replace that does not name it keeps it.
+    if (opts.replace && !Object.hasOwn(params, TASK_AUTONOMY_FIELD) && task.params?.[TASK_AUTONOMY_FIELD] !== undefined)
+      params[TASK_AUTONOMY_FIELD] = task.params[TASK_AUTONOMY_FIELD];
+    if (Object.hasOwn(params, TASK_AUTONOMY_FIELD) && !isDeepStrictEqual(params[TASK_AUTONOMY_FIELD], task.params?.[TASK_AUTONOMY_FIELD])) {
+      const next = params[TASK_AUTONOMY_FIELD];
+      if (next !== null && next !== undefined && !isTaskAutonomy(next)) throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
+      // An agent may only make it stricter than the value in force (its own, else Task defaults'); clearing it
+      // falls back to Task defaults, judged the same way.
+      if (caller.kind === 'agent') {
+        const defaults = await this.taskAutonomyDefault(task).catch(() => undefined);
+        const after: TaskAutonomy = isTaskAutonomy(next) ? next : isTaskAutonomy(defaults) ? defaults : 'same';
+        if (!taskAutonomyTighter(await this.taskAutonomy(task), after))
+          throw new CapabilityError('Only a person can loosen a task’s Autonomy; an agent may only make it stricter.');
+      }
+    }
     // Platform metadata is written by the platform only, exactly as at creation
     // (PL-2) — a legacy task with no stored `_authorization` would otherwise
     // adopt the caller's.
@@ -7016,6 +7239,7 @@ export class KarmaxApi {
       const reviewInfo = cleanedReviewFiles(view.reviewInfo);
       if (reviewInfo !== view.reviewInfo) view = { ...view, reviewInfo };
       view = await withSpendResolutions(this.deps.store, taskId, view);
+      view = await this.withSpendDeciders(token, viewer, view);
       view = await withReviewArtifacts(this.deps.store, taskId, view);
       if (computerResizable(view) && !(view.editableParams ?? []).includes('computer'))
         view = { ...view, editableParams: [...(view.editableParams ?? []), 'computer'] };
@@ -9561,7 +9785,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     person: string | undefined, organizationId: string): Promise<{ route: AuthorizerRoute; auto?: string }> {
     const users = [...nominees.users.keys()];
     const ableUsers = users.filter((id) => able.users.includes(id));
-    const ableTasks = nominees.tasks.filter((id) => able.tasks.includes(id));
+    // Of the agents up the creator chain (`@creator`), only the nearest that can grant it is asked.
+    const nearest = nominees.chain?.find((id) => able.tasks.includes(id));
+    const ableTasks = nominees.tasks.filter((id) => able.tasks.includes(id) && (!nominees.chain?.includes(id) || id === nearest));
     const ableAvatars = nominees.avatars.filter((id) => able.avatars.includes(id));
     const asked = [...ableUsers.map((id) => `user:${id}`), ...ableTasks.map((id) => `task:${id}`), ...ableAvatars.map((id) => `avatar:${id}`)];
     if (person && ableUsers.includes(person) && (await autoApprovesNow(this.deps.store, person, organizationId)))
