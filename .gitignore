@@ -22,6 +22,7 @@ deploy/backups/
 deploy/.updates/
 design/*.png
 design/**/*.png
+design/**/*.gif
 # Store screenshots are tracked (they are uploaded); the desktop shots and the contact sheet are for looking over.
 mobile/store/screenshots/desktop/
 mobile/store/screenshots/contact-sheet.jpg

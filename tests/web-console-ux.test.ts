@@ -33,19 +33,20 @@ describe('toasts are reachable', () => {
     }
   });
 
-  it('gives error toasts a longer dwell and a dismiss button', () => {
+  it('gives every toast a dismiss button, and errors the longest dwell', () => {
     // The whole function, however long its comments grow (a fixed window once cut it short).
     const start = app.indexOf('function toast(msg, err = false, action)');
     expect(start).toBeGreaterThan(-1);
     const toastFn = app.slice(start, app.indexOf('\n}\n', start) + 2);
+    // × on every toast, not only errors (#1660): it is no longer inside an `if (err)`.
     expect(toastFn).toContain('toast-dismiss');
-    // "Saved" keeps its 3.2s and an Undo its 6.5s; an error the user may need to read lingers longest,
-    // even with an action (Reload on a page a deploy left behind, Report): its × is not in the action's
-    // else branch, and the dwell asks about the error first (pramana#292).
-    const dwell = /setTimeout\(\(\) => t\.remove\(\), err \? (\d+) : action \? 6500 : 3200\)/.exec(toastFn);
-    expect(dwell).not.toBeNull();
-    expect(Number(dwell![1])).toBeGreaterThan(6500);
-    expect(toastFn).toMatch(/\n  if \(err\) \{[\s\S]*?toast-dismiss/);
+    expect(toastFn).not.toMatch(/\n  if \(err\) \{[\s\S]*?toast-dismiss/);
+    // Twice the old 3.2 s / 6.5 s / 9 s (#1660). An error the user may need to read lingers longest,
+    // even with an action (Reload on a page a deploy left behind, Report): the dwell asks about the
+    // error first (pramana#292). Behaviour: tests/toasts.browser.test.ts.
+    expect(app).toContain('const TOAST_MS = { info: 6400, action: 13000, error: 18000 };');
+    expect(toastFn).toContain('dwell(t, err ? TOAST_MS.error : action ? TOAST_MS.action : TOAST_MS.info)');
+    expect(toastFn).not.toMatch(/setTimeout\(\(\) => t\.remove\(\), \d/);
     expect(css).toContain('.toast-dismiss');
   });
 
