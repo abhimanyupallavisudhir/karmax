@@ -57,7 +57,7 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
     },
   });
   const actions = new AgentActions(store, { tables });
-  const brake = new BurstBrake(store, actions, { ...(wiring.brakeCard ? { card: wiring.brakeCard } : {}) });
+  const brake = new BurstBrake(store, actions, wiring.brakeCard ? { card: wiring.brakeCard } : {});
   // What an agent changed in the person's settings is something it did as them (a tightening; agents never loosen): logged, with its Undo.
   tables.onChange((scope, before, after) => {
     if (scope.kind !== 'user' || !after.updatedBy || after.updatedBy === `user:${scope.id}` || after.updatedBy === 'migration') return;

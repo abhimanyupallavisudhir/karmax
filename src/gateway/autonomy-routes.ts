@@ -9,14 +9,19 @@
  * - `POST /api/autonomy/shortcut {card, task, kind: here|kind|preset}`: the
  *   card's own person, interactively, on a card they answer themself (never an
  *   Authorizer's): changes the table, answers the card, returns the version to Undo.
+ * - `POST /api/user/autonomy/stop {stopped}`: Stop all (anyone acting for the
+ *   person may stop; only the person resumes).
+ * - `GET /api/user/autonomy/actions?task&surface&row&since&cursor&limit`: "What
+ *   agents did as you", newest first, paged; `POST …/actions/:id/undo`.
+ * - `POST /api/user/autonomy/release {task}`: let a task the burst brake paused go on (the person only).
  * A task's own field is `PUT /api/tasks/:id/autonomy` (KarmaxApi.setTaskAutonomy).
  */
 import type http from 'node:http';
 import type { Store } from '../store/db.js';
 import { actorPrincipal, requireInteractiveHuman, type CallerIdentity } from '../platform/identity.js';
 import {
-  applyShortcut, AutonomyValidationError, CELL_LABELS, changeSummary, nextPreset, normalizeException, normalizeSettings, presetNeedsAuthorizer, presetPreview, PRESET_LABELS, PRESETS,
-  ROW_LABELS, ROWS, SHORTCUT_KINDS, tableDiff, tableOf, type AutonomySettings, type CardSubject, type ShortcutKind,
+  applyShortcut, AutonomyValidationError, changeSummary, nextPreset, normalizeException, normalizeSettings, presetNeedsAuthorizer, presetPreview, PRESETS,
+  ROWS, SHORTCUT_KINDS, tableOf, type AutonomySettings, type CardSubject, type ShortcutKind,
 } from '../domain/autonomy.js';
 import { LooseningRefused, type ChangeRecord } from '../platform/autonomy/tables.js';
 import type { Autonomy } from '../platform/autonomy/decide.js';
@@ -35,6 +40,10 @@ export interface AutonomyRouteDeps {
   elicitations(): McpElicitations | undefined;
   /** How many actions old extensions took that decide() would have refused (policy breaches), for this person. */
   breaches?(userId: string): Promise<number>;
+  /** Stop all and Resume (the browser's Stop is the same switch: PersonBrowser.setStopped); default: the table alone. */
+  setStopped?(userId: string, stopped: boolean, by: string, who: { mayLoosen: boolean }): Promise<unknown>;
+  /** Tell a task's agent something (wakes it): a paused task let go on from Profile. */
+  tell?(taskId: string, text: string): Promise<unknown>;
 }
 
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
@@ -60,7 +69,16 @@ export class AutonomyRoutes {
       ...(organizationId ? { authorizer: authorizer ?? null } : {}),
       ...(next ? { next: { preset: next, preview: presetPreview(settings, next), ...(organizationId && presetNeedsAuthorizer(next) && !authorizer ? { needsAuthorizer: true } : {}) } } : {}),
       breaches: (await this.deps.breaches?.(userId)) ?? 0,
+      stopped: settings.stopped ?? null,
+      // Tasks the burst brake paused (waiting on its card) or the person kept paused.
+      paused: await Promise.all((await this.deps.autonomy.deps.brake?.pausedFor(userId) ?? []).map(async (p) => ({ taskId: p.taskId, ...await this.taskLabel(p.taskId),
+        state: p.state, at: p.at, summary: p.summary ?? '', ...(p.card ? { card: p.card.id } : {}) }))),
     };
+  }
+
+  private async taskLabel(taskId: string): Promise<{ taskNum?: number; taskTitle?: string; projectId?: string }> {
+    const task = await this.deps.store.getTask(taskId).catch(() => undefined);
+    return task ? { ...(task.num != null ? { taskNum: task.num } : {}), taskTitle: task.title, projectId: task.projectId } : {};
   }
 
   private history(records: ChangeRecord[]) {
@@ -107,6 +125,51 @@ export class AutonomyRoutes {
         const b = (await ctx.body(req)) ?? {};
         if (!Number.isInteger(b.version) || b.version < 1) return json(res, 400, { error: 'version: the change to undo' }), true;
         await this.tables.undo(scope, b.version, { by, mayLoosen: themself });
+        return json(res, 200, await this.view(userId, organizationId)), true;
+      }
+      if (p === '/api/user/autonomy/stop') {
+        if (method !== 'POST') return json(res, 405, { error: 'POST /api/user/autonomy/stop {stopped}' }), true;
+        const b = (await ctx.body(req)) ?? {};
+        const stopped = b.stopped !== false;
+        if (this.deps.setStopped) await this.deps.setStopped(userId, stopped, by, { mayLoosen: themself });
+        else await this.tables.change(scope, (draft) => { if (stopped) draft.stopped = draft.stopped ?? { by, at: Date.now() }; else delete draft.stopped; },
+          { by, via: themself ? 'profile' : 'api', mayLoosen: themself });
+        await this.deps.store.appendAudit({ principalId: by, action: stopped ? 'autonomy.stop' : 'autonomy.resume', scopeKey: `user:${userId}`, detail: {} });
+        return json(res, 200, await this.view(userId, organizationId)), true;
+      }
+      if (p === '/api/user/autonomy/actions') {
+        if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/autonomy/actions' }), true;
+        const actions = this.deps.autonomy.deps.actions;
+        if (!actions) return json(res, 200, { actions: [] }), true;
+        const q = url.searchParams;
+        const since = q.get('since') ? Number(q.get('since')) : undefined;
+        const page = await actions.list(userId, { ...(q.get('task') ? { task: q.get('task')! } : {}), ...(q.get('surface') ? { surface: q.get('surface')! } : {}),
+          ...(q.get('row') ? { row: q.get('row')! } : {}), ...(since !== undefined && Number.isFinite(since) ? { since } : {}),
+          ...(q.get('cursor') ? { cursor: q.get('cursor')! } : {}), limit: Math.min(Number(q.get('limit')) || 50, 200) });
+        const labels = new Map<string, Awaited<ReturnType<AutonomyRoutes['taskLabel']>>>();
+        for (const id of new Set(page.actions.map((a) => a.taskId).filter((id): id is string => !!id))) labels.set(id, await this.taskLabel(id));
+        return json(res, 200, { ...page, actions: page.actions.map((a) => ({ ...a, ...(a.taskId ? labels.get(a.taskId) : {}) })) }), true;
+      }
+      const undoAction = p.match(/^\/api\/user\/autonomy\/actions\/([^/]+)\/undo$/);
+      if (undoAction) {
+        if (method !== 'POST') return json(res, 405, { error: 'POST /api/user/autonomy/actions/:id/undo' }), true;
+        const actions = this.deps.autonomy.deps.actions;
+        if (!actions) return json(res, 404, { error: 'No such action of yours' }), true;
+        const action = await actions.undo(userId, decodeURIComponent(undoAction[1]!), { by, mayLoosen: themself });
+        return json(res, 200, { action, autonomy: await this.view(userId, organizationId) }), true;
+      }
+      if (p === '/api/user/autonomy/release') {
+        if (method !== 'POST') return json(res, 405, { error: 'POST /api/user/autonomy/release {task}' }), true;
+        // Letting a paused task act again loosens: the person themself only.
+        if (!themself) return json(res, 403, { error: 'Only you can let a paused task go on, from your own session; an agent cannot.' }), true;
+        const b = (await ctx.body(req)) ?? {};
+        if (typeof b.task !== 'string' || !b.task) return json(res, 400, { error: 'task: the paused task' }), true;
+        await this.deps.autonomy.deps.brake?.release(userId, b.task, by);
+        // Its open card is answered too (one place to say it; the agent is told).
+        const elicitations = this.deps.elicitations();
+        const paused = (await elicitations?.records(b.task))?.filter((r) => r.status === 'open' && r.source.kind === 'autonomy' && 'userId' in r.deciders && r.deciders.userId === userId) ?? [];
+        for (const card of paused) await elicitations!.answer(b.task, card.id, userId, 'accept').catch(() => undefined);
+        if (!paused.length) await this.deps.tell?.(b.task, 'The person let this task go on acting as them (the burst brake had paused it). Repeat what was refused, once; keep to what they asked.').catch(() => undefined);
         return json(res, 200, await this.view(userId, organizationId)), true;
       }
       if (p === '/api/autonomy/shortcut') {

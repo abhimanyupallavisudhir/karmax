@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { defaultSettings, isTighter, loosening, PRESETS_ORDER, ROWS, type AutonomySettings, type Row } from '../src/domain/autonomy.js';
+import { defaultSettings, isTighter, loosening, PRESETS_ORDER, ROWS, type AutonomySettings } from '../src/domain/autonomy.js';
 import { judge, type Action, type Actor } from '../src/platform/autonomy/decide.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
 import { ACTIONS_KEPT_MS, AgentActions } from '../src/platform/autonomy/actions.js';

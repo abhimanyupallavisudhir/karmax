@@ -4115,6 +4115,22 @@ export class KarmaxApi {
   }
 
   /**
+   * Stop all (wiki features/autonomy § Stop all): tell every task working now for `userId` (a live delegation of
+   * theirs, status active), in one message each. A task waiting or parked hears it from the refusal when it next acts.
+   * Best effort: a task that cannot take a message is skipped. Returns the tasks told.
+   */
+  async tellTasksActingFor(userId: string, text: string): Promise<string[]> {
+    const { tasks } = await this.personDelegationTasks(userId, 'everywhere');
+    const told: string[] = [];
+    for (const { task } of tasks) {
+      if (task.lastView?.status !== 'active' || task.params?.draft) continue;
+      try { await this.deliverWorkflowMessage(task.id, text, 'do'); told.push(task.id); }
+      catch (error) { console.warn(`[autonomy] could not tell ${task.id}: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+    return told;
+  }
+
+  /**
    * "Sign out everywhere", for the tasks: every delegation `userId` issued in
    * `where` is revoked, for good — so every task, series and armed trigger
    * acting for them stops at its next token mint, saying "revoked by <who>

@@ -71,7 +71,9 @@ export type Verdict =
       shortcuts: Shortcut[]; noAuthorizer?: boolean; cause?: 'cell' | 'stale' | 'paused' | 'budget' | 'brake';
       /** A card that already asks this (the burst brake's one card per spike): the surface makes no other; the agent waits on it. */
       asked?: { card: string; text: string } }
-  | { verdict: 'block'; row: Row; reason: string; changedBy: string };
+  | { verdict: 'block'; row: Row; reason: string; changedBy: string;
+      /** `brake`: the person kept this task paused after a spike (brake.ts); `stopped`: Stop all. */
+      cause?: 'brake' | 'stopped' };
 
 /** Everything the pure judgement reads. */
 export interface JudgeInput {
@@ -107,7 +109,7 @@ export function judge(input: JudgeInput): Verdict {
   // 5. burst brake: what would be allowed without asking waits on the spike's one card (kept paused: refused).
   if (verdict.verdict !== 'allow' || !input.brake || !outwardAllow(input.action)) return verdict;
   const { action, owner } = input;
-  if (input.brake.held) return { verdict: 'block', row: action.row, reason: `paused by the burst brake: ${input.brake.summary ?? 'too many actions at once'}`, changedBy: `user:${owner}` };
+  if (input.brake.held) return { verdict: 'block', row: action.row, reason: `paused by the burst brake: ${input.brake.summary || 'too many actions at once'}`, changedBy: `user:${owner}`, cause: 'brake' };
   return { verdict: 'ask', row: action.row, decider: { kind: 'person', userId: owner! }, card: card(action, 'Paused by your burst brake'), shortcuts: [], cause: 'brake',
     ...(input.brake.card ? { asked: { card: input.brake.card.id, text: input.brake.card.text } } : {}) };
 }
@@ -119,7 +121,7 @@ function judgeCell(input: JudgeInput): Verdict {
   if (action.place?.category === 'tavya') return { verdict: 'block', row, reason: 'tavya itself is never open to agents', changedBy: 'tavya' };
   if (action.place?.category === 'not-web') return { verdict: 'block', row, reason: 'only web pages (http and https)', changedBy: 'tavya' };
   if (!owner) return { verdict: 'block', row, reason: 'This task acts for nobody', changedBy: 'tavya' };
-  if (input.stopped || settings.stopped) return { verdict: 'block', row, reason: 'stopped', changedBy: settings.stopped?.by || `user:${owner}` };
+  if (input.stopped || settings.stopped) return { verdict: 'block', row, reason: 'stopped', changedBy: settings.stopped?.by || `user:${owner}`, cause: 'stopped' };
   const own = cellAt(settings, row, action.place, action.kind);
   if (own === 'block') {
     const rule = settings.exceptions.find((e) => e.cell === 'block' && cellAt({ ...settings, exceptions: [e] }, row, action.place, action.kind) === 'block');

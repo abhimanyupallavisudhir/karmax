@@ -90,7 +90,7 @@ export class PersonBrowserRoutes {
         await service.rememberDevice(connection.grantId, connection.device);
         // Stopped there while offline: everywhere now (the safe side).
         let settings = await service.settings(connection.userId);
-        if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`);
+        if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`, { mayLoosen: true });
         const name = (await store.userDisplayName(connection.userId)) ?? '';
         void settings;
         await service.welcome(connection, { id: connection.userId, name });
@@ -101,7 +101,8 @@ export class PersonBrowserRoutes {
           detail: { via: { kind: 'browser', grantId: connection.grantId }, ...detail } });
         try {
           if (message.type === 'stop' || message.type === 'resume') {
-            await service.setStopped(connection.userId, message.type === 'stop', by);
+            // The person's own extension (its grant is theirs): Stop and Resume both.
+            await service.setStopped(connection.userId, message.type === 'stop', by, { mayLoosen: true });
             await audit(message.type, {});
           } else if (message.type === 'set-site' && typeof message.site === 'string' && message.rule && typeof message.rule === 'object') {
             await service.setSite(connection.userId, message.site, message.rule as Parameters<PersonBrowser['setSite']>[2], by);
@@ -216,7 +217,7 @@ export class PersonBrowserRoutes {
         const b = await ctx.body(req);
         const stopped = b?.stopped !== false;
         if (!stopped && !themself) return json(res, 403, { error: 'Only you can let agents back into your browser.' }), true;
-        await service.setStopped(userId, stopped, by);
+        await service.setStopped(userId, stopped, by, { mayLoosen: themself });
         await audit(stopped ? 'stop' : 'resume', {});
         return json(res, 200, await this.view(userId)), true;
       }

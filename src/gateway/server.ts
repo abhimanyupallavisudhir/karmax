@@ -187,6 +187,7 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
+import { brakeCards, brakeDecided } from '../platform/autonomy/cards.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
@@ -1296,6 +1297,7 @@ export class Gateway {
   personBrowser!: PersonBrowser;
   /** decide() and the Autonomy tables (wiki features/autonomy). */
   autonomy!: Autonomy;
+  private autonomyPrune?: NodeJS.Timeout;
   private personBrowserRoutes!: PersonBrowserRoutes;
   private autonomyRoutes!: AutonomyRoutes;
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
@@ -1468,7 +1470,17 @@ export class Gateway {
       if (!task || !rails) return undefined;
       const { BudgetService } = await import('../autonomy/payments.js');
       return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
-    } });
+    },
+      // The burst brake's one card per spike (wiki features/autonomy § Burst brake).
+      brakeCard: brakeCards({ store: deps.store, elicitations: () => this.elicitations() }) });
+    // Stop all, or the person letting agents act again: every task working for them hears it at once (wiki features/autonomy § Stop all).
+    this.autonomy.deps.tables.onChange(async (scope, before, after) => {
+      if (scope.kind !== 'user' || !before.stopped === !after.stopped || !deps.api || !('tellTasksActingFor' in deps.api)) return;
+      const name = (await deps.store.userDisplayName(scope.id)) ?? 'The person you act for';
+      await deps.api.tellTasksActingFor(scope.id, after.stopped
+        ? `${name} pressed Stop all: every agent acting as them is stopped. Everything you would do for them (in their browser, apps, logins, payments, access) is refused until they let agents act again. Don’t retry or work around it: finish what needs nothing of theirs, or end your turn with pause.`
+        : `${name} let agents act for them again (Stop all is off). Carry on where you stopped; repeat what was refused, once.`);
+    });
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
     this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
@@ -1478,7 +1490,9 @@ export class Gateway {
       relayOnline: (userId) => this.relayHub?.relayStatus(userId).online ?? false,
       organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId), consoleHosts: hosts });
     this.autonomyRoutes = new AutonomyRoutes({ store: deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations(),
-      breaches: (userId) => this.personBrowser.personBreaches(userId) });
+      breaches: (userId) => this.personBrowser.personBreaches(userId),
+      setStopped: (userId, stopped, by, who) => this.personBrowser.setStopped(userId, stopped, by, who),
+      tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers });
     if (deps.identity) {
@@ -1925,7 +1939,11 @@ export class Gateway {
       emit: (event) => this.emitTaskEvent(event),
       tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role),
       // What an answer to a person's browser's card grants (a site allowed), and the Authorizer's decisions it lists (wiki features/browser-extension).
-      decided: (record, action, by) => this.personBrowser.decided(record, action, by) });
+      decided: async (record, action, by) => {
+        await this.personBrowser.decided(record, action, by);
+        // The burst brake's card: the person lets the task go on, or keeps it paused.
+        await brakeDecided(this.autonomy.deps.brake, record, action, by);
+      } });
   }
   private sweepConnections(): void {
     if (!this.githubWebhookSweep && this.deps.githubApp?.retryWebhooks) {
@@ -2523,6 +2541,11 @@ export class Gateway {
     this.sweepConnections();
     this.connectionTimer = setInterval(() => this.sweepConnections(), 5000);
     this.connectionTimer.unref();
+    // "What agents did as you" keeps 90 days (wiki features/autonomy § What agents did as you).
+    const pruneActions = () => void this.autonomy.deps.actions?.prune().catch((error) => console.warn('[autonomy] pruning agent actions failed:', error instanceof Error ? error.message : error));
+    this.autonomyPrune = setInterval(pruneActions, 6 * 3600_000);
+    this.autonomyPrune.unref();
+    setTimeout(pruneActions, 60_000).unref();
     this.siteAnalytics.start();
     // Search's indexer: places to walk, versions to catch up, texts; every project noted after a while (wiki planned/files-drive D10).
     this.filesSearch().indexer.start();
@@ -2545,6 +2568,8 @@ export class Gateway {
           await this.filesSearchService?.indexer.stop();
           await this.fileImportsService?.stop();
           if (this.connectionTimer) clearInterval(this.connectionTimer);
+          if (this.autonomyPrune) clearInterval(this.autonomyPrune);
+          await this.autonomy.deps.actions?.flush();
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
           this.stopTaskNeedsNotices?.();

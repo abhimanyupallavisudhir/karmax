@@ -371,9 +371,15 @@ describe('who may use whose browser', () => {
     const f = await fixture();
     expect(await f.run((await f.task(undefined)).id, 'list_pages')).toMatchObject({ status: 'refused', code: 'no_person' });
     const own = await f.task('ada');
-    await f.service.setStopped('ada', true, 'user:ada');
-    expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'stopped' });
-    await f.service.setStopped('ada', false, 'user:ada');
+    // The browser's Stop is Stop all: an agent may press it; every surface is refused; only the person resumes.
+    await f.service.setStopped('ada', true, `task-agent:${own.id}:do`, { mayLoosen: false });
+    expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'stopped', reason: expect.stringMatching(/stopped every agent acting as them/) });
+    expect(f.broadcasts.filter((b) => b.userId === 'ada').at(-1)?.message.policy).toMatchObject({ stopped: true });
+    expect((await f.autonomy.decide({ taskId: own.id, personUserId: 'ada', organizationId: f.org, projectId: f.project.id, principal: `task:${own.id}` },
+      { surface: 'app', row: 'act', what: 'Send', outward: true })).verdict).toBe('block');
+    await expect(f.service.setStopped('ada', false, `task-agent:${own.id}:do`, { mayLoosen: false })).rejects.toThrow(/Only you can/);
+    await f.service.setStopped('ada', false, 'user:ada', { mayLoosen: true });
+    expect((await f.autonomy.deps.tables.get({ kind: 'user', id: 'ada' })).stopped).toBeUndefined();
     f.online.delete('ada');
     expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'offline' });
     expect(f.sent).toEqual([]);

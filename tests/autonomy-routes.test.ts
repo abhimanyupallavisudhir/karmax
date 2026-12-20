@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { MockPaymentProvider, PaymentRegistry, VaultCardProvider } from '../src/autonomy/payments.js';
 
@@ -256,5 +256,102 @@ describe('a card’s “Always ▾”', () => {
     // A shortcut the card did not offer is refused.
     await card(task.id, 'el_none', { ...subject, shortcuts: [] });
     expect((await f.call('POST', '/api/autonomy/shortcut', me, { card: 'el_none', task: task.id, kind: 'preset' })).status).toBe(400);
+  });
+});
+
+describe('phase 3: What agents did as you, Stop all, the burst brake (gateway)', () => {
+  const actorFor = (taskId: string) => ({ taskId, personUserId: f.user.id, organizationId: f.organization.id, projectId: f.site.id, principal: `task:${taskId}` });
+  const send = (n: number) => ({ surface: 'app' as const, row: 'act' as const, kind: 'send' as const, place: { kind: 'app' as const, key: 'slack' }, what: `Send message ${n}`, outward: true });
+  // Each starts from Balanced (earlier suites leave the table elsewhere).
+  beforeEach(async () => { await f.call('PATCH', '/api/user/autonomy', { cookie: f.cookie }, { preset: 'balanced', cells: {}, exceptions: [], burstBrake: true }); });
+
+  it('Stop all: an agent may press Stop (logged with its task), never Resume; the person resumes; every surface blocks meanwhile', async () => {
+    const me = { cookie: f.cookie };
+    const { bearer, task } = await delegatedAgent(f.user.id);
+    const agent = { bearer };
+    const stopped = await f.call('POST', '/api/user/autonomy/stop', agent, {});
+    expect(stopped.status).toBe(200);
+    expect(stopped.body.stopped).toMatchObject({ by: `task-agent:${task.id}:do` });
+    const autonomy = f.g.gateway.autonomy;
+    for (const surface of ['browser', 'app', 'vault', 'spend', 'permission', 'authorization', 'repository', 'connection', 'relay', 'elicitation'] as const)
+      expect([surface, (await autonomy.decide(actorFor(task.id), { surface, row: 'act', what: 'x', outward: true })).verdict]).toEqual([surface, 'block']);
+    // The browser's own view says stopped too (one switch).
+    expect((await f.call('GET', '/api/user/browser')).body.stopped).toMatchObject({ by: `task-agent:${task.id}:do` });
+    const refused = await f.call('POST', '/api/user/autonomy/stop', agent, { stopped: false });
+    expect(refused.status).toBe(403);
+    expect(refused.body.error).toMatch(/Only you can let agents act for you again/);
+    expect((await f.call('POST', '/api/user/browser/stop', agent, { stopped: false })).status).toBe(403);
+    // In "What agents did as you": the agent's Stop, with its task.
+    const log = (await f.call('GET', '/api/user/autonomy/actions?surface=settings')).body.actions;
+    expect(log[0]).toMatchObject({ what: 'Stopped all agents', taskId: task.id, taskTitle: 'Work', undoable: true });
+    const resumed = await f.call('POST', '/api/user/autonomy/stop', me, { stopped: false });
+    expect(resumed.body.stopped).toBeNull();
+    expect((await autonomy.decide(actorFor(task.id), send(1))).verdict).toBe('allow');
+    expect((await f.call('GET', '/api/user/browser')).body.stopped).toBeNull();
+  });
+
+  it('GET /api/user/autonomy/actions: allows only, filters, paging; Undo of an agent’s logged settings change', async () => {
+    const me = { cookie: f.cookie };
+    const { bearer, task } = await delegatedAgent(f.user.id);
+    const other = await delegatedAgent(f.user.id);
+    const autonomy = f.g.gateway.autonomy;
+    for (let n = 1; n <= 5; n++) await autonomy.decide(actorFor(task.id), send(n));
+    await autonomy.decide(actorFor(other.task.id), { surface: 'browser', row: 'act', kind: 'post', place: { kind: 'site', key: 'x.com' }, what: 'Post “hello”', outward: true });
+    // An ask (Money under Balanced) and a read are not logged.
+    expect((await autonomy.decide(actorFor(task.id), { surface: 'spend', row: 'money', what: 'Pay', amount: { minor: 100, currency: 'usd' }, outward: true })).verdict).toBe('ask');
+    await autonomy.decide(actorFor(task.id), { surface: 'browser', row: 'read', kind: 'open', place: { kind: 'site', key: 'news.example' }, what: 'Use news.example', outward: false });
+    const mine = (await f.call('GET', `/api/user/autonomy/actions?task=${task.id}&limit=2`)).body;
+    expect(mine.actions.map((a: any) => a.what)).toEqual(['Send message 5', 'Send message 4']);
+    expect(mine.actions[0]).toMatchObject({ surface: 'app', row: 'act', place: 'slack', via: 'table', taskNum: task.num, undoable: false });
+    const next = (await f.call('GET', `/api/user/autonomy/actions?task=${task.id}&limit=2&cursor=${encodeURIComponent(mine.next)}`)).body;
+    expect(next.actions.map((a: any) => a.what)).toEqual(['Send message 3', 'Send message 2']);
+    expect((await f.call('GET', '/api/user/autonomy/actions?surface=browser')).body.actions.map((a: any) => a.what)).toContain('Post “hello”');
+    expect((await f.call('GET', `/api/user/autonomy/actions?row=money&task=${task.id}`)).body.actions).toEqual([]);
+    expect((await f.call('GET', `/api/user/autonomy/actions?since=${Date.now() + 60_000}`)).body.actions).toEqual([]);
+    // Can't be undone: said so.
+    const cannot = await f.call('POST', `/api/user/autonomy/actions/${mine.actions[0].id}/undo`, me);
+    expect(cannot.status).toBe(400);
+    expect(cannot.body.error).toMatch(/can’t be undone here/);
+    // An agent tightens Act: logged; the agent can't undo it (that loosens); the person can, once.
+    await f.call('PATCH', '/api/user/autonomy', me, { preset: 'balanced', cells: {} });
+    expect((await f.call('PATCH', '/api/user/autonomy', { bearer }, { cells: { act: 'ask' } })).status).toBe(200);
+    const [change] = (await f.call('GET', '/api/user/autonomy/actions?surface=settings&limit=1')).body.actions;
+    expect(change).toMatchObject({ what: 'Act: Ask me', taskId: task.id, undoable: true });
+    expect((await f.call('POST', `/api/user/autonomy/actions/${change.id}/undo`, { bearer })).status).toBe(403);
+    const undone = await f.call('POST', `/api/user/autonomy/actions/${change.id}/undo`, me);
+    expect(undone.body).toMatchObject({ action: { undone: { by: `user:${f.user.id}` }, undoable: false }, autonomy: { table: { act: 'do' } } });
+    expect((await f.call('POST', `/api/user/autonomy/actions/${change.id}/undo`, me)).status).toBe(400);
+    // Nobody else reads it.
+    expect((await f.call('GET', '/api/user/autonomy/actions')).body.actions.every((a: any) => a.personId === f.user.id)).toBe(true);
+  });
+
+  it('the burst brake: on by default, an agent cannot turn it off; one card per spike, the person’s alone; Let it go on', async () => {
+    const me = { cookie: f.cookie };
+    const { bearer, task } = await delegatedAgent(f.user.id);
+    expect((await f.call('GET', '/api/user/autonomy')).body.burstBrake).toBe(true);
+    expect((await f.call('PATCH', '/api/user/autonomy', { bearer }, { burstBrake: false })).status).toBe(403);
+    const autonomy = f.g.gateway.autonomy;
+    for (let n = 1; n <= 20; n++) expect((await autonomy.decide(actorFor(task.id), send(n))).verdict).toBe('allow');
+    const tripped = await autonomy.decide(actorFor(task.id), send(21));
+    expect(tripped).toMatchObject({ verdict: 'ask', cause: 'brake' });
+    const card = tripped.verdict === 'ask' ? tripped.asked!.card : '';
+    expect((await autonomy.decide(actorFor(task.id), send(22)))).toMatchObject({ asked: { card } });
+    const cards = (await f.call('GET', `/api/tasks/${task.id}/elicitations`)).body;
+    const list = Array.isArray(cards) ? cards : cards.elicitations ?? cards.requests;
+    expect(list.filter((c: any) => c.source.kind === 'autonomy')).toHaveLength(1);
+    expect(list[0]).toMatchObject({ id: card, message: expect.stringMatching(new RegExp(`Let task #${task.num} go on acting as you\\? It did 21 things as you in 10 minutes`)) });
+    const view = (await f.call('GET', '/api/user/autonomy')).body;
+    expect(view.paused).toEqual([expect.objectContaining({ taskId: task.id, taskNum: task.num, state: 'paused', card })]);
+    // The agent cannot answer it, nor let the task go on from Profile's route.
+    expect((await f.call('POST', `/api/tasks/${task.id}/elicitations/${card}`, { bearer }, { action: 'accept' })).status).toBe(403);
+    expect((await f.call('POST', '/api/user/autonomy/release', { bearer }, { task: task.id })).status).toBe(403);
+    // The person does: from the card (Let it go on).
+    expect((await f.call('POST', `/api/tasks/${task.id}/elicitations/${card}`, me, { action: 'accept' })).status).toBe(200);
+    expect((await autonomy.decide(actorFor(task.id), send(23))).verdict).toBe('allow');
+    expect((await f.call('GET', '/api/user/autonomy')).body.paused).toEqual([]);
+    // The person turns it off: a burst goes on.
+    expect((await f.call('PATCH', '/api/user/autonomy', me, { burstBrake: false })).body.burstBrake).toBe(false);
+    for (let n = 24; n <= 50; n++) expect((await autonomy.decide(actorFor(task.id), send(n))).verdict).toBe('allow');
+    await f.call('PATCH', '/api/user/autonomy', me, { burstBrake: true });
   });
 });
