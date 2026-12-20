@@ -19,6 +19,7 @@
  *
  * Settings and the log live in kv per person; the sockets in `BrowserHub`.
  */
+import { randomUUID } from 'node:crypto';
 import { getDomain } from 'tldts';
 import type { Store } from '../store/db.js';
 import type { BrowserConnection, BrowserHub, BrowserResult } from '../gateway/browser-hub.js';
@@ -498,7 +499,7 @@ export class PersonBrowser {
     const otherSites = !readTighter && (await strictestFor({ row: 'read', place: UNNAMED_SITE, kind: 'open' })) === 'allow' ? 'allow' : 'ask';
     const downloadTighter = exceptions.some((e) => e.place.key !== '*' && (e.rows === '*' || e.rows.includes('act')) && e.cell !== 'do');
     const downloads = !downloadTighter && (await strictestFor({ row: 'act', place: UNNAMED_SITE, kind: 'download' })) === 'allow';
-    return { sites: out, otherSites, ordinaryActions: 'ask', stopped: !!stored.stopped, decide: 1, ...(downloads ? { downloads: 'allow' } : {}) };
+    return { sites: out, otherSites, ordinaryActions: 'ask', stopped: !!stored.stopped, ...(stored.stopped ? { stoppedAt: stored.stopped.at } : {}), decide: 1, ...(downloads ? { downloads: 'allow' } : {}) };
   }
 
   /** Bring one browser's policy up to date (pushed when it changed); its version. */
@@ -703,18 +704,28 @@ export class PersonBrowser {
       for (let round = 0; round < (credential ? 6 : 4); round++) {
         // The browser holds this task's policy before it acts: a stricter one it has not confirmed makes this ask (a stale policy is never looser).
         await this.syncPolicy(connection);
-        if (!approved && judgedStale(command.name) && !(await this.deps.hub.policyHeld(connection, this.deps.ackWaitMs ?? ACK_WAIT_MS)))
+        // (A socket that closed meanwhile is not asked about: the command finds it closed and goes to the browser that is back.)
+        if (!approved && judgedStale(command.name) && !(await this.deps.hub.policyHeld(connection, this.deps.ackWaitMs ?? ACK_WAIT_MS))
+          && !(connection.ws?.readyState >= 2))
           letGoOn = await this.askStale(context, command.name) || letGoOn;
-        const result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
-          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
-        // Its browser dropped while it ran (a silent drop the heartbeat ended, or the same browser reconnecting):
-        // a read goes again once it is back; anything else may have happened, so the agent checks first.
+        const sent = randomUUID();
+        let result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
+          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS, sent);
+        // Its browser dropped while it ran (a silent drop the heartbeat ended, or the same browser reconnecting),
+        // waited for up to RECONNECT_WAIT_MS (wiki features/person-devices § 3). A read, or a command that was never
+        // sent, goes (again) once it is back. Anything else is never sent twice blind: the browser's receipt says what
+        // it did (its own answer, taken as if it had come); without one the agent checks the page first.
         if (!result.ok && result.code === 'offline') {
+          const unsent = result.unsent === true;
           connection = await this.browserFor(context, pageId, { dropped: true });
           attach(connection);
-          if (READS.has(command.name)) continue;
-          await this.record(context, '', 'failed');
-          throw new Refused('reconnected', browserReconnectedText(ownerName));
+          if (READS.has(command.name) || unsent) continue;
+          const receipt = connection.receipts ? await this.deps.hub.receipt(connection, sent, COMMAND_MS) : undefined;
+          if (!receipt || (!receipt.ok && receipt.code === 'offline')) {
+            await this.record(context, '', 'failed');
+            throw new Refused('reconnected', browserReconnectedText(ownerName));
+          }
+          result = receipt;
         }
         // Claude's code page (or the redirect to it, stopped): its code is tavya's, its page nobody's to see.
         const reached = result.ok ? result.data.url : result.url;

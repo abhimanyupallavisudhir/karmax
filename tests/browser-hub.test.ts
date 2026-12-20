@@ -95,10 +95,10 @@ describe('connections', () => {
     const hellos: BrowserConnection[] = [];
     const hub = new BrowserHub({ hello: async (c) => { hellos.push(c); }, message: async () => {}, grantLive: async () => true,
       closed: async (c, close) => { closes.push({ id: c.id, ...close, lastHeard: c.lastHeard }); } });
-    const open = async (device = 'profile-1', grant = 'grant_1') => {
+    const open = async (device = 'profile-1', grant = 'grant_1', hello: Record<string, unknown> = {}) => {
       const ws = new Socket();
       hub.accept(ws as never, { id: grant, userId: 'ada' });
-      ws.from({ type: 'hello', device: { id: device, browser: 'Chrome on macOS', version: '1.3.0' }, policy: { decide: 1 } });
+      ws.from({ type: 'hello', device: { id: device, browser: 'Chrome on macOS', version: '1.3.0' }, policy: { decide: 1 }, ...hello });
       await vi.waitFor(() => expect(hellos.at(-1)?.ws).toBe(ws));
       return { ws, connection: hellos.at(-1)! };
     };
@@ -148,6 +148,44 @@ describe('connections', () => {
     expect(hub.pick('ada', 'task_1')).toBeUndefined();
     const second = await open('profile-2', 'grant_2');
     expect(hub.pick('ada', 'task_1')).toBe(second.connection);
+  });
+
+  it('after a drop, a command’s receipt is asked of the browser that is back (#1648): its own answer, or none', async () => {
+    const { hub, open } = hubWith();
+    const first = await open();
+    first.ws.dead = true;
+    const waiting = hub.commandOn(first.connection, { taskId: 'task_1', name: 'click', args: { uid: '1' } }, 60_000, 'cmd-1');
+    const second = await open();
+    expect(await waiting).toMatchObject({ ok: false, code: 'offline' });
+    // A closed socket sends nothing, and says so.
+    expect(await hub.commandOn(first.connection, { taskId: 'task_1', name: 'click', args: {} }, 1_000)).toMatchObject({ code: 'offline', unsent: true });
+    // An extension without receipts is not asked.
+    expect(await hub.receipt(second.connection, 'cmd-1', 1_000)).toBeUndefined();
+    // The same browser, now an extension that keeps receipts (1.3.x).
+    const capable = await open('profile-1', 'grant_1', { capabilities: { receipts: 1 } });
+    expect(capable.connection.receipts).toBe(true);
+    const asked = hub.receipt(capable.connection, 'cmd-1', 1_000);
+    const query = capable.ws.sent.at(-1);
+    expect(query).toMatchObject({ type: 'result-of', of: 'cmd-1' });
+    capable.ws.from({ type: 'result', id: query.id, ok: true, data: { receipt: 'done', answer: { type: 'result', id: 'cmd-1', ok: true, data: { clicked: 'Go' } } } });
+    expect(await asked).toEqual({ ok: true, data: { clicked: 'Go' } });
+    const none = hub.receipt(capable.connection, 'cmd-2', 1_000);
+    capable.ws.from({ type: 'result', id: capable.ws.sent.at(-1).id, ok: true, data: { receipt: 'unknown' } });
+    expect(await none).toBeUndefined();
+  });
+
+  it('a close ends a wait for its policy-ack at once, and tavya restarting closes with 1012 (#1648)', async () => {
+    const { hub, open, closes } = hubWith();
+    const { ws, connection } = await open();
+    connection.policy.version = connection.policy.acked + 1;
+    const started = Date.now();
+    const held = hub.policyHeld(connection, 10_000);
+    ws.close(1006);
+    expect(await held).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await open();
+    await hub.close();
+    expect(closes.at(-1)).toMatchObject({ code: 1012, endedBy: 'restarting' });
   });
 
   it('a close the extension sends, a revoked sign-in and tavya stopping each say who ended it', async () => {

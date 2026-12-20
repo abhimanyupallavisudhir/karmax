@@ -30,6 +30,15 @@ const TOKEN_MS = 15_000;
 /** How often the heartbeat looks, while the service worker runs (the 30 s alarm looks too when it was asleep). */
 const CHECK_MS = 10_000;
 const VERSION = chrome.runtime.getManifest().version;
+/** Receipts kept of the commands it ran (wiki features/person-devices § 3): tavya asks for one after a drop. */
+const RECEIPTS_KEPT = 50;
+/** Commands that only read: tavya sends them again after a drop, so they need no receipt (and a screenshot would fill storage). */
+const READS = new Set(['list_pages', 'take_snapshot', 'take_screenshot', 'list_console_messages', 'wait_for']);
+/** Closed by tavya restarting or updating (1001, 1012) or asking to come back later (1013): the first return is spread wider. */
+const BUSY_CODES = new Set([1001, 1012, 1013]);
+const BUSY_RETRY_MS = 8_000;
+/** How long a sign-in being given waits for tavya to come back before it is sent again (once, same giveId). */
+const GIVE_RECONNECT_MS = 90_000;
 
 let sitesList;
 const sensitiveSites = () => sitesList ??= fetch(chrome.runtime.getURL('lib/sites.json')).then((r) => r.json());
@@ -145,9 +154,10 @@ async function linkState(online, why) {
   await chrome.storage.session.set({ link: online ? { online, since: Date.now() } : { online, since: link?.online === false ? link.since : Date.now(), why } });
 }
 
+/** The next try at a random moment within the backoff (full jitter, at least 0.5 s): browsers dropped together (a tavya deploy) do not all come back at once. */
 function retry() {
   clearTimeout(retryTimer);
-  retryTimer = setTimeout(() => { retryTimer = undefined; void connect(); }, retryMs);
+  retryTimer = setTimeout(() => { retryTimer = undefined; void connect(); }, 500 + Math.random() * (retryMs - 500));
   retryMs = Math.min(retryMs * 2, 60_000);
 }
 
@@ -208,12 +218,15 @@ async function connect(now = false) {
     socket = ws;
     ws.onopen = async () => {
       lastHeard = Date.now();
-      const { stopped = false } = await local('stopped');
+      const { stopped = false, resumed } = await local(['stopped', 'resumed']);
       const map = await agents();
       // `policy.decide`: it asks tavya (decide()) before every action its rules flag, and acknowledges each policy it is sent.
-      ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped, policy: { decide: 1 },
+      // `resumed`: the person let agents back in while tavya was out of reach; `of` names the stop they lifted (tavya's own time for it).
+      ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped,
+        ...(!stopped && resumed ? { resumed } : {}), policy: { decide: 1 },
         // `credentials`: it types vault values tavya sends (fill_credential), checking the field's own frame first.
-        capabilities: { credentials: 1 },
+        // `receipts`: it keeps what each command did, and says so when asked (`result-of`) after a drop.
+        capabilities: { credentials: 1, receipts: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => {
@@ -223,7 +236,11 @@ async function connect(now = false) {
       void linkState(true);
       void onMessage(ws, event.data);
     };
-    ws.onclose = (event) => drop(ws, 1000, event.code === 1000 ? 'closed' : `closed (${event.code})`);
+    ws.onclose = (event) => {
+      // tavya restarting (a deploy): every browser comes back, spread over the first few seconds.
+      if (BUSY_CODES.has(event.code) && socket === ws) retryMs = Math.max(retryMs, BUSY_RETRY_MS);
+      drop(ws, 1000, event.code === 1000 ? 'closed' : `closed (${event.code})`);
+    };
   } finally { connecting = false; if (now) void badge(); }
 }
 
@@ -241,6 +258,16 @@ function request(op, args = {}, ms = 30_000) {
   });
 }
 
+/** A request sent again once, with the same arguments, if tavya dropped before answering it (it must be one tavya answers once). */
+async function requestAgain(op, args, ms) {
+  try { return await request(op, args, ms); } catch (error) {
+    if (!/Not connected|did not answer/.test(String(error?.message))) throw error;
+    const until = Date.now() + GIVE_RECONNECT_MS;
+    while (!live() && Date.now() < until) { if (!socket && !retryTimer) void connect(); await new Promise((resolve) => setTimeout(resolve, 1000)); }
+    return await request(op, args, ms);
+  }
+}
+
 async function onMessage(ws, data) {
   let message;
   try { message = JSON.parse(data); } catch { return; }
@@ -252,8 +279,11 @@ async function onMessage(ws, data) {
     clearTimeout(waiting.timer);
     return message.ok ? waiting.resolve(message.data) : waiting.reject(new Error(message.error || 'failed'));
   }
+  if (message.type === 'result-of') return reply(ws, { type: 'result', id: message.id, ok: true, data: await receiptOf(String(message.of ?? '')) });
   if (message.type === 'welcome' || message.type === 'policy') {
     await setLocal({ user: message.user ?? (await local('user')).user, policy: message.policy, consoleHosts: message.consoleHosts ?? [] });
+    // tavya has spoken on stopping: a Resume made while away is settled (taken, or a newer stop made elsewhere wins).
+    if (message.policy) await chrome.storage.local.remove('resumed');
     if (message.policy?.stopped && !(await local('stopped')).stopped) await stopAll('stopped from tavya', false);
     if (message.policy && !message.policy.stopped && (await local('stopped')).stopped) await setLocal({ stopped: false });
     // Held from now on: until tavya hears this, it treats every action from this browser as one to ask about.
@@ -262,15 +292,51 @@ async function onMessage(ws, data) {
   }
   if (message.type === 'command') {
     const started = Date.now();
+    const kept = typeof message.id === 'string' && !READS.has(message.name) && message.task?.id;
+    if (kept) await keepReceipt(message.id, { state: 'running' });
+    let answer;
     try {
-      const data = await run(message);
-      reply(ws, { type: 'result', id: message.id, ok: true, data });
+      answer = { type: 'result', id: message.id, ok: true, data: await run(message) };
     } catch (error) {
-      reply(ws, { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra });
+      answer = { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra };
     } finally {
       if (Date.now() - started > 0) void badge();
     }
+    if (kept) await keepReceipt(message.id, { state: 'done', answer });
+    // On the socket it came on: if that one died meanwhile, tavya asks the one that is back (`result-of`).
+    reply(ws, answer);
   }
+}
+
+// ── receipts (wiki features/person-devices § 3) ─────────────────────────────
+// What each command that acts did, kept in session storage (it outlives the
+// service worker, not the browser): after a drop, tavya asks for a command's
+// receipt instead of sending a click twice. A command still running is waited
+// for; one whose run this service worker never finished (it was stopped) has no
+// receipt, and the agent checks the page.
+const running = new Map();
+let receiptsWrite = Promise.resolve();
+function keepReceipt(id, receipt) {
+  if (receipt.state === 'running') { let done; running.set(id, { promise: new Promise((resolve) => { done = resolve; }), done }); }
+  else { running.get(id)?.done(); running.delete(id); }
+  const next = receiptsWrite.then(async () => {
+    const { receipts = {} } = await chrome.storage.session.get('receipts');
+    receipts[id] = { ...receipt, at: Date.now() };
+    const ids = Object.keys(receipts).sort((a, b) => receipts[a].at - receipts[b].at);
+    for (const old of ids.slice(0, Math.max(0, ids.length - RECEIPTS_KEPT))) delete receipts[old];
+    await chrome.storage.session.set({ receipts });
+  });
+  receiptsWrite = next.catch(() => {});
+  return next;
+}
+
+async function receiptOf(id) {
+  await receiptsWrite;
+  const read = async () => (await chrome.storage.session.get('receipts')).receipts?.[id];
+  let receipt = await read();
+  if (receipt?.state === 'running' && running.has(id)) { await running.get(id).promise; receipt = await read(); }
+  if (receipt?.state === 'done') return { receipt: 'done', answer: receipt.answer };
+  return { receipt: receipt ? 'interrupted' : 'unknown' };
 }
 
 // ── policy ────────────────────────────────────────────────────────────────
@@ -366,6 +432,7 @@ async function releaseAll(reason) {
 
 async function stopAll(reason, tell = true) {
   await setLocal({ stopped: true });
+  await chrome.storage.local.remove('resumed');
   await releaseAll('stopped');
   await record({ action: 'stop', outcome: reason });
   if (tell && socket?.readyState === 1) socket.send(JSON.stringify({ type: 'stop' }));
@@ -373,11 +440,13 @@ async function stopAll(reason, tell = true) {
 }
 
 async function resume() {
-  await setLocal({ stopped: false });
+  // Away from tavya, the Resume is kept and said in the next hello, naming the stop it lifts.
+  const { policy } = await local('policy');
+  await setLocal({ stopped: false, ...(live() ? {} : { resumed: { of: policy?.stoppedAt ?? null, at: Date.now() } }) });
   const map = await agents();
   for (const task of Object.values(map.tasks)) if (task.groupId !== undefined)
     await chrome.tabGroups.update(task.groupId, { title: `tavya #${task.num ?? '?'}` }).catch(() => {});
-  if (socket?.readyState === 1) socket.send(JSON.stringify({ type: 'resume' }));
+  if (live()) socket.send(JSON.stringify({ type: 'resume' }));
   await badge();
 }
 
@@ -893,7 +962,8 @@ async function giveOnce() {
         fitted = fitSession(fitted.saved, { limit });
       }
     }
-    const answer = await request('handover-give', { taskId, site, scope, ...body }, 60_000);
+    // Sent again once after a drop, under the same giveId: tavya answers it once (never a second sign-in).
+    const answer = await requestAgain('handover-give', { taskId, site, scope, giveId: crypto.randomUUID(), ...body }, 60_000);
     return await finish({ given: answer.given, omitted: [...omitted, ...fitted.omitted], cookies: fitted.saved.cookies.length });
   } catch (error) {
     return await finish({ error: String(error?.message ?? error) });

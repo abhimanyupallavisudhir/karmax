@@ -96,6 +96,8 @@ beforeEach(() => {
   sessionArea = {};
   fetches = [];
   fetchAnswer = async () => new Response('{}', { status: 500 });
+  // The backoff's jitter at its top (each wait = the whole backoff), unless a test says otherwise.
+  vi.spyOn(Math, 'random').mockReturnValue(1);
   for (const key of ['chrome', 'WebSocket', 'self', 'fetch']) saved[key] = (globalThis as any)[key];
   Object.assign(globalThis, {
     chrome: fakeChrome(), WebSocket: FakeSocket, self: new EventTarget(),
@@ -105,6 +107,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   for (const [key, value] of Object.entries(saved)) {
     if (value === undefined) delete (globalThis as any)[key]; else (globalThis as any)[key] = value;
   }
@@ -225,5 +228,125 @@ describe('the extension notices a dead connection (tavya #1644)', () => {
     expect(fetches).toHaveLength(2);
     expect(FakeSocket.all).toHaveLength(1);
     expect(FakeSocket.all[0]!.protocols).toEqual(['tavya-browser.v1', 'tva_new']);
+  });
+});
+
+/** A message from the popup, answered as the popup would be. */
+async function popupSays(message: Record<string, unknown>): Promise<Record<string, any>> {
+  const [onMessage] = listeners['runtime.onMessage']!;
+  return new Promise((resolve) => onMessage!(message, { id: 'ext', url: 'chrome-extension://ext/popup.html' }, resolve));
+}
+
+describe('the extension comes back by itself, and nothing is done twice (tavya #1648)', () => {
+  it('every reconnect waits a random moment within the backoff (at least 0.5 s), so browsers dropped together spread out', async () => {
+    const close = async (ws: FakeSocket, code = 1006) => { ws.readyState = 3; ws.onclose?.({ code }); await vi.advanceTimersByTimeAsync(0); };
+    vi.mocked(Math.random).mockReturnValue(0);
+    await start();
+    await close(FakeSocket.all[0]!);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(FakeSocket.all).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.all).toHaveLength(2);
+    // Half-way into a 2 s backoff: 1.25 s.
+    vi.mocked(Math.random).mockReturnValue(0.5);
+    await close(FakeSocket.all[1]!);
+    await vi.advanceTimersByTimeAsync(1_249);
+    expect(FakeSocket.all).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.all).toHaveLength(3);
+  });
+
+  it('tavya restarting (a deploy, 1012) spreads the return over the first 8 s, and a welcome resets it', async () => {
+    await start();
+    await welcomed(FakeSocket.all[0]!);
+    const ws = FakeSocket.all[0]!;
+    ws.readyState = 3;
+    ws.onclose?.({ code: 1012 });
+    await vi.advanceTimersByTimeAsync(7_999);
+    expect(FakeSocket.all).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.all).toHaveLength(2);
+    await welcomed(FakeSocket.all[1]!);
+    FakeSocket.all[1]!.readyState = 3;
+    FakeSocket.all[1]!.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(FakeSocket.all).toHaveLength(3);
+  });
+
+  it('says it keeps receipts; a command that acted, answered into a dead socket, is told from its receipt on the next one — a read keeps none', async () => {
+    await start();
+    const first = FakeSocket.all[0]!;
+    await welcomed(first);
+    expect(first.sent[0]).toMatchObject({ type: 'hello', capabilities: { credentials: 1, receipts: 1 } });
+    first.from({ type: 'command', id: 'cmd-1', name: 'close_page', args: { page_id: 7 }, task: { id: 'task_1', num: 1 } });
+    first.from({ type: 'command', id: 'cmd-2', name: 'list_pages', args: {}, task: { id: 'task_1', num: 1 } });
+    await vi.advanceTimersByTimeAsync(0);
+    const answered = first.sent.find((m) => m.type === 'result' && m.id === 'cmd-1');
+    expect(answered).toBeTruthy();
+    // The route dies (nothing more heard); the heartbeat drops it, and the next socket is asked.
+    await vi.advanceTimersByTimeAsync(61_000);
+    const second = FakeSocket.all.at(-1)!;
+    expect(second).not.toBe(first);
+    await welcomed(second);
+    for (const of of ['cmd-1', 'cmd-2', 'never-sent']) second.from({ type: 'result-of', id: `q-${of}`, of });
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = (of: string) => second.sent.find((m) => m.type === 'result' && m.id === `q-${of}`);
+    expect(asked('cmd-1')).toEqual({ type: 'result', id: 'q-cmd-1', ok: true, data: { receipt: 'done', answer: answered } });
+    expect(asked('cmd-2')!.data).toEqual({ receipt: 'unknown' });
+    expect(asked('never-sent')!.data).toEqual({ receipt: 'unknown' });
+  });
+
+  it('keeps the last 50 receipts only', async () => {
+    await start();
+    const ws = FakeSocket.all[0]!;
+    await welcomed(ws);
+    for (let i = 0; i < 55; i++) {
+      ws.from({ type: 'command', id: `cmd-${i}`, name: 'close_page', args: { page_id: 7 }, task: { id: 'task_1', num: 1 } });
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(Object.keys(sessionArea.receipts)).toHaveLength(50);
+    expect(sessionArea.receipts['cmd-4']).toBeUndefined();
+    expect(sessionArea.receipts['cmd-54']).toMatchObject({ state: 'done' });
+  });
+
+  it('a Resume made while tavya was out of reach is said in the next hello, naming the stop it lifts; tavya’s answer settles it', async () => {
+    await start();
+    const first = FakeSocket.all[0]!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(0);
+    first.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 1234 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localArea.stopped).toBe(true);
+    // The route dies; the person clicks Resume meanwhile (nothing is sent into the dead socket).
+    await vi.advanceTimersByTimeAsync(61_000);
+    const sentBefore = first.sent.length;
+    expect(await popupSays({ type: 'resume' })).toEqual({ ok: true });
+    expect(first.sent).toHaveLength(sentBefore);
+    expect(localArea).toMatchObject({ stopped: false, resumed: { of: 1234 } });
+    const second = FakeSocket.all.at(-1)!;
+    second.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second.sent[0]).toMatchObject({ type: 'hello', stopped: false, resumed: { of: 1234 } });
+    second.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: false } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localArea.resumed).toBeUndefined();
+    expect(localArea.stopped).toBe(false);
+  });
+
+  it('a newer stop made elsewhere wins over a Resume made away: tavya still says stopped, and it stops again', async () => {
+    await start();
+    const first = FakeSocket.all[0]!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(0);
+    first.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 1234 } });
+    await vi.advanceTimersByTimeAsync(61_000);
+    await popupSays({ type: 'resume' });
+    const second = FakeSocket.all.at(-1)!;
+    second.open();
+    await vi.advanceTimersByTimeAsync(0);
+    second.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 5678 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localArea).toMatchObject({ stopped: true });
+    expect(localArea.resumed).toBeUndefined();
   });
 });
