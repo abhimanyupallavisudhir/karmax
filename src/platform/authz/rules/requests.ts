@@ -389,7 +389,7 @@ async function elicitation(engine: AuthorizationEngine, principal: Principal, ac
     : (await engine.holders(request.organizationId ?? organizationId, [{ capabilities: [deciders.capability], ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }]))
       .map((holder) => holder.slice('user:'.length)) };
   // A person's browser's card keeps the route it was given when asked (wiki features/browser-extension § Who answers).
-  const policy = action.policy ?? (request.source.kind === 'browser' ? (request.policy === 'avatar' ? 'avatar' : 'ask')
+  const policy = action.policy ?? (request.source.kind === 'autonomy' ? 'ask' : request.source.kind === 'browser' ? (request.policy === 'avatar' ? 'avatar' : 'ask')
     : request.source.accountId ? (await elicitationPolicy(store, request.source.accountId)).policy : 'ask');
   return judgeElicitation(audience, request, policy, verb, elicitationAnswerer(engine, principal, request.organizationId ?? organizationId));
 }

@@ -9,6 +9,14 @@
  * person's own card (Money at the card, within budget) and a Lending ask (an
  * own task's permission request, Lending: Do).
  *
+ * Phase 3 (wiki features/autonomy § What agents did as you, § Burst brake):
+ * every call is an allowed outward action, so decide() also counts it for the
+ * burst brake and queues its row for agent_actions (written in batches off the
+ * call's path; those writes run in this process during the measurement, as in
+ * production). Calls rotate over enough tasks that none passes the brake's
+ * 20 in 10 minutes. `evaluate` is the same judgment with neither, for the
+ * difference; at the end every allowed call must be in the log.
+ *
  * - warm: the person's table, the task chain and the Authorizer cached (what a
  *   working task sees: every read is a Map lookup).
  * - cold: every cache dropped before each call, so each decide() reads the
@@ -26,9 +34,10 @@ import path from 'node:path';
 import pg from 'pg';
 import { Store } from '../src/store/db.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
-import type { Action, Actor } from '../src/platform/autonomy/decide.js';
+import { outwardAllow, type Action, type Actor } from '../src/platform/autonomy/decide.js';
 import { classifyAppTool } from '../src/domain/app-catalogue.js';
 import { itemPlace } from '../src/platform/autonomy/items.js';
+import { BURST } from '../src/platform/autonomy/brake.js';
 
 const calls = Number(process.argv[2] ?? 20_000);
 const postgresUrl = process.argv[3] ?? process.env.KARMAX_TEST_POSTGRES_URL;
@@ -65,11 +74,21 @@ try {
     ] as never[]),
     cells: { act: 'ask', lending: 'do' },
   }), { by: 'user:ada', via: 'profile', mayLoosen: true });
-  const parent = await store.createTask({ projectId: project.id, title: 'Parent', workflow: 'just-do', workflowVersion: '1',
-    createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', autonomy: 'full' } }); // (a field of its own; Balanced's would ask what the person's exceptions allow)
-  const task = await store.createTask({ projectId: project.id, title: 'Child', workflow: 'just-do', workflowVersion: '1',
-    createdBy: { kind: 'user', userId: 'ada' }, parentTaskId: parent.id, params: { prompt: '', autonomy: 'same' } } as never);
-  const actor: Actor = { taskId: task.id, personUserId: 'ada', organizationId: org, projectId: project.id, principal: `task:${task.id}` };
+  const warmup = 2_000, coldCalls = Math.min(calls, 5_000), quietCalls = Math.min(calls, 5_000) + Math.min(calls, 2_000);
+  // Phase 2's surfaces, each: a JIT warm-up, warm and cold (three of them outward, so counted by the brake too).
+  const surfaceWarmup = 500, surfaceWarm = Math.min(calls, 5_000), surfaceCold = Math.min(calls, 2_000), outwardSurfaces = 3;
+  // At most BURST.actions calls per task tree over the whole run (one of them the first touch below): the brake counts
+  // per root of the task chain, so each child has a parent of its own, and the brake counts, never trips.
+  const taskCount = Math.ceil((warmup + calls + coldCalls + quietCalls + outwardSurfaces * (surfaceWarmup + surfaceWarm + surfaceCold)) / (BURST.actions - 1)) + 1;
+  const actors: Actor[] = [];
+  for (let i = 0; i < taskCount; i++) {
+    const parent = await store.createTask({ projectId: project.id, title: `Parent ${i}`, workflow: 'just-do', workflowVersion: '1',
+      createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', autonomy: 'full' } }); // (a field of its own; Balanced's would ask what the person's exceptions allow)
+    const task = await store.createTask({ projectId: project.id, title: `Child ${i}`, workflow: 'just-do', workflowVersion: '1',
+      createdBy: { kind: 'user', userId: 'ada' }, parentTaskId: parent.id, params: { prompt: '', autonomy: 'same' } } as never);
+    actors.push({ taskId: task.id, personUserId: 'ada', organizationId: org, projectId: project.id, principal: `task:${task.id}` });
+  }
+  const action: Action = { surface: 'browser', row: 'act', kind: 'send', place: { kind: 'site', key: 'site100.example' }, what: 'Send', outward: true };
   const owner = { kind: 'user' as const, userId: 'ada' };
   const account = { id: 'conn_1', label: 'ada@gmail' };
   const app = (tool: string, args: Record<string, unknown>) => () => {
@@ -87,27 +106,57 @@ try {
     'lending (permission)': () => ({ surface: 'permission', row: 'lending', kind: 'lend', owner, what: 'Lend project:write', outward: true }),
   };
 
-  const run = async (make: () => Action, cold: boolean, n: number) => {
+  let next = 0, allowed = 0;
+
+  // quiet: the log's previous write finished before each timed call (decide()'s own cost); else rows are written
+  // while calls run, at this loop's rate (tens of thousands a second: far more write load than a person's agents make).
+  const run = async (cold: boolean, n: number, how: 'decide' | 'evaluate' = 'decide', quiet = false, make: () => Action = () => action) => {
     const samples: number[] = [];
     for (let i = 0; i < n; i++) {
-      if (cold) { tables.forget(); autonomy.forgetTask(); autonomy.forgetAuthorizer(); }
+      const actor = how === 'decide' ? actors[next++ % actors.length]! : actors[0]!;
+      if (quiet) {
+        await autonomy.deps.actions!.flush();
+        // Its caches (the table's 1 s, the brake record's as long, the chain's 2 s) warm again after the wait, as for a task acting now.
+        if (!cold) { await autonomy.evaluate(actor, action); await autonomy.deps.brake!.prime('ada', (await autonomy.chainOf(actor.taskId)).root); }
+      }
+      // Cold: as after a restart, the brake's counts too (each task's window is read from agent_actions again).
+      if (cold) { tables.forget(); autonomy.forgetTask(); autonomy.forgetAuthorizer(); autonomy.deps.brake!.forget(); }
       const start = process.hrtime.bigint();
-      const verdict = await autonomy.decide(actor, make());
+      const act = make();
+      const verdict = how === 'decide' ? await autonomy.decide(actor, act) : await autonomy.evaluate(actor, act);
       samples.push(micros(process.hrtime.bigint() - start));
       if (verdict.verdict !== 'allow') throw new Error(`unexpected verdict ${JSON.stringify(verdict)}`);
+      if (how === 'decide' && outwardAllow(act)) allowed++;
     }
     samples.sort((a, b) => a - b);
     return { calls: n, p50_us: +percentile(samples, 0.5).toFixed(2), p95_us: +percentile(samples, 0.95).toFixed(2), p99_us: +percentile(samples, 0.99).toFixed(2) };
   };
-  const bySurface: Record<string, { warm: Awaited<ReturnType<typeof run>>; cold: Awaited<ReturnType<typeof run>> }> = {};
+  // JIT warm-up; every task touched once, so its chain and brake count are cached (a working task's view).
+  for (const actor of actors) { await autonomy.decide(actor, action); allowed++; }
+  await run(false, warmup);
+  await run(false, warmup, 'evaluate');
+  const evaluateWarm = await run(false, calls, 'evaluate');
+  const warm = await run(false, calls);
+  const quietWarm = await run(false, Math.min(calls, 5_000), 'decide', true);
+  const cold = await run(true, coldCalls);
+  const quietCold = await run(true, Math.min(calls, 2_000), 'decide', true);
+  // Every surface (phase 2), with the log and the brake on as for the browser.
+  const bySurface: Record<string, { warm: Awaited<ReturnType<typeof run>>; cold: Awaited<ReturnType<typeof run>> }> = { browser: { warm, cold } };
   for (const [surface, make] of Object.entries(surfaces)) {
-    await run(make, false, 2_000); // JIT warm-up
-    bySurface[surface] = { warm: await run(make, false, calls), cold: await run(make, true, Math.min(calls, 5_000)) };
+    if (surface === 'browser') continue;
+    await run(false, surfaceWarmup, 'decide', false, make);
+    bySurface[surface] = { warm: await run(false, surfaceWarm, 'decide', false, make), cold: await run(true, surfaceCold, 'decide', false, make) };
   }
-  const { warm, cold } = bySurface.browser!;
-  const met = Object.values(bySurface).every((r) => r.warm.p50_us < 50 && r.warm.p95_us < 2_000 && r.cold.p95_us < 2_000);
-  const result = { store: name, at: new Date().toISOString(), node: process.version, exceptions: 202, warm, cold, surfaces: bySurface,
-    targets: { p50_us: 50, p95_us: 2_000 }, met };
+  const flushStart = process.hrtime.bigint();
+  await autonomy.deps.actions!.flush();
+  const flushMs = +(micros(process.hrtime.bigint() - flushStart) / 1000).toFixed(1);
+  let logged = 0;
+  for (const actor of actors) logged += (await store.agentActions('ada', { taskId: actor.taskId, limit: 100 })).length;
+  if (logged !== allowed) throw new Error(`logged ${logged} of ${allowed} allowed calls`);
+  const result = { store: name, at: new Date().toISOString(), node: process.version, exceptions: 202, tasks: taskCount,
+    logging: true, burstBrake: true, warm, cold, quietWarm, quietCold, evaluateWarm, surfaces: bySurface, logged, lastFlushMs: flushMs,
+    targets: { p50_us: 50, p95_us: 2_000 }, met: quietWarm.p50_us < 50 && quietWarm.p95_us < 2_000 && quietCold.p95_us < 2_000
+      && Object.values(bySurface).every((r) => r.warm.p95_us < 2_000 && r.cold.p95_us < 2_000) };
   console.log(JSON.stringify(result, null, 2));
   const out = path.join('benchmarks', 'results', `autonomy-decide-${name}.json`);
   fs.mkdirSync(path.dirname(out), { recursive: true });

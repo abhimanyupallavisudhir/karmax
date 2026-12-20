@@ -356,6 +356,13 @@ async function main() {
     const phase2 = await (await import('./platform/autonomy/migration-phase2.js')).migrateAutonomyPhase2(store, createAutonomy(store).deps.tables);
     if (phase2) console.log(`  • Autonomy phase 2: ${phase2.people} person(s) ${JSON.stringify(phase2.byPreset)}, exceptions ${JSON.stringify(phase2.exceptions)}, Lending Do ${phase2.lendingDo} (+${phase2.lendingFull} Full), ${phase2.lendingPinned} kept asking, ${phase2.autoApprovePartial} with Approve all in some organizations only; per organization ${JSON.stringify(phase2.byOrganization)}`);
   } catch (error) { console.error(`  • Autonomy phase 2 migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Stop all lives in the table only: a Stop the browser's record still holds (before Autonomy, or written by a release
+  // draining beside this one) moves there, never widening (wiki features/autonomy § Stop all). Every boot.
+  try {
+    const { createAutonomy } = await import('./platform/autonomy/index.js');
+    const stops = await (await import('./platform/person-browser.js')).migrateLegacyStops(store, createAutonomy(store).deps.tables);
+    if (stops) console.log(`  • Stop all: ${stops} Stop(s) stored in a browser's settings moved into the person's Autonomy table`);
+  } catch (error) { console.error(`  • Stop all migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
   try {

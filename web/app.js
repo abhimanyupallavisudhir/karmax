@@ -6949,6 +6949,8 @@ async function boot() {
   // Account email (confirmation, password reset) only when the installation can send it.
   S.emailDelivery = session.emailDelivery === true;
   S.missedAlert = session.missedAlert || null;
+  // Stop all (wiki features/autonomy § Stop all): one banner on every page while it is on.
+  S.autonomyStopped = session.autonomyStopped || null;
   // Accounts linked to this one (Profile → Notifications): their urgent asks alert here too.
   S.linkedAccounts = session.linkedAccounts || 0;
   // Preferences that follow the person to every device (GET|PATCH /api/user/preferences).
@@ -8746,6 +8748,7 @@ function renderShell() {
       <button class="btn primary mobile-ask" id="mobile-ask" type="button" aria-haspopup="dialog" title="Ask ${esc(siteName())} — no computer, starts in seconds">${ICON.chat}<span>Ask</span></button>
     </div>
     ${verificationBanner()}
+    ${stoppedBanner()}
     <div class="body">
       <div class="rail" id="rail">
         <div class="rail-head">
@@ -38106,6 +38109,7 @@ function elicitationRows(cards, { history = false } = {}) {
   S.elicitDrafts ||= {};
   const row = (card) => {
     if (card.source?.kind === 'browser') return browserAskRow(card);
+    if (card.source?.kind === 'autonomy') return brakeAskRow(card);
     const may = card.mayDecide === true && !requestHeld(card);
     const app = card.source?.label || 'this app';
     // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
@@ -38187,6 +38191,19 @@ function browserAskRow(card) {
     title: KarmaxMarkdown.renderMarkdown(card.message), why: card.autonomy?.why, note: card.autonomy?.note, noAuthorizer: card.autonomy?.noAuthorizer,
     buttons: may ? [{ label: ASK_ALLOW[kind] || 'Allow once', primary: true, tip: ASK_ALLOW_TIP[kind], attr: 'data-elicit-act="accept"' }, { label: 'Deny', attr: 'data-elicit-act="decline"' }] : [],
     shortcuts: may ? card.autonomy?.shortcuts : [], waitingOn: card.waitingOn, held: requestHeld(card) ? card : undefined,
+  });
+}
+/** The burst brake's card: one per spike, the person's alone (wiki features/autonomy § Burst brake). */
+function brakeAskRow(card) {
+  const may = card.mayDecide === true && card.status === 'open';
+  return askCard({
+    attrs: `data-elicitation="${esc(card.id)}" data-ask-card="${esc(card.id)}" data-ask-task="${esc(card.taskId || '')}"`,
+    head: `${ICON_STOP} Burst brake ${policyTip('This task did an unusual amount as you in a short time, so it is paused until you look. Switch the brake off in Profile → Autonomy.')}`,
+    chips: card.status !== 'open' ? ` <span class="chip">${card.status === 'accepted' ? 'Let go on' : 'Kept paused'}</span>` : '',
+    title: KarmaxMarkdown.renderMarkdown(card.message),
+    buttons: may ? [{ label: 'Let it go on', primary: true, tip: 'It may act as you again; the brake watches for the next spike.', attr: 'data-elicit-act="accept"' },
+      { label: 'Keep paused', tip: 'Its outward actions stay refused until you let it go on (Profile → Autonomy).', attr: 'data-elicit-act="decline"' }] : [],
+    waitingOn: card.waitingOn,
   });
 }
 /** Always ▾'s menu, under its button and inside the window (fixed: the lists it sits in clip what overflows them). */
@@ -38295,7 +38312,7 @@ function wireElicitationActions(root, taskId, onDone) {
           { method: 'POST', body: JSON.stringify(body) });
         delete S.elicitDrafts?.[id];
         KarmaxMarkdown.forgetTextBoxes(`form:elicit-${id}`);
-        toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.source?.kind === 'autonomy' ? 'Going on' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : card?.source?.kind === 'autonomy' ? 'Kept paused' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
         await onDone?.();
       } catch (error) {
         row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
@@ -38607,10 +38624,10 @@ async function hydratePersonalBrowser(card) {
   box.innerHTML = (browsers || `<div class="setting-row"><span class="setting-label setting-muted">No browser yet</span><span class="setting-value"></span>
       <span class="setting-actions"><a class="btn sm" href="/download#in-your-browser" data-spa>Get the extension</a></span></div>`)
     + `<div class="setting-row personal-row">
-        <span class="setting-label">${view.stopped ? '<span class="chip failed">Agents stopped</span>' : 'Who may use it'}</span>
+        <span class="setting-label">${view.stopped ? '<span class="chip failed">All agents stopped</span>' : 'Who may use it'}</span>
         <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
-        <span class="setting-actions">${view.stopped ? '<button type="button" class="btn sm" data-browser-stop="resume">Let agents back in</button>'
-          : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="Stop every agent in all your browsers now">Stop agents</button>`}</span></div>
+        <span class="setting-actions">${view.stopped ? `<a class="btn sm" data-spa href="${profileRoute()}#autonomy" title="Stop all is on: only you can let agents act again">Resume…</a>`
+          : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="${esc('Stop all: stops every agent acting as you, in your browsers and everywhere else. Only you can resume.')}">Stop all</button>`}</span></div>
       ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
       <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>
       ${view.history?.length ? `<details class="relay-history browser-history"><summary>Connection</summary>
@@ -38619,7 +38636,8 @@ async function hydratePersonalBrowser(card) {
     send(`/api/user/browser/devices/${encodeURIComponent(button.dataset.browserSignout)}`, { method: 'DELETE' }, 'Signed out')));
   box.querySelector('[data-browser-stop]')?.addEventListener('click', (event) => {
     const stop = event.currentTarget.dataset.browserStop === 'stop';
-    void send('/api/user/browser/stop', { method: 'POST', body: JSON.stringify({ stopped: stop }) }, stop ? 'Agents stopped' : 'Agents may work again');
+    void send('/api/user/browser/stop', { method: 'POST', body: JSON.stringify({ stopped: stop }) }, stop ? 'All agents stopped' : 'Agents may act again')
+      .then(() => api('/api/user/autonomy').then((v) => setAutonomyStopped(v.stopped)).catch(() => {}));
   });
   box.querySelectorAll(`select[${attr}][data-sharing]`).forEach((select) => select.addEventListener('change', () =>
     send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ sharing: { [select.dataset.sharing]: select.value } }) }, 'Saved')));
@@ -42136,9 +42154,14 @@ const AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read freely and ask bef
 const AUTONOMY_CELLS = [['do', 'Do'], ['authorizer', 'Authorizer'], ['ask', 'Ask me']];
 const AUTONOMY_KIND_WORDS = { open: 'open', download: 'downloads', upload: 'uploads', send: 'send', post: 'post', delete: 'delete', purchase: 'pay', account: 'account changes', share: 'lend',
   use: 'use', reveal: 'see', answer: 'its questions', lend: 'lend', connect: 'connect' };
+// "What agents did as you": the surfaces and their words (filters and rows).
+const AUTONOMY_SURFACES = [['browser', 'Browser'], ['app', 'Apps'], ['vault', 'Vault'], ['spend', 'Payments'], ['permission', 'Permissions'],
+  ['authorization', 'Authorizations'], ['repository', 'Repositories'], ['connection', 'Connections'], ['relay', 'My computer'], ['elicitation', 'App questions'], ['settings', 'Your settings']];
+const AUTONOMY_SINCE = [['', 'Last 90 days'], ['1', 'Today'], ['7', 'Last 7 days'], ['30', 'Last 30 days']];
+const AUTONOMY_NO_UNDO = 'Can’t be undone here: the site or app offers no way back. Open the task, or the site, to set it right.';
 function profileAutonomyPane() {
   return `<div class="personal-section autonomy-pane" id="profile-autonomy" data-personal="autonomy">
-      <div class="section-sub">Autonomy ${conceptTip('autonomy')}</div>
+      <div class="section-sub autonomy-head">Autonomy ${conceptTip('autonomy')}<span class="autonomy-stop-slot"></span></div>
       <div class="setting-rows autonomy-body">Loading…</div>
       <div class="setting-rows personal-avatars" data-personal="avatars" aria-label="Authorizer">Loading…</div>
       <div class="section-sub">As a task’s Authorizer ${conceptTip('task-authorizer')}</div>
@@ -42199,16 +42222,33 @@ async function hydrateProfileAutonomy() {
     return `<div class="browser-log-row" data-authorizer-decision="${esc(d.cardId)}"><time class="setting-muted" title="${esc(new Date(d.ts).toLocaleString())}">${esc(fmtAgo(d.ts))}</time>${task}
       <span>${esc(d.question)}</span><span class="chip ${d.answer === 'allowed' ? 'done' : 'failed'}" title="${esc(by)}">${d.answer === 'allowed' ? 'Allowed' : 'Declined'}</span></div>`;
   }).join('');
-  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task-agent:([^:]+)/.test(by) ? 'An agent for you' : by.startsWith('user:') ? 'Someone' : by;
+  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task(?:-agent)?:([^:]+)/.test(by) ? 'An agent for you' : by.startsWith('user:') ? 'Someone' : by;
   const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
       <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' ? `<button type="button" class="btn sm" data-autonomy-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
-  // No Burst brake switch yet: phase 3 makes the brake act, and shows it then (its stored field, burstBrake, stays).
-  box.innerHTML = `<div class="setting-row"><span class="setting-label">Preset ${policyTip('How much agents do as you without asking, in every task. A task can be set stricter, never looser.')}</span>
+  // Stop all: one button at the top; stopped, one line saying so with Resume (yours alone).
+  const stopSlot = pane.querySelector('.autonomy-stop-slot');
+  if (stopSlot) stopSlot.innerHTML = view.stopped ? '' : `<button type="button" class="btn sm danger autonomy-stop" data-autonomy-stop="stop" title="${esc('Stops every agent acting as you, everywhere: your browser, apps, logins, payments and access. Tasks are told. Only you can resume.')}">${ICON_STOP}Stop all</button>`;
+  const stoppedBy = view.stopped ? who(view.stopped.by) : '';
+  const stoppedLine = view.stopped ? `<div class="autonomy-stopped" role="status">${ICON_STOP}<span><b>All agents stopped</b> <span class="setting-muted">· ${esc(fmtAgo(view.stopped.at))}${stoppedBy !== 'You' ? ` · by ${esc(stoppedBy.toLowerCase())}` : ''}</span></span>
+      <button type="button" class="btn sm primary" data-autonomy-stop="resume" title="Agents acting as you may act again, as your table says.">Resume</button></div>` : '';
+  const paused = (view.paused || []).map((p) => {
+    const project = p.projectId ? projectById(p.projectId) : undefined;
+    const task = p.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: p.taskId, num: p.taskNum }))}" data-spa>#${esc(p.taskNum)}</a>` : `#${esc(p.taskNum ?? '?')}`;
+    return `<div class="setting-row personal-row autonomy-paused" data-autonomy-paused="${esc(p.taskId)}"><span class="setting-label"><span class="personal-what"><span class="personal-name">${task} ${esc(p.taskTitle || '')}</span>
+        <span class="personal-sites setting-muted">${esc(p.summary)}</span></span></span>
+      <span class="setting-value"><span class="chip ${p.state === 'held' ? 'failed' : 'waiting'}" title="${esc(p.state === 'held' ? 'You kept it paused: what it does outward for you is refused.' : 'Its outward actions wait for your answer on its card.')}">${p.state === 'held' ? 'Kept paused' : 'Paused'}</span></span>
+      <span class="setting-actions"><button type="button" class="btn sm" data-autonomy-release="${esc(p.taskId)}">Let it go on</button></span></div>`;
+  }).join('');
+  const brake = `<div class="setting-row"><span class="setting-label">Burst brake ${policyTip('Pauses a task and asks you once when it suddenly does a lot as you: more than 20 things in 10 minutes, or messages to more than 10 new people. Only you can turn it off.')}</span>
+      <span class="setting-value"><label class="switch"><input type="checkbox" data-autonomy-brake aria-label="Burst brake"${view.burstBrake ? ' checked' : ''}></label></span><span class="setting-actions"></span></div>${paused}`;
+  box.innerHTML = `${stoppedLine}<div class="setting-row"><span class="setting-label">Preset ${policyTip('How much agents do as you without asking, in every task. A task can be set stricter, never looser.')}</span>
       <span class="setting-value">${presets}</span><span class="setting-actions"></span></div>
+    ${brake}
     ${view.breaches ? `<div class="setting-row"><span class="setting-label">Paused for acting without asking ${policyTip('An older tavya extension did something your settings ask about without asking. That task was paused in your browser until you let it go on. Update the extension.')}</span><span class="setting-value"><span class="chip failed">${esc(view.breaches)}</span></span><span class="setting-actions"></span></div>` : ''}
     <div class="autonomy-more">
       <details class="autonomy-customize"${view.customized ? ' open' : ''}><summary>Customize table</summary>${table}</details>
       <details class="autonomy-exceptions"${(view.exceptions || []).length ? '' : ''}><summary>Exceptions (${(view.exceptions || []).length}) ${policyTip('Where your table says something else: a site, an app or one of your things (a login, a card, an account) always allowed, asked about or blocked.')}</summary>${exceptions}${addException}</details>
+      <details class="autonomy-log" open><summary>What agents did as you ${policyTip('What agents did for you without asking: sends, posts, payments, access lent, and changes to your settings. Reading is not listed. Kept 90 days.')}</summary><div class="autonomy-log-body">Loading…</div></details>
       ${decisions ? `<details class="browser-log browser-authorizer-decisions"><summary>Decided by your Authorizer</summary>${decisions}</details>` : ''}
       ${changes ? `<details class="browser-log autonomy-history"><summary>History</summary>${changes}</details>` : ''}
     </div>`;
@@ -42232,7 +42272,85 @@ async function hydrateProfileAutonomy() {
     catch (error) { toast(plainError(error), true); }
     await hydrateProfileAutonomy();
   }));
+  pane.querySelectorAll('[data-autonomy-stop]').forEach((button) => button.addEventListener('click', async () => {
+    const stop = button.dataset.autonomyStop === 'stop';
+    button.disabled = true;
+    try {
+      const after = await api('/api/user/autonomy/stop', { method: 'POST', body: JSON.stringify({ stopped: stop }) });
+      setAutonomyStopped(after.stopped);
+      toast(stop ? 'All agents stopped' : 'Agents may act again');
+    } catch (error) { toast(plainError(error), true); }
+    await hydrateProfileAutonomy();
+  }));
+  box.querySelector('[data-autonomy-brake]')?.addEventListener('change', (event) =>
+    save({ burstBrake: event.currentTarget.checked }, event.currentTarget.checked ? 'Burst brake on' : 'Burst brake off'));
+  box.querySelectorAll('[data-autonomy-release]').forEach((button) => button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await api('/api/user/autonomy/release', { method: 'POST', body: JSON.stringify({ task: button.dataset.autonomyRelease }) }); toast('It goes on'); }
+    catch (error) { toast(plainError(error), true); }
+    await hydrateProfileAutonomy();
+  }));
+  void hydrateAutonomyLog(box.querySelector('.autonomy-log-body'), who);
   if (location.hash === '#autonomy') pane.scrollIntoView({ block: 'start' });
+}
+
+// "What agents did as you" (GET /api/user/autonomy/actions): filters, rows newest first, More, and Undo where it can be.
+async function hydrateAutonomyLog(body, who, filter = {}, append) {
+  if (!body) return;
+  const query = new URLSearchParams(Object.entries({ ...filter, limit: '30' }).filter(([, v]) => v));
+  if (filter.days) { query.delete('days'); query.set('since', String(Date.now() - Number(filter.days) * 86_400_000)); }
+  let page;
+  try { page = await api(`/api/user/autonomy/actions?${query}`); }
+  catch (error) { body.innerHTML = `<div class="setting-muted">${esc(plainError(error))}</div>`; return; }
+  const tasks = new Map((body._tasks || []).map((t) => [t.id, t]));
+  for (const a of page.actions) if (a.taskId && !tasks.has(a.taskId)) tasks.set(a.taskId, { id: a.taskId, num: a.taskNum, title: a.taskTitle });
+  body._tasks = [...tasks.values()];
+  const option = (value, label, current) => `<option value="${esc(value)}"${value === (current || '') ? ' selected' : ''}>${esc(label)}</option>`;
+  const filters = `<div class="autonomy-log-filters">
+      <select class="personal-select" data-log-filter="task" aria-label="Task">${option('', 'All tasks', filter.task)}${body._tasks.map((t) => option(t.id, t.num != null ? `#${t.num} ${t.title || ''}`.trim() : (t.title || t.id), filter.task)).join('')}</select>
+      <select class="personal-select" data-log-filter="surface" aria-label="Where">${option('', 'Everywhere', filter.surface)}${AUTONOMY_SURFACES.map(([v, l]) => option(v, l, filter.surface)).join('')}</select>
+      <select class="personal-select" data-log-filter="row" aria-label="Kind">${option('', 'Every kind', filter.row)}${AUTONOMY_ROWS.filter(([r]) => r !== 'read').map(([v, l]) => option(v, l, filter.row)).join('')}</select>
+      <select class="personal-select" data-log-filter="days" aria-label="Since">${AUTONOMY_SINCE.map(([v, l]) => option(v, l, filter.days)).join('')}</select></div>`;
+  const surfaceWord = (s) => AUTONOMY_SURFACES.find(([v]) => v === s)?.[1] || s;
+  const rows = page.actions.map((a) => {
+    const project = a.projectId ? projectById(a.projectId) : undefined;
+    const task = a.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: a.taskId, num: a.taskNum }))}" data-spa title="${esc(a.taskTitle || '')}">#${esc(a.taskNum)}</a>`
+      : a.taskId ? `<span class="setting-muted" title="${esc(a.taskTitle || a.taskId)}">#${esc(a.taskNum ?? '?')}</span>` : `<span class="setting-muted">${esc(who(a.by || ''))}</span>`;
+    const amount = a.amount ? ` · ${esc((a.amount.minor / 100).toFixed(2))} ${esc(String(a.amount.currency).toUpperCase())}` : '';
+    const to = a.recipients?.length ? ` · to ${esc(a.recipients.slice(0, 2).join(', '))}${a.recipients.length > 2 ? ` +${a.recipients.length - 2}` : ''}` : '';
+    const where = a.place ? ` <span class="setting-muted">on <span class="mono">${esc(a.place)}</span></span>` : '';
+    const undo = a.undone ? `<span class="chip" title="${esc(`Undone ${fmtAgo(a.undone.at)}`)}">Undone</span>`
+      : a.undoable ? `<button type="button" class="btn sm" data-action-undo="${esc(a.id)}"${a.undo?.label ? ` title="${esc(a.undo.label)}"` : ''}>Undo</button>`
+      : `<span class="autonomy-no-undo" tabindex="0" title="${esc(AUTONOMY_NO_UNDO)}" aria-label="${esc(AUTONOMY_NO_UNDO)}">–</span>`;
+    return `<div class="autonomy-log-row" data-agent-action="${esc(a.id)}"><time class="setting-muted" title="${esc(new Date(a.at).toLocaleString())}">${esc(fmtAgo(a.at))}</time>${task}
+      <span class="autonomy-log-what"><span class="autonomy-log-surface" title="${esc(surfaceWord(a.surface))}">${esc(surfaceWord(a.surface))}</span> ${esc(a.what)}${where}<span class="setting-muted">${amount}${to}</span></span>${undo}</div>`;
+  }).join('');
+  const more = page.next ? `<button type="button" class="btn sm ghost autonomy-log-more" data-log-more="${esc(page.next)}">More</button>` : '';
+  if (append) { body.querySelector('.autonomy-log-more')?.remove(); body.querySelector('.autonomy-log-rows').insertAdjacentHTML('beforeend', rows); body.insertAdjacentHTML('beforeend', more); }
+  else body.innerHTML = `${filters}<div class="autonomy-log-rows">${rows || '<div class="queue-empty">Nothing yet.</div>'}</div>${more}`;
+  body.querySelectorAll('[data-log-filter]').forEach((select) => select.onchange = () =>
+    hydrateAutonomyLog(body, who, { ...filter, [select.dataset.logFilter]: select.value, cursor: '' }));
+  body.querySelector('[data-log-more]')?.addEventListener('click', (event) => hydrateAutonomyLog(body, who, { ...filter, cursor: event.currentTarget.dataset.logMore }, true));
+  body.querySelectorAll('[data-action-undo]').forEach((button) => button.onclick = async () => {
+    button.disabled = true;
+    try { await api(`/api/user/autonomy/actions/${encodeURIComponent(button.dataset.actionUndo)}/undo`, { method: 'POST', body: '{}' }); toast('Undone'); }
+    catch (error) { toast(plainError(error), true); button.disabled = false; return; }
+    await hydrateProfileAutonomy();
+  });
+}
+
+// Stop all, everywhere in the console: one banner while agents acting as you are stopped (its Resume is in Profile → Autonomy).
+const ICON_STOP = '<svg class="icon-stop" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.5" fill="currentColor"/></svg>';
+function stoppedBanner() {
+  if (!S.autonomyStopped) return '';
+  return `<div class="verify-banner stopped-banner" id="stopped-banner" role="status">${ICON_STOP}<span><b>All agents acting as you are stopped.</b></span>
+    <a class="btn sm" data-spa href="${profileRoute()}#autonomy" title="Only you can let them act again">Resume…</a></div>`;
+}
+function setAutonomyStopped(stopped) {
+  S.autonomyStopped = stopped || null;
+  $('#stopped-banner')?.remove();
+  const body = $('#app .body');
+  if (body && S.autonomyStopped) body.insertAdjacentHTML('beforebegin', stoppedBanner());
 }
 
 function personalCard() {

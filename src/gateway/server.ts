@@ -195,6 +195,7 @@ import { budgetLeft, createAutonomy, useAutonomy, type Autonomy } from '../platf
 import { itemPlace, legacySharing } from '../platform/autonomy/items.js';
 import { AppAutonomy, legacyAnswerPolicy, withAnswerPolicy } from '../platform/autonomy/apps.js';
 import { LooseningRefused } from '../platform/autonomy/tables.js';
+import { brakeCardOpen, brakeCards, brakeDecided, brakeReleased } from '../platform/autonomy/cards.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { slug } from '../cli/ref-syntax.js';
@@ -1310,6 +1311,8 @@ export class Gateway {
   personDevices!: PersonDevices;
   /** decide() and the Autonomy tables (wiki features/autonomy). */
   autonomy!: Autonomy;
+  private autonomyPrune?: NodeJS.Timeout;
+  private autonomyFirstPrune?: NodeJS.Timeout;
   private personBrowserRoutes!: PersonBrowserRoutes;
   /** Renewals of model logins' sign-ins under way (swept when abandoned). */
   modelLoginRenewals?: ModelLoginRenewals;
@@ -1484,8 +1487,20 @@ export class Gateway {
       if (!task || !rails) return undefined;
       const { BudgetService } = await import('../autonomy/payments.js');
       return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
-    } });
+    },
+      // The burst brake's one card per spike (wiki features/autonomy § Burst brake).
+      brakeCard: brakeCards({ store: deps.store, elicitations: () => this.elicitations() }),
+      brakeCardOpen: brakeCardOpen({ elicitations: () => this.elicitations() }),
+      brakeReleased: brakeReleased({ elicitations: () => this.elicitations(), tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) }) });
     useAutonomy(deps.store, this.autonomy);
+    // Stop all, or the person letting agents act again: every task working for them hears it at once (wiki features/autonomy § Stop all).
+    this.autonomy.deps.tables.onChange(async (scope, before, after) => {
+      if (scope.kind !== 'user' || !before.stopped === !after.stopped || !deps.api || !('tellTasksActingFor' in deps.api)) return;
+      const name = (await deps.store.userDisplayName(scope.id)) ?? 'The person you act for';
+      await deps.api.tellTasksActingFor(scope.id, after.stopped
+        ? `${name} pressed Stop all: every agent acting as them is stopped. Everything you would do for them (in their browser, apps, logins, payments, access) is refused until they let agents act again. Don’t retry or work around it: finish what needs nothing of theirs, or end your turn with pause.`
+        : `${name} let agents act for them again (Stop all is off). Carry on where you stopped; repeat what was refused, once.`);
+    });
     const noticeApi = deps.api && 'relayNotice' in deps.api ? deps.api : undefined;
     // Work waiting on a person's browser or computer is woken when it is back (wiki features/person-devices): one mechanism, durable.
     this.personDevices = new PersonDevices({ store: deps.store,
@@ -1510,7 +1525,13 @@ export class Gateway {
     this.modelLoginRenewals = renewals;
     this.autonomyRoutes = new AutonomyRoutes({ store: deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations(),
       openRequest: async (organizationId, taskId, kind, id) => this.deps.api?.openTaskRequest(organizationId, taskId, kind, id),
-      breaches: (userId) => this.personBrowser.personBreaches(userId) });
+      breaches: (userId) => this.personBrowser.personBreaches(userId),
+      setStopped: (userId, stopped, by, who) => this.personBrowser.setStopped(userId, stopped, by, who),
+      mayReadTask: async (token, taskId) => {
+        const task = await deps.store.taskMetadata(taskId);
+        return !!task && !!deps.api && 'engine' in deps.api && deps.api.engine.can(token, 'task:read', { projectId: task.projectId, taskId });
+      },
+      tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers, ...(renewals ? { renewals } : {}) });
     if (deps.identity) {
@@ -1961,7 +1982,11 @@ export class Gateway {
       emit: (event) => this.emitTaskEvent(event),
       tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role),
       // What an answer to a person's browser's card grants (a site allowed), and the Authorizer's decisions it lists (wiki features/browser-extension).
-      decided: (record, action, by) => this.personBrowser.decided(record, action, by) });
+      decided: async (record, action, by) => {
+        await this.personBrowser.decided(record, action, by);
+        // The burst brake's card: the person lets the task go on, or keeps it paused.
+        await brakeDecided(this.autonomy.deps.brake, record, action, by);
+      } });
   }
   private sweepConnections(): void {
     if (!this.githubWebhookSweep && this.deps.githubApp?.retryWebhooks) {
@@ -2598,6 +2623,13 @@ export class Gateway {
     this.sweepConnections();
     this.connectionTimer = setInterval(() => this.sweepConnections(), 5000);
     this.connectionTimer.unref();
+    // "What agents did as you" keeps 90 days (wiki features/autonomy § What agents did as you).
+    const pruneActions = () => void Promise.all([this.autonomy.deps.actions?.prune(), this.autonomy.deps.brake?.prune()])
+      .catch((error) => console.warn('[autonomy] pruning agent actions failed:', error instanceof Error ? error.message : error));
+    this.autonomyPrune = setInterval(pruneActions, 6 * 3600_000);
+    this.autonomyPrune.unref();
+    this.autonomyFirstPrune = setTimeout(pruneActions, 60_000);
+    this.autonomyFirstPrune.unref();
     this.siteAnalytics.start();
     // Search's indexer: places to walk, versions to catch up, texts; every project noted after a while (wiki planned/files-drive D10).
     this.filesSearch().indexer.start();
@@ -2620,6 +2652,9 @@ export class Gateway {
           await this.filesSearchService?.indexer.stop();
           await this.fileImportsService?.stop();
           if (this.connectionTimer) clearInterval(this.connectionTimer);
+          if (this.autonomyPrune) clearInterval(this.autonomyPrune);
+          if (this.autonomyFirstPrune) clearTimeout(this.autonomyFirstPrune);
+          await this.autonomy.deps.actions?.close();
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
           this.stopTaskNeedsNotices?.();
@@ -3053,7 +3088,10 @@ export class Gateway {
           const gitOnboarding = (await this.deps.store.kvGet(onboardingKey)) === 'pending';
           if (gitOnboarding) (await this.deps.store.kvSet(onboardingKey, 'seen'));
           const missedAlert = await this.missedAlertView(current.user.id);
+          // Stop all is on: the console shows one banner on every page (wiki features/autonomy § Stop all).
+          const autonomyStopped = (await this.autonomy.deps.tables.get({ kind: 'user', id: current.user.id }).catch(() => undefined))?.stopped;
           return this.json(res, 200, { authRequired: true, authenticated: true, user: current.user, gitOnboarding,
+          ...(autonomyStopped ? { autonomyStopped } : {}),
           preferences: (await this.deps.store.userPreferences(current.user.id)),
           // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
           ...(missedAlert ? { missedAlert } : {}),
@@ -3793,7 +3831,7 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
-      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
+      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.

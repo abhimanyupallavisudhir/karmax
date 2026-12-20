@@ -10,6 +10,31 @@
    "unique": ["(userId, linkedUserId)"],
    "checks": []
   },
+  "agent_actions": {
+   "columns": {
+    "id": {"notnull":true,"default":false,"type":"TEXT"},
+    "person_id": {"notnull":true,"default":false,"type":"TEXT"},
+    "at": {"notnull":true,"default":false,"type":"INTEGER"},
+    "task_id": {"notnull":false,"default":false,"type":"TEXT"},
+    "root_id": {"notnull":false,"default":false,"type":"TEXT"},
+    "organization_id": {"notnull":false,"default":false,"type":"TEXT"},
+    "surface": {"notnull":true,"default":false,"type":"TEXT"},
+    "action_row": {"notnull":false,"default":false,"type":"TEXT"},
+    "place": {"notnull":false,"default":false,"type":"TEXT"},
+    "what": {"notnull":true,"default":false,"type":"TEXT"},
+    "amount": {"notnull":false,"default":false,"type":"INTEGER"},
+    "currency": {"notnull":false,"default":false,"type":"TEXT"},
+    "recipients": {"notnull":false,"default":false,"type":"TEXT"},
+    "fresh": {"notnull":true,"default":true,"type":"INTEGER"},
+    "via": {"notnull":true,"default":false,"type":"TEXT"},
+    "by": {"notnull":false,"default":false,"type":"TEXT"},
+    "undo": {"notnull":false,"default":false,"type":"TEXT"},
+    "undone_at": {"notnull":false,"default":false,"type":"INTEGER"},
+    "undone_by": {"notnull":false,"default":false,"type":"TEXT"}
+   },
+   "unique": ["(id)"],
+   "checks": []
+  },
   "agent_history_archives": {
    "columns": {
     "id": {"notnull":true,"default":false,"type":"TEXT"},
@@ -33,6 +58,15 @@
     "usedAt": {"notnull":true,"default":false,"type":"INTEGER"}
    },
    "unique": ["(session)"],
+   "checks": []
+  },
+  "agent_recipients": {
+   "columns": {
+    "person_id": {"notnull":true,"default":false,"type":"TEXT"},
+    "recipient": {"notnull":true,"default":false,"type":"TEXT"},
+    "last_at": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": ["(person_id, recipient)"],
    "checks": []
   },
   "agent_steps": {
@@ -2643,6 +2677,32 @@
    "checks": [],
    "triggers": []
   },
+  "agent_actions": {
+   "columns": {
+    "id": {"notnull":true,"default":false,"type":"TEXT"},
+    "person_id": {"notnull":true,"default":false,"type":"TEXT"},
+    "at": {"notnull":true,"default":false,"type":"BIGINT"},
+    "task_id": {"notnull":false,"default":false,"type":"TEXT"},
+    "root_id": {"notnull":false,"default":false,"type":"TEXT"},
+    "organization_id": {"notnull":false,"default":false,"type":"TEXT"},
+    "surface": {"notnull":true,"default":false,"type":"TEXT"},
+    "action_row": {"notnull":false,"default":false,"type":"TEXT"},
+    "place": {"notnull":false,"default":false,"type":"TEXT"},
+    "what": {"notnull":true,"default":false,"type":"TEXT"},
+    "amount": {"notnull":false,"default":false,"type":"BIGINT"},
+    "currency": {"notnull":false,"default":false,"type":"TEXT"},
+    "recipients": {"notnull":false,"default":false,"type":"TEXT"},
+    "fresh": {"notnull":true,"default":true,"type":"BIGINT"},
+    "via": {"notnull":true,"default":false,"type":"TEXT"},
+    "by": {"notnull":false,"default":false,"type":"TEXT"},
+    "undo": {"notnull":false,"default":false,"type":"TEXT"},
+    "undone_at": {"notnull":false,"default":false,"type":"BIGINT"},
+    "undone_by": {"notnull":false,"default":false,"type":"TEXT"}
+   },
+   "unique": ["(id)"],
+   "checks": [],
+   "triggers": []
+  },
   "agent_history_archives": {
    "columns": {
     "id": {"notnull":true,"default":false,"type":"TEXT"},
@@ -2667,6 +2727,16 @@
     "usedAt": {"notnull":true,"default":false,"type":"BIGINT"}
    },
    "unique": ["(session)"],
+   "checks": [],
+   "triggers": []
+  },
+  "agent_recipients": {
+   "columns": {
+    "person_id": {"notnull":true,"default":false,"type":"TEXT"},
+    "recipient": {"notnull":true,"default":false,"type":"TEXT"},
+    "last_at": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(person_id, recipient)"],
    "checks": [],
    "triggers": []
   },

@@ -67,6 +67,8 @@ export interface AutonomySettings {
   cells: Partial<Table>;
   exceptions: Exception[];
   burstBrake: boolean;
+  /** Stop all (wiki features/autonomy § Stop all): every agent acting for the person is refused, on every surface, until they resume. */
+  stopped?: { by: string; at: number };
   version: number;
   updatedAt: number;
   updatedBy: string;
@@ -262,6 +264,7 @@ function exceptionsTighter(before: AutonomySettings, after: AutonomySettings, ta
  */
 export function loosening(before: AutonomySettings, after: AutonomySettings): string | undefined {
   if (presetStrictness(after.preset) < presetStrictness(before.preset)) return `switch to ${PRESET_LABELS[after.preset]}`;
+  if (before.stopped && !after.stopped) return 'let agents act for you again';
   if (before.burstBrake && !after.burstBrake) return 'turn the burst brake off';
   const tableBefore = tableOf(before), tableAfter = tableOf(after);
   const row = ROWS.find((r) => strictness(tableAfter[r]) < strictness(tableBefore[r]));
@@ -351,6 +354,27 @@ export function tableDiff(from: Table, to: Table): string {
   return [...groups].map(([cell, rows]) => `${rows.map((row) => ROW_LABELS[row]).join(', ')}: ${CELL_PHRASE[cell]}`).join(' · ');
 }
 
+/** One line for a change in the history ("Preset: Balanced → Delegated", "Exception: shop.example · Money · Do"). */
+export function changeSummary(before: AutonomySettings | undefined, after: AutonomySettings): string {
+  const parts: string[] = [];
+  // A person's first table: what it changed from its preset as is, else the preset itself.
+  if (!before) {
+    const changed = changeSummary({ ...after, cells: {}, exceptions: [] }, after);
+    return changed === 'No change' ? `Preset: ${PRESET_LABELS[after.preset]}` : changed;
+  }
+  if (before.preset !== after.preset) parts.push(`Preset: ${PRESET_LABELS[before.preset]} → ${PRESET_LABELS[after.preset]}`);
+  const diff = tableDiff(tableOf(before), tableOf(after));
+  if (diff !== 'Nothing changes' && before.preset === after.preset) parts.push(diff);
+  const ids = new Set(before.exceptions.map((e) => e.id));
+  const kept = new Set(after.exceptions.map((e) => e.id));
+  const rows = (e: AutonomySettings['exceptions'][number]) => e.rows === '*' ? 'Everything' : e.rows.map((row) => ROW_LABELS[row]).join(', ');
+  for (const e of after.exceptions) if (!ids.has(e.id)) parts.push(`Exception: ${e.place.key} · ${rows(e)} · ${CELL_LABELS[e.cell]}`);
+  for (const e of before.exceptions) if (!kept.has(e.id)) parts.push(`Exception removed: ${e.place.key} · ${rows(e)}`);
+  if (before.burstBrake !== after.burstBrake) parts.push(`Burst brake ${after.burstBrake ? 'on' : 'off'}`);
+  if (!before.stopped !== !after.stopped) parts.push(after.stopped ? 'Stopped all agents' : 'Let agents act again');
+  return parts.join(' · ') || 'No change';
+}
+
 /** The preview of switching presets, as the card shows it. */
 export function presetPreview(settings: Pick<AutonomySettings, 'preset' | 'cells'>, to: Preset): string {
   return tableDiff(tableOf(settings), PRESETS[to]);
@@ -374,6 +398,8 @@ export function normalizeSettings(raw: unknown, scope: AutonomySettings['scope']
   if (exceptions.length > EXCEPTIONS_MAX) throw new AutonomyValidationError(`At most ${EXCEPTIONS_MAX} exceptions`);
   out.exceptions = exceptions.map(normalizeException);
   out.burstBrake = value.burstBrake !== false;
+  const stopped = value.stopped as { by?: unknown; at?: unknown } | undefined;
+  if (stopped && typeof stopped === 'object') out.stopped = { by: typeof stopped.by === 'string' ? stopped.by : '', at: Number(stopped.at) || 0 };
   out.version = Number.isInteger(value.version) ? value.version! : 0;
   out.updatedAt = Number(value.updatedAt) || 0;
   out.updatedBy = typeof value.updatedBy === 'string' ? value.updatedBy : '';

@@ -42,7 +42,7 @@ import { PERSON_BROWSER_ACTIONS } from '../domain/person-browser-tool.js';
 import { RENEWAL_SITES, namesSignInCallback, scrubSignInCodes, signInCodeFrom, type RenewalState } from '../domain/model-login-sign-in.js';
 import { cellAt, PRESETS, tableOf, UNNAMED_SITE, type ActionKind, type AutonomySettings, type Cell, type Place, type Row } from '../domain/autonomy.js';
 import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/decide.js';
-import { LooseningRefused } from './autonomy/tables.js';
+import { LooseningRefused, type AutonomyTables } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
 import { legacySettings } from './autonomy/migration.js';
 import { browserBackText, browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
@@ -57,7 +57,25 @@ export type BrowserAction = typeof BROWSER_ACTIONS[number];
 export type Consequence = keyof typeof CONSEQUENCES;
 export const CONSEQUENCE_KINDS = Object.keys(CONSEQUENCES) as Consequence[];
 
-const settingsKey = (userId: string) => `person-browser:settings:${userId}`;
+const SETTINGS_PREFIX = 'person-browser:settings:';
+/** Another person's task was lent the owner's browser (decided, logged and counted once): judged again on each command without effect. */
+const lentKey = (owner: string, taskId: string) => `${LENT_PREFIX}${owner}:${taskId}`;
+const LENT_PREFIX = 'person-browser:lent:';
+
+/** A person's lending markers go: their sharing changed (every grant is new), or their account is erased. */
+export async function forgetLending(store: Pick<Store, 'kvEntries' | 'kvDelete'>, owner: string): Promise<void> {
+  for (const { key } of await store.kvEntries(`${LENT_PREFIX}${owner}:`)) await store.kvDelete(key);
+}
+
+/** A task ended: what it was lent is forgotten (a task continued later is decided, and logged, again). */
+export async function forgetTaskLending(store: Pick<Store, 'kvEntries' | 'kvDelete'>, taskId: string): Promise<void> {
+  for (const { key } of await store.kvEntries(LENT_PREFIX)) if (key.endsWith(`:${taskId}`)) await store.kvDelete(key);
+}
+const settingsKey = (userId: string) => `${SETTINGS_PREFIX}${userId}`;
+/** The browser's stored record (unreadable: nothing stored). */
+function parseStored(raw: string | undefined): Partial<StoredBrowser> {
+  try { return raw ? JSON.parse(raw) as Partial<StoredBrowser> : {}; } catch { return {}; }
+}
 const grantKey = (owner: string, taskId: string) => `person-browser:grant:${owner}:${taskId}`;
 const taskOwnerKey = (taskId: string) => `person-browser:task-owner:${taskId}`;
 const logPrefix = (userId: string) => `person-browser:log:${userId}:`;
@@ -313,13 +331,21 @@ export class PersonBrowser {
   }
 
   // ── settings ─────────────────────────────────────────────────────────────
+  /**
+   * What is stored per person, with Stop all from their Autonomy table: the one place it lives (a Stop stored
+   * here before Autonomy was moved there once, migrateLegacyStops; this record never holds one again).
+   */
   private async stored(userId: string): Promise<StoredBrowser> {
-    const raw = await this.deps.store.kvGet(settingsKey(userId));
-    if (!raw) return { sharing: { ...DEFAULT_SHARING } };
-    try {
-      const value = JSON.parse(raw) as Partial<StoredBrowser>;
-      return { ...value, sharing: normalizeSharing(value.sharing), ...(value.stopped ? { stopped: value.stopped } : {}) } as StoredBrowser;
-    } catch { return { sharing: { ...DEFAULT_SHARING } }; }
+    const [raw, table] = await Promise.all([this.deps.store.kvGet(settingsKey(userId)), this.tables.get({ kind: 'user', id: userId })]);
+    const { stopped: _legacy, ...value } = parseStored(raw);
+    return { ...value, sharing: normalizeSharing(value.sharing), ...(table.stopped ? { stopped: table.stopped } : {}) } as StoredBrowser;
+  }
+
+  /** A Stop stored in the browser's record before Autonomy becomes the table's (migrateLegacyStops); how many moved. */
+  async migrateLegacyStops(): Promise<number> {
+    const moved = await migrateLegacyStops(this.deps.store, this.tables);
+    if (moved) this.epoch++;
+    return moved;
   }
 
   /** A person's browser settings: who sees it and Stop as stored; sites and the rest (its old ownTasks / decides too) from their Autonomy table. */
@@ -341,8 +367,14 @@ export class PersonBrowser {
     for (let attempt = 0; attempt < 5; attempt++) {
       const raw = await this.deps.store.kvGet(key);
       const stored = await this.stored(userId);
+      const sharingWas = JSON.stringify(stored.sharing);
       edit(stored);
-      if (await this.deps.store.kvCompareAndSet(key, raw, JSON.stringify(stored))) {
+      // Stop all is the table's (setStopped): never copied into this record, so an Undo of it there is the browser's too.
+      const { stopped: _table, ...record } = stored;
+      const sharingChanged = JSON.stringify(record.sharing) !== sharingWas;
+      if (await this.deps.store.kvCompareAndSet(key, raw, JSON.stringify(record))) {
+        // What another person's task was lent was lent under the sharing that was: a changed one grants anew.
+        if (sharingChanged) await forgetLending(this.deps.store, userId);
         await this.pushPolicies(userId);
         return this.settings(userId);
       }
@@ -441,9 +473,19 @@ export class PersonBrowser {
     return this.change(userId, (settings) => { settings.sharing = storedSharing(normalizeSharing(sharing, settings.sharing)); });
   }
 
-  /** Stop every agent in all of a person's browsers at once (or let them back in). */
-  async setStopped(userId: string, stopped: boolean, by: string): Promise<BrowserSettings> {
-    return this.change(userId, (settings) => { if (stopped) settings.stopped = { by, at: Date.now() }; else delete settings.stopped; });
+  /**
+   * The browser's Stop is Stop all (wiki features/autonomy § Stop all): every agent acting for the person, on every
+   * surface, in every browser of theirs. Resume loosens, so only the person (`mayLoosen`); the table's change
+   * reaches every browser of theirs (its policy says `stopped`).
+   */
+  async setStopped(userId: string, stopped: boolean, by: string, { mayLoosen }: { mayLoosen: boolean }): Promise<BrowserSettings> {
+    // Resume loosens: refused before anything is touched, whatever holds the Stop.
+    if (!stopped && !mayLoosen) throw new LooseningRefused('let agents act for you again');
+    await this.tables.change({ kind: 'user', id: userId }, (settings) => {
+      if (stopped) settings.stopped = settings.stopped ?? { by, at: Date.now() }; else delete settings.stopped;
+    }, { by, via: 'browser', mayLoosen });
+    await this.pushPolicies(userId);
+    return this.settings(userId);
   }
 
   async organizationEnabled(organizationId: string): Promise<boolean> {
@@ -476,11 +518,12 @@ export class PersonBrowser {
       for (const task of judges) {
         const full: Action = { surface: 'browser', what: '', outward: false, ...action, owner: { kind: 'user', userId: owner } };
         const sharing = await this.sharingFor(owner, task.person, stored.sharing);
-        let verdict = await this.deps.autonomy.decide(this.actor(task, owner), full, sharing);
+        // What decide() would say, as a policy (nothing happens yet: nothing logged or counted).
+        let verdict = await this.deps.autonomy.evaluate(this.actor(task, owner), full, sharing);
         // A site this task was let use (Allow once): decide()'s intent step.
         if (verdict.verdict === 'ask' && verdict.cause === 'cell' && site && task.taskId && action.kind === 'open'
           && await this.deps.store.kvGet(siteOkKey(owner, task.taskId, site)))
-          verdict = await this.deps.autonomy.decide(this.actor(task, owner), full, { ...sharing, intent: {} });
+          verdict = await this.deps.autonomy.evaluate(this.actor(task, owner), full, { ...sharing, intent: {} });
         if (verdict.verdict !== 'allow') allowAll = false;
         if (verdict.verdict !== 'block') blockAll = false;
       }
@@ -664,7 +707,7 @@ export class PersonBrowser {
       if (!renewing) await this.mayUse(context, stored);
       // The renewal's page names its owner for itself only: the task's later calls are not sent there.
       if (named && named !== person && !renewing) await store.kvSet(taskOwnerKey(task.id), owner);
-      if (stored.stopped) throw new Refused('stopped', `${ownerName} stopped agents in their browser. Don’t retry: tell them, or pause until they let agents back in from the tavya extension.`);
+      if (stored.stopped) throw new Refused('stopped', stoppedText(ownerName));
       await this.resumed(context);
       const args = await this.commandArgs(action, input.args);
       const pageId = typeof args.page_id === 'number' ? args.page_id : undefined;
@@ -760,6 +803,7 @@ export class PersonBrowser {
             ? { verdict: { verdict: 'allow', row: 'act', via: 'table' } as Verdict, kind: reported.kind } : await this.judgeAction(context, reported, result);
           if (judged.verdict.verdict === 'block') {
             await this.record(context, reported.site, 'refused', judged.kind, reported.label);
+            if (judged.verdict.cause === 'brake') throw new Refused('paused', `${ownerName} kept this task paused after a burst of actions (${judged.verdict.reason}). Don’t retry: tell them what you need; only they can let it go on (Profile → Autonomy).`);
             throw new Refused('blocked', blockedText({ access: 'blocked', site: reported.site, rule: judged.verdict.reason.replace(/^blocked /, '') }, ownerName), { site: reported.site });
           }
           if (judged.verdict.verdict === 'ask') {
@@ -873,13 +917,19 @@ export class PersonBrowser {
     return { sharing: { otherPerson: person, visible: sharingShows(sharing, owner, person), always: !!sharing.people?.[person], settings: theirs } };
   }
 
-  private async decide(context: Context, action: Omit<Action, 'surface' | 'owner'>, extra: Pick<JudgeInput, 'intent' | 'paused'> = {}, findIntent?: () => Promise<{ spend?: string } | undefined>): Promise<Verdict> {
+  /** What decide() is asked about a command of this context: who acts, the action in full, and Sharing for someone else's task. */
+  private async judged(context: Context, action: Omit<Action, 'surface' | 'owner'>) {
     const { task, organizationId, person, owner } = context;
     const actor = this.actor({ taskId: task.id, organizationId, projectId: task.projectId, ...(person ? { person } : {}),
       ...(context.input.participant ? { participant: context.input.participant } : {}) }, owner);
     const sharing = await this.sharingFor(owner, person, (await this.stored(owner)).sharing);
     const stale = !!context.connection && context.connection.policy.acked < context.connection.policy.version && judgedStale(context.input.action);
     const full: Action = { surface: 'browser', owner: { kind: 'user', userId: owner }, ...action, ...(stale ? { stale: true } : {}) };
+    return { actor, full, sharing };
+  }
+
+  private async decide(context: Context, action: Omit<Action, 'surface' | 'owner'>, extra: Pick<JudgeInput, 'intent' | 'paused'> = {}, findIntent?: () => Promise<{ spend?: string } | undefined>): Promise<Verdict> {
+    const { actor, full, sharing } = await this.judged(context, action);
     const verdict = await this.deps.autonomy.decide(actor, full, { ...sharing, ...extra });
     // decide()'s intent step: only an ask looks for an intent already approved.
     if (verdict.verdict === 'ask' && verdict.cause === 'cell' && findIntent) {
@@ -887,6 +937,12 @@ export class PersonBrowser {
       if (intent) return this.deps.autonomy.decide(actor, full, { ...sharing, ...extra, intent });
     }
     return verdict;
+  }
+
+  /** decide()'s verdict with no effect (nothing logged or counted): is what was decided once still so? */
+  private async evaluate(context: Context, action: Omit<Action, 'surface' | 'owner'>): Promise<Verdict> {
+    const { actor, full, sharing } = await this.judged(context, action);
+    return this.deps.autonomy.evaluate(actor, full, sharing);
   }
 
   /** May this task use the owner's browser at all? Their own task as its sharing says; anyone else's: decide() (Lending, through Sharing). */
@@ -899,12 +955,20 @@ export class PersonBrowser {
     const message = own ? `Let your task #${task.num ?? task.id} use your browser?`
       : `Let ${possessive(requester)} task #${task.num ?? task.id} use your browser?`;
     // Their own task: only an exception at their browser makes it ask (its old "My tasks: ask"); its sites ask as Read says, one card
-    // each, never a second one for the browser. Another person's task: Lending.
+    // each, never a second one for the browser. Another person's task: Lending, one action per grant, not per command: decided
+    // (logged, counted by the brake) at the first use, then only judged again (evaluate: still lent?) until it is taken back.
     if (own && cellAt(viewedAt(await this.tables.get({ kind: 'user', id: owner }), 'read', BROWSER_BASE), 'read', BROWSER_PLACE, 'share') === 'do') return;
-    const verdict = await this.decide(context, { row: own ? 'read' : 'lending', kind: 'share', place: BROWSER_PLACE, resource: { id: 'browser', label: 'Your browser' },
-      what: message, outward: false });
+    const use = { kind: 'share' as const, place: BROWSER_PLACE, resource: { id: 'browser', label: 'Your browser' }, what: message };
+    const lending = { ...use, row: 'lending' as const, outward: true };
+    const lent = own ? undefined : await this.deps.store.kvGet(lentKey(owner, task.id));
+    const verdict: Verdict = own ? await this.decide(context, { ...use, row: 'read', outward: false })
+      : lent ? await this.evaluate(context, lending) : await this.decide(context, lending);
+    if (lent && verdict.verdict !== 'allow') await this.deps.store.kvDelete(lentKey(owner, task.id));
     if (verdict.verdict === 'block') throw new Refused('no_person', `${possessive(context.ownerName)} browser is not available to this task.`);
-    if (verdict.verdict === 'allow') return;
+    if (verdict.verdict === 'allow') {
+      if (!own && !lent) await this.deps.store.kvSet(lentKey(owner, task.id), JSON.stringify({ at: Date.now(), ...(verdict.logged ? { logged: verdict.logged } : {}) }));
+      return;
+    }
     // Asked and answered for this task already.
     if (await this.deps.store.kvGet(grantKey(owner, task.id))) return;
     await this.ask(context, 'share', message, {}, verdict);
@@ -1007,7 +1071,14 @@ export class PersonBrowser {
     if (!what || !(what.kind in CONSEQUENCES)) return undefined;
     const row = actionRowOf(what.site, { kind: what.kind });
     const verdict = await this.decide(context, { row, kind: what.kind as ActionKind, place: { kind: 'site', key: what.site }, what: what.label, outward: true });
+    // Allowed (logged as done without asking); or allowed by the table but a spike now: the burst brake pauses what follows,
+    // not this — which happened, so it is logged and counted all the same.
     if (verdict.verdict === 'allow') return undefined;
+    if (verdict.cause === 'brake') {
+      const { actor, full, sharing } = await this.judged(context, { row, kind: what.kind as ActionKind, place: { kind: 'site', key: what.site }, what: what.label, outward: true });
+      await this.deps.autonomy.happened(actor, full, sharing);
+      return undefined;
+    }
     await this.breach(context, `${CONSEQUENCES[what.kind as Consequence].replace(/^it /, '')} (“${what.label.slice(0, 60)}” on ${what.site})`, what);
     return `${possessive(context.ownerName)} tavya extension did this without asking first, which their settings require: this task is paused in their browser until they let it go on (they get one card).`;
   }
@@ -1037,7 +1108,8 @@ export class PersonBrowser {
   /** A command sent while the browser has not confirmed its newer, stricter policy: it asks (CEO condition (a)). */
   /** Asks whether a task may go on while its browser holds an older policy; true when someone let it (that command is theirs, never a breach). */
   private async askStale(context: Context, name: string): Promise<boolean> {
-    const verdict = await this.decide(context, { row: 'act', what: name, outward: true });
+    // A gate, not an action: what the command does is judged (and logged) on its own.
+    const verdict = await this.decide(context, { row: 'act', what: name, outward: false });
     if (verdict.verdict !== 'ask') return false;
     return !!await this.ask(context, 'action', `Let task #${context.task.num ?? context.task.id} go on in your browser (${name.replace(/_/g, ' ')})? Your browser hasn’t confirmed your latest settings yet.`, { kind: 'stale', label: name }, verdict);
   }
@@ -1045,6 +1117,8 @@ export class PersonBrowser {
   /** A card on the task, routed as decide() said; returns who accepted it, else throws (declined) or `Waiting` (not answered yet). */
   private async ask(context: Context, kind: 'share' | 'site' | 'action' | 'resume', message: string, args: Record<string, unknown>,
     verdict: Extract<Verdict, { verdict: 'ask' }>, site = '', place?: Place): Promise<string> {
+    // Already asked (the burst brake's one card for this spike): this waits on it too.
+    if (verdict.asked) throw new Waiting(verdict.asked.card, verdict.asked.text);
     const elicitations = this.deps.elicitations();
     if (!elicitations) throw new Refused('unavailable', 'tavya cannot ask the person here (no vault).');
     const { task, owner, organizationId, input } = context;
@@ -1221,8 +1295,37 @@ function blockedText(verdict: SiteAccess, ownerName: string): string {
     + 'don’t retry unless they tell you they have. Never tell them tavya forbids it.';
 }
 
+/** Stop all (the person's, from Profile → Autonomy, the extension or an agent's Stop): what the agent is told. */
+/**
+ * A Stop stored in a person's browser record before Autonomy becomes their table's Stop all (never widening: a
+ * table already stopped keeps its own), and leaves the record, which never holds one again. Every boot (a release
+ * draining beside this one may still write one there); how many moved.
+ */
+export async function migrateLegacyStops(store: Pick<Store, 'kvEntries' | 'kvGet' | 'kvCompareAndSet'>, tables: AutonomyTables): Promise<number> {
+  let moved = 0;
+  for (const { key, value } of await store.kvEntries(SETTINGS_PREFIX)) {
+    const legacy = parseStored(value).stopped;
+    if (!legacy) continue;
+    const userId = key.slice(SETTINGS_PREFIX.length);
+    await tables.change({ kind: 'user', id: userId }, (settings) => {
+      settings.stopped = settings.stopped ?? { by: legacy.by || `user:${userId}`, at: Number(legacy.at) || Date.now() };
+    }, { by: 'migration', via: 'migration', mayLoosen: false });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const raw = await store.kvGet(key);
+      const { stopped, ...rest } = parseStored(raw);
+      if (!stopped || await store.kvCompareAndSet(key, raw, JSON.stringify(rest))) break;
+    }
+    moved++;
+  }
+  return moved;
+}
+
+function stoppedText(ownerName: string): string {
+  return `${ownerName} stopped every agent acting as them (Stop all). Don’t retry: tell them, or pause until they let agents act again (only they can).`;
+}
+
 function refusalText(code: string, result: BrowserResult & { ok: false }, ownerName: string): string {
-  if (code === 'stopped') return `${ownerName} stopped agents in their browser. Don’t retry: tell them, or pause until they let agents back in.`;
+  if (code === 'stopped') return stoppedText(ownerName);
   if (code === 'offline' || code === 'timeout') return `${possessive(ownerName)} browser did not answer (${result.error}). Pause and try again later, or use your own browser (chrome-devtools).`;
   if (code === 'blocked') return `${result.error} Agents may not use it in ${possessive(ownerName)} browser.`;
   return result.error;

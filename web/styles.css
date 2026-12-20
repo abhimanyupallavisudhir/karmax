@@ -7108,3 +7108,27 @@ a.ask-always-item { text-decoration: none; }
 .autonomy-pane .autonomy-more { display: flex; gap: 0 24px; flex-wrap: wrap; }
 .autonomy-pane .autonomy-more > details[open] { flex-basis: 100%; }
 [data-row="autonomy"] select { max-width: 240px; } /* Autonomy [Same as mine ▾]: one short choice */
+/* Stop all: the button at the pane's top; stopped, one line with Resume (and one banner on every page). */
+.autonomy-head { display: flex; align-items: center; gap: 6px; }
+.autonomy-stop-slot { margin-left: auto; }
+.autonomy-stop { display: inline-flex; align-items: center; gap: 6px; }
+#profile-personal .autonomy-paused .personal-sites { white-space: normal; overflow: visible; text-overflow: clip; }
+.autonomy-stopped { display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin: 4px 0 6px; border-radius: 8px; background: var(--danger-weak); color: var(--danger); font-size: var(--fs-13); }
+.autonomy-stopped > span { flex: 1; color: var(--ink-1); }
+.autonomy-stopped .setting-muted { color: var(--ink-2); }
+.stopped-banner { background: var(--danger-weak); color: var(--danger); }
+.stopped-banner > span { color: var(--ink-1); }
+.icon-stop { flex: none; }
+/* What agents did as you: filters, then one line per action (when · task · what · Undo). */
+.autonomy-log-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0 6px; }
+.autonomy-log-filters select { padding: 3px 8px; max-width: 220px; }
+.autonomy-log-row { display: grid; grid-template-columns: 5.5rem 3rem 1fr auto; gap: 8px; align-items: center; padding: 3px 0; font-size: var(--fs-12); border-top: 1px solid var(--line); }
+.autonomy-log-row:first-child { border-top: 0; }
+.autonomy-log-what { min-width: 0; overflow-wrap: anywhere; }
+.autonomy-log-surface { display: inline-block; font-size: var(--fs-11); color: var(--ink-3); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-right: 2px; }
+.autonomy-no-undo { color: var(--ink-3); cursor: help; padding: 0 10px; }
+.autonomy-log-more { margin-top: 6px; }
+@media (max-width: 640px) {
+  .autonomy-log-row { grid-template-columns: 3.4rem 2.6rem 1fr auto; gap: 6px; }
+  .autonomy-log-filters select { flex: 1 1 45%; max-width: none; }
+}
