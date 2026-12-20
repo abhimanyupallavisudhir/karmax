@@ -39,7 +39,8 @@ export function relayPromptNote(mode: BrowseVia): string {
     : 'Many sites turn cloud computers away. When a page answers with a block (403, 429, a bot check), the browser reloads it through the computer of the person this task acts for (their home connection) if it is online; for a site that blocks you otherwise (a captcha, an "access denied" page), call the browser tool use_person_computer.';
   return `\n\nBrowsing: ${when} Sites then see that person's IP address, so act as they would and do not use it for bulk downloads. `
     + 'A browser call says when a site switched or their computer is offline; you are also told when it drops or comes back. '
-    + 'If you need it while it is offline, call use_person_computer with ask: "person": they get a step to turn it on that ticks itself and resumes this task, so end your turn then; never ask them in a message. '
+    + 'If you need it while it is offline, call use_person_computer with ask: "person": they get one step to turn it on (shared by every task waiting on it) that ticks itself and resumes this task, so end your turn then; never ask them in a message. '
+    + 'If you ever must tell a person how to start the relay, the extension, the app or the CLI, copy the exact command tavya gave you (it names their account), never a generic one. '
     + 'Never move a signed-in session to another browser or computer: sites such as Google take it for stolen and sign the account out. '
     + 'Command-line tools (curl, git, package installs) always use this computer\'s own connection.';
 }

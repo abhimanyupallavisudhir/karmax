@@ -45,9 +45,10 @@ import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/de
 import { LooseningRefused, type AutonomyTables } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
 import { legacySettings } from './autonomy/migration.js';
-import { browserBackText, browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
+import { deviceAsideText } from '../domain/person-devices.js';
+import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
   type BrowserEvent } from '../domain/browser-connections.js';
-import { appendBrowserEvents, browserEvents, markWaiting, takeWaiting } from './browser-connections.js';
+import { appendBrowserEvents, browserEvents } from './browser-connections.js';
 import type { PersonDevices } from './person-devices.js';
 
 export const PERSON_BROWSER_FLAG = 'person-browser';
@@ -180,8 +181,8 @@ export interface PersonBrowserDeps {
   reconnectWaitMs?: number;
   /** Tell a task's agent (mid-turn at once; else woken with it when `wake`): api.relayNotice. */
   tell?(taskId: string, text: string, opts: { wake: boolean }): Promise<void>;
-  /** The one mechanism that wakes work waiting on a person's device (wiki features/person-devices); without it, #1645's own waiters. */
-  devices?: PersonDevices;
+  /** The one mechanism that wakes work waiting on a person's device (wiki features/person-devices): the only one that wakes. */
+  devices: PersonDevices;
 }
 
 /** The public suffix list's registrable domain; the host for anything else. */
@@ -708,6 +709,13 @@ export class PersonBrowser {
       // The renewal's page names its owner for itself only: the task's later calls are not sent there.
       if (named && named !== person && !renewing) await store.kvSet(taskOwnerKey(task.id), owner);
       if (stored.stopped) throw new Refused('stopped', stoppedText(ownerName));
+      // The person is asked for their browser itself (wiki features/person-devices § The ask): their one step, shared by every waiting task.
+      if (action === 'ask_person') {
+        const why = typeof input.args.why === 'string' ? input.args.why.trim().slice(0, 500) : '';
+        const answer = await this.deps.devices.ask({ user: owner, kind: 'browser', feature: 'person_browser', ...(why ? { why } : {}) }, task.id, { explicit: true });
+        return answer.status === 'online' ? { status: 'done', online: true, note: answer.text }
+          : { status: 'done', asked: answer.status === 'asked', online: false, note: answer.text };
+      }
       await this.resumed(context);
       const args = await this.commandArgs(action, input.args);
       const pageId = typeof args.page_id === 'number' ? args.page_id : undefined;
@@ -857,13 +865,12 @@ export class PersonBrowser {
 
   /** Why a person's browser cannot be reached now, from what tavya knows; the task is woken when one of theirs connects. */
   async offlineText(owner: string, ownerName: string, taskId: string, need: { minVersion?: string; feature?: string } = {}): Promise<string> {
-    if (this.deps.devices) {
-      // Written before it is said; a browser that connected meanwhile is said instead.
-      const { online } = await this.deps.devices.wait({ user: owner, kind: 'browser', ...need }, taskId);
-      if (online) return `${possessive(ownerName)} browser${online.label ? ` (${online.label})` : ''} just connected to tavya: repeat your call.`;
-    } else await markWaiting(this.deps.store, owner, taskId);
+    // Written before it is said; a browser that connected meanwhile is said instead.
+    const { online, aside } = await this.deps.devices.wait({ user: owner, kind: 'browser', ...need }, taskId);
+    if (online) return `${possessive(ownerName)} browser${online.label ? ` (${online.label})` : ''} just connected to tavya: repeat your call.`;
     const drop = lastDrop(await browserEvents(this.deps.store, owner));
-    return browserOfflineText({ ownerName, ...(drop ? { drop } : {}), now: Date.now() });
+    return browserOfflineText({ ownerName, ...(drop ? { drop } : {}), now: Date.now(),
+      ...(aside ? { aside: deviceAsideText({ kind: 'browser', ownerName, title: aside.title, at: aside.at }) } : {}) });
   }
 
   // ── connections (wiki features/browser-extension § Connection) ─────────────
@@ -873,17 +880,10 @@ export class PersonBrowser {
       browser: connection.device.browser, version: connection.device.version };
     console.log(browserLogLine(event, connection.userId));
     await appendBrowserEvents(this.deps.store, connection.userId, [event]);
-    // Every task waiting on this person's browser (theirs: another account's never wakes them) is woken once.
-    if (this.deps.devices) {
-      await this.deps.devices.online({ user: connection.userId, kind: 'browser', version: connection.device.version,
-        ...(connection.device.browser ? { label: connection.device.browser } : {}) });
-      return;
-    }
-    const waiting = await takeWaiting(this.deps.store, connection.userId);
-    if (!waiting.length || !this.deps.tell) return;
-    const ownerName = (await this.deps.store.userDisplayName(connection.userId)) ?? 'The person';
-    const text = browserBackText({ ownerName, ...(connection.device.browser ? { browser: connection.device.browser } : {}) });
-    for (const taskId of waiting) await this.deps.tell(taskId, text, { wake: true }).catch((error) => console.warn('[browser] wake failed:', error?.message ?? error));
+    // Every task waiting on this person's browser (theirs: another account's never wakes them) is woken once,
+    // by the one mechanism (wiki features/person-devices): durable, and only from there.
+    await this.deps.devices.online({ user: connection.userId, kind: 'browser', version: connection.device.version,
+      ...(connection.device.browser ? { label: connection.device.browser } : {}) });
   }
 
   /** A browser's socket closed: logged and kept, with when it was last heard (its "Last seen"). */
@@ -896,7 +896,7 @@ export class PersonBrowser {
     await appendBrowserEvents(this.deps.store, connection.userId, [event]);
     if (close.endedBy !== 'replaced') await this.deps.store.kvSet(deviceKey(connection.grantId), JSON.stringify({ ...connection.device, lastSeenAt: connection.lastHeard }));
     if (close.endedBy !== 'replaced' && !this.deps.hub.online(connection.userId).length)
-      await this.deps.devices?.offline({ user: connection.userId, kind: 'browser', version: connection.device.version,
+      await this.deps.devices.offline({ user: connection.userId, kind: 'browser', version: connection.device.version,
         ...(connection.device.browser ? { label: connection.device.browser } : {}) }, connection.lastHeard);
   }
 

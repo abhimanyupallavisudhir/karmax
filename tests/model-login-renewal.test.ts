@@ -14,6 +14,7 @@ import { ModelLogins, modelLoginHandle } from '../src/autonomy/model-logins.js';
 import { RefreshLeases } from '../src/autonomy/refresh-lease.js';
 import { LoginManager } from '../src/autonomy/login.js';
 import { McpElicitations, elicitationAnswers } from '../src/platform/mcp-elicitations.js';
+import { PersonDevices } from '../src/platform/person-devices.js';
 import { PersonBrowser, siteOkKey } from '../src/platform/person-browser.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
 import { ModelLoginRenewals } from '../src/platform/model-login-renewal.js';
@@ -251,7 +252,8 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
     let browser!: PersonBrowser;
     const elicitations = new McpElicitations({ store, broker, waitMs: 300, pollMs: 20, emit: (event) => store.appendEvent(event),
       decided: (record, action, by) => browser.decided(record, action, by) });
-    browser = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'], autonomy: createAutonomy(store), ackWaitMs: 30 });
+    browser = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'], autonomy: createAutonomy(store), ackWaitMs: 30,
+      devices: new PersonDevices({ store, wake: async () => {} }) });
     if (options.otherSites) await browser.setOtherSites('ada', options.otherSites);
     const renewals = new ModelLoginRenewals({ store, login, browser, elicitations: () => elicitations,
       online: (userId) => online.has(userId), consoleHosts: () => ['tavya.io'] });

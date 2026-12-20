@@ -15,7 +15,7 @@ import { fillReportKey, type FillReport } from '../domain/fill-reports.js';
 import { avatarDecision } from './avatar-decisions.js';
 import { relayRequests, type RelayRequest } from './relays.js';
 import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
-import { RELAY_TURN_ON_HOW, relayOnlineTitle } from '../domain/browsing-relay.js';
+import { relayOnlineTitle } from '../domain/browsing-relay.js';
 import { formatMinorUnits, minorUnitDigits } from '../util/currency.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
@@ -176,12 +176,12 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   // Browsing through another person's computer (wiki features/browsing-relay): its owner decides.
   for (const request of await read(() => relayRequests(store, { taskId }))) {
     if (request.organizationId !== organizationId) continue;
-    // Turning it on (the relay is allowed but offline): the owner's step on their computer, its how in the body.
+    // A turn-on ask from before the one mechanism (wiki features/person-devices): history only, carried into the person's one step at boot.
     const online = request.want === 'online';
     const ownerName = online && !lean ? (await store.userDisplayName(request.owner)) ?? undefined : undefined;
     const title = online ? relayOnlineTitle({ ...(ownerName ? { name: ownerName } : {}), yours: request.owner === request.requester })
       : lean ? 'Browse through a computer' : await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
-    const why = online ? [request.why, RELAY_TURN_ON_HOW].filter(Boolean).join('\n\n') : request.why;
+    const why = request.why;
     await push({ kind: 'relay', id: request.id, title, ...(why ? { why } : {}), ...(online ? { step: true as const } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'relay', request });

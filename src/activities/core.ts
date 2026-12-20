@@ -7069,16 +7069,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         .map((row) => row.title);
     },
 
-    /** A step the task's person (or another relay's owner) must take to turn
-     * their browsing relay on (wiki features/browsing-relay § Asking for it):
-     * the wait's words, or null when none holds the task. */
-    async pendingRelayAsk(taskId: string): Promise<{ detail: string } | null> {
-      const { pendingOnlineAsks } = await import('../platform/relays.js');
-      const [ask] = await pendingOnlineAsks(store, taskId);
-      if (!ask) return null;
-      const { relayOnlineTitle } = await import('../domain/browsing-relay.js');
-      const name = (await store.userDisplayName(ask.owner)) ?? undefined;
-      return { detail: `${relayOnlineTitle({ ...(name ? { name } : {}), yours: ask.owner === ask.requester })}: the tavya app's switch, or \`tavya relay\`. This task resumes by itself once it is online.` };
+    /**
+     * A step a person must take on their own device for this task (wiki
+     * features/person-devices § The ask: their one step for their browser or
+     * computer, shared by every task waiting on it): the wait's words, or null
+     * when none holds the task. `autoAsk` (a turn that ended without opening a
+     * pull request): a refusal it ended on for a device that cannot come back
+     * by itself (never set up, too old) opens the step anyway (CEO, 2026-12-20),
+     * joining an open one, never a second. The task resumes when the device
+     * connects or the step is put aside (a message either way).
+     */
+    async pendingRelayAsk(taskId: string, opts: { autoAsk?: boolean } = {}): Promise<{ detail: string } | null> {
+      const { PersonDevices } = await import('../platform/person-devices.js');
+      // No hubs here: it reads and writes the kept waiters and steps only (a wake is the gateway's).
+      const devices = new PersonDevices({ store, wake: async () => { throw new Error('woken from the gateway only'); } });
+      if (opts.autoAsk) await devices.askIfStuck(taskId).catch((error) => console.warn('[devices] could not ask by itself:', error?.message ?? error));
+      const [held] = await devices.asksFor(taskId);
+      if (!held) return null;
+      const name = (await store.userDisplayName(held.user)) ?? undefined;
+      return { detail: `${name ? `Waiting for ${name}: ` : ''}${held.ask.title}. This task resumes by itself once ${held.kind === 'browser' ? 'their browser' : 'their computer'} is back.` };
     },
 
     async pendingServiceConnections(taskId: string): Promise<number> {

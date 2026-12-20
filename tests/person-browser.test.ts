@@ -18,7 +18,7 @@ import { classifyAction, judgeReported, reportedWhy, ROWS, RULES } from '../brow
 import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
 import { extensionIdFromKey, bundledExtensionId, browserRedirectUris, STORE_EXTENSION_IDS } from '../src/auth/browser-extension-ids.js';
 import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-download.js';
-import { PERSON_BROWSER_ACTIONS } from '../src/domain/person-browser-tool.js';
+import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_SERVER_ACTIONS } from '../src/domain/person-browser-tool.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
 import { getDomain } from 'tldts';
 
@@ -273,7 +273,10 @@ describe('the extension', () => {
   });
   it('knows every action the tool offers', () => {
     const background = fs.readFileSync(path.resolve('browser-extension/background.js'), 'utf8');
-    for (const action of PERSON_BROWSER_ACTIONS) expect(background, action).toContain(`case '${action}':`);
+    for (const action of PERSON_BROWSER_ACTIONS) {
+      if (PERSON_BROWSER_SERVER_ACTIONS.includes(action)) expect(background, action).not.toContain(`case '${action}':`);
+      else expect(background, action).toContain(`case '${action}':`);
+    }
   });
 });
 
@@ -292,9 +295,7 @@ afterEach(async () => {
 type Reply = { ok: true; data: Record<string, unknown> } | ({ ok: false; error: string; code?: string } & Record<string, unknown>);
 /** `fresh`: Ada never chose “Other sites” or “Actions on ordinary sites” (Allow and Don't ask, the defaults); else she chose
  *  “Ask me first” and “Ask first”, as people who used their browser before the defaults changed were pinned, so sites and actions raise cards. */
-async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean; authorizer?: boolean; reconnectWaitMs?: number;
-  /** With the one mechanism of person-device waiters (wiki features/person-devices); its wakes land in `woke`. */
-  devices?: boolean } = {}) {
+async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean; authorizer?: boolean; reconnectWaitMs?: number } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'person-browser-'));
   dirs.push(home);
   const store = await (options.open ?? (() => Store.create(':memory:')))();
@@ -346,10 +347,10 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   const elicitations = new McpElicitations({ store, broker, waitMs: 400, pollMs: 20, emit: (event) => store.appendEvent(event),
     decided: (record, action, by) => service.decided(record, action, by) });
   const woke: Array<{ taskId: string; text: string }> = [];
-  const devices = options.devices ? new PersonDevices({ store, wake: async (taskId, text) => { woke.push({ taskId, text }); } }) : undefined;
-  devices?.setPresence('browser', (user) => online.has(user) ? [{ user, kind: 'browser', version: browser.device.version }] : []);
+  const devices = new PersonDevices({ store, wake: async (taskId, text) => { woke.push({ taskId, text }); } });
+  devices.setPresence('browser', (user) => online.has(user) ? [{ user, kind: 'browser', version: browser.device.version }] : []);
   service = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'], autonomy, ackWaitMs: 30,
-    ...(devices ? { devices } : {}),
+    devices,
     reconnectWaitMs: options.reconnectWaitMs ?? 2_000, tell: async (taskId, text, opts) => { told.push({ taskId, text, opts }); },
     avatar: () => ({ judge: async () => 'avatar_1', call: async (record) => { avatarCalls.push(record.request.message); return true; } }) });
   if (!options.fresh) { await service.setOtherSites('ada', 'ask'); await service.setOrdinaryActions('ada', 'ask'); }
@@ -516,21 +517,23 @@ describe('when the browser is away (tavya #1644: a VPN switch, an hour “connec
     await dropped(f, 40 * MIN);
     await f.run(one.id, 'list_pages');
     await f.run(two.id, 'take_snapshot');
-    expect(f.told).toEqual([]);
+    expect(f.woke).toEqual([]);
     f.online.add('ada');
     await f.service.connected(connection(f) as any);
-    expect(f.told.map((t) => t.taskId).sort()).toEqual([one.id, two.id].sort());
-    expect(f.told[0]).toMatchObject({ text: 'Ada’s browser (Chrome on macOS) is connected to tavya again. Continue the work that needed it.', opts: { wake: true } });
+    expect(f.woke.map((t) => t.taskId).sort()).toEqual([one.id, two.id].sort());
+    expect(f.woke[0]).toMatchObject({ text: 'Ada’s browser (Chrome on macOS) is connected to tavya again. Continue the work that needed it.' });
     await f.service.connected(connection(f) as any);
-    expect(f.told).toHaveLength(2);
+    expect(f.woke).toHaveLength(2);
+    // Only the one mechanism wakes (CEO, 2026-12-20): nothing else told them.
+    expect(f.told).toEqual([]);
   });
 
   it('with the one mechanism (person devices): a refused task is woken once, durably, and another account’s browser wakes nobody', async () => {
-    const f = await fixture({ devices: true });
+    const f = await fixture();
     const task = await f.task('ada');
     await dropped(f, 40 * MIN);
     expect(await f.run(task.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'offline' });
-    expect((await f.devices!.waitingFor(task.id)).map((row) => [row.user, row.kind])).toEqual([['ada', 'browser']]);
+    expect((await f.devices.waitingFor(task.id)).map((row) => [row.user, row.kind])).toEqual([['ada', 'browser']]);
     // Jane's browser connecting is not Ada's.
     await f.service.connected({ ...connection(f), userId: 'jane', grantId: 'g2' } as any);
     expect(f.woke).toEqual([]);
@@ -539,9 +542,9 @@ describe('when the browser is away (tavya #1644: a VPN switch, an hour “connec
     expect(f.woke).toEqual([{ taskId: task.id, text: expect.stringMatching(/^Ada’s browser \(Chrome on macOS\) is connected to tavya again/) }]);
     await f.service.connected(connection(f) as any);
     expect(f.woke).toHaveLength(1);
-    // #1645's own tell is not used beside it: one wake, not two.
+    // Nothing else told it: one wake, not two.
     expect(f.told).toEqual([]);
-    expect(await f.devices!.lastSeen('ada', 'browser')).toMatchObject({ version: '1.3.0' });
+    expect(await f.devices.lastSeen('ada', 'browser')).toMatchObject({ version: '1.3.0' });
   });
 
   it('a drop in the middle of a command: a read is sent again on the browser that came back; an action is not repeated', async () => {
@@ -1054,7 +1057,8 @@ describe.each(storeBackends)('other sites: allowed by default ($name)', ({ open 
   it('people who used their browser before stay on “Ask me first”; a stored choice is kept; an account that asked gets Allow; once', async () => {
     const store = await open();
     stores.push(store);
-    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [], servingPerson: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store) });
+    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [], servingPerson: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store),
+      devices: new PersonDevices({ store, wake: async () => {} }) });
     // Ada signed an extension in; Bo's task used Cy's browser (a grant); Di has activity only; Ed chose Allow; Flo chose Ask; Gus never touched it.
     await store.kvSet('app-grant:g1', JSON.stringify({ id: 'g1', kind: 'browser', userId: 'ada' }));
     await store.kvSet('app-grant:g2', JSON.stringify({ id: 'g2', kind: 'cli', userId: 'gus' }));
@@ -1224,7 +1228,8 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
   it('migration: people who used their browser stay on Ask first, the owner gets Don’t ask, a stored choice is kept; counted per organization; once', async () => {
     const store = await open();
     stores.push(store);
-    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [], servingPerson: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store) });
+    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [], servingPerson: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [], autonomy: createAutonomy(store),
+      devices: new PersonDevices({ store, wake: async () => {} }) });
     const firm = (await store.createOrganization({ name: 'Firm', ownerUserId: 'owner' })).id;
     const other = (await store.createOrganization({ name: 'Other', ownerUserId: 'cy' })).id;
     for (const user of ['ada', 'di']) await store.setOrganizationMembership(firm, user, 'member');
