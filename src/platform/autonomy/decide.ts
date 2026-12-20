@@ -292,6 +292,8 @@ export class Autonomy {
       this.deps.tables.get({ kind: 'user', id: owner }),
       this.taskChain(actor.taskId),
       this.authorizerOf(owner, actor.organizationId),
+      // The brake's count, read beside them when the action may be counted (a cold task: no second round trip).
+      acting && outwardAllow(action) ? this.deps.brake?.prime(owner, actor.taskId) : undefined,
     ]);
     const left = action.row === 'money' && this.deps.budget ? await this.deps.budget(actor.taskId, actor.participant).catch(() => undefined) : undefined;
     const used = left && this.deps.ledger ? await this.deps.ledger.used(actor.taskId, left.currency) : 0;

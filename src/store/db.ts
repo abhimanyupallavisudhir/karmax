@@ -1740,6 +1740,7 @@ export class Store {
         undo TEXT, undone_at INTEGER, undone_by TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_agent_actions_person_at ON agent_actions(person_id, at);
+      CREATE INDEX IF NOT EXISTS idx_agent_actions_task_at ON agent_actions(task_id, at);
       CREATE TABLE IF NOT EXISTS agent_recipients (
         person_id TEXT NOT NULL, recipient TEXT NOT NULL, last_at INTEGER NOT NULL,
         PRIMARY KEY (person_id, recipient)
@@ -15024,16 +15025,30 @@ export class Store {
   /** Append rows of "What agents did as you" (one transaction), and remember their recipients as known to the person's agents. */
   async appendAgentActions(rows: AgentActionRow[]): Promise<void> {
     if (!rows.length) return;
-    const insert = this.db.prepare(`INSERT INTO agent_actions (id, person_id, at, task_id, organization_id, surface, action_row, place, what, amount, currency,
-      recipients, fresh, via, by, undo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`);
-    const known = this.db.prepare(`INSERT INTO agent_recipients (person_id, recipient, last_at) VALUES (?, ?, ?)
-      ON CONFLICT(person_id, recipient) DO UPDATE SET last_at = CASE WHEN excluded.last_at > agent_recipients.last_at THEN excluded.last_at ELSE agent_recipients.last_at END`);
+    // Multi-row statements: one round trip per 100 rows (Postgres: a 500-row batch took 1.8 s row by row).
+    const CHUNK = 100;
+    const recipients = new Map<string, { personId: string; recipient: string; at: number }>();
+    for (const row of rows) for (const recipient of row.recipients ?? []) {
+      const key = `${row.personId}\u0000${recipient}`;
+      const seen = recipients.get(key);
+      // One row per key per statement (Postgres refuses to update a row twice in one INSERT … ON CONFLICT).
+      if (!seen || seen.at < row.at) recipients.set(key, { personId: row.personId, recipient, at: row.at });
+    }
+    const known = [...recipients.values()];
     await this.db.transaction(async () => {
-      for (const row of rows) {
-        await insert.run(row.id, row.personId, row.at, row.taskId ?? null, row.organizationId ?? null, row.surface, row.row ?? null, row.place ?? null,
-          row.what, row.amount?.minor ?? null, row.amount?.currency ?? null, row.recipients?.length ? JSON.stringify(row.recipients) : null, row.fresh ?? 0,
-          row.via, row.by ?? null, row.undo ? JSON.stringify(row.undo) : null);
-        for (const recipient of row.recipients ?? []) await known.run(row.personId, recipient, row.at);
+      for (let start = 0; start < rows.length; start += CHUNK) {
+        const chunk = rows.slice(start, start + CHUNK);
+        await this.db.prepare(`INSERT INTO agent_actions (id, person_id, at, task_id, organization_id, surface, action_row, place, what, amount, currency,
+          recipients, fresh, via, by, undo) VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ')} ON CONFLICT(id) DO NOTHING`)
+          .run(...chunk.flatMap((row) => [row.id, row.personId, row.at, row.taskId ?? null, row.organizationId ?? null, row.surface, row.row ?? null, row.place ?? null,
+            row.what, row.amount?.minor ?? null, row.amount?.currency ?? null, row.recipients?.length ? JSON.stringify(row.recipients) : null, row.fresh ?? 0,
+            row.via, row.by ?? null, row.undo ? JSON.stringify(row.undo) : null]));
+      }
+      for (let start = 0; start < known.length; start += CHUNK) {
+        const chunk = known.slice(start, start + CHUNK);
+        await this.db.prepare(`INSERT INTO agent_recipients (person_id, recipient, last_at) VALUES ${chunk.map(() => '(?, ?, ?)').join(', ')}
+          ON CONFLICT(person_id, recipient) DO UPDATE SET last_at = CASE WHEN excluded.last_at > agent_recipients.last_at THEN excluded.last_at ELSE agent_recipients.last_at END`)
+          .run(...chunk.flatMap((r) => [r.personId, r.recipient, r.at]));
       }
     });
   }
@@ -15061,10 +15076,16 @@ export class Store {
   }
 
   /** The burst brake's window for one task: when its actions were, and how many new recipients each had. */
-  async agentActionsWindow(personId: string, taskId: string, since: number): Promise<Array<{ id: string; at: number; fresh: number; recipients?: string[] }>> {
-    const rows = await this.db.prepare('SELECT id, at, fresh, recipients FROM agent_actions WHERE person_id = ? AND at >= ? AND task_id = ? AND surface <> ? ORDER BY at')
-      .all(personId, since, taskId, 'settings') as Array<Record<string, unknown>>;
-    return rows.map((row) => ({ id: String(row.id), at: Number(row.at), fresh: Number(row.fresh) || 0, ...(row.recipients ? { recipients: JSON.parse(String(row.recipients)) as string[] } : {}) }));
+  /**
+   * A task's newest outward actions for `personId` since `since` (at most `limit`; oldest first), for the burst brake.
+   * Filtered on the task and time alone, then here: so only (task_id, at) can serve it (a planner without statistics
+   * once chose (person_id, at) and read every row of a busy person's window).
+   */
+  async agentActionsWindow(personId: string, taskId: string, since: number, limit = 200): Promise<Array<{ id: string; at: number; fresh: number; recipients?: string[] }>> {
+    const rows = (await this.db.prepare('SELECT id, person_id, surface, at, fresh, recipients FROM agent_actions WHERE task_id = ? AND at >= ? ORDER BY at DESC LIMIT ?')
+      .all(taskId, since, limit) as Array<Record<string, unknown>>).reverse();
+    return rows.filter((row) => row.person_id === personId && row.surface !== 'settings')
+      .map((row) => ({ id: String(row.id), at: Number(row.at), fresh: Number(row.fresh) || 0, ...(row.recipients ? { recipients: JSON.parse(String(row.recipients)) as string[] } : {}) }));
   }
 
   /** Which of `recipients` the person's agents already wrote to. */

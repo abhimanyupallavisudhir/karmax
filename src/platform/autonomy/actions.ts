@@ -61,6 +61,8 @@ export class AgentActions {
   private queue: AgentActionRow[] = [];
   private timer: NodeJS.Timeout | undefined;
   private writing: Promise<void> = Promise.resolve();
+  /** Rows taken from the queue whose write has not finished: still counted, so no reader waits on a write. */
+  private inflight: AgentActionRow[] = [];
   private executors = new Map<string, UndoExecutor>();
   private seq = 0;
 
@@ -95,8 +97,10 @@ export class AgentActions {
   flush(): Promise<void> {
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     const rows = this.queue.splice(0);
+    this.inflight.push(...rows);
     this.writing = this.writing.then(() => rows.length ? this.store.appendAgentActions(rows) : undefined)
-      .catch((error) => { console.warn('[autonomy] could not write agent actions:', error instanceof Error ? error.message : String(error)); });
+      .catch((error) => { console.warn('[autonomy] could not write agent actions:', error instanceof Error ? error.message : String(error)); })
+      .finally(() => { if (rows.length) { const done = new Set(rows); this.inflight = this.inflight.filter((row) => !done.has(row)); } });
     return this.writing;
   }
 
@@ -176,9 +180,10 @@ export class AgentActions {
    * every write under way is awaited, then the store (a row moves from the queue to a write, never back).
    */
   async window(personId: string, taskId: string, since: number): Promise<Array<{ at: number; fresh: number; recipients?: string[] }>> {
-    const queued = this.queue.filter((row) => row.personId === personId && row.taskId === taskId && row.at >= since && row.surface !== 'settings');
-    await this.writing;
-    const written = await this.store.agentActionsWindow(personId, taskId, since);
+    // Not yet written (queued, or being written) first, then the table: a row is in one or the other, never neither.
+    const queued = [...this.queue, ...this.inflight].filter((row) => row.personId === personId && row.taskId === taskId && row.at >= since && row.surface !== 'settings');
+    // More than the brake's threshold is all it needs to know (a task with its brake off may have thousands).
+    const written = await this.store.agentActionsWindow(personId, taskId, since, 200);
     const ids = new Set(written.map((row) => row.id));
     return [...written, ...queued.filter((row) => !ids.has(row.id)).map((row) => ({ id: row.id, at: row.at, fresh: row.fresh ?? 0, ...(row.recipients ? { recipients: row.recipients } : {}) }))];
   }
@@ -187,8 +192,7 @@ export class AgentActions {
   async known(personId: string, recipients: string[]): Promise<Set<string>> {
     if (!recipients.length) return new Set();
     const out = new Set<string>();
-    for (const row of this.queue) if (row.personId === personId) for (const r of row.recipients ?? []) if (recipients.includes(r)) out.add(r);
-    await this.writing;
+    for (const row of [...this.queue, ...this.inflight]) if (row.personId === personId) for (const r of row.recipients ?? []) if (recipients.includes(r)) out.add(r);
     for (const r of await this.store.knownAgentRecipients(personId, recipients)) out.add(r);
     return out;
   }

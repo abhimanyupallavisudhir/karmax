@@ -46,6 +46,7 @@ export class BurstBrake {
   private tasks = new Map<string, TaskCount>();
   private loading = new Map<string, Promise<TaskCount>>();
   private locks = new Map<string, Promise<unknown>>();
+  private swept = 0;
 
   constructor(private store: Pick<Store, 'kvGet' | 'kvSet' | 'kvCompareAndSet' | 'kvEntries' | 'kvDelete'>, private actions: AgentActions,
     private options: { now?: () => number; card?: BrakeCard } = {}) {}
@@ -68,9 +69,10 @@ export class BurstBrake {
     let loading = this.loading.get(key);
     if (!loading) {
       loading = (async () => {
-        const { record } = await this.read(owner, taskId);
+        // Both at once (one round trip's wait): the pause, and the window, cut at the pause's last release.
+        const [{ record }, all] = await Promise.all([this.read(owner, taskId), this.actions.window(owner, taskId, this.now() - BURST.windowMs)]);
         const since = Math.max(this.now() - BURST.windowMs, record?.since ?? 0);
-        const rows = await this.actions.window(owner, taskId, since);
+        const rows = all.filter((row) => row.at >= since);
         const count: TaskCount = { owner, taskId, since, times: rows.map((r) => r.at), fresh: rows.filter((r) => r.fresh).map((r) => ({ at: r.at, n: r.fresh })),
           ...(record && record.state !== 'clear' ? { brake: record } : {}), used: this.now() };
         this.tasks.set(key, count);
@@ -80,6 +82,9 @@ export class BurstBrake {
     }
     return loading;
   }
+
+  /** Load a task's count ahead of its check (decide() reads it beside the person's table); failures wait for the check. */
+  prime(owner: string, taskId: string): Promise<void> { return this.load(owner, taskId).then(() => undefined, () => undefined); }
 
   /** One check at a time per task (in this process). */
   private serial<T>(key: string, run: () => Promise<T>): Promise<T> {
@@ -96,7 +101,8 @@ export class BurstBrake {
    * recipients are new). `on`: the person's switch; off, it is counted but never pauses.
    */
   check(owner: string, actor: Actor, recipients: readonly unknown[] | undefined, on: boolean): Promise<BrakeCheck> {
-    if (this.tasks.size > 512) this.sweep();
+    // Many tasks counted: forget idle ones, at most once a minute (a sweep walks them all).
+    if (this.tasks.size > 512 && this.now() - this.swept > 60_000) { this.swept = this.now(); this.sweep(); }
     return this.serial(`${owner}:${actor.taskId}`, async () => {
       const count = await this.load(owner, actor.taskId);
       if (count.brake?.state === 'held') return { pause: { held: true, summary: count.brake.summary ?? '' } };
@@ -178,6 +184,9 @@ export class BurstBrake {
     return rows.map((row) => { try { return JSON.parse(row.value) as BrakeRecord; } catch { return undefined; } })
       .filter((r): r is BrakeRecord => !!r && r.state !== 'clear').sort((a, b) => b.at - a.at);
   }
+
+  /** Forget every count (as after a restart: each is loaded from the log again). */
+  forget(): void { this.tasks.clear(); }
 
   /** Forget counts of tasks idle longer than the window (their window is empty; a pause is re-read from kv). */
   sweep(): void {

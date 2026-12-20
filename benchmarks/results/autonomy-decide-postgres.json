@@ -1,23 +1,46 @@
 {
   "store": "postgres",
-  "at": "2026-12-19T04:24:16.641Z",
+  "at": "2026-12-20T03:57:12.301Z",
   "node": "v22.16.0",
   "exceptions": 200,
+  "tasks": 1791,
+  "logging": true,
+  "burstBrake": true,
   "warm": {
     "calls": 20000,
-    "p50_us": 17.22,
-    "p95_us": 29.56,
-    "p99_us": 53.27
+    "p50_us": 24.84,
+    "p95_us": 538.1,
+    "p99_us": 1156.46
   },
   "cold": {
     "calls": 5000,
-    "p50_us": 1003.74,
-    "p95_us": 1905.35,
-    "p99_us": 3027.16
+    "p50_us": 1151.47,
+    "p95_us": 2198.33,
+    "p99_us": 3002.39
   },
+  "quietWarm": {
+    "calls": 5000,
+    "p50_us": 61.2,
+    "p95_us": 91.08,
+    "p99_us": 115.4
+  },
+  "quietCold": {
+    "calls": 2000,
+    "p50_us": 1274.03,
+    "p95_us": 2252.41,
+    "p99_us": 2965.85
+  },
+  "evaluateWarm": {
+    "calls": 20000,
+    "p50_us": 14.54,
+    "p95_us": 21.5,
+    "p99_us": 44.51
+  },
+  "logged": 35791,
+  "lastFlushMs": 1.2,
   "targets": {
     "p50_us": 50,
     "p95_us": 2000
   },
-  "met": true
+  "met": false
 }
