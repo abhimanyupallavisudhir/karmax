@@ -8,9 +8,42 @@ export const send = (tabId, method, params = {}) => chrome.debugger.sendCommand(
 export const tabs = new Map();
 export function state(tabId) {
   let entry = tabs.get(tabId);
-  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [] });
+  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), frames: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [] });
   return entry;
 }
+
+// ── secrets typed into the page (fill_credential) ─────────────────────────
+// Per tab, in memory only (never chrome.storage): the elements a vault value was
+// written into and a SHA-256 of each value, so snapshots and the words a card or
+// the log would show mask it. Forgotten when the tab navigates, is detached or closes.
+
+const digest = async (text) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))]
+  .map((byte) => byte.toString(16).padStart(2, '0')).join('');
+
+/** A value written into `backendNodeId`: masked from now on, until the page navigates. */
+export async function remember(tabId, backendNodeId, value) {
+  const entry = state(tabId);
+  entry.secrets ??= { nodes: new Set(), hashes: new Set(), lengths: new Set() };
+  entry.secrets.nodes.add(backendNodeId);
+  if (value.length >= 4) { entry.secrets.hashes.add(await digest(value)); entry.secrets.lengths.add(value.length); }
+}
+
+/** Forget what was filled (a navigation of the tab, a detach, a close). */
+export function forgetSecrets(tabId) {
+  const entry = tabs.get(tabId);
+  if (entry) entry.secrets = undefined;
+}
+
+/** Is `text` a value filled into this tab (exactly)? */
+export async function isSecret(tabId, text) {
+  const secrets = tabs.get(tabId)?.secrets;
+  const value = String(text ?? '').trim();
+  if (!secrets || !secrets.lengths.has(value.length)) return false;
+  return secrets.hashes.has(await digest(value));
+}
+
+/** `text`, or •••• when it is a filled value. */
+export async function shown(tabId, text) { return (await isSecret(tabId, text)) ? '••••' : text; }
 
 /** Attach and turn on what the commands need. `onRequest(url)` decides each main-frame navigation: true continues it. */
 export async function attach(tabId) {
@@ -19,6 +52,8 @@ export async function attach(tabId) {
   try { await chrome.debugger.attach({ tabId }, '1.3'); }
   catch (error) { if (!/already attached/i.test(String(error?.message ?? error))) throw error; }
   entry.attached = true;
+  // Events were missed while detached: what was filled is not known to be on the page any more, nor gone.
+  entry.secrets = undefined;
   await send(tabId, 'Page.enable');
   await send(tabId, 'Page.setLifecycleEventsEnabled', { enabled: true });
   await send(tabId, 'Runtime.enable');
@@ -33,7 +68,7 @@ export async function attach(tabId) {
 
 export async function detach(tabId) {
   const entry = tabs.get(tabId);
-  if (entry) { entry.attached = false; for (const waiter of entry.waiters.splice(0)) waiter(); }
+  if (entry) { entry.attached = false; entry.secrets = undefined; for (const waiter of entry.waiters.splice(0)) waiter(); }
   await chrome.debugger.detach({ tabId }).catch(() => {});
 }
 
@@ -55,15 +90,15 @@ export async function settle(tabId, ms = 15_000) {
   });
 }
 
-/** An isolated world (its own JavaScript, the page's DOM): page scripts cannot change what tavya reads there. */
-async function isolated(tabId) {
+/** An isolated world (its own JavaScript, the page's DOM) in a frame (default the page's): page scripts cannot change what tavya reads there. */
+async function isolated(tabId, frameId) {
   const entry = state(tabId);
-  return (await send(tabId, 'Page.createIsolatedWorld', { frameId: entry.mainFrameId, worldName: 'tavya', grantUniveralAccess: false })).executionContextId;
+  return (await send(tabId, 'Page.createIsolatedWorld', { frameId: frameId ?? entry.mainFrameId, worldName: 'tavya', grantUniveralAccess: false })).executionContextId;
 }
 
-/** Call `fn` on a DOM node (by backend id) in the isolated world; its result by value. */
+/** Call `fn` on a DOM node (by backend id) in the isolated world of its own frame (as the last snapshot found it); its result by value. */
 export async function callOn(tabId, backendNodeId, fn, args = []) {
-  const contextId = await isolated(tabId);
+  const contextId = await isolated(tabId, state(tabId).frames.get(backendNodeId));
   const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId, executionContextId: contextId });
   const result = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: fn.toString(),
     arguments: args.map((value) => ({ value })), returnByValue: true, awaitPromise: true });
@@ -160,48 +195,123 @@ export function PAGE_TOTAL() {
   return totals;
 }
 
-/** The accessibility tree as text: one line per node, with the uids actions take. Passwords and card numbers never appear. */
+/** The accessibility tree as text: one line per node, with the uids actions take. Passwords, card numbers and filled vault values never appear.
+ * Frames in the page's own process (its own site's) are read too, under their iframe; another site's frame is a separate
+ * process the tab's debugger does not reach, so it shows as an iframe with nothing in it. */
 export async function snapshot(tabId) {
   const entry = state(tabId);
-  const { nodes } = await send(tabId, 'Accessibility.getFullAXTree', {});
-  const byId = new Map(nodes.map((node) => [node.nodeId, node]));
-  const root = nodes.find((node) => !node.parentId) ?? nodes[0];
-  // Masked fields: what the person's password manager or they typed stays theirs.
-  const masked = new Set();
-  for (const node of nodes) {
-    if (node.ignored || !node.backendDOMNodeId || !node.value?.value || !['textbox', 'searchbox', 'combobox'].includes(node.role?.value)) continue;
-    const described = await send(tabId, 'DOM.describeNode', { backendNodeId: node.backendDOMNodeId }).catch(() => undefined);
-    const attributes = described?.node?.attributes ?? [];
-    const attr = (name) => { const i = attributes.indexOf(name); return i >= 0 ? attributes[i + 1] : undefined; };
-    if (attr('type') === 'password' || /^cc-(number|csc|exp)/.test(attr('autocomplete') ?? '')) masked.add(node.nodeId);
+  const { frameTree } = await send(tabId, 'Page.getFrameTree');
+  // Each frame's own tree: the page's, then its frames' (an unreachable one is left out).
+  const trees = new Map();
+  const read = async (frame) => {
+    const { nodes } = await send(tabId, 'Accessibility.getFullAXTree', frame.parentId ? { frameId: frame.id } : {});
+    return nodes;
+  };
+  const main = await read(frameTree.frame);
+  const children = [];
+  const collect = (tree) => { for (const child of tree.childFrames ?? []) { children.push(child.frame); collect(child); } };
+  collect(frameTree);
+  for (const frame of children.slice(0, 20)) {
+    try {
+      const nodes = await read(frame);
+      const owner = (await send(tabId, 'DOM.getFrameOwner', { frameId: frame.id })).backendNodeId;
+      if (nodes?.length && owner) trees.set(owner, { frameId: frame.id, nodes });
+    } catch { /* another site's frame (its own process), or gone */ }
   }
+  const masked = async (nodes) => {
+    // Masked fields: what the person's password manager or they typed stays theirs, and what tavya filled from the vault.
+    const out = new Set();
+    for (const node of nodes) {
+      if (node.ignored || !node.backendDOMNodeId) continue;
+      if (entry.secrets?.nodes.has(node.backendDOMNodeId)) { out.add(node.nodeId); continue; }
+      if (!node.value?.value || !['textbox', 'searchbox', 'combobox'].includes(node.role?.value)) continue;
+      const described = await send(tabId, 'DOM.describeNode', { backendNodeId: node.backendDOMNodeId }).catch(() => undefined);
+      const attributes = described?.node?.attributes ?? [];
+      const attr = (name) => { const i = attributes.indexOf(name); return i >= 0 ? attributes[i + 1] : undefined; };
+      if (attr('type') === 'password' || /^cc-(number|csc|exp)/.test(attr('autocomplete') ?? '')) out.add(node.nodeId);
+    }
+    return out;
+  };
   entry.uids = new Map();
+  entry.frames = new Map();
   const lines = [];
   const clip = (text) => { const value = String(text).replace(/\s+/g, ' ').trim(); return value.length > 160 ? `${value.slice(0, 159)}…` : value; };
   let next = 0;
-  const walk = (node, depth, parentName) => {
-    if (!node || lines.length > 4000) return;
-    const role = node.role?.value ?? '';
-    const name = node.name?.value ?? '';
-    const children = (node.childIds ?? []).map((id) => byId.get(id));
-    const flat = node.ignored || role === 'InlineTextBox' || ((role === 'generic' || role === 'none' || role === 'LineBreak') && !name)
-      || (role === 'StaticText' && clip(name) === clip(parentName ?? ''));
-    if (flat) { if (role !== 'InlineTextBox') for (const child of children) walk(child, depth, parentName); return; }
-    const uid = String(++next);
-    if (node.backendDOMNodeId) entry.uids.set(uid, node.backendDOMNodeId);
-    const props = [];
-    if (node.value?.value) props.push(`value="${masked.has(node.nodeId) ? '••••' : clip(node.value.value)}"`);
-    for (const property of node.properties ?? []) {
-      const value = property.value?.value;
-      if (['focused', 'disabled', 'required', 'selected', 'expanded', 'modal'].includes(property.name) && value === true) props.push(property.name);
-      if (property.name === 'checked' && value !== undefined && value !== 'false') props.push(value === 'mixed' ? 'mixed' : 'checked');
-      if (property.name === 'url' && value && role === 'link') props.push(`url="${clip(value)}"`);
-    }
-    lines.push(`${'  '.repeat(depth)}uid=${uid} ${role === 'StaticText' ? 'text' : role}${name ? ` "${clip(name)}"` : ''}${props.length ? ` ${props.join(' ')}` : ''}`);
-    for (const child of children) walk(child, depth + 1, name);
+  const walkTree = async (nodes, frameId, depth) => {
+    const byId = new Map(nodes.map((node) => [node.nodeId, node]));
+    const root = nodes.find((node) => !node.parentId) ?? nodes[0];
+    const hidden = await masked(nodes);
+    const walk = async (node, depth, parentName) => {
+      if (!node || lines.length > 4000) return;
+      const role = node.role?.value ?? '';
+      let name = node.name?.value ?? '';
+      const kids = (node.childIds ?? []).map((id) => byId.get(id));
+      const frame = node.backendDOMNodeId ? trees.get(node.backendDOMNodeId) : undefined;
+      const flat = !frame && (node.ignored || role === 'InlineTextBox' || ((role === 'generic' || role === 'none' || role === 'LineBreak') && !name)
+        || (role === 'StaticText' && clip(name) === clip(parentName ?? '')));
+      if (flat) { if (role !== 'InlineTextBox') for (const child of kids) await walk(child, depth, parentName); return; }
+      if (name) name = await shown(tabId, name);
+      const uid = String(++next);
+      if (node.backendDOMNodeId) {
+        entry.uids.set(uid, node.backendDOMNodeId);
+        if (frameId) entry.frames.set(node.backendDOMNodeId, frameId);
+      }
+      const props = [];
+      if (node.value?.value) props.push(`value="${hidden.has(node.nodeId) ? '••••' : clip(await shown(tabId, node.value.value))}"`);
+      for (const property of node.properties ?? []) {
+        const value = property.value?.value;
+        if (['focused', 'disabled', 'required', 'selected', 'expanded', 'modal'].includes(property.name) && value === true) props.push(property.name);
+        if (property.name === 'checked' && value !== undefined && value !== 'false') props.push(value === 'mixed' ? 'mixed' : 'checked');
+        if (property.name === 'url' && value && role === 'link') props.push(`url="${clip(value)}"`);
+      }
+      lines.push(`${'  '.repeat(depth)}uid=${uid} ${role === 'StaticText' ? 'text' : role}${name ? ` "${clip(name)}"` : ''}${props.length ? ` ${props.join(' ')}` : ''}`);
+      for (const child of kids) await walk(child, depth + 1, name);
+      // The frame's own document, under its iframe.
+      if (frame) { trees.delete(node.backendDOMNodeId); await walkTree(frame.nodes, frame.frameId, depth + 1); }
+    };
+    await walk(root, depth, '');
   };
-  walk(root, 0, '');
+  await walkTree(main, undefined, 0);
   return lines.join('\n');
+}
+
+/**
+ * Write a vault value into a text field, in its own frame's isolated world and one JavaScript task (`this` = the field):
+ * the field is still in that frame's document, the frame's own page is https (or http on loopback) on one of `domains`
+ * (the item's: a host or its subdomains), and it is a text field. A navigation or a frame that took over cannot come
+ * between the check and the write: no other task runs in the frame meanwhile. `value` null checks only. A secret in a
+ * field that is not type=password is shown as discs (`mask`), so a screenshot does not show it. Never returns the value.
+ */
+export function WRITE_SECRET(domains, value, mask) {
+  const el = this;
+  if (!(el instanceof Element) || !el.isConnected || el.ownerDocument !== document) return { error: 'page_changed' };
+  const host = location.hostname.toLowerCase().replace(/\.$/, '');
+  const origin = location.origin;
+  const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(host);
+  if (location.protocol !== 'https:' && !(location.protocol === 'http:' && loopback)) return { error: 'insecure', origin: origin === 'null' ? location.protocol : origin };
+  const matches = domains.some((domain) => {
+    const d = String(domain).toLowerCase().replace(/^\*\./, '').replace(/\.$/, '');
+    return !!d && (host === d || host.endsWith(`.${d}`));
+  });
+  if (!matches) return { error: 'origin', origin };
+  const input = el instanceof HTMLInputElement && ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(el.type);
+  if (!input && !(el instanceof HTMLTextAreaElement)) return { error: 'not_text', origin };
+  if (el.disabled || el.readOnly) return { error: 'not_text', origin };
+  const password = input && el.type === 'password';
+  if (value === null) return { origin, password };
+  el.focus();
+  Object.getOwnPropertyDescriptor((input ? HTMLInputElement : HTMLTextAreaElement).prototype, 'value').set.call(el, value);
+  el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertReplacementText' }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  const masked = mask && !password;
+  if (masked) el.style.setProperty('-webkit-text-security', 'disc', 'important');
+  return { origin, password, ...(masked ? { masked: true } : {}) };
+}
+
+/** WRITE_SECRET on a node of the last snapshot (by backend id): its answer, or `page_changed` when the node or its frame is gone. */
+export async function writeSecret(tabId, backendNodeId, domains, value, mask) {
+  try { return await callOn(tabId, backendNodeId, WRITE_SECRET, [domains, value, mask]); }
+  catch { return { error: 'page_changed' }; }
 }
 
 /** A trusted click at the node's centre (scrolled into view first). */
