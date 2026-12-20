@@ -143,12 +143,14 @@ function fixture() {
     await shot('status-card-clips.png', page.locator('#tp-rail'));
 
     // The clip opens the item's files in the viewer, at the first, stepping through the files only.
+    const asked = requests.length;
     await clip('q-landed').click();
     await viewer(page).waitFor();
     assert.equal(await page.locator('.artifact-reader-name').innerText(), 'landed.png');
     assert.match(await page.locator('.artifact-reader-count').innerText(), /1\D+3/);
     await page.locator('.artifact-reader img').waitFor();
-    assert.deepEqual(requests.at(-1), { path: '/api/tasks/t1/status/q-landed/attachment', body: { index: 0, target: 'out/landed.png' } });
+    // (The files either side of it then load ahead.)
+    assert.deepEqual(requests[asked], { path: '/api/tasks/t1/status/q-landed/attachment', body: { index: 0, target: 'out/landed.png' } });
     await page.keyboard.press('ArrowRight');
     await page.waitForFunction(() => document.querySelector('.artifact-reader-name')?.textContent === 'report.md');
     await page.locator('.artifact-reader table').waitFor();

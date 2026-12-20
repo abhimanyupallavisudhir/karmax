@@ -4869,6 +4869,10 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .artifact-tool.icon-only .artifact-tool-label, .artifact-reader-tools .tex-toggle .artifact-tool-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .artifact-reader-tools .tex-toggle { min-height: 34px; margin: 0 2px; }
 .artifact-reader-content { padding: 20px; max-height: calc(100dvh - 150px); overflow: auto; }
+/* The file holds the focus while it is read: a ring around all of it would say nothing. */
+.artifact-reader-content:focus { outline: none; }
+/* Stepped to a file still loading: the one before fades, unless the next comes at once. */
+.artifact-reader.stepping .artifact-reader-content { opacity: .45; transition: opacity .15s .2s; }
 .artifact-reader-content > pre { margin: 0; font-family: var(--font-mono); font-size: var(--fs-13); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Media fills the viewer without scrolling: a video or image is shown whole. */
 .artifact-image, .artifact-video { width: fit-content; min-width: min(480px, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
