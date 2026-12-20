@@ -40,7 +40,7 @@ export interface DecideCredential extends Base {
 }
 
 /** The card a spend would be paid with: whose it is decides who approves. */
-export interface SpendCard { scope: string; scopeId?: string; label: string; sharing?: unknown }
+export interface SpendCard { id?: string; scope: string; scopeId?: string; label: string; sharing?: unknown }
 export interface DecideSpend extends Base {
   type: 'spend';
   request: { id: string; taskId: string; projectId?: string; organizationId?: string };
@@ -180,7 +180,8 @@ async function spend(engine: AuthorizationEngine, principal: Principal, action: 
   if (owner) {
     // Their Authorizer only where decide() routes it now (someone else's task: Lending; never their own task's Money).
     const { personalCardTerms } = await import('../../../autonomy/payments.js');
-    const terms = principal.id.startsWith('avatar:') && engine.store ? await personalCardTerms(engine.store as never, request, card as never) : undefined;
+    // (A card it cannot name has no row to judge: no Authorizer decides it.)
+    const terms = principal.id.startsWith('avatar:') && engine.store && card?.id ? await personalCardTerms(engine.store as never, { ...request, organizationId: request.organizationId ?? organizationId }, card as never) : undefined;
     const decided = await personal(engine, principal, owner, organizationId, card!.label, terms?.ask?.verdict.decider.kind === 'authorizer', 'payments on');
     if (decided.allow) return decided;
     if (verb === 'deny' && await parentOf(engine, principal, request.taskId))
