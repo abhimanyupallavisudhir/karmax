@@ -241,14 +241,15 @@ export class RepositoryAccessRequests {
   Promise<RepositoryAccessRequest | undefined> {
     // The approval itself: their Lending row's one decide() of it (logged, counted), re-read now.
     const task = await this.deps.store.getTask(request.taskId);
-    const { autoApprovalApplies } = await import('../platform/task-authorizer.js');
-    if (!task || !(await autoApprovalApplies(this.deps.store as never, task, approver.userId, request.organizationId,
-      { surface: 'repository', what: `Give ${request.login} push access to ${request.slug}`, id: request.id }, { approving: true }).catch(() => false))) return undefined;
+    const { autoApprovalApplies, lendingNotDone } = await import('../platform/task-authorizer.js');
+    const ask = { surface: 'repository' as const, what: `Give ${request.login} push access to ${request.slug}`, id: request.id };
+    if (!task || !(await autoApprovalApplies(this.deps.store as never, task, approver.userId, request.organizationId, ask, { approving: true }).catch(() => false))) return undefined;
     const at = Date.now();
     const auto: AuthorizerRoute = { field: approver.field, asked: [`user:${approver.userId}`], auto: { userId: approver.userId, at } };
     const approved = await this.decide({ organizationId: request.organizationId, requestId: request.id, userId: approver.userId,
       action: 'approve' }, auto).catch(() => undefined);
-    if (!approved) return undefined;
+    // (GitHub said no, or they no longer administer it: their log says the approval did not go through.)
+    if (!approved) { await lendingNotDone(this.deps.store as never, task, approver.userId, request.organizationId, ask).catch(() => undefined); return undefined; }
     await noteAutoApproval(this.deps.store, { kind: 'repository-access', requestId: request.id, taskId: request.taskId,
       projectId: request.projectId, organizationId: request.organizationId, userId: approver.userId, at,
       what: `GitHub write access to ${request.slug} for ${request.login}` });

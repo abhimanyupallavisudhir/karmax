@@ -106,6 +106,19 @@ describe.each(storeBackends)('Lending ($name)', ({ open }) => {
     expect((await actions.list('maint')).actions.map((a) => [a.surface, a.row, a.what])).toEqual([['permission', 'lending', `Give task #${task.num} review:approve`]]);
   });
 
+  it('an approval that then fails is said so in “What agents did as you” (the request waits for them)', async () => {
+    const f = await fixture();
+    await preset(f, 'maint', 'full');
+    const task = await f.started('maint');
+    (f.api as unknown as { applyPermissionDecision: () => Promise<never> }).applyPermissionDecision = async () => { throw new Error('they no longer hold it'); };
+    const result = await f.api.requestPermission(await f.agent(task.id, 'maint', await developerCaps(f)), { capabilities: ['review:approve'], reason: 'Approve' });
+    expect(result.status).toBe('needs_approval');
+    const actions = autonomyFor(f.store).deps.actions!;
+    await actions.flush();
+    expect((await actions.list('maint')).actions.map((a) => [a.surface, a.row, a.what]).sort()).toEqual([
+      ['permission', 'lending', `Give task #${task.num} review:approve`], ['permission', 'lending', `Not done: Give task #${task.num} review:approve`]]);
+  });
+
   it('a task stricter than its person asks; the organization’s switch off asks; someone else’s task always asks', async () => {
     const f = await fixture();
     await preset(f, 'maint', 'full');

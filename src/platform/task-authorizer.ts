@@ -151,6 +151,16 @@ export async function lendingVerdict(store: Store, task: TaskRecord, userId: str
 }
 
 /**
+ * An approval its decide() allowed (and logged) that then did not go through (GitHub refused, they no longer hold it):
+ * said so in their "What agents did as you", beside its row. The request then waits for them as any request does.
+ */
+export async function lendingNotDone(store: Store, task: TaskRecord, userId: string, organizationId: string, ask: LendingAsk): Promise<void> {
+  const { autonomyFor } = await import('./autonomy/index.js');
+  autonomyFor(store).deps.actions?.record({ personId: userId, taskId: task.id, organizationId, surface: ask.surface, row: 'lending',
+    what: `Not done: ${ask.what}`.slice(0, 300), via: 'table', by: `task:${task.id}` });
+}
+
+/**
  * Whether `userId`'s Lending lets `task` have what it asks at once now (Do; their own task only; the organization allows
  * it). Read at every request. `approving`: the approval happens now, if so — the one decide() of it (logged, counted).
  */

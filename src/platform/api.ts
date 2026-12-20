@@ -116,7 +116,7 @@ import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTask
 import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type AuthorizerRoute, type AutoApproval } from '../domain/task-authorizer.js';
 import { isTaskAutonomy, PRESET_LABELS, TASK_AUTONOMY_FIELD, taskAutonomyTighter, type TaskAutonomy } from '../domain/autonomy.js';
 import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
-import { authorizerNominees, autoApprovalApplies, autoApprovalOf, lendingVerdict, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type LendingAsk, type Nominees } from './task-authorizer.js';
+import { authorizerNominees, autoApprovalApplies, autoApprovalOf, lendingNotDone, lendingVerdict, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type LendingAsk, type Nominees } from './task-authorizer.js';
 import type { Action } from './autonomy/decide.js';
 import type { AskVerdict } from './autonomy/cards.js';
 import { defaultAgentProfile } from './readiness.js';
@@ -9909,14 +9909,19 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    */
   private async autoApprovePermission(request: PermissionRequest, task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
     const grant = (await this.permissionAskOf(request, 'its agent')).grant;
-    if (!(await this.autoApprovalStillApplies(task, userId, organizationId, { surface: 'permission', what: `Give task #${task.num ?? task.id} ${request.capabilities.join(', ')}`,
-      id: request.id, ...(request.reason ? { why: request.reason } : {}) }))) return false;
+    const ask: LendingAsk = { surface: 'permission', what: `Give task #${task.num ?? task.id} ${request.capabilities.join(', ')}`,
+      id: request.id, ...(request.reason ? { why: request.reason } : {}) };
+    // (Their token first: what can fail before the approval does so before its decide() logs it.)
     const token = await this.autoApproverToken(userId, task, organizationId);
     if (!token) return false;
     try {
-      await this.applyPermissionDecision(token, { organizationId, requestId: request.id, action: 'approve' });
-    } catch {
-      return false;
+      if (!(await this.autoApprovalStillApplies(task, userId, organizationId, ask))) return false;
+      try {
+        await this.applyPermissionDecision(token, { organizationId, requestId: request.id, action: 'approve' });
+      } catch {
+        await lendingNotDone(this.deps.store, task, userId, organizationId, ask);
+        return false;
+      }
     } finally { await this.deps.tokens.revoke(token).catch(() => undefined); }
     const at = Date.now();
     await new PermissionRequests(this.deps.store, organizationId).markAuto(request.id, { userId, at });
@@ -10614,15 +10619,20 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    *  "Approve all I hold", as their click would (autoApprovePermission). Its
    *  vault credentials too only when they hold them all; else it waits for them. */
   private async autoApproveAuthorization(request: AuthorizationRequest, task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
-    if (!(await this.autoApprovalStillApplies(task, userId, organizationId, { surface: 'authorization', id: request.id,
-      what: `Authorize task #${task.num ?? task.id} with ${(request.missingCapabilities?.length ? request.missingCapabilities : request.capabilities).join(', ')}` }))) return false;
     if ((request.credentialGrants ?? []).some((grant) => grant.startsWith('use-card:'))) return false;
+    const ask: LendingAsk = { surface: 'authorization', id: request.id,
+      what: `Authorize task #${task.num ?? task.id} with ${(request.missingCapabilities?.length ? request.missingCapabilities : request.capabilities).join(', ')}` };
+    // (Their token first: what can fail before the approval does so before its decide() logs it.)
     const token = await this.autoApproverToken(userId, task, organizationId);
     if (!token) return false;
     try {
-      await this.resolveAuthorizationRequest(token, { organizationId, requestId: request.id, action: 'approve' });
-    } catch {
-      return false;
+      if (!(await this.autoApprovalStillApplies(task, userId, organizationId, ask))) return false;
+      try {
+        await this.resolveAuthorizationRequest(token, { organizationId, requestId: request.id, action: 'approve' });
+      } catch {
+        await lendingNotDone(this.deps.store, task, userId, organizationId, ask);
+        return false;
+      }
     } finally { await this.deps.tokens.revoke(token).catch(() => undefined); }
     const at = Date.now();
     await new AuthorizationRequests(this.deps.store, organizationId).markAuto(request.id, { userId, at });
