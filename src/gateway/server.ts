@@ -11659,7 +11659,7 @@ export class Gateway {
                 if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
                 return field === 'totp'
                   ? await vault.totp(item, { taskId: callerTaskId, principal })
-                  : await vault.resolveField(item, field as any, { taskId: callerTaskId, principal, mode: 'use' });
+                  : await vault.resolveField(item, field as VaultFieldName, { taskId: callerTaskId, principal, mode: 'use' });
               },
             });
             return this.json(res, 200, { ...answer, itemId: item.id });
