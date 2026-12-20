@@ -2596,7 +2596,7 @@ export class Gateway {
           if (this.connectionTimer) clearInterval(this.connectionTimer);
           if (this.autonomyPrune) clearInterval(this.autonomyPrune);
           if (this.autonomyFirstPrune) clearTimeout(this.autonomyFirstPrune);
-          await this.autonomy.deps.actions?.flush();
+          await this.autonomy.deps.actions?.close();
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
           this.stopTaskNeedsNotices?.();

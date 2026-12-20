@@ -364,6 +364,8 @@ export class Autonomy {
       if (counted) await this.deps.brake!.uncount(owner, root, counted.at, counted.fresh);
       return judge({ ...input, budget: { ...left, remaining: 0 } });
     }
+    // The log's writes far behind (a stalled database): wait for room rather than grow the backlog (actions.ts PENDING_MAX).
+    if (this.deps.actions?.full) await this.deps.actions.room();
     const logged = this.log(owner, actor, action, verdict.via, counted?.fresh ?? 0, root);
     return logged ? { ...verdict, logged } : verdict;
   }

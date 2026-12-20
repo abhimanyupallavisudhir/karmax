@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { defaultSettings, isTighter, loosening, PRESETS_ORDER, ROWS, type AutonomySettings } from '../src/domain/autonomy.js';
 import { judge, type Action, type Actor } from '../src/platform/autonomy/decide.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
@@ -99,6 +99,46 @@ describe.each(storeBackends)('phase 3 on $name', ({ open }) => {
       // Nobody else's log shows it.
       expect((await actions.list('bea')).actions).toEqual([]);
     } finally { await store.close(); }
+  });
+
+  it('writes that fail or stall drop no row: they are retried, the backlog is bounded, and decide() waits for room (loudly) instead of growing it', async () => {
+    const store = await open();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      let failing = true;
+      let gate: Promise<void> | undefined;
+      let openGate = () => {};
+      const flaky = new Proxy(store, { get(target, key, receiver) {
+        if (key === 'appendAgentActions') return async (rows: never[]) => {
+          if (failing) throw new Error('database is down');
+          if (gate) await gate;
+          return target.appendAgentActions(rows);
+        };
+        const value = Reflect.get(target, key, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      } }) as Store;
+      const actions = new AgentActions(flaky, { pendingMax: 10, retryMs: 20 });
+      for (let n = 0; n < 5; n++) actions.record({ personId: 'ada', surface: 'app', row: 'act', what: `Kept ${n}`, via: 'table' });
+      await actions.flush().catch(() => undefined);
+      expect(actions.pending).toBe(5);
+      failing = false;
+      await vi.waitFor(() => expect(actions.pending).toBe(0), { timeout: 2_000 });
+      expect((await store.agentActions('ada')).map((r) => r.what).sort()).toEqual(['Kept 0', 'Kept 1', 'Kept 2', 'Kept 3', 'Kept 4']);
+      // Writes stall: past the bound, room() waits until they drain, and says so loudly.
+      gate = new Promise<void>((resolve) => { openGate = resolve; });
+      for (let n = 0; n < 12; n++) actions.record({ personId: 'ada', surface: 'app', row: 'act', what: `Later ${n}`, via: 'table' });
+      void actions.flush();
+      expect(actions.full).toBe(true);
+      let roomy = false;
+      const waiting = actions.room().then(() => { roomy = true; });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(roomy).toBe(false);
+      expect(errors.mock.calls.some(([text]) => /agent actions/.test(String(text)))).toBe(true);
+      gate = undefined; openGate();
+      await waiting;
+      await actions.flush();
+      expect((await store.agentActions('ada', { limit: 100 })).length).toBe(17);
+    } finally { errors.mockRestore(); await store.close(); }
   });
 
   it('the log’s filters (task, surface, row, since) and paging', async () => {

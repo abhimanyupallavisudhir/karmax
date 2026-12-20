@@ -9,7 +9,10 @@
  * id at once); a timer writes the queue in one transaction (`FLUSH_MS`), and
  * every read flushes first, so a reader always sees what was recorded. A row
  * still queued when the process dies is lost (at most `FLUSH_MS` of actions;
- * shutdown flushes).
+ * shutdown flushes). A write that fails drops nothing: its rows go back to the
+ * queue and are retried (backing off to 30 s). What is not yet written is
+ * bounded (`PENDING_MAX`): past it, decide() waits for room (`room`, at most
+ * `ROOM_WAIT_MS`), and it says so loudly; it never drops a row.
  *
  * Undo: a settings change is undone through the tables (`AutonomyTables.undo`:
  * only if nothing changed since, and a loosening undo only by the person). An
@@ -28,6 +31,12 @@ export const ACTIONS_KEPT_MS = 90 * 24 * 3600_000;
 /** How long a recorded row may wait in memory before it is written (one transaction for all of them). */
 export const FLUSH_MS = 250;
 const QUEUE_MAX = 500;
+/** Rows not yet written (queued or being written) past which decide() waits for the writes to catch up. */
+export const PENDING_MAX = 10_000;
+/** The longest decide() waits for room; then the action goes on, its row kept beyond the bound (never dropped). */
+export const ROOM_WAIT_MS = 10_000;
+const RETRY_MS = 1_000;
+const RETRY_MAX_MS = 30_000;
 
 /** How an action is reversed: a settings version, or an app's inverse its surface named. */
 export type UndoHook =
@@ -67,10 +76,37 @@ export class AgentActions {
   private inflight: AgentActionRow[] = [];
   private executors = new Map<string, UndoExecutor>();
   private seq = 0;
+  private failures = 0;
+  private retry: NodeJS.Timeout | undefined;
+  private warned = 0;
+  private closed = false;
 
   constructor(private store: Pick<Store, 'appendAgentActions' | 'agentActions' | 'agentAction' | 'setAgentActionUndo' | 'markAgentActionUndone'
     | 'clearAgentActionUndone' | 'pruneAgentActions' | 'agentActionsWindow' | 'knownAgentRecipients'>,
-    private options: { now?: () => number; tables?: AutonomyTables } = {}) {}
+    private options: { now?: () => number; tables?: AutonomyTables; pendingMax?: number; retryMs?: number } = {}) {}
+
+  /** Rows recorded and not yet written. */
+  get pending(): number { return this.queue.length + this.inflight.length; }
+  /** The writes are behind by the bound: decide() waits for room. */
+  get full(): boolean { return this.pending >= (this.options.pendingMax ?? PENDING_MAX); }
+
+  /** Wait (at most ROOM_WAIT_MS) until the writes are under the bound again. */
+  async room(): Promise<void> {
+    const until = Date.now() + ROOM_WAIT_MS;
+    while (this.full && Date.now() < until) {
+      this.loud(`decide() waits for room: ${this.pending} agent actions are not yet written`);
+      void this.flush();
+      await Promise.race([this.writing, new Promise((resolve) => setTimeout(resolve, this.options.retryMs ?? RETRY_MS))]);
+    }
+    if (this.full) this.loud(`${this.pending} agent actions are still not written after ${ROOM_WAIT_MS / 1000} s: kept in memory, going on`);
+  }
+
+  /** Said at most every 10 s (a stalled database would say it on every action). */
+  private loud(text: string) {
+    if (Date.now() - this.warned < 10_000) return;
+    this.warned = Date.now();
+    console.error(`[autonomy] ${text}`);
+  }
 
   private now() { return this.options.now?.() ?? Date.now(); }
 
@@ -101,10 +137,32 @@ export class AgentActions {
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     const rows = this.queue.splice(0);
     this.inflight.push(...rows);
-    this.writing = this.writing.then(() => rows.length ? this.store.appendAgentActions(rows) : undefined)
-      .catch((error) => { console.warn('[autonomy] could not write agent actions:', error instanceof Error ? error.message : String(error)); })
-      .finally(() => { if (rows.length) { const done = new Set(rows); this.inflight = this.inflight.filter((row) => !done.has(row)); } });
+    this.writing = this.writing.then(async () => {
+      try {
+        if (rows.length) await this.store.appendAgentActions(rows);
+        this.failures = 0;
+      } catch (error) {
+        // Nothing is dropped: back to the front of the queue (older than whatever came since), retried with a back-off.
+        this.queue.unshift(...rows);
+        this.failures++;
+        this.loud(`could not write ${rows.length} agent actions (${this.pending} waiting; retrying): ${error instanceof Error ? error.message : String(error)}`);
+        if (!this.retry && !this.closed) {
+          const delay = Math.min((this.options.retryMs ?? RETRY_MS) * 2 ** (this.failures - 1), RETRY_MAX_MS);
+          this.retry = setTimeout(() => { this.retry = undefined; void this.flush(); }, delay);
+          this.retry.unref?.();
+        }
+      } finally {
+        if (rows.length) { const done = new Set(rows); this.inflight = this.inflight.filter((row) => !done.has(row)); }
+      }
+    });
     return this.writing;
+  }
+
+  /** Shutdown: write what is left, once (no retry after it: the store is closing). */
+  async close(): Promise<void> {
+    this.closed = true;
+    if (this.retry) { clearTimeout(this.retry); this.retry = undefined; }
+    await this.flush();
   }
 
   /** Register who carries out inverses of one kind (`app`). */
