@@ -491,6 +491,9 @@ describe.each(BACKENDS)('%s', (name) => {
       const metrics = await metricsReport(f.store, f.organization.id, { days: 7, now: NOW });
       const alert = (await evaluateThresholds(f.store, f.organization.id, DEFAULT_THRESHOLDS, NOW)).find((finding) => finding.rule === 'attentionPerTask')!;
       expect(page.totals).toMatchObject({ touches: 3, inChats: 1, landed: 2, perTask: 1 });
+      // What the weekly chart stacks is what perTask counts: the work touches, by verdict.
+      expect(page.totals.work).toEqual({ touches: 2, avoidable: 0, necessary: 0, unsure: 2 });
+      expect(page.weeks.at(-1)).toMatchObject({ inChats: 1, perTask: 1, work: { touches: 2 } });
       expect(metrics.attention.perLanded.now).toBe(1);
       expect(metrics.attention.inChats.now).toBe(1);
       expect(alert.value).toBe(1);

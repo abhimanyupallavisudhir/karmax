@@ -1274,6 +1274,7 @@ export async function metricsReport(store: Store, organizationId: string, option
       // Touches on work ÷ landed tasks, as the attentionPerTask alert and the Insights page count them (#1627).
       perLanded: compared(ratio(work(now7), landed), ratio(work(prev7), landedPrev)),
       inChats: compared(now7.length - work(now7), prev7.length - work(prev7)),
+      // A share of all touches, chats included, on both sides: a chat's touch can be avoidable too, and Insights' "% avoidable" counts the same.
       avoidableShare: compared(ratio(now7.filter((t) => t.verdict === 'avoidable').length, now7.length),
         ratio(prev7.filter((t) => t.verdict === 'avoidable').length, prev7.length)),
       approvalWaitHours: compared(hours(approvalWait(now7)), hours(approvalWait(prev7)), 1),

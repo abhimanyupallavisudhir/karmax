@@ -27473,7 +27473,7 @@ function attentionHtml(att) {
   const head = `<div class="att-h"><h2 class="att-title">Your attention ${policyTip(attentionTipText(att))}</h2>${filters}</div>`;
   if (!t.touches) return `<section class="card att att-calm" aria-label="Your attention">${head}
     <div class="att-none"><b>No one had to step in</b><span>in the last ${att.days} days${S.attentionProject || S.attentionPerson ? ' (filtered)' : ''}</span></div></section>`;
-  const perTask = t.perTask != null ? (t.perTask >= 10 ? Math.round(t.perTask) : t.perTask.toFixed(1)) : String(t.touches);
+  const perTask = t.perTask != null ? attPerTask(t.perTask) : String(t.touches);
   const unit = t.perTask != null ? 'touches per landed task' : `touch${t.touches === 1 ? '' : 'es'}, nothing landed`;
   const avoidablePct = attPct(t.avoidable, t.touches);
   const legend = ATT_VERDICTS.filter((v) => t[v.key]).map((v) =>
@@ -27548,23 +27548,27 @@ function attTip(box, html, x) {
   tip.style.left = `${x + 14 + tip.offsetWidth > width ? Math.max(0, x - 14 - tip.offsetWidth) : x + 14}px`;
 }
 
+function attPerTask(value) { return value >= 10 ? String(Math.round(value)) : value.toFixed(1); }
+
 function drawAttentionWeeks(box, att) {
   if (!box) return;
   const width = Math.max(160, Math.floor(box.clientWidth)), height = 74, padB = 14, top = 6;
   // Weeks before the record began say nothing: show from the first counted one (at least four).
   const first = att.weeks.findIndex((week) => week.covered);
   const weeks = att.weeks.slice(Math.max(0, Math.min(first < 0 ? 0 : first, att.weeks.length - 4)));
-  const values = weeks.map((week) => week.covered && week.landed ? week.touches / week.landed : 0);
+  // Touches on work per landed task, as the headline counts them: Ask and co-ordinator chats land nothing.
+  const work = (week) => week.work || week;
+  const values = weeks.map((week) => week.covered && week.landed ? work(week).touches / week.landed : 0);
   const max = Math.max(1, ...values);
   const band = width / weeks.length, bar = Math.min(18, band - 4);
   const y = (v) => height - padB - (v / max) * (height - padB - top);
   const bars = weeks.map((week, i) => {
     const x = i * band + (band - bar) / 2;
     if (!week.covered) return `<line class="att-uncovered" x1="${x}" x2="${x + bar}" y1="${height - padB - 0.5}" y2="${height - padB - 0.5}"/>`;
-    if (!week.landed) return week.touches ? `<rect class="att-noship" x="${x + 0.5}" y="${top + 0.5}" width="${bar - 1}" height="${height - padB - top - 1}" rx="3"/>` : '';
+    if (!week.landed) return work(week).touches ? `<rect class="att-noship" x="${x + 0.5}" y="${top + 0.5}" width="${bar - 1}" height="${height - padB - top - 1}" rx="3"/>` : '';
     let base = height - padB;
     return ATT_VERDICTS.map((v) => {
-      const h = (week[v.key] / week.landed / max) * (height - padB - top);
+      const h = (work(week)[v.key] / week.landed / max) * (height - padB - top);
       if (h <= 0) return '';
       const gap = base < height - padB ? 2 : 0;
       const rect = `<rect x="${x}" y="${(base - h).toFixed(1)}" width="${bar}" height="${Math.max(0, h - gap).toFixed(1)}" fill="${v.color}"${base - h <= y(values[i]) + 0.5 ? ' rx="2"' : ''}/>`;
@@ -27585,8 +27589,9 @@ function drawAttentionWeeks(box, att) {
     const week = weeks[i];
     if (!week) return attTip(box, '');
     const rows = !week.covered ? ['<div class="ins-tip-note">Before the record starts</div>']
-      : [`<div><span>Per landed task</span><b>${week.landed ? esc((week.touches / week.landed).toFixed(1)) : '—'}</b></div>`,
-        ...ATT_VERDICTS.filter((v) => week[v.key]).map((v) => `<div><i style="background:${v.color}"></i><span>${esc(v.label)}</span><b>${week[v.key]}</b></div>`),
+      : [`<div><span>Per landed task</span><b>${week.landed ? esc(attPerTask(week.perTask ?? work(week).touches / week.landed)) : '—'}</b></div>`,
+        ...ATT_VERDICTS.filter((v) => work(week)[v.key]).map((v) => `<div><i style="background:${v.color}"></i><span>${esc(v.label)}</span><b>${work(week)[v.key]}</b></div>`),
+        ...(week.inChats ? [`<div class="ins-tip-extra"><i></i><span>In chats</span><b>${week.inChats}</b></div>`] : []),
         `<div class="ins-tip-total"><i></i><span>Landed</span><b>${week.landed}</b></div>`,
         `<div class="ins-tip-extra"><i></i><span>Waited</span><b>${esc(insDuration(week.waitedMs))}</b></div>`];
     attTip(box, `<div class="ins-tip-h">${esc(`${fmt(week.from)} – ${fmt(week.to - 1)}`)}</div>${rows.join('')}`, i * band + band / 2);

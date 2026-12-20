@@ -82,6 +82,24 @@ const data = JSON.parse(execFileSync(process.execPath, [path.join(__dirname, '..
     const covered = data.attention.weeks.filter((w) => w.covered).length;
     assert.ok(await page.locator('.att-weeks rect[fill]').count() >= covered, 'a stacked bar per counted week');
     assert.equal(await page.locator('.att-weeks .att-uncovered').count(), 0);
+    // The weekly bars count what the headline counts: touches on work per landed task, chats left out (#1627).
+    const week = data.attention.weeks.at(-1);
+    assert.ok(week.inChats > 0 && (week.touches / week.landed).toFixed(1) !== week.perTask.toFixed(1), 'the fixture has chat touches that would change the bar');
+    await page.evaluate((week) => { window.attention = () => ({ ...DATA.attention, days: 7, totals: week }); return renderPage(); }, week);
+    const box = await page.locator('.att-weeks svg').boundingBox();
+    await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2);
+    const weekTip = page.locator('.att-weeks .ins-tip');
+    await weekTip.waitFor();
+    const perLanded = (await weekTip.textContent()).match(/Per landed task([\d.]+)/)[1];
+    assert.equal(perLanded, await page.locator('.att-big').textContent());
+    assert.match(await weekTip.textContent(), new RegExp(`In chats${week.inChats}`));
+    const stacked = await page.$$eval('.att-weeks rect[fill]', (rects) => rects.map((r) => ({ x: +r.getAttribute('x'), y: +r.getAttribute('y') })));
+    const lastX = Math.max(...stacked.map((r) => r.x));
+    const barTop = Math.min(...stacked.filter((r) => r.x === lastX).map((r) => r.y));
+    const maxValue = Math.max(1, ...data.attention.weeks.filter((w) => w.covered && w.landed).map((w) => w.work.touches / w.landed));
+    assert.ok(Math.abs(barTop - (74 - 14 - (week.work.touches / week.landed / maxValue) * (74 - 14 - 6))) < 0.2, 'the bar is as tall as perTask');
+    await page.mouse.move(0, 0);
+    await page.evaluate(() => { window.attention = () => DATA.attention; return renderPage(); });
     // Kinds, biggest first; avoidable causes ranked, each with examples linking to tasks.
     const kinds = await page.$$eval('.att-kind .att-count', (els) => els.map((el) => Number(el.textContent)));
     assert.deepEqual(kinds, [...kinds].sort((a, b) => b - a));

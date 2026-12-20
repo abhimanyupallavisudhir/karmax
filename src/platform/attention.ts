@@ -492,6 +492,8 @@ export interface AttentionTotals {
   inChats: number;
   /** (touches − inChats) ÷ landed: both sides count the same tasks. */
   perTask: number | null;
+  /** The touches on work (all but `inChats`) by verdict: what `perTask` counts, so a chart of it stacks these. */
+  work: { touches: number; avoidable: number; necessary: number; unsure: number };
 }
 export interface AttentionTaskRef { taskId: string; projectId: string; num?: number; title?: string }
 export interface AttentionReport {
@@ -512,19 +514,24 @@ export interface AttentionReport {
   coverage: { from?: number; notBackfilled: string[] };
 }
 
+const verdicts = (touches: readonly TouchRow[]) => ({
+  touches: touches.length,
+  avoidable: touches.filter((touch) => touch.verdict === 'avoidable').length,
+  necessary: touches.filter((touch) => touch.verdict === 'necessary').length,
+  unsure: touches.filter((touch) => touch.verdict === 'unsure').length,
+});
 const totalsOf = (touches: readonly TouchRow[], landed: number, chats: ReadonlySet<string>): AttentionTotals => {
-  const inChats = touches.filter((touch) => chats.has(touch.taskId)).length;
+  const work = touches.filter((touch) => !chats.has(touch.taskId));
+  const inChats = touches.length - work.length;
   const waits = touches.map((touch) => Math.max(0, touch.answeredAt - touch.raisedAt));
   const sorted = [...waits].sort((a, b) => a - b);
   const mid = sorted.length >> 1;
   return {
-    touches: touches.length,
-    avoidable: touches.filter((touch) => touch.verdict === 'avoidable').length,
-    necessary: touches.filter((touch) => touch.verdict === 'necessary').length,
-    unsure: touches.filter((touch) => touch.verdict === 'unsure').length,
+    ...verdicts(touches),
     waitedMs: waits.reduce((sum, value) => sum + value, 0),
     medianWaitMs: sorted.length ? (sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2)) : null,
-    landed, inChats, perTask: landed ? Math.round(((touches.length - inChats) / landed) * 100) / 100 : null,
+    landed, inChats, perTask: landed ? Math.round((work.length / landed) * 100) / 100 : null,
+    work: verdicts(work),
   };
 };
 

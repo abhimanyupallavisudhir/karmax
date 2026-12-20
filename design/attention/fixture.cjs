@@ -38,10 +38,16 @@ for (let i = 0; i < 70; i++) {
   touches.push({ at, raisedAt: at - wait, kind, cause, verdict, confidence, acts: 1, ...task, ...(task.num ? {} : { title: undefined }),
     userId: rand() < 0.8 ? 'user:owner' : 'user:dev', detail: kind === 'question' ? 'Which region should the bucket live in?' : undefined });
 }
+// A co-ordinator chat this week: people's attention, but no landed task, so not per task.
+const CHAT = { taskId: 't7', projectId: 'web', num: 2, title: 'CEO' };
+for (const days of [1, 2, 3]) touches.push({ at: to - days * DAY, raisedAt: to - days * DAY - 20 * MIN, kind: 'question', cause: 'decision', verdict: 'necessary',
+  confidence: 0.7, acts: 1, ...CHAT, userId: 'user:owner' });
 touches.sort((a, b) => a.at - b.at);
 const count = (list, key) => list.filter((t) => t.verdict === key).length;
-const total = (list, landed) => ({ touches: list.length, avoidable: count(list, 'avoidable'), necessary: count(list, 'necessary'), unsure: count(list, 'unsure'),
-  waitedMs: list.reduce((s, t) => s + t.at - t.raisedAt, 0), medianWaitMs: 40 * MIN, landed, inChats: 0, perTask: landed ? +(list.length / landed).toFixed(2) : null });
+const verdicts = (list) => ({ touches: list.length, avoidable: count(list, 'avoidable'), necessary: count(list, 'necessary'), unsure: count(list, 'unsure') });
+const total = (list, landed) => { const work = list.filter((t) => t.taskId !== CHAT.taskId);
+  return { ...verdicts(list), waitedMs: list.reduce((s, t) => s + t.at - t.raisedAt, 0), medianWaitMs: 40 * MIN, landed, inChats: list.length - work.length,
+    perTask: landed ? +(work.length / landed).toFixed(2) : null, work: verdicts(work) }; };
 const weeks = Array.from({ length: 12 }, (_, i) => {
   const wTo = to - (11 - i) * 7 * DAY, wFrom = wTo - 7 * DAY;
   const list = touches.filter((t) => t.at >= wFrom && t.at < wTo);
