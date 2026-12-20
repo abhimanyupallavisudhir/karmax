@@ -22,7 +22,7 @@ import { engineFor } from './authz/index.js';
 export const AUTONOMOUS_JUDGE_AVATAR = { ...JUDGE_AVATAR, callableBy: [EVERYONE] };
 
 /**
- * Make a project run itself (wiki features/autonomy). Everything goes through
+ * Make a project run itself (wiki features/autonomous-projects). Everything goes through
  * the caller's own authority, as if they had filled in the forms: the Authorizer
  * is a task they save as Authorizer (refused, like any task, when they cannot grant
  * its authorization), the Task defaults are theirs to write, the wiki page is

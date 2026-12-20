@@ -118,7 +118,7 @@ export function coordinatorRolePrompt(kind: CoordinatorRoleKind): string {
   return lines.join('\n\n');
 }
 
-/** What an autonomous organization's CEO adds to its role (wiki features/autonomy). */
+/** What an autonomous organization's CEO adds to its role (wiki features/autonomous-projects). */
 export const AUTONOMOUS_ORGANIZATION_ROLE = 'Create a project for each separate line of work (POST /api/organizations/<this organization>/projects with {"name": …, "autonomous": true} sets one up to run itself, with its own co-ordinator you then start and steer), and keep a page in the organization\'s Memory with the organization\'s plan and how each project stands.';
 
 /**

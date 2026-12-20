@@ -63,8 +63,11 @@ describe('disk guard', () => {
     fs.mkdirSync(path.join(root, 'karmax', 'data', 'stage'), { recursive: true });
     fs.writeFileSync(path.join(root, 'karmax', 'data', 'pramana.db.tmp'), Buffer.alloc(3 * 1024 * 1024, 1));
     fs.writeFileSync(path.join(root, 'karmax', 'data', 'stage', 'part'), Buffer.alloc(2 * 1024 * 1024, 1));
+    // The guard reports the three largest deleted files held open by any process, this test's own
+    // included: in CI's single test process other files' deleted SQLite WALs (~2.3 MB each) outranked
+    // a 2 MB one (CI #4894). 16 MB stays the largest.
     const fd = fs.openSync(path.join(root, 'held.db'), 'w');
-    fs.writeSync(fd, Buffer.alloc(2 * 1024 * 1024, 1));
+    fs.writeSync(fd, Buffer.alloc(16 * 1024 * 1024, 1));
     fs.unlinkSync(path.join(root, 'held.db'));
     try {
       const largest = parseLargest(guard('largest', path.join(root, 'karmax'), { KARMAX_LARGEST_MIN_KB: '1024', KARMAX_GUARD_TMP: path.join(root, 'no-tmp'), KARMAX_GUARD_PROC: '/proc' }));

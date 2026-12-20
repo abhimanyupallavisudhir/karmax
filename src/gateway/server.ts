@@ -1,4 +1,5 @@
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
+import { routeLabel, withAccessCaller } from '../world/access-holders.js';
 import type { HistoryArchive } from '../agent/history-archive.js';
 import { choosableResource } from '../domain/task-data.js';
 import { historyTime } from '../platform/task-history.js';
@@ -53,6 +54,10 @@ import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
+import type { ProjectEventInput } from '../domain/project-events.js';
+import { modelLoginHandle } from '../autonomy/model-logins.js';
+import { AutonomyRoutes, autonomyRouteCapability } from './autonomy-routes.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
@@ -185,6 +190,7 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
+import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
@@ -233,7 +239,7 @@ import { paths } from '../config/paths.js';
 import { ensureProjectWikiRepositoryAsync } from '../wiki/repository.js';
 import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/project-wiki-remote.js';
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type World, type WorldHandle } from '../world/types.js';
-import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
+import { enumerateCredentials, normalizePolicy, providerKey, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
 import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
 import { avatarDecision, recordAvatarDecision } from '../platform/avatar-decisions.js';
@@ -247,7 +253,7 @@ import { includedAgentModel, includedModel, includedModelName, includedModelView
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
-import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../platform/credential-sources.js';
+import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy, type PolicyScope } from '../platform/credential-sources.js';
 import { ITEM_FIELDS, VaultItems, credentialUseText, itemHandle, onceView, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
 import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
@@ -409,6 +415,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/meta' || p === '/api/session' || p === '/api/cli/latest' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
+  if (autonomyRouteCapability(p)) return 'none';
+  if (/^\/api\/tasks\/[^/]+\/autonomy$/.test(p)) return 'task:read';
   const personBrowserRoute = personBrowserRouteCapability(p, read);
   if (personBrowserRoute) return personBrowserRoute as KnownCapability | 'none';
   if (p === '/api/settings/access') return url?.searchParams.get('projectId') ? 'project:read' : 'organization:read';
@@ -732,7 +740,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // The computer quote (wiki features/compute-routing § Quote): a read; raising a task's ceiling edits it.
   if (/^\/api\/(?:projects|tasks)\/[^/]+\/computer-route$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/computer-price$/.test(p)) return 'task:edit';
-  // Making a project run itself rewrites its Task defaults (wiki features/autonomy).
+  // Making a project run itself rewrites its Task defaults (wiki features/autonomous-projects).
   if (/^\/api\/projects\/[^/]+\/autonomy$/.test(p)) return read ? 'project:read' : 'project:settings:write';
   // A co-ordinator's default role text, for the task form (wiki features/coordinator § Role prompt).
   if (/^\/api\/projects\/[^/]+\/coordinator-role$/.test(p)) return 'project:read';
@@ -1290,7 +1298,12 @@ export class Gateway {
   /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
+  /** decide() and the Autonomy tables (wiki features/autonomy). */
+  autonomy!: Autonomy;
   private personBrowserRoutes!: PersonBrowserRoutes;
+  /** Renewals of model logins' sign-ins under way (swept when abandoned). */
+  modelLoginRenewals?: ModelLoginRenewals;
+  private autonomyRoutes!: AutonomyRoutes;
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers!: SignInHandovers;
   private desktopReleases!: DesktopReleases;
@@ -1450,7 +1463,19 @@ export class Gateway {
     this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
       message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
       request: (c, m) => routes!.hubEvents().request(c, m) });
-    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts,
+    this.autonomy = createAutonomy(deps.store, {
+      defaultFor: async (taskId) => {
+        const task = await deps.store.getTask(taskId);
+        return task && deps.api && 'taskAutonomyDefault' in deps.api ? deps.api.taskAutonomyDefault(task) : undefined;
+      },
+      budget: async (taskId, participant) => {
+      const task = await deps.store.taskMetadata(taskId);
+      const rails = this.deps.paymentRegistry ?? this.deps.payments;
+      if (!task || !rails) return undefined;
+      const { BudgetService } = await import('../autonomy/payments.js');
+      return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
+    } });
+    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
     this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
       taskComputer: (taskId, opts) => this.taskComputer(taskId, opts),
@@ -1458,8 +1483,15 @@ export class Gateway {
       tell: async (taskId, text) => deps.api && 'resumeAfterCredentialDecision' in deps.api ? deps.api.resumeAfterCredentialDecision(taskId, text) : undefined,
       relayOnline: (userId) => this.relayHub?.relayStatus(userId).online ?? false,
       organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId), consoleHosts: hosts });
+    // Renewing a model login's sign-in in its signer's browser (task #1624).
+    const renewals = deps.login ? new ModelLoginRenewals({ store: deps.store, login: deps.login, browser: this.personBrowser,
+      elicitations: () => this.elicitations(), online: (userId) => this.browserHub.online(userId).length > 0, consoleHosts: hosts }) : undefined;
+    this.personBrowser.setRenewals(renewals);
+    this.modelLoginRenewals = renewals;
+    this.autonomyRoutes = new AutonomyRoutes({ store: deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations(),
+      breaches: (userId) => this.personBrowser.personBreaches(userId) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
-      handovers: this.handovers });
+      handovers: this.handovers, ...(renewals ? { renewals } : {}) });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')
@@ -1495,8 +1527,10 @@ export class Gateway {
       await this.refreshLoginPool();
       // A renewed sign-in withdraws its "sign in again" notice at once.
       const { notifyCredentialAttention } = await import('../agent/credential-health.js');
-      await notifyCredentialAttention({ store: this.deps.store, configHomes: this.deps.configHomes }, Date.now(), [state.organizationId])
-        .catch(() => undefined);
+      const api = this.deps.api;
+      await notifyCredentialAttention({ store: this.deps.store, configHomes: this.deps.configHomes,
+        ...(api && 'recordModelLoginEvents' in api ? { events: { emit: (organizationId: string, events: ProjectEventInput[]) => api.recordModelLoginEvents(organizationId, events) } } : {}) },
+      Date.now(), [state.organizationId]).catch(() => undefined);
       if (!state.loggedIn) return;
       const credential = enumerateCredentials(await gatherCredentialSources({
         configHomes: this.deps.configHomes,
@@ -2069,30 +2103,29 @@ export class Gateway {
 
   /** People's attention (wiki features/attention): the organization's Explain
    * model, with the organization's own key, judges touches no rule could.
+   * Both are the organization's, never one project's or task's: those
+   * switches are about agent sessions, and reading them from whichever touch
+   * led a batch turned the key off for every batch a tavya touch led (#1627).
    * Without a key nothing is sent, and the touches stay "not judged". */
-  async judgeAttention(organizationId: string, touch: { projectId: string; taskId: string }, prompt: string, input: string): Promise<string | undefined> {
-    const settings = { ...(await this.explanationSettings(touch.projectId, organizationId)).effective, prompt };
+  async judgeAttention(organizationId: string, prompt: string, input: string): Promise<string | undefined> {
+    const settings = { ...(await this.explanationSettings(undefined, organizationId)).effective, prompt };
     const provider = explanationProvider(settings.endpoint);
-    const apiKey = await this.explanationApiKey(provider, organizationId, touch.projectId, touch.taskId);
+    const apiKey = await this.explanationApiKey(provider, { organizationId });
     if (!apiKey) return undefined;
     return requestModelText({ settings, apiKey, input, ...(this.deps.hosted ? { fetchImpl: publicModelFetch } : {}) });
   }
 
-  private async explanationApiKey(provider: string, organizationId: string, projectId: string, taskId: string): Promise<string | undefined> {
-    const aliases = credentialAliases(provider);
+  private async explanationApiKey(provider: string, scope: PolicyScope & { organizationId: string }): Promise<string | undefined> {
     const credentials = enumerateCredentials(await gatherCredentialSources({
       configHomes: this.deps.configHomes,
       broker: this.deps.broker,
-      organizationId,
+      organizationId: scope.organizationId,
     }));
-    const ordered = resolveCredentials(credentials, (await readPolicyLayers(
-      async (key) => (await this.deps.store.kvGet(key)), { organizationId, projectId, taskId },
-    ))).filter((credential) => credential.kind === 'key');
-    const credential = ordered.find((candidate) => aliases.includes(candidate.provider));
+    const credential = providerKey(credentials, await readPolicyLayers(async (key) => (await this.deps.store.kvGet(key)), scope), credentialAliases(provider));
     if (!credential) return undefined;
     if (credential.apiKeyHandle) {
       if (!this.deps.broker) return undefined;
-      return await this.deps.broker.resolve(credential.apiKeyHandle, { taskId, caps: ['use-credential:*'] });
+      return await this.deps.broker.resolve(credential.apiKeyHandle, { ...(scope.taskId ? { taskId: scope.taskId } : {}), caps: ['use-credential:*'] });
     }
     return process.env[apiKeyEnv(credential.provider)];
   }
@@ -2366,7 +2399,8 @@ export class Gateway {
         req.once('end', () => { req.setTimeout(0); if (whole) clearTimeout(whole); });
         req.once('close', () => { if (whole) clearTimeout(whole); });
       }
-      void this.handle(req, res).catch((e) => this.fail(res, e, req));
+      // A world access this request takes is named by its route (a park that waits for it says so; tavya#1599).
+      void withAccessCaller(routeLabel(req.method, (req.url ?? '/').split('?')[0]!), () => this.handle(req, res)).catch((e) => this.fail(res, e, req));
     }, { exempt: (path) => path.startsWith(GITHUB_GIT_ROUTE) });
     // Node's whole-request limit is the server's, for every route; it is ours instead (above), per route: off where a large body
     // may take long (bodyDeadlineMs), 5 minutes elsewhere. Headers keep their 60 s.
@@ -3694,6 +3728,7 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
+      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
@@ -9124,6 +9159,19 @@ export class Gateway {
         if (!Object.hasOwn(b, 'authorizer')) return this.json(res, 400, { error: 'authorizer required: a list of selectors, or null' });
         return this.json(res, 200, await api.setTaskAuthorizer(token, authorizerMatch[1]!, b.authorizer));
       }
+      // How much its agents do without asking (wiki features/autonomy): fixed at first start, then only stricter.
+      const autonomyMatch = p.match(/^\/api\/tasks\/([^/]+)\/autonomy$/);
+      if (autonomyMatch && method === 'PUT') {
+        const b = await this.body(req);
+        const changed = await api.setTaskAutonomy(token, autonomyMatch[1]!, b?.autonomy);
+        await this.personBrowser.taskChanged(autonomyMatch[1]!);
+        return this.json(res, 200, changed);
+      }
+      if (autonomyMatch && method === 'GET') {
+        const task = await store.getTask(autonomyMatch[1]!);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        return this.json(res, 200, { autonomy: await api.taskAutonomy(task) });
+      }
       if (authorizerMatch && method === 'GET') {
         const task = await store.getTask(authorizerMatch[1]!);
         if (!task) return this.json(res, 404, { error: 'task not found' });
@@ -10086,7 +10134,7 @@ export class Gateway {
           && !(await this.authz.check(token, 'project:settings:write',
             { projectId: project.id, organizationId: project.organizationId, taskId })).ok)
           return this.json(res, 403, { error: 'Only someone who can change this project\'s explanation settings can use another endpoint' });
-        const apiKey = (await this.explanationApiKey(provider, project.organizationId ?? 'org_personal', project.id, taskId));
+        const apiKey = (await this.explanationApiKey(provider, { organizationId: project.organizationId ?? 'org_personal', projectId: project.id, taskId }));
         if (!apiKey) return this.json(res, 400, {
           error: `API key for ${provider} not found`,
           code: 'explanation_api_key_missing',
@@ -10793,7 +10841,7 @@ export class Gateway {
         const routeRequest = async (asking: string, c: ServiceConnection) => {
           // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
           if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
-          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomy).
+          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomous-projects).
           // Best effort: people are told of the request either way.
           if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
             await api.routeConnectionRequest(token, c).catch((error: unknown) =>
@@ -11072,7 +11120,7 @@ export class Gateway {
             } else if (callerTaskId && ['disconnect', 'dismiss'].includes(action) && method === 'POST' && !c.ownerId && c.taskId
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
-              // an autonomous project's Authorizer among them (wiki features/autonomy).
+              // an autonomous project's Authorizer among them (wiki features/autonomous-projects).
               if (action === 'disconnect') {
                 const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
                 if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
@@ -12415,6 +12463,8 @@ export class Gateway {
           String(b.account),
           String(b.code),
           resourceOrganizationId,
+          // Whoever completes the sign-in is its signer (a renewal runs in their browser, task #1624).
+          callerIdentity.actor.kind === 'interactive-human' ? `user:${callerIdentity.actor.userId}` : undefined,
         );
         await this.refreshLoginPool();
         const { configHome, ...safe } = result;
@@ -12448,6 +12498,7 @@ export class Gateway {
           modelProvider,
           authMethod: provider === 'opencode' ? openCodeSubscription(modelProvider)!.method : authMethod,
           force: b.force === true,
+          ...(callerIdentity.actor.kind === 'interactive-human' ? { by: `user:${callerIdentity.actor.userId}` } : {}),
         }, resourceOrganizationId);
         // Seed the config home's MCP baseline (SPEC §7.5/§3.4): the karmax platform
         // MCP (always) + an optional browser MCP. The scoped token is injected at
@@ -12483,10 +12534,14 @@ export class Gateway {
         const account = decodeURIComponent(loginMatch[2]!);
         if (method === 'DELETE') {
           await this.deps.configHomes.remove(provider, account, resourceOrganizationId);
+          await store.moveModelLoginAccount(modelLoginHandle(resourceOrganizationId, provider, account));
         } else {
           const b = await this.body(req);
           if (!b.account) return this.json(res, 400, { error: 'new account name required' });
           await this.deps.configHomes.rename(provider, account, String(b.account), resourceOrganizationId);
+          // The login's claude.ai account and signer follow it to its new name.
+          await store.moveModelLoginAccount(modelLoginHandle(resourceOrganizationId, provider, account),
+            { handle: modelLoginHandle(resourceOrganizationId, provider, String(b.account)), account: String(b.account) });
         }
         await this.refreshLoginPool();
         return this.json(res, 200, { ok: true });
@@ -12751,7 +12806,12 @@ export class Gateway {
       if (resourcePath === '/api/credentials' && method === 'GET') {
         const projectId = url.searchParams.get('projectId') ?? undefined;
         const taskId = url.searchParams.get('taskId') ?? undefined;
-        const scopedProjectId = projectId ?? (taskId ? (await store.getTask(taskId))?.projectId : undefined);
+        // A task's credentials resolve under its own project's policy, as its turns do, asked by `taskId`
+        // alone too (#1633: the project's switches were left out). A `projectId` naming another project
+        // never reaches here (requestScope's conflict).
+        const scopedTask = taskId ? await store.getTask(taskId) : undefined;
+        if (taskId && !scopedTask) return this.json(res, 404, { error: 'task not found' });
+        const scopedProjectId = scopedTask?.projectId ?? projectId;
         const scopedOrganizationId = scopedProjectId
           ? (await store.getProject(scopedProjectId))?.organizationId ?? resourceOrganizationId
           : resourceOrganizationId;
@@ -12762,15 +12822,13 @@ export class Gateway {
           broker: this.deps.broker,
           organizationId: scopedOrganizationId,
         }));
-        const g = parsePolicy((await store.kvGet(credPolicyKey.organization(scopedOrganizationId))))
-          ?? (scopedOrganizationId === 'org_personal' ? parsePolicy((await store.kvGet(credPolicyKey.global()))) : undefined);
-        const pr = projectId ? parsePolicy((await store.kvGet(credPolicyKey.project(projectId)))) : undefined;
-        const tk = taskId ? parsePolicy((await store.kvGet(credPolicyKey.task(taskId)))) : undefined;
+        const { global: g, project: pr, task: tk } = await readPolicyLayers(async (key) => (await store.kvGet(key)),
+          scopedProjectId ? { organizationId: scopedOrganizationId, projectId: scopedProjectId, taskId } : { organizationId: scopedOrganizationId });
         const resolved = (layers: Parameters<typeof resolveCredentials>[1]) => ({
           enabled: resolveCredentials(creds, layers).map((c) => c.key),
         });
         const global = resolved({ global: g });
-        const project = projectId ? resolved({ global: g, project: pr }) : undefined;
+        const project = scopedProjectId ? resolved({ global: g, project: pr }) : undefined;
         const task = taskId ? resolved({ global: g, project: pr, task: tk }) : undefined;
         const { claudeSignInExpiresAt } = await import('../autonomy/config-homes.js');
         // Logins the provider signed out cannot run, but must stay visible so a
@@ -12790,18 +12848,37 @@ export class Gateway {
               ? `${accountsPath}/keys/${encodeURIComponent(c.provider)}/${encodeURIComponent(c.account)}` : undefined;
           return !!target && await may('PATCH', target) && await may('DELETE', target);
         };
+        // Which claude.ai account each login is signed in to, and who signed it in (task #1624).
+        const { signInPhase, signInWarningAt } = await import('../domain/model-login-sign-in.js');
+        const accounts = new Map((await store.modelLoginAccounts(scopedOrganizationId)).map((record) => [record.handle, record]));
+        const signerNames = new Map<string, string | undefined>();
+        const whose = async (c: { kind: string; provider: string; account?: string }) => {
+          const record = c.kind === 'login' && c.account ? accounts.get(modelLoginHandle(scopedOrganizationId, c.provider, c.account)) : undefined;
+          if (!record) return {};
+          const signer = record.signedInBy;
+          if (signer && !signerNames.has(signer)) signerNames.set(signer, (await store.userDisplayName(signer).catch(() => undefined)) ?? undefined);
+          return { signedInAs: { ...(record.accountEmail ? { email: record.accountEmail } : {}),
+            ...(record.accountOrganizationName ? { organization: record.accountOrganizationName } : {}) },
+            ...(signer && signerNames.get(signer) ? { signedInBy: signerNames.get(signer) } : {}),
+            ...(record.signedInAt ? { signedInAt: record.signedInAt } : {}) };
+        };
+        const now = Date.now();
         return this.json(res, 200, {
           credentials: await __asyncCollections.map([
             ...creds.map((c) => {
               const signInExpiresAt = c.kind === 'login' && c.provider === 'claude' && c.configHome
                 ? claudeSignInExpiresAt(c.configHome) : undefined;
+              // One rule (src/domain/model-login-sign-in.ts) for the `!`, the inbox notice and the event:
+              // past its deadline a sign-in is signed out, whatever its tokens still say.
+              const phase = signInExpiresAt ? signInPhase({ expiresAt: signInExpiresAt }, now) : 'ok';
               return { key: c.key, label: c.label, provider: c.provider, kind: c.kind, account: c.account,
-                ...(signInExpiresAt ? { signInExpiresAt } : {}) };
+                ...(signInExpiresAt ? { signInExpiresAt, signInWarningAt: signInWarningAt(signInExpiresAt) } : {}),
+                ...(phase === 'signed-out' ? { signedOut: true } : {}) };
             }),
             ...signedOut,
-          ], async (c) => ({ ...c, canManage: await canManage(c) })),
+          ], async (c) => ({ ...c, ...(await whose(c)), canManage: await canManage(c) })),
           global: { own: g ?? {}, ...global },
-          ...(projectId && project ? { project: { own: pr ?? {}, ...project } } : {}),
+          ...(project ? { project: { own: pr ?? {}, ...project } } : {}),
           ...(taskId && task ? { task: { own: tk ?? {}, ...task } } : {}),
         });
       }
@@ -13231,7 +13308,7 @@ export class Gateway {
     catch (error) { console.warn(`[karmax] could not give ${projectId} its CEO:`, error instanceof Error ? error.message : error); }
   }
 
-  /** Set a just-created project up to run itself (wiki features/autonomy). The
+  /** Set a just-created project up to run itself (wiki features/autonomous-projects). The
    * project stays when that fails; the answer says why, for its creator to retry
    * from the project (POST /api/projects/:id/autonomy). */
   private async autonomous(token: string, projectId: string, scope: AutonomyScope): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
@@ -15446,7 +15523,7 @@ export class Gateway {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
     }
-    // An autonomous project's Authorizer decides it when it may (wiki features/autonomy).
+    // An autonomous project's Authorizer decides it when it may (wiki features/autonomous-projects).
     // Best effort: people are told of the request either way, so a failure to call
     // the Authorizer in never refuses the agent's request.
     if (raised && typeof this.deps.api?.routeCredentialRequest === 'function')

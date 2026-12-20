@@ -2,6 +2,10 @@ import type { Client } from '@temporalio/client';
 import type { Store } from '../store/db.js';
 import { claudeSignIn, type ConfigHomeManager } from '../autonomy/config-homes.js';
 import type { CredentialNotice } from '../domain/types.js';
+import type { ModelLoginAccount } from '../store/db.js';
+import type { ProjectEventInput } from '../domain/project-events.js';
+import { modelLoginHandle } from '../autonomy/model-logins.js';
+import { MODEL_LOGIN_EXPIRING, MODEL_LOGIN_SIGNED_OUT, modelLoginEventKey, nextSignInChange, signInPhase, signInWarningAt } from '../domain/model-login-sign-in.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { makeCoordinatorActivities } from '../activities/coordinator.js';
 import { enumerateCredentials, resolveCredentials } from '../platform/credentials.js';
@@ -121,38 +125,97 @@ export async function refreshCredentialHealth(
   return out;
 }
 
-/** How early a person is warned that a Claude sign-in will lapse. Claude Code
- * itself starts telling interactive users to `/login` at the same point. */
-export const SIGN_IN_WARNING_MS = 3 * 86_400_000;
+/** How early a person is warned that a Claude sign-in will lapse (one rule: src/domain/model-login-sign-in.ts). */
+export { SIGN_IN_WARNING_MS } from '../domain/model-login-sign-in.js';
+
+const loginKey = (organizationId: string, provider: string, account: string) => organizationId === 'org_personal'
+  ? `login:${provider}:${account}` : `login:${organizationId}:${provider}:${account}`;
 
 /** Logins in an organization that only a person can restore. A Claude sign-in
- * lapses about four weeks after it was made regardless of refreshes (its
- * `refreshTokenExpiresAt` never moves), and then Anthropic signs it out. */
+ * lapses at a fixed moment set when it was made (its `refreshTokenExpiresAt`
+ * never moves); past it the login is signed out, whether or not Claude Code
+ * blanked its tokens (src/domain/model-login-sign-in.ts). */
 export function credentialNotices(configHomes: ConfigHomeManager, organizationId: string, now = Date.now()): CredentialNotice[] {
   return configHomes.list(organizationId).flatMap((login): CredentialNotice[] => {
     if (login.provider !== 'claude' || !login.account) return [];
     const state = claudeSignIn(login.path);
     if (!state) return [];
-    const reason = state.signedOut ? 'signed-out' : state.expiresAt - now < SIGN_IN_WARNING_MS ? 'expiring' : undefined;
-    if (!reason) return [];
-    const credentialKey = organizationId === 'org_personal'
-      ? `login:${login.provider}:${login.account}` : `login:${organizationId}:${login.provider}:${login.account}`;
-    return [{ kind: 'credential', credentialKey, provider: login.provider, account: login.account, reason, expiresAt: state.expiresAt }];
+    const reason = signInPhase(state, now);
+    if (reason === 'ok') return [];
+    return [{ kind: 'credential', credentialKey: loginKey(organizationId, login.provider, login.account), provider: login.provider,
+      account: login.account, reason, expiresAt: state.expiresAt, handle: modelLoginHandle(organizationId, login.provider, login.account) }];
   });
 }
 
+/** When any of an organization's logins next changes phase (a warning starts, a sign-in ends). */
+export function nextCredentialChange(configHomes: ConfigHomeManager, organizationId: string, now = Date.now()): number | undefined {
+  let next: number | undefined;
+  for (const login of configHomes.list(organizationId)) {
+    if (login.provider !== 'claude' || !login.account) continue;
+    const state = claudeSignIn(login.path);
+    const at = state ? nextSignInChange(state, now) : undefined;
+    if (at !== undefined && (next === undefined || at < next)) next = at;
+  }
+  return next;
+}
+
+/** The project event a notice is: one per login, phase and sign-in (its key),
+ * at the moment the phase began, naming the login and what is known of its
+ * account and signer. Nothing in it is secret. */
+export function modelLoginEvent(organizationId: string, notice: CredentialNotice, record?: ModelLoginAccount,
+  signerName?: string): ProjectEventInput {
+  const handle = notice.handle ?? modelLoginHandle(organizationId, notice.provider, notice.account);
+  const phase = notice.reason;
+  return {
+    type: phase === 'expiring' ? MODEL_LOGIN_EXPIRING : MODEL_LOGIN_SIGNED_OUT,
+    key: modelLoginEventKey(handle, phase, notice.expiresAt),
+    subject: handle,
+    occurredAt: phase === 'expiring' ? signInWarningAt(notice.expiresAt) : notice.expiresAt,
+    payload: {
+      provider: notice.provider, account: notice.account, login: notice.credentialKey, phase,
+      expiresAt: new Date(notice.expiresAt).toISOString(),
+      ...(record?.accountEmail ? { accountEmail: record.accountEmail } : {}),
+      ...(record?.accountOrganizationName ? { accountOrganization: record.accountOrganizationName } : {}),
+      accountKnown: !!(record?.accountId && record.accountOrganizationId),
+      ...(record?.signedInBy ? { signedInBy: record.signedInBy } : {}),
+      ...(signerName ? { signedInByName: signerName } : {}),
+    },
+  };
+}
+
+/** Where a login's events go: its organization's CEO project, once per key (wiki features/events-and-automations § Model logins). */
+export interface ModelLoginEvents {
+  emit(organizationId: string, events: ProjectEventInput[]): Promise<unknown>;
+}
+
 /** Tell every organization's owners, critically, about logins they must sign in
- * to again; withdraw notices that no longer apply. Runs hourly and after logins. */
+ * to again; withdraw notices that no longer apply; send each phase's project
+ * event (once: its key is unique in the database). Runs hourly, after logins,
+ * and at the next moment a phase begins. Answers that moment. */
 export async function notifyCredentialAttention(
-  deps: { store: Store; configHomes?: ConfigHomeManager },
+  deps: { store: Store; configHomes?: ConfigHomeManager; events?: ModelLoginEvents },
   now = Date.now(),
   organizationIds?: string[],
-): Promise<void> {
-  if (!deps.configHomes) return;
+): Promise<{ next?: number }> {
+  if (!deps.configHomes) return {};
   const ids = organizationIds ?? (await deps.store.listOrganizations()).map((organization) => organization.id);
+  let next: number | undefined;
   for (const organizationId of ids) {
     const owners = (await deps.store.listOrganizationMemberships(organizationId))
       .filter((membership) => membership.role === 'owner').map((membership) => membership.userId);
-    await deps.store.syncCredentialInbox(organizationId, owners, credentialNotices(deps.configHomes, organizationId, now), now);
+    const notices = credentialNotices(deps.configHomes, organizationId, now);
+    await deps.store.syncCredentialInbox(organizationId, owners, notices, now);
+    if (deps.events && notices.length) {
+      const records = new Map((await deps.store.modelLoginAccounts(organizationId)).map((record) => [record.handle, record]));
+      const events = await Promise.all(notices.map(async (notice) => {
+        const record = records.get(notice.handle ?? '');
+        const signer = record?.signedInBy ? await deps.store.userDisplayName(record.signedInBy).catch(() => undefined) : undefined;
+        return modelLoginEvent(organizationId, notice, record, signer ?? undefined);
+      }));
+      await deps.events.emit(organizationId, events).catch((error) => console.error(`[credentials] model-login events for ${organizationId}:`, error));
+    }
+    const at = nextCredentialChange(deps.configHomes, organizationId, now);
+    if (at !== undefined && (next === undefined || at < next)) next = at;
   }
+  return next === undefined ? {} : { next };
 }

@@ -136,10 +136,16 @@ export function touchDetail(text: string | null | undefined): string | undefined
 
 // A follow-up that says the agent got something wrong. Kept deliberately
 // narrow: a false "wrong" is worse than leaving it to the model.
-const WRONG = /\b(?:that'?s (?:wrong|not (?:it|right|what))|not what i (?:asked|meant|wanted)|you (?:forgot|missed|broke|ignored|didn'?t|did not|misread|misunderstood)|(?:it|this|that) (?:doesn'?t|does not|didn'?t|did not|still doesn'?t) work|still (?:broken|failing|wrong|not working|there|shows?|happens)|wrong (?:file|branch|repo|task|place|one)|why did you|you were supposed to|i (?:said|told you)|undo (?:that|this)|revert (?:that|this)|is (?:a )?bug|doesn'?t (?:look|render|load)|not fixed)\b/i;
+const WRONG = /\b(?:that'?s (?:wrong|not (?:it|right|what))|not what i (?:asked|meant|wanted)|you (?:forgot|missed|broke|ignored|didn'?t|did not|misread|misunderstood)|(?:it|this|that) (?:doesn'?t|does not|didn'?t|did not|still doesn'?t) work|wrong (?:file|branch|repo|task|place|one)|why did you|you were supposed to|i (?:said|told you)|undo (?:that|this)|revert (?:that|this)|is (?:a )?bug|doesn'?t (?:look|render|load)|not fixed)\b/i;
+// "Still …" says something is not as it should be, not whose doing that is: a
+// person asking why a page still shows a label is asking, not correcting (#1633,
+// the owner's question on 2026-12-18). It counts only beside a word about the
+// agent's own work: what it did, said or made ("you said", "your fix", "the PR").
+const STILL = /\bstill (?:broken|failing|wrong|not working|there|shows?|happens)\b/i;
+const OWN_WORK = /\b(?:your|yours|you(?:'ve|'d)|you (?:\w+ed|said|told|made|did|wrote|broke|forgot|built|put|set|ran|took|left|meant|just|already))\b|\b(?:the|this|that|its) (?:fix|pr|pull request|patch|change|changes|commit|deploy|deployment|merge|update|release)\b/i;
 
 /** Whether a person's message corrects the agent (wiki features/attention § Follow-ups). */
-export function saysAgentWasWrong(text: string): boolean { return WRONG.test(text); }
+export function saysAgentWasWrong(text: string): boolean { return WRONG.test(text) || (STILL.test(text) && OWN_WORK.test(text)); }
 
 /** Why a task stopped, from its error, in the few classes a person can act on. */
 export function failureCause(error: string | null | undefined): Judgment {
@@ -191,6 +197,50 @@ export function parseJudgment(text: string, count: number): Array<Judgment | und
     out[index] = judged(cause, Math.min(0.75, Math.max(0, Number(match[3]))), 'model');
   }
   return out;
+}
+
+/** How often the model may fail to judge one touch before it is left "Not judged" for good. */
+export const JUDGE_MAX_TRIES = 3;
+/** How long an organization's judge rests after a failure that is not the touches' own. */
+export const JUDGE_HOLD_MS = 3600_000;
+
+/** How the judge of one organization fares (kv `attention:judge:<org>`): what people and the CEO's alert read. */
+export interface JudgeStatus {
+  /** The last call that judged something. */
+  okAt?: number;
+  /** The last call that judged nothing, and why. */
+  failedAt?: number;
+  error?: string;
+  /** That failure was that the organization has no Explain key at all: nothing to fix in tavya, nothing to alert on
+   * unless judging worked before (wiki features/attention § Avoidable or necessary). */
+  noKey?: boolean;
+  /** No call before this (no key, the provider refusing the organization). */
+  heldUntil?: number;
+}
+
+/**
+ * Whether a failed call of the judge says nothing about the touches it
+ * carried: no key, the key refused or out of credit, rate limits, the model
+ * missing, the provider or the network down. Those hold the organization and
+ * count against no touch. Anything else (a 400, an empty or unreadable
+ * answer) may be the touches' own, so it counts against each of them, and a
+ * touch that failed before is tried alone: one the model cannot judge never
+ * holds back the rest (#1627: one batch failing every hour, newest first,
+ * starved 64 touches for five days).
+ */
+export function judgeOutage(error: unknown): boolean {
+  const status = Number((error as { status?: unknown } | null)?.status);
+  if (Number.isFinite(status) && status > 0) return status !== 400 && status !== 413 && status !== 422;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return !/returned no text|unreadable/i.test(message);
+}
+
+/** Whether touches left unjudged should wake the CEO: the judge's last call failed, and either the
+ * organization has a key that is failing or judging worked before (a key removed). An organization
+ * that never had an Explain key is told on its page, not alerted on every check. */
+export function judgeAlarming(judge: JudgeStatus, workedBefore: boolean): boolean {
+  if (!judge.failedAt || (judge.okAt != null && judge.okAt > judge.failedAt)) return false;
+  return !judge.noKey || workedBefore;
 }
 
 /** How sure a confidence reads to people. */

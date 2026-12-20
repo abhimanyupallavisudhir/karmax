@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { appGrantFixture } from './helpers/app-grants.js';
+import { siteOkKey } from '../src/platform/person-browser.js';
 
 /**
  * A browser card answered from For you (task #1567; wiki features/browser-extension
@@ -47,7 +48,7 @@ describe('a browser card’s one-click answers, as For you calls them', () => {
       // Ada sees each with the task page's answers; what follows the question (the warning) is its body.
       const mine = await asks();
       expect(mine.map((item) => [item.id, item.title, item.body, item.mayDecide, item.actions?.map((a: any) => a.label)])).toEqual([
-        ['elicitation:el_site', 'Let agents use accounts.google.com in your browser?', 'It is a sign-in site: agents could act as you there.', true, ['Allow site', 'Deny']],
+        ['elicitation:el_site', 'Let agents use accounts.google.com in your browser?', 'It is a sign-in site: agents could act as you there.', true, ['Allow once', 'Deny']],
         ['elicitation:el_send', 'Click “Send” on mail.example in your browser?', 'It sends a message.', true, ['Allow once', 'Deny']],
       ]);
       const allowSite = mine[0].actions[0];
@@ -65,14 +66,14 @@ describe('a browser card’s one-click answers, as For you calls them', () => {
       expect((await f.call('POST', allowSite.route.path, { bearer: agent }, allowSite.route.body)).status).toBe(403);
       expect((await f.call('GET', `/api/tasks/${task.id}/elicitations`)).body.map((c: any) => c.status)).toEqual(['open', 'open']);
 
-      // Ada's click: the card is answered, and that very site is allowed — not google.com.
+      // Ada's click: the card is answered, and that very site is allowed to this task until it ends — not google.com, not her other tasks.
       const answered = await f.call('POST', allowSite.route.path, undefined, allowSite.route.body);
       expect(answered.status).toBe(200);
       const cards = (await f.call('GET', `/api/tasks/${task.id}/elicitations`)).body;
       expect(cards.find((c: any) => c.id === 'el_site')).toMatchObject({ status: 'accepted', decidedBy: `user:${ada}` });
-      const sites = (await f.call('GET', '/api/user/browser')).body.sites;
-      expect(sites['accounts.google.com']).toMatchObject({ access: 'allowed' });
-      expect(sites['google.com']).toBeUndefined();
+      expect(await f.g.store.kvGet(siteOkKey(ada, task.id, 'accounts.google.com'))).toBeTruthy();
+      expect(await f.g.store.kvGet(siteOkKey(ada, task.id, 'google.com'))).toBeUndefined();
+      expect((await f.call('GET', '/api/user/browser')).body.sites['accounts.google.com']).toBeUndefined();
       // Answered once, it is answered everywhere: its item is done and offers nothing, and a second click changes nothing.
       expect((await asks()).map((item) => [item.id, item.done, item.actions?.length ?? 0]).sort()).toEqual([['elicitation:el_send', false, 2], ['elicitation:el_site', true, 0]]);
       const again = await f.call('POST', mine[1].actions[1].route.path, undefined, mine[1].actions[1].route.body);
