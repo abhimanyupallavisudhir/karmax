@@ -61,6 +61,7 @@ import { AutonomyRoutes, autonomyRouteCapability } from './autonomy-routes.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
+import { PersonDevices } from '../platform/person-devices.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import { PUBLIC_HEADERS, PublicReads } from './public-read.js';
@@ -1298,6 +1299,8 @@ export class Gateway {
   /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
+  /** Work waiting on a person's devices (wiki features/person-devices). */
+  personDevices!: PersonDevices;
   /** decide() and the Autonomy tables (wiki features/autonomy). */
   autonomy!: Autonomy;
   private personBrowserRoutes!: PersonBrowserRoutes;
@@ -1476,7 +1479,13 @@ export class Gateway {
       return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
     } });
     const noticeApi = deps.api && 'relayNotice' in deps.api ? deps.api : undefined;
+    // Work waiting on a person's browser or computer is woken when it is back (wiki features/person-devices): one mechanism, durable.
+    this.personDevices = new PersonDevices({ store: deps.store,
+      wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
+    this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined)
+      .map((c) => ({ user, kind: 'browser' as const, version: c.device.version, ...(c.device.browser ? { label: c.device.browser } : {}) })));
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
+      devices: this.personDevices,
       // A person's browser came back: the agents refused while it was away are woken, as for a relay (api.relayNotice).
       ...(noticeApi ? { tell: (taskId: string, text: string, opts: { wake: boolean }) => noticeApi.relayNotice(taskId, text, opts) } : {}),
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
@@ -2423,9 +2432,12 @@ export class Gateway {
     // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
     const relayApi = this.deps.api && 'relayNotice' in this.deps.api ? this.deps.api : undefined;
-    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens,
-      ...(relayApi ? { presence: { tell: (taskId, text, opts) => relayApi.relayNotice(taskId, text, opts),
+    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens, devices: this.personDevices,
+      // A wake (the relay a task waits on is back) goes through the durable queue (deviceNotice); a note waits for the next turn.
+      ...(relayApi ? { presence: { tell: (taskId, text, opts) => opts.wake && 'deviceNotice' in relayApi ? relayApi.deviceNotice(taskId, text) : relayApi.relayNotice(taskId, text, opts),
         settled: (request) => relayApi.relayAskSettled(request) } } : {}) });
+    const relayHub = this.relayHub;
+    this.personDevices.setPresence('computer', (user) => relayHub.devices(user));
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     this.socketServers = [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser];
@@ -2524,6 +2536,7 @@ export class Gateway {
       });
     });
     const internalUrl = `http://127.0.0.1:${port}`;
+    const stopDeviceSweeps = this.personDevices.start();
     const directHost = bindHost === '0.0.0.0' || bindHost === '::' ? '127.0.0.1' : bindHost;
     this.loopbackUrl = `http://${directHost.includes(':') ? `[${directHost}]` : directHost}:${port}`;
     const publicUrl = process.env.KARMAX_PUBLIC_URL?.trim().replace(/\/$/, '') || `http://${directHost}:${port}`;
@@ -2578,6 +2591,7 @@ export class Gateway {
           // browser/test connection therefore used to wedge shutdown and leave
           // the Temporal worker/runtime installed. Close clients explicitly,
           // then force any remaining HTTP keep-alive sockets to drain.
+          stopDeviceSweeps();
           await this.browserHub.close();
           await this.relayHub?.close().catch(() => undefined);
           for (const wss of [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser]) {

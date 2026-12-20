@@ -10,6 +10,7 @@
  * browser names and numbers only: never an address, never a site.
  */
 import { possessive } from './personal-items.js';
+import { deviceMeanwhileText } from './person-devices.js';
 
 /** Who ended a browser's connection: tavya (and why), the extension itself, or the network (no close at all). */
 export type BrowserCloser = 'tavya' | 'browser' | 'network';
@@ -110,7 +111,7 @@ function ago(ms: number): string {
 }
 
 /** The end of every "not connected" answer: what the agent may do meanwhile, and that it is woken. */
-const MEANWHILE = 'tavya wakes this task when it reconnects: pause until then, or use your own browser (chrome-devtools) meanwhile.';
+const MEANWHILE = deviceMeanwhileText('browser');
 
 /**
  * What an agent hears when a person's browser is not connected (tavya #1644

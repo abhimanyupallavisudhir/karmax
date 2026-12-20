@@ -9097,6 +9097,25 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
   }
 
   /**
+   * A person's device a task waits on is back, or tavya stopped waiting (wiki
+   * features/person-devices): its agent is woken with it through the queue of
+   * kept messages — durable, so a failed signal, a parked or paused task, or a
+   * restart before delivery never loses it (flushed on every view change and at
+   * boot). Work in Review or landing is not pulled back: its agent reads it on
+   * its next turn. An ended task hears nothing (never forked for it).
+   */
+  async deviceNotice(taskId: string, text: string): Promise<void> {
+    const task = await this.deps.store.getTask(taskId);
+    const view = task?.lastView;
+    if (!task || ['done', 'cancelled', 'failed'].includes(view?.status ?? '')) return;
+    if (view && (view.stage === 'review' || view.stage === 'merge')) { await this.todos.addAskNotice(taskId, text); return; }
+    const message: Message = { id: `n${randomUUID()}`, role: 'user', text, ts: Date.now() };
+    await this.withPendingLock(taskId, async () =>
+      this.writePending(taskId, [...(await this.readPending(taskId)), { message, role: MAIN_AGENT, by: 'system:person-devices' }]));
+    void this.flushPendingMessages(taskId);
+  }
+
+  /**
    * What the browsing relay tells a task's agent (its relay dropped, moved or
    * is back; wiki features/browsing-relay § Telling agents): mid-turn, at once;
    * `wake` (it waits on the relay), now, waking it in Do; otherwise a note on
