@@ -2072,7 +2072,7 @@ export interface ParticipantWait {
   /** Its question, when it asked: whom, and the ask items it opened. */
   ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[]; route?: 'responder' }
     | { kind: 'parent' | 'responder'; detail: string; items?: string[];
-      /** A top-level task's question put to the agent that created it: that task (#1391). */
+      /** A top-level task's question put to the agent that created it, or the nearest one above still working (#1391, ASK_CREATOR_CHAIN): that task. */
       reviewerTask?: string };
   /** `wait_for_subtasks`: the sub-tasks it waits for (any finishing resumes it). */
   subTasks?: string[];
