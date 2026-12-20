@@ -52,7 +52,18 @@ export class Throttle {
 
 export function normalizeCaps(raw?: Partial<RelayCaps> | Record<string, unknown>): RelayCaps;
 
-export interface RelayEvent { type: 'status' | 'open' | 'close'; [key: string]: any }
+export interface RelayEvent { type: 'status' | 'open' | 'close' | 'took'; [key: string]: any }
+/** A computer's limits, shared by every account it relays for. */
+export interface RelayBudget {
+  caps: RelayCaps;
+  throttle: Throttle;
+  open: number;
+  day: string;
+  bytesToday: number;
+  count(bytes: number): void;
+  spent(): boolean;
+}
+export function createBudget(caps?: Partial<RelayCaps>, now?: () => number): RelayBudget;
 export interface RelayStatus {
   status: 'connecting' | 'online' | 'offline' | 'replaced' | 'refused' | 'stopped';
   detail: string;
@@ -89,6 +100,8 @@ export function startRelay(options: {
   deadAfterMs?: number;
   connectTimeoutMs?: number;
   random?: () => number;
+  /** Limits shared with other relays of this computer (other accounts); default its own from `caps`. */
+  budget?: RelayBudget;
 }): RelayHandle;
 export const HEARTBEAT_MS: number;
 export const DEAD_AFTER_MS: number;

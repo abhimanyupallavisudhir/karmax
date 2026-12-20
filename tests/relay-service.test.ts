@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { install } from '../src/cli/commands/relay.js';
+import { Credentials } from '../src/cli/config.js';
 import { installService, launchdPlist, serviceArgs, servicePaths, systemdUnit, uninstallService, type ServiceHost, type ServiceSpec } from '../src/cli/relay-service.js';
 
 const spec: ServiceSpec = { node: '/usr/bin/node', script: '/home/manyu/.npm/lib/node_modules/tavya/cli/dist/tavya.mjs',
@@ -104,28 +105,37 @@ WantedBy=default.target
 });
 
 describe('tavya relay --install', () => {
-  it('signs the service in on its own (its directory, never the keychain), then installs it with this tavya’s path', async () => {
+  it('gives the service a sign-in of its own for every account (its directory, never the keychain), then installs it with this tavya’s path', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-install-'));
-    const saved = process.env.TAVYA_CONFIG_DIR;
-    process.env.TAVYA_CONFIG_DIR = dir;
     try {
+      const store = new Credentials(dir, { keychain: false });
+      await store.save('https://tavya.io', { id: 'usr_main', name: 'Abhimanyu' }, { accessToken: 'tva_a' });
+      await store.save('https://tavya.io', { id: 'usr_nisada', name: 'NiṣādaHermaphroditarchaṃśa' }, { accessToken: 'tva_b' });
       const { host, files } = recorder('linux');
-      let signedIn: { dir: string; keychain?: string } | undefined;
+      let minted: { ids: string[]; dir: string } | undefined;
       const results: unknown[] = [];
       const out = { json: false, quiet: true, result: (value: unknown) => results.push(value) } as any;
-      expect(await install('https://tavya.io', out, { name: 'home-server' }, host,
-        async (serviceDir) => { signedIn = { dir: process.env.TAVYA_CONFIG_DIR!, keychain: process.env.TAVYA_NO_KEYCHAIN }; expect(serviceDir).toBe(signedIn.dir); },
+      expect(await install('https://tavya.io', out, { name: 'home-server' }, store, host,
+        async (accounts, serviceDir) => { minted = { ids: accounts.map((a) => a.id), dir: serviceDir }; return accounts; },
         '/opt/tavya/tavya.mjs')).toBe(0);
-      expect(signedIn).toEqual({ dir: path.join(dir, 'relay-service'), keychain: '1' });
+      expect(minted).toEqual({ ids: ['usr_main', 'usr_nisada'], dir: path.join(dir, 'relay-service') });
       expect((fs.statSync(path.join(dir, 'relay-service')).mode & 0o777).toString(8)).toBe('700');
-      // The person's own environment is back as it was.
-      expect(process.env.TAVYA_CONFIG_DIR).toBe(dir);
+      // It follows the person's sign-ins from now on.
+      expect(JSON.parse(fs.readFileSync(path.join(dir, 'relay-service', 'service.json'), 'utf8'))).toEqual({ follow: true });
       const unit = files.get('/home/manyu/.config/systemd/user/tavya-relay.service')!;
       expect(unit).toContain(`ExecStart="${process.execPath}" "/opt/tavya/tavya.mjs" "relay" "--service" "--name" "home-server"`);
       expect(unit).toContain(`Environment="TAVYA_CONFIG_DIR=${path.join(dir, 'relay-service')}"`);
-      expect(results).toEqual([{ installed: '/home/manyu/.config/systemd/user/tavya-relay.service', notes: [] }]);
+      expect(unit).toContain('Environment="TAVYA_NO_KEYCHAIN=1"');
+      expect(results).toEqual([{ installed: '/home/manyu/.config/systemd/user/tavya-relay.service', accounts: ['usr_main', 'usr_nisada'], notes: [] }]);
+
+      // `--account` pins the set: the service then serves only those (and no longer follows).
+      expect(await install('https://tavya.io', out, { account: ['nisada'] }, store, recorder('linux').host,
+        async (accounts) => accounts, '/opt/tavya/tavya.mjs')).toBe(0);
+      expect(JSON.parse(fs.readFileSync(path.join(dir, 'relay-service', 'service.json'), 'utf8'))).toEqual({ follow: false, accounts: ['usr_nisada'] });
+      // Windows has no service: said before anything is signed in.
+      await expect(install('https://tavya.io', out, {}, store, recorder('win32').host, async () => { throw new Error('must not mint'); }, '/x'))
+        .rejects.toThrow(/Task Scheduler/);
     } finally {
-      if (saved === undefined) delete process.env.TAVYA_CONFIG_DIR; else process.env.TAVYA_CONFIG_DIR = saved;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

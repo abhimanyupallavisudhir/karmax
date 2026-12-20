@@ -58,6 +58,19 @@ const MAX_OUTPUT = 12_000;
 /** A pull request's description as an agent may write it: GitHub holds 65,536
  *  characters, and tavya's footer and markers need some of them. */
 export const MAX_PR_DESCRIPTION = 60_000;
+
+/** A turn ends one way, the last its agent chose (TurnEnding in ./types.ts):
+ * what open_pr says of a pause it replaced, and pause of an open_pr it withdrew.
+ * tavya-error bc2171db88797086: a 24 h pause taken before a message held the
+ * open_pr called after it, which had answered "pull request requested". */
+export function replacedPauseNote(wait: AgentWait): string {
+  if (wait.needsInput)
+    return 'It replaces the question you asked with pause earlier in this turn: nobody is asked it now. If it still matters, ask it in your reply.';
+  const what = wait.jobs?.length ? `for ${(wait.jobNames?.length === wait.jobs.length ? wait.jobNames : wait.jobs).join(', ')}`
+    : `of ${wait.minutes} min`;
+  return `It replaces your pause ${what} from earlier in this turn, which no longer applies.`;
+}
+export const OPEN_PR_WITHDRAWN = 'This replaces your open_pr from earlier in this turn: no pull request opens now. Call open_pr again when you are finished.';
 /** generate: how often a waiting video is polled (tests shorten it). */
 const mediaPollMs = () => Number(process.env.KARMAX_MEDIA_POLL_MS) || 15_000;
 const MEDIA_EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -1802,26 +1815,29 @@ export function platformToolHandlers(
           await platformRequest('POST', `/api/agent/asks/${encodeURIComponent(String(args.replaces))}/withdraw`, { replaced: true });
         } catch (e: any) { return `error: ${e?.message ?? e}`; }
       }
+      let withdrawn = '';
       try {
-        await ctx.requestWait({ ...(minutes === undefined ? {} : { minutes: Math.round(minutes) }), ...(jobs.length ? { jobs } : {}),
+        const ending = await ctx.requestWait({ ...(minutes === undefined ? {} : { minutes: Math.round(minutes) }), ...(jobs.length ? { jobs } : {}),
           ...(jobNames.length ? { jobNames } : {}), ...(needsInput ? { needsInput } : {}) });
+        // Said plainly: an open_pr this pause replaced opens no pull request.
+        if (ending && ending.replacedOpenPr) withdrawn = `${OPEN_PR_WITHDRAWN} `;
       }
       catch (e: any) { return `error: ${e?.message ?? e}`; }
       if (needsInput) {
         const who = needsInput.audience?.join(', ')
           ?? 'whoever answers this task\'s questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience)';
         const question = needsInput.message ? '' : ': your reply is the question';
-        return minutes === undefined
+        return withdrawn + (minutes === undefined
           ? `Asking ${who}. End your turn now${question}; you will be resumed with their answer. ${REPLY_ONCE}`
-          : `Asking ${who}. End your turn now${question}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes!)} min to carry on without it. ${REPLY_ONCE}`;
+          : `Asking ${who}. End your turn now${question}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes!)} min to carry on without it. ${REPLY_ONCE}`);
       }
       // pramana#22: an agent paused, then ended its turn with two questions that showed nobody Needs input.
       // krmax#752: the reply itself mentions nobody; whether someone must see it is the agent's call.
       // #1134: told here to answer "in your final response", agents restated the reply they had written just before.
       const reply = `${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them.`;
-      return jobs.length
+      return withdrawn + (jobs.length
         ? `Waiting for ${jobNames.length === jobs.length ? jobNames.join(', ') : jobs.join(', ')} (at most ${Math.round(minutes!)} min). End your turn now; you will be resumed when ${jobs.length > 1 ? 'they finish' : 'it finishes'}, a message arrives, or the time is up. ${reply}`
-        : `Pausing for ${Math.round(minutes!)} min. End your turn now; you will be resumed then, or sooner if a message arrives. ${reply}`;
+        : `Pausing for ${Math.round(minutes!)} min. End your turn now; you will be resumed then, or sooner if a message arrives. ${reply}`);
     },
     async create_branch(args) {
       try {
@@ -2537,14 +2553,17 @@ export function platformToolHandlers(
           : `The pull request for "${name}" is open (branch ${shipped.branch}): it is reviewed and lands on its own, as committed now. It is part of this task, not a sub-task. `
             + `Keep working. If it needs a change you will be told: make it in "${name}", commit, and call open_pr with branch "${name}" again. Call open_pr without a branch when you are finished.`;
       }
-      await ctx.openPr(description);
+      const ending = await ctx.openPr(description);
+      // Said, so the agent knows its earlier pause no longer holds anything.
+      const replaced = ending && ending.replacedWait ? ` ${replacedPauseNote(ending.replacedWait)}` : '';
       // Never a refusal: the proposal is requested; open agent items are named
       // so the agent finishes, drops or explains them (wiki features/task-status).
+      // They hold nothing: the pull request opens either way.
       const open = ctx.taskId && ctx.platformRequest
         ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}/status`) as Promise<{ items?: TodoItem[] }>)
           .then((list) => openAgentTodosNote(list.items ?? []), () => undefined)
         : undefined;
-      return `pull request requested; ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;
+      return `pull request requested;${replaced} ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;
     },
     async resolve_decision(args) {
       const t = parseTransition(args);

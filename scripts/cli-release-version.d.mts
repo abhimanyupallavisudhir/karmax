@@ -3,6 +3,7 @@ export const REPOSITORY: string;
 export const PLATFORMS: string[];
 export const MAX_AGE_HOURS: number;
 export function releaseAssets(): string[];
+export function releaseNotes(changelog: string, version: string): string;
 export function parseVersion(version: string): number[];
 export function compareVersions(a: string, b: string): number;
 export function newestVersion(versions: string[]): string | undefined;

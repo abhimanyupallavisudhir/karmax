@@ -578,6 +578,14 @@ function feedbackFetch(input, opts = {}) {
   const write = !ticket && !['GET', 'HEAD'].includes(String(opts.method || 'GET').toUpperCase());
   const slow = write ? setTimeout(() => { ticket = beginActionFeedback(null); }, SLOW_WRITE_MS) : 0;
   const settle = (ok) => { clearTimeout(slow); if (ticket) finishActionFeedback(ticket, ok); };
+  // Our own API hears which build this tab runs, once the server has stamped it
+  // (#1623: outdated tabs are counted). Self-contained: tests extract this alone.
+  const build = typeof CONSOLE_BUILD === 'string' && !CONSOLE_BUILD.startsWith('__') ? CONSOLE_BUILD : '';
+  if (build && typeof input === 'string' && input.startsWith('/api/')) {
+    const headers = new Headers(opts.headers || {});
+    if (!headers.has('x-tavya-build')) headers.set('x-tavya-build', build);
+    opts = { ...opts, headers };
+  }
   return fetch(input, opts).then(
     (response) => { settle(response.ok); return response; },
     (error) => { settle(false); throw error; },
@@ -6629,6 +6637,28 @@ function consoleRevisionChanged(current, next) {
   return !!current && !!next && current !== next;
 }
 
+// ── Outdated console ──────────────────────────────────────────────────────────
+// A page opened before a deploy keeps running the old console until it is
+// reloaded, and people acted on what it showed (#1585, #1623). So once the
+// server serves a newer one, a chip says so at the top of the page (the
+// sidebar's head; a phone's bar; beside ☰ with the sidebar folded) until the
+// page is reloaded. It never reloads by itself: an unsent draft stays.
+// `compact`: ↻ alone, under the folded sidebar's button, where only it fits.
+function outdatedChipHtml(compact = false) {
+  if (!S.consoleOutdated) return '';
+  const tip = `${siteName()} was updated since this page opened. Reload to see the current version; your unsent messages are kept.`;
+  return `<button type="button" class="outdated-chip${compact ? ' compact' : ''}" data-reload-console title="${esc(`Outdated. ${tip}`)}" aria-label="${esc(`Outdated. ${tip}`)}">${compact ? '↻' : 'Outdated · Reload'}</button>`;
+}
+function outdatedSlotHtml(cls = '', compact = false) {
+  return `<span class="outdated-slot${cls ? ` ${cls}` : ''}" data-outdated-slot${compact ? '="compact"' : ''}>${outdatedChipHtml(compact)}</span>`;
+}
+function showConsoleOutdated() {
+  document.documentElement.classList.toggle('console-outdated', !!S.consoleOutdated);
+  if (S.consoleOutdated) document.querySelectorAll('[data-outdated-slot]:empty').forEach((slot) => { slot.innerHTML = outdatedChipHtml(slot.dataset.outdatedSlot === 'compact'); });
+}
+// Every Reload of an outdated page (the chip, a form that needs the new console).
+document.addEventListener('click', (event) => { if (event.target?.closest?.('[data-reload-console]')) location.reload(); });
+
 async function checkConsoleRevision() {
   if (document.hidden) return false;
   try {
@@ -6642,11 +6672,8 @@ async function checkConsoleRevision() {
       // A form this console refused may be one the new console shows (formProblemHtml).
       if (!S.consoleOutdated) {
         S.consoleOutdated = true;
+        showConsoleOutdated();
         if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
-      }
-      if (S.offeredConsoleRevision !== meta.consoleRevision) {
-        S.offeredConsoleRevision = meta.consoleRevision;
-        toast('Update available', false, { label: 'Reload', fn: () => location.reload() });
       }
       return true;
     }
@@ -8045,7 +8072,9 @@ function connectWs() {
   // Back after a drop: from the last event and notice this page had, with what
   // it shows, so the gateway sends what it missed as it would have sent it.
   const resuming = wsHadDropped && !!wsCursor.notices;
-  const query = [S.clientId && `client=${S.clientId}`, ...(resuming ? [`after=${wsCursor.seq}`, `notices=${encodeURIComponent(wsCursor.notices)}`,
+  // Which build this tab runs (#1623), once the server has stamped it.
+  const build = typeof CONSOLE_BUILD === 'string' && !CONSOLE_BUILD.startsWith('__') ? CONSOLE_BUILD : '';
+  const query = [S.clientId && `client=${S.clientId}`, build && `build=${build}`, ...(resuming ? [`after=${wsCursor.seq}`, `notices=${encodeURIComponent(wsCursor.notices)}`,
     `project=${encodeURIComponent(S.projectId || '')}`, `task=${encodeURIComponent(S.selected || '')}`] : [])].filter(Boolean).join('&');
   const ws = new WebSocket(`${proto}://${location.host}/ws${query ? `?${query}` : ''}`);
   // A drop before this page ever had a cursor: nothing can be resumed.
@@ -8699,6 +8728,7 @@ function renderShell() {
       <button class="icon-btn mobile-menu" id="mobile-menu" aria-controls="rail" aria-label="Sidebar" aria-expanded="false">${ICON.menu}</button>
       <a class="brand" data-spa href="${esc(homeRoute())}" aria-label="Home">${brandMark()}</a>
       <span class="topbar-context" id="topbar-context"></span>
+      ${outdatedSlotHtml()}
       <button class="btn primary mobile-ask" id="mobile-ask" type="button" aria-haspopup="dialog" title="Ask ${esc(siteName())} — no computer, starts in seconds">${ICON.chat}<span>Ask</span></button>
     </div>
     ${verificationBanner()}
@@ -8706,6 +8736,7 @@ function renderShell() {
       <div class="rail" id="rail">
         <div class="rail-head">
           <a class="brand" id="brand-home" data-spa data-shortcut="nav.home" href="${esc(homeRoute())}" title="Home">${brandMark()}<span class="wordmark">${wordmarkMarkup()}</span></a>
+          ${outdatedSlotHtml()}
           <button class="rail-icon rail-collapse" id="rail-collapse" type="button" aria-controls="rail" aria-label="Hide sidebar" title="Hide sidebar">${ICON.panel}</button>
         </div>
         <div class="rail-top">
@@ -8732,11 +8763,13 @@ function renderShell() {
       </div>
       <button class="rail-scrim" id="rail-scrim" aria-label="Close navigation"></button>
       <button class="rail-expand" id="rail-expand" type="button" aria-controls="rail" aria-label="Show sidebar" title="Show sidebar">${ICON.panel}</button>
+      ${outdatedSlotHtml('outdated-folded', true)}
       <div class="main"><div class="main-inner" id="main"></div></div>
     </div>
     <span class="ws-offline hidden" id="ws-offline" role="status">Reconnecting — live updates paused</span>
     <div class="key-dock"><kbd class="key-echo" id="key-echo" aria-hidden="true"></kbd><button class="newtab-chip" id="newtab-chip" type="button" aria-live="polite" hidden></button></div>
     <aside class="hosted-onboarding" id="hosted-onboarding" aria-live="polite" hidden></aside>`;
+  showConsoleOutdated();
   $('#rail-palette').addEventListener('click', openPalette);
   $('#rail-new-task').addEventListener('click', () => openNewTaskForm());
   $('#rail-ask').addEventListener('click', () => askTavya());
@@ -16410,6 +16443,7 @@ function renderTaskPage() {
         <div class="tp-head wide">
           <div class="tp-topline">
             ${taskBreadcrumb(v)}
+            ${outdatedSlotHtml('tp-outdated')}
             <span class="tp-status">
               <span class="tp-stage">${pipeline(v)}${stageIndicator(v, v.taskId)}</span>
               ${pullRequestMenu(v)}
@@ -19780,25 +19814,6 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
     posted.set(message.id, { type: 'message', message, ts: message.ts ?? event.ts, sortTs: Number(message.ts ?? event.ts), order: event.seq ?? event.ts,
       sourceKey: `message:${message.id}`, conversationRole: t.role });
   }
-  // Explanations retain their input prompt after the human wait is resolved.
-  // sourceRequest.ts can be a workflow revision (e.g. 17), not wall time.
-  // Recover the wait's timestamp where available, otherwise anchor to the first
-  // explanation. Never sort a revision as 1970 or move a request on re-explain.
-  const requests = new Map();
-  for (const event of orderedEvents) {
-    const e = event.payload;
-    if (event.type !== 'conversation.explanation' || e?.role !== t.role || !e.sourceRequest) continue;
-    if (requests.has(e.sourceKey)) continue;
-    const wait = orderedEvents.filter((candidate) => candidate.type === 'view.updated'
-      && candidate.payload?.waitingFor === 'human'
-      && candidate.payload?.waitingDetail?.trim() === e.sourceRequest.text
-      && Number(candidate.ts) <= Number(event.ts)).at(-1);
-    const ts = Number(e.sourceRequest.ts) > 100000000000
-      ? Number(e.sourceRequest.ts) : (wait?.ts ?? event.ts);
-    requests.set(e.sourceKey, { type: 'input-request', request: e.sourceRequest,
-      sourceKey: e.sourceKey, conversationRole: t.role, ts,
-      sortTs: ts, order: wait?.seq ?? event.seq ?? event.ts });
-  }
   // A turn's steps the page has not read stand where they were: before the
   // first it has, after the turn's own start.
   const unread = unreadTurns(events || [], steps).filter(inConversation).map((turn) => {
@@ -19815,7 +19830,7 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   const setups = setupGroupEntries(visibleActivities, t);
   let combined = [...messages, ...posted.values(),
     ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef) && !setupStep(entry.activity)),
-    ...setups, ...unread, ...requests.values(), ...gaps];
+    ...setups, ...unread, ...gaps];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
   // A page that has not read the earlier messages (`from`), or those of a gap,
   // shows nothing from then: the rest comes with them.
@@ -19836,11 +19851,27 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
     if (entry.sourceKey) targetByKey.set(entry.sourceKey, index);
     if (entry.activityRef) targetByKey.set(`activity-ref:${entry.activityRef}`, index);
   }
+  // Explanations of a wait (sourceKey `input-request:…`, saved before
+  // 2026-12-20) explained the agent's own question, which the wait repeated:
+  // they stand under that message, or nowhere. The wait is never drawn again.
+  const waitTarget = (explanation) => {
+    const text = conversationTextKey(explanation.explanation.sourceRequest?.text);
+    if (!text) return undefined;
+    let found;
+    for (let index = 0; index < combined.length; index++) {
+      const entry = combined[index];
+      if (agentEntryText(entry) && conversationTextKey(agentEntryText(entry)) === text
+        && (found == null || Number(entry.sortTs) <= Number(explanation.sortTs))) found = index;
+    }
+    return found;
+  };
   const byTarget = new Map();
   const orphaned = [];
   for (const explanation of explanations.values()) {
-    const target = targetByKey.get(explanation.explanation.sourceKey)
+    const ofWait = String(explanation.explanation.sourceKey).startsWith('input-request:');
+    const target = ofWait ? waitTarget(explanation) : targetByKey.get(explanation.explanation.sourceKey)
       ?? (explanation.activityRef ? targetByKey.get(`activity-ref:${explanation.activityRef}`) : undefined);
+    if (target == null && ofWait) continue;
     // One about a message the page has not read yet comes with that message.
     if (target == null && unheld(Number(explanation.sortTs))) continue;
     if (target == null) { orphaned.push(explanation); continue; }
@@ -19906,7 +19937,7 @@ function returnsWork(m) {
 function conversationOutline(entries, options) {
   const live = !!options?.live, asking = !!options?.asking;
   const kinds = entries.map((entry) => {
-    if (entry.type === 'input-request' || entry.type === 'setup') return 'spine';
+    if (entry.type === 'setup') return 'spine';
     if (entry.type === 'explanation') return 'note';
     if (entry.type === 'earlier-steps') return 'work';
     if (entry.type === 'gap') return 'gap';
@@ -20224,23 +20255,6 @@ function annotateWorldFileLinks(html, v = S.view) {
 
 // Agent message bodies: Markdown (with world-file annotation) when enabled,
 // else the plain path that renders only the file-citation link subset.
-// What a person is asked to do. A landing ask (open the upstream pull request)
-// is tavya's own text: its links are app routes and GitHub pages, never
-// citations of files in the task's world.
-function renderWaitDetail(text, v = S.view, math = mathjaxEnabled(), form = null) {
-  // tavya's own landing text (a merge to open, a CI failure): links are GitHub pages.
-  if (v?.waitingFor?.reason !== 'merge' && v?.waitingFor?.reason !== 'ci') return renderAgentMessageBody(text, v, math, form);
-  if (markdownEnabled()) return renderMessageBody(text, math);
-  const link = /\[([^\]\n]+)\]\(([^\s)]+)\)/g;
-  let html = '';
-  let at = 0;
-  for (const match of String(text).matchAll(link)) {
-    html += esc(text.slice(at, match.index)) + `<a href="${esc(safeHref(match[2]))}" data-app-link target="_blank" rel="noopener">${esc(match[1])}</a>`;
-    at = match.index + match[0].length;
-  }
-  return html + esc(String(text).slice(at));
-}
-
 function renderAgentMessageBody(text, v = S.view, math = mathjaxEnabled(), form = null, render) {
   return withMessageForms(markdownEnabled() ? annotateWorldFileLinks(renderMessageBody(text, math, render), v) : plainWithFormBlocks(text, v), form, v);
 }
@@ -20417,7 +20431,6 @@ let formRevisionCheckedAt = 0;
 function hasMessageForm(text) { return /```form[ \t]*\n/i.test(String(text || '')); }
 /** An entry's agent-written text, if it has some. */
 function agentEntryText(entry) {
-  if (entry.type === 'input-request') return entry.request?.text || '';
   if (entry.type === 'message') return entry.message?.role === 'agent' ? entry.message.text : '';
   return entry.type === 'activity' && entry.activity?.kind === 'message' ? entry.activity.title : '';
 }
@@ -20572,7 +20585,6 @@ function wireMessageForms(root, v) {
   S.formDrafts ||= {};
   S.formErrors ||= {};
   S.answeredForms ||= new Set();
-  root.querySelectorAll('[data-reload-console]').forEach((button) => { button.onclick = () => location.reload(); });
   root.querySelectorAll('form.ask-form.live:not([data-wired])').forEach((formEl) => {
     formEl.dataset.wired = '1';
     const key = formEl.dataset.form;
@@ -20674,11 +20686,6 @@ function explainMessageAffordance(entry, v) {
 function renderConversationEntry(entry, v = S.view) {
   const math = mathjaxEnabled();
   const md = markdownEnabled() ? ' md' : '';
-  if (entry.type === 'input-request') {
-    const escalate = v.waitingFor?.kind === 'human' || v.waitingFor?.kind === 'parent'
-      ? `<button class="btn sm ghost escalate-request" title="Pass this to someone who can answer. ${esc(conceptText('escalation'))}">Escalate…</button>` : '';
-    return `<div class="msg agent input-request"><div class="msg-meta"><span class="role">${v.waitingFor?.reason === 'error' ? 'Needs attention' : v.waitingFor?.reason === 'ci' ? 'CI failed' : 'Input requested'}</span><span class="msg-meta-gap"></span>${waitDismissHtml(v, (item) => item.wait)}${escalate}</div>${v.waitingFor?.reason === 'error' ? taskErrorHtml(entry.request.text, v.projectId, v.taskId) : `<div class="msg-text${md}">${renderWaitDetail(entry.request.text, v, math, formContext(entry))}</div>`}${entry.resourceReview ? resourceReviewPlaceholder() : ''}${explainMessageAffordance(entry, v)}</div>`;
-  }
   if (entry.type === 'gap') {
     const { from, to } = entry.gap;
     const role = entry.conversationRole, count = to - from, page = Math.min(count, EARLIER_MESSAGES_PAGE);
@@ -20761,7 +20768,7 @@ async function runExplanation(v, role, sourceKey, settings) {
   renderTaskPage();
   try {
     const event = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/explanations`, {
-      method: 'POST', body: JSON.stringify({ role, sourceKey, ...(sourceKey.startsWith('input-request:') ? { inputRequest: humanWaitDetail(v) } : {}), ...(settings ? { settings } : {}) }),
+      method: 'POST', body: JSON.stringify({ role, sourceKey, ...(settings ? { settings } : {}) }),
     });
     if (event && !S.taskEvents.some((item) => item.seq != null && item.seq === event.seq)) S.taskEvents.push(event);
   } catch (error) {
@@ -20970,7 +20977,6 @@ function wireCheckinSidebar(v) {
   $('#ck-transcript')?.addEventListener('change', (event) => selectCheckinPane(v, event.target.value));
   $('#local-checkout')?.addEventListener('click', () => openLocalCheckout(v));
   $('#main').querySelector('[data-reload-history]')?.addEventListener('click', () => refreshTaskHistory(v.taskId));
-  $('#main').querySelectorAll('.escalate-request').forEach((el) => el.addEventListener('click', () => openEscalateDialog(v)));
   $('#conversation-fullscreen')?.addEventListener('click', () => setConversationFullscreen(!S.conversationFullscreen));
   $('#share-task-conversation')?.addEventListener('click', event => openConversationShare(v, event.currentTarget.dataset.role));
   $('#save-task-template')?.addEventListener('click', () => saveTaskAsTemplate(v.taskId));
@@ -48214,12 +48220,27 @@ async function renderDeviceApproval() {
       levels = request.levels || []; projects = options;
       input.value = request.userCode; input.readOnly = true;
       history.replaceState({ kx: 1 }, '', `/device?code=${encodeURIComponent(request.userCode)}`);
+      // Who approves, and a way to approve as another account (the CLI adds one account per approval).
+      const approver = request.approver || {};
+      const who = [approver.name, approver.email && approver.email !== approver.name ? approver.email : ''].filter(Boolean).join(' · ');
       $('#device-detail').innerHTML = `<p class="grant-who"><b>${esc(request.deviceName || request.client?.name || 'A device')}</b>
         <span class="task-sub">${esc(request.client?.name || '')}</span> ${grantClientChip(request.client)}</p>
-        ${grantLimitMarkup(levels, projects, request.requested || {})}`;
-      wireGrantLimit($('#device-detail'), levels, projects);
+        <p class="grant-as task-sub">${who ? `As <b>${esc(who)}</b> · ` : ''}<a href="#" id="device-other">Use another account</a></p>
+        ${request.forAnotherAccount ? '' : grantLimitMarkup(levels, projects, request.requested || {})}`;
+      $('#device-other').addEventListener('click', async (event) => {
+        event.preventDefault();
+        try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+        location.reload();
+      });
       $('#device-continue').hidden = true;
       $('.grant-actions').hidden = false;
+      if (request.forAnotherAccount) {
+        message.textContent = 'This sign-in is for another account. Use another account to approve it.';
+        $('#device-approve').hidden = true;
+        $('#device-deny').focus();
+        return;
+      }
+      wireGrantLimit($('#device-detail'), levels, projects);
       $('#device-approve').focus();
     } catch (error) { message.textContent = plainError(error); input.readOnly = false; input.select(); }
   };

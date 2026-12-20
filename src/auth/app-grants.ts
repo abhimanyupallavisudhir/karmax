@@ -72,6 +72,8 @@ export interface AppGrant {
   refresh?: { current: string; previous: string[] };
   /** `app` grants: the console session the phone app's WebView holds. */
   sessionId?: string;
+  /** Minted by a token exchange from this grant (a relay service's own sign-in): never exchanged again. */
+  exchangedFrom?: string;
 }
 
 interface TokenRecord { type: 'access' | 'pat'; grantId: string; userId: string; expiresAt: number }
@@ -103,7 +105,7 @@ export class AppGrants {
   constructor(private store: Store, private options: { sessions?: AppSessions } = {}) {}
 
   async create(input: { userId: string; kind: AppGrantKind; clientId: string; name: string; ceiling?: AppGrantCeiling;
-    resource?: string; expiresAt?: number; createdBy?: AppGrant['createdBy']; sessionId?: string }): Promise<AppGrant> {
+    resource?: string; expiresAt?: number; createdBy?: AppGrant['createdBy']; sessionId?: string; exchangedFrom?: string }): Promise<AppGrant> {
     const now = Date.now();
     if (input.kind === 'app' && !input.sessionId) throw new AppGrantError('invalid_request', 'An app grant stands for a console session');
     if (input.kind === 'token' && !(Number.isFinite(input.expiresAt) && input.expiresAt! > now && input.expiresAt! <= now + MAX_TOKEN_TTL_MS))
@@ -116,6 +118,7 @@ export class AppGrants {
       createdAt: now, expiresAt: input.kind === 'token' ? input.expiresAt! : now + GRANT_IDLE_TTL_MS,
       ...(input.createdBy ? { createdBy: input.createdBy } : {}),
       ...(input.kind === 'app' ? { sessionId: input.sessionId } : {}),
+      ...(input.exchangedFrom ? { exchangedFrom: input.exchangedFrom } : {}),
     };
     await this.store.transaction(async () => {
       await this.store.kvSet(grantKey(grant.id), JSON.stringify(grant));
@@ -132,6 +135,9 @@ export class AppGrants {
     if (grant.kind === 'app') return this.appGrant(grant);
     if (grant.expiresAt <= Date.now()) { await this.delete(grant); return undefined; }
     if (await this.store.kvGet(`account-closed:${grant.userId}`)) return undefined;
+    // An exchanged grant (the relay service's) lives only while the sign-in it was minted from does: however that
+    // one ended (revoked, signed out, expired, or revoked for refresh-token reuse, i.e. theft), this one ends too.
+    if (grant.exchangedFrom && !(await this.get(grant.exchangedFrom))) { await this.delete(grant); return undefined; }
     return grant;
   }
 
@@ -281,7 +287,8 @@ export class AppGrants {
     const grant = JSON.parse(raw) as AppGrant;
     if (await this.store.kvGet(`account-closed:${grant.userId}`)) return 'The tavya account was closed';
     if (grant.kind !== 'app' && grant.expiresAt <= Date.now()) return 'This sign-in expired';
-    return undefined;
+    // An exchanged sign-in ends with the one it was minted from, and says why that one ended.
+    return grant.exchangedFrom ? this.endedWhy(grant.exchangedFrom) : undefined;
   }
 
   /** RFC 7009: revoking a refresh or personal token revokes its grant; an
@@ -319,10 +326,12 @@ export class AppGrants {
     return removed;
   }
 
-  /** Record a use at most once a minute; `cli`/`mcp` grants slide their expiry. */
+  /** Record a use at most once a minute; `cli`/`mcp` grants slide their expiry. An exchanged grant's use
+   * counts for the sign-in it was minted from too (a relay service keeps its person's CLI sign-in from idling out). */
   private async touch(grant: AppGrant): Promise<AppGrant> {
     const now = Date.now();
     if (now - (grant.lastUsedAt ?? 0) < TOUCH_INTERVAL_MS) return grant;
+    if (grant.exchangedFrom) { const parent = await this.get(grant.exchangedFrom); if (parent) await this.touch(parent); }
     const touched = await this.update(grant.id, (current) => ({ ...current, lastUsedAt: now,
       ...(slides(current) ? { expiresAt: now + GRANT_IDLE_TTL_MS } : {}) }), 1);
     // An app grant's expiry is its session's, read in `get`, not the stored one.
@@ -346,6 +355,12 @@ export class AppGrants {
     await this.store.kvDelete(grantKey(grant.id));
     await this.store.kvDelete(userIndexKey(grant.userId, grant.id));
     if (grant.kind === 'app' && grant.sessionId) await this.options.sessions?.end(grant.sessionId);
+    // The grants exchanged from it go with it (`get` refuses them anyway; this keeps Apps from listing them).
+    for (const { key } of await this.store.kvEntries(`app-grant-user:${grant.userId}:`)) {
+      const raw = await this.store.kvGet(grantKey(key.slice(`app-grant-user:${grant.userId}:`.length)));
+      const child = raw ? JSON.parse(raw) as AppGrant : undefined;
+      if (child?.exchangedFrom === grant.id) await this.delete(child);
+    }
   }
 }
 

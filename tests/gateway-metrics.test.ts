@@ -97,3 +97,31 @@ it('omits the worker series when the child has not reported recently', () => {
     expect(output).not.toContain('karmax_workflow_cache_workflows');
   } finally { metrics.close(); }
 });
+
+it('counts console tabs and requests as current, outdated or unknown, with bounded memory and no build ids in labels (#1623)', () => {
+  let current = 'aaaaaaaaaaaaaaaa';
+  const metrics = new GatewayMetrics(undefined, () => current);
+  try {
+    const closeOld = metrics.consoleTab('bbbbbbbbbbbbbbbb');
+    const closeNow = metrics.consoleTab(current);
+    metrics.consoleTab(undefined);
+    metrics.consoleRequest(current);
+    for (let i = 0; i < 100; i++) metrics.consoleRequest(i.toString(16).padStart(16, 'c'));
+    let output = metrics.prometheus();
+    expect(output).toContain('karmax_console_tabs{build="current"} 1\n');
+    expect(output).toContain('karmax_console_tabs{build="outdated"} 1\n');
+    expect(output).toContain('karmax_console_tabs{build="unknown"} 1\n');
+    // Past the builds it remembers, a request still counts, as unknown.
+    expect(output).toMatch(/^karmax_console_requests_total\{build="outdated"\} 31$/m);
+    expect(output).toMatch(/^karmax_console_requests_total\{build="unknown"\} 69$/m);
+    expect(output).toMatch(/^karmax_console_requests_total\{build="current"\} 1$/m);
+    expect(output).not.toMatch(/[a-c]{16}/);
+    closeOld(); closeOld(); closeNow();
+    // A deploy: the tabs still open on the old current build are outdated now.
+    metrics.consoleTab(current);
+    current = 'dddddddddddddddd';
+    output = metrics.prometheus();
+    expect(output).toContain('karmax_console_tabs{build="outdated"} 1\n');
+    expect(output).toContain('karmax_console_tabs{build="current"} 0\n');
+  } finally { metrics.close(); }
+});
