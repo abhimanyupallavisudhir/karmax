@@ -5,7 +5,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { createRelay, relayTrayItems, relayTooltip } = require('../src/plugins/relay.cjs');
+const { createRelay, createRelays, relayTrayItems, relayTooltip } = require('../src/plugins/relay.cjs');
 
 function fixture({ token = 'tva_device', cookies = [], saved = {} } = {}) {
   const values = { ...saved };
@@ -92,4 +92,51 @@ test('the shipped relay module loads from the app’s own folder', async () => {
   const tunnel = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'relay', 'tunnel.mjs')).href);
   assert.equal(typeof tunnel.startRelay, 'function');
   assert.equal(tunnel.isPublicAddress('192.168.1.1'), false);
+});
+
+// Several accounts (wiki planned/apps-multi-account § Relay): a connection each, one switch each, this computer's limits shared.
+test('each account signed in has its own connection and switch, and they share one budget', async () => {
+  const values = { relay: { enabled: true, lan: ['printer.local'], caps: { mbps: 5 } } };
+  const settings = { get: (key, fallback) => (key in values ? values[key] : fallback), set: (key, value) => { values[key] = value; } };
+  const started = [];
+  const budgets = [];
+  const load = async () => ({
+    createBudget: (caps) => { const made = { caps }; budgets.push(made); return made; },
+    startRelay: (options) => { const handle = { options, stopped: false, stop() { this.stopped = true; }, reconnect() {}, status: () => ({ status: handle.stopped ? 'stopped' : 'online' }) };
+      started.push(handle); return handle; },
+  });
+  const changes = [];
+  const relays = createRelays({ origin: 'https://tavya.io', settings, version: '1.1.0', label: 'Laptop', load, onChange: (slot, state) => changes.push([slot, state.status]) });
+  const tokenOf = (token) => ({ has: () => true, accessToken: async () => token });
+  const ada = relays.ensure('default', { deviceToken: tokenOf('tva_ada'), session: {} });
+  const nisada = relays.ensure('slotniṣ0001', { deviceToken: tokenOf('tva_nisada'), session: {} });
+  assert.equal(relays.ensure('default', { deviceToken: tokenOf('x'), session: {} }), ada, 'one per account');
+  // The default account's switch is the one the one-account app kept; another account's is off until turned on.
+  assert.equal((await ada.get()).enabled, true);
+  assert.equal((await nisada.get()).enabled, false);
+  ada.resume();
+  nisada.resume();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(started.length, 1);
+  await nisada.set({ enabled: true });
+  assert.equal(started.length, 2);
+  assert.deepEqual(await started[0].options.headers(), { authorization: 'Bearer tva_ada' });
+  assert.deepEqual(await started[1].options.headers(), { authorization: 'Bearer tva_nisada' });
+  assert.equal(started[0].options.budget, started[1].options.budget, 'one budget for both');
+  assert.deepEqual(budgets.map((budget) => budget.caps), [{ mbps: 5 }]);
+  assert.deepEqual(values.relay, { enabled: true, lan: ['printer.local'], caps: { mbps: 5 }, accounts: { slotniṣ0001: { enabled: true } } });
+  // The computer's limits changed from one account: both reconnect, with a new budget.
+  await nisada.set({ caps: { mbps: 10 } });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(started.filter((handle) => !handle.stopped).length, 2);
+  assert.equal(started.length, 4);
+  assert.deepEqual(budgets.map((budget) => budget.caps), [{ mbps: 5 }, { mbps: 10 }]);
+  const live = started.filter((handle) => !handle.stopped);
+  assert.equal(live[0].options.budget, live[1].options.budget);
+  // Signing out of one: its connection closes and its switch is forgotten; the other keeps serving.
+  relays.drop('slotniṣ0001');
+  assert.equal(started.filter((handle) => !handle.stopped).length, 1);
+  assert.equal(values.relay.accounts['slotniṣ0001'], undefined);
+  assert.equal(relays.get('slotniṣ0001'), null);
+  assert.deepEqual(changes.filter(([slot]) => slot === 'default').at(-1), ['default', 'online']);
 });

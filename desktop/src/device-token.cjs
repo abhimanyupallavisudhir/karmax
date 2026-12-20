@@ -16,8 +16,9 @@ const CLIENT_ID = 'tavya-desktop';
 
 class DeviceToken {
   /** @param {{dir: string, safeStorage: Electron.SafeStorage, origin: string, fetch?: typeof fetch, platform?: string}} options */
-  constructor({ dir, safeStorage, origin, fetch: fetcher = globalThis.fetch, platform = process.platform, now = Date.now }) {
-    Object.assign(this, { safeStorage, origin, fetcher, platform, now });
+  /** `onEnded`: tavya refused it (signed out, revoked, expired): the account's sign-in here ended. */
+  constructor({ dir, safeStorage, origin, fetch: fetcher = globalThis.fetch, platform = process.platform, now = Date.now, onEnded = () => {} }) {
+    Object.assign(this, { safeStorage, origin, fetcher, platform, now, onEnded });
     this.limitedUntil = 0; // a refresh refused with Retry-After is not tried before then
     this.file = path.join(dir, 'device-token.bin');
     this.queue = Promise.resolve();
@@ -68,7 +69,12 @@ class DeviceToken {
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
         // The grant is gone (revoked, signed out, or the token was replayed): forget it.
-        if (body?.error === 'invalid_grant' || response.status === 401) { this.access = null; this.removeFile(); return null; }
+        if (body?.error === 'invalid_grant' || response.status === 401) {
+          this.access = null;
+          this.removeFile();
+          try { this.onEnded(); } catch { /* the caller's */ }
+          return null;
+        }
         if (response.status === 429) {
           this.limitedUntil = this.now() + (Number(response.headers.get('retry-after')) || 30) * 1000;
           throw limited(this.limitedUntil - this.now());

@@ -3,12 +3,17 @@
 // you, a global Ask shortcut, io.tavya.app:// links, launch at login, sign-in
 // through the system browser and updates. No console code lives here:
 // web/app.js finds the native side through window.Capacitor (src/preload.cjs).
+//
+// Several accounts at once (wiki planned/apps-multi-account): the window holds
+// one live view per account signed in, each in its own browser partition with
+// its own device token, offline files and relay connection; the one in front
+// is the account shown. src/accounts.cjs keeps who is in which slot.
 'use strict';
 const path = require('node:path');
 const fs = require('node:fs');
 const {
-  app, BrowserWindow, Menu, Notification, dialog, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, protocol, safeStorage, session, shell,
-  systemPreferences,
+  app, BaseWindow, BrowserWindow, WebContentsView, Menu, Notification, dialog, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, protocol,
+  safeStorage, session, shell, systemPreferences,
 } = require('electron');
 const { SCHEME, serverFromEnvironment } = require('./config.cjs');
 const { argvTarget, linkTarget } = require('./links.cjs');
@@ -19,8 +24,11 @@ const { createLaunchAtLogin } = require('./autostart.cjs');
 const { Updates, updateKind } = require('./updates.cjs');
 const { DeviceToken } = require('./device-token.cjs');
 const { Bridge } = require('./bridge.cjs');
-const { offlineFilesPlugin, registerOfflineScheme } = require('./plugins/offline-files.cjs');
-const { createRelay, relayTrayItems, relayTooltip } = require('./plugins/relay.cjs');
+const { offlineFilesPlugin, registerOfflineScheme, SCHEME: OFFLINE_SCHEME } = require('./plugins/offline-files.cjs');
+const { createRelays, relayTrayItems, relayTooltip } = require('./plugins/relay.cjs');
+const { ownedSync } = require('./plugins/owned-sync.cjs');
+const { Accounts } = require('./accounts.cjs');
+const { routeLink } = require('./link-route.cjs');
 const { finderPlugin, loadNative: loadFinder } = require('./plugins/finder.cjs');
 const { explorerPlugin, helperAt, helperPath } = require('./plugins/explorer.cjs');
 const { integrateAppImage } = require('./appimage.cjs');
@@ -60,13 +68,17 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 function start() {
-  let win = null;
+  let win = null; // the window (a BaseWindow): one view per account, the shown one in front
   let tray = null;
   let quitting = false;
   let forMe = 0;
   let pendingOpen = null; // {target, at}
   let signIn = null; // the attempt in flight
   let manualCheck = false;
+  let accounts = null;
+  let shownSlot = null;
+  const views = new Map(); // slot → WebContentsView
+  const slots = new Map(); // slot → {ses, deviceToken, offline}
 
   const bridge = new Bridge({ origin: ORIGIN, log });
   bridge.attach(ipcMain);
@@ -105,17 +117,17 @@ function start() {
   app.whenReady().then(() => {
     // web/app.js and the server's logs know the app by this suffix (as the phone apps).
     app.userAgentFallback = `${app.userAgentFallback} tavya-app`;
-    const settings = new Settings(app.getPath('userData'));
+    const userData = app.getPath('userData');
+    const settings = new Settings(userData);
+    accounts = new Accounts({ dir: userData });
     // The Store's copy asks Windows for its startup task through tavya-files.exe (src/autostart.cjs).
     const launchAtLogin = createLaunchAtLogin(app, { startup: (args) => helperAt(helperPath())?.run(['startup', ...args]) ?? Promise.resolve(null) });
-    const deviceToken = new DeviceToken({ dir: app.getPath('userData'), safeStorage, origin: ORIGIN });
     if (LINUX && process.env.APPIMAGE && app.isPackaged) {
       try { integrateAppImage({ appImage: process.env.APPIMAGE, iconSource: path.join(ASSETS, 'icon.png') }); }
       catch (error) { log('AppImage desktop entry', error.message); }
     }
 
-    // ── security: what the console may do, and nothing else may ──
-    const consoleSession = session.defaultSession;
+    // ── security: what the console may do, and nothing else may (in every account's session) ──
     const allowedPermission = (permission, origin, details = {}) => {
       if (!fromConsole(origin)) return false;
       if (permission === 'notifications') return true;
@@ -127,17 +139,48 @@ function start() {
       }
       return false;
     };
-    consoleSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
-      const origin = details?.requestingUrl || webContents.getURL();
-      const allowed = allowedPermission(permission, origin, details);
-      if (allowed && permission === 'media' && MAC && systemPreferences.getMediaAccessStatus('microphone') !== 'granted')
-        return systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
-      callback(allowed);
-    });
-    consoleSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin, details) =>
-      allowedPermission(permission, requestingOrigin, { mediaType: details?.mediaType }));
-    consoleSession.setDevicePermissionHandler(() => false);
-    consoleSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
+    const guarded = new WeakSet();
+    function guardSession(ses) {
+      if (guarded.has(ses)) return;
+      guarded.add(ses);
+      ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+        const origin = details?.requestingUrl || webContents.getURL();
+        const allowed = allowedPermission(permission, origin, details);
+        if (allowed && permission === 'media' && MAC && systemPreferences.getMediaAccessStatus('microphone') !== 'granted')
+          return systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
+        callback(allowed);
+      });
+      ses.setPermissionCheckHandler((_webContents, permission, requestingOrigin, details) =>
+        allowedPermission(permission, requestingOrigin, { mediaType: details?.mediaType }));
+      ses.setDevicePermissionHandler(() => false);
+      ses.setDisplayMediaRequestHandler((_request, callback) => callback({}));
+    }
+
+    // ── each account's slot: its session, device token and offline files ──
+    function slot(id) {
+      if (slots.has(id)) return slots.get(id);
+      const partition = accounts.partition(id);
+      const ses = partition ? session.fromPartition(partition) : session.defaultSession;
+      guardSession(ses);
+      try { ses.protocol.unhandle(OFFLINE_SCHEME); } catch { /* not handled yet */ }
+      const deviceToken = new DeviceToken({ dir: accounts.slotDir(id), safeStorage, origin: ORIGIN, onEnded: () => accountEnded(id) });
+      const offline = offlineFilesPlugin({ app, origin: ORIGIN, session: ses, net, shell, dir: path.join(accounts.slotDir(id), 'offline-files') });
+      const entry = { ses, deviceToken, offline, storage: ses.getStoragePath() };
+      slots.set(id, entry);
+      return entry;
+    }
+    /** The slot a page (or a window it opened) belongs to: the one whose session it uses. */
+    function slotOf(contents) {
+      const storage = contents?.session?.getStoragePath();
+      for (const [id, entry] of slots) if (entry.storage === storage) return id;
+      return null;
+    }
+    /** How main asks tavya as an account: its device token, else its window's session. */
+    async function asAccount(id, url) {
+      const entry = slot(id);
+      const token = entry.deviceToken.has() ? await entry.deviceToken.accessToken().catch(() => null) : null;
+      return entry.ses.fetch(url, { credentials: 'include', headers: { accept: 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } });
+    }
 
     app.on('web-contents-created', (_event, contents) => {
       contents.on('will-attach-webview', (event) => event.preventDefault());
@@ -152,12 +195,13 @@ function start() {
       contents.on('will-redirect', guard);
       contents.setWindowOpenHandler(({ url }) => {
         // A console page opened in a new tab (a tapped Shift before a shortcut, a
-        // Ctrl/⌘-click) is another tavya window on that page: the console's own
-        // window options and bridge, the opener's size, a step down and right.
+        // Ctrl/⌘-click) is another tavya window on that page, in the same account: the
+        // console's own window options and bridge, the opener's size, a step down and right.
         if (fromConsole(url)) return { action: 'allow', overrideBrowserWindowOptions: {
-          ...consoleWindowOptions(), ...cascadedBounds(BrowserWindow.fromWebContents(contents)?.getNormalBounds()) } };
+          ...consoleWindowOptions(slotOf(contents)), ...cascadedBounds(windowOf(contents)?.getNormalBounds()) } };
         if (url === 'about:blank' || url.startsWith(`blob:${ORIGIN}/`))
-          return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}) } };
+          return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}),
+            ...(accounts.partition(slotOf(contents)) ? { webPreferences: { partition: accounts.partition(slotOf(contents)) } } : {}) } };
         openExternal(url);
         return { action: 'deny' };
       });
@@ -165,28 +209,71 @@ function start() {
     });
 
     // ── the window ──
-    // Every window showing the console: the main one and those it opens.
-    const consoleWindowOptions = () => ({
-      minWidth: 380, minHeight: 480, title: 'tavya', autoHideMenuBar: true,
-      backgroundColor: nativeTheme.shouldUseDarkColors ? '#14101a' : '#ffffff',
-      ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}),
-      webPreferences: {
-        preload: path.join(__dirname, 'preload.cjs'),
-        contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false,
-        navigateOnDragDrop: false, spellcheck: true, safeDialogs: true,
-      },
+    const background = () => (nativeTheme.shouldUseDarkColors ? '#14101a' : '#ffffff');
+    const windowFrame = () => ({ minWidth: 380, minHeight: 480, title: 'tavya', autoHideMenuBar: true, backgroundColor: background(),
+      ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}) });
+    const consolePreferences = (id) => ({
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false,
+      navigateOnDragDrop: false, spellcheck: true, safeDialogs: true,
+      ...(id && accounts.partition(id) ? { partition: accounts.partition(id) } : {}),
     });
+    // Every other window showing the console (opened from a view), in its account's partition.
+    const consoleWindowOptions = (id) => ({ ...windowFrame(), webPreferences: consolePreferences(id) });
+    /** The window a page is in: the main window for an account's view, else its own. */
+    const windowOf = (contents) => ([...views.values()].some((view) => view.webContents === contents) ? win : BrowserWindow.fromWebContents(contents));
+
+    function layout() {
+      if (!win || win.isDestroyed()) return;
+      const { width, height } = win.getContentBounds();
+      for (const view of views.values()) view.setBounds({ x: 0, y: 0, width, height });
+    }
+    /** An account's live view (made the first time): its console, with the bridge. */
+    function ensureView(id, initialPath) {
+      if (views.has(id)) return views.get(id);
+      slot(id);
+      const view = new WebContentsView({ webPreferences: consolePreferences(id) });
+      view.setBackgroundColor(background());
+      view.setVisible(false);
+      win.contentView.addChildView(view);
+      views.set(id, view);
+      layout();
+      const contents = view.webContents;
+      contents.on('did-navigate', () => bridge.reset(contents));
+      contents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+        if (!isMainFrame || code === -3 /* aborted */ || !fromConsole(url)) return;
+        log('could not load', url, code, description);
+        contents.loadFile(path.join(__dirname, 'offline.html'), { query: { url } });
+      });
+      contents.on('render-process-gone', (_event, details) => {
+        log('renderer gone', details.reason);
+        if (details.reason !== 'clean-exit') setTimeout(() => !contents.isDestroyed() && contents.loadURL(server.url), 1000);
+      });
+      contents.loadURL(initialPath ? `${ORIGIN}${initialPath}` : server.url);
+      return view;
+    }
+    /** Put an account's view in front (made if needed); the others keep running behind it. */
+    function showSlot(id, initialPath) {
+      const view = ensureView(id, initialPath);
+      shownSlot = id;
+      for (const [other, each] of views) each.setVisible(other === id);
+      if (win.isVisible()) view.webContents.focus();
+      refreshTooltip();
+      refreshMenus();
+      return view;
+    }
+    const shownContents = () => views.get(shownSlot)?.webContents ?? null;
+
     const createWindow = (initialPath) => {
       const bounds = settings.get('bounds', {});
-      win = new BrowserWindow({
-        ...consoleWindowOptions(),
+      win = new BaseWindow({
+        ...windowFrame(),
         width: bounds.width || 1280, height: bounds.height || 840,
         ...(Number.isFinite(bounds.x) && Number.isFinite(bounds.y) ? { x: bounds.x, y: bounds.y } : {}),
         show: false,
       });
       if (bounds.maximized) win.maximize();
       const startHidden = launchAtLogin.openedAtLogin() && !initialPath;
-      win.once('ready-to-show', () => { if (!startHidden) win.show(); });
       let saveTimer = null;
       const saveBounds = () => {
         clearTimeout(saveTimer);
@@ -195,28 +282,26 @@ function start() {
           settings.set('bounds', { ...(win.isMaximized() ? settings.get('bounds', {}) : win.getBounds()), maximized: win.isMaximized() });
         }, 500);
       };
-      win.on('resize', saveBounds);
+      win.on('resize', () => { layout(); saveBounds(); });
       win.on('move', saveBounds);
       win.on('close', (event) => {
         if (quitting) return;
         event.preventDefault();
         win.hide();
       });
-      const contents = win.webContents;
-      contents.on('did-navigate', () => bridge.reset(contents));
-      contents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
-        if (!isMainFrame || code === -3 /* aborted */ || !fromConsole(url)) return;
-        log('could not load', url, code, description);
-        win.loadFile(path.join(__dirname, 'offline.html'), { query: { url } });
-      });
-      contents.on('render-process-gone', (_event, details) => {
-        log('renderer gone', details.reason);
-        if (details.reason !== 'clean-exit') setTimeout(() => !win.isDestroyed() && win.loadURL(server.url), 1000);
-      });
-      win.loadURL(initialPath ? `${ORIGIN}${initialPath}` : server.url);
+      win.on('focus', () => shownContents()?.focus());
+      // Every account signed in runs behind the one shown: its desktop notifications arrive over its own page.
+      for (const id of accounts.signedIn().map((account) => accounts.slotOf(account))) if (id !== accounts.shown()) ensureView(id);
+      const first = showSlot(accounts.shown(), initialPath).webContents;
+      // Shown once its first frame is drawn (or it failed to load: the offline page), not blank.
+      let shown = false;
+      const reveal = () => { if (shown || startHidden) return; shown = true; win.show(); first.focus(); };
+      first.once('ready-to-show', reveal);
+      first.once('did-finish-load', () => setTimeout(reveal, 50));
+      first.once('did-fail-load', () => setTimeout(reveal, 500));
     };
 
-    // ── the For-me count: tray, dock, launcher ──
+    // ── the For-me count: tray, dock, launcher (every account's, added up) ──
     const trayImage = (dot) => {
       if (MAC) {
         const image = nativeImage.createFromPath(path.join(ASSETS, 'trayTemplate.png'));
@@ -240,13 +325,76 @@ function start() {
       refreshTooltip();
       refreshMenus();
     }
-    const tooltip = () => `${forMe ? `tavya · ${forMe} for you` : 'tavya'}${relayTooltip(relay.view())}`;
+    const relayViews = () => relays.entries().map(([id, relay]) => ({ id, name: accountName(id), state: relay.view() }));
+    const accountName = (id) => { const account = accounts.state.accounts[accounts.accountOf(id)]; return account?.name || account?.email || 'tavya'; };
+    const tooltip = () => `${forMe ? `tavya · ${forMe} for you` : 'tavya'}${relayViews().map(({ state }) => relayTooltip(state)).join('')}`;
     function refreshTooltip() { tray?.setToolTip(tooltip()); }
 
-    // ── route agents' browsing through this computer (wiki features/browsing-relay) ──
-    const relay = createRelay({ origin: ORIGIN, settings, deviceToken, session: session.defaultSession, version: app.getVersion(), log,
-      onChange: (state) => { bridge.emit(win?.webContents, 'TavyaRelay', 'relayStatus', state); refreshTooltip(); refreshMenus(); } });
-    app.on('before-quit', () => relay.stop());
+    // ── route agents' browsing through this computer (wiki features/browsing-relay): a connection per account ──
+    const relays = createRelays({ origin: ORIGIN, settings, version: app.getVersion(), log,
+      onChange: (id, state) => { bridge.emit(views.get(id)?.webContents, 'TavyaRelay', 'relayStatus', state); refreshTooltip(); refreshMenus(); } });
+    const relayOf = (id) => relays.ensure(id, { deviceToken: slot(id).deviceToken, session: slot(id).ses });
+    app.on('before-quit', () => relays.stopAll());
+
+    // ── the accounts: what each page is told, and what follows when they change ──
+    function emitAccounts() {
+      for (const [id, view] of views) bridge.emit(view.webContents, 'TavyaAccounts', 'accounts', accounts.list(id));
+      setBadge(accounts.total());
+      refreshMenus();
+    }
+    /** Its device token was refused: that account alone is signed out here; its page says so when next shown. */
+    function accountEnded(id) {
+      if (!accounts.accountOf(id)) return;
+      accounts.signedOut(id);
+      relays.get(id)?.stop();
+      log('signed out', accounts.accountOf(id));
+      emitAccounts();
+    }
+    /** Sign out where tavya sees it (the session and the app's grant), then wipe the slot's storage, token and files. */
+    async function dropSlot(id) {
+      const view = views.get(id);
+      const entry = slots.get(id) ?? slot(id);
+      views.delete(id);
+      slots.delete(id);
+      relays.drop(id);
+      accounts.forMe.delete(id);
+      if (view) { win?.contentView.removeChildView(view); if (!view.webContents.isDestroyed()) view.webContents.close(); }
+      for (const other of BrowserWindow.getAllWindows()) if (other.webContents.session.getStoragePath() === entry.storage) other.destroy();
+      const refresh = entry.deviceToken.read();
+      await Promise.allSettled([
+        entry.ses.fetch(`${ORIGIN}/api/logout`, { method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json', origin: ORIGIN }, body: '{}' }),
+        refresh ? net.fetch(`${ORIGIN}/oauth/revoke`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: refresh, token_type_hint: 'refresh_token' }).toString() }) : null,
+      ]);
+      await entry.deviceToken.clear();
+      await entry.offline?.methods.wipe().catch(() => {});
+      await entry.ses.clearStorageData().catch(() => {});
+      await entry.ses.clearCache().catch(() => {});
+      try { entry.ses.protocol.unhandle(OFFLINE_SCHEME); } catch { /* not handled */ }
+    }
+    /** Open a console page in an account's view: in place through its console's listener, else by loading it. */
+    function openIn(id, target) {
+      showSlot(id);
+      showWindow();
+      const contents = views.get(id).webContents;
+      if (!fromConsole(contents.getURL())) {
+        if (target.path) contents.loadURL(`${ORIGIN}${target.path}`);
+        if (target.ask) pendingOpen = { target: { ...target, path: null }, at: Date.now() };
+        return;
+      }
+      if (!bridge.emit(contents, 'TavyaDesktop', 'open', target)) {
+        if (target.path) contents.loadURL(`${ORIGIN}${target.path}`); else pendingOpen = { target, at: Date.now() };
+      }
+    }
+    // The whole slot goes (Remove, signing out): its Finder / File Explorer projects too, and only its own.
+    async function removeSlotProjects(id) {
+      const kept = [
+        ...((await finder?.methods.removeAll({}, id).catch(() => null))?.kept ?? []),
+        ...((await explorer?.methods.removeAll({}, id).catch(() => null))?.kept ?? []),
+      ];
+      // Edits not yet in tavya were moved out, never deleted: say where.
+      if (kept.length) notify(`Edits kept on this ${MAC ? 'Mac' : 'PC'}`, 'Not yet in tavya. Click to open them.', () => { for (const folder of kept) shell.openPath(folder); });
+    }
 
     // ── shortcut, launch at login, updates ──
     const hotkey = new Hotkey({ globalShortcut, platform: process.platform, portal: LINUX, onPress: () => openTarget({ path: null, url: null, ask: true }) });
@@ -263,7 +411,7 @@ function start() {
     const updates = new Updates({
       autoUpdater, kind, origin: ORIGIN, current: app.getVersion(), log,
       onStatus: (status) => {
-        bridge.emit(win?.webContents, 'TavyaDesktop', 'updateStatus', status);
+        for (const view of views.values()) bridge.emit(view.webContents, 'TavyaDesktop', 'updateStatus', status);
         refreshMenus();
         if (manualCheck && ['none', 'error', 'available', 'ready'].includes(status.state)) {
           manualCheck = false;
@@ -276,14 +424,21 @@ function start() {
     });
     updates.start();
 
-    // tavya in Finder (Mac, macOS 13+, builds that carry the extension): src/plugins/finder.cjs.
-    const finder = finderPlugin({ native: loadFinder(), origin: ORIGIN, shell, log });
-    // tavya in File Explorer (Windows 10 1809+, builds that carry tavya-files.exe): src/plugins/explorer.cjs.
-    const explorer = explorerPlugin({ helper: helperAt(helperPath()), origin: ORIGIN, shell, log, notify: (title, body) => notify(title, body) });
+    // Finder (Mac, macOS 13+, builds that carry the extension) and File Explorer (Windows 10 1809+, builds that carry
+    // tavya-files.exe): src/plugins/finder.cjs, explorer.cjs. A project's folder belongs to the account that added it.
+    const syncOwners = { owner: (projectId) => accounts.syncOwner(projectId), setOwner: (projectId, id) => accounts.setSyncOwner(projectId, id),
+      held: () => Object.values(accounts.state.accounts).map((account) => account.slot) };
+    const finder = ownedSync(finderPlugin({ native: loadFinder(), origin: ORIGIN, shell, log }), syncOwners);
+    const explorer = ownedSync(explorerPlugin({ helper: helperAt(helperPath()), origin: ORIGIN, shell, log, notify: (title, body) => notify(title, body) }), syncOwners);
+    /** A plugin whose every method acts for the calling page's account. */
+    const perAccount = (methods) => Object.fromEntries(Object.entries(methods).map(([name, run]) =>
+      [name, async (options, context) => run(options, slotOf(context.webContents) ?? refuse())]));
+    const refuse = () => { throw { code: 'forbidden', message: 'Not an account’s page.' }; };
 
     // ── the bridge's plugins (contract 1) ──
+    const keychain = slot(accounts.shown()).deviceToken.secure();
     bridge.register('TavyaSignIn', {
-      methods: {
+      methods: perAccount({
         open: async ({ url }) => {
           signIn?.cancel();
           const attempt = loopbackSignIn(url, { origin: ORIGIN, openExternal: (href) => shell.openExternal(href), onReturn: () => showWindow() });
@@ -291,28 +446,78 @@ function start() {
           try { return await attempt.promise; } finally { if (signIn === attempt) signIn = null; }
         },
         // Offered only where the OS keychain can hold it, so the console never asks for a token nobody can keep.
-        ...(deviceToken.secure() ? { saveDeviceToken: async ({ token }) => { await deviceToken.save(token); relay.reconnect(); } } : {}),
-        // Signing out also takes every project out of Finder / File Explorer (unregistering its sync roots) and
-        // revokes their tokens.
-        clearDeviceToken: async () => {
-          await deviceToken.clear();
-          const kept = [
-            ...((await finder?.methods.removeAll().catch(() => null))?.kept ?? []),
-            ...((await explorer?.methods.removeAll().catch(() => null))?.kept ?? []),
-          ];
-          // Edits not yet in tavya were moved out, never deleted: say where.
-          if (kept.length) notify(`Edits kept on this ${MAC ? 'Mac' : 'PC'}`, 'Not yet in tavya. Click to open them.', () => { for (const folder of kept) shell.openPath(folder); });
+        ...(keychain ? { saveDeviceToken: async ({ token }, id) => { await slot(id).deviceToken.save(token); relays.get(id)?.reconnect(); } } : {}),
+        // Signing out also takes this account's projects out of Finder / File Explorer (unregistering their sync
+        // roots) and revokes their tokens; the other accounts' stay.
+        clearDeviceToken: async (_options, id) => {
+          await slot(id).deviceToken.clear();
+          await removeSlotProjects(id);
         },
-      },
+      }),
     });
     bridge.register('TavyaRelay', {
-      methods: { get: async () => relay.get(), set: async (options) => relay.set(options) },
+      methods: perAccount({ get: async (_options, id) => relayOf(id).get(), set: async (options, id) => relayOf(id).set(options) }),
       events: ['relayStatus'],
+    });
+    bridge.register('TavyaAccounts', {
+      methods: perAccount({
+        list: async (_options, id) => accounts.list(id),
+        here: async (info, id) => {
+          const known = info?.id ? { id: String(info.id), name: info.name, email: info.email, ...(info.image ? { image: info.image } : {}) } : {};
+          const { use, drop } = accounts.here(id, known);
+          if (use) showSlot(accounts.slotOf(use));
+          for (const gone of drop) await dropSlot(gone);
+          if (known.id && !use) relayOf(id).resume();
+          if (!known.id) relays.get(id)?.stop();
+          emitAccounts();
+          return use ? { use } : {};
+        },
+        use: async ({ id: account, path: target } = {}) => {
+          if (accounts.state.adding) { const adding = accounts.cancelAdd(); if (adding && adding !== accounts.slotOf(account)) await dropSlot(adding); }
+          accounts.use(String(account));
+          const id = accounts.slotOf(account);
+          if (typeof target === 'string' && target.startsWith('/') && !target.startsWith('//')) openIn(id, { path: target, url: null, ask: false });
+          else { showSlot(id); showWindow(); }
+          emitAccounts();
+        },
+        add: async () => { showSlot(accounts.add()); emitAccounts(); },
+        cancelAdd: async () => {
+          const adding = accounts.cancelAdd();
+          showSlot(accounts.shown());
+          if (adding && adding !== accounts.shown()) await dropSlot(adding);
+          emitAccounts();
+        },
+        remove: async ({ id: account } = {}) => {
+          const id = accounts.slotOf(String(account));
+          if (!id) return;
+          await removeSlotProjects(id);
+          accounts.remove(String(account));
+          await dropSlot(id);
+          showSlot(accounts.shown());
+          emitAccounts();
+        },
+        route: async ({ path: target, as } = {}, id) => {
+          if (typeof target !== 'string' || !target.startsWith('/') || target.startsWith('//')) throw { code: 'invalid', message: 'Not a console page.' };
+          return routeLink({ path: target, as: typeof as === 'string' ? as : undefined, current: accounts.accountOf(id), accounts: accounts.signedIn(),
+            check: async (account, linkPath) => {
+              const response = await asAccount(accounts.slotOf(account), `${ORIGIN}/api/user/link-access?path=${encodeURIComponent(linkPath)}`);
+              if ([401, 403, 404].includes(response.status)) return null;
+              if (!response.ok) throw new Error(`link-access ${response.status}`);
+              return response.json();
+            } });
+        },
+      }),
+      events: ['accounts'],
     });
     bridge.register('TavyaDesktop', {
       methods: {
-        show: async () => { showWindow(); },
-        setBadge: async ({ count }) => { setBadge(count); },
+        show: async (_options, context) => { const id = slotOf(context.webContents); if (id && views.get(id)?.webContents === context.webContents) showSlot(id); showWindow(); },
+        setBadge: async ({ count }, context) => {
+          const id = slotOf(context.webContents);
+          if (!id) return;
+          accounts.forMe.set(id, Math.max(0, Math.floor(Number(count) || 0)));
+          emitAccounts();
+        },
         getHotkey: async () => hotkey.status(),
         setHotkey: async ({ accelerator }) => {
           // A valid shortcut is kept even when it can't register now (it is retried at the next start);
@@ -329,11 +534,14 @@ function start() {
         installUpdate: async () => { quitting = true; if (!updates.install()) quitting = false; },
       },
       events: ['open', 'updateStatus'],
-      onListen: (eventName, contents) => { if (eventName === 'open') flushPendingOpen(contents); },
+      onListen: (eventName, contents) => { if (eventName === 'open' && contents === shownContents()) flushPendingOpen(contents); },
     });
-    bridge.register('TavyaOfflineFiles', offlineFilesPlugin({ app, origin: ORIGIN, session: consoleSession, net, shell }));
-    bridge.register('TavyaFinder', finder ? { methods: finder.methods } : null);
-    bridge.register('TavyaExplorer', explorer ? { methods: explorer.methods } : null);
+    bridge.register('TavyaOfflineFiles', slot(accounts.shown()).offline ? {
+      methods: Object.fromEntries(Object.keys(slot(accounts.shown()).offline.methods).map((name) =>
+        [name, async (options, context) => { const id = slotOf(context.webContents); if (!id) refuse(); return slot(id).offline.methods[name](options); }])),
+    } : null);
+    bridge.register('TavyaFinder', finder ? { methods: perAccount(finder.methods) } : null);
+    bridge.register('TavyaExplorer', explorer ? { methods: perAccount(explorer.methods) } : null);
 
     // ── menus ──
     function trayMenu() {
@@ -348,19 +556,44 @@ function start() {
         available: { label: `Download tavya ${status.version}…`, click: () => openExternal(status.url) },
       }[status.state];
       const shortcut = hotkey.status();
+      const signedIn = accounts.signedIn();
+      // One account: For me. Several: each account's For me, the one shown checked (a switcher too).
+      const forMeItems = signedIn.length > 1
+        ? signedIn.map((account) => {
+          const id = accounts.slotOf(account);
+          const count = accounts.forMe.get(id) ?? 0;
+          return { label: `${accountName(id)}${count ? ` (${count})` : ''}`, type: 'radio', checked: id === shownSlot,
+            click: () => { accounts.use(account); openIn(id, { path: '/', url: null, ask: false }); emitAccounts(); } };
+        })
+        : [{ label: forMe ? `For me (${forMe})` : 'For me', click: () => openTarget({ path: '/', url: null, ask: false }) }];
+      const relayItems = signedIn.length > 1
+        ? relayTrayItemsForAccounts(signedIn.map((account) => accounts.slotOf(account)))
+        : relayTrayItems(relays.get(shownSlot)?.view() ?? { enabled: false }, (enabled) => { void relayOf(shownSlot).set({ enabled }).catch((error) => log('relay', error.message)); });
       return Menu.buildFromTemplate([
         { label: 'Open tavya', click: () => showWindow() },
         { label: 'Ask tavya', ...(shortcut.registered ? { accelerator: shortcut.accelerator, registerAccelerator: false } : {}),
           click: () => openTarget({ path: null, url: null, ask: true }) },
-        { label: forMe ? `For me (${forMe})` : 'For me', click: () => openTarget({ path: '/', url: null, ask: false }) },
+        ...forMeItems,
         { type: 'separator' },
-        ...relayTrayItems(relay.view(), (enabled) => { void relay.set({ enabled }).catch((error) => log('relay', error.message)); }),
+        ...relayItems,
         { type: 'separator' },
         { label: 'Launch at login', type: 'checkbox', checked: launchAtLogin.get(), click: (item) => { void Promise.resolve(launchAtLogin.set(item.checked)).finally(refreshMenus); } },
         ...(update ? [update] : []),
         { type: 'separator' },
         { label: 'Quit tavya', accelerator: MAC ? 'Command+Q' : 'Control+Q', registerAccelerator: false, click: () => { quitting = true; app.quit(); } },
       ]);
+    }
+    /** Several accounts: the switch for each, under one item, and what each carries now. */
+    function relayTrayItemsForAccounts(ids) {
+      const items = [{ label: 'Route agents’ browsing through this computer', submenu: ids.map((id) => ({
+        label: accountName(id), type: 'checkbox', checked: !!relays.get(id)?.view().enabled,
+        click: (item) => { void relayOf(id).set({ enabled: item.checked }).catch((error) => log('relay', error.message)); } })) }];
+      for (const id of ids) {
+        const state = relays.get(id)?.view();
+        if (!state?.enabled) continue;
+        for (const line of relayTrayItems(state, () => {}).slice(1)) items.push({ ...line, label: line.submenu ? line.label : `${accountName(id)}: ${line.label}` });
+      }
+      return items;
     }
     function appMenu() {
       return Menu.buildFromTemplate([
@@ -371,16 +604,30 @@ function start() {
           { label: 'Back', accelerator: MAC ? 'Command+[' : 'Alt+Left', click: (_item, used) => consoleOf(used)?.navigationHistory.goBack() },
           { label: 'Forward', accelerator: MAC ? 'Command+]' : 'Alt+Right', click: (_item, used) => consoleOf(used)?.navigationHistory.goForward() },
           { type: 'separator' },
-          { role: 'reload' }, { role: 'forceReload' }, { role: 'toggleDevTools' }, { type: 'separator' },
-          { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
+          { label: 'Reload', accelerator: 'CmdOrCtrl+R', click: (_item, used) => consoleOf(used)?.reload() },
+          { label: 'Force Reload', accelerator: 'Shift+CmdOrCtrl+R', click: (_item, used) => consoleOf(used)?.reloadIgnoringCache() },
+          { label: 'Toggle Developer Tools', accelerator: MAC ? 'Alt+Command+I' : 'Control+Shift+I', click: (_item, used) => consoleOf(used)?.toggleDevTools() },
+          { type: 'separator' },
+          { label: 'Actual Size', accelerator: 'CmdOrCtrl+0', click: (_item, used) => zoom(used, 0) },
+          { label: 'Zoom In', accelerator: 'CmdOrCtrl+Plus', click: (_item, used) => zoom(used, 0.5) },
+          { label: 'Zoom Out', accelerator: 'CmdOrCtrl+-', click: (_item, used) => zoom(used, -0.5) },
+          { type: 'separator' }, { role: 'togglefullscreen' },
         ] },
         { role: 'windowMenu' },
       ]);
     }
     // The menu acts on the window it was used from (Electron passes it; for a key, the
     // focused one): the main window hides (it lives on in the tray), another closes.
-    const menuWindow = (used) => (used && !used.isDestroyed() ? used : BrowserWindow.getFocusedWindow() || win);
-    function consoleOf(used) { return menuWindow(used)?.webContents; }
+    // In the main window it acts on the account shown.
+    const menuWindow = (used) => (used && !used.isDestroyed?.() ? used : BaseWindow.getFocusedWindow() || win);
+    function consoleOf(used) {
+      const target = menuWindow(used);
+      return target === win ? shownContents() : target?.webContents;
+    }
+    function zoom(used, step) {
+      const contents = consoleOf(used);
+      if (contents) contents.setZoomLevel(step === 0 ? 0 : contents.getZoomLevel() + step);
+    }
     function closeWindow(used) {
       const target = menuWindow(used);
       if (!target || target === win) win?.hide(); else target.close();
@@ -397,29 +644,37 @@ function start() {
       if (params.isEditable) items.push({ role: 'cut', enabled: can.canCut }, { role: 'copy', enabled: can.canCopy }, { role: 'paste', enabled: can.canPaste }, { type: 'separator' }, { role: 'selectAll' });
       else if (params.selectionText) items.push({ role: 'copy' });
       while (items.length && items.at(-1).type === 'separator') items.pop();
-      if (items.length) Menu.buildFromTemplate(items).popup({ window: BrowserWindow.fromWebContents(contents) || undefined });
+      if (items.length) Menu.buildFromTemplate(items).popup({ window: windowOf(contents) || undefined });
     }
 
     Menu.setApplicationMenu(appMenu());
     tray = new Tray(trayImage(false));
     tray.setToolTip('tavya');
-    relay.resume();
+    // A slot being added when the app last quit is dropped, unless it is the only one.
+    if (accounts.state.adding && Object.keys(accounts.state.accounts).length) {
+      const adding = accounts.cancelAdd();
+      void dropSlot(adding).catch((error) => log('dropping a slot', error.message));
+    }
+    for (const account of accounts.signedIn()) relayOf(accounts.slotOf(account)).resume();
     if (!MAC) tray.on('click', () => showWindow());
-    refreshMenus();
     // The Store's copy learns its startup task's state from Windows (the menu shows it once known).
     void launchAtLogin.refresh().then(refreshMenus, () => {});
     // Started by a link (or a Mac open-url before ready): open that page; Ask waits for the console to listen.
     const initial = startTarget || pendingOpen?.target;
     pendingOpen = initial?.ask ? { target: { ...initial, path: null }, at: Date.now() } : null;
     createWindow(initial?.path);
+    refreshMenus();
     // What the tray and menus show, for diagnostics and tests (main process only; pages can't reach it).
     globalThis.tavyaDesktop = {
       tray: () => ({ tooltip: tooltip(), forMe, items: trayMenu().items.map((item) => item.label || item.type) }),
-      relay: () => relay.view(),
+      relay: () => relays.get(shownSlot)?.view() ?? { enabled: false, status: 'stopped' },
+      relays: () => Object.fromEntries(relays.entries().map(([id, relay]) => [accounts.accountOf(id) ?? id, relay.view()])),
       hotkey: () => hotkey.status(),
-      deviceToken: () => ({ secure: deviceToken.secure(), saved: deviceToken.has() }),
+      deviceToken: () => ({ secure: slot(shownSlot).deviceToken.secure(), saved: slot(shownSlot).deviceToken.has() }),
       updates: () => updates.status(),
       window: () => win,
+      accounts: () => ({ ...accounts.state, shown: shownSlot, views: [...views.keys()] }),
+      view: (id = shownSlot) => views.get(id)?.webContents ?? null,
     };
   });
 
@@ -431,15 +686,15 @@ function start() {
     if (MAC) app.focus({ steal: true });
   }
 
-  /** Open a console page or Ask: in place through the console's listener, else once it listens. */
+  /** Open a console page or Ask: in the account shown (its console asks which account can see a page), else once it listens. */
   function openTarget(target) {
     if (!win) { pendingOpen = { target, at: Date.now() }; return; }
     showWindow();
-    const contents = win?.webContents;
+    const contents = views.get(shownSlot)?.webContents;
     if (!contents) return;
     if (!fromConsole(contents.getURL())) {
       // The offline page, or still loading: load the page asked for; Ask waits for the listener.
-      if (target.path) win.loadURL(`${ORIGIN}${target.path}`);
+      if (target.path) contents.loadURL(`${ORIGIN}${target.path}`);
       if (target.ask) pendingOpen = { target: { ...target, path: null }, at: Date.now() };
       return;
     }

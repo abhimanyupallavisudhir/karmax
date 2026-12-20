@@ -6968,7 +6968,14 @@ async function boot() {
     // The phone app signs in through the system browser (wiki features/phone-apps).
     // Signed out (or its app revoked): nothing of the last person stays on the device.
     // With several accounts, only this account's own storage is this page's (wiki planned/apps-multi-account).
-    if (nativeApp()) { offlineFiles()?.wipe().catch(() => {}); await wireAppAccounts(); await loadAppAccounts(); return renderAppSignIn(); }
+    if (nativeApp()) {
+      offlineFiles()?.wipe().catch(() => {});
+      await wireAppAccounts();
+      // Tell the shell this account's sign-in ended here (revoked, expired): its page then says so (`here({})`).
+      await appAccounts()?.here({}).catch(() => {});
+      await loadAppAccounts();
+      return renderAppSignIn();
+    }
     // A page of a public organization or project opens read-only, without an
     // account (wiki features/public-projects); one that is not public asks to
     // sign in at its own address, so signing in opens it there.
@@ -40618,7 +40625,8 @@ function wireOtherAccountView() {
 // reads with each account's own sign-in: read first, never a write), and says
 // so when none of them can see it.
 //   list() → {here, active, adding, accounts: [{id, name, email, image?, forMe?, signedOut?}], canAdd, addHint?}
-//   use({id, path?}) · add() · cancelAdd() · remove({id}) · here({id, name, email, image?}) → {use?}
+//   use({id, path?}) · add() · cancelAdd() · remove({id}) · here({id, name, email, image?}) → {use?} (signed in here)
+//   · here({}) (this page is signed out: the account it held, if any, is marked signed out)
 //   route({path, as?}) → {id} | {choose: [ids]} | {none: true}   · event 'accounts'
 function appAccounts() { return nativePlugin('TavyaAccounts'); }
 function appAccountList() { return S.appAccounts?.accounts || []; }

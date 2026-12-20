@@ -9,6 +9,9 @@
 // download, no VPN or system driver, nothing that needs admin rights.
 //   get() → {enabled, status, detail, active, tasks, recent, caps, lan}
 //   set({enabled?, lan?, caps?}) → the same · event 'relayStatus'
+// Several accounts (wiki planned/apps-multi-account § Relay): one connection per account signed in, each with
+// its own sign-in and its own switch; the exceptions and limits are this computer's, shared by every account
+// (one createBudget: they share the uplink and the address's reputation), as the CLI's relay does.
 'use strict';
 const os = require('node:os');
 const path = require('node:path');
@@ -22,12 +25,17 @@ const TUNNEL = pathToFileURL(path.join(__dirname, '..', 'relay', 'tunnel.mjs')).
  *   load?: () => Promise<typeof import('../relay/tunnel.mjs')> }} options
  */
 function createRelay({ origin, settings, deviceToken, session, version, onChange, label = os.hostname(), log = () => {},
-  load = () => import(TUNNEL) }) {
+  load = () => import(TUNNEL), account = 'default', budget, onShared }) {
   let handle = null;
   let last = { status: 'stopped', detail: '', active: 0, tasks: [], recent: [] };
   let timer = null;
 
-  const config = () => ({ enabled: false, lan: [], caps: {}, ...settings.get('relay', {}) });
+  // The default account's switch stays where the one-account app kept it (`relay.enabled`); others' are beside it.
+  const shared = () => ({ lan: [], caps: {}, ...settings.get('relay', {}) });
+  const config = () => {
+    const { enabled, accounts, ...rest } = shared();
+    return { lan: [], caps: {}, ...rest, enabled: account === 'default' ? !!enabled : !!accounts?.[account]?.enabled };
+  };
 
   /** How the relay signs in as this person: the app's device token, else the window's own session. */
   async function headers() {
@@ -61,7 +69,9 @@ function createRelay({ origin, settings, deviceToken, session, version, onChange
     const url = new URL('/ws/relay', origin);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const { lan, caps } = config();
-    handle = startRelay({ url: url.href, headers, label, version: `desktop ${version}`, lan, caps,
+    const together = budget ? await budget() : undefined;
+    if (handle || !config().enabled) return;
+    handle = startRelay({ url: url.href, headers, label, version: `desktop ${version}`, lan, caps, ...(together ? { budget: together } : {}),
       onEvent: (event) => {
         if (event.type === 'status') { log('relay', event.status, event.detail || ''); changed(true); }
         else changed(false);
@@ -81,20 +91,65 @@ function createRelay({ origin, settings, deviceToken, session, version, onChange
     resume() { if (config().enabled) void start().catch((error) => log('relay', error.message)); },
     async get() { return view(); },
     async set({ enabled, lan, caps } = {}) {
-      const next = { ...config() };
+      const next = shared();
       if (Array.isArray(lan)) next.lan = lan.map(String).map((entry) => entry.trim()).filter(Boolean).slice(0, 50);
       if (caps && typeof caps === 'object') next.caps = caps;
-      if (typeof enabled === 'boolean') next.enabled = enabled;
+      if (typeof enabled === 'boolean') {
+        if (account === 'default') next.enabled = enabled;
+        else next.accounts = { ...next.accounts, [account]: { enabled } };
+      }
       settings.set('relay', next);
-      // New exceptions or limits take effect on a fresh connection.
-      if (handle && (lan !== undefined || caps !== undefined)) stop();
-      if (next.enabled) await start(); else stop();
+      // New exceptions or limits take effect on a fresh connection: every account's, since they are this computer's.
+      if (lan !== undefined || caps !== undefined) {
+        if (onShared) onShared(); else if (handle) stop();
+      }
+      if (config().enabled) await start(); else stop();
       return view();
     },
     /** Signed in again (a new device token): reconnect with it now. */
     reconnect() { handle?.reconnect(); },
+    /** A fresh connection with what is set now (the computer's limits changed). */
+    restart() {
+      if (!handle) return;
+      stop();
+      void start().catch((error) => log('relay', error.message));
+    },
+    /** Signed out of this account here: off, and its switch forgotten. */
+    forget() {
+      stop();
+      const next = shared();
+      if (account === 'default') next.enabled = false;
+      else if (next.accounts) { const { [account]: _gone, ...rest } = next.accounts; next.accounts = rest; }
+      settings.set('relay', next);
+    },
     stop,
     view,
+  };
+}
+
+/**
+ * One relay per account signed in (wiki planned/apps-multi-account § Relay), sharing this computer's limits.
+ * @param {{ origin: string, settings: object, version: string, onChange: (slot: string, state: object) => void,
+ *   label?: string, log?: Function, load?: Function }} options
+ */
+function createRelays({ origin, settings, version, onChange, label = os.hostname(), log = () => {}, load = () => import(TUNNEL) }) {
+  const relays = new Map();
+  let budget = null;
+  const together = () => (budget ??= load().then(({ createBudget }) => createBudget(Object.fromEntries(
+    Object.entries({ ...settings.get('relay', {}).caps }).filter(([, value]) => value !== undefined)))));
+  const restartAll = () => { budget = null; for (const relay of relays.values()) relay.restart(); };
+  return {
+    /** The relay of one account (made the first time it is asked for). */
+    ensure(slot, { deviceToken, session }) {
+      if (!relays.has(slot)) relays.set(slot, createRelay({ origin, settings, deviceToken, session, version, label, log, load,
+        account: slot, budget: together, onShared: restartAll, onChange: (state) => onChange(slot, state) }));
+      return relays.get(slot);
+    },
+    get: (slot) => relays.get(slot) ?? null,
+    /** Signed out of an account here: its connection closes and its switch is forgotten. */
+    drop(slot) { relays.get(slot)?.forget(); relays.delete(slot); },
+    stopAll() { for (const relay of relays.values()) relay.stop(); },
+    entries: () => [...relays.entries()],
   };
 }
 
@@ -123,4 +178,4 @@ function relayTooltip(state) {
   return ` · browsing for ${state.tasks.map((task) => (task.num != null ? `#${task.num}` : 'a task')).slice(0, 3).join(', ')}`;
 }
 
-module.exports = { createRelay, relayTrayItems, relayTooltip };
+module.exports = { createRelay, createRelays, relayTrayItems, relayTooltip };
