@@ -1994,6 +1994,11 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
+    // A phone holding several accounts (wiki planned/apps-multi-account): one row per person for its one FCM
+    // token (\`endpoint\` keeps the row's unique address, \`token\` the FCM token), each tied to the sign-in that made it.
+    if (!pushCols.some(column => column.name === 'token')) await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN token TEXT');
+    if (!pushCols.some(column => column.name === 'signIn')) await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN signIn TEXT');
+    await this.db.exec('CREATE INDEX IF NOT EXISTS idx_push_subscriptions_token ON push_subscriptions(token)');
     // Which ask a ring was about (#1494): another ask on the task is not held for the same ask's 5 minutes.
     const ringCols = await this.db.prepare('PRAGMA table_info(alert_rings)').all() as { name: string }[];
     if (!ringCols.some(column => column.name === 'ask')) await this.db.exec('ALTER TABLE alert_rings ADD COLUMN ask TEXT');
@@ -7196,12 +7201,18 @@ export class Store {
     const address = input.kind === 'fcm' ? input.token : input.kind === 'desktop' ? `desktop:${input.key}` : input.endpoint;
     const [p256dh, auth] = input.kind === 'web' || input.kind === undefined ? [input.keys.p256dh, input.keys.auth] : ['', ''];
     const platform = input.kind === 'fcm' ? input.platform : null;
+    if (input.kind === 'fcm' && input.alongside) return this.saveAlongsidePushDevice(userId, input, now);
     return this.db.transaction(async () => {
       (await this.db.lock(`push-subscription:${address}`));
       if (input.kind === 'fcm' && input.replaces) {
         const replaced = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=? AND userId=? AND endpoint<>?')
           .get(input.replaces, userId, address)) as PushSubscriptionRow | undefined;
         if (replaced) (await this.removePushDevice(replaced, 'its token rotated', now));
+      }
+      // An app holding one account claims the phone: its other accounts' rows (an app downgraded from one holding several) go.
+      if (input.kind === 'fcm') {
+        const shared = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE token=?').all(address)) as PushSubscriptionRow[];
+        for (const row of shared) (await this.removePushDevice(row, String(row.userId) === userId ? 'the app now holds one account' : 'another person signed in on it', now));
       }
       const existing = (await this.db.prepare('SELECT id, userId FROM push_subscriptions WHERE endpoint=?').get(address)) as PushSubscriptionRow | undefined;
       const label = input.label?.trim().slice(0, 80) || null;
@@ -7220,6 +7231,46 @@ export class Store {
       (await this.auditPushDevice(userId, `user:${userId}`, 'push-device.added', { device: id, kind, ...(platform ? { platform } : {}), ...(label ? { label } : {}) }, now));
       return (await this.pushSubscription(id))!;
     });
+  }
+
+  /** A phone app holding several accounts (wiki planned/apps-multi-account): the phone's one FCM token gets a row per
+   * person (address `fcm:<person>:<token>`, the token in \`token\`), kept beside the others' and tied to the sign-in
+   * that made it. The same person's single-account row for that token (before the app held several) is replaced. */
+  private async saveAlongsidePushDevice(userId: string, input: Extract<PushSubscriptionInput, { kind: 'fcm' }>, now: number): Promise<PushSubscriptionRecord> {
+    const address = `fcm:${userId}:${input.token}`;
+    const label = input.label?.trim().slice(0, 80) || null;
+    return this.db.transaction(async () => {
+      (await this.db.lock(`push-subscription:${input.token}`));
+      // This person's row for the token from before, and the row of their rotated token.
+      const replaced = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE userId=? AND endpoint<>? AND (endpoint=? OR id=?)')
+        .all(userId, address, input.token, input.replaces ?? '')) as PushSubscriptionRow[];
+      for (const row of replaced)
+        (await this.removePushDevice(row, String(row.id) === input.replaces ? 'its token rotated' : 'the app now holds several accounts', now));
+      const existing = (await this.db.prepare('SELECT id FROM push_subscriptions WHERE endpoint=?').get(address)) as PushSubscriptionRow | undefined;
+      if (existing) {
+        (await this.db.prepare('UPDATE push_subscriptions SET label=?, platform=?, token=?, signIn=? WHERE id=?')
+          .run(label, input.platform, input.token, input.signIn ?? null, existing.id));
+        return (await this.pushSubscription(String(existing.id)))!;
+      }
+      const id = newId('push');
+      (await this.kvDeletePrefix(missedAlertPrefix(userId)));
+      (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform, token, signIn)
+        VALUES (?, ?, ?, '', '', ?, ?, 'fcm', ?, ?, ?)`).run(id, userId, address, label, now, input.platform, input.token, input.signIn ?? null));
+      (await this.auditPushDevice(userId, `user:${userId}`, 'push-device.added', { device: id, kind: 'fcm', platform: input.platform, alongside: true, ...(label ? { label } : {}) }, now));
+      return (await this.pushSubscription(id))!;
+    });
+  }
+
+  /** How many people's rows share a phone's FCM token (a phone app holding several accounts). */
+  async pushTokenPeople(token: string): Promise<number> {
+    const row = (await this.db.prepare('SELECT COUNT(DISTINCT userId) AS n FROM push_subscriptions WHERE token=? OR endpoint=?').get(token, token)) as { n: number } | undefined;
+    return Number(row?.n ?? 0);
+  }
+
+  /** A phone device whose sign-in ended (signed out, revoked, expired) goes: the app no longer holds that account. */
+  async dropEndedPushDevice(id: string, now = Date.now()): Promise<void> {
+    const row = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=?').get(id)) as PushSubscriptionRow | undefined;
+    if (row) (await this.removePushDevice(row, 'its sign-in ended', now));
   }
 
   /** Every device added or removed leaves an audit row, scoped to its person
@@ -15583,7 +15634,8 @@ type PushSubscriptionRow = Record<string, unknown>;
 function rowToPushSubscription(r: PushSubscriptionRow): PushSubscriptionRecord {
   const base = { id: String(r.id), userId: String(r.userId), ...(r.label ? { label: String(r.label) } : {}),
     createdAt: Number(r.createdAt), ...(r.lastPushedAt == null ? {} : { lastPushedAt: Number(r.lastPushedAt) }) };
-  if (r.kind === 'fcm') return { ...base, kind: 'fcm', token: String(r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android' };
+  if (r.kind === 'fcm') return { ...base, kind: 'fcm', token: String(r.token ?? r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android',
+    ...(r.token ? { alongside: true } : {}), ...(r.signIn ? { signIn: String(r.signIn) } : {}) };
   if (r.kind === 'desktop') return { ...base, kind: 'desktop', key: String(r.endpoint).replace(/^desktop:/, '') };
   return { ...base, kind: 'web', endpoint: String(r.endpoint), keys: { p256dh: String(r.p256dh), auth: String(r.auth) } };
 }

@@ -76,6 +76,20 @@ describe('the FCM message', () => {
     expect(Buffer.byteLength(body.message.apns.headers['apns-collapse-id'])).toBeLessThanOrEqual(64);
   });
 
+  // A phone holding several accounts (wiki planned/apps-multi-account): the app opens it in its account, and names it.
+  it('says whose it is: the app opens it in that account, and a phone holding several shows the account', () => {
+    const now = Date.UTC(2026, 11, 20);
+    const one = fcmRequestBody('device-token', message, 3600, now, { user: 'user_ada' }) as any;
+    expect(one.message.data).toEqual({ url: '/acme/web/tasks/42', tag: 'inbox_1', urgency: 'critical', user: 'user_ada' });
+    expect(one.message.android.notification.body).toBeUndefined();
+    expect(one.message.apns.payload.aps).toEqual({ sound: 'default' });
+    const several = fcmRequestBody('device-token', message, 3600, now, { user: 'user_ada', account: 'Ada Lovelace' }) as any;
+    expect(several.message.notification).toEqual({ title: 'Ship the login page', body: '#42 · approval requested' });
+    expect(several.message.android.notification).toMatchObject({ tag: 'inbox_1', body: 'Ada Lovelace · #42 · approval requested' });
+    expect(several.message.apns.payload.aps).toEqual({ sound: 'default',
+      alert: { title: 'Ship the login page', subtitle: 'Ada Lovelace', body: '#42 · approval requested' } });
+  });
+
   it('an Android phone\'s refresh is data only, so the app\'s own code runs in the background and updates its widget', () => {
     expect(fcmRefreshBody('device-token')).toEqual({ message: { token: 'device-token', data: { type: 'refresh' },
       android: { priority: 'NORMAL', ttl: '3600s', collapse_key: 'tavya-refresh' } } });
@@ -277,6 +291,69 @@ describe.each(storeBackends)('native push delivery ($name)', ({ open }) => {
       const theirs = (await f.store.listPushSubscriptions('other'))[0]!;
       await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'mine', platform: 'ios', replaces: theirs.id });
       expect(await f.store.listPushSubscriptions('other')).toHaveLength(1);
+    } finally { await f.store.close(); }
+  });
+
+  it('keeps a phone holding several accounts beside each other, each tied to its sign-in', async () => {
+    const f = await fixture();
+    try {
+      f.store.connectUserNames(() => [{ id: 'owner', name: 'Ada', email: 'owner@example.test' }, { id: 'other', name: 'Ada', email: 'other@example.test' }]);
+      // Before: the app held one account (the owner's row has the token as its address).
+      const legacy = await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'shared-phone', platform: 'ios', label: 'iPhone' });
+      // The app now holds two: each registers the same token alongside; the owner's old row is replaced, not doubled.
+      const mine = await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'shared-phone', platform: 'ios', label: 'iPhone',
+        alongside: true, signIn: 'grant_owner' });
+      const theirs = await f.store.savePushSubscription('other', { kind: 'fcm', token: 'shared-phone', platform: 'ios', label: 'iPhone',
+        alongside: true, signIn: 'grant_other' });
+      expect(mine).toMatchObject({ kind: 'fcm', token: 'shared-phone', alongside: true, signIn: 'grant_owner' });
+      expect((await f.store.listPushSubscriptions('owner')).map((device) => device.id)).toEqual([mine.id]);
+      expect(mine.id).not.toBe(legacy.id);
+      expect((await f.store.listPushSubscriptions('other')).map((device) => device.id)).toEqual([theirs.id]);
+      // Registering again is idempotent.
+      expect((await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'shared-phone', platform: 'ios', alongside: true, signIn: 'grant_owner' })).id).toBe(mine.id);
+      expect(await f.store.pushTokenPeople('shared-phone')).toBe(2);
+
+      await f.ask('critical', 'For the owner');
+      await f.dispatcher.drain();
+      const alerts = f.g.sends.filter((send) => send.body.message.notification);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]!.body.message.data.user).toBe('owner');
+      // Two people on the phone: it says whose.
+      expect(alerts[0]!.body.message.apns.payload.aps.alert.subtitle).toBe('owner@example.test');
+
+      // A rotated token replaces only this person's row.
+      const rotated = await f.store.savePushSubscription('other', { kind: 'fcm', token: 'shared-phone-2', platform: 'ios', alongside: true,
+        signIn: 'grant_other', replaces: theirs.id });
+      expect((await f.store.listPushSubscriptions('other')).map((device) => device.id)).toEqual([rotated.id]);
+      expect((await f.store.listPushSubscriptions('owner')).map((device) => device.id)).toEqual([mine.id]);
+
+      // Downgraded to an app holding one account: it claims the phone, and the alongside rows for that token go.
+      await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'shared-phone-2', platform: 'ios' });
+      expect(await f.store.listPushSubscriptions('other')).toEqual([]);
+      expect((await f.store.listPushSubscriptions('owner')).map((device) => device.kind === 'fcm' && device.token).sort())
+        .toEqual(['shared-phone', 'shared-phone-2']);
+    } finally { await f.store.close(); }
+  });
+
+  it('stops pushes to an account whose sign-in on the phone ended, and only to it', async () => {
+    const f = await fixture();
+    try {
+      const ended = new Set(['grant_gone']);
+      const push = new PushDeliveryAdapter({ store: f.store, keys: async () => generateVapidKeys(), native: f.native, publicUrl: 'https://tavya.example',
+        siteName: async () => 'tavya', signInLive: async (signIn) => !ended.has(signIn), log: (line) => f.logs.push(line) });
+      const dispatcher = new DeliveryDispatcher(f.store, { browser: new BrowserDeliveryAdapter(), push });
+      await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'phone-a', platform: 'android', alongside: true, signIn: 'grant_gone' });
+      await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'phone-b', platform: 'android', alongside: true, signIn: 'grant_live' });
+      await f.store.savePushSubscription('other', { kind: 'fcm', token: 'phone-a', platform: 'android', alongside: true, signIn: 'grant_other' });
+      await f.ask('critical');
+      await dispatcher.drain();
+      const alerts = f.g.sends.filter((send) => send.body.message.notification);
+      expect(alerts.map((send) => send.body.message.token)).toEqual(['phone-b']);
+      // One account on phone-b: nothing extra to say whose it is.
+      expect(alerts[0]!.body.message.android.notification.body).toBeUndefined();
+      expect((await f.store.listPushSubscriptions('owner')).map((device) => device.kind === 'fcm' && device.token)).toEqual(['phone-b']);
+      expect(await f.store.listPushSubscriptions('other')).toHaveLength(1);
+      expect(f.logs).toContainEqual(expect.stringMatching(/^removed fcm device push_\S+: its sign-in ended$/));
     } finally { await f.store.close(); }
   });
 });

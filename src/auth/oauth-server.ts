@@ -77,6 +77,8 @@ interface DeviceRecord {
 interface AuthorizationRequest {
   clientId: string; redirectUri: string; state?: string; codeChallenge: string; resource?: string;
   requested?: AppGrantCeiling; expiresAt: number;
+  /** The account the app means to sign in as (`login_hint`, a user id: signing an account in again): allowing as another is refused. */
+  loginHint?: string;
 }
 interface CodeRecord {
   clientId: string; redirectUri: string; codeChallenge: string; resource?: string; approval: Approval;
@@ -284,12 +286,14 @@ export class OAuthServer {
     const resource = params.getAll('resource');
     if (resource.length > 1 || (resource[0] && !resources.includes(resource[0])))
       throw new OAuthError('invalid_target', 'Unknown resource; this server issues tokens only for itself');
+    const loginHint = params.get('login_hint') || undefined;
+    if (loginHint !== undefined && !/^[\w-]{1,128}$/.test(loginHint)) throw new OAuthError('invalid_request', 'login_hint must be a user id');
     await this.maybeSweep();
     const id = crypto.randomBytes(18).toString('base64url');
     const record: AuthorizationRequest = { clientId: client.clientId, redirectUri, codeChallenge: challenge,
       ...(params.get('state') ? { state: params.get('state')! } : {}), ...(resource[0] ? { resource: resource[0] } : {}),
       ...(scopeCeiling(params.get('scope') ?? undefined) ? { requested: scopeCeiling(params.get('scope') ?? undefined) } : {}),
-      expiresAt: Date.now() + AUTHORIZATION_REQUEST_TTL_MS };
+      ...(loginHint ? { loginHint } : {}), expiresAt: Date.now() + AUTHORIZATION_REQUEST_TTL_MS };
     await this.store.kvSet(requestKey(id), JSON.stringify(record));
     return { requestId: id };
   }
@@ -300,7 +304,7 @@ export class OAuthServer {
     const client = await this.client(record.clientId).catch(() => undefined);
     if (!client) return undefined;
     return { id, client: clientView(client), redirectHost: hostOf(record.redirectUri), requested: record.requested,
-      expiresAt: record.expiresAt };
+      expiresAt: record.expiresAt, ...(record.loginHint ? { loginHint: record.loginHint } : {}) };
   }
 
   /** Consume the request: a code for the client, or its denial. Either way the
@@ -313,6 +317,8 @@ export class OAuthServer {
       && (decision.createdBy?.kind === 'agent' || Object.keys(decision.ceiling ?? {}).length))
       throw new OAuthError('invalid_request', record.clientId === BROWSER_CLIENT_ID ? 'Only you can sign your browser in to tavya, and it cannot be limited.'
         : `The ${record.clientId === APP_CLIENT_ID ? 'phone' : 'desktop'} app signs in with your whole access, approved by you; it cannot be limited.`, 400, false);
+    if (record && decision !== 'deny' && record.loginHint && record.loginHint !== decision.userId)
+      throw new OAuthError('access_denied', 'This sign-in was started for another account. Sign in to tavya as that account, then allow it.', 403, false);
     if (!raw || !record || record.expiresAt <= Date.now() || !(await this.store.kvCompareAndSet(requestKey(id), raw, undefined))) return undefined;
     const target = new URL(record.redirectUri);
     if (decision === 'deny') {

@@ -1579,7 +1579,9 @@
     "createdAt": {"notnull":true,"default":false,"type":"INTEGER"},
     "lastPushedAt": {"notnull":false,"default":false,"type":"INTEGER"},
     "kind": {"notnull":true,"default":true,"type":"TEXT"},
-    "platform": {"notnull":false,"default":false,"type":"TEXT"}
+    "platform": {"notnull":false,"default":false,"type":"TEXT"},
+    "token": {"notnull":false,"default":false,"type":"TEXT"},
+    "signIn": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(endpoint)","(id)"],
    "checks": []
@@ -3494,7 +3496,8 @@
     "done": {"notnull":true,"default":false,"type":"BIGINT"},
     "fed": {"notnull":true,"default":false,"type":"BIGINT"},
     "read": {"notnull":true,"default":false,"type":"BIGINT"},
-    "updatedAt": {"notnull":true,"default":false,"type":"BIGINT"}
+    "updatedAt": {"notnull":true,"default":false,"type":"BIGINT"},
+    "cursors": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(\"projectId\")"],
    "checks": [],
@@ -4169,7 +4172,9 @@
     "createdAt": {"notnull":true,"default":false,"type":"BIGINT"},
     "lastPushedAt": {"notnull":false,"default":false,"type":"BIGINT"},
     "kind": {"notnull":true,"default":true,"type":"TEXT"},
-    "platform": {"notnull":false,"default":false,"type":"TEXT"}
+    "platform": {"notnull":false,"default":false,"type":"TEXT"},
+    "token": {"notnull":false,"default":false,"type":"TEXT"},
+    "signIn": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(endpoint)","(id)"],
    "checks": [],
