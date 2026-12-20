@@ -75,9 +75,9 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
     // The organization's cards know nothing of it.
     expect(await f.store.listCards(f.project.id, f.org)).toEqual([]);
     expect(await f.store.listOrganizationCards(f.org)).toEqual([]);
-    // Its sharing is stored with it.
+    // Its sharing is stored with it; the old fields are stored as the table says them (never neutral, so an old reader is no looser).
     const narrowed = await f.personal.update('abhi', card.id, { sharing: { visibility: 'private', people: { jane: 'use' } } });
-    expect((await f.store.getCard(card.id)).sharing).toEqual({ visibility: 'private', ownTasks: 'allow', decides: 'me', people: { jane: 'use' } });
+    expect((await f.store.getCard(card.id)).sharing).toEqual({ visibility: 'private', ownTasks: 'ask', decides: 'me', people: { jane: 'use' } });
     expect(narrowed.sharing?.visibility).toBe('private');
     // A name is unique among the owner's own cards only.
     await expect(f.add('abhi', 'visa')).rejects.toThrow(/unique/);
@@ -234,8 +234,9 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
       return authorize(...args);
     };
     expect(await f.budget.approve(asked.requestId!, 'user:abhi', false, { always: true })).toMatchObject({ status: 'granted' });
-    // Who always may is the card's (Jane added); his own tasks' Ask and his Authorizer for others' tasks are his table's (kept).
-    expect((await f.store.getCard(card.id)).sharing).toEqual({ visibility: 'organization', ownTasks: 'allow', decides: 'me', people: { jane: 'use' } });
+    // Who always may is the card's (Jane added); his own tasks' Ask and his Authorizer for others' tasks are his table's (kept),
+    // and the stored old fields say them too.
+    expect((await f.store.getCard(card.id)).sharing).toEqual({ visibility: 'organization', ownTasks: 'ask', decides: 'avatar', people: { jane: 'use' } });
     expect((await f.personal.get('abhi', card.id))!.sharing).toMatchObject({ ownTasks: 'ask', decides: 'avatar' });
   });
 
