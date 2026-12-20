@@ -1,4 +1,5 @@
 import process from 'node:process';
+import { remember } from './completion-cache.js';
 import { accountName, Credentials, fold, matchAccounts, DEFAULT_SERVER, normalizeServer, type Account, type StoredCredential } from './config.js';
 import { CliError, EXIT } from './util.js';
 import { CLI_USER_AGENT } from '../domain/cli-version.js';
@@ -188,6 +189,8 @@ export class Api {
     let parsed: unknown = undefined;
     try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
     if (!response.ok) throw this.named(errorFrom(response.status, parsed, response.headers));
+    // Lists read anyway are what Tab offers later (src/cli/completion-cache.ts).
+    if (method.toUpperCase() === 'GET' && this.accountId && !this.fromEnvironment) remember(this.server, this.accountId, path, parsed);
     return parsed as T;
   }
 

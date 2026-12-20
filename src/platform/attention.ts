@@ -1,4 +1,5 @@
 import type { Store } from '../store/db.js';
+import { asksAnAuthorizer } from '../domain/authorizer-hold.js';
 import {
   agentReviews, askSignature, CAUSES, conversationalTask, failureCause, judged, JUDGE_HOLD_MS, JUDGE_MAX_TRIES, JUDGE_PROMPT, judgeInput,
   judgeOutage, parseJudgment, sameAsk, saysAgentWasWrong, TOUCH_KINDS, TOUCH_KIND_NAMES, TOUCH_MERGE_MS, touchDetail, UNJUDGED, verdictOf,
@@ -35,6 +36,8 @@ export const ATTENTION_EVENT_TYPES = [
   'mcp.elicitation-requested', 'connection.requested', 'spend.approval-requested', 'environment.approval-requested',
   'permission.approval-resolved', 'authorization.approval-resolved', 'credential.approval-resolved', 'repository-access.approval-resolved',
   'mcp.elicitation-resolved', 'connection.resolved', 'spend.approval-resolved', 'environment.approval-resolved',
+  // An Authorizer that asked people to decide (its defer, Authorizer first): their decision is theirs to make.
+  'avatar.decision-missing',
 ] as const;
 const RAISES = new Set<string>(ATTENTION_EVENT_TYPES.filter((type) => type.endsWith('-requested') || type === 'connection.requested'));
 const RESOLVES = new Set<string>(ATTENTION_EVENT_TYPES.filter((type) => type.endsWith('-resolved') || type === 'connection.resolved'));
@@ -58,7 +61,9 @@ interface Wait {
   /** When a person answered it: a later act is a new touch, and the same ask again is asked again. */
   answeredAt?: number;
 }
-interface OpenRequest { kind: TouchKind; at: number; detail?: string; subject?: string; avatar?: boolean }
+interface OpenRequest { kind: TouchKind; at: number; detail?: string; subject?: string; avatar?: boolean;
+  /** Its Authorizer looked and asked people to decide (`avatar.decision-missing` with `deferred`). */
+  asked?: boolean }
 interface TaskState {
   /** The last event applied: a range applied again (a crash before the cursor moved) changes nothing. */
   seq?: number;
@@ -342,13 +347,19 @@ export class AttentionLedger {
         detail: wait?.kind === 'failed' ? touchDetail(wait.error) ?? wait.detail : wait?.detail });
     }
 
+    if (type === 'avatar.decision-missing') {
+      const subject = payload.subject as { id?: unknown } | undefined;
+      const open = typeof subject?.id === 'string' ? state.requests[subject.id] : undefined;
+      if (open && payload.deferred) open.asked = true;
+      return;
+    }
+
     if (RAISES.has(type)) {
       const requestId = String(payload.requestId ?? payload.id ?? '');
       const family = requestFamily(type);
       const kind = REQUEST_KIND[family] ?? 'approval';
       if (!requestId) return;
-      const avatar = Boolean(payload.avatar) || (Array.isArray(payload.avatarRecipients) && payload.avatarRecipients.length > 0)
-        || (Array.isArray(payload.audience) && payload.audience.some((entry: unknown) => String(entry).startsWith('avatar:')));
+      const avatar = asksAnAuthorizer(payload);
       const detail = touchDetail(payload.ask ?? payload.why ?? payload.reason ?? (payload.toolkit ? `Connect ${payload.toolkit}` : undefined));
       const subject = requestSubject(type, payload);
       state.requests[requestId] ??= { kind, at: ts, ...(detail ? { detail } : {}), ...(subject ? { subject } : {}), ...(avatar ? { avatar } : {}) };
@@ -380,6 +391,7 @@ export class AttentionLedger {
       if (declined) judgment = judged('refused', 0.8);
       else if (kind === 'spend') judgment = judged('money', 0.8);
       else if (kind === 'connect') judgment = /sign in again/i.test(record?.title ?? '') ? judged('sign-in-again', 0.8) : judged('access', 0.6);
+      else if (open?.asked) judgment = judged('authorizer-asked', 0.9);
       else if (open?.avatar) judgment = judged('avatar-could', 0.8);
       else if (record?.kind === 'elicitation') judgment = UNJUDGED;
       else if (subject && (await approvedBefore(this.store.db, task.projectId, subject, ts, touchId)

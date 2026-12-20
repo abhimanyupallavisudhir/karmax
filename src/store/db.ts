@@ -34,6 +34,7 @@ import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
 import { alerts, askFirstLine, askRingKey, missedAlertKey, missedAlertPrefix, readMissedAlert, ringTime, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
 import { accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
+import { activeHold, AUTHORIZER_HOLD_MS, heldForAuthorizer, holdRelease, readRequestHold, requestHoldKey, requestHoldPrefix, type HoldRelease } from '../domain/authorizer-hold.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
 import { credentialIds, taskSelectionTimes, decayVaultUsage, type VaultSelectionUsage, type VaultUsage } from '../util/vault-usage.js';
 import { assertAccountNameAllowed, canonicalAccountName } from '../domain/account-names.js';
@@ -310,6 +311,8 @@ const APPROVAL_ASK_TYPES = ['credential.approval-requested', 'permission.approva
   'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
   'spend.approval-requested', 'relay.approval-requested', 'environment.approval-requested'];
 const APPROVAL_ASKS = sqlList(APPROVAL_ASK_TYPES);
+/** An inbox row not held for an Authorizer deciding (Authorizer first: inbox.heldUntil), with `now` as its parameter. */
+const NOT_HELD = '(heldUntil IS NULL OR heldUntil<=?)';
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
   'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
   'spend.approval-resolved', 'relay.approval-resolved', 'environment.approval-resolved'];
@@ -1408,7 +1411,7 @@ export class Store {
         eventSeq INTEGER NOT NULL, taskId TEXT NOT NULL, kind TEXT NOT NULL,
         urgency INTEGER NOT NULL DEFAULT ${urgencyRank('normal')},
         unread INTEGER NOT NULL, actionable INTEGER NOT NULL, createdAt INTEGER NOT NULL,
-        readAt INTEGER, subject TEXT, UNIQUE (userId, eventSeq, kind)
+        readAt INTEGER, subject TEXT, heldUntil INTEGER, UNIQUE (userId, eventSeq, kind)
       );
       CREATE TABLE IF NOT EXISTS delivery_preferences (
         userId TEXT NOT NULL, organizationId TEXT NOT NULL, json TEXT NOT NULL,
@@ -1704,7 +1707,8 @@ export class Store {
       -- Every list row and the task header read it, so they say the same thing.
       CREATE TABLE IF NOT EXISTS task_needs (
         taskId TEXT PRIMARY KEY, projectId TEXT NOT NULL, organizationId TEXT NOT NULL,
-        kinds TEXT NOT NULL, open INTEGER NOT NULL, urgency INTEGER NOT NULL, updatedAt INTEGER NOT NULL
+        kinds TEXT NOT NULL, open INTEGER NOT NULL, urgency INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
+        held INTEGER, heldUntil INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_task_needs_org ON task_needs(organizationId);
       CREATE INDEX IF NOT EXISTS idx_task_needs_project ON task_needs(projectId);
@@ -2017,6 +2021,11 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
+    // A phone holding several accounts (wiki features/apps-multi-account): one row per person for its one FCM
+    // token (\`endpoint\` keeps the row's unique address, \`token\` the FCM token), each tied to the sign-in that made it.
+    if (!pushCols.some(column => column.name === 'token')) await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN token TEXT');
+    if (!pushCols.some(column => column.name === 'signIn')) await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN signIn TEXT');
+    await this.db.exec('CREATE INDEX IF NOT EXISTS idx_push_subscriptions_token ON push_subscriptions(token)');
     // Which ask a ring was about (#1494): another ask on the task is not held for the same ask's 5 minutes.
     const ringCols = await this.db.prepare('PRAGMA table_info(alert_rings)').all() as { name: string }[];
     if (!ringCols.some(column => column.name === 'ask')) await this.db.exec('ALTER TABLE alert_rings ADD COLUMN ask TEXT');
@@ -2178,6 +2187,12 @@ export class Store {
     if (!inboxCols.some((c) => c.name === 'urgency'))
       (await this.db.exec(`ALTER TABLE inbox ADD COLUMN urgency INTEGER NOT NULL DEFAULT ${urgencyRank('normal')}`));
     if (!inboxCols.some((c) => c.name === 'subject')) (await this.db.exec('ALTER TABLE inbox ADD COLUMN subject TEXT'));
+    // Authorizer first: a request an Authorizer is deciding asks people only from heldUntil (wiki features/task-authorizer).
+    if (!inboxCols.some((c) => c.name === 'heldUntil')) (await this.db.exec('ALTER TABLE inbox ADD COLUMN heldUntil INTEGER'));
+    // …and how many of a task's open requests are held so, until when (TaskNeeds.held).
+    const needsCols = (await this.db.prepare('PRAGMA table_info(task_needs)').all()) as { name: string }[];
+    if (!needsCols.some((c) => c.name === 'held')) (await this.db.exec('ALTER TABLE task_needs ADD COLUMN held INTEGER'));
+    if (!needsCols.some((c) => c.name === 'heldUntil')) (await this.db.exec('ALTER TABLE task_needs ADD COLUMN heldUntil INTEGER'));
     const invitationCols = (await this.db.prepare('PRAGMA table_info(organization_invitations)').all()) as any[];
     if (!invitationCols.some((c) => c.name === 'profileId')) (await this.db.exec('ALTER TABLE organization_invitations ADD COLUMN profileId TEXT'));
     if (!invitationCols.some((c) => c.name === 'authorizationJson')) (await this.db.exec('ALTER TABLE organization_invitations ADD COLUMN authorizationJson TEXT'));
@@ -6754,8 +6769,9 @@ export class Store {
    * and the limit therefore truncates the least urgent tail rather than a
    * high-urgency ask that happens to be older. */
   async listInbox(userId: string, organizationId: string, opts: { unreadOnly?: boolean; limit?: number } = {}): Promise<InboxItem[]> {
-    const sql = `SELECT * FROM inbox WHERE userId=? AND organizationId=?${opts.unreadOnly ? ' AND unread=1' : ''} ORDER BY urgency DESC, createdAt DESC LIMIT ?`;
-    return ((await this.db.prepare(sql).all(userId, organizationId, Math.max(1, Math.min(opts.limit ?? 200, 1000)))) as any[]).map(rowToInbox);
+    // A row held for an Authorizer deciding is nobody's yet (NOT_HELD).
+    const sql = `SELECT * FROM inbox WHERE userId=? AND organizationId=?${opts.unreadOnly ? ' AND unread=1' : ''} AND ${NOT_HELD} ORDER BY urgency DESC, createdAt DESC LIMIT ?`;
+    return ((await this.db.prepare(sql).all(userId, organizationId, Date.now(), Math.max(1, Math.min(opts.limit ?? 200, 1000)))) as any[]).map(rowToInbox);
   }
 
   /** What each approval row asks, in words, where its event says
@@ -6815,8 +6831,8 @@ export class Store {
    */
   async attentionAsks(userId: string, organizationId: string): Promise<Map<string, AttentionAsk>> {
     const rows = (await this.db.prepare(`SELECT taskId, kind, createdAt, urgency FROM inbox WHERE userId=? AND organizationId=?
-      AND kind<>'update' AND (unread=1 OR (actionable=1 AND kind<>'mentioned')) AND subject IS NULL ORDER BY urgency DESC, createdAt DESC`)
-      .all(userId, organizationId)) as Array<{ taskId: string; kind: string; createdAt: number; urgency: number | string }>;
+      AND kind<>'update' AND (unread=1 OR (actionable=1 AND kind<>'mentioned')) AND subject IS NULL AND ${NOT_HELD} ORDER BY urgency DESC, createdAt DESC`)
+      .all(userId, organizationId, Date.now())) as Array<{ taskId: string; kind: string; createdAt: number; urgency: number | string }>;
     // A pull request's ask is its task's (SPEC §11.1): it is the task that waits on them.
     const headers = await this.taskHeaders(rows.map((row) => String(row.taskId)));
     const out = new Map<string, AttentionAsk>();
@@ -7174,7 +7190,7 @@ export class Store {
    * and push when they have a device subscribed.
    */
   private async queueDeliveries(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency,
-    at: number, options: { email?: boolean; delayMs?: number; ask?: string; test?: boolean } = {}): Promise<void> {
+    at: number, options: { email?: boolean; delayMs?: number; ask?: string; test?: boolean; heldUntil?: number } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
     // Only what this installation delivers: an email channel it lacks would only fail, retried for ever.
@@ -7186,7 +7202,8 @@ export class Store {
     if ((preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency])
       && (await this.db.prepare(`SELECT 1 FROM push_subscriptions WHERE userId IN (${marks}) LIMIT 1`).get(userId, ...linked))) channels.push('push');
     const taskId = String(((await this.db.prepare('SELECT taskId FROM inbox WHERE id=?').get(inboxId)) as { taskId?: string } | undefined)?.taskId ?? '');
-    if (!options.test) (await this.recordAsked(inboxId, userId, preferences.organizationId, urgency, at));
+    // Held for an Authorizer (Authorizer first), the person is asked when the hold ends: dropped with its row if it never does.
+    if (!options.test) (await this.recordAsked(inboxId, userId, preferences.organizationId, urgency, options.heldUntil ?? at));
     // Their other accounts' open pages hear of it at once (GET /api/inbox/linked).
     if (linked.length) this.linkedAsksChanged?.(linked);
     // Whether anything could have interrupted them, before a repeat is held back.
@@ -7306,12 +7323,18 @@ export class Store {
     const address = input.kind === 'fcm' ? input.token : input.kind === 'desktop' ? `desktop:${input.key}` : input.endpoint;
     const [p256dh, auth] = input.kind === 'web' || input.kind === undefined ? [input.keys.p256dh, input.keys.auth] : ['', ''];
     const platform = input.kind === 'fcm' ? input.platform : null;
+    if (input.kind === 'fcm' && input.alongside) return (await this.saveAlongsidePushDevice(userId, input, now))!;
     return this.db.transaction(async () => {
       (await this.db.lock(`push-subscription:${address}`));
       if (input.kind === 'fcm' && input.replaces) {
         const replaced = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=? AND userId=? AND endpoint<>?')
           .get(input.replaces, userId, address)) as PushSubscriptionRow | undefined;
         if (replaced) (await this.removePushDevice(replaced, 'its token rotated', now));
+      }
+      // An app holding one account claims the phone: its other accounts' rows (an app downgraded from one holding several) go.
+      if (input.kind === 'fcm') {
+        const shared = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE token=?').all(address)) as PushSubscriptionRow[];
+        for (const row of shared) (await this.removePushDevice(row, String(row.userId) === userId ? 'the app now holds one account' : 'another person signed in on it', now));
       }
       const existing = (await this.db.prepare('SELECT id, userId FROM push_subscriptions WHERE endpoint=?').get(address)) as PushSubscriptionRow | undefined;
       const label = input.label?.trim().slice(0, 80) || null;
@@ -7330,6 +7353,60 @@ export class Store {
       (await this.auditPushDevice(userId, `user:${userId}`, 'push-device.added', { device: id, kind, ...(platform ? { platform } : {}), ...(label ? { label } : {}) }, now));
       return (await this.pushSubscription(id))!;
     });
+  }
+
+  /** A phone app holding several accounts (wiki features/apps-multi-account): the phone's one FCM token gets a row per
+   * person (address `fcm:<person>:<token>`, the token in \`token\`), kept beside the others' and tied to the sign-in
+   * that made it. The same person's single-account row for that token (before the app held several) is replaced.
+   * One sign-in is one app on one phone, so it has one row: a new token for it (FCM rotated it) moves that row, its
+   * id kept, whoever sends it (the account's page, or the app for an account not on screen). `rotated` only moves
+   * one (rotatePushDevice): a sign-in without a row is left without (push was never turned on for it). */
+  private async saveAlongsidePushDevice(userId: string, input: Extract<PushSubscriptionInput, { kind: 'fcm' }>, now: number, rotated = false): Promise<PushSubscriptionRecord | undefined> {
+    const address = `fcm:${userId}:${input.token}`;
+    const label = input.label?.trim().slice(0, 80) || null;
+    return this.db.transaction(async () => {
+      (await this.db.lock(`push-subscription:${input.token}`));
+      if (input.signIn) (await this.db.lock(`push-sign-in:${input.signIn}`));
+      const existing = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE endpoint=?').get(address)) as PushSubscriptionRow | undefined;
+      const sameSignIn = input.signIn ? (await this.db.prepare("SELECT * FROM push_subscriptions WHERE userId=? AND kind='fcm' AND signIn=? AND endpoint<>? ORDER BY createdAt")
+        .all(userId, input.signIn, address)) as PushSubscriptionRow[] : [];
+      const kept = existing ?? sameSignIn[0];
+      if (!kept && rotated) return undefined;
+      // This person's row for the token from before, the row of their rotated token, and any other row of this sign-in.
+      const replaced = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE userId=? AND endpoint<>? AND (endpoint=? OR id=?)')
+        .all(userId, address, input.token, input.replaces ?? '')) as PushSubscriptionRow[];
+      const gone = new Map([...replaced, ...sameSignIn].filter((row) => String(row.id) !== String(kept?.id)).map((row) => [String(row.id), row]));
+      for (const row of gone.values())
+        (await this.removePushDevice(row, String(row.id) === input.replaces || String(row.signIn ?? '') === input.signIn ? 'its token rotated' : 'the app now holds several accounts', now));
+      if (kept) {
+        (await this.db.prepare('UPDATE push_subscriptions SET endpoint=?, label=?, platform=?, token=?, signIn=? WHERE id=?')
+          .run(address, label ?? kept.label ?? null, input.platform, input.token, input.signIn ?? kept.signIn ?? null, kept.id));
+        return (await this.pushSubscription(String(kept.id)))!;
+      }
+      const id = newId('push');
+      (await this.kvDeletePrefix(missedAlertPrefix(userId)));
+      (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform, token, signIn)
+        VALUES (?, ?, ?, '', '', ?, ?, 'fcm', ?, ?, ?)`).run(id, userId, address, label, now, input.platform, input.token, input.signIn ?? null));
+      (await this.auditPushDevice(userId, `user:${userId}`, 'push-device.added', { device: id, kind: 'fcm', platform: input.platform, alongside: true, ...(label ? { label } : {}) }, now));
+      return (await this.pushSubscription(id))!;
+    });
+  }
+
+  /** The phone's FCM token rotated: this sign-in's row (if push is on for it) takes the new one. Undefined when it has none. */
+  async rotatePushDevice(userId: string, input: { token: string; platform: 'android' | 'ios'; signIn: string; label?: string }, now = Date.now()): Promise<PushSubscriptionRecord | undefined> {
+    return this.saveAlongsidePushDevice(userId, { kind: 'fcm', ...input, alongside: true }, now, true);
+  }
+
+  /** How many people's rows share a phone's FCM token (a phone app holding several accounts). */
+  async pushTokenPeople(token: string): Promise<number> {
+    const row = (await this.db.prepare('SELECT COUNT(DISTINCT userId) AS n FROM push_subscriptions WHERE token=? OR endpoint=?').get(token, token)) as { n: number } | undefined;
+    return Number(row?.n ?? 0);
+  }
+
+  /** A phone device whose sign-in ended (signed out, revoked, expired) goes: the app no longer holds that account. */
+  async dropEndedPushDevice(id: string, now = Date.now()): Promise<void> {
+    const row = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=?').get(id)) as PushSubscriptionRow | undefined;
+    if (row) (await this.removePushDevice(row, 'its sign-in ended', now));
   }
 
   /** Every device added or removed leaves an audit row, scoped to its person
@@ -7513,7 +7590,7 @@ export class Store {
     const linked = await this.linkedAccounts(userId);
     if (!linked.length) return [];
     const rows = ((await this.db.prepare(`SELECT * FROM inbox WHERE userId IN (${linked.map(() => '?').join(',')}) AND unread=1 AND urgency>=?
-      AND kind<>'test' ORDER BY urgency DESC, createdAt DESC LIMIT 50`).all(...linked, urgencyRank('high'))) as Array<Record<string, unknown>>).map(rowToInbox);
+      AND kind<>'test' AND ${NOT_HELD} ORDER BY urgency DESC, createdAt DESC LIMIT 50`).all(...linked, urgencyRank('high'), Date.now())) as Array<Record<string, unknown>>).map(rowToInbox);
     const own = new Set(((await this.db.prepare('SELECT DISTINCT taskId FROM inbox WHERE userId=? AND unread=1').all(userId)) as Array<{ taskId: string }>).map((row) => String(row.taskId)));
     const seen = new Set<string>();
     return rows.filter((row) => !own.has(row.taskId) && !seen.has(row.taskId) && seen.add(row.taskId));
@@ -7789,6 +7866,12 @@ export class Store {
       .map((row) => String(row.id));
     if (!ids.length) return 0;
     (await deleteRows(this.db, 'delivery_outbox', 'inboxId', ids));
+    // An ask held for an Authorizer that decided was never asked of anyone (queueDeliveries' heldUntil).
+    const now = Date.now();
+    for (let i = 0; i < ids.length; i += 500) {
+      const chunk = ids.slice(i, i + 500);
+      (await this.db.prepare(`DELETE FROM alert_receipts WHERE at>? AND inboxId IN (${chunk.map(() => '?').join(',')})`).run(now, ...chunk));
+    }
     (await deleteRows(this.db, 'inbox', 'id', ids));
     return ids.length;
   }
@@ -7867,6 +7950,53 @@ export class Store {
     if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested')
       return Array.isArray(ev.payload.audience) ? this.humanAudience(task.id, ev.payload.audience.map(String)) : [];
     return Array.isArray(ev.payload.recipients) ? ev.payload.recipients.map(String) : [];
+  }
+
+  /**
+   * Authorizer first (wiki features/authorizer-first): a request
+   * raised for an Authorizer to decide is held, from its raise, for
+   * AUTHORIZER_HOLD_MS. Raised again while held (restated, or for another of its
+   * Authorizers), its hold runs on; once ended, it is not held again. Returns
+   * when the hold ends, or undefined when it is not held.
+   */
+  private async holdRequest(taskId: string, requestId: string, at: number): Promise<number | undefined> {
+    const key = requestHoldKey(taskId, requestId);
+    const current = readRequestHold((await this.kvGet(key)));
+    if (current) return activeHold(current, at)?.until;
+    const until = at + AUTHORIZER_HOLD_MS;
+    (await this.kvSet(key, JSON.stringify({ at, until })));
+    return until;
+  }
+
+  /** When the first of a task's holds ends, while one runs. */
+  private async taskHoldUntil(taskId: string, now: number): Promise<number | undefined> {
+    let until: number | undefined;
+    for (const entry of (await this.kvEntries(requestHoldPrefix(taskId)))) {
+      const hold = activeHold(readRequestHold(entry.value), now);
+      if (hold) until = Math.min(until ?? hold.until, hold.until);
+    }
+    return until;
+  }
+
+  /**
+   * End a request's hold now: its task's held rows are listed, unread and
+   * notified at once (their deliveries and receipts brought forward). A row
+   * holds while every request it stands for is held, so one released is
+   * enough. Returns whether it was held.
+   */
+  private async releaseHold(taskId: string, requestId: string, reason: HoldRelease, at: number): Promise<boolean> {
+    const key = requestHoldKey(taskId, requestId);
+    const hold = activeHold(readRequestHold((await this.kvGet(key))), at);
+    if (!hold) return false;
+    (await this.kvSet(key, JSON.stringify({ ...hold, released: { at, reason } })));
+    const ids = ((await this.db.prepare('SELECT id FROM inbox WHERE taskId=? AND heldUntil>?').all(taskId, at)) as Array<{ id: string }>).map((row) => String(row.id));
+    for (const id of ids) {
+      (await this.db.prepare('UPDATE inbox SET heldUntil=NULL, createdAt=?, unread=1, readAt=NULL WHERE id=?').run(at, id));
+      (await this.db.prepare("UPDATE delivery_outbox SET nextAt=? WHERE inboxId=? AND state='pending' AND nextAt>?").run(at, id, at));
+      (await this.db.prepare('UPDATE alert_receipts SET at=? WHERE inboxId=? AND at>?').run(at, id, at));
+    }
+    if (ids.length) (await this.db.prepare('UPDATE alert_rings SET at=? WHERE taskId=? AND at>?').run(at, taskId, at));
+    return true;
   }
 
   /**
@@ -8006,6 +8136,8 @@ export class Store {
 
     // ── Discharge: drop what the task no longer needs from anybody ───────────
     if (APPROVAL_DECISION_TYPES.includes(ev.type) || APPROVAL_DISMISSAL_TYPES.includes(ev.type)) {
+      // Decided or put aside: its hold has nothing left to hold.
+      if (typeof ev.payload.requestId === 'string' && ev.payload.requestId) (await this.kvDelete(requestHoldKey(task.id, ev.payload.requestId)));
       if (ev.type.startsWith('relay.')) (await this.dischargeTurnOnSteps(task.id));
       if (!(await this.hasPendingApprovals(task.id))) {
         (await this.deleteInbox("taskId=? AND kind='approval-requested'", [task.id]));
@@ -8016,6 +8148,9 @@ export class Store {
       }
       return;
     }
+    // The Authorizer deferred, left it undecided or could not be called in: people are told now.
+    const release = holdRelease(ev.type, ev.payload);
+    if (release) { (await this.releaseHold(task.id, release.requestId, release.reason, ev.ts)); return; }
     // A failed task keeps its approval asks: its requests stay pending, since
     // recovery resumes it still waiting on them (SETTLES_REQUESTS).
     if (finished) (await this.deleteInbox(status === 'failed'
@@ -8062,6 +8197,8 @@ export class Store {
     let actionable = false;
     let users: string[] = [];
     let alertDelayMs = 0;
+    // Held for an Authorizer deciding (Authorizer first): listed for nobody, and notifying nobody, until then.
+    let heldUntil: number | undefined;
     if (ev.type === 'task.responsibility-changed' || ev.type === 'task.assigned') {
       kind = 'assigned'; actionable = true;
       if (task.assignee) users = (await this.expandPrincipal(task.assignee, task.projectId));
@@ -8083,6 +8220,12 @@ export class Store {
       // Turning a person's computer on is their step, not an approval (TURN_ON_ASK).
       kind = isTurnOnAsk(ev) ? 'needs-you' : 'approval-requested'; actionable = true;
       users = (await this.approvalRecipients(task, project.organizationId, ev));
+      const requestId = typeof ev.payload.requestId === 'string' ? ev.payload.requestId : '';
+      if (kind === 'approval-requested' && requestId) {
+        if (heldForAuthorizer(ev.payload)) heldUntil = (await this.holdRequest(task.id, requestId, ev.ts));
+        // Raised again for people (the Authorizer left it), or louder than a hold allows.
+        else (await this.releaseHold(task.id, requestId, 'people', ev.ts));
+      }
     } else if (isReviewRequestEvent(ev.type)) {
       kind = 'review-requested'; actionable = true; users = (await this.reviewAudience(task));
     } else if (ev.type.includes('escalat')) {
@@ -8108,6 +8251,8 @@ export class Store {
       kind = ev.payload.stage === 'review' ? 'review-requested' : 'escalated';
       actionable = true;
       users = (await this.escalationAudience(task));
+      // Parked on a request only its Authorizer was asked, while it decides (#1563): held as the request is.
+      if (kind === 'escalated') heldUntil = (await this.taskHoldUntil(task.id, ev.ts));
     } else if (loginWait) {
       kind = 'escalated'; actionable = true; alertDelayMs = LOGIN_WAIT_ALERT_DELAY_MS;
       users = (await this.humanAudience(task.id, [...LOGIN_WAIT_AUDIENCE]));
@@ -8157,6 +8302,11 @@ export class Store {
           ?? URGENCY_LEVELS[Number(existing.urgency)] ?? DEFAULT_URGENCY.mentioned, ev.ts, ringAsk));
         continue;
       }
+      if (existing && heldUntil !== undefined) {
+        // Held for its Authorizer: the person already has this task's row (asked, or held itself), and hears no more of it now.
+        (await this.db.prepare('UPDATE inbox SET eventSeq=? WHERE id=?').run(eventSeq, existing.id));
+        continue;
+      }
       if (existing) {
         // The same ask, restated. Point it at the newest event but leave its age
         // and read state alone: a repeat is not a new notification. Louder, it is
@@ -8169,7 +8319,7 @@ export class Store {
         // So is another request while its task's row still lists an earlier one (two cards open at once).
         const asked = actionable && (ev.type === 'task.escalated' || !!request);
         const raised = actionable && (asked || louder(existing));
-        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''}${raised ? ', unread=1, readAt=NULL' : ''}${asked ? ', createdAt=?' : ''} WHERE id=?`)
+        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''}${raised ? ', unread=1, readAt=NULL, heldUntil=NULL' : ''}${asked ? ', createdAt=?' : ''} WHERE id=?`)
           .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), ...(asked ? [ev.ts] : []), existing.id));
         // Unless it got louder: an escalation's urgency comes on `task.escalated`,
         // after the lifecycle tick that listed it at the kind's default (normal,
@@ -8192,7 +8342,8 @@ export class Store {
         }
         // An ask supersedes a reply that asked nothing.
         if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned' AND actionable=0", [userId, task.id]));
-      } else if (actionable && kind !== 'needs-you') {
+      } else if (actionable && kind !== 'needs-you' && heldUntil === undefined) {
+        // (A held ask replaces nothing: what the person was asked before stays theirs while the Authorizer decides.)
         // A newer hold replaces an older one, but the requests they decide and the
         // steps they take stand beside it until each is answered: an agent's question
         // asked while a card is open hid the card from For me (pramana#292), and
@@ -8205,11 +8356,12 @@ export class Store {
       const item: InboxItem = { id: newId('inbox'), organizationId: project.organizationId, userId, eventSeq,
         taskId: task.id, kind, urgency: requested ?? DEFAULT_URGENCY[kind], unread: true, actionable, createdAt: ev.ts };
       const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
-        (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
-          item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt));
+        (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, heldUntil)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
+          item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt, heldUntil ?? null));
       if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt,
-        { delayMs: alertDelayMs, ...(ringAsk ? { ask: ringAsk } : {}) }));
+        { delayMs: heldUntil !== undefined ? heldUntil - item.createdAt : alertDelayMs, ...(ringAsk ? { ask: ringAsk } : {}),
+          ...(heldUntil !== undefined ? { heldUntil } : {}) }));
     }
   
     });
@@ -8849,20 +9001,23 @@ export class Store {
   async setTaskNeeds(taskId: string, scope: { projectId: string; organizationId: string }, needs: TaskNeeds | undefined): Promise<boolean> {
     const before = (await this.taskNeedsFor([taskId])).get(taskId);
     const same = !!before === !!needs && (!needs || (before!.kinds.join(',') === needs.kinds.join(',') && before!.open === needs.open
-      && before!.urgency === needs.urgency));
+      && before!.urgency === needs.urgency && (before!.held ?? 0) === (needs.held ?? 0) && before!.heldUntil === needs.heldUntil));
     if (same) return false;
     if (!needs) (await this.db.prepare('DELETE FROM task_needs WHERE taskId=?').run(taskId));
-    else (await this.db.prepare(`INSERT INTO task_needs (taskId, projectId, organizationId, kinds, open, urgency, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(taskId) DO UPDATE SET projectId=excluded.projectId, organizationId=excluded.organizationId,
-      kinds=excluded.kinds, open=excluded.open, urgency=excluded.urgency, updatedAt=excluded.updatedAt`)
-      .run(taskId, scope.projectId, scope.organizationId, JSON.stringify(needs.kinds), needs.open, needs.urgency, Date.now()));
+    else (await this.db.prepare(`INSERT INTO task_needs (taskId, projectId, organizationId, kinds, open, urgency, updatedAt, held, heldUntil)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(taskId) DO UPDATE SET projectId=excluded.projectId, organizationId=excluded.organizationId,
+      kinds=excluded.kinds, open=excluded.open, urgency=excluded.urgency, updatedAt=excluded.updatedAt, held=excluded.held, heldUntil=excluded.heldUntil`)
+      .run(taskId, scope.projectId, scope.organizationId, JSON.stringify(needs.kinds), needs.open, needs.urgency, Date.now(),
+        needs.held ?? null, needs.heldUntil ?? null));
     return true;
   }
 
-  private static taskNeedsRow(row: { kinds: unknown; open: unknown; urgency: unknown }): TaskNeeds {
+  private static taskNeedsRow(row: { kinds: unknown; open: unknown; urgency: unknown; held?: unknown; heldUntil?: unknown }): TaskNeeds {
     let kinds: string[] = [];
     try { const parsed = JSON.parse(String(row.kinds)); if (Array.isArray(parsed)) kinds = parsed.map(String); } catch { /* unreadable: none */ }
-    return { kinds, open: Number(row.open), urgency: Number(row.urgency) };
+    const held = Number(row.held ?? 0);
+    return { kinds, open: Number(row.open), urgency: Number(row.urgency),
+      ...(held > 0 && row.heldUntil != null ? { held, heldUntil: Number(row.heldUntil) } : {}) };
   }
 
   /** The needs of these tasks (one indexed read per 500). */
@@ -8871,8 +9026,8 @@ export class Store {
     const ids = [...new Set(taskIds)];
     for (let i = 0; i < ids.length; i += 500) {
       const chunk = ids.slice(i, i + 500);
-      const rows = (await this.db.prepare(`SELECT taskId, kinds, open, urgency FROM task_needs WHERE taskId IN (${chunk.map(() => '?').join(', ')})`)
-        .all(...chunk)) as Array<{ taskId: string; kinds: unknown; open: unknown; urgency: unknown }>;
+      const rows = (await this.db.prepare(`SELECT taskId, kinds, open, urgency, held, heldUntil FROM task_needs WHERE taskId IN (${chunk.map(() => '?').join(', ')})`)
+        .all(...chunk)) as Array<{ taskId: string; kinds: unknown; open: unknown; urgency: unknown; held?: unknown; heldUntil?: unknown }>;
       for (const row of rows) out.set(String(row.taskId), Store.taskNeedsRow(row));
     }
     return out;
@@ -8882,10 +9037,10 @@ export class Store {
   async taskNeedsIn(scope: { organizationId: string } | { projectIds: readonly string[] }): Promise<Map<string, TaskNeeds>> {
     const out = new Map<string, TaskNeeds>();
     const rows = 'organizationId' in scope
-      ? (await this.db.prepare('SELECT taskId, kinds, open, urgency FROM task_needs WHERE organizationId=?').all(scope.organizationId))
-      : scope.projectIds.length ? (await this.db.prepare(`SELECT taskId, kinds, open, urgency FROM task_needs WHERE projectId IN (${scope.projectIds.map(() => '?').join(', ')})`)
+      ? (await this.db.prepare('SELECT taskId, kinds, open, urgency, held, heldUntil FROM task_needs WHERE organizationId=?').all(scope.organizationId))
+      : scope.projectIds.length ? (await this.db.prepare(`SELECT taskId, kinds, open, urgency, held, heldUntil FROM task_needs WHERE projectId IN (${scope.projectIds.map(() => '?').join(', ')})`)
         .all(...scope.projectIds)) : [];
-    for (const row of rows as Array<{ taskId: string; kinds: unknown; open: unknown; urgency: unknown }>) out.set(String(row.taskId), Store.taskNeedsRow(row));
+    for (const row of rows as Array<{ taskId: string; kinds: unknown; open: unknown; urgency: unknown; held?: unknown; heldUntil?: unknown }>) out.set(String(row.taskId), Store.taskNeedsRow(row));
     return out;
   }
 
@@ -9593,8 +9748,8 @@ export class Store {
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-part-stamps:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`,
-        // An Authorizer called in to decide its requests (src/platform/avatar-decisions.ts).
-        `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
+        // An Authorizer called in to decide its requests (src/platform/avatar-decisions.ts), and the holds while it does.
+        `avatar-decision:${taskId}:`, requestHoldPrefix(taskId)]) await this.kvDeletePrefix(value);
     }
   
     });
@@ -15710,7 +15865,8 @@ type PushSubscriptionRow = Record<string, unknown>;
 function rowToPushSubscription(r: PushSubscriptionRow): PushSubscriptionRecord {
   const base = { id: String(r.id), userId: String(r.userId), ...(r.label ? { label: String(r.label) } : {}),
     createdAt: Number(r.createdAt), ...(r.lastPushedAt == null ? {} : { lastPushedAt: Number(r.lastPushedAt) }) };
-  if (r.kind === 'fcm') return { ...base, kind: 'fcm', token: String(r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android' };
+  if (r.kind === 'fcm') return { ...base, kind: 'fcm', token: String(r.token ?? r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android',
+    ...(r.token ? { alongside: true } : {}), ...(r.signIn ? { signIn: String(r.signIn) } : {}) };
   if (r.kind === 'desktop') return { ...base, kind: 'desktop', key: String(r.endpoint).replace(/^desktop:/, '') };
   return { ...base, kind: 'web', endpoint: String(r.endpoint), keys: { p256dh: String(r.p256dh), auth: String(r.auth) } };
 }

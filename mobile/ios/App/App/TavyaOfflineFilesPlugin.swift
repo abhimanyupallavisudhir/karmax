@@ -50,13 +50,23 @@ public class TavyaOfflineFilesPlugin: CAPPlugin, CAPBridgedPlugin, UIDocumentInt
 
     struct Refusal: Error { let code: String; let message: String }
 
-    private var root: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("offline-files", isDirectory: true)
+    /// This page's account (wiki features/apps-multi-account): its files apart from the other accounts'.
+    private var slot = DeviceToken.defaultSlot
+
+    override public func load() { slot = AccountsStore.front }
+
+    /// Where an account's files live: Application Support for `default` (as before several accounts), else accounts/<slot>/ in it.
+    static func slotFolder(_ slot: String) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return slot == DeviceToken.defaultSlot ? base : base.appendingPathComponent("accounts", isDirectory: true).appendingPathComponent(slot, isDirectory: true)
     }
+    static func openFolder(_ slot: String) -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(slot == DeviceToken.defaultSlot ? "offline-open" : "offline-open-\(slot)", isDirectory: true)
+    }
+
+    private var root: URL { Self.slotFolder(slot).appendingPathComponent("offline-files", isDirectory: true) }
     private var blobs: URL { root.appendingPathComponent("blobs", isDirectory: true) }
-    private var editsFolder: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("offline-edits", isDirectory: true)
-    }
+    private var editsFolder: URL { Self.slotFolder(slot).appendingPathComponent("offline-edits", isDirectory: true) }
 
     private func editFile(_ id: String?) throws -> URL {
         guard let id, !id.isEmpty else { throw Refusal(code: "invalid", message: "An edit needs an id.") }
@@ -187,7 +197,7 @@ public class TavyaOfflineFilesPlugin: CAPPlugin, CAPBridgedPlugin, UIDocumentInt
 
     @objc func wipe(_ call: CAPPluginCall) {
         try? FileManager.default.removeItem(at: root)
-        try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("offline-open"))
+        try? FileManager.default.removeItem(at: Self.openFolder(slot))
         call.resolve()
     }
 
@@ -266,7 +276,7 @@ public class TavyaOfflineFilesPlugin: CAPPlugin, CAPBridgedPlugin, UIDocumentInt
 
     private func present(_ call: CAPPluginCall, name requested: String, write: (URL) throws -> Void) throws {
         let name = requested.replacingOccurrences(of: "/", with: "_")
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("offline-open", isDirectory: true)
+        let folder = Self.openFolder(slot)
         try? FileManager.default.removeItem(at: folder)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let copy = folder.appendingPathComponent(name.isEmpty ? "file" : name)

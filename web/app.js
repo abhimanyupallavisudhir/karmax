@@ -1049,6 +1049,11 @@ async function applyRoute() {
     const clean = new URL(location.href);
     clean.searchParams.delete('as');
     if (as === S.user.id) return go(`${clean.pathname}${clean.search}${clean.hash}`, { replace: true });
+    // In the apps, that account may be signed in here too: it opens there.
+    if (appAccountList().some((account) => account.id === as && !account.signedOut)) {
+      appAccounts().use({ id: as, path: `${clean.pathname}${clean.search}${clean.hash}` }).catch((error) => toast(plainError(error), true));
+      return go(homeRoute(), { replace: true });
+    }
     closeTaskDom();
     S.otherAccount = { userId: as, url: clean.href, name: S.linkedAsks?.find((ask) => ask.linked?.accountId === as)?.linked.account };
     S.tab = 'other-account';
@@ -6962,7 +6967,15 @@ async function boot() {
   if (sessionSignedOut(session)) {
     // The phone app signs in through the system browser (wiki features/phone-apps).
     // Signed out (or its app revoked): nothing of the last person stays on the device.
-    if (nativeApp()) { offlineFiles()?.wipe().catch(() => {}); return renderAppSignIn(); }
+    // With several accounts, only this account's own storage is this page's (wiki features/apps-multi-account).
+    if (nativeApp()) {
+      offlineFiles()?.wipe().catch(() => {});
+      await wireAppAccounts();
+      // Tell the shell this account's sign-in ended here (revoked, expired): its page then says so (`here({})`).
+      await appAccounts()?.here({}).catch(() => {});
+      await loadAppAccounts();
+      return renderAppSignIn();
+    }
     // A page of a public organization or project opens read-only, without an
     // account (wiki features/public-projects); one that is not public asks to
     // sign in at its own address, so signing in opens it there.
@@ -6987,6 +7000,7 @@ async function boot() {
   S.user = session.user || null;
   forgetOldDrafts();
   wireNativeApp().catch(() => {});
+  wireAppAccounts().then(announceAppAccount).catch(() => {});
   startOfflineFiles(S.user).catch(() => {});
   startCameraBackup(S.user).catch(() => {});
   if (location.pathname === '/mcp-callback') return finishMcpCallback();
@@ -8756,7 +8770,7 @@ function renderShell() {
             <button class="rail-icon" id="rail-help" type="button" data-shortcut="help.keyboard" aria-label="Keyboard shortcuts" title="${esc(commandHint('Keyboard shortcuts', 'help.keyboard'))}" aria-haspopup="dialog">${ICON.keyboard}</button>
           </div>
           <div class="rail-person">
-            <a class="rail-profile" id="rail-profile" data-spa data-shortcut="nav.profile" href="${profileRoute()}" title="${esc(commandHint('Your profile', 'nav.profile'))}"><span class="avatar">${userAvatarHtml()}</span><span class="rail-person-name">${esc(userDisplayName())}</span></a>
+            ${railProfileHtml()}
             <a class="rail-icon has-badge" id="bell" data-shortcut="nav.notifications" data-spa href="${esc(inboxRoute(DEFAULT_LIST_QUERY))}" title="${esc(commandHint('For me — what needs you, in every organization', 'nav.notifications'))}" aria-label="For me">${ICON.bell}<span class="badge hidden" id="bell-badge">0</span></a>
           </div>
         </div>
@@ -8807,10 +8821,12 @@ function renderShell() {
   syncRailToggle();
   $('#rail-scrim')?.addEventListener('click', closeMobileNav);
   $('#rail')?.addEventListener('click', (event) => {
-    if (event.target.closest('.folder-toggle, .rail-edit-action, .rail-inline-edit, .organization-combo')) return;
+    if (event.target.closest('.folder-toggle, .rail-edit-action, .rail-inline-edit, .organization-combo, #rail-profile')) return;
     if (event.target.closest('a, button, [data-project], [data-nav]')) closeMobileNav();
   });
   // #rail-profile and #bell are real <a> links (open profile / inbox, incl. in a new tab); installLinkRouter() handles them.
+  // In the apps #rail-profile opens the accounts menu instead (Profile is its last item).
+  wireAccountMenu();
   wireOrganizationCombo($('#org-switcher'), () => currentOrg()?.id, async (id) => {
     if (id === '__new') return createOrganization();
     // Recheck membership before entering an organization discovered on focus.
@@ -9487,6 +9503,7 @@ function renderMain() {
   else if (S.tab === 'settings') content = settingsView(proj);
   else if (S.tab === 'global') content = globalSettingsView();
   else if (S.tab === 'other-account') content = otherAccountView();
+  else if (S.tab === 'no-account') content = noAccountView();
 
   // Background refreshes (a WebSocket event fires renderMain while a task runs)
   // must not blow away whatever the user is mid-typing in #main. Snapshot the
@@ -9498,6 +9515,7 @@ function renderMain() {
   $('#project-local-checkout')?.addEventListener('click', () => openProjectCheckout(proj));
   if (isTaskListTab() && !(S.publicView && S.tab === 'home')) wireTasksView();
   if (S.tab === 'other-account') wireOtherAccountView();
+  if (S.tab === 'no-account') wireNoAccountView();
   if (S.tab === 'queue') wireQueueView();
   if (S.tab === 'wiki') wireWikiView(proj);
   if (S.tab === 'files') wireFilesView(proj);
@@ -11130,6 +11148,11 @@ function waitTitle(v) {
 // decided request leaves every place at once (#1566 said "Needs approval ·
 // Critical" in the list for a spend already approved, while its page said
 // "Waiting").
+/** A task waiting on people only through requests its Authorizer is deciding (task_needs' `held`). */
+function heldOnly(v, needs = v?.needs) {
+  return v?.status === 'waiting' && v.waitingFor?.kind === 'human' && needs?.held > 0 && needs.held >= needs.open && needs.heldUntil > Date.now();
+}
+const AUTHORIZER_DECIDING_TIP = 'Its Authorizer is deciding a request. You’re told only if it needs you.';
 /** What a task needs from people, in words: an open request, else a Status step, else nothing. */
 function needsLabel(needs) {
   return needs?.open ? 'Needs you: approval' : needs?.kinds?.includes('step') ? 'Needs you: a step' : '';
@@ -11150,10 +11173,13 @@ function taskLabel(view, needs = view?.needs) {
     review: ['Needs you: review', 'Waiting for your review'],
   }[w.reason || (v.stage === 'review' && !w.participant && !Number.isFinite(w.until) ? 'review' : '')];
   if (hold) [first.label, first.title] = hold;
+  // Waiting only on requests its Authorizer is deciding (`held`, Authorizer first): nobody is asked yet.
+  const held = heldOnly(v, needs);
+  if (held) Object.assign(first, { label: 'Authorizer deciding', tone: 'waiting', title: AUTHORIZER_DECIDING_TIP });
   // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
   else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = 'Add or sign in to a login in Settings → Agents';
   const parts = [first];
-  const ask = needsLabel(needs);
+  const ask = held ? '' : needsLabel(needs);
   // A generic hold on a person that is really this ask says so; otherwise the
   // ask is a second status beside what the task is doing.
   if (ask && first.tone === 'human' && /^Needs you: an answer\b/.test(first.label)) parts[0] = { label: first.label.replace(/^Needs you: an answer/, ask), tone: 'human' };
@@ -11162,7 +11188,7 @@ function taskLabel(view, needs = view?.needs) {
   const levels = ['low', 'normal', 'high', 'critical'];
   const rank = Math.max(Number.isFinite(needs?.urgency) ? needs.urgency : -1,
     first.tone === 'human' && w?.kind === 'human' ? levels.indexOf(w.urgency) : -1);
-  return { parts, human: parts.some((part) => part.tone === 'human'), urgency: rank >= 2 ? levels[rank] : '' };
+  return { parts, human: parts.some((part) => part.tone === 'human'), urgency: rank >= 2 && !held ? levels[rank] : '' };
 }
 /** A task's status as HTML: what every list row, sub-task row and its page's header show. */
 function viewStatusHtml(view, needs = view?.needs) {
@@ -14527,7 +14553,8 @@ function silentAsk(v) {
   const said = Math.max(0, ...(v.messages || []).filter((message) => message.role !== 'user').map((message) => Number(message.ts) || 0));
   const request = (item) => item.requestId && (Number(item.createdAt) || 0) >= said;
   const held = (item) => item.wait && !item.requestId;
-  return sortedTodos(v.todos?.items || []).find((item) => itemSection(item) === 'you' && !todoClosed(item)
+  // (A request its Authorizer is deciding asks nobody yet: Authorizer first.)
+  return sortedTodos(v.todos?.items || []).find((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item)
     && item.mayDecide !== false && !item.messageId && (request(item) || held(item)));
 }
 // Bring it into view: its item in the Status tab (on a phone, where the rail
@@ -15397,6 +15424,18 @@ const TASK_WALK_SETTLE_MS = 150;
 function showsTaskApprovals(view) {
   return !!(view?.approvalRequests || S.approvalHistoryOpen);
 }
+// A held request (Authorizer first) becomes the normal ask at its hold's end
+// whether or not anything is written then: the page reads it again at that time.
+function rereadAtHoldEnd(taskId, requests) {
+  clearTimeout(rereadAtHoldEnd.timer);
+  const until = Math.min(...requests.map(holdUntil).filter(Number.isFinite));
+  if (!Number.isFinite(until)) return;
+  rereadAtHoldEnd.timer = setTimeout(() => {
+    if (S.selected !== taskId) return;
+    void ensureTaskApprovals(taskId, { force: true });
+    void refreshTask();
+  }, Math.max(0, until - Date.now()) + 1000);
+}
 function ensureTaskApprovals(taskId, { force = false } = {}) {
   if (!force && S.taskApprovalsFor === taskId) return Promise.resolve();
   const epoch = S.taskOpenEpoch;
@@ -15422,6 +15461,7 @@ function ensureTaskApprovals(taskId, { force = false } = {}) {
     if (S.selected !== taskId || S.taskOpenEpoch !== epoch || ensureTaskApprovals.pending?.promise !== promise) return;
     Object.assign(S, { approvalRequests, permissionRequests, authorizationRequests, repositoryAccessRequests, approvalItems, elicitations,
       ...(connections ? { connections } : {}), taskApprovalsFor: taskId, taskApprovalsCount: count });
+    rereadAtHoldEnd(taskId, [...approvalRequests, ...permissionRequests, ...authorizationRequests, ...(connections || []), ...elicitations]);
     scheduleTaskPageRender();
   })().finally(() => { if (ensureTaskApprovals.pending?.promise === promise) ensureTaskApprovals.pending = null; });
   ensureTaskApprovals.pending = { taskId, epoch, promise };
@@ -16754,7 +16794,24 @@ function conversationApprovalRequests(v = S.view) {
     + authorizationRequestRows(pending(S.authorizationRequests))
     + repositoryAccessRequestRows(pending(S.repositoryAccessRequests))
     + credentialRequestRows(pending(S.approvalRequests), S.approvalItems, { showEmpty: false, inTask: true });
-  return rows ? `<div class="msg agent" id="task-approval-requests"><div class="role">Requests</div><div class="approval-list">${rows}</div></div>` : '';
+  const decided = authorizerDecidedRows(v);
+  return rows || decided ? `<div class="msg agent" id="task-approval-requests"><div class="role">Requests</div><div class="approval-list">${decided}${rows}</div></div>` : '';
+}
+// What an Authorizer just decided stays where its card was, as one settled
+// line, until the agent's next message: a card must not vanish under the
+// reader (Authorizer first). Earlier ones live in the rail's request history.
+function authorizerDecidedRows(v) {
+  const since = Math.max(0, ...(v?.messages || []).filter((message) => message.role === 'agent').map((message) => message.ts || 0));
+  const fresh = (request) => ['approved', 'denied'].includes(request.avatarDecision?.state) && request.status !== 'pending'
+    && (request.resolution?.at || 0) > since;
+  const line = (attr, request, ask) => `<div class="approval-request authorizer-decided" ${attr}="${esc(request.id)}"><div class="approval-request-main">
+    <div class="approval-request-title">${ask}${avatarDecisionHtml(request.avatarDecision)}</div></div></div>`;
+  return [
+    ...(S.permissionRequests || []).filter(fresh).map((request) => line('data-preq', request, permissionAskHtml(request, 'approval-request-ask'))),
+    ...(S.authorizationRequests || []).filter(fresh).map((request) => line('data-areq', request, authorizationAskHtml(request, S.approvalItems, 'approval-request-ask'))),
+    ...(S.approvalRequests || []).filter(fresh).map((request) => line('data-vreq', request,
+      `<span class="approval-request-ask">${esc(request.ask || (S.approvalItems || []).find((item) => item.id === request.itemId)?.label || 'A vault item')}</span>`)),
+  ].join('');
 }
 
 function wireTaskApprovalRequests(v, id = 'task-approval-requests') {
@@ -18403,7 +18460,8 @@ function sentenceCase(text) {
 // waiting it is only their history.
 function approvalHistoryLink(v) {
   const pending = v.pendingDecisions || 0;
-  return `<button type="button" class="btn tool rail-link${pending ? ' pending' : ''}" id="approval-history-open" title="Every app, vault and access request this task raised">${pending ? 'Requests' : 'Request history'}${pending
+  // Only requests its Authorizer is deciding: counted, but not marked as waiting on you (Authorizer first).
+  return `<button type="button" class="btn tool rail-link${pending && !heldOnly(v) ? ' pending' : ''}" id="approval-history-open" title="Every app, vault and access request this task raised">${pending ? 'Requests' : 'Request history'}${pending
     ? ` <span class="rail-link-count" aria-label="${pending} pending">${pending}</span>` : ''}</button>`;
 }
 
@@ -20847,6 +20905,8 @@ function conversationPresence(v, t) {
   // Its computer being made or restored: the phase under way, not "Starting agent".
   const setup = t.role === 'do' || t.shared ? liveSetup(v) : null;
   if (setup) return { label: liveSetupText(setup), tone: setup.phase?.waiting ? 'waiting' : 'working' };
+  // Waiting only on requests its Authorizer is deciding (Authorizer first): nobody is asked yet.
+  if (heldOnly(v) && v.agentTurn?.state !== 'running') return { label: 'Authorizer deciding', tone: 'idle' };
   if (t.shared) {
     const working = workingAgents(v), running = working[0];
     // Several at once: "Agent, Agent 1 working".
@@ -22379,9 +22439,12 @@ const TODO_KINDS = {
   review: ['✓', 'Review'],
   'review-named': ['✓', 'Review'],
 };
-const STATUS_SECTIONS = [['you', 'Needs you'], ['answers', 'Answers'], ['info', 'Info'], ['work', "Agent's work"]];
+// `deciding` is no section of its own: the Needs-you requests its Authorizer is
+// deciding (Authorizer first), under a neutral heading until they need you.
+const STATUS_SECTIONS = [['you', 'Needs you'], ['deciding', 'Authorizer deciding'], ['answers', 'Answers'], ['info', 'Info'], ['work', "Agent's work"]];
 const STATUS_SECTION_TIPS = {
   you: 'What the task needs from you: questions, approvals, sign-ins, and steps to take outside tavya',
+  deciding: 'Requests its Authorizer is deciding. You’re told only if one needs you.',
   answers: 'Answers to your questions, kept current',
   info: 'What the agent wants you to know: plans, designs, trade-offs',
   work: 'What the agent is doing for you',
@@ -22406,6 +22469,10 @@ const statusSeeable = (item) => ['answers', 'info'].includes(itemSection(item)) 
 const todoAgentAsks = (item) => !todoIsDerived(item) && itemSection(item) === 'you' && item.createdBy === 'agent';
 // Crossed out: a step done or put aside, anything else once the reader has seen it
 // (finished work stays plain until then: it is news).
+// A request its Authorizer is deciding (the server's `hold`): listed apart, never counted as needing you.
+function statusHeldItem(item) {
+  return itemSection(item) === 'you' && holdUntil(item) > Date.now() && !todoClosed(item);
+}
 const statusStruck = (item) => (itemSection(item) === 'you' ? todoClosed(item) : statusSeen(item));
 // Why a closed Needs-you item is closed, when it was not simply done.
 function statusClosedTag(item) {
@@ -22450,7 +22517,8 @@ function todoView(v) {
 // answer a question, and folding it then took the confirmation out from
 // under them before they saw it.
 function statusParts(items, section, held = null) {
-  const mine = items.filter((item) => itemSection(item) === section);
+  if (section === 'deciding') return { live: items.filter(statusHeldItem), seen: [], archived: [] };
+  const mine = items.filter((item) => itemSection(item) === section && !statusHeldItem(item));
   const isHeld = (item) => held != null && item.id === held;
   if (section === 'you') return { live: mine.filter((item) => isHeld(item) || !todoClosed(item)), seen: mine.filter((item) => !isHeld(item) && todoClosed(item)), archived: [] };
   return {
@@ -22467,13 +22535,14 @@ function statusNow(v) {
   const own = v.todos?.now;
   const running = v.agentTurn?.state === 'running';
   const tone = ['done'].includes(v.status) ? 'done' : ['failed', 'blocked'].includes(v.status) ? 'blocked'
-    : running ? 'working' : v.status === 'waiting' && ['human', 'parent', 'confirm', 'responder'].includes(v.waitingFor?.kind) ? 'you' : 'idle';
+    : running ? 'working' : heldOnly(v) ? 'idle' : v.status === 'waiting' && ['human', 'parent', 'confirm', 'responder'].includes(v.waitingFor?.kind) ? 'you' : 'idle';
   if (own?.text && own.state === state) return { text: own.text, tone, own: true, at: own.at };
   let text;
   if (v.status === 'done') text = 'Done';
   else if (v.status === 'cancelled') text = stageLabel(v);
   else if (v.status === 'failed') text = 'Stopped on an error';
   else if (v.stage === 'review' && v.status === 'waiting') text = (v.todos?.reviewsForYou || []).length ? 'Waiting for your review' : 'In review';
+  else if (heldOnly(v)) text = 'Authorizer deciding';
   else if (v.waitingFor && v.status !== 'active') text = v.waitingFor.summary || stageLabel(v);
   else if (running) text = 'Working';
   else text = stageLabel(v);
@@ -22667,7 +22736,7 @@ function statusSection(v) {
 function statusPeekHtml(v) {
   const { items, allDone } = todoView(v);
   if (!items.length && !allDone) return '';
-  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && item.mayDecide !== false).length;
+  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item) && item.mayDecide !== false).length;
   const unseen = items.filter((item) => item.unseen).length;
   const now = statusNow(v);
   return `<button type="button" class="status-peek" id="status-peek" data-tone="${now.tone}" aria-label="Open the Status tab">
@@ -37045,7 +37114,7 @@ function spendRequestRow(r) {
   return `<div class="queue-item"><div style="flex:1"><b>${esc(money(r.amount, r.currency))}</b> ${r.merchant ? `at ${esc(r.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(r.status))}</span><div class="task-sub">${esc(r.why || r.reason || '')}</div>${r.status === 'pending_approval' ? deciderLineHtml(r, SPEND_DECIDER_WHY) : ''}</div>
           ${['pending_approval', 'needs_funding'].includes(r.status) ? (mayApproveRequest(r)
     ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Retry' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
-    : r.status === 'pending_approval' ? '' : waitingOnHtml(r)) : ''}</div>`;
+    : r.status === 'pending_approval' ? (requestHeld(r) ? decideYourselfHtml(r) : '') : waitingOnHtml(r)) : ''}</div>`;
 }
 // Why a spend is theirs (src/platform/authz/rules/requests.ts `spend`).
 const SPEND_DECIDER_WHY = 'Above the task’s budget, whoever manages payments here decides; a personal card, only its owner or their Authorizer.';
@@ -37435,7 +37504,11 @@ function avatarDecisionHtml(decision, options) {
   // The project's or organization's judge is the Approver (CC-18); any other is an Authorizer.
   const who = decision.approver ? 'Approver' : 'Authorizer';
   let [label, tip] = ({
-    deciding: [`${who} deciding…`, `${where} is deciding. You can still answer.`],
+    // Held (Authorizer first): nobody is told unless it needs them; released after 5 minutes, it is everyone's too.
+    deciding: [`${who} deciding…`, decision.hold?.until > Date.now() ? `${where} is deciding. You’re told only if it needs you.`
+      : decision.released ? `${where} is still deciding. You can answer too.` : `${where} is deciding. You can still answer.`],
+    // It left the request to people (`defer`), its reason the ⓘ.
+    escalated: [`${who} asked you`, `${where} left it to you.`],
     approved: [compact ? `${who} approved` : `Approved by the ${who}`, `Decided in ${where}.`],
     denied: [compact ? `${who} denied` : `Denied by the ${who}`, `Decided in ${where}.`],
     stopped: decision.stopped === 'failed'
@@ -37584,8 +37657,33 @@ function authorizationApproveTip(request) { return request.target?.queueAfterApp
 // anyone whose authority covers it, routed or not. A reader who may not sees
 // whom it waits on instead of buttons that would be refused.
 // The server decides who may (the permission engine): a request it sent no answer for shows no button.
-function mayApproveRequest(request) { return request.mayApprove === true; }
-function mayDenyRequest(request) { return request.mayDeny === true; }
+function mayApproveRequest(request) {
+  return request.mayApprove === true && !requestHeld(request);
+}
+function mayDenyRequest(request) {
+  return request.mayDeny === true && !requestHeld(request);
+}
+// ── Authorizer first (wiki features/authorizer-first) ──
+// While an Authorizer decides a request (the server's `hold`, up to 5 minutes),
+// nobody is notified and its answers sit behind one quiet "Decide yourself":
+// a click shows them, as anyone who may decide still can (#1093).
+/** When the hold on a request (or its Status item) ends: its Authorizer state's `hold`. */
+function holdUntil(request) {
+  return request?.avatarDecision?.hold?.until;
+}
+/** Held requests whose answers this page was asked to show ("Decide yourself"): requestHeld.opened. */
+function requestHeld(request) {
+  return holdUntil(request) > Date.now() && !requestHeld.opened?.has(request.id) && (request.mayApprove === true || request.mayDecide === true);
+}
+function decideYourselfHtml(request) {
+  return `<button type="button" class="btn sm ghost decide-yourself" data-decide-yourself="${esc(request.id)}" title="Decide now, instead of the Authorizer">Decide yourself</button>`;
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const button = event.target?.closest?.('[data-decide-yourself]');
+  if (!button) return;
+  (requestHeld.opened ||= new Set()).add(button.dataset.decideYourself);
+  scheduleTaskPageRender();
+});
 function waitingOnHtml(request) {
   return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
 }
@@ -37602,6 +37700,8 @@ function linkedDeciderHtml(linked) {
 // (src/platform/request-decider.ts), else what its buttons were judged by —
 // the reader (`mayApprove`/`mayDecide`) or whom it waits on — with `why`.
 function deciderLineHtml(request, why = '') {
+  // Held, the Authorizer's chip says who decides.
+  if (requestHeld(request)) return '';
   const decider = request?.decider
     || (request?.mayApprove === true || request?.mayDecide === true ? { who: 'you', why }
       : request?.waitingOn ? { who: request.waitingOn, why } : null);
@@ -37613,6 +37713,7 @@ function deciderLineHtml(request, why = '') {
 }
 // Whom a card waits on, beside where its buttons would be, when its foot doesn't already say so.
 function waitingUnlessDecider(request, why) {
+  if (requestHeld(request)) return decideYourselfHtml(request);
   return deciderLineHtml(request, why) ? '' : waitingOnHtml(request);
 }
 
@@ -37661,7 +37762,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
       </div>
       ${requestReasonLine(request, request.reason, inTask)}
       ${subTaskAskLine(request)}
-      ${deciderLineHtml(request) || `<div class="approval-request-help">${requestedFromHtml(request)}</div>`}
+      ${requestHeld(request) ? '' : deciderLineHtml(request) || `<div class="approval-request-help">${requestedFromHtml(request)}</div>`}
     </div>
     <div class="approval-request-actions">
       ${mayApproveRequest(request) ? '<button class="btn sm primary" data-preq-act="approve" title="Only this task’s agent gets it">Allow</button>' : waitingUnlessDecider(request)}
@@ -37729,7 +37830,7 @@ function authorizationRequestRows(requests, { historyLimit = 20, heading = true 
         ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
       </div>
       <div class="task-sub">${esc(request.reason)}</div>
-      ${deciderLineHtml(request) || `<div class="approval-request-help">${requestedFromHtml(request)}</div>`}
+      ${requestHeld(request) ? '' : deciderLineHtml(request) || `<div class="approval-request-help">${requestedFromHtml(request)}</div>`}
     </div>
     <div class="approval-request-actions">
       ${canResolve ? `<button class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button>` : waitingUnlessDecider(request)}
@@ -37925,7 +38026,10 @@ function connectionRows(connections, inTask = false) {
     // A project's account is its maintainers' to manage (the server says who).
     const mine = c.ownerProjectId ? c.canManage === true : own;
     // An open request: the server says whether the reader may connect it (the permission engine).
-    const canConnect = typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? mine : !c.ownerId || own;
+    const mayConnect = typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? mine : !c.ownerId || own;
+    // While its Authorizer decides, the answers wait behind "Decide yourself".
+    const held = ['requested', 'connecting'].includes(c.status) && requestHeld({ ...c, mayDecide: mayConnect });
+    const canConnect = mayConnect && !held;
     // The person's own connected accounts, newest first; Allow uses the one picked.
     const reusable = canConnect && c.status === 'requested' ? c.reusable || [] : [];
     const accountNames = connectionAccountNames(reusable);
@@ -37956,7 +38060,7 @@ function connectionRows(connections, inTask = false) {
         ${open ? connectionAddsHtml(c) : ''}
         ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
-        ${open && c.taskId ? deciderLineHtml({ ...c, mayDecide: canConnect }, CONNECTION_DECIDER_WHY) : ''}
+        ${open && c.taskId && !held ? deciderLineHtml({ ...c, mayDecide: canConnect }, CONNECTION_DECIDER_WHY) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
         ${own && !inTask && !c.reconnects ? `<details data-unsaved data-shared-elsewhere="${esc(JSON.stringify(c.projectIds.filter((id) => !projects.some((p) => p.id === id))))}"><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
           ${projects.map(p => `<label class="connection-project"><input type="checkbox" value="${esc(p.id)}" ${c.projectIds.includes(p.id) ? 'checked' : ''}> ${esc(p.name)}</label>`).join('')}
@@ -37965,6 +38069,7 @@ function connectionRows(connections, inTask = false) {
       </div><div class="approval-request-actions">
         ${reusable.length > 1 ? `<select class="connection-account" data-connection-account aria-label="Account" title="Your connected accounts, newest first">${reusable.map((account, i) => `<option value="${esc(account.id)}">${esc(accountNames[i])}</option>`).join('')}</select>` : ''}
         ${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected account — no new sign-in">Allow</button>` : ''}
+        ${held ? decideYourselfHtml(c) : ''}
         ${!canConnect && open && c.waitingOn && !c.taskId ? waitingOnHtml(c) : ''}
         ${canConnect && ['requested', 'connecting', 'expired', 'disconnected'].includes(c.status) ? `<button type="button" class="btn sm${c.status === 'requested' && c.reusable?.length ? '' : ' primary'}" data-connection-action="connect">${c.status === 'expired' || c.reconnects ? 'Reconnect' : c.status === 'requested' && c.reusable?.length ? 'Other account' : `Connect${inTask ? ' for this task' : ''}`}</button>` : ''}
         ${mine && c.status === 'connecting' ? '<button type="button" class="btn sm" data-connection-action="restart">Start again</button>' : ''}
@@ -37993,13 +38098,13 @@ function elicitationRows(cards, { history = false } = {}) {
   S.elicitDrafts ||= {};
   const row = (card) => {
     if (card.source?.kind === 'browser') return browserAskRow(card);
-    const may = card.mayDecide === true;
+    const may = card.mayDecide === true && !requestHeld(card);
     const app = card.source?.label || 'this app';
     // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
     const always = may && card.mayAlwaysAllow ? `<button type="button" class="btn sm" data-elicit-act="always" aria-label="Always allow from ${esc(app)}" title="${esc(`Accept, and approve ${app}'s confirmations automatically from now on. Change it in Settings → Vault & payments → Connected apps.`)}">Always allow from ${esc(app)}</button>` : '';
     const no = may ? `${always}<button type="button" class="btn sm" data-elicit-act="decline">Decline</button>
       <button type="button" class="btn sm ghost" data-elicit-act="cancel" title="Close without choosing">Cancel</button>`
-      : `<span class="request-decider">Decided by: ${esc(card.waitingOn || 'its owner')} ${policyTip('An app’s question goes to its account’s owner (a project’s account: its maintainers), or to the Approver when the account lets it.')}</span>`;
+      : requestHeld(card) ? decideYourselfHtml(card) : `<span class="request-decider">Decided by: ${esc(card.waitingOn || 'its owner')} ${policyTip('An app’s question goes to its account’s owner (a project’s account: its maintainers), or to the Approver when the account lets it.')}</span>`;
     const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.${card.policy ? ` Who answers ${app}: ${ELICITATION_POLICY_CHOICES.find(([value]) => value === card.policy)?.[1] || card.policy} (Settings → Vault & payments → Connected apps).` : ''}`)}${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}</div>
       <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div>`;
     if (card.mode === 'url') return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
@@ -38043,11 +38148,13 @@ function askAlwaysHtml(shortcuts) {
 }
 /** A card no Authorizer decides because the person has none: the link to choose one. */
 function askNoAuthorizerHtml() { return `No Authorizer here · <a href="${esc(profileRoute())}#autonomy" data-spa>Choose one</a>`; }
-/** model: { attrs, compact, title (html), why, note, noAuthorizer, buttons: [{label, primary, tip, attr}], shortcuts, waitingOn, chips } */
+/** model: { attrs, compact, title (html), why, note, noAuthorizer, buttons: [{label, primary, tip, attr}], shortcuts, waitingOn, chips,
+ *  held: the request while its Authorizer decides (its answers behind "Decide yourself") } */
 function askCard(m) {
   const always = askAlwaysHtml(m.shortcuts);
   const buttons = (m.buttons || []).map((b) => `<button type="button" class="btn sm${b.primary ? ' primary' : ''}" ${b.attr}${b.tip ? ` title="${esc(b.tip)}"` : ''}>${esc(b.label)}</button>`).join('');
-  const actions = buttons ? `${buttons}${always}` : `<span class="task-sub">Waiting on ${esc(m.waitingOn || 'its owner')}</span>`;
+  const actions = buttons ? `${buttons}${always}` : m.held ? decideYourselfHtml(m.held)
+    : `<span class="task-sub">Waiting on ${esc(m.waitingOn || 'its owner')}</span>`;
   const note = m.note ? `<div class="ask-note">${m.noAuthorizer ? askNoAuthorizerHtml() : esc(m.note)}</div>` : '';
   const why = m.why ? `<div class="ask-why" title="The agent’s own words">“${esc(m.why)}”</div>` : '';
   if (m.compact) return `<div class="row-decision ask-card" ${m.attrs}><span class="row-ask-q">${m.title}${m.chips || ''}${why}${note}</span><span class="row-ask-actions">${actions}</span></div>`;
@@ -38064,14 +38171,14 @@ function browserAskKind(card) {
 function browserAskRow(card) {
   const { kind, owner } = browserAskKind(card);
   const mine = owner && owner === (typeof S.user === 'string' ? S.user : S.user?.id);
-  const may = card.mayDecide === true;
+  const may = card.mayDecide === true && !requestHeld(card);
   return askCard({
     attrs: `data-elicitation="${esc(card.id)}" data-ask-card="${esc(card.id)}" data-ask-task="${esc(card.taskId || '')}"`,
     head: `${mine ? 'Your browser' : esc(card.source?.label || 'Browser')} ${policyTip('An agent working in your own browser asks before this. What asks is your Autonomy (Profile → Autonomy).')}`,
     chips: `${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}`,
     title: KarmaxMarkdown.renderMarkdown(card.message), why: card.autonomy?.why, note: card.autonomy?.note, noAuthorizer: card.autonomy?.noAuthorizer,
     buttons: may ? [{ label: ASK_ALLOW[kind] || 'Allow once', primary: true, tip: ASK_ALLOW_TIP[kind], attr: 'data-elicit-act="accept"' }, { label: 'Deny', attr: 'data-elicit-act="decline"' }] : [],
-    shortcuts: may ? card.autonomy?.shortcuts : [], waitingOn: card.waitingOn,
+    shortcuts: may ? card.autonomy?.shortcuts : [], waitingOn: card.waitingOn, held: requestHeld(card) ? card : undefined,
   });
 }
 /** Always ▾'s menu, under its button and inside the window (fixed: the lists it sits in clip what overflows them). */
@@ -40783,6 +40890,195 @@ function wireOtherAccountView() {
     catch { input.select(); toast('Select the link and copy it', true); }
   });
 }
+
+// ── Several accounts in the apps (wiki features/apps-multi-account) ──────────
+// The desktop and phone shells hold several tavya accounts at once, each in its
+// own browser storage (cookies, drafts, caches: separate partitions), so this
+// page only ever is one account. The shell's TavyaAccounts plugin says which
+// accounts it holds and switches between them; this page draws the switcher
+// in the profile menu, asks the shell which account a link opens in (the shell
+// reads with each account's own sign-in: read first, never a write), and says
+// so when none of them can see it.
+//   list() → {here, active, adding, accounts: [{id, name, email, image?, forMe?, signedOut?}], canAdd, addHint?}
+//   use({id, path?}) · add() · cancelAdd() · remove({id}) · here({id, name, email, image?}) → {use?} (signed in here)
+//   · here({}) (this page is signed out: the account it held, if any, is marked signed out)
+//   route({path, as?}) → {id} | {choose: [ids]} | {none: true}   · event 'accounts'
+function appAccounts() { return nativePlugin('TavyaAccounts'); }
+function appAccountList() { return S.appAccounts?.accounts || []; }
+function appAccountName(account) { return account?.name || account?.email || 'Account'; }
+function appAccountAvatar(account) {
+  return account?.image ? `<img src="${esc(account.image)}" alt="">` : esc((appAccountName(account).trim().charAt(0) || '?').toUpperCase());
+}
+async function loadAppAccounts() {
+  const plugin = appAccounts();
+  if (!plugin) return null;
+  S.appAccounts = await plugin.list().catch(() => null);
+  paintAccountMenu();
+  return S.appAccounts;
+}
+let appAccountsWired = false;
+async function wireAppAccounts() {
+  const plugin = appAccounts();
+  if (!plugin || appAccountsWired) return;
+  appAccountsWired = true;
+  await plugin.addListener('accounts', (state) => { S.appAccounts = state; paintAccountMenu(); }).catch(() => {});
+}
+// Signed in: tell the shell who this page is (the first start after an update learns the
+// account it already had; a second sign-in to the same account goes back to that one).
+async function announceAppAccount() {
+  const plugin = appAccounts();
+  if (!plugin || !S.user?.id) return;
+  const answer = await plugin.here({ id: S.user.id, name: S.user.name || '', email: S.user.email || '', ...(S.user.image ? { image: S.user.image } : {}) }).catch(() => null);
+  if (answer?.use) toast(`Already signed in as ${S.user.name || S.user.email}`);
+  await loadAppAccounts();
+}
+
+/** The profile entry at the rail's foot: in the apps, a menu of accounts, Add account and Profile. */
+function railProfileHtml() {
+  const inner = `<span class="avatar">${userAvatarHtml()}</span><span class="rail-person-name">${esc(userDisplayName())}</span>`;
+  if (!appAccounts()) return `<a class="rail-profile" id="rail-profile" data-spa data-shortcut="nav.profile" href="${profileRoute()}" title="${esc(commandHint('Your profile', 'nav.profile'))}">${inner}</a>`;
+  const others = appAccountList().filter((account) => account.id !== S.user?.id && !account.signedOut).reduce((sum, account) => sum + (Number(account.forMe) || 0), 0);
+  return `<div class="account-switch">
+    <button class="rail-profile" id="rail-profile" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" title="Accounts and profile">${inner}<span class="account-caret" aria-hidden="true">${others ? `<span class="account-others" title="For you in your other accounts">${others > 99 ? '99+' : others}</span>` : ''}<svg viewBox="0 0 16 16" width="14" height="14"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="m4.5 6.5 3.5-3 3.5 3M4.5 9.5l3.5 3 3.5-3"/></svg></span></button>
+    <div class="account-menu" id="account-menu" role="menu" aria-label="Accounts" hidden></div>
+  </div>`;
+}
+function accountMenuHtml() {
+  const state = S.appAccounts || {};
+  const rows = appAccountList().map((account) => {
+    const current = account.id === S.user?.id;
+    const count = !current && !account.signedOut && Number(account.forMe) > 0 ? `<span class="account-count" title="For you">${account.forMe > 99 ? '99+' : account.forMe}</span>` : '';
+    return `<button type="button" class="account-row${account.signedOut ? ' signed-out' : ''}" role="menuitemradio" aria-checked="${current}" data-account="${esc(account.id)}"
+      ${account.signedOut ? `title="${esc(account.email || '')} was signed out"` : ''}>
+      <span class="avatar">${appAccountAvatar(account)}</span>
+      <span class="account-names"><span class="account-name">${esc(appAccountName(account))}</span><span class="account-email">${account.signedOut ? 'Sign in again' : esc(account.email || '')}</span></span>
+      ${count}${current ? '<span class="account-check" aria-hidden="true">✓</span>' : ''}</button>`;
+  }).join('');
+  const add = state.canAdd === false
+    ? `<button type="button" class="account-action" role="menuitem" aria-disabled="true" title="${esc(state.addHint || 'This device can’t hold another account.')}">${ICON.plus}<span>Add account</span></button>`
+    : `<button type="button" class="account-action" role="menuitem" data-add-account title="Stay signed in to this one too">${ICON.plus}<span>Add account</span></button>`;
+  return `${rows}<div class="account-sep" role="separator"></div>${add}
+    <a class="account-action" role="menuitem" data-spa href="${profileRoute()}"><span class="account-action-icon" aria-hidden="true">${userAvatarHtml()}</span><span>Profile</span></a>`;
+}
+function paintAccountMenu() {
+  const menu = $('#account-menu');
+  const person = $('.rail-person');
+  if (!person || !appAccounts()) return;
+  const open = menu && !menu.hidden;
+  const slot = person.querySelector('.account-switch, .rail-profile');
+  if (slot) slot.outerHTML = railProfileHtml();
+  wireAccountMenu();
+  if (open) openAccountMenu();
+}
+function openAccountMenu() {
+  const menu = $('#account-menu'), button = $('#rail-profile');
+  if (!menu || !button) return;
+  menu.innerHTML = accountMenuHtml();
+  menu.hidden = false;
+  button.setAttribute('aria-expanded', 'true');
+  (menu.querySelector('[aria-checked="true"]') || menu.querySelector('[role^="menuitem"]'))?.focus({ preventScroll: true });
+  const close = (event) => {
+    if (event.type === 'keydown' && event.key !== 'Escape') return;
+    if (event.type === 'pointerdown' && event.target.closest?.('.account-switch')) return;
+    closeAccountMenu();
+    if (event.type === 'keydown') button.focus();
+  };
+  closeAccountMenu.listener = close;
+  document.addEventListener('pointerdown', close, true);
+  document.addEventListener('keydown', close, true);
+}
+function closeAccountMenu() {
+  const menu = $('#account-menu');
+  if (menu) menu.hidden = true;
+  $('#rail-profile')?.setAttribute('aria-expanded', 'false');
+  if (closeAccountMenu.listener) {
+    document.removeEventListener('pointerdown', closeAccountMenu.listener, true);
+    document.removeEventListener('keydown', closeAccountMenu.listener, true);
+    closeAccountMenu.listener = null;
+  }
+}
+function wireAccountMenu() {
+  const button = $('#rail-profile'), menu = $('#account-menu');
+  if (!button || !menu || button.tagName !== 'BUTTON') return;
+  button.addEventListener('click', () => (menu.hidden ? openAccountMenu() : closeAccountMenu()));
+  menu.addEventListener('keydown', (event) => {
+    if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    const items = [...menu.querySelectorAll('[role^="menuitem"]:not([aria-disabled="true"])')];
+    const at = items.indexOf(document.activeElement);
+    items[(at + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus();
+  });
+  menu.addEventListener('click', (event) => {
+    const row = event.target.closest('[data-account]');
+    const plugin = appAccounts();
+    if (row) {
+      closeAccountMenu();
+      if (row.dataset.account !== S.user?.id) plugin?.use({ id: row.dataset.account }).catch((error) => toast(plainError(error), true));
+      return;
+    }
+    if (event.target.closest('[data-add-account]')) {
+      closeAccountMenu();
+      plugin?.add().catch((error) => toast(plainError(error), true));
+      return;
+    }
+    if (event.target.closest('a[href]')) closeAccountMenu();
+  });
+}
+
+// A link from outside (a notification, io.tavya.app://open, a shared link): the shell
+// says which signed-in account can see it, reading as each one; this page opens it,
+// moves it to that account, asks which one, or says none can.
+async function openLinkInAccount(target, as) {
+  const plugin = appAccounts();
+  if (!plugin) return openPushedUrl(target);
+  const where = await plugin.route({ path: target, ...(as ? { as } : {}) }).catch(() => ({}));
+  if (where.id && where.id !== S.user?.id) return plugin.use({ id: where.id, path: target }).catch((error) => toast(plainError(error), true));
+  if (where.choose?.length) return chooseAccountFor(target, where.choose);
+  if (where.none) return showNoAccountFor(target);
+  openPushedUrl(target);
+}
+function chooseAccountFor(target, ids) {
+  const accounts = ids.map((id) => appAccountList().find((account) => account.id === id)).filter(Boolean);
+  document.querySelector('.account-choose-dialog')?.remove();
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card account-choose-dialog';
+  dialog.setAttribute('aria-labelledby', 'account-choose-title');
+  dialog.innerHTML = `<h2 id="account-choose-title">${target ? 'Open as' : 'Use account'}</h2>
+    <div class="account-choose">${accounts.map((account) => `<button type="button" class="account-row" data-account="${esc(account.id)}">
+      <span class="avatar">${appAccountAvatar(account)}</span><span class="account-names"><span class="account-name">${esc(appAccountName(account))}</span><span class="account-email">${esc(account.email || '')}</span></span>
+      ${account.id === S.user?.id ? '<span class="account-check" aria-hidden="true">✓</span>' : ''}</button>`).join('')}</div>`;
+  document.body.appendChild(dialog);
+  const done = () => { dialog.close(); dialog.remove(); };
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); done(); });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) return done();
+    const row = event.target.closest('[data-account]');
+    if (!row) return;
+    done();
+    if (row.dataset.account === S.user?.id) { if (target) openPushedUrl(target); }
+    else appAccounts()?.use({ id: row.dataset.account, ...(target ? { path: target } : {}) }).catch((error) => toast(plainError(error), true));
+  });
+  dialog.showModal();
+  dialog.querySelector('.account-row')?.focus();
+}
+function showNoAccountFor(target) {
+  closeTaskDom();
+  S.noAccount = { path: target };
+  S.tab = 'no-account';
+  renderRail();
+  renderMain();
+}
+function noAccountView() {
+  const names = appAccountList().filter((account) => !account.signedOut).map(appAccountName);
+  return `<div class="card other-account no-account">
+    <div class="section-h">None of your accounts can see this</div>
+    <p class="setting-muted">Signed in here: ${esc(names.join(', ') || 'none')}.</p>
+    <div class="no-account-actions"><button class="btn sm primary" id="no-account-add" type="button" title="Sign in to the account it was shared with">${ICON.plus}<span>Add account</span></button></div>
+  </div>`;
+}
+function wireNoAccountView() {
+  $('#no-account-add')?.addEventListener('click', () => appAccounts()?.add().catch((error) => toast(plainError(error), true)));
+}
 // A tapped push opens its page in this console, in place (web/service-worker.js; the app's own listener below).
 function openPushedUrl(path) {
   try {
@@ -40833,7 +41129,9 @@ async function enableNativePush() {
 async function saveNativePushToken(token) {
   const previous = nativePushDeviceId();
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'fcm', token,
-    platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}) }) });
+    platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}),
+    // An app that can hold several accounts: this account's row sits beside the others' for the phone's one token.
+    ...(appAccounts() ? { alongside: true } : {}) }) });
   try { localStorage.setItem(NATIVE_PUSH_DEVICE, device.id); } catch {}
   return device;
 }
@@ -40841,7 +41139,8 @@ async function disableNativePush({ signOut = false } = {}) {
   const id = nativePushDeviceId();
   try { localStorage.removeItem(NATIVE_PUSH_DEVICE); if (signOut) localStorage.removeItem(NATIVE_PUSH_ASKED); } catch {}
   if (id) await api(`/api/user/push-subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch((error) => { if (error.status !== 404) throw error; });
-  await nativePlugin('PushNotifications')?.unregister().catch(() => {});
+  // The phone's one token serves every account an app holds: only this account's row goes.
+  if (!appAccounts()) await nativePlugin('PushNotifications')?.unregister().catch(() => {});
 }
 
 // Push in the desktop app (src/collaboration/desktop-push.ts): Electron runs
@@ -40988,7 +41287,7 @@ function openAppLink({ url, path, ask } = {}) {
     } else if (link && link.origin === location.origin) target = `${link.pathname}${link.search}${link.hash}`;
   } catch { return; }
   if (!target.startsWith('/') || target.startsWith('//') || target.startsWith('/\\')) return;
-  openPushedUrl(target);
+  openLinkInAccount(target);
 }
 
 // Share to tavya (Android's share sheet, the iOS Share Extension): the shell
@@ -41098,7 +41397,16 @@ async function wireNativeApp() {
   if (desktopShell()) return;
   const push = nativePlugin('PushNotifications');
   if (!push) return;
-  await push.addListener('pushNotificationActionPerformed', ({ notification }) => openPushedUrl(notification?.data?.url));
+  // A push names the account it is for (`user`): with several here, it opens in that one.
+  await push.addListener('pushNotificationActionPerformed', ({ notification }) => {
+    const { url, user } = notification?.data || {};
+    if (typeof url !== 'string') return;
+    if (!appAccounts()) return openPushedUrl(url);
+    try {
+      const link = new URL(url, location.origin);
+      if (link.origin === location.origin) openLinkInAccount(`${link.pathname}${link.search}${link.hash}`, user);
+    } catch {}
+  });
   // FCM hands a new token whenever it rotates one (and at every register): the server gets it, replacing the old.
   await push.addListener('registration', ({ value }) => {
     if (value && nativePushDeviceId() && !nativePushEnabling) saveNativePushToken(value).catch(() => {});
@@ -41166,26 +41474,38 @@ const APP_CLIENTS = { [APP_CLIENT_ID]: { label: 'Phone', where: 'on your phone' 
   'tavya-browser': { label: 'Browser', where: 'in this browser', who: 'Agents work here only on sites you allow' } };
 function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
-  document.title = `Sign in · ${siteName()}`;
+  // Several accounts in the app: this page may be adding one, or be one whose sign-in ended.
+  const state = S.appAccounts || {};
+  const ended = state.here ? (state.accounts || []).find((account) => account.id === state.here && account.signedOut) : null;
+  const others = (state.accounts || []).some((account) => account.id !== state.here && !account.signedOut);
+  document.title = `${state.adding ? 'Add account' : 'Sign in'} · ${siteName()}`;
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card app-sign-in">
     <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
-    <button class="btn primary" id="app-sign-in" type="button" title="Opens your browser. New here? Create your account there.">Sign in</button>
+    ${ended ? `<p class="app-sign-in-ended"><span class="avatar">${appAccountAvatar(ended)}</span><span><b>${esc(appAccountName(ended))}</b> was signed out.</span></p>` : ''}
+    <button class="btn primary" id="app-sign-in" type="button" title="${state.adding ? 'Opens your browser. Pick the account to add there.' : 'Opens your browser. New here? Create your account there.'}">${ended ? 'Sign in again' : state.adding ? 'Add account' : 'Sign in'}</button>
+    ${state.adding && others ? '<button class="btn ghost sm" id="app-sign-in-cancel" type="button">Cancel</button>' : ''}
+    ${ended ? `<div class="app-sign-in-more">${others ? '<button class="btn ghost sm" id="app-sign-in-others" type="button">Other accounts</button>' : ''}<button class="btn ghost sm" id="app-sign-in-remove" type="button" title="Forget it on this device">Remove</button></div>` : ''}
     <p class="auth-err" id="app-sign-in-err" role="alert">${esc(error)}</p>
   </div></div>`;
   $('#app-sign-in').addEventListener('click', async (event) => {
     event.currentTarget.disabled = true;
-    try { await appSignIn(); }
+    try { await appSignIn({ hint: ended?.id, choose: !!state.adding || others }); }
     catch (error) { renderAppSignIn(plainError(error)); }
   });
+  $('#app-sign-in-cancel')?.addEventListener('click', () => appAccounts()?.cancelAdd().catch(() => {}));
+  $('#app-sign-in-others')?.addEventListener('click', () => chooseAccountFor(null, (state.accounts || []).filter((account) => account.id !== state.here && !account.signedOut).map((account) => account.id)));
+  $('#app-sign-in-remove')?.addEventListener('click', () => appAccounts()?.remove({ id: ended.id }).catch((error) => toast(plainError(error), true)));
 }
-async function appSignIn() {
+// `hint`: the account to sign in again (the consent page refuses another); `choose`: show whose sign-in it is first.
+async function appSignIn({ hint, choose } = {}) {
   const random = (bytes) => base64url(crypto.getRandomValues(new Uint8Array(bytes)));
   const verifier = random(32), state = random(16);
   const challenge = base64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
   const desktop = !!desktopShell();
   const clientId = desktop ? DESKTOP_CLIENT_ID : APP_CLIENT_ID;
   const authorize = `${location.origin}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: clientId,
-    redirect_uri: desktop ? DESKTOP_REDIRECT_URI : APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state })}`;
+    redirect_uri: desktop ? DESKTOP_REDIRECT_URI : APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state,
+    ...(hint ? { login_hint: hint } : choose ? { prompt: 'select_account' } : {}) })}`;
   const signIn = nativePlugin('TavyaSignIn');
   let back;
   try { back = new URL((await signIn.open({ url: authorize, callbackScheme: 'io.tavya.app' })).url); }
@@ -42853,6 +43173,9 @@ function wireProfileView() {
     await forgetAppIdentity();
     forgetMyDrafts();
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+    // An app holding several accounts signs out of this one only: it drops this account's storage and shows
+    // the next account, or Sign in when none is left (wiki features/apps-multi-account).
+    if (appAccounts() && S.user?.id) { try { await appAccounts().remove({ id: S.user.id }); return; } catch {} }
     location.reload();
   });
 }
@@ -48355,16 +48678,11 @@ async function renderDeviceApproval() {
       history.replaceState({ kx: 1 }, '', `/device?code=${encodeURIComponent(request.userCode)}`);
       // Who approves, and a way to approve as another account (the CLI adds one account per approval).
       const approver = request.approver || {};
-      const who = [approver.name, approver.email && approver.email !== approver.name ? approver.email : ''].filter(Boolean).join(' · ');
       $('#device-detail').innerHTML = `<p class="grant-who"><b>${esc(request.deviceName || request.client?.name || 'A device')}</b>
         <span class="task-sub">${esc(request.client?.name || '')}</span> ${grantClientChip(request.client)}</p>
-        <p class="grant-as task-sub">${who ? `As <b>${esc(who)}</b> · ` : ''}<a href="#" id="device-other">Use another account</a></p>
+        ${grantAsMarkup(approver)}
         ${request.forAnotherAccount ? '' : grantLimitMarkup(levels, projects, request.requested || {})}`;
-      $('#device-other').addEventListener('click', async (event) => {
-        event.preventDefault();
-        try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
-        location.reload();
-      });
+      wireGrantAs();
       $('#device-continue').hidden = true;
       $('.grant-actions').hidden = false;
       if (request.forAnotherAccount) {
@@ -48392,6 +48710,22 @@ async function renderDeviceApproval() {
   if (initial) await lookup(); else input.focus();
 }
 
+// Who allows a sign-in, and a way to allow it as another account (the CLI and the apps add one account per sign-in).
+function grantAsMarkup(approver) {
+  const who = [approver?.name, approver?.email && approver.email !== approver.name ? approver.email : ''].filter(Boolean).join(' · ');
+  return `<p class="grant-as task-sub">${who ? `As <b>${esc(who)}</b> · ` : ''}<a href="#" id="grant-other">Use another account</a></p>`;
+}
+function wireGrantAs() {
+  $('#grant-other')?.addEventListener('click', async (event) => {
+    event.preventDefault();
+    try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+    // An app holding several accounts signs out of this one only: it drops this account's storage and shows
+    // the next account, or Sign in when none is left (wiki features/apps-multi-account).
+    if (appAccounts() && S.user?.id) { try { await appAccounts().remove({ id: S.user.id }); return; } catch {} }
+    location.reload();
+  });
+}
+
 async function renderOAuthConsent() {
   document.title = `Allow access · ${siteName()}`;
   const id = new URLSearchParams(location.search).get('request') || '';
@@ -48404,10 +48738,12 @@ async function renderOAuthConsent() {
   const app = APP_CLIENTS[client.id];
   const phone = !!app;
   grantFrame(`<h1 class="grant-title">${phone ? `${siteNameMarkup()} ${app.where}` : esc(client.name || 'An app')}</h1>
-    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? app.who || 'Sign the app in as you' : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
-    <div id="consent-limit">${phone ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
-    <div class="grant-actions"><button class="btn primary" id="consent-allow">Allow</button><button class="btn" id="consent-deny">Deny</button></div>
-    <p class="grant-msg" id="grant-msg" role="alert"></p>`);
+    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? app.who || (request.approver ? '' : 'Sign the app in as you') : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
+    ${grantAsMarkup(request.approver)}
+    <div id="consent-limit">${phone || request.forAnotherAccount ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
+    <div class="grant-actions"><button class="btn primary" id="consent-allow"${request.forAnotherAccount ? ' hidden' : ''}>Allow</button><button class="btn" id="consent-deny">Deny</button></div>
+    <p class="grant-msg" id="grant-msg" role="alert">${request.forAnotherAccount ? 'This sign-in is for another account. Use another account to allow it.' : ''}</p>`);
+  wireGrantAs();
   wireGrantLimit($('#consent-limit'), request.levels || [], projects);
   const decide = async (decision) => {
     $('#consent-allow').disabled = $('#consent-deny').disabled = true;

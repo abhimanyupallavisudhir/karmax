@@ -73,6 +73,8 @@ dependencies {
     // TavyaSignIn opens sign-in in a Custom Tab.
     implementation "androidx.browser:browser:$androidxBrowserVersion"
     implementation project(':capacitor-android')
+    // Several accounts: a WebView profile each (androidx.webkit ProfileStore, MULTI_PROFILE).
+    implementation "androidx.webkit:webkit:$androidxWebkitVersion"
     // TavyaMessagingService extends the push plugin's FCM service.
     implementation "com.google.firebase:firebase-messaging:$firebaseMessagingVersion"
     // Camera backup runs in WorkManager (CameraBackupWorker): with the app closed, after a reboot.

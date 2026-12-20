@@ -35,8 +35,8 @@ const ctx = vm.createContext({
 });
 vm.runInContext([constant('PARKED_WAITS'), constant('URGENCY_LEVELS'),
   ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou',
-    'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'taskLabel', 'viewStatusHtml', 'needsOnlyHtml', 'stageIndicator', 'stagePickerHtml', 'retireMove',
-    'urgencyRank', 'urgencyChip', 'taskRow', 'askActionHtml', 'statusItemBodyHtml', 'conversationApprovalRequests', 'askDecidable'].map(fn)].join('\n'), ctx);
+    'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'needsOnlyHtml', 'stageIndicator', 'stagePickerHtml', 'retireMove',
+    'urgencyRank', 'urgencyChip', 'taskRow', 'askActionHtml', 'statusItemBodyHtml', 'conversationApprovalRequests', 'authorizerDecidedRows', 'askDecidable'].map(fn)].join('\n'), ctx);
 const labels = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
 const urgency = (html) => html.match(/urgency-chip (\w+)/)?.[1] || '';
 // The header's stage picker shows its label in its first option.
@@ -140,7 +140,7 @@ test('an ask no message makes keeps every button: an error hold, a spend with fu
 });
 
 test('opening a task shows the ask its conversation does not make', () => {
-  vm.runInContext([fn('silentAsk'), fn('sortedTodos'), constant('itemSection'), constant('todoClosed')].join('\n'), ctx);
+  vm.runInContext([fn('silentAsk'), fn('holdUntil'), fn('statusHeldItem'), fn('sortedTodos'), constant('itemSection'), constant('todoClosed')].join('\n'), ctx);
   const said = { id: 'm1', role: 'agent', text: 'Buying the domain.', ts: 100 };
   const spend = { id: 'spend:sp_1', kind: 'spend', requestId: 'sp_1', section: 'you', createdAt: 200, done: false };
   const view = (items, extra = {}) => ({ status: 'waiting', messages: [said], todos: { items }, ...extra });

@@ -59,6 +59,8 @@ public class TavyaPhonePlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func setContext(_ call: CAPPluginCall) {
         PhoneContext.organizationId = call.getString("organizationId").flatMap { $0.isEmpty ? nil : $0 }
+        // The front account's For me, for the account menu's counts (wiki features/apps-multi-account).
+        if PhoneContext.organizationId != nil, let forMe = call.getInt("forMe") { AccountsStore.shared.setForMe(slot: AccountsStore.front, forMe) }
         call.resolve()
     }
 
@@ -72,6 +74,7 @@ public class TavyaPhonePlugin: CAPPlugin, CAPBridgedPlugin {
 }
 
 /// The organization the person last used in the app: where Siri asks and reads For me.
+/// The account in front's: a switch of account forgets it until the new console says.
 enum PhoneContext {
     static var organizationId: String? {
         get { TavyaShared.defaults.string(forKey: "organizationId") }
@@ -91,6 +94,9 @@ enum TavyaLinks {
     static func open(_ url: URL) {
         if ready { post(url) } else { pending.append(url) }
     }
+
+    /// The bridge is being replaced (another account is shown): links wait for the next one.
+    static func bridgeGone() { ready = false }
 
     /// The bridge and its plugins are loaded (TavyaBridgeViewController).
     static func bridgeReady() {
