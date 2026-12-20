@@ -183,8 +183,9 @@ jobs:
         run: |
           .github/actions/apt-sources/retry.sh sudo apt-get install -y --no-install-recommends bison
           tar -xzf "$RUNNER_TEMP/bash-3.2.57.tar.gz" -C "$RUNNER_TEMP"
-          # Its shipped parser predates its own patches: regenerated with bison. GNU C89, as its era's compilers.
-          (cd "$RUNNER_TEMP/bash-3.2.57" && rm -f y.tab.c y.tab.h && CFLAGS="-O2 -std=gnu89 -Wno-error" ./configure --quiet --without-bash-malloc && make -s -j4)
+          # Its shipped parser predates its own patches: regenerated with bison. GNU C89, as its era's compilers,
+          # in CC itself: its build tools (mkbuiltins…) take CC but not CFLAGS, and GCC 15's default C23 rejects them.
+          (cd "$RUNNER_TEMP/bash-3.2.57" && rm -f y.tab.c y.tab.h && CC="gcc -std=gnu89" CFLAGS="-O2 -Wno-error" ./configure --quiet --without-bash-malloc && make -s -j4)
           TAVYA_TEST_SHELLS=require TAVYA_TEST_BASH32="$RUNNER_TEMP/bash-3.2.57/bash" npx vitest run tests/cli-completion-shells.test.ts
 
       # WebDAV interoperability (tests/webdav-interop.test.ts, wiki features/project-files § WebDAV):

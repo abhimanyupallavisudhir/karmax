@@ -163,6 +163,8 @@ describe('in the real shells', () => {
     const { TAVYA_ACCOUNT: _account, TAVYA_URL: _url, KARMAX_GATEWAY_URL: _gateway, TAVYA_TOKEN: _token, KARMAX_TOKEN: _karmax, ...rest } = process.env;
     env = { ...rest, HOME: home, ZDOTDIR: home, XDG_CONFIG_HOME: path.join(home, '.config'), PATH: `${bin}:${process.env.PATH}`, TERM: 'xterm',
       TAVYA_CONFIG_DIR: config, TAVYA_COMPLETION_DIR: cache, TAVYA_COMPLETION_REFRESH: '0', TAVYA_NO_UPDATE_CHECK: '1', LANG: 'C.UTF-8' };
+    // Ubuntu's /etc/zsh/zshrc runs compinit (without -i) unless this is set: plain zsh, as on macOS, runs none.
+    fs.writeFileSync(path.join(home, '.zshenv'), 'skip_global_compinit=1\n');
     for (const shell of ['bash', 'zsh', 'fish']) {
       const run = spawnSync(path.join(bin, 'tavya'), ['completion', '--install', shell], { encoding: 'utf8', env });
       expect(run.status, run.stderr).toBe(0);
@@ -239,6 +241,7 @@ _tavya; for r in "\${COMPREPLY[@]}"; do printf '[%s]\\n' "$r"; done`;
     fs.writeFileSync(path.join(fpath, '_tavya'), SCRIPTS.zsh!);
     const zdot = path.join(temp, 'zdot-fpath');
     fs.mkdirSync(zdot, { recursive: true });
+    fs.writeFileSync(path.join(zdot, '.zshenv'), 'skip_global_compinit=1\n');
     fs.writeFileSync(path.join(zdot, '.zshrc'), `PROMPT='> '\nfpath=(${fpath} $fpath)\nautoload -Uz compinit && compinit -i -d ${zdot}/.zcompdump\n`);
     const saved = env.ZDOTDIR;
     env.ZDOTDIR = zdot;
