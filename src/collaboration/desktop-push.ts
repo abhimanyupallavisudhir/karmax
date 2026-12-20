@@ -20,13 +20,17 @@ interface Sink { userId: string; send: (message: DesktopPushMessage) => boolean 
 
 export class DesktopPushSockets {
   private byDevice = new Map<string, Set<Sink>>();
+  /** A device's first socket announced it (the app opened, or came back online): its missed rings are sent to it (PushDeliveryAdapter.catchUpDesktop). */
+  onArrive?: (userId: string, deviceId: string) => Promise<unknown>;
 
   /** A socket of `userId` that announced `deviceId`; the returned function forgets it. */
   announce(deviceId: string, userId: string, send: Sink['send']): () => void {
     const sink: Sink = { userId, send };
     let sinks = this.byDevice.get(deviceId);
     if (!sinks) this.byDevice.set(deviceId, sinks = new Set());
+    const first = !sinks.size;
     sinks.add(sink);
+    if (first) void this.onArrive?.(userId, deviceId)?.catch(() => undefined);
     return () => {
       sinks!.delete(sink);
       if (!sinks!.size && this.byDevice.get(deviceId) === sinks) this.byDevice.delete(deviceId);

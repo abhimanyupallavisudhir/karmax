@@ -14,6 +14,7 @@
 import type http from 'node:http';
 import type { WebSocket } from 'ws';
 import type { Store } from '../store/db.js';
+import { onceGiven } from '../platform/browser-connections.js';
 import type { AppGrants } from '../auth/app-grants.js';
 import { BROWSER_CLIENT_ID } from '../auth/oauth-server.js';
 import { requireHumanSubject, actorPrincipal, type CallerIdentity } from '../platform/identity.js';
@@ -139,10 +140,10 @@ export class PersonBrowserRoutes {
       case 'handover-options': return handovers.options(userId, String(message.url ?? ''));
       case 'handover-key': return handovers.key(userId, taskId);
       case 'handover-give': {
-        const given = await handovers.give(userId, { taskId, site: String(message.site ?? ''), scope: message.scope === 'mine' ? 'mine' : 'task',
-          ...(message.sealed ? { sealed: message.sealed as never } : {}), ...(message.session ? { session: message.session } : {}),
-          from: connection.device.browser }, by);
-        return given;
+        // Sent again after a drop (same giveId): the first answer, not a second sign-in (wiki features/person-devices § 5).
+        return onceGiven(this.deps.store, userId, message.giveId, () => handovers.give(userId, { taskId, site: String(message.site ?? ''),
+          scope: message.scope === 'mine' ? 'mine' : 'task', ...(message.sealed ? { sealed: message.sealed as never } : {}),
+          ...(message.session ? { session: message.session } : {}), from: connection.device.browser }, by));
       }
       case 'handover-list': return { given: await handovers.list(userId) };
       case 'handover-revoke': return handovers.revoke(userId, String(message.itemId ?? ''), by);

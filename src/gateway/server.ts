@@ -2506,6 +2506,7 @@ export class Gateway {
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
     const relayApi = this.deps.api && 'relayNotice' in this.deps.api ? this.deps.api : undefined;
     this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens, devices: this.personDevices,
+      besideAnotherApp: () => !this.handedOff && (this.deps.besideAnotherApp?.() ?? false),
       // Notes only (a drop, a move, back for a task told of the drop): a task waiting on the relay is woken by personDevices.
       ...(relayApi ? { presence: { tell: (taskId, text, opts) => relayApi.relayNotice(taskId, text, opts) } } : {}) });
     const relayHub = this.relayHub;
@@ -15849,7 +15850,11 @@ export class Gateway {
     const { vault, item, taskId } = args;
     const h = item.handover!;
     const owner = (item.ownerUserId && (await this.deps.store.userDisplayName(item.ownerUserId))) || 'its owner';
-    const again = `ask ${owner} to give it again from their browser (the tavya extension: Give this sign-in)`;
+    // Their browser away (or never set up): they cannot give it again until it is back, so the one step asks for that.
+    const browserHere = !!item.ownerUserId && this.browserHub.online(item.ownerUserId).some((c) => c.helloAt !== undefined);
+    const again = browserHere || !item.ownerUserId ? `ask ${owner} to give it again from their browser (the tavya extension: Give this sign-in)`
+      : `${owner}’s browser is not connected to tavya, so they cannot give it again yet: call person_browser {"action": "ask_person", "person": "${item.ownerUserId}", `
+        + `"why": "Give this task your ${h.site} sign-in again"}: they get one step to install or open the extension, and this task is woken when it is back`;
     const task = await this.deps.store.getTask(taskId);
     const route = !!task && browseViaOf(await this.deps.store.effectiveTaskConfig(task.projectId, taskId).catch(() => undefined)) !== 'off';
     const computer = await this.taskComputer(taskId);

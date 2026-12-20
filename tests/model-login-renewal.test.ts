@@ -447,6 +447,40 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
     expect(await f.renew()).toMatchObject({ status: 'renewed' });
   });
 
+  it('the signer’s browser dropping mid-renewal is said as it is, the task waits for it, and it carries on without a second card', async () => {
+    const f = await fixture({ otherSites: 'ask' });
+    await opened(f);
+    f.online.delete('ada');
+    const away = await f.renew();
+    expect(away).toMatchObject({ status: 'refused', code: 'offline' });
+    expect(away.reason).toMatch(/Allow stands: when you are woken, call renew_model_login again \(no second card\)/);
+    expect(away.reason).not.toMatch(/Waiting for Authorize/);
+    // A durable waiter for Ada's browser (wiki features/person-devices): her browser's hello wakes this task.
+    expect(await f.store.kvGet(`person-device:wait:ada:browser:${f.task.id}`)).toBeDefined();
+    f.online.add('ada');
+    expect(await f.renew()).toMatchObject({ status: 'authorize', page_id: 1 });
+    expect(await f.run('click', { uid: '7', page_id: 1 })).toMatchObject({ status: 'done' });
+    expect(await f.renew()).toMatchObject({ status: 'renewed' });
+    expect(await f.elicitations.records(f.task.id)).toHaveLength(1);
+  });
+
+  it('a browser that drops before the page opened opens it when back, without a second card', async () => {
+    const f = await fixture({ otherSites: 'ask' });
+    const consent = f.consentPage('GOOD');
+    let away = true;
+    // Ada's browser goes away just as the page is to open: the hub answers offline for it.
+    f.respondWith((command) => command.name === 'new_page' && away ? { ok: false, code: 'offline', error: 'The browser is not connected' } : consent(command));
+    await f.renew();
+    await f.elicitations.answer(f.task.id, (await f.card()).id, 'ada', 'accept');
+    const first = await f.renew();
+    expect(first).toMatchObject({ status: 'refused', code: 'offline' });
+    away = false;
+    expect(await f.renew()).toMatchObject({ status: 'opened', page_id: 1 });
+    // Tried twice while it dropped (once more at once, as a page is harmless to open), then once when back.
+    expect(f.sent.filter((c) => c.name === 'new_page')).toHaveLength(3);
+    expect(await f.elicitations.records(f.task.id)).toHaveLength(1);
+  });
+
   it('another task never sees Claude’s code page either', async () => {
     const f = await fixture();
     f.respondWith(() => ({ ok: true, data: { page_id: 3, url: 'https://platform.claude.com/oauth/code/callback?code=SECRETCODE&state=STATE', site: 'claude.com',
