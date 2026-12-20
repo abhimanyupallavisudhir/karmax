@@ -657,6 +657,8 @@ function firstProjectForOrganization(organizationId) {
 function ordinaryProjectForOrganization(organizationId) {
   return (S.projects || []).find((p) => p.organizationId === organizationId && !p.coordinator);
 }
+// What a project's name field says, wherever one is typed (New project, Project settings).
+const PROJECT_PATH_HINT = 'Use slash / for folders, e.g. research/math/p_v_np';
 const COORDINATOR_PROJECT_TIP = 'The organization’s own project, where its CEO and what you Ask live. It can’t be renamed, moved or deleted.';
 // Resolve a URL slug back to a project, optionally scoped to one organization
 // (project slugs need only be unique within their org). Matches the slugified name
@@ -6546,10 +6548,21 @@ async function signInRefusal(res) {
   return /[.!?]$/.test(said) ? said : `${said.charAt(0).toUpperCase()}${said.slice(1)}.`;
 }
 
+// ── Toasts ───────────────────────────────────────────────────────────────────
+// One component for every passing message (wiki features/settings-design § Toasts).
+// How long each kind stays, in ms: an error is often a form's only feedback and
+// may need reading twice; an action (Undo, Reload, Report…) needs time to decide.
+// Twice what they were until 2026-12 (3.2 s, 6.5 s, 9 s): people could not read them.
+const TOAST_MS = { info: 6400, action: 13000, error: 18000 };
+// At most this many at once: a burst of failures drops the oldest, never the page.
+const TOAST_LIMIT = 5;
 function toast(msg, err = false, action) {
   const t = document.createElement('div');
   t.className = 'toast' + (err ? ' err' : '');
+  // Errors interrupt (assertive); the rest wait their turn in #toasts' polite region.
+  if (err) t.setAttribute('role', 'alert');
   const span = document.createElement('span');
+  span.className = 'toast-text';
   span.textContent = err ? plainError(msg) : msg;
   if (msg?.exact || span.textContent !== String(msg)) span.title = String(msg?.exact ?? msg); // the exact text, for whoever reports it
   t.appendChild(span);
@@ -6558,9 +6571,7 @@ function toast(msg, err = false, action) {
   // and is never done for them (it would lose a half-typed message) (pramana#292).
   if (err && !action) action = (S.consoleOutdated ? { label: 'Reload', fn: () => location.reload() } : undefined)
     ?? setupFix(String(msg?.message ?? msg ?? '')) ?? reportAction(msg);
-  // An optional action (e.g. Undo) — gives the toast a clickable button and more
-  // dwell time. Backward-compatible: existing toast(msg[, err]) calls are unchanged.
-  // An action with an `href` is a link (so it opens in a new tab too) instead.
+  // An optional action (e.g. Undo): a button, or a link when it has an `href` (so it opens in a new tab too).
   if (action) {
     const btn = document.createElement(action.href ? 'a' : 'button');
     btn.className = 'toast-action';
@@ -6573,20 +6584,56 @@ function toast(msg, err = false, action) {
     btn.addEventListener('click', () => { setTimeout(() => t.remove()); action.fn?.(); });
     t.appendChild(btn);
   }
-  if (err) {
-    // An error is often a form's only feedback and may need reading twice, so it
-    // dwells longer than a "Saved" and can be dismissed by hand, whatever it offers (Reload, Report).
-    const close = document.createElement('button');
-    close.className = 'toast-dismiss';
-    close.type = 'button';
-    close.setAttribute('aria-label', 'Dismiss');
-    close.textContent = '×';
-    close.addEventListener('click', () => t.remove());
-    t.appendChild(close);
-  }
-  $('#toasts').appendChild(t);
-  setTimeout(() => t.remove(), err ? 9000 : action ? 6500 : 3200);
+  // Only × (or Esc on it) puts a toast away: its text stays selectable for copying.
+  const close = document.createElement('button');
+  close.className = 'toast-dismiss';
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Dismiss');
+  close.textContent = '×';
+  close.addEventListener('click', () => t.remove());
+  t.appendChild(close);
+  t.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); t.remove(); } });
+  const stack = $('#toasts');
+  stack.appendChild(t);
+  const shown = stack.querySelectorAll(':scope > .toast');
+  for (let i = 0; i < shown.length - TOAST_LIMIT; i++) shown[i].remove();
+  dwell(t, err ? TOAST_MS.error : action ? TOAST_MS.action : TOAST_MS.info);
 }
+
+// A message that leaves by itself (a toast, a finished Files tray): a thin bar
+// along its bottom edge runs down its time, and it goes when the bar is empty.
+// The bar's animation is the timer, so the two never drift. It holds while the
+// pointer is on it, focus is in it, text in it is selected or the tab is hidden
+// (WCAG 2.2.1), and resumes with the time that was left.
+const dwelling = new Set();
+function dwell(box, ms, leave = () => box.remove()) {
+  const bar = document.createElement('div'); // not a span: tests read a toast's text as its spans
+  bar.className = 'dwell-bar';
+  bar.setAttribute('aria-hidden', 'true');
+  box.appendChild(bar);
+  const clock = bar.animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0)' }], { duration: ms, easing: 'linear', fill: 'forwards' });
+  const holds = new Set();
+  const entry = { box, sync };
+  function sync() {
+    if (!box.isConnected) { dwelling.delete(entry); clock.cancel(); return; }
+    holds.delete('hidden'); holds.delete('selected');
+    if (document.hidden) holds.add('hidden');
+    const selection = document.getSelection?.();
+    if (selection && !selection.isCollapsed && selection.rangeCount && box.contains(selection.getRangeAt(0).commonAncestorContainer)) holds.add('selected');
+    if (holds.size) { if (clock.playState === 'running') clock.pause(); }
+    else if (clock.playState === 'paused') clock.play();
+  }
+  const hold = (why, on) => { if (on) holds.add(why); else holds.delete(why); sync(); };
+  box.addEventListener('pointerenter', () => hold('pointer', true));
+  box.addEventListener('pointerleave', () => hold('pointer', false));
+  box.addEventListener('focusin', () => hold('focus', true));
+  box.addEventListener('focusout', (event) => { if (!box.contains(event.relatedTarget)) hold('focus', false); });
+  clock.finished.then(() => { dwelling.delete(entry); if (box.isConnected) leave(); }, () => {});
+  dwelling.add(entry);
+  sync();
+  return clock;
+}
+for (const type of ['visibilitychange', 'selectionchange']) globalThis.document?.addEventListener(type, () => { for (const entry of dwelling) entry.sync(); });
 
 // A request that failed where nothing caught it (a handler without its own
 // error path) is still told, instead of failing silently. Only failed
@@ -9832,9 +9879,9 @@ function tasksView() {
       // Done and cancelled tasks archive themselves, so an empty default list
       // does not mean the project has never had a task.
       : `<div class="card queue-empty">No open tasks ${policyTip('Finished tasks move to Archived.')}</div>`;
-  // Home creates in one of its projects; with none yet there is nowhere to put a task.
+  // Home (and the CEO project) creates in one of the organization's projects; with none yet there is nowhere to put a task.
   // A stand-in for the full task form: the field opens it (so does the sidebar's New task).
-  const composer = everywhere || (home && !newTaskProjectId()) ? '' : `
+  const composer = everywhere || (!impliedProjectId() && !newTaskProjectId()) ? '' : `
     <div class="composer">
       <button type="button" class="new-task-field" id="expand-task" data-shortcut="nav.newTaskDefault">New task…</button>
       <button type="button" class="new-task-template" id="new-from-template" data-shortcut="nav.newTask" title="${esc(commandHint('New task from template', 'nav.newTask'))}" aria-label="New task from template">${ICON.template}</button>
@@ -9882,10 +9929,10 @@ function setProjectClause(q, slug) {
 
 // ── Task store: ready-made tasks (src/domain/task-store.ts) ──────────────────
 // An ordinary one runs at once; a repeatable one installs as a series, and is on
-// offer again once that series is deleted. On the organization home they go to
-// the project a new task would.
+// offer again once that series is deleted. On the organization home and the CEO
+// project's page (organizationPage) they go to the project a new task would.
 function storeProjectId() {
-  return S.tab === 'home' ? newTaskProjectId() : S.tab === 'inbox' ? null : S.projectId;
+  return organizationPage() ? newTaskProjectId() : S.tab === 'inbox' ? null : S.projectId;
 }
 // Fetches a project's store (at most one request at a time); resolves whether it changed.
 async function loadTaskStore(projectId, { force = false } = {}) {
@@ -9949,7 +9996,7 @@ function judgeWhereHtml(project) {
 // The project a store row is about: on the organization home, the
 // organization's Authorizer is its CEO project's, and every other row's project is chosen.
 function storeItemProjectId(item) {
-  return S.tab === 'home' && (storeItemIsAvatar(item) || item?.organizationWide) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
+  return organizationPage() && (storeItemIsAvatar(item) || item?.organizationWide) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
 }
 function storeActionHtml(item, projectId) {
   const need = storeNeed(item);
@@ -9966,14 +10013,14 @@ function storeTaskRoute(projectId, id) { return `${projectBase(projectId)}/store
 // row's state and actions there would be about a project nobody chose. With
 // one project there is nobody to ask, so it shows that project's.
 function storeAsksProject() {
-  return S.tab === 'home' && (S.projects || []).filter((project) => project.organizationId === S.organizationId).length > 1;
+  return organizationPage() && (S.projects || []).filter((project) => project.organizationId === S.organizationId).length > 1;
 }
 function storeRowHtml(listed) {
   const avatar = storeItemIsAvatar(listed);
   // On the organization home the Authorizer is the organization's (its CEO
   // project's) until asked otherwise; with no CEO project it can only be a
   // project's, chosen like any other row's.
-  const ceo = avatar && S.tab === 'home' ? organizationCeoProjectId() : null;
+  const ceo = avatar && organizationPage() ? organizationCeoProjectId() : null;
   // An organization-wide automation (the organization's model logins…) is installed in its CEO project, from anywhere.
   const wide = listed.organizationWide ? projectById(organizationCeoProjectId()) : null;
   const home = storeAsksProject() && (!avatar || !ceo) && !wide;
@@ -9990,7 +10037,7 @@ function storeRowHtml(listed) {
   // Where it decides: under its name, once that is settled.
   const where = wide || (avatar && !home && !asksWhere ? projectById(projectId) : null);
   const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
-    : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
+    : organizationPage() ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
   // The project's Authorizer or CEO, once there, opens itself: there is only
   // ever one. The CEO has no form: Install starts it.
   const ceoItem = storeItemIsCeo(item);
@@ -10080,7 +10127,7 @@ function storeViewHtml() {
 function taskStoreForQuery() {
   if (isStoreQuery(S.search)) {
     // On the organization home the Authorizer row is the CEO project's.
-    const ceo = S.tab === 'home' ? organizationCeoProjectId() : null;
+    const ceo = organizationPage() ? organizationCeoProjectId() : null;
     return Promise.all([loadTaskStore(storeProjectId(), { force: true }), ceo && ceo !== storeProjectId() ? loadTaskStore(ceo, { force: true }) : false])
       .then((changed) => changed.some(Boolean));
   }
@@ -10155,7 +10202,7 @@ async function runStoreItem(projectId, id, button) {
     }
     else if (storeItemKept(item || {})) {
       // A project's Authorizer installed from the organization home is not the row's: say where it went.
-      const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
+      const elsewhere = avatar && organizationPage() && projectId !== organizationCeoProjectId();
       toast(elsewhere ? `Installed in ${projectById(projectId)?.name || 'the project'}` : 'Installed', false,
         elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task), { from }) } : undefined);
       renderMain();
@@ -10248,21 +10295,39 @@ function projectLabel(t) {
   return `<span class="task-project" title="${esc(org ? `${org.name} › ${name}` : name)}">${org ? `<span class="task-project-org">${esc(orgSlug(org))}/</span>` : ''}${esc(project.slug || projectSlug(project))}</span>`;
 }
 
-// Where a new task created on an organization's Home goes: the project its
-// query names, else the one last chosen for a new task there, else the project
-// you were last in. A choice is remembered per organization, in this browser.
+// Where a new task goes without asking: the project where you are — its page,
+// one of its tasks, its files — or the one a home narrowed by `project:` names.
+// Never the organization's CEO project: that is the whole organization's
+// (where its CEO and Ask live), so there, as on the organization home, you
+// choose (pickProject), and nothing defaults to it. A project's own CEO is a
+// task of an ordinary project, which stays implied.
+function isCeoProject(projectId) { return !!projectById(projectId)?.coordinator; }
+function impliedProjectId(projectId = placeProjectId()) {
+  return projectById(projectId) && !isCeoProject(projectId) ? projectId : null;
+}
+function placeProjectId() {
+  if (S.tab !== 'home') return S.projectId;
+  const named = queryProjectSlug(S.search);
+  return named ? (S.projects || []).find((p) => p.organizationId === S.organizationId && projectSlug(p) === named)?.id || null : null;
+}
+// A page that stands for the whole organization: its home, or its CEO project's.
+function organizationPage() { return S.tab === 'home' || (S.tab !== 'inbox' && isCeoProject(S.projectId)); }
+
+// Which project new tasks default to where you choose (the home, the CEO
+// project): the one the home's query names, else the one last chosen for a new
+// task in the organization, else the project you were last in, else its first
+// — never its CEO project. A choice is remembered per organization, in this browser.
 const NEW_TASK_PROJECT_KEY = 'karmax-new-task-project';
 function newTaskProjectId(organizationId = S.organizationId) {
-  const inOrganization = (id) => (projectById(id)?.organizationId === organizationId ? id : null);
-  const named = S.tab === 'home' ? queryProjectSlug(S.search) : '';
-  const fromQuery = named && (S.projects || []).find((p) => p.organizationId === organizationId && projectSlug(p) === named)?.id;
+  const ordinary = (id) => (projectById(id)?.organizationId === organizationId && !isCeoProject(id) ? id : null);
   let remembered = null;
   try { remembered = JSON.parse(localStorage.getItem(NEW_TASK_PROJECT_KEY) || '{}')[organizationId]; } catch {}
-  return fromQuery || inOrganization(remembered) || inOrganization(S.projectId) || ordinaryProjectForOrganization(organizationId)?.id || null;
+  return (S.tab === 'home' && ordinary(placeProjectId())) || ordinary(remembered) || ordinary(S.projectId) || ordinaryProjectForOrganization(organizationId)?.id || null;
 }
+// Choosing the CEO project for one task does not make it the default.
 function rememberNewTaskProject(projectId) {
   const organizationId = projectById(projectId)?.organizationId;
-  if (!organizationId) return;
+  if (!organizationId || isCeoProject(projectId)) return;
   try {
     const chosen = JSON.parse(localStorage.getItem(NEW_TASK_PROJECT_KEY) || '{}') || {};
     localStorage.setItem(NEW_TASK_PROJECT_KEY, JSON.stringify({ ...chosen, [organizationId]: projectId }));
@@ -11908,8 +11973,8 @@ function wireTasksView() {
   $('#main').querySelectorAll('.task-row').forEach((r) => r.addEventListener('focus', () => { S.cursorId = rowKey(r); applyCursor(); }));
 }
 
-// The quick composer above a project's list, and above the organization home,
-// where it first asks which project (withNewTaskProject).
+// The quick composer above a project's list, and above the organization home
+// (and the CEO project's), where it first asks which project (withNewTaskProject).
 // `template`: start from a task template instead of the Task defaults alone; a
 // project's own template starts in that project.
 function openNewTaskForm(template, projectId = template?.projectId) {
@@ -11917,7 +11982,8 @@ function openNewTaskForm(template, projectId = template?.projectId) {
   openTaskForm(template?.workflow || NEW_TASK_WORKFLOW, undefined, '', template?.params,
     { projectId, ...(template ? { template } : {}) });
 }
-function newTaskTarget() { return S.tab === 'home' ? newTaskProjectId() : S.projectId; }
+// The project whose templates and defaults to have ready: where you are, else the one the picker would offer first.
+function newTaskTarget() { return impliedProjectId() || newTaskProjectId(); }
 
 // ── message drafts ────────────────────────────────────────────────────────────
 // What someone has half written in a message box (a task's follow-up, Ask) —
@@ -12261,15 +12327,13 @@ function pickProject(placeholder, onPick, keep = () => true) {
     entries: projects.map((project, i) => ({ n: i + 1, name: projectPath(project) || project.name, search: `${projectPath(project)} ${projectSlug(project)}`, project })),
     pick: (entry) => open(entry.project.id) });
 }
-// Runs `then(projectId)` in the project a new task goes to. On the
-// organization home that is a choice, unless its query names a project
-// already; elsewhere it is the project you are in.
-function withNewTaskProject(then) {
-  if (S.tab !== 'home' || queryProjectSlug(S.search)) {
-    const projectId = newTaskTarget();
-    // A task lives in a project: with none yet, make one first.
-    return projectId ? then(projectId) : toast('Create a project first', false, { label: 'New project', fn: () => newProject() });
-  }
+// Runs `then(projectId)` in the project a new task goes to: the one where you
+// are (`projectId`, by default the page's), unless that is none or the CEO
+// project (impliedProjectId) — then a choice, as on the organization home.
+function withNewTaskProject(then, projectId = placeProjectId()) {
+  const implied = impliedProjectId(projectId);
+  if (implied) return then(implied);
+  // A task lives in a project: with none yet, make one first.
   if (!ordinaryProjectForOrganization(S.organizationId)) {
     return toast('Create a project first', false, { label: 'New project', fn: () => newProject() });
   }
@@ -17397,7 +17461,10 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
         toast(`Could not open ${item.name}`, true);
       });
     }
-    if (gallery) dialog.querySelector('.artifact-reader-count').textContent = `${gallery.at + 1} / ${gallery.order.length}`;
+    count();
+    // Focus on something this replaced (a tool, a link in the file) would fall
+    // out of the card, where ← → and Esc no longer reach it: it goes to the file.
+    if (dialog.open && !dialog.contains(document.activeElement)) content.focus({ preventScroll: true });
   };
   // A browser too old for pdf.js hands the file to its own viewer; a signed
   // URL that expired is asked for again, once.
@@ -17427,20 +17494,66 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
       });
     }, handoff);
   }
-  let stepping = 0;
+  // A step answers at once: every press moves the place (the count says where),
+  // and only the newest place's file ever shows. Loading one can take a round
+  // trip (a Review file asks which copy it shows), so the places either side of
+  // the one shown load ahead and show the moment they are stepped to. What
+  // shows is still asked as it opens, never assumed: a file attached again
+  // since it loaded ahead is shown anew once the answer names the new copy.
+  const total = gallery?.order.length || 0;
+  const ahead = new Map(); // place → Promise of its file, as last asked
+  const ask = (place) => {
+    const item = Promise.resolve().then(() => gallery.load(gallery.order[place]));
+    item.catch(() => { if (ahead.get(place) === item) ahead.delete(place); });
+    ahead.set(place, item);
+    return item;
+  };
+  const loadAround = (place) => {
+    const near = new Set([place, (place + 1) % total, (place + total - 1) % total]);
+    for (const key of ahead.keys()) if (!near.has(key)) ahead.delete(key);
+    for (const key of near) {
+      if (key === place || ahead.has(key)) continue;
+      // An image's bytes too, so it shows as soon as it is stepped to.
+      ask(key).then((item) => { if (!closed && item.view === 'image' && item.url) Object.assign(new Image(), { decoding: 'async', src: item.url }); }, () => {});
+    }
+  };
+  const sameFile = (a, b) => a.view === b.view && a.url === b.url && a.text === b.text;
+  let stepping = 0, shownAt = gallery?.at;
+  const count = () => { if (gallery) dialog.querySelector('.artifact-reader-count').textContent = `${gallery.at + 1} / ${total}`; };
+  const loading = (on) => { dialog.classList.toggle('stepping', on); if (on) dialog.setAttribute('aria-busy', 'true'); else dialog.removeAttribute('aria-busy'); };
   const step = async (delta) => {
     if (!gallery) return;
-    const at = (gallery.at + delta + gallery.order.length) % gallery.order.length;
+    const place = (gallery.at + delta + total) % total;
     const ticket = ++stepping;
+    const live = () => !closed && ticket === stepping;
+    const show = (item) => { mount(item); shownAt = place; content.scrollTo?.(0, 0); loading(false); loadAround(place); };
+    gallery.at = place;
+    count();
+    loading(true);
+    const early = ahead.get(place);
+    const asked = ask(place);
+    let shown = null;
     try {
-      const item = await gallery.load(gallery.order[at]);
-      if (closed || ticket !== stepping) return;
-      gallery.at = at;
-      mount(item);
-      content.scrollTo?.(0, 0);
-    } catch (error) { toast(error.message, true); }
+      if (early) {
+        shown = await early.catch(() => null);
+        if (!live()) return;
+        if (shown) show(shown);
+      }
+      const item = await asked;
+      if (!live()) return;
+      if (!shown || !sameFile(shown, item)) show(item);
+    } catch (error) {
+      if (!live()) return;
+      // What could not load is not stepped to: the place goes back to what shows.
+      if (!shown) { gallery.at = shownAt; count(); }
+      toast(error.message, true);
+    } finally {
+      if (ticket === stepping) loading(false);
+    }
   };
-  mount({ name, path, url, view, text, images, refresh, links: places, writer, tex, share });
+  const first = { name, path, url, view, text, images, refresh, links: places, writer, tex, share };
+  mount(first);
+  if (gallery) { ahead.set(gallery.at, Promise.resolve(first)); loadAround(gallery.at); }
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
   // The name, cut to one line, shows whole on a tap (its path is its tooltip).
@@ -17519,7 +17632,9 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
   if (current.view === 'image' && media) await Promise.race([media.decode().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 1000))]);
   document.body.appendChild(dialog);
   dialog.showModal();
-  dialog.querySelector('[data-close]').focus();
+  // The file has the focus, as a reader's page does: the keys are the viewer's
+  // (← → step, ↑ ↓ scroll, Esc closes) and no button lights up at the first one.
+  content.focus({ preventScroll: true });
   return dialog;
 }
 
@@ -29662,8 +29777,9 @@ function filesTray(title, { cancel, background = false } = {}) {
         `<ul class="files-tray-list">${items.map((item) => typeof item === 'string' ? `<li title="${esc(item)}">${esc(item)}</li>`
           : `<li><span title="${esc(item.name)}">${esc(item.name)}</span>${item.tip ? policyTip(item.tip) : ''}</li>`).join('')}</ul>`);
       const close = $t('.files-tray-close');
-      close.setAttribute('aria-label', 'Dismiss'); close.title = 'Dismiss';
-      if (!failed) setTimeout(() => box.remove(), 3500);
+      close.setAttribute('aria-label', 'Dismiss'); close.title = 'Dismiss'; close.hidden = false;
+      // Twice the 3.5 s it once had, like every toast; held while read (dwell).
+      if (!failed) dwell(box, 7000);
     },
     remove() { ended = true; filesTrays.delete(tray); box.remove(); },
     // Nothing moving: no bar.
@@ -32910,8 +33026,7 @@ function filesAgentItems(pid, targets = filesAgentTargets()) {
 // from a project you are not in, one of yours.
 function startTaskWithFiles(pid, refs) {
   const open = (projectId) => openTaskForm(NEW_TASK_WORKFLOW, undefined, '', { projectFiles: refs }, { projectId });
-  if (projectById(pid) && !S.filesShareId) return open(pid);
-  return withNewTaskProject(open);
+  return withNewTaskProject(open, projectById(pid) && !S.filesShareId ? pid : undefined);
 }
 const FILE_REFS_TIP = 'The agent reads these as you can: no more than you may see';
 // Files attached to an Ask or a task, as chips: the name, its path on hover, ✕ removes it.
@@ -34700,8 +34815,8 @@ function settingsView(proj) {
     <div class="card" data-settings-advanced hidden><div class="setting-rows">
       ${proj.coordinator ? `<div class="setting-row"><span class="setting-label">CEO project ${policyTip(COORDINATOR_PROJECT_TIP)}</span>
         <span class="setting-value setting-muted">Permanent</span></div>` : `
-      <div class="setting-row" data-settings-access="project" data-unsaved hidden><span class="setting-label">Name ${policyTip('Use / to put the project in folders, e.g. Clients/Website.')}</span>
-        <span class="setting-value"><input id="project-name" class="setting-input" value="${esc(projectPath(proj))}" placeholder="Folder/Project" aria-label="Project name, including folders"></span>
+      <div class="setting-row" data-settings-access="project" data-unsaved hidden><span class="setting-label">Name ${policyTip(PROJECT_PATH_HINT)}</span>
+        <span class="setting-value"><input id="project-name" class="setting-input" value="${esc(projectPath(proj))}" placeholder="${esc(PROJECT_PATH_HINT)}" aria-label="Project name, including folders"></span>
         <span class="setting-actions"><button class="btn sm primary" id="rename-project" data-unsaved-save>Save</button></span></div>
       <div class="setting-row" data-settings-access="projectTransfer" hidden><span class="setting-label">Organization</span>
         <span class="setting-value">${esc(organizationById(proj.organizationId)?.name || '')}</span>
@@ -46156,7 +46271,7 @@ function newProject(options) {
   const host = document.createElement('div');
   host.innerHTML = `<div class="modal-overlay"><form class="modal-card new-project-dialog" role="dialog" aria-modal="true" aria-labelledby="new-project-title">
     <div class="new-project-head"><b id="new-project-title">New project</b><button class="icon-btn new-project-close" type="button" aria-label="Close">×</button></div>
-    <label class="form-row"><span>Project name ${policyTip('Use / to put it in folders, e.g. Clients/Website.')}</span><input id="new-project-name" aria-label="Project name" placeholder="e.g. Work/Clients/Website" required autocomplete="off" spellcheck="false" value="${esc(folder ? `${folder}/` : '')}"></label>
+    <label class="form-row"><span>Project name</span><input id="new-project-name" aria-label="Project name" placeholder="${esc(PROJECT_PATH_HINT)}" required autocomplete="off" spellcheck="false" value="${esc(folder ? `${folder}/` : '')}"></label>
     <div class="np-default" hidden></div>
     <div class="np-no-github" role="note" hidden></div>
     <div class="np-section np-repos"><div class="np-h">Git &amp; GitHub</div><div class="np-git"><div class="np-loading">Loading…</div></div></div>

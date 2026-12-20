@@ -34,7 +34,7 @@ it('an armed task\'s form shows the task running once its trigger fired, instead
     await page.addInitScript(`new MutationObserver(() => {
       for (const toast of document.querySelectorAll('.toast:not([data-seen])')) {
         toast.dataset.seen = '1';
-        window.recordToast(toast.textContent ?? '');
+        window.recordToast(toast.querySelector('.toast-text')?.textContent ?? '');
       }
     }).observe(document, { childList: true, subtree: true });`);
 

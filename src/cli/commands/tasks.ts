@@ -35,6 +35,20 @@ export async function resolveProject(api: Api, ref: string | undefined, workspac
   throw new CliError('name a project with --project <organization>/<project>, or run this inside a workspace', EXIT.usage);
 }
 
+/** Where `task new` makes a task: the project named, else the workspace's —
+ * unless that is its organization's CEO project, the whole organization's,
+ * which tavya never assumes (as the console's New task does, wiki
+ * features/coordinator § Not the default project): name one, the CEO project too. */
+export async function resolveNewTaskProject(api: Api, ref: string | undefined, workspace?: Workspace): Promise<Target> {
+  const target = await resolveProject(api, ref, workspace);
+  if (ref) return target;
+  const project = await api.get<{ coordinator?: boolean } | null>(`/api/projects/${encodeURIComponent(target.project.id)}`).catch(() => null);
+  if (project?.coordinator) {
+    throw new CliError(`${target.project.name} is the organization's CEO project: name the project with --project <organization>/<project>`, EXIT.usage);
+  }
+  return target;
+}
+
 export function taskUrl(server: string, target: Target, organization?: { name: string; slug?: string }): string {
   return server + taskPath({ id: target.taskId ?? '', num: target.taskNumber, attempt: target.taskAttempt }, target.project, target.organization ?? organization);
 }
@@ -154,7 +168,7 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
     case 'status': return todo(api, rest, out, flags, workspace);
     case 'new': case 'create': {
       const words = rest.join(' ').trim();
-      const target = await resolveProject(api, flags.project, workspace);
+      const target = await resolveNewTaskProject(api, flags.project, workspace);
       const template = flags.template ? await resolveTemplate(api, target.project.id, flags.template) : undefined;
       const separate: string | undefined = flags.prompt ?? (flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8')
         : process.stdin.isTTY ? undefined : (await readStdin()).trim() || undefined);
