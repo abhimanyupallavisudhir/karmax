@@ -552,6 +552,17 @@ before = master `f75fe2104`, after = this change. Wiki `ops/deriver` § Git mirr
 | before | 17.4 s | 17.8 s | 20 / 20 | 20 |
 | after | 17 ms | 17.4 s (each repository's first clone) | 2 / 20 | 2 |
 
+## Autonomy decide() latency (autonomy-decide-*)
+
+`benchmarks/autonomy-decide.ts` (task #1609): one person with 200 exceptions, 20,000 warm calls (tables cached) and 5,000
+cold ones (cache cleared before each call, so every call reads the table and the task chain from the store); E2B 8 vCPU,
+Node 22. Targets p50 < 50 µs, p95 < 2 ms. Wiki `features/autonomy`.
+
+| | warm p50 | warm p95 | cold p50 | cold p95 |
+|---|---|---|---|---|
+| [PostgreSQL](autonomy-decide-postgres.json) | 17 µs | 30 µs | 1.0 ms | 1.9 ms |
+| [SQLite in memory](autonomy-decide-sqlite.json) | 21 µs | 34 µs | 333 µs | 498 µs |
+
 ## Native writer memory (restic-native-write-memory-*)
 
 `benchmarks/restic-native-write-memory.ts`: N large native writes at once, each into its own restic repository, through

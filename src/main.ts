@@ -293,6 +293,12 @@ async function main() {
       console.log(`  • Credential policies: ${policies.rows.length} explainerOnly row(s) written as off${policies.failures.length ? `; ${policies.failures.length} failed (retried at the next boot): ${policies.failures.join('; ')}` : ''}`);
     }
   } catch (error) { console.error(`  • Credential policy migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // The "Agent got it wrong" rule reads "still …" as a correction only beside a word about the agent's own work
+  // (#1633): touches it judged that the new rule does not are given back to the model, or dropped on chats (once).
+  try {
+    const still = await (await import('./platform/attention-still-migration.js')).rejudgeStillCorrections(store);
+    if (still) console.log(`  • Attention "still …" rule: of ${still.judged} touch(es) judged "Agent got it wrong", ${still.unjudged.length} given back to the model, ${still.removed.length} chat follow-up(s) dropped${still.unjudged.length + still.removed.length ? ` (${[...still.unjudged, ...still.removed].join(', ')})` : ''}${still.failures.length ? `; ${still.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Attention "still …" rule migration failed (retried at the next boot): ${(error as Error).message}`); }
   // The store Authorizer approves requests only (wiki features/avatars § The judge): routes that forked it for
   // its Responder/Reviewer duties become plain agents, before any task is made against them (once).
   try {
@@ -334,6 +340,14 @@ async function main() {
     const actions = await (await import('./platform/person-browser-migration.js')).pinOrdinaryActionsForExistingPeople(store);
     if (actions) console.log(`  • Browser “Actions on ordinary sites”: ${actions.pinned} person(s) kept on Ask first, ${actions.kept} stored choice(s) kept, ${actions.allowed} set to Don't ask on request; per organization ${JSON.stringify(actions.byOrganization)}`);
   } catch (error) { console.error(`  • Browser “Actions on ordinary sites” migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Autonomy (wiki features/autonomy): everyone's browser settings become their table — the nearest preset rounded
+  // stricter, cells and site rules kept where stricter, never wider; the owner gets Balanced. Once; its marker holds
+  // the counts per organization and per preset.
+  try {
+    const { createAutonomy } = await import('./platform/autonomy/index.js');
+    const autonomy = await (await import('./platform/autonomy/migration.js')).migrateAutonomyPhase1(store, createAutonomy(store).deps.tables);
+    if (autonomy) console.log(`  • Autonomy: ${autonomy.people} person(s) given a table ${JSON.stringify(autonomy.byPreset)}, ${autonomy.customized} customized, ${autonomy.exceptions} exception(s), ${autonomy.answeredByAuthorizer} answered by an Authorizer → Ask me, ${autonomy.kept} kept; per organization ${JSON.stringify(autonomy.byOrganization)}`);
+  } catch (error) { console.error(`  • Autonomy migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
   try {
@@ -397,6 +411,9 @@ async function main() {
   const readyImages = readyImagesFor({ store, worlds, resources, githubApp, providerConnections,
     log: (line) => console.log(`[ready images] ${line}`) });
   worldLifecycle.readyImages = readyImages;
+  // A waiting world its task's own park left running is parked by that same park, in a workflow of its own (tavya#1599).
+  const { sweptParkStarter } = await import('./temporal/swept-park.js');
+  worldLifecycle.parkWaiting = sweptParkStarter(client, TASK_QUEUE);
   // The project Files page and the wiki's view of a parked task read through
   // one service, so a saved task world is read the same way everywhere.
   const { ProjectFiles, projectRepositoryCredential } = await import('./world/project-files.js');

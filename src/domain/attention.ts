@@ -136,10 +136,16 @@ export function touchDetail(text: string | null | undefined): string | undefined
 
 // A follow-up that says the agent got something wrong. Kept deliberately
 // narrow: a false "wrong" is worse than leaving it to the model.
-const WRONG = /\b(?:that'?s (?:wrong|not (?:it|right|what))|not what i (?:asked|meant|wanted)|you (?:forgot|missed|broke|ignored|didn'?t|did not|misread|misunderstood)|(?:it|this|that) (?:doesn'?t|does not|didn'?t|did not|still doesn'?t) work|still (?:broken|failing|wrong|not working|there|shows?|happens)|wrong (?:file|branch|repo|task|place|one)|why did you|you were supposed to|i (?:said|told you)|undo (?:that|this)|revert (?:that|this)|is (?:a )?bug|doesn'?t (?:look|render|load)|not fixed)\b/i;
+const WRONG = /\b(?:that'?s (?:wrong|not (?:it|right|what))|not what i (?:asked|meant|wanted)|you (?:forgot|missed|broke|ignored|didn'?t|did not|misread|misunderstood)|(?:it|this|that) (?:doesn'?t|does not|didn'?t|did not|still doesn'?t) work|wrong (?:file|branch|repo|task|place|one)|why did you|you were supposed to|i (?:said|told you)|undo (?:that|this)|revert (?:that|this)|is (?:a )?bug|doesn'?t (?:look|render|load)|not fixed)\b/i;
+// "Still …" says something is not as it should be, not whose doing that is: a
+// person asking why a page still shows a label is asking, not correcting (#1633,
+// the owner's question on 2026-12-18). It counts only beside a word about the
+// agent's own work: what it did, said or made ("you said", "your fix", "the PR").
+const STILL = /\bstill (?:broken|failing|wrong|not working|there|shows?|happens)\b/i;
+const OWN_WORK = /\b(?:your|yours|you(?:'ve|'d)|you (?:\w+ed|said|told|made|did|wrote|broke|forgot|built|put|set|ran|took|left|meant|just|already))\b|\b(?:the|this|that|its) (?:fix|pr|pull request|patch|change|changes|commit|deploy|deployment|merge|update|release)\b/i;
 
 /** Whether a person's message corrects the agent (wiki features/attention § Follow-ups). */
-export function saysAgentWasWrong(text: string): boolean { return WRONG.test(text); }
+export function saysAgentWasWrong(text: string): boolean { return WRONG.test(text) || (STILL.test(text) && OWN_WORK.test(text)); }
 
 /** Why a task stopped, from its error, in the few classes a person can act on. */
 export function failureCause(error: string | null | undefined): Judgment {

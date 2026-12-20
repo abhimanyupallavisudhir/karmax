@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Context as activityContext } from '@temporalio/activity';
 import { acquireFileLock, FileLockTimeout } from '../util/file-lock.js';
 import { probeLock } from '../util/lock-probe.js';
-import { holdProcessAnchor } from '../util/process-liveness.js';
+import { holdProcessAnchor, ownerAlive, pidNamespace, thisProcessOwner, type ProcessOwner } from '../util/process-liveness.js';
 
 /** How long an operation on a world waits while another process runs one on
  * it (waking or parking its machine, scanning a large resource: minutes). An
@@ -47,7 +47,7 @@ function ambientActivity(): { signal: AbortSignal; heartbeat: () => void } | und
  * nor any of another container's.
  */
 export class SharedWorldCoordination {
-  private access = new Map<string, { holders: number; lock: Promise<() => void> }>();
+  private access = new Map<string, { holders: number; labels: Map<string, number>; lock: Promise<() => void> }>();
 
   constructor(private directory: string) {
     if (process.platform !== 'linux') throw new Error('shared world coordination requires Linux');
@@ -57,7 +57,7 @@ export class SharedWorldCoordination {
   }
 
   private filename(worldId: string, kind: 'operation' | 'access'): string {
-    return path.join(this.directory, `${crypto.createHash('sha256').update(worldId).digest('hex')}.${kind}.lock`);
+    return path.join(this.directory, `${this.hash(worldId)}.${kind}.lock`);
   }
 
   async operation<T>(worldId: string, work: () => Promise<T>): Promise<T> {
@@ -83,10 +83,11 @@ export class SharedWorldCoordination {
 
   /** Pin `worldId` until the returned release: a shared lock this process
    * takes for its first holder and drops after its last. */
-  async holdAccess(worldId: string): Promise<() => void> {
+  async holdAccess(worldId: string, holder = 'unnamed'): Promise<() => void> {
     let entry = this.access.get(worldId);
     if (!entry) {
-      const created = { holders: 0, lock: acquireFileLock(this.filename(worldId, 'access'), { shared: true }).then((release) => release!) };
+      const created = { holders: 0, labels: new Map<string, number>(),
+        lock: acquireFileLock(this.filename(worldId, 'access'), { shared: true }).then((release) => release!) };
       created.lock.catch(() => { if (this.access.get(worldId) === created) this.access.delete(worldId); });
       this.access.set(worldId, entry = created);
     }
@@ -95,14 +96,64 @@ export class SharedWorldCoordination {
     let release: () => void;
     try { release = await held.lock; }
     catch (error) { held.holders--; throw error; }
+    held.labels.set(holder, (held.labels.get(holder) ?? 0) + 1);
+    this.writeHolders(worldId, held.labels);
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      if (--held.holders > 0) return;
+      const left = (held.labels.get(holder) ?? 1) - 1;
+      if (left > 0) held.labels.set(holder, left); else held.labels.delete(holder);
+      if (--held.holders > 0) { this.writeHolders(worldId, held.labels); return; }
       if (this.access.get(worldId) === held) this.access.delete(worldId);
+      this.writeHolders(worldId, new Map());
       release();
     };
+  }
+
+  /** Who holds `worldId`'s access, in any process: each process that holds it
+   * says so in `holders/<world>.<process>.json` while it does (tavya#1599: a
+   * park in the worker could not tell which gateway request held a world).
+   * A file whose process is gone is removed here, when it is read: a process
+   * that dies holding a world leaves its file until someone asks who holds
+   * that world (its lock went with it). Never throws: labels are evidence,
+   * never a decision. */
+  accessHolders(worldId: string): string[] {
+    const prefix = `${this.hash(worldId)}.`;
+    let names: string[];
+    try { names = fs.readdirSync(this.holdersDirectory).filter((name) => name.startsWith(prefix) && name.endsWith('.json')); }
+    catch { return []; }
+    const found: string[] = [];
+    for (const name of names) {
+      const file = path.join(this.holdersDirectory, name);
+      try {
+        const record = JSON.parse(fs.readFileSync(file, 'utf8')) as { owner: ProcessOwner; labels: string[] };
+        if (!ownerAlive(record.owner)) { fs.rmSync(file, { force: true }); continue; }
+        for (const label of record.labels) found.push(`${label} (pid ${record.owner.owner})`);
+      } catch { /* half-written or just removed */ }
+    }
+    return found;
+  }
+
+  private get holdersDirectory(): string { return path.join(this.directory, 'holders'); }
+
+  private hash(worldId: string): string { return crypto.createHash('sha256').update(worldId).digest('hex'); }
+
+  /** This process's holders of `worldId`, written whole (temporary file, then
+   * rename), or removed when there are none. A failure only loses the label. */
+  private writeHolders(worldId: string, labels: Map<string, number>): void {
+    const file = path.join(this.holdersDirectory, `${this.hash(worldId)}.${pidNamespace() ?? 'host'}-${process.pid}.json`);
+    try {
+      if (!labels.size) { fs.rmSync(file, { force: true }); return; }
+      // An owner another container cannot judge (no namespace, no anchor)
+      // would read as dead there and be removed: write no label instead.
+      let owner: ProcessOwner;
+      try { owner = thisProcessOwner(); } catch { return; }
+      fs.mkdirSync(this.holdersDirectory, { recursive: true, mode: 0o700 });
+      const temporary = `${file}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(temporary, JSON.stringify({ owner, labels: [...labels.keys()] }), { mode: 0o600 });
+      fs.renameSync(temporary, file);
+    } catch { /* evidence only */ }
   }
 
   /** Whether any process pins `worldId`: a lock on its access file. */
