@@ -472,6 +472,7 @@ async function main() {
   // What can reach a person is what these deliver (Store.alertReach; nothing queued for a channel without one).
   store.deliveryChannels = new Set(Object.keys(deliveryAdapters) as DeliveryChannel[]);
   store.desktopOnline = (deviceId) => desktopPush.connected(deviceId) > 0;
+  desktopPush.onArrive = (userId, deviceId) => pushDelivery.catchUpDesktop(userId, deviceId);
   const delivery = new DeliveryDispatcher(store, deliveryAdapters, async (id) => {
     const user = await identity.userById(id);
     return user ? { id: user.id, name: user.name, email: user.email } : undefined;

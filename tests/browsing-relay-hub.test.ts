@@ -58,6 +58,7 @@ function fakeStore(opts: { people?: Record<string, string>; members?: string[]; 
 
 /** The hub behind a WebSocket server, admitting `/ws/relay?user=<id>` and `/ws/relay/task` with a bearer `task:<id>`. */
 async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceMs?: number; signInCheckMs?: number; now?: () => number; pingMs?: number;
+  besideAnotherApp?: () => boolean;
   /** Where each person's relay is seen from now (their network), over the URL's `ip`. */
   network?: Record<string, string>;
   /** Each relay's sign-in re-check (default: none, as for a relay without one). */
@@ -69,7 +70,8 @@ async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceM
   const told: Array<{ taskId: string; text: string; wake: boolean }> = [];
   const hub = new RelayHub({ store: store as any, tokens: { verify: async (token: string) => token.startsWith('task:') && !revoked.has(token)
     ? { taskId: token.slice(5), kind: 'agent' } as any : undefined }, recheckMs: 200, dropGraceMs: opts.dropGraceMs ?? 300,
-    ...(opts.signInCheckMs ? { signInCheckMs: opts.signInCheckMs } : {}), ...(opts.pingMs ? { pingMs: opts.pingMs } : {}), ...(opts.now ? { now: opts.now } : {}), ...(opts.devices ? { devices: opts.devices } : {}),
+    ...(opts.signInCheckMs ? { signInCheckMs: opts.signInCheckMs } : {}), ...(opts.pingMs ? { pingMs: opts.pingMs } : {}),
+    ...(opts.besideAnotherApp ? { besideAnotherApp: opts.besideAnotherApp } : {}), ...(opts.now ? { now: opts.now } : {}), ...(opts.devices ? { devices: opts.devices } : {}),
     presence: { tell: async (taskId, text, { wake }) => { told.push({ taskId, text, wake }); } } });
   const revoked = new Set<string>();
   const server = http.createServer();
@@ -1031,6 +1033,21 @@ describe('a relay a restart left behind', () => {
     const back = relay(again.url, 'ada', { version: 'cli 1.4.22' });
     await until(() => back.handle.status().status === 'online');
     await until(() => again.told.some((t) => t.taskId === 't1' && /is online again/.test(t.text)));
+  });
+
+  it('mid-drain, a relay still on the other app is not reported: it is looked at again once the drain is over', async () => {
+    const store = fakeStore();
+    const now = Date.now();
+    await appendRelayEvents(store as any, 'ada', [{ at: now - 60_000, event: 'online', relay: 'ada-cli', label: 'ada’s laptop', version: 'cli 1.4.11', kind: 'cli' }]);
+    await saveRelayBinding(store as any, 't1', { owner: 'ada', relay: 'ada-cli', ip: '198.51.100.1', label: 'ada’s laptop', at: now, used: now });
+    let draining = true;
+    const { told } = await hubServer(store, { dropGraceMs: 150, besideAnotherApp: () => draining });
+    await new Promise((r) => setTimeout(r, 600));
+    expect(told).toEqual([]);
+    // The old app handed off and its relays did not come here: now it is reported, once.
+    draining = false;
+    await until(() => told.length === 1);
+    expect(told[0]!.text).toMatch(lostText);
   });
 
   it('a killed process (no close recorded) counts too; a relay that comes back within the grace is not reported', async () => {

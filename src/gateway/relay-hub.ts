@@ -180,7 +180,9 @@ export class RelayHub {
     devices?: Pick<PersonDevices, 'online' | 'offline' | 'waitingTasks' | 'openAsk'> & Partial<Pick<PersonDevices, 'wait'>>;
     pingMs?: number; recheckMs?: number; dropGraceMs?: number; signInCheckMs?: number;
     /** At most one write of a person's relay history this often (default RELAY_HISTORY_WRITE_MS). */
-    historyWriteMs?: number }) {
+    historyWriteMs?: number;
+    /** Another app serves beside this one (a deploy drain): a relay a restart left behind may still be connected there. */
+    besideAnotherApp?: () => boolean }) {
     // Every 15 s, and anything a relay sends counts as an answer (its own pings too): a dead one is dropped within 30 s
     // (wiki features/person-devices § 5).
     const ping = setInterval(() => this.heartbeat(), deps.pingMs ?? RELAY_SERVER_PING_MS);
@@ -847,6 +849,14 @@ export class RelayHub {
 
   private async lost(owner: string, last: RelayEvent) {
     if (this.closing || this.online(owner).length) return;
+    // Mid-drain it may still be on the other app (its hand-off closes it, 1012, and it reconnects here): looked at again
+    // after the next grace, never a false "offline" (wiki features/person-devices § 5, G7).
+    if (this.deps.besideAnotherApp?.()) {
+      const timer = setTimeout(() => { this.dropTimers.delete(owner); void this.queue(() => this.lost(owner, last)); }, this.deps.dropGraceMs ?? RELAY_DROP_GRACE_MS);
+      timer.unref();
+      this.dropTimers.set(owner, timer);
+      return;
+    }
     // When it went: when tavya closed it, or (a killed process left it "online") when this one started.
     const at = last.event === 'closed' ? last.at : this.startedAt;
     this.record(owner, { at: this.now(), event: 'lost', relay: last.relay, label: last.label, version: last.version, kind: last.kind });
