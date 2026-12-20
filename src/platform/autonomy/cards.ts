@@ -32,6 +32,15 @@ export function brakeCards(deps: { store: Pick<Store, 'getTask'>; elicitations()
   };
 }
 
+/** Whether a paused tree's card is still open; an expired (its task ended, 7 days), answered or unknown one is not. */
+export function brakeCardOpen(deps: { elicitations(): McpElicitations | undefined }) {
+  return async (record: BrakeRecord): Promise<boolean> => {
+    const elicitations = deps.elicitations();
+    if (!elicitations || !record.card) return true;
+    return (await elicitations.get(record.cardTask ?? record.taskId, record.card.id))?.status === 'open';
+  };
+}
+
 /** An answer to the brake's card: the person's own lets the task go on, or keeps it paused. */
 export async function brakeDecided(brake: BurstBrake | undefined, record: McpElicitation, action: ElicitAction, by: string): Promise<void> {
   if (!brake || record.source.kind !== 'autonomy' || !record.source.connectionId.startsWith(BRAKE_CONNECTION)) return;

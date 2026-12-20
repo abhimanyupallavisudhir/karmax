@@ -41,11 +41,19 @@ const brakePrefix = (owner: string) => `autonomy:brake:${owner}:`;
 export interface BrakeRecord {
   owner: string; taskId: string; state: 'paused' | 'held' | 'clear'; at: number; since?: number;
   card?: { id: string; text: string }; cardTask?: string; actions?: number; recipients?: number; by?: string; summary?: string;
+  /** Paused, and a process is making its card since then: another process's trip waits on that card (one per spike). */
+  making?: number;
 }
 /** Makes the brake's one card for a spike (the gateway: an approval card on the task); its id, and what the agent is told. */
 export type BrakeCard = (input: { actor: Actor; owner: string; root: string; text: string; record: BrakeRecord }) => Promise<{ id: string; text: string }>;
 /** The person let a paused tree go on (its card, Profile, or the brake switched off): its open card is answered, its task told. */
 export type BrakeReleased = (record: BrakeRecord) => Promise<void>;
+/** Whether a paused tree's card is still open: one that expired (its task ended, 7 days), was answered or is unknown is no answer. */
+export type BrakeCardOpen = (record: BrakeRecord) => Promise<boolean>;
+/** How long a trip waits on the card another process is making (then it makes none: the action asks on its own). */
+export const MAKING_MS = 30_000;
+const MAKING_POLL_MS = 50;
+const MAKING_WAIT_MS = 3_000;
 
 /**
  * How long a process trusts what it read of a brake record before reading it again (another process may trip or
@@ -68,7 +76,7 @@ export class BurstBrake {
   private swept = 0;
 
   constructor(private store: Pick<Store, 'kvGet' | 'kvSet' | 'kvCompareAndSet' | 'kvEntries' | 'kvDelete'>, private actions: AgentActions,
-    private options: { now?: () => number; card?: BrakeCard; released?: BrakeReleased } = {}) {}
+    private options: { now?: () => number; card?: BrakeCard; released?: BrakeReleased; cardOpen?: BrakeCardOpen } = {}) {}
 
   private now() { return this.options.now?.() ?? Date.now(); }
 
@@ -91,11 +99,12 @@ export class BurstBrake {
     if (!loading) {
       loading = (async () => {
         // Both at once (one round trip's wait): the pause, and the window, cut at the pause's last release.
-        const [{ record }, all] = await Promise.all([this.read(owner, root), this.actions.window(owner, root, this.now() - BURST.windowMs)]);
+        const [{ raw, record }, all] = await Promise.all([this.read(owner, root), this.actions.window(owner, root, this.now() - BURST.windowMs)]);
         const since = Math.max(this.now() - BURST.windowMs, record?.since ?? 0);
         const rows = all.filter((row) => row.at >= since);
         const count: TaskCount = { owner, taskId: root, since, times: rows.map((r) => r.at), fresh: rows.filter((r) => r.fresh).map((r) => ({ at: r.at, n: r.fresh })),
-          ...(record && record.state !== 'clear' ? { brake: record } : {}), used: this.now(), read: this.now() };
+          used: this.now(), read: this.now() };
+        if (record && record.state !== 'clear') count.brake = await this.live(count, raw!, record);
         this.tasks.set(key, count);
         return count;
       })().finally(() => this.loading.delete(key));
@@ -113,9 +122,9 @@ export class BurstBrake {
   }
 
   private async reread(count: TaskCount): Promise<void> {
-    const { record } = await this.read(count.owner, count.taskId);
+    const { raw, record } = await this.read(count.owner, count.taskId);
     count.read = this.now();
-    if (record && record.state !== 'clear') { count.brake = record; return; }
+    if (record && record.state !== 'clear') { count.brake = await this.live(count, raw!, record); return; }
     count.brake = undefined;
     // Released elsewhere: its window starts again there, so here too.
     if (record?.since && record.since > count.since) {
@@ -123,6 +132,20 @@ export class BurstBrake {
       count.times = count.times.filter((at) => at >= record.since!);
       count.fresh = count.fresh.filter((f) => f.at >= record.since!);
     }
+  }
+
+  /**
+   * A paused tree's card that is no longer open (expired with its task, or after 7 days; answered or gone without
+   * the brake hearing) is dropped like a Cancel: the next outward action makes a fresh one. Checked as often as the
+   * record is re-read, never more than once a second.
+   */
+  private async live(count: TaskCount, raw: string, record: BrakeRecord): Promise<BrakeRecord> {
+    if (record.state !== 'paused' || !record.card || !this.options.cardOpen) return record;
+    const open = await this.options.cardOpen(record).catch(() => true);
+    if (open) return record;
+    const { card: _card, making: _making, ...rest } = record;
+    await this.store.kvCompareAndSet(brakeKey(count.owner, count.taskId), raw, JSON.stringify(rest));
+    return rest;
   }
 
   /**
@@ -207,7 +230,14 @@ export class BurstBrake {
         count.brake = current; count.read = this.now();
         return { ...(current.card ? { card: current.card } : {}), ...(current.state === 'held' ? { held: true as const } : {}), summary: current.summary ?? '' };
       }
-      const record: BrakeRecord = { owner: count.owner, taskId: count.taskId, state: 'paused', at: this.now(), cardTask: actor.taskId, ...what };
+      // Another process is making this spike's card: wait on it (one card per spike), a few seconds at most.
+      if (current?.state === 'paused' && current.making && this.now() - current.making < MAKING_MS) {
+        const waited = await this.cardMade(count, current.making);
+        if (waited) return waited;
+        count.brake = current; count.read = this.now();
+        return { summary: current.summary ?? what.summary };
+      }
+      const record: BrakeRecord = { owner: count.owner, taskId: count.taskId, state: 'paused', at: this.now(), making: this.now(), cardTask: actor.taskId, ...what };
       const json = JSON.stringify(record);
       if (!(await this.store.kvCompareAndSet(key, raw, json))) continue;
       count.brake = record; count.read = this.now();
@@ -215,15 +245,27 @@ export class BurstBrake {
         console.warn('[autonomy] the burst brake could not make its card:', error instanceof Error ? error.message : String(error));
         return undefined;
       });
-      if (card) {
-        const carded: BrakeRecord = { ...record, card };
-        // Only over what it wrote: released (or answered) meanwhile, that stands.
-        if (await this.store.kvCompareAndSet(key, json, JSON.stringify(carded))) count.brake = carded;
-        else { count.read = 0; await this.fresh(count); }
-      }
+      // Only over what it wrote: released (or answered) meanwhile, that stands. No card: the next action tries again.
+      const { making: _making, ...made } = record;
+      const carded: BrakeRecord = card ? { ...made, card } : made;
+      if (await this.store.kvCompareAndSet(key, json, JSON.stringify(carded))) count.brake = carded;
+      else { count.read = 0; await this.fresh(count); }
       return { ...(card ? { card } : {}), summary: what.summary };
     }
     return { summary: what.summary };
+  }
+
+  /** The card another process started making at `making`: what it says once made (or the tree's pause otherwise). */
+  private async cardMade(count: TaskCount, making: number) {
+    for (let waited = 0; waited < MAKING_WAIT_MS; waited += MAKING_POLL_MS) {
+      await new Promise((resolve) => setTimeout(resolve, MAKING_POLL_MS));
+      const { record } = await this.read(count.owner, count.taskId);
+      if (record?.state === 'paused' && record.making === making) continue;
+      if (!record || record.state === 'clear' || (record.state === 'paused' && !record.card)) return undefined;
+      count.brake = record; count.read = this.now();
+      return { ...(record.card ? { card: record.card } : {}), ...(record.state === 'held' ? { held: true as const } : {}), summary: record.summary ?? '' };
+    }
+    return undefined;
   }
 
   /**
@@ -237,7 +279,7 @@ export class BurstBrake {
     await this.serial(`${owner}:${root}`, async () => {
       const { raw, record } = await this.read(owner, root);
       if (!record || record.state !== 'paused' || (cardId && record.card && record.card.id !== cardId)) return;
-      const next: BrakeRecord = action === 'decline' ? { ...record, state: 'held', by, at: this.now() } : (({ card: _card, ...rest }) => rest)(record);
+      const next: BrakeRecord = action === 'decline' ? { ...record, state: 'held', by, at: this.now() } : (({ card: _card, making: _making, ...rest }) => rest)(record);
       if (!(await this.store.kvCompareAndSet(brakeKey(owner, root), raw, JSON.stringify(next)))) return;
       const count = this.tasks.get(`${owner}:${root}`);
       if (count) { count.brake = next; count.read = this.now(); }

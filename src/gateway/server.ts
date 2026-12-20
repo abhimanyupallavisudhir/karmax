@@ -191,7 +191,7 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
-import { brakeCards, brakeDecided, brakeReleased } from '../platform/autonomy/cards.js';
+import { brakeCardOpen, brakeCards, brakeDecided, brakeReleased } from '../platform/autonomy/cards.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
@@ -1480,6 +1480,7 @@ export class Gateway {
     },
       // The burst brake's one card per spike (wiki features/autonomy § Burst brake).
       brakeCard: brakeCards({ store: deps.store, elicitations: () => this.elicitations() }),
+      brakeCardOpen: brakeCardOpen({ elicitations: () => this.elicitations() }),
       brakeReleased: brakeReleased({ elicitations: () => this.elicitations(), tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) }) });
     // Stop all, or the person letting agents act again: every task working for them hears it at once (wiki features/autonomy § Stop all).
     this.autonomy.deps.tables.onChange(async (scope, before, after) => {

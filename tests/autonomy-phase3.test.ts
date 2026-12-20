@@ -394,6 +394,60 @@ describe.each(storeBackends)('phase 3 review: the brake across processes, cancel
     } finally { await store.close(); }
   });
 
+  it('a card that expired (its task ended, or 7 days) is no answer: the tree’s next outward action gets a fresh card, never a wait on the dead one', async () => {
+    const store = await open();
+    try {
+      const project = await store.createProject('Expiry');
+      const root = await store.createTask({ projectId: project.id, title: 'Lead', workflow: 'just-do', workflowVersion: '1', params: { prompt: '' } });
+      const sub = await store.createTask({ projectId: project.id, title: 'Sub', workflow: 'just-do', workflowVersion: '1', params: { prompt: '' }, parentTaskId: root.id,
+        createdBy: { kind: 'task-agent', taskId: root.id } as never });
+      const open = new Set<string>();
+      const cards: string[] = [];
+      const autonomy = createAutonomy(store, {
+        brakeCard: async ({ actor }) => { const id = `card_${cards.length + 1}`; cards.push(actor.taskId); open.add(id); return { id, text: `Waiting on ${id}` }; },
+        brakeCardOpen: async (record) => !!record.card && open.has(record.card.id),
+      });
+      await autonomy.deps.tables.change(ada, (t) => ({ ...t, preset: 'full', cells: {} }), asPerson);
+      await burst(autonomy, actorOf(sub.id), 1, BURST.actions);
+      expect(await autonomy.decide(actorOf(sub.id), send(21))).toMatchObject({ verdict: 'ask', cause: 'brake', asked: { card: 'card_1' } });
+      expect(await autonomy.decide(actorOf(root.id), send(22))).toMatchObject({ asked: { card: 'card_1' } });
+      // The sub-task ends: its open cards expire (mcp-elicitations), and nobody answers the brake.
+      open.delete('card_1');
+      await later(1_100);
+      expect(await autonomy.decide(actorOf(root.id), send(23))).toMatchObject({ verdict: 'ask', cause: 'brake', asked: { card: 'card_2' } });
+      expect(cards).toEqual([sub.id, root.id]);
+      expect(await autonomy.decide(actorOf(root.id), send(24))).toMatchObject({ asked: { card: 'card_2' } });
+      expect(cards).toHaveLength(2);
+    } finally { await store.close(); }
+  });
+
+  it('two processes tripping one spike make one card: the second waits on the card the first is making', async () => {
+    const store = await open();
+    try {
+      const made: string[] = [];
+      const make = (name: string, slow: number) => createAutonomy(store, {
+        brakeCard: async () => { await later(slow); made.push(name); return { id: `${name}_card`, text: `Waiting on ${name}` }; },
+      });
+      const a = make('a', 400);
+      const b = make('b', 0);
+      await a.deps.tables.change(ada, (t) => ({ ...t, preset: 'full', cells: {} }), asPerson);
+      const actor = actorOf('task_two');
+      await burst(a, actor, 1, BURST.actions);
+      await a.deps.actions!.flush();
+      const first = a.decide(actor, send(21));
+      await later(100);
+      // B has never counted this tree: it loads the 20 from the log, and its action is the 21st too.
+      const second = await b.decide(actor, send(22));
+      expect(await first).toMatchObject({ verdict: 'ask', cause: 'brake', asked: { card: 'a_card' } });
+      expect(second).toMatchObject({ verdict: 'ask', cause: 'brake', asked: { card: 'a_card' } });
+      expect(made).toEqual(['a']);
+      // Declining A's card holds the tree everywhere.
+      await b.deps.brake!.answered('ada', 'task_two', 'decline', 'user:ada', 'a_card');
+      await later(1_100);
+      expect((await a.decide(actor, send(23))).verdict).toBe('block');
+    } finally { await store.close(); }
+  });
+
   it('a task’s sub-tasks count with it (at its root), and the whole tree waits on one card naming the root', async () => {
     const store = await open();
     try {

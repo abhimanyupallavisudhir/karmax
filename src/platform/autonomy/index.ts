@@ -10,7 +10,7 @@ import { personalAvatar } from '../personal-owner.js';
 import { Autonomy, type MoneyLedger } from './decide.js';
 import { AutonomyTables } from './tables.js';
 import { AgentActions } from './actions.js';
-import { BurstBrake, type BrakeCard, type BrakeReleased } from './brake.js';
+import { BurstBrake, type BrakeCard, type BrakeReleased, type BrakeCardOpen } from './brake.js';
 import { legacySettings, OWNER_BALANCED, type LegacyBrowser } from './migration.js';
 
 export interface AutonomyWiring {
@@ -23,6 +23,8 @@ export interface AutonomyWiring {
   brakeCard?: BrakeCard;
   /** A tree the person let go on: its open card answered, its task told (the gateway). */
   brakeReleased?: BrakeReleased;
+  /** Whether a paused tree's card is still open (an expired, answered or unknown one is no answer: a fresh card is made). */
+  brakeCardOpen?: BrakeCardOpen;
 }
 
 /** The task an agent's principal acts in (`task-agent:<task>:<role>`, `task:<task>`), if it is one. */
@@ -80,7 +82,8 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
     },
   });
   const actions = new AgentActions(store, { tables });
-  const brake = new BurstBrake(store, actions, { ...(wiring.brakeCard ? { card: wiring.brakeCard } : {}), ...(wiring.brakeReleased ? { released: wiring.brakeReleased } : {}) });
+  const brake = new BurstBrake(store, actions, { ...(wiring.brakeCard ? { card: wiring.brakeCard } : {}), ...(wiring.brakeReleased ? { released: wiring.brakeReleased } : {}),
+    ...(wiring.brakeCardOpen ? { cardOpen: wiring.brakeCardOpen } : {}) });
   // The person switched the brake off: whatever it paused goes on (only they can; it is loosening).
   tables.onChange(async (scope, before, after) => {
     if (scope.kind === 'user' && before.burstBrake && !after.burstBrake) await brake.releaseAll(scope.id, `user:${scope.id}`);
