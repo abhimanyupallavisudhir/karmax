@@ -1,4 +1,4 @@
-// Several tavya accounts in the desktop app at once (wiki planned/apps-multi-account), driven end to end:
+// Several tavya accounts in the desktop app at once (wiki features/apps-multi-account), driven end to end:
 // Electron through Playwright against a real hosted gateway, two people signing in through the system
 // browser (the test plays it). Each account has its own view and browser partition (cookies, drafts),
 // its own relay connection; the menu switches; a link opens in the account that can see it; a revoked

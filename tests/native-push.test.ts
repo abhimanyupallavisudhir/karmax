@@ -76,7 +76,7 @@ describe('the FCM message', () => {
     expect(Buffer.byteLength(body.message.apns.headers['apns-collapse-id'])).toBeLessThanOrEqual(64);
   });
 
-  // A phone holding several accounts (wiki planned/apps-multi-account): the app opens it in its account, and names it.
+  // A phone holding several accounts (wiki features/apps-multi-account): the app opens it in its account, and names it.
   it('says whose it is: the app opens it in that account, and a phone holding several shows the account', () => {
     const now = Date.UTC(2026, 11, 20);
     const one = fcmRequestBody('device-token', message, 3600, now, { user: 'user_ada' }) as any;

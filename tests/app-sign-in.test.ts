@@ -284,7 +284,7 @@ describe('the apps\' device token', () => {
 });
 
 /**
- * Several accounts in one app (wiki planned/apps-multi-account): the app signs an account in again by naming it
+ * Several accounts in one app (wiki features/apps-multi-account): the app signs an account in again by naming it
  * (`login_hint`), and asks each of its accounts, reading only, whether that one can see a link before opening it.
  */
 describe('an app holding several accounts', () => {

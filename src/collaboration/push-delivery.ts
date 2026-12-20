@@ -226,7 +226,7 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     for (const device of all) {
       if (device.kind !== 'fcm') continue;
       // A phone holding several accounts keeps an account's row only while that account is signed in there
-      // (wiki planned/apps-multi-account): a revoked or ended sign-in stops its pushes even if the app never said.
+      // (wiki features/apps-multi-account): a revoked or ended sign-in stops its pushes even if the app never said.
       if (device.signIn && this.options.signInLive && !(await this.options.signInLive(device.signIn, userId).catch(() => true))) {
         await store.dropEndedPushDevice(device.id);
         this.options.log?.(`removed fcm device ${device.id}: its sign-in ended`);

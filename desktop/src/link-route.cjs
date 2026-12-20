@@ -1,4 +1,4 @@
-// Which account a link opens in (wiki planned/apps-multi-account § Deep/share
+// Which account a link opens in (wiki features/apps-multi-account § Deep/share
 // links), read first as the CLI does: the account the link names (`as`, a
 // push's person) → the person the task acts for, if signed in here → the
 // account asking, if it can see it → the others, each asked once. One that

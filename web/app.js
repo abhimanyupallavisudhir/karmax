@@ -6967,7 +6967,7 @@ async function boot() {
   if (sessionSignedOut(session)) {
     // The phone app signs in through the system browser (wiki features/phone-apps).
     // Signed out (or its app revoked): nothing of the last person stays on the device.
-    // With several accounts, only this account's own storage is this page's (wiki planned/apps-multi-account).
+    // With several accounts, only this account's own storage is this page's (wiki features/apps-multi-account).
     if (nativeApp()) {
       offlineFiles()?.wipe().catch(() => {});
       await wireAppAccounts();
@@ -40616,7 +40616,7 @@ function wireOtherAccountView() {
   });
 }
 
-// ── Several accounts in the apps (wiki planned/apps-multi-account) ──────────
+// ── Several accounts in the apps (wiki features/apps-multi-account) ──────────
 // The desktop and phone shells hold several tavya accounts at once, each in its
 // own browser storage (cookies, drafts, caches: separate partitions), so this
 // page only ever is one account. The shell's TavyaAccounts plugin says which
@@ -42783,7 +42783,7 @@ function wireProfileView() {
     forgetMyDrafts();
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
     // An app holding several accounts signs out of this one only: it drops this account's storage and shows
-    // the next account, or Sign in when none is left (wiki planned/apps-multi-account).
+    // the next account, or Sign in when none is left (wiki features/apps-multi-account).
     if (appAccounts() && S.user?.id) { try { await appAccounts().remove({ id: S.user.id }); return; } catch {} }
     location.reload();
   });
@@ -48329,7 +48329,7 @@ function wireGrantAs() {
     event.preventDefault();
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
     // An app holding several accounts signs out of this one only: it drops this account's storage and shows
-    // the next account, or Sign in when none is left (wiki planned/apps-multi-account).
+    // the next account, or Sign in when none is left (wiki features/apps-multi-account).
     if (appAccounts() && S.user?.id) { try { await appAccounts().remove({ id: S.user.id }); return; } catch {} }
     location.reload();
   });

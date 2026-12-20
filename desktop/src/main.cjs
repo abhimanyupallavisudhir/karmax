@@ -4,7 +4,7 @@
 // through the system browser and updates. No console code lives here:
 // web/app.js finds the native side through window.Capacitor (src/preload.cjs).
 //
-// Several accounts at once (wiki planned/apps-multi-account): the window holds
+// Several accounts at once (wiki features/apps-multi-account): the window holds
 // one live view per account signed in, each in its own browser partition with
 // its own device token, offline files and relay connection; the one in front
 // is the account shown. src/accounts.cjs keeps who is in which slot.

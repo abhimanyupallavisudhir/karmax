@@ -7011,7 +7011,7 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .other-account-link { display:flex; gap:8px; margin-top:12px; }
 .other-account-link input { flex:1; min-width:0; }
 
-/* ── Several accounts in the apps (wiki planned/apps-multi-account): the profile entry's menu ── */
+/* ── Several accounts in the apps (wiki features/apps-multi-account): the profile entry's menu ── */
 .account-switch { position: relative; flex: 1; min-width: 0; display: flex; }
 .account-switch .rail-profile { border: 0; background: transparent; font: inherit; cursor: pointer; text-align: left; }
 .account-switch .rail-profile[aria-expanded="true"] { background: var(--surface-2); }

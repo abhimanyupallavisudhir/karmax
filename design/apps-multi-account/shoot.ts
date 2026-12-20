@@ -1,5 +1,5 @@
 // Screens for the design of several accounts in the desktop and phone apps
-// (wiki planned/apps-multi-account): the real console against a real hosted
+// (wiki features/apps-multi-account): the real console against a real hosted
 // gateway, each account in its own browser context (as each has its own
 // partition in the apps), with the shell's TavyaAccounts plugin stood in for
 // by the contract the design gives it. The native notification banners are

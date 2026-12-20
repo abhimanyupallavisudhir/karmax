@@ -9,7 +9,7 @@
 // download, no VPN or system driver, nothing that needs admin rights.
 //   get() → {enabled, status, detail, active, tasks, recent, caps, lan}
 //   set({enabled?, lan?, caps?}) → the same · event 'relayStatus'
-// Several accounts (wiki planned/apps-multi-account § Relay): one connection per account signed in, each with
+// Several accounts (wiki features/apps-multi-account § Relay): one connection per account signed in, each with
 // its own sign-in and its own switch; the exceptions and limits are this computer's, shared by every account
 // (one createBudget: they share the uplink and the address's reputation), as the CLI's relay does.
 'use strict';
@@ -128,7 +128,7 @@ function createRelay({ origin, settings, deviceToken, session, version, onChange
 }
 
 /**
- * One relay per account signed in (wiki planned/apps-multi-account § Relay), sharing this computer's limits.
+ * One relay per account signed in (wiki features/apps-multi-account § Relay), sharing this computer's limits.
  * @param {{ origin: string, settings: object, version: string, onChange: (slot: string, state: object) => void,
  *   label?: string, log?: Function, load?: Function }} options
  */

@@ -429,7 +429,7 @@ export interface NativePushDevice extends PushDeviceBase {
   kind: 'fcm';
   token: string;
   platform: 'android' | 'ios';
-  /** Registered by an app holding several accounts (wiki planned/apps-multi-account): the phone's token is
+  /** Registered by an app holding several accounts (wiki features/apps-multi-account): the phone's token is
    * shared with its other accounts, each a row of its own, and this row lasts only while `signIn` does. */
   alongside?: boolean;
   /** The sign-in (identity session or app grant) that registered it: once it ends, the row goes. */

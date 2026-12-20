@@ -1,4 +1,4 @@
-// Finder / File Explorer with several accounts (wiki planned/apps-multi-account § Phones): a project's folder
+// Finder / File Explorer with several accounts (wiki features/apps-multi-account § Phones): a project's folder
 // belongs to the account that added it. Each account's console lists and removes only its own; signing out of
 // one takes only its own projects out (revoking their Files-only tokens), and the others stay.
 // Wraps finderPlugin / explorerPlugin's methods; `slot` is the calling page's account slot.

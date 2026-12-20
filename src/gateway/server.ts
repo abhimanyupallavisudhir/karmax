@@ -479,7 +479,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/inbox/unalerted' || p === '/api/inbox/receipts' || p === '/api/inbox/linked' || p === '/api/user/alert-test'
     || p === '/api/user/alert-receipts' || /^\/api\/user\/account-links(?:\/[^/]+(?:\/accept)?)?$/.test(p)) return 'none';
   // Whether this account can see a console address (the apps holding several accounts ask each one, wiki
-  // planned/apps-multi-account): the handler answers only for the caller and reads only what they could.
+  // features/apps-multi-account): the handler answers only for the caller and reads only what they could.
   if (p === '/api/user/link-access' && read) return 'none';
   if (p === '/api/invitations/accept') return 'none';
   if (p.startsWith('/api/inbox')) return read ? 'inbox:read' : 'inbox:write';
@@ -1964,7 +1964,7 @@ export class Gateway {
   }
 
   /**
-   * What a console address names, if this person can see it (wiki planned/apps-multi-account): an organization
+   * What a console address names, if this person can see it (wiki features/apps-multi-account): an organization
    * they belong to, a project they may read, a task of one (with whom it acts for), or a page every account has
    * (`/inbox`, `/profile`, an invitation: opened where the person is). Undefined for anything else, existing or not.
    */
@@ -6048,7 +6048,7 @@ export class Gateway {
         if (!sent.length) return this.json(res, 409, { error: 'No device of yours has push on: turn on Push to this device first.' });
         return this.json(res, 200, { sent });
       }
-      // Can this account see a console address? (wiki planned/apps-multi-account § Deep/share links). An app holding
+      // Can this account see a console address? (wiki features/apps-multi-account § Deep/share links). An app holding
       // several accounts asks each one, reads only, before opening a link: 200 {kind, actsFor?} for one it can see,
       // 404 otherwise, the same 404 whether the thing exists or not.
       if (p === '/api/user/link-access' && method === 'GET') {
@@ -6081,7 +6081,7 @@ export class Gateway {
             if (b.platform !== 'android' && b.platform !== 'ios') return this.json(res, 400, { error: 'platform must be android or ios' });
             if (b.replaces !== undefined && typeof b.replaces !== 'string') return this.json(res, 400, { error: 'replaces must be a device id' });
             if (b.alongside !== undefined && typeof b.alongside !== 'boolean') return this.json(res, 400, { error: 'alongside must be true or false' });
-            // An app holding several accounts (wiki planned/apps-multi-account): this account's row beside the phone's
+            // An app holding several accounts (wiki features/apps-multi-account): this account's row beside the phone's
             // others, lasting as long as this sign-in.
             const signIn = b.alongside ? session.appGrant?.id ?? session.identitySessionId : undefined;
             return this.json(res, 200, shown(await store.savePushSubscription(subject.userId,
@@ -18700,7 +18700,7 @@ async function firstBytes(read: { stream: Readable; done: Promise<void> }): Prom
   return Buffer.concat(chunks);
 }
 
-/** Console addresses every account has (wiki planned/apps-multi-account): a link to one opens in the account in front. */
+/** Console addresses every account has (wiki features/apps-multi-account): a link to one opens in the account in front. */
 const LINK_PAGES = new Set(['inbox', 'profile', 'installation', 'invite', 'device', 'oauth', 'dashboard', 'settings', 'organization', 'projects']);
 /** An organization's own pages beside its projects (`/<org>/settings`): seeing them is belonging to it. */
 const ORGANIZATION_PAGES = new Set(['settings', 'insights', 'dashboard', 'files', 'memory', 'wiki', 'inbox', 'profile']);

@@ -1,4 +1,4 @@
-// Several accounts in the desktop app (wiki planned/apps-multi-account): the list, slots, migration from one
+// Several accounts in the desktop app (wiki features/apps-multi-account): the list, slots, migration from one
 // account, Add account, the same person twice, sign-out of one, and which account a link opens in. npm test.
 'use strict';
 const assert = require('node:assert/strict');

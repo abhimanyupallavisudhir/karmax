@@ -94,7 +94,7 @@ test('the shipped relay module loads from the app’s own folder', async () => {
   assert.equal(tunnel.isPublicAddress('192.168.1.1'), false);
 });
 
-// Several accounts (wiki planned/apps-multi-account § Relay): a connection each, one switch each, this computer's limits shared.
+// Several accounts (wiki features/apps-multi-account § Relay): a connection each, one switch each, this computer's limits shared.
 test('each account signed in has its own connection and switch, and they share one budget', async () => {
   const values = { relay: { enabled: true, lan: ['printer.local'], caps: { mbps: 5 } } };
   const settings = { get: (key, fallback) => (key in values ? values[key] : fallback), set: (key, value) => { values[key] = value; } };

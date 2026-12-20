@@ -1994,7 +1994,7 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
-    // A phone holding several accounts (wiki planned/apps-multi-account): one row per person for its one FCM
+    // A phone holding several accounts (wiki features/apps-multi-account): one row per person for its one FCM
     // token (\`endpoint\` keeps the row's unique address, \`token\` the FCM token), each tied to the sign-in that made it.
     if (!pushCols.some(column => column.name === 'token')) await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN token TEXT');
     if (!pushCols.some(column => column.name === 'signIn')) await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN signIn TEXT');
@@ -7233,7 +7233,7 @@ export class Store {
     });
   }
 
-  /** A phone app holding several accounts (wiki planned/apps-multi-account): the phone's one FCM token gets a row per
+  /** A phone app holding several accounts (wiki features/apps-multi-account): the phone's one FCM token gets a row per
    * person (address `fcm:<person>:<token>`, the token in \`token\`), kept beside the others' and tied to the sign-in
    * that made it. The same person's single-account row for that token (before the app held several) is replaced. */
   private async saveAlongsidePushDevice(userId: string, input: Extract<PushSubscriptionInput, { kind: 'fcm' }>, now: number): Promise<PushSubscriptionRecord> {

@@ -1,4 +1,4 @@
-// The accounts this app holds (wiki planned/apps-multi-account): each in its own
+// The accounts this app holds (wiki features/apps-multi-account): each in its own
 // slot, a browser partition with its own cookies, drafts, caches and offline
 // files, and its own device token. The list says who is in which slot, never a
 // secret: <userData>/accounts.json = {active, adding, accounts: {userId: {slot,

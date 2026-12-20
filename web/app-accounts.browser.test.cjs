@@ -1,4 +1,4 @@
-// Real browser regression: the apps holding several accounts (wiki planned/apps-multi-account).
+// Real browser regression: the apps holding several accounts (wiki features/apps-multi-account).
 // The profile entry opens a menu of the shell's accounts (✓ on this one, the others' For-me
 // counts, a signed-out one says "Sign in again", Add account, Profile); choosing one asks
 // the shell to show it; a link from outside opens in the account the shell found can see it,
