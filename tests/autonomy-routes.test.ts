@@ -418,6 +418,41 @@ describe('phase 3 review: a legacy Stop, the log by organization and task, Undo 
     }
   });
 
+  it('a Stop the draining release writes to the old record after boot stops every agent at once, and moves into the table (never as a Resume)', async () => {
+    const key = `person-browser:settings:${f.user.id}`;
+    const before = await f.g.store.kvGet(key);
+    const tables = f.g.gateway.autonomy.deps.tables;
+    try {
+      expect((await f.g.gateway.autonomy.decide(actorFor('task_drain'), send(1))).verdict).toBe('allow');
+      // The previous release, draining beside this one, knows only the browser's record.
+      await f.g.store.kvSet(key, JSON.stringify({ ...(before ? JSON.parse(before) : {}), stopped: { by: `user:${f.user.id}`, at: 7 } }));
+      tables.forget({ kind: 'user', id: f.user.id }); // a second later: this process re-reads the person's table
+      const blocked = await f.g.gateway.autonomy.decide(actorFor('task_drain'), send(2));
+      expect(blocked).toMatchObject({ verdict: 'block', cause: 'stopped' });
+      expect((await f.call('GET', '/api/user/autonomy')).body.stopped).toMatchObject({ at: 7 });
+      expect((await f.call('GET', '/api/user/browser')).body.stopped).toMatchObject({ at: 7 });
+      // Moved: the table holds it (History records it), the old record no longer does.
+      tables.forget({ kind: 'user', id: f.user.id });
+      expect((await tables.get({ kind: 'user', id: f.user.id })).stopped).toMatchObject({ at: 7 });
+      expect(JSON.parse((await f.g.store.kvGet(key))!).stopped).toBeUndefined();
+      expect(await f.g.gateway.personBrowser.migrateLegacyStops()).toBe(0);
+      // Only the person resumes, and then nothing stops anywhere.
+      const { bearer } = await delegatedAgent(f.user.id);
+      expect((await f.call('POST', '/api/user/autonomy/stop', { bearer }, { stopped: false })).status).toBe(403);
+      expect((await f.call('POST', '/api/user/autonomy/stop', { cookie: f.cookie }, { stopped: false })).body.stopped).toBeNull();
+      tables.forget({ kind: 'user', id: f.user.id });
+      expect((await f.g.gateway.autonomy.decide(actorFor('task_drain'), send(3))).verdict).toBe('allow');
+      // A legacy record with no Stop never resumes a table that is stopped.
+      expect((await f.call('POST', '/api/user/autonomy/stop', { cookie: f.cookie }, {})).status).toBe(200);
+      await f.g.store.kvSet(key, JSON.stringify({ sharing: { ownTasks: 'allow' } }));
+      tables.forget({ kind: 'user', id: f.user.id });
+      expect((await f.g.gateway.autonomy.decide(actorFor('task_drain'), send(4))).cause).toBe('stopped');
+    } finally {
+      if (before) await f.g.store.kvSet(key, before); else await f.g.store.kvDelete(key);
+      await f.call('POST', '/api/user/autonomy/stop', { cookie: f.cookie }, { stopped: false });
+    }
+  });
+
   it('Undo of a Stop (History or the log) lets the browser go on too: the browser never keeps a Stop the table dropped', async () => {
     const { bearer } = await delegatedAgent(f.user.id);
     expect((await f.call('POST', '/api/user/autonomy/stop', { bearer }, {})).status).toBe(200);

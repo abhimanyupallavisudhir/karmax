@@ -46,6 +46,11 @@ export async function taskAutonomyField(store: Pick<Store, 'taskMetadata' | 'tas
   return { ...(value ? { value } : {}), ...(above.length ? { above } : {}) };
 }
 
+const browserKey = (userId: string) => `person-browser:settings:${userId}`;
+function browserRecord(raw: string | undefined): Record<string, unknown> {
+  try { const value = raw ? JSON.parse(raw) : {}; return value && typeof value === 'object' ? value : {}; } catch { return {}; }
+}
+
 export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Autonomy {
   const tables = new AutonomyTables(store, {
     // Until the migration stores a person's table, their browser settings say what it is (never looser).
@@ -56,6 +61,22 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
       let legacy: LegacyBrowser;
       try { legacy = JSON.parse(raw); } catch { legacy = { otherSites: 'ask', ordinaryActions: 'ask' }; }
       return legacySettings(scope.id, legacy, { owner: OWNER_BALANCED.includes(scope.id), at: 0 }).settings;
+    },
+    // A Stop the previous release (draining beside this one) still writes to the browser's record.
+    legacyStop: {
+      read: async (scope) => {
+        if (scope.kind !== 'user') return undefined;
+        const stop = browserRecord(await store.kvGet(browserKey(scope.id))).stopped as { by?: unknown; at?: unknown } | undefined;
+        return stop && typeof stop === 'object' ? { by: typeof stop.by === 'string' && stop.by ? stop.by : `user:${scope.id}`, at: Number(stop.at) || Date.now() } : undefined;
+      },
+      clear: async (scope) => {
+        const key = browserKey(scope.id);
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const raw = await store.kvGet(key);
+          const { stopped, ...rest } = browserRecord(raw);
+          if (!stopped || await store.kvCompareAndSet(key, raw, JSON.stringify(rest))) return;
+        }
+      },
     },
   });
   const actions = new AgentActions(store, { tables });

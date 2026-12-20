@@ -34,7 +34,12 @@ export class AutonomyTables {
   constructor(private store: Pick<Store, 'kvGet' | 'kvCompareAndSet' | 'appendAutonomyChange' | 'autonomyChanges'>,
     private options: { defaultPreset?: (scope: Scope) => Preset; now?: () => number;
       /** A scope with no stored table but older settings that say more (a person's browser before Autonomy): judged by them, never looser. */
-      fallback?: (scope: Scope) => Promise<AutonomySettings | undefined> } = {}) {}
+      fallback?: (scope: Scope) => Promise<AutonomySettings | undefined>;
+      /**
+       * A Stop kept elsewhere by an older release (the browser's record, written by a release draining beside this
+       * one): read beside every re-read of the table, honoured at once and moved into it (never as a Resume).
+       */
+      legacyStop?: { read(scope: Scope): Promise<AutonomySettings['stopped'] | undefined>; clear(scope: Scope): Promise<void> } } = {}) {}
 
   onChange(listener: ChangeListener): () => void {
     this.listeners.push(listener);
@@ -48,12 +53,34 @@ export class AutonomyTables {
     const key = tableKey(scope);
     const cached = this.cache.get(key);
     if (cached && this.now() - cached.at < CACHE_MS) return cached.settings;
-    const raw = await this.store.kvGet(key);
+    const [raw, stop] = await Promise.all([this.store.kvGet(key), this.readLegacyStop(scope)]);
+    let settings: AutonomySettings | undefined;
     if (raw === undefined && this.options.fallback) {
       const legacy = await this.options.fallback(scope).catch(() => defaultSettings(scope, 'careful'));
-      if (legacy) { const settings = Object.freeze({ ...legacy, version: 0 }); this.cache.set(key, { at: this.now(), raw, settings }); return settings; }
+      if (legacy) { settings = Object.freeze({ ...legacy, version: 0 }); this.cache.set(key, { at: this.now(), raw, settings }); }
     }
-    return this.remember(key, raw, scope).settings;
+    settings ??= this.remember(key, raw, scope).settings;
+    return stop ? this.absorbLegacyStop(scope, stop, settings) : settings;
+  }
+
+  private readLegacyStop(scope: Scope) {
+    return this.options.legacyStop ? this.options.legacyStop.read(scope).catch(() => undefined) : Promise.resolve(undefined);
+  }
+
+  /**
+   * Stop all found in an older release's record: the table takes it (a tightening, recorded in History), then the
+   * record lets it go. Whatever fails, the Stop stands for this read: the emergency switch is never lost.
+   */
+  private async absorbLegacyStop(scope: Scope, stop: NonNullable<AutonomySettings['stopped']>, settings: AutonomySettings): Promise<AutonomySettings> {
+    try {
+      const { after } = await this.change(scope, (draft) => { draft.stopped = draft.stopped ?? stop; },
+        { by: 'migration', via: 'migration', mayLoosen: false });
+      await this.options.legacyStop!.clear(scope);
+      return after;
+    } catch (error) {
+      console.warn('[autonomy] moving a Stop into the table failed:', error instanceof Error ? error.message : String(error));
+      return settings.stopped ? settings : Object.freeze({ ...settings, stopped: stop });
+    }
   }
 
   /** Whether the scope has a stored table (a person who never had one gets the default). */
@@ -81,6 +108,11 @@ export class AutonomyTables {
   async change(scope: Scope, edit: (settings: AutonomySettings) => AutonomySettings | void,
     who: { by: string; via: string; mayLoosen: boolean; expectVersion?: number; force?: boolean; restoring?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
     const key = tableKey(scope);
+    // A Stop still in an older release's record is the table's first (so a Resume here ends it everywhere).
+    if (who.via !== 'migration') {
+      const stop = await this.readLegacyStop(scope);
+      if (stop) await this.absorbLegacyStop(scope, stop, defaultSettings(scope, 'careful'));
+    }
     for (let attempt = 0; attempt < 8; attempt++) {
       const raw = await this.store.kvGet(key);
       const legacy = raw === undefined && this.options.fallback ? await this.options.fallback(scope).catch(() => defaultSettings(scope, 'careful')) : undefined;
