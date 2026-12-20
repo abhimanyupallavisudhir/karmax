@@ -7,7 +7,7 @@
  */
 import type { TaskRecord } from '../domain/types.js';
 import {
-  AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, autoApprovalIndexKey, autoApprovalKey, autoApprovalPrefix, autoApproveKey,
+  AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, autoApprovalIndexKey, autoApprovalKey, autoApprovalPrefix,
   autoApproveOrganizationKey, storedAuthorizer, type AutoApproval,
 } from '../domain/task-authorizer.js';
 import type { Store } from '../store/db.js';
@@ -114,7 +114,7 @@ export async function organizationAllowsAutoApprove(store: Pick<Store, 'kvGet'>,
 }
 
 /** Whether a person's "Approve all I hold" is on, as an old client reads it: their Lending row is Do (whether the organization allows it is separate). */
-export async function personAutoApproves(store: Store, userId: string, _organizationId?: string): Promise<boolean> {
+export async function personAutoApproves(store: Store, userId: string): Promise<boolean> {
   const { autonomyFor } = await import('./autonomy/index.js');
   return tableOf(await autonomyFor(store).deps.tables.get({ kind: 'user', id: userId })).lending === 'do';
 }
