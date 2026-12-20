@@ -696,6 +696,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/tasks\/[^/]+\/agent-notes$/.test(p) && (method === 'GET' || method === 'PUT')) return 'none';
   // A task's history: the same, for the task, each attempt and each fork source (wiki features/history-search).
   if (/^\/api\/(?:tasks\/[^/]+|agent)\/history(?:\/search)?$/.test(p) && read) return 'none';
+  // Find in a task's steps (wiki features/conversation-find): whoever may read its conversation, decided in the service.
+  if (/^\/api\/tasks\/[^/]+\/history\/find$/.test(p) && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
   // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
   // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
@@ -9544,6 +9546,23 @@ export class Gateway {
           return this.json(res, 200, await api.listTaskFiles(token, key, { ...common, path }));
         } catch (error) {
           return this.json(res, errorStatus(error, 502), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      // Find in a task's steps (wiki features/conversation-find): `in` names the steps, tools and/or reasoning.
+      const findSteps = p.match(/^\/api\/tasks\/([^/]+)\/history\/find$/);
+      if (findSteps && method === 'GET') {
+        try {
+          const kinds = String(url.searchParams.get('in') ?? '').split(',').filter(Boolean);
+          if (!kinds.length || kinds.some((kind) => kind !== 'tools' && kind !== 'reasoning'))
+            return this.json(res, 400, { error: 'in must name tools, reasoning or both (in=tools,reasoning)' });
+          const query = url.searchParams.get('q') ?? '';
+          if (query.length > 500) return this.json(res, 400, { error: 'q is at most 500 characters' });
+          const projectId = url.searchParams.get('projectId') ?? undefined;
+          res.setHeader('cache-control', 'private, no-store');
+          return this.json(res, 200, await api.findTaskSteps(token, decodeURIComponent(findSteps[1]!), { query,
+            words: kinds.includes('reasoning'), tools: kinds.includes('tools'), ...(projectId ? { projectId } : {}) }));
+        } catch (error) {
+          return this.json(res, errorStatus(error, 500), { error: error instanceof Error ? error.message : String(error) });
         }
       }
       // A task's whole history, searched or read (wiki features/history-search);

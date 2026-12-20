@@ -1612,6 +1612,12 @@ export class KarmaxApi {
     return this.taskHistory().search(await this.historyScope(token, key, input.projectId), input);
   }
 
+  /** The console's find bar in a task's steps (wiki features/conversation-find): whoever may read its conversation. */
+  async findTaskSteps(token: string, key: string, input: { query: string; words: boolean; tools: boolean; projectId?: string }) {
+    const { task } = await this.readableTask(token, key, { ...(input.projectId ? { projectId: input.projectId } : {}), reading: 'steps' });
+    return this.taskHistory().findSteps(task.id, input);
+  }
+
   async readTaskHistory(token: string, key: string, input: Parameters<TaskHistoryService['read']>[1] & { projectId?: string }) {
     return this.taskHistory().read(await this.historyScope(token, key, input.projectId), input);
   }
