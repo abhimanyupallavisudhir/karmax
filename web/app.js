@@ -10709,7 +10709,10 @@ function rowRequestsHtml(t) {
   const stale = loaded.key !== rowDecisionKey(t);
   const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
-  const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || 'a saved credential';
+  const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || (loaded.credential || []).find((request) => request.itemId === id)?.label || 'a saved credential';
+  // A request with its person's Always ▾: the row is its ask card (its once button is what Always then answers).
+  const askAttrs = (request) => loaded.always?.[request.id] ? ` data-ask-card="${esc(request.id)}" data-ask-task="${esc(t.id)}"` : '';
+  const always = (request) => askAlwaysHtml(loaded.always?.[request.id]);
   const decisions = [
     ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
       const item = loaded.items.find((candidate) => candidate.id === request.itemId);
@@ -10718,10 +10721,10 @@ function rowRequestsHtml(t) {
       // Choosing a credential, or fixing one, happens on the task page.
       const answers = request.itemId && request.kind !== 'reset'
         ? credentialChoices(request, item).filter(([act]) => act !== 'always')
-          .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}">${label}</button>`).join('')
+          .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}"${act === 'once' ? ' data-ask-once' : ''} title="${esc(tip)}">${label}</button>`).join('')
         : '';
-      return `<div class="row-decision" data-vreq="${esc(request.id)}"><span class="row-ask-q">${request.itemId ? esc(question) : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
-        <span class="row-ask-actions">${answers || '<span class="task-sub">Open to choose</span>'}</span></div>`;
+      return `<div class="row-decision" data-vreq="${esc(request.id)}"${answers ? askAttrs(request) : ''}><span class="row-ask-q">${request.itemId ? esc(question) : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
+        <span class="row-ask-actions">${answers ? answers + always(request) : '<span class="task-sub">Open to choose</span>'}</span></div>`;
     }),
     ...(loaded.connections || []).filter((c) => !c.dismissed && ['requested', 'connecting'].includes(c.status) && rowCanConnect(c, signedIn)).map((c) => {
       // Signing in happens in a new tab, as on the task page; Allow reuses an account already connected.
@@ -10732,15 +10735,15 @@ function rowRequestsHtml(t) {
       <span data-connection-result hidden></span></div>`;
     }),
     // Anyone who may decide answers here, routed or not (task #1093).
-    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
+    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}"${askAttrs(request)}>
       ${permissionAskHtml(request, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button>${always(request)}</span></div>`),
+    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}"${askAttrs(request)}>
       ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button>${always(request)}</span></div>`),
+    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}"${askAttrs(request)}>
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button>${always(request)}</span></div>`),
     // Answered with its Status item's own answers; an app's form or page is answered on the task page.
     ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
       && (item.actions?.length || item.kind === 'elicitation')).map((item) => {
@@ -10783,7 +10786,9 @@ async function loadRowDecisions(t) {
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
     const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind));
-    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
+    // A request's Always ▾ (its person's shortcuts), from its Status item: the same one ask card here (wiki features/autonomy § Cards).
+    const always = Object.fromEntries((status?.items || []).filter((item) => item.requestId && item.open && item.shortcuts?.length).map((item) => [item.requestId, item.shortcuts]));
+    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items, always });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
   load.promise = promise;
   rowDecisionLoads.set(t.id, load);
@@ -38263,7 +38268,7 @@ function wireAskShortcuts(root, onDone) {
         const done = await api('/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify(body) });
         if (done.allowOnce) {
           card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
-          card.querySelector('.btn.primary:not([data-ask-shortcut])')?.click();
+          (card.querySelector('[data-ask-once]') || card.querySelector('.btn.primary:not([data-ask-shortcut])'))?.click();
         }
         toast('Done', false, { label: 'Undo', fn: async () => {
           try { await api('/api/user/autonomy/undo', { method: 'POST', body: JSON.stringify({ version: done.undo }) }); toast('Undone'); }

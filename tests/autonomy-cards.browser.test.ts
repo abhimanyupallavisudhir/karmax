@@ -161,6 +161,22 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
         await closeMenus(page);
       }
     });
+    await step(`For you (${suffix})`, async () => {
+      await go(page, `${g.url}/acme`);
+      // The task's row answers its requests in place: the permission and the vault request each with their Always ▾.
+      for (const row of ['[data-preq]', '[data-vreq]']) {
+        const one = page.locator(`.row-decision${row}`).first();
+        await one.waitFor();
+        await one.scrollIntoViewIfNeeded();
+        await one.locator('summary', { hasText: 'Always' }).waitFor({ state: 'visible' });
+      }
+      const permission = page.locator('.row-decision[data-preq]').first();
+      await permission.locator('summary', { hasText: 'Always' }).click();
+      await permission.getByRole('menuitem').first().waitFor({ state: 'visible' });
+      expect((await permission.getByRole('menuitem').allInnerTexts())[0]).toMatch(/always/i);
+      await shoot(page, `for-you-always-${suffix}`);
+      await closeMenus(page);
+    });
     if (suffix === 'desktop') {
       // Dana, who may see the task, gets none of Ada's Always ▾ (the server gives none to anyone but the card's person).
       const other = await openConsole(browser, { ip: '192.0.2.63', viewport });
