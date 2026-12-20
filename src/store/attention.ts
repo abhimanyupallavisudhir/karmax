@@ -1,5 +1,5 @@
 import type { SqlDatabase } from './sql.js';
-import { isCause, verdictOf, type Cause, type JudgedBy, type Judgment, type Touch, type TouchKind } from '../domain/attention.js';
+import { conversationalTask, isCause, verdictOf, type Cause, type JudgedBy, type Judgment, type Touch, type TouchKind } from '../domain/attention.js';
 
 // People's attention (wiki features/attention): one row per touch, written as
 // its events are recorded (src/platform/attention.ts), so a page reads the
@@ -14,7 +14,7 @@ export const ATTENTION_TABLES = `
     kind TEXT NOT NULL, action TEXT NOT NULL, userId TEXT, subject TEXT,
     raisedAt INTEGER NOT NULL, answeredAt INTEGER NOT NULL,
     cause TEXT NOT NULL, verdict TEXT NOT NULL, confidence REAL NOT NULL, judgedBy TEXT NOT NULL,
-    detail TEXT, acts INTEGER NOT NULL DEFAULT 1
+    detail TEXT, acts INTEGER NOT NULL DEFAULT 1, judgeTries INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS idx_attention_org ON attention_touches(organizationId, answeredAt);
   CREATE INDEX IF NOT EXISTS idx_attention_task ON attention_touches(taskId, answeredAt);
@@ -24,7 +24,7 @@ export const ATTENTION_TABLES = `
 /** The tables above: derived, so never imported or exported. */
 export const ATTENTION_TABLE_NAMES = ['attention_touches', 'attention_tasks'] as const;
 
-export type TouchRow = Touch & { subject?: string };
+export type TouchRow = Touch & { subject?: string; /** Calls of the model that did not judge it (failed, or left it out). */ judgeTries?: number };
 
 /** A row as the driver returns it. */
 type Row = Record<string, unknown>;
@@ -38,6 +38,7 @@ function fromRow(row: any): TouchRow {
     raisedAt: num(row.raisedAt), answeredAt: num(row.answeredAt),
     cause, verdict: verdictOf(cause), confidence: Math.round(num(row.confidence) * 100) / 100, judgedBy: String(row.judgedBy) as JudgedBy,
     ...(row.detail ? { detail: String(row.detail) } : {}), acts: num(row.acts) || 1,
+    ...(num(row.judgeTries) ? { judgeTries: num(row.judgeTries) } : {}),
   };
 }
 
@@ -80,17 +81,57 @@ export async function touchesBetween(db: SqlDatabase, organizationId: string, fr
   return rows.map(fromRow);
 }
 
-/** Touches nobody has judged yet, newest first, for the cheap model. */
-export async function unjudgedTouches(db: SqlDatabase, organizationId: string, since: number, limit: number): Promise<TouchRow[]> {
+/** Touches nobody has judged yet that the model may still try: never tried
+ * first (newest first), then those it failed on, so one touch the model
+ * cannot judge never holds back the rest. */
+export async function unjudgedTouches(db: SqlDatabase, organizationId: string, since: number, limit: number, maxTries: number): Promise<TouchRow[]> {
   const rows = await db.prepare(`SELECT * FROM attention_touches WHERE organizationId = ? AND answeredAt >= ? AND judgedBy = 'none'
-    ORDER BY answeredAt DESC LIMIT ?`).all(organizationId, since, limit);
+    AND judgeTries < ? ORDER BY judgeTries, answeredAt DESC LIMIT ?`).all(organizationId, since, maxTries, limit);
   return rows.map(fromRow);
 }
 
-/** Organizations with touches nobody judged since `since`. */
-export async function organizationsToJudge(db: SqlDatabase, since: number): Promise<string[]> {
-  const rows = await db.prepare(`SELECT DISTINCT organizationId FROM attention_touches WHERE answeredAt >= ? AND judgedBy = 'none'`).all(since) as Row[];
+/** Organizations with touches the model may still judge since `since`. */
+export async function organizationsToJudge(db: SqlDatabase, since: number, maxTries: number): Promise<string[]> {
+  const rows = await db.prepare(`SELECT DISTINCT organizationId FROM attention_touches WHERE answeredAt >= ? AND judgedBy = 'none'
+    AND judgeTries < ?`).all(since, maxTries) as Row[];
   return rows.map((row) => String(row.organizationId));
+}
+
+/** Touches of an organization answered in [from, to) that nobody judged (the attentionUnjudged alert). */
+export async function unjudgedBetween(db: SqlDatabase, organizationId: string, from: number, to: number): Promise<Array<{ taskId: string; answeredAt: number; judgeTries: number }>> {
+  const rows = await db.prepare(`SELECT taskId, answeredAt, judgeTries FROM attention_touches WHERE organizationId = ? AND answeredAt >= ? AND answeredAt < ?
+    AND judgedBy = 'none' ORDER BY answeredAt`).all(organizationId, from, to) as Row[];
+  return rows.map((row) => ({ taskId: String(row.taskId), answeredAt: num(row.answeredAt), judgeTries: num(row.judgeTries) }));
+}
+
+/** Of these tasks, the Ask and co-ordinator chats (conversationalTask): their touches count, but not per landed
+ * task, since the metrics count no chat as landed work (#1627). Reads two fields of params, not the whole of it. */
+export async function chatTaskIds(db: SqlDatabase, taskIds: readonly string[]): Promise<Set<string>> {
+  const chats = new Set<string>();
+  const set = (value: unknown) => value != null && !['', '0', 'false', 'null'].includes(String(value));
+  for (let i = 0; i < taskIds.length; i += 200) {
+    const ids = taskIds.slice(i, i + 200);
+    const rows = await db.prepare(`SELECT id, json_extract(params, '$.computer.provider') AS provider, json_extract(params, '$.coordinator') AS coordinator
+      FROM tasks WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids) as Row[];
+    for (const row of rows)
+      if (conversationalTask({ computer: { provider: row.provider ?? undefined }, coordinator: set(row.coordinator) })) chats.add(String(row.id));
+  }
+  return chats;
+}
+
+/** Whether the model has judged any of the organization's touches answered since `since`: its judging worked before. */
+export async function modelJudgedSince(db: SqlDatabase, organizationId: string, since: number): Promise<boolean> {
+  return Boolean(await db.prepare(`SELECT 1 AS found FROM attention_touches WHERE organizationId = ? AND answeredAt >= ? AND judgedBy = 'model'
+    LIMIT 1`).get(organizationId, since));
+}
+
+/** One more call of the model that did not judge these touches. */
+export async function countJudgeTry(db: SqlDatabase, ids: readonly string[]): Promise<void> {
+  for (let i = 0; i < ids.length; i += 200) {
+    const chunk = ids.slice(i, i + 200);
+    await db.prepare(`UPDATE attention_touches SET judgeTries = judgeTries + 1 WHERE judgedBy = 'none'
+      AND id IN (${chunk.map(() => '?').join(',')})`).run(...chunk);
+  }
 }
 
 /** Whether a person already approved this subject in this project before `before`. */
@@ -153,13 +194,4 @@ export async function tickedYouSteps(db: SqlDatabase, since: number): Promise<Ar
     WHERE owner = 'you' AND done = 1 AND doneAt >= ? AND doneBy LIKE 'user:%' AND deletedAt IS NULL`).all(since) as Row[];
   return rows.map((row) => ({ taskId: String(row.taskId), id: String(row.id), text: String(row.text), doneBy: String(row.doneBy),
     doneAt: num(row.doneAt), createdAt: num(row.createdAt) }));
-}
-
-/** Tasks shipped in [from, to): the denominator of touches per task. */
-export async function completedTasks(db: SqlDatabase, organizationId: string, from: number, to: number, projectId?: string):
-  Promise<Array<{ taskId: string; projectId: string; doneAt: number }>> {
-  const rows = await db.prepare(`SELECT t.id AS taskId, t.projectId AS projectId, t.completedAt AS doneAt FROM tasks t
-    JOIN projects p ON p.id = t.projectId WHERE COALESCE(p.organizationId, 'org_personal') = ? AND t.completedAt >= ? AND t.completedAt < ?
-    ${projectId ? 'AND t.projectId = ?' : ''}`).all(organizationId, from, to, ...(projectId ? [projectId] : [])) as Row[];
-  return rows.map((row) => ({ taskId: String(row.taskId), projectId: String(row.projectId), doneAt: num(row.doneAt) }));
 }
