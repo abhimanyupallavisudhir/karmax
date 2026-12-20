@@ -8,7 +8,9 @@ It is in Early access: turn it on in **Organization settings → Advanced → Ea
 
 [Add it to Chrome from the Chrome Web Store](https://chromewebstore.google.com/detail/tavya/mhonfehplnhlolcnadgcpiablgmdiclc); in Edge, allow extensions from other stores when it asks. Then sign in from its toolbar button. Chrome keeps it up to date.
 
-Or [download it](/download/browser-extension.zip), unzip it, open `chrome://extensions` (Edge: `edge://extensions`), turn on **Developer mode** and choose **Load unpacked** with the `tavya-extension` folder. A copy loaded this way doesn't update itself.
+Or [download it](/download/browser-extension.zip), unzip it, open `chrome://extensions` (Edge: `edge://extensions`), turn on **Developer mode** and choose **Load unpacked** with the `tavya-extension` folder. A copy loaded this way doesn't update itself. To move to the store's copy, remove this one in `chrome://extensions`, add the store's, and sign in again.
+
+If you switch networks or a VPN, the extension notices within a minute and reconnects by itself; agents that needed your browser meanwhile carry on once it's back.
 
 ## What agents can do
 

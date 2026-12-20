@@ -18,6 +18,12 @@ export interface BrowserConnection {
   pages: Set<string>;
   pending: Map<string, { resolve(result: BrowserResult): void; timer: NodeJS.Timeout }>;
   alive: boolean;
+  /** When it last sent anything (a silent drop is noticed later than it happened: the history says when it was last heard). */
+  lastHeard: number;
+  /** Why tavya itself ended it (`heartbeat`, `replaced`, `signed out`, `restarting`), for the history. */
+  endedBy?: string;
+  /** When it said hello (closes before one are not in the history). */
+  helloAt?: number;
   /** The extension speaks the decide protocol (`policy: {decide: 1}` in its hello): it acknowledges each policy version itself. */
   decides: boolean;
   /** The policy this browser holds (wiki features/autonomy § Old extensions): the version last sent, the JSON sent, the version it acknowledged. */
@@ -38,6 +44,8 @@ export interface HubEvents {
   grantLive(grantId: string): Promise<boolean>;
   /** A question the extension asks and waits for (`{type: 'request', id, op, …}` → `{type: 'response', id, ok, data | error}`). */
   request?(connection: BrowserConnection, message: Record<string, unknown>): Promise<unknown>;
+  /** A connection that had said hello closed: its code, its words, and tavya's own reason when tavya ended it (the history). */
+  closed?(connection: BrowserConnection, close: { code: number; reason: string; endedBy?: string }): Promise<void>;
 }
 
 const PING_MS = 20_000;
@@ -50,18 +58,23 @@ const DISCONNECTED: BrowserResult = Object.freeze({ ok: false, error: 'The brows
 export class BrowserHub {
   private connections = new Map<string, Set<BrowserConnection>>();
   private timer?: NodeJS.Timeout;
+  /** Commands waiting for a person's browser to connect (whenOnline). */
+  private arrivals = new Map<string, Set<() => void>>();
+  /** History writes of closes still under way (close() lets them land). */
+  private writes = new Set<Promise<void>>();
   constructor(private events: HubEvents) {}
 
   /** A socket the gateway authenticated for this grant's person. */
   accept(ws: WebSocket, grant: { id: string; userId: string }): void {
     const connection: BrowserConnection = { id: crypto.randomUUID(), userId: grant.userId, grantId: grant.id, ws, connectedAt: Date.now(),
-      device: { id: '', browser: '', version: '' }, pages: new Set(), pending: new Map(), alive: true, decides: false,
+      device: { id: '', browser: '', version: '' }, pages: new Set(), pending: new Map(), alive: true, lastHeard: Date.now(), decides: false,
       policy: { version: 0, json: '', acked: 0, waiters: [] }, attached: new Map(), learned: new Set() };
     const hello = setTimeout(() => ws.close(4001, 'hello expected'), HELLO_MS);
     ws.on('message', (raw) => {
       let message: Record<string, any>;
       try { message = JSON.parse(String(raw)); } catch { return; }
       connection.alive = true;
+      connection.lastHeard = Date.now();
       if (message.type === 'hello') {
         clearTimeout(hello);
         const device = message.device ?? {};
@@ -71,8 +84,18 @@ export class BrowserHub {
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);
         if (!set) this.connections.set(grant.userId, set = new Set());
+        // The same browser profile again (its old socket died silently, a VPN switched): the old one is dead or
+        // about to be. It goes now, and the tasks attached to it stay attached here (their strictest policy with them).
+        const replaced = [...set].filter((old) => connection.device.id && old.device.id === connection.device.id && old.grantId === connection.grantId);
         set.add(connection);
-        void this.events.hello(connection, message.stopped === true).catch(() => ws.close(1011, 'unavailable'));
+        for (const old of replaced) {
+          for (const [taskId, task] of old.attached) if (!connection.attached.has(taskId)) connection.attached.set(taskId, task);
+          old.endedBy = 'replaced';
+          set.delete(old);
+          old.ws.terminate();
+        }
+        connection.helloAt = Date.now();
+        void this.events.hello(connection, message.stopped === true).then(() => this.arrived(connection.userId), () => ws.close(1011, 'unavailable'));
         this.ensureTimer();
         return;
       }
@@ -86,6 +109,8 @@ export class BrowserHub {
         return;
       }
       if (message.type === 'pong') return;
+      // The extension checking the connection itself (after a network change): any answer proves it.
+      if (message.type === 'ping') { this.send(connection, { type: 'pong' }); return; }
       if (message.type === 'policy-ack') { this.acknowledged(connection, Number(message.version)); return; }
       if (message.type === 'request' && typeof message.id === 'string') {
         const id = message.id.slice(0, 64);
@@ -96,13 +121,19 @@ export class BrowserHub {
       }
       void this.events.message(connection, message).catch(() => undefined);
     });
-    ws.on('close', () => {
+    ws.on('close', (code: number, reason: Buffer | string) => {
       clearTimeout(hello);
       this.connections.get(grant.userId)?.delete(connection);
       if (!this.connections.get(grant.userId)?.size) this.connections.delete(grant.userId);
       for (const [, waiting] of connection.pending) { clearTimeout(waiting.timer); waiting.resolve(DISCONNECTED); }
       connection.pending.clear();
+      if (connection.helloAt === undefined || !this.events.closed) return;
+      const written = this.events.closed(connection, { code: Number(code) || 1006, reason: String(reason ?? ''), ...(connection.endedBy ? { endedBy: connection.endedBy } : {}) })
+        .catch((error) => console.warn('[browser] history write failed:', error?.message ?? error));
+      this.writes.add(written);
+      void written.finally(() => this.writes.delete(written));
     });
+    ws.on('error', () => {});
   }
 
   private ensureTimer() {
@@ -113,7 +144,8 @@ export class BrowserHub {
 
   private async ping() {
     for (const set of this.connections.values()) for (const connection of set) {
-      if (!connection.alive || !(await this.events.grantLive(connection.grantId).catch(() => true))) { connection.ws.terminate(); continue; }
+      if (!connection.alive) { connection.endedBy ??= 'heartbeat'; connection.ws.terminate(); continue; }
+      if (!(await this.events.grantLive(connection.grantId).catch(() => true))) { connection.endedBy ??= 'signed out'; connection.ws.terminate(); continue; }
       connection.alive = false;
       this.send(connection, { type: 'ping' });
     }
@@ -205,7 +237,10 @@ export class BrowserHub {
 
   /** Close the sockets of a grant (signed out from Profile, or revoked). */
   disconnectGrant(grantId: string): void {
-    for (const set of this.connections.values()) for (const connection of set) if (connection.grantId === grantId) connection.ws.close(4003, 'signed out');
+    for (const set of this.connections.values()) for (const connection of set) if (connection.grantId === grantId) {
+      connection.endedBy ??= 'signed out';
+      connection.ws.close(4003, 'signed out');
+    }
   }
 
   /**
@@ -238,9 +273,48 @@ export class BrowserHub {
     return result;
   }
 
-  close(): void {
+  /**
+   * Wait for one of a person's browsers to connect (its hello handled, so it holds its policy's welcome):
+   * true when one did within `ms`, false when not (or `signal` aborted).
+   */
+  whenOnline(userId: string, ms: number, signal?: AbortSignal): Promise<boolean> {
+    if (ms <= 0 || signal?.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const waiters = this.arrivals.get(userId) ?? new Set();
+      this.arrivals.set(userId, waiters);
+      const done = (value: boolean) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', aborted);
+        waiters.delete(waiter);
+        if (!waiters.size && this.arrivals.get(userId) === waiters) this.arrivals.delete(userId);
+        resolve(value);
+      };
+      const waiter = () => done(true);
+      const aborted = () => done(false);
+      const timer = setTimeout(() => done(false), ms);
+      timer.unref?.();
+      signal?.addEventListener('abort', aborted, { once: true });
+      waiters.add(waiter);
+    });
+  }
+
+  private arrived(userId: string) {
+    // Each waiter removes itself as it runs (deleting the current entry is safe while iterating a Set).
+    for (const waiter of this.arrivals.get(userId) ?? []) waiter();
+  }
+
+  /** tavya is stopping: every socket ends (recorded as `restarting`), and the history writes get a moment to land. */
+  async close(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
-    for (const set of this.connections.values()) for (const connection of set) connection.ws.terminate();
+    const closed: Promise<unknown>[] = [];
+    for (const set of this.connections.values()) for (const connection of set) {
+      connection.endedBy ??= 'restarting';
+      // A real socket says `close` a moment after terminate(): its history write starts then.
+      if (connection.ws.readyState !== 3) closed.push(new Promise((resolve) => connection.ws.once('close', resolve)));
+      connection.ws.terminate();
+    }
     this.connections.clear();
+    const deadline = new Promise((resolve) => setTimeout(resolve, 2_000).unref());
+    await Promise.race([Promise.allSettled(closed).then(() => Promise.allSettled(this.writes)), deadline]);
   }
 }
