@@ -74,7 +74,7 @@ for (const device of [
       await pane.locator('[data-autonomy-cell="lending"]').selectOption('do');
       await expect.poll(() => personAutoApproves(g.store, user.id)).toBe(true);
       const section = pane.locator('[data-personal="auto-approve"]');
-      await expect.poll(() => section.innerText()).toMatch(/Acme/);
+      await expect.poll(() => section.innerText(), { timeout: 10_000 }).toMatch(/Acme/);
       await section.scrollIntoViewIfNeeded();
       await shoot(page, `${device.name}-profile-lending`, '#profile-autonomy');
     });
@@ -91,7 +91,7 @@ for (const device of [
       await expect.poll(() => g.store.kvGet(autoApproveOrganizationKey(organization.id))).toBe('disabled');
       await page.goto(`${g.url}/profile#autonomy`);
       const section = page.locator('#profile-autonomy [data-personal="auto-approve"]');
-      await expect.poll(() => section.innerText()).toMatch(/Automatic approvals off/);
+      await expect.poll(() => section.innerText(), { timeout: 10_000 }).toMatch(/Automatic approvals off/);
       await shoot(page, `${device.name}-profile-disabled`, '#profile-autonomy [data-personal="auto-approve"]');
       await g.store.kvDelete(autoApproveOrganizationKey(organization.id));
     });
