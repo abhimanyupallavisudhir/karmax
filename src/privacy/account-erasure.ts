@@ -202,7 +202,8 @@ export class AccountErasureService {
         try { for (const item of personal ? JSON.parse(personal) as Array<{ id?: unknown }> : []) if (typeof item.id === 'string') await this.store.kvDelete(kvPersonalOwner(item.id)); }
         catch { /* an unreadable index: its key is deleted below all the same */ }
         await this.store.kvDelete(kvPersonalItems(userId));
-        for (const prefix of [`vault:personal-usage:${userId}:`, personalAvatarPrefix(userId)])
+        // `push:last:<user>:`: what their last rings said, kept a day for a desktop app that missed them (push-delivery.ts).
+        for (const prefix of [`vault:personal-usage:${userId}:`, personalAvatarPrefix(userId), `push:last:${userId}:`])
           for (const row of await this.store.kvEntries(prefix)) await this.store.kvDelete(row.key);
         // The password managers they linked (wiki features/personal-items § Password managers).
         await deleteOwnerManagers(this.store, this.broker, { userId });

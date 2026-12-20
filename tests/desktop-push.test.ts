@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { DesktopPushSockets } from '../src/collaboration/desktop-push.js';
@@ -95,6 +95,38 @@ describe('desktop push devices', () => {
     page.ws.close();
     await waitFor(() => !presence.activeUntil(f.user.id));
     expect(presence.activeUntil(f.user.id)).toBeUndefined();
+  });
+
+  it('a ring it missed while closed rings once when the app connects, while its ask is still open (G10)', async () => {
+    const device = (await f.call('POST', '/api/user/push-subscriptions', { cookie: f.cookie }, { kind: 'desktop', key: 'desk-key-catchup-00000000', label: 'tavya on Mac' })).body;
+    const push = adapter();
+    sockets.onArrive = (userId, deviceId) => push.catchUpDesktop(userId, deviceId);
+    const open = vi.spyOn(f.g.store, 'openPushTags').mockResolvedValue(['tavya:task_cu']);
+    try {
+      // Rung while the app is closed: nothing reaches it, and nothing is lost.
+      await push.deliver({ inbox: { ...inbox('inbox_cu'), taskId: 'task_cu' }, task: { id: 'task_cu', num: 8, title: 'Approve the plan' }, queuedAt: Date.now() - 10 * 60_000 });
+      const app = await connect(f.cookie);
+      await app.announce(device.id);
+      await waitFor(() => app.received.some((m) => m.type === 'push'));
+      expect(app.received.filter((m) => m.type === 'push')).toEqual([expect.objectContaining({ title: 'Review #8', body: 'Approve the plan', tag: 'tavya:task_cu', renotify: true })]);
+      // Once: reconnecting does not ring it again.
+      app.ws.close();
+      await waitFor(() => sockets.connected(device.id) === 0);
+      const again = await connect(f.cookie);
+      await again.announce(device.id);
+      await waitFor(() => again.received.some((m) => m.type === 'push'), 400);
+      expect(again.received.filter((m) => m.type === 'push')).toEqual([]);
+      again.ws.close();
+      // An ask answered meanwhile (nothing unread about it) never rings late.
+      open.mockResolvedValue([]);
+      await f.g.store.kvDelete(`push:last:${f.user.id}:tavya:task_cu`);
+      await push.deliver({ inbox: { ...inbox('inbox_cu2'), taskId: 'task_cu2' }, task: { id: 'task_cu2', num: 9, title: 'Old' }, queuedAt: Date.now() - 10 * 60_000 });
+      const later = await connect(f.cookie);
+      await later.announce(device.id);
+      await waitFor(() => later.received.some((m) => m.type === 'push'), 400);
+      expect(later.received.filter((m) => m.type === 'push')).toEqual([]);
+      later.ws.close();
+    } finally { open.mockRestore(); sockets.onArrive = undefined; }
   });
 
   it('is skipped, not retried, while no connection announced it', async () => {

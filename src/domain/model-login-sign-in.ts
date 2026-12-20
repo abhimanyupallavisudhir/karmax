@@ -131,6 +131,8 @@ export interface RenewalState {
   owner: string;
   /** The page it opened in that browser. */
   pageId?: number;
+  /** The sign-in's address, kept until its page opens: a browser that dropped before it did opens it when back, without a second card. */
+  loginUrl?: string;
   startedAt: number;
   /** Sites the renewal allowed for its pages, to be put back when it ends. */
   allowed: string[];

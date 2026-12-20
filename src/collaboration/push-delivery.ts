@@ -145,7 +145,16 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
           const theirs = await this.devices(userId);
           if (theirs.length) linked.push({ userId, devices: theirs });
         }
-    if (!devices.length && !linked.length) return;
+    if (!devices.length && !linked.length) {
+      // Only a desktop app, closed now: what it would have said is kept, and it rings once the app connects (catchUpDesktop).
+      if (inbox.kind !== 'test' && (await store.listPushSubscriptions(inbox.userId)).some((device) => device.kind === 'desktop')) {
+        const organization = await store.getOrganization(inbox.organizationId);
+        const project = envelope.task?.projectId ? await store.getProject(envelope.task.projectId) : undefined;
+        await this.remember(inbox.userId, pushMessage(envelope, { organization, project, siteName: await this.options.siteName() }),
+          { inboxId: inbox.id, taskId: inbox.taskId });
+      }
+      return;
+    }
     // Rings now, later or never (src/domain/ring-policy.ts). A test (Profile → Notifications) rings at once.
     const now = this.options.now?.() ?? Date.now();
     const tag = pushTag(inbox.taskId);
@@ -216,6 +225,32 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     return this.send(userId, devices, message, { test: true, tag: message.tag, urgency, kind: 'test' });
   }
 
+  /**
+   * A desktop app that was closed (or offline) when its person was rung (G10, wiki features/person-devices § 5): once it
+   * connects, each ring of the past day whose ask is still open and that never reached this device is sent to it, once
+   * (the push log then holds it). The message is the one the other devices showed (`push:last:<user>:<tag>`).
+   */
+  async catchUpDesktop(userId: string, deviceId: string): Promise<number> {
+    const { store, desktop } = this.options;
+    const device = (await store.listPushSubscriptions(userId)).find((entry) => entry.id === deviceId && entry.kind === 'desktop');
+    if (!device || !desktop?.connected(deviceId)) return 0;
+    const now = this.options.now?.() ?? Date.now();
+    const open = new Set(await store.openPushTags(userId));
+    const reached = await store.listPushSends(userId, { deviceId, limit: 500 });
+    let sent = 0;
+    for (const { key, value } of await store.kvEntries(lastRingKey(userId, ''))) {
+      let last: { at: number; message: PushMessage; inboxId?: string; taskId?: string } | undefined;
+      try { last = JSON.parse(value); } catch { /* unreadable */ }
+      if (!last || now - last.at > RING_DAY_MS) { await store.kvDelete(key); continue; }
+      const tag = last.message.tag;
+      if (!open.has(tag) || reached.some((send) => send.tag === tag && send.at >= last.at && send.outcome === 'accepted')) continue;
+      const sends = await this.send(userId, [device], { ...last.message, renotify: true },
+        { ...(last.inboxId ? { inboxId: last.inboxId } : {}), ...(last.taskId ? { taskId: last.taskId } : {}), tag, urgency: last.message.urgency, kind: 'ring' });
+      if (sends.some((send) => send.outcome === 'accepted')) sent++;
+    }
+    return sent;
+  }
+
   /** The person's devices a push can reach now: browsers, a running desktop app, phones once Firebase is set up. */
   private async devices(userId: string): Promise<PushSubscriptionRecord[]> {
     const { store, native, desktop } = this.options;
@@ -275,11 +310,23 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
         return sent(service, 'retry', undefined, error instanceof Error ? error.message : String(error));
       }
     }));
-    await store.recordPushSends(userId, sends, { ...about, at: this.options.now?.() ?? Date.now() }).catch((error) =>
+    const at = this.options.now?.() ?? Date.now();
+    await store.recordPushSends(userId, sends, { ...about, at }).catch((error) =>
       this.options.log?.(`push log not written: ${error instanceof Error ? error.message : String(error)}`));
+    if (about.kind === 'ring' && !about.test && !('close' in push)) await this.remember(userId, push, about, at);
     return sends;
   }
+
+  /** What a ring said, kept a day for a desktop app that was closed to catch up on (catchUpDesktop). */
+  private async remember(userId: string, message: PushMessage, about: { inboxId?: string; taskId?: string }, at = this.options.now?.() ?? Date.now()) {
+    const { id: _copy, ...shown } = message;
+    await this.options.store.kvSet(lastRingKey(userId, message.tag), JSON.stringify({ at, message: shown, ...(about.inboxId ? { inboxId: about.inboxId } : {}),
+      ...(about.taskId ? { taskId: about.taskId } : {}) })).catch(() => undefined);
+  }
 }
+
+/** The last ring of a tag on a person's devices (a day at most), for a desktop app that missed it. */
+export const lastRingKey = (userId: string, tag: string) => `push:last:${userId}:${tag}`;
 
 /** A push service's host, as people know it (fcm.googleapis.com, web.push.apple.com, updates.push.services.mozilla.com). */
 export function pushServiceHost(endpoint: string): string {

@@ -99,7 +99,7 @@ export class ModelLoginRenewals {
 
     const current = await this.active(task.id);
     if (current && current.handle !== handle) return refused('busy', `This task is renewing ${current.account}; finish that first.`);
-    if (current) return this.progress(current, label, input);
+    if (current) return this.progress(current, label, input, (await store.userDisplayName(current.owner)) ?? 'The person');
     await this.abandonStale(task.id);
 
     const person = await store.taskPersonUserId(task.id);
@@ -157,26 +157,55 @@ export class ModelLoginRenewals {
     // Allow once for this task, as a site card's: the person's own settings are not changed.
     const granted = await browser.grantRenewalSites(s.owner, s.task.id, allowed);
     const state: RenewalState = { handle: s.handle, organizationId: s.organizationId, provider: s.provider, account: s.account, owner: s.owner,
-      startedAt: Date.now(), allowed: granted };
+      startedAt: Date.now(), allowed: granted, loginUrl: started.loginUrl };
     await store.kvSet(renewalKey(s.task.id), JSON.stringify(state));
-    const opened = await browser.openRenewalPage({ taskId: s.task.id, role: s.input.role, token: s.input.token, url: started.loginUrl,
-      owner: s.owner, ...(s.input.signal ? { signal: s.input.signal } : {}) });
+    return this.openPage(state, s.label, s.ownerName, s.input);
+  }
+
+  /**
+   * The renewal's page, opened in the person's browser. A browser that dropped before it opened keeps the renewal (its
+   * Allow stands, up to RENEWAL_MS): the task waits for that browser, and the next call opens it without a second card.
+   */
+  private async openPage(state: RenewalState, label: string, ownerName: string,
+    input: { taskId: string; role: string; token: string; signal?: AbortSignal }, retried = false): Promise<RenewAnswer> {
+    const { store, browser } = this.deps;
+    const opened = await browser.openRenewalPage({ taskId: input.taskId, role: input.role, token: input.token, url: state.loginUrl!,
+      owner: state.owner, ...(input.signal ? { signal: input.signal } : {}) });
+    // Dropped while it opened and back already: opened once more (a page, nothing done on it; at worst a second tab).
+    if (opened.status === 'refused' && opened.code === 'reconnected' && !retried) return this.openPage(state, label, ownerName, input, true);
+    if (opened.status === 'refused' && (opened.code === 'offline' || opened.code === 'reconnected')) return this.waitForBrowser(state, ownerName, input.taskId);
     if (opened.status !== 'done') {
-      await this.end(s.task.id, state);
+      await this.end(input.taskId, state);
       return opened.status === 'refused' ? refused(String(opened.code), String(opened.reason)) : refused('failed', 'The sign-in page did not open.');
     }
     const pageId = typeof opened.page_id === 'number' ? opened.page_id : undefined;
-    await store.kvSet(renewalKey(s.task.id), JSON.stringify({ ...state, ...(pageId !== undefined ? { pageId } : {}) }));
-    return { status: 'opened', ...(pageId !== undefined ? { page_id: pageId } : {}), account: s.label,
-      next: `In ${possessive(s.ownerName)} browser (person_browser with page_id ${pageId ?? '(just opened)'} on every call): take_snapshot. If it shows Claude’s consent page for ${s.label}, click its Authorize button, `
+    const { loginUrl: _opened, ...kept } = state;
+    await store.kvSet(renewalKey(input.taskId), JSON.stringify({ ...kept, ...(pageId !== undefined ? { pageId } : {}) }));
+    return { status: 'opened', ...(pageId !== undefined ? { page_id: pageId } : {}), account: label,
+      next: `In ${possessive(ownerName)} browser (person_browser with page_id ${pageId ?? '(just opened)'} on every call): take_snapshot. If it shows Claude’s consent page for ${label}, click its Authorize button, `
         + 'then call renew_model_login again. If it shows another account, a sign-in form, or anything else, stop: do not type or click anything there.' };
   }
 
+  /** The signer's browser dropped mid-renewal: truthful (last seen, likely cause), the task woken when it is back, nothing asked again. */
+  private async waitForBrowser(state: RenewalState, ownerName: string, taskId: string): Promise<RenewAnswer> {
+    const offline = await this.deps.browser.offlineText(state.owner, ownerName, taskId);
+    const left = Math.max(1, Math.round((state.startedAt + RENEWAL_MS - Date.now()) / 60_000));
+    return refused('offline', `${offline} The renewal stays open for ${left} more min and ${ownerName}’s Allow stands: when you are woken, call renew_model_login again `
+      + '(no second card). Do not ask them in a message.');
+  }
+
   /** A renewal under way: its outcome, or what it waits for. */
-  private async progress(state: RenewalState, label: string, input: { taskId: string }): Promise<RenewAnswer> {
+  private async progress(state: RenewalState, label: string, input: { taskId: string; role: string; token: string; signal?: AbortSignal },
+    ownerName: string): Promise<RenewAnswer> {
     const provider = state.provider as Provider;
     const finished = this.deps.login.lastOutcome(provider, state.account, state.organizationId);
     if (finished && finished.at >= state.startedAt) return this.finish(input.taskId, state, finished, label);
+    // Its browser away before the code came back: said as it is (not "Waiting for Authorize"), the task woken when it is back.
+    if (!state.submittedAt && !this.deps.online(state.owner) && this.deps.login.isPending(provider, state.account, state.organizationId))
+      return this.waitForBrowser(state, ownerName, input.taskId);
+    // Allowed, but the browser dropped before its page opened: open it now.
+    if (state.pageId === undefined && state.loginUrl && this.deps.login.isPending(provider, state.account, state.organizationId))
+      return this.openPage(state, label, ownerName, input);
     if (!state.submittedAt) {
       // The page may be on Claude's code page already (its address carries the code).
       for (const url of await this.deps.browser.pageUrls(state.owner, input.taskId)) if (await this.capture(input.taskId, url)) break;
