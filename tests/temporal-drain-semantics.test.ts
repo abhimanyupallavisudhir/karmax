@@ -47,8 +47,13 @@ async function worker(name: string) {
 for (const fail of [false, true]) it(`a stopped worker heartbeats its running activity past the timeout and reports its ${fail ? 'failure' : 'result'}`, async () => {
   const old = await worker('old');
   const handle = await client.client.workflow.start('drainProbe', { taskQueue, workflowId: `probe-${fail}`, args: [8_000, fail] });
-  // The activity is running on the old worker.
-  await expect.poll(async () => (await handle.describe()).raw.pendingActivities?.length ?? 0, { timeout: 20_000 }).toBe(1);
+  // The activity is running on the old worker, and Temporal has its first heartbeat. Pending alone
+  // also counts one only scheduled, or started but not yet heard from: a shutdown then (a busy CI
+  // runner) lets it time out at 2 s without ever beating, which is not what this test is about.
+  await expect.poll(async () => {
+    const [pending] = (await handle.describe()).raw.pendingActivities ?? [];
+    return Boolean(pending && Number(pending.state) === 2 /* STARTED */ && pending.lastHeartbeatTime);
+  }, { timeout: 20_000 }).toBe(true);
   old.w.shutdown();
   const fresh = await worker('new');
   try {
