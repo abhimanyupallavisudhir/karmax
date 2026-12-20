@@ -16,7 +16,8 @@
  */
 import { cellAt, ROWS, strictness, type AutonomySettings, type Cell, type Exception, type Place, type Row } from '../../domain/autonomy.js';
 import { sharingShows, type PersonalMode, type PersonalSharing } from '../../domain/personal-items.js';
-import type { JudgeInput } from './decide.js';
+import type { Store } from '../../store/db.js';
+import type { Action, Autonomy, JudgeInput, Verdict } from './decide.js';
 import type { AutonomyTables } from './tables.js';
 
 export type ThingKind = 'vault' | 'card' | 'account' | 'relay' | 'browser';
@@ -35,9 +36,38 @@ export async function sharingInput(tables: Pick<AutonomyTables, 'get'>, owner: s
   return { sharing: { otherPerson: person, visible: sharingShows(sharing, owner, person), always, settings: await tables.get({ kind: 'user', id: person }) } };
 }
 
+/** One use of `owner`'s thing by a task. */
+export interface ThingUse {
+  taskId: string; organizationId: string; owner: string; thing: ThingKind; place: Place; resource: { id: string; label: string };
+  sharing: PersonalSharing; what: string; surface: Action['surface']; mode?: PersonalMode; why?: string;
+}
+
+/** decide() for a task's use of a person's thing: their own task at its use row, anyone else's at Lending through its Sharing. */
+export async function judgeThing(autonomy: Pick<Autonomy, 'decide' | 'deps'>, store: Pick<Store, 'getTask' | 'taskPersonUserId'>, use: ThingUse): Promise<{ verdict: Verdict; action: Action; person?: string }> {
+  const task = await store.getTask(use.taskId).catch(() => undefined);
+  const person = (await store.taskPersonUserId(use.taskId).catch(() => undefined)) ?? undefined;
+  const own = person === use.owner;
+  const action: Action = { surface: use.surface, row: own ? USE_ROW[use.thing] : 'lending', ...(use.mode ? { kind: use.mode } : use.thing === 'account' ? { kind: 'connect' as const } : {}), place: use.place,
+    resource: use.resource, owner: { kind: 'user', userId: use.owner }, what: use.what, ...(use.why ? { why: use.why } : {}), outward: use.mode === 'reveal' || !own };
+  const actor = { taskId: use.taskId, ...(person ? { personUserId: person } : {}), organizationId: use.organizationId, projectId: task?.projectId ?? '', principal: `task:${use.taskId}` };
+  const sharing = await sharingInput(autonomy.deps.tables, use.owner, person, use.sharing, use.mode ?? 'use');
+  return { verdict: await autonomy.decide(actor, action, sharing), action, ...(person ? { person } : {}) };
+}
+
+/** May the owner's Authorizer answer this (decide() sends it to them, or would let it go anyway)? */
+export const authorizerMay = (verdict: Verdict): boolean => verdict.verdict === 'allow' || (verdict.verdict === 'ask' && verdict.decider.kind === 'authorizer');
+
 /** Sharing's old fields as the owner's table now says them (what an old client reads; the server's verdict wins). */
-export function legacySharing(settings: AutonomySettings, place: Place, useRow: Row, sharing: PersonalSharing): PersonalSharing {
-  const own = cellAt(settings, useRow, place);
+/**
+ * `settings` as a thing whose use the table's row does not judge sees them: `base` where no exception at the thing
+ * says otherwise (a person's browser: its sites ask as Read says, so its own tasks' use is Do unless an exception there
+ * says otherwise, never a second card).
+ */
+export const viewedAt = (settings: AutonomySettings, row: Row, base?: Cell): AutonomySettings =>
+  base ? { ...settings, cells: { ...settings.cells, [row]: base } } : settings;
+
+export function legacySharing(settings: AutonomySettings, place: Place, useRow: Row, sharing: PersonalSharing, base?: Cell): PersonalSharing {
+  const own = cellAt(viewedAt(settings, useRow, base), useRow, place);
   const lend = cellAt(settings, 'lending', place);
   // (A card's own payments are Money, never an Authorizer's; someone else's task paying with it is Lending, which may be.)
   const avatar = own === 'authorizer' || lend === 'authorizer';
@@ -55,15 +85,16 @@ const exceptionId = () => `ex_${Math.random().toString(36).slice(2, 10)}`;
 const samePlace = (e: Exception, place: Place) => e.place.kind === place.kind && e.place.key.toLowerCase() === place.key.toLowerCase();
 
 /** `settings` with `row` at `place` (kind-free) set to `cell`: the place's own rules for it dropped (others kept), one added unless the table says the same. */
-export function withPlaceCell(settings: AutonomySettings, place: Place, row: Row, cell: Cell, who: Pick<Exception, 'by' | 'at' | 'via'> & { label?: string }): AutonomySettings {
+export function withPlaceCell(settings: AutonomySettings, place: Place, row: Row, cell: Cell, who: Pick<Exception, 'by' | 'at' | 'via'> & { label?: string }, base?: Cell): AutonomySettings {
   const exceptions: Exception[] = [];
   for (const e of settings.exceptions) {
     if (!samePlace(e, place) || e.kinds || e.cell === 'block' || (e.rows !== '*' && !e.rows.includes(row))) { exceptions.push(e); continue; }
-    const rows = (e.rows === '*' ? [...ROWS] : e.rows).filter((r) => r !== row);
+    // (`*` to the Authorizer never covered Money.)
+    const rows = (e.rows === '*' ? ROWS.filter((r) => e.cell !== 'authorizer' || r !== 'money') : e.rows).filter((r) => r !== row);
     if (rows.length) exceptions.push({ ...e, rows });
   }
   const next = { ...settings, exceptions };
-  if (cellAt(next, row, place) !== cell)
+  if (cellAt(viewedAt(next, row, base), row, place) !== cell)
     exceptions.push({ id: exceptionId(), rows: [row], place: { kind: place.kind, key: place.key.toLowerCase() }, cell, ...(who.label ? { label: who.label.slice(0, 120) } : {}), at: who.at, by: who.by, via: who.via });
   return next;
 }
@@ -74,14 +105,14 @@ export function withPlaceCell(settings: AutonomySettings, place: Place, row: Row
  * Loosening goes through the table's own check (`AutonomyTables.change`: the person themself only).
  */
 export function withLegacySharing(settings: AutonomySettings, place: Place, useRow: Row, wanted: Partial<Pick<PersonalSharing, 'ownTasks' | 'decides'>>,
-  who: Pick<Exception, 'by' | 'at' | 'via'> & { label?: string }): AutonomySettings {
-  const now = legacySharing(settings, place, useRow, { visibility: 'private', ownTasks: 'allow', decides: 'me' });
+  who: Pick<Exception, 'by' | 'at' | 'via'> & { label?: string }, base?: Cell): AutonomySettings {
+  const now = legacySharing(settings, place, useRow, { visibility: 'private', ownTasks: 'allow', decides: 'me' }, base);
   const fields = { ownTasks: wanted.ownTasks ?? now.ownTasks, decides: wanted.decides ?? now.decides };
   if (fields.ownTasks === now.ownTasks && fields.decides === now.decides) return settings;
   const target = cellsOf(fields, useRow);
   let next = settings;
   // Their own tasks' use: when that field changed, or when it asks and who answers changed (an allowed use has no one to decide it).
-  if (fields.ownTasks !== now.ownTasks || cellAt(settings, useRow, place) !== 'do') next = withPlaceCell(next, place, useRow, target.own, who);
+  if (fields.ownTasks !== now.ownTasks || cellAt(viewedAt(settings, useRow, base), useRow, place) !== 'do') next = withPlaceCell(next, place, useRow, target.own, who, base);
   if (fields.decides !== now.decides) next = withPlaceCell(next, place, 'lending', target.lend, who);
   return next;
 }
@@ -101,13 +132,13 @@ export function legacyCells(settings: AutonomySettings, place: Place, useRow: Ro
 
 /** An old client's Sharing fields for a person's thing, written to their table (none differing: nothing). Loosening needs `mayLoosen`. */
 export async function applyLegacySharing(tables: Pick<AutonomyTables, 'change'>, owner: string, place: Place, useRow: Row, raw: unknown,
-  who: { by: string; mayLoosen: boolean; label?: string }): Promise<void> {
+  who: { by: string; mayLoosen: boolean; label?: string; base?: Cell }): Promise<void> {
   const value = (raw && typeof raw === 'object' ? raw : {}) as Partial<PersonalSharing>;
   const wanted = { ...(value.ownTasks === 'allow' || value.ownTasks === 'ask' ? { ownTasks: value.ownTasks } : {}),
     ...(value.decides === 'me' || value.decides === 'avatar' ? { decides: value.decides } : {}) };
   if (!Object.keys(wanted).length) return;
   const stamp = { by: who.by, at: Date.now(), via: 'api' as const, ...(who.label ? { label: who.label } : {}) };
-  await tables.change({ kind: 'user', id: owner }, (settings) => withLegacySharing(settings, place, useRow, wanted, stamp),
+  await tables.change({ kind: 'user', id: owner }, (settings) => withLegacySharing(settings, place, useRow, wanted, stamp, who.base),
     { by: who.by, via: 'api', mayLoosen: who.mayLoosen });
 }
 

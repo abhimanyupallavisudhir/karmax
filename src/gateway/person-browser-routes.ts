@@ -197,7 +197,7 @@ export class PersonBrowserRoutes {
             const next = normalizeSharing(b.sharing, prior.sharing);
             const widens = widensSharing(prior.sharing, next);
             if (widens && !themself) return json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` }), true;
-            await service.setSharing(userId, next);
+            await service.setSharing(userId, next, { by, mayLoosen: themself });
             await audit('sharing', { sharing: next });
           }
           if (b.otherSites !== undefined) { await service.setOtherSites(userId, b.otherSites, { narrowOnly: !themself }); await audit('other-sites', { value: b.otherSites }); }

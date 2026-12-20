@@ -3794,7 +3794,7 @@ function readResponder(box) {
 // task's agent, an Authorizer) and a small + picker. Stored as selectors
 // (`@creator`, `user:<id>`, `@team:<slug>`, `task:<id>`, `authorizer:<id>`).
 const AUTHORIZER_LEVELS = { '@creator': 'Creator', '@maintainers': 'Maintainers', '@admins': 'Administrators', '@superadmins': 'Super-administrators', '@owners': 'Owners' };
-const AUTHORIZER_AUTO_TIP = 'You approve automatically what you hold, for your own tasks (Profile → Personal).';
+const AUTHORIZER_AUTO_TIP = 'Your Autonomy’s Lending is Do: what your own tasks ask for that you hold is approved at once (Profile → Autonomy).';
 function authorizerLabel(selector) {
   if (AUTHORIZER_LEVELS[selector]) return AUTHORIZER_LEVELS[selector];
   const [kind, ...rest] = String(selector).split(':');
@@ -34624,7 +34624,7 @@ async function hydrateOrganizationRelays(organizationId) {
   } catch (error) { paneError(box, error, () => hydrateOrganizationRelays(organizationId)); }
 }
 
-// Whether members may "Approve all I hold" here (wiki features/task-authorizer). Off stops it at once.
+// Whether members' Lending: Do approves here ("Approve all I hold" before; wiki features/task-authorizer). Off stops it at once.
 async function hydrateOrganizationAutoApprove(organizationId) {
   const box = $('#organization-auto-approve');
   if (!box) return;
@@ -34633,7 +34633,7 @@ async function hydrateOrganizationAutoApprove(organizationId) {
     const settings = await api(url);
     if (!box.isConnected) return;
     box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-auto-approve-toggle">Automatic approvals</label>
-      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow “Approve all I hold”" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members may turn on “Approve all I hold”: requests from their own tasks are approved automatically, within what they hold, including GitHub access to repositories they’re an admin of. Off stops it at once.')}</span></div>`;
+      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow automatic approvals" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members whose Autonomy says Lending: Do get their own tasks’ requests approved automatically, within what they hold, including GitHub access to repositories they’re an admin of. Off stops it at once: Lending asks them.')}</span></div>`;
     const input = box.querySelector('input');
     input.onchange = async () => {
       input.disabled = true;
@@ -37599,7 +37599,7 @@ function authorizerRouteHtml(request) {
   const name = (principal) => principal.startsWith('user:') ? principalLabel({ kind: 'user', userId: principal.slice(5) }) : authorizerLabel(principal);
   if (route.auto) {
     const revoked = request.status === 'revoked' || !!route.auto.revoked;
-    return `<span class="az-route" title="${esc(`Approved at once under ${name(`user:${route.auto.userId}`)}’s “Approve all I hold”`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}" data-aa-task="${esc(request.taskId || request.target?.taskId || '')}">Revoke</button>`}`;
+    return `<span class="az-route" title="${esc(`Approved at once: ${name(`user:${route.auto.userId}`)}’s Autonomy says Lending: Do`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}" data-aa-task="${esc(request.taskId || request.target?.taskId || '')}">Revoke</button>`}`;
   }
   if (route.fallback) {
     const unable = (route.unable || []).map(name).join(', ');
@@ -38194,10 +38194,11 @@ function connectionAccountNames(accounts) {
   return named.map((name, i) => named.indexOf(name) === named.lastIndexOf(name) ? name : `${accounts[i].label} · ${when(accounts[i], true)}`);
 }
 
-// Beside an app account in Connected apps: who answers its app's confirmations. Its owner (a project's: its maintainers) chooses; others see it.
-function elicitationPolicyControl(connector, ownId) {
-  if (!connector?.elicitationPolicy) return '';
-  const may = connector.ownerProjectId ? connector.canManage === true : connector.ownerId === ownId;
+// Beside a project's or organization's app account in Connected apps: who answers its app's confirmations. A project's maintainers choose; others see it.
+function elicitationPolicyControl(connector) {
+  // A person's own account: its questions follow their Autonomy table (each tool's row; only they answer what only they can).
+  if (!connector?.elicitationPolicy || (connector.ownerId && !connector.ownerProjectId)) return '';
+  const may = !!connector.ownerProjectId && connector.canManage === true;
   const label = ELICITATION_POLICY_CHOICES.find(([value]) => value === connector.elicitationPolicy)?.[1] || connector.elicitationPolicy;
   const tip = policyTip(elicitationPolicyTip(connector.label));
   if (!may) return `<span class="chip" title="${esc(elicitationPolicyTip(connector.label))}">${esc(label)}</span>`;
@@ -38436,7 +38437,7 @@ async function hydratePersonalBrowser(card) {
       <span class="setting-actions"><a class="btn sm" href="/download#in-your-browser" data-spa>Get the extension</a></span></div>`)
     + `<div class="setting-row personal-row">
         <span class="setting-label">${view.stopped ? '<span class="chip failed">Agents stopped</span>' : 'Who may use it'}</span>
-        <span class="setting-value">${personalSharingSelects(view.sharing, attr, { decides: false })}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
+        <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
         <span class="setting-actions">${view.stopped ? '<button type="button" class="btn sm" data-browser-stop="resume">Let agents back in</button>'
           : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="Stop every agent in all your browsers now">Stop agents</button>`}</span></div>
       ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
@@ -41694,8 +41695,6 @@ function wireProfileTips() {
 // `.personal-section` the card hydrates; a section's rows save on change.
 const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Other members’ tasks see its name, sites and that it is yours (never the secret), and may ask you for it.'],
   ['private', 'Only my tasks', 'Nobody else’s task sees it at all.']];
-const PERSONAL_OWN_TASKS = [['allow', 'My tasks: allow', 'Your own tasks use it without asking.'], ['ask', 'My tasks: ask', 'Your own tasks ask first, too.']];
-const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My Authorizer decides', 'Requests go to the Authorizer you chose below for that organization (you can still answer). Without one, they come to you.']];
 // The card's other sections: [id, heading, tip, hydrate(card)], each shown
 // once its kind defines its hydrate function (a function declaration, so it
 // may live beside its kind's other console code): it fills `.personal-<id>`.
@@ -41716,12 +41715,11 @@ function personalSections() {
   ].filter(([, , , hydrate]) => hydrate);
 }
 
-function personalSharingSelects(sharing, attr, { decides = true } = {}) {
-  const select = (key, choices, value) => `<select class="personal-select" ${attr} data-sharing="${key}" aria-label="${esc(key)}" title="${esc(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}">${
-    choices.map(([v, label]) => `<option value="${v}"${v === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
-  return select('visibility', PERSONAL_VISIBILITY, sharing?.visibility || 'organization')
-    + select('ownTasks', PERSONAL_OWN_TASKS, sharing?.ownTasks || 'allow')
-    + (decides ? select('decides', PERSONAL_DECIDES, sharing?.decides || 'me') : '');
+// Who sees it (Sharing keeps only that and "Always for …"); whether your own tasks ask, and who decides, is your
+// Autonomy table's — "Always allow" on a card adds it there, and Profile → Autonomy lists it (wiki features/autonomy).
+function personalSharingSelects(sharing, attr) {
+  return `<select class="personal-select" ${attr} data-sharing="visibility" aria-label="Who sees it" title="${esc(PERSONAL_VISIBILITY.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}">${
+    PERSONAL_VISIBILITY.map(([v, label]) => `<option value="${v}"${v === (sharing?.visibility || 'organization') ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
 }
 // Whose tasks use it without asking ("Always for …"), each removable.
 function personalPeopleHtml(sharing, attr, names = {}) {
@@ -41743,7 +41741,7 @@ const AUTONOMY_ROWS = [
   ['sensitive', 'Sensitive places', 'Email, banking, payment, password, government and health sites: anything there.'],
   ['security', 'Security', 'Changing passwords, account or sharing settings.'],
   ['money', 'Money', 'Buying and paying. Never beyond a task’s budget; never an Authorizer’s to decide.'],
-  ['lending', 'Lending access', 'Letting someone else’s task use your browser and other things of yours.'],
+  ['lending', 'Lending access', 'Giving tasks access you hold (permissions, repositories), and letting someone else’s task use your things. Someone else’s task always asks.'],
 ];
 const AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read freely and ask before anything else.'],
   ['balanced', 'Balanced', 'Agents read and act on ordinary sites; sensitive places, security, money and lending ask you.'],
@@ -41796,7 +41794,7 @@ async function hydrateProfileAutonomy() {
     `<span>${esc(label)} ${policyTip(tip)}</span>${cellSelect(row, view.table[row], `data-autonomy-cell="${row}"`)}`).join('')}</div>`;
   const rowsText = (e) => e.rows === '*' ? 'Everything' : e.rows.map((row) => AUTONOMY_ROWS.find(([r]) => r === row)?.[1] || row).join(', ');
   const exceptions = (view.exceptions || []).map((e) => `<div class="setting-row personal-row" data-autonomy-exception="${esc(e.id)}">
-      <span class="setting-label"><span class="personal-what"><span class="personal-name mono" title="${esc(e.place.key)}">${esc(e.place.key)}</span>
+      <span class="setting-label"><span class="personal-what"><span class="personal-name${e.place.kind === 'site' ? ' mono' : ''}" title="${esc(e.place.key)}">${esc(e.place.kind === 'site' ? e.place.key : e.label || e.place.key)}</span>
         <span class="personal-sites setting-muted">${esc(rowsText(e))}${e.kinds?.length ? ` · ${esc(e.kinds.map((k) => AUTONOMY_KIND_WORDS[k] || k).join(', '))}` : ''}</span></span></span>
       <span class="setting-value"><select class="personal-select" data-exception-cell="${esc(e.id)}" aria-label="${esc(`${e.place.key}: who decides`)}">${
         [...AUTONOMY_CELLS, ['block', 'Blocked']].filter(([cell]) => !(cell === 'authorizer' && (e.rows === '*' || e.rows.includes('money'))))
@@ -41823,7 +41821,7 @@ async function hydrateProfileAutonomy() {
     ${view.breaches ? `<div class="setting-row"><span class="setting-label">Paused for acting without asking ${policyTip('An older tavya extension did something your settings ask about without asking. That task was paused in your browser until you let it go on. Update the extension.')}</span><span class="setting-value"><span class="chip failed">${esc(view.breaches)}</span></span><span class="setting-actions"></span></div>` : ''}
     <div class="autonomy-more">
       <details class="autonomy-customize"${view.customized ? ' open' : ''}><summary>Customize table</summary>${table}</details>
-      <details class="autonomy-exceptions"${(view.exceptions || []).length ? '' : ''}><summary>Exceptions (${(view.exceptions || []).length}) ${policyTip('Places where your table says something else: a site always allowed, asked about or blocked.')}</summary>${exceptions}${addException}</details>
+      <details class="autonomy-exceptions"${(view.exceptions || []).length ? '' : ''}><summary>Exceptions (${(view.exceptions || []).length}) ${policyTip('Where your table says something else: a site, an app or one of your things (a login, a card, an account) always allowed, asked about or blocked.')}</summary>${exceptions}${addException}</details>
       ${decisions ? `<details class="browser-log browser-authorizer-decisions"><summary>Decided by your Authorizer</summary>${decisions}</details>` : ''}
       ${changes ? `<details class="browser-log autonomy-history"><summary>History</summary>${changes}</details>` : ''}
     </div>`;
@@ -41946,10 +41944,9 @@ async function hydratePersonalAvatars() {
   }));
 }
 
-// "Approve all I hold" (wiki features/task-authorizer): per organization, only you
-// set it, from your own session; it asks once before it turns on. Off in an
-// organization that disallows it. What it approved is listed, each with Revoke.
-const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you — including GitHub access to repositories you’re an admin of on GitHub. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
+// What was approved as you (wiki features/task-authorizer): your Lending row's Do ("Approve all I hold" before) approves
+// your own tasks' requests within what you hold; each organization may turn it off. What it approved is listed, each with
+// Revoke, beside the approval budget you hold there.
 async function hydrateAutoApprove() {
   const box = $('#profile-autonomy .personal-auto-approve');
   if (!box) return;
@@ -41959,27 +41956,15 @@ async function hydrateAutoApprove() {
   const lists = await Promise.all(organizations.map((org) => api(`/api/user/auto-approvals?organizationId=${encodeURIComponent(org.organizationId)}`).catch(() => [])));
   box.innerHTML = organizations.length ? organizations.map((org, index) => {
     const approvals = Array.isArray(lists[index]) ? lists[index] : [];
-    const off = !org.allowed;
     return `<div class="setting-row">
       <span class="setting-label">${esc(org.name)}</span>
-      <span class="setting-value"><label class="switch-inline" title="${esc(off ? 'Turned off for this organization by its admins' : '')}"><input type="checkbox" class="toggle" data-auto-org="${esc(org.organizationId)}" ${org.enabled && !off ? 'checked' : ''} ${off ? 'disabled' : ''} aria-label="${esc(`Approve all I hold in ${org.name}`)}"> Approve all I hold</label><span class="dangerous-mark">Dangerous</span>${policyTip(off ? 'Turned off for this organization by its admins.' : AUTO_APPROVE_TIP)}${approvalPillSlot(`user:${S.user?.id}`, { organizationId: org.organizationId, add: true })}</span>
+      <span class="setting-value">${org.allowed ? '' : `<span class="chip" title="${esc(`${org.name}’s admins turned automatic approvals off: Lending asks you here`)}">Automatic approvals off</span>`}${approvalPillSlot(`user:${S.user?.id}`, { organizationId: org.organizationId, add: true })}</span>
     </div>${approvals.length ? `<details class="auto-approvals"><summary>Approved automatically (${approvals.length})</summary>${approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
         <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
         <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(new Date(a.at).toLocaleDateString())}</span>
         ${a.revoked ? '<span class="setting-muted">Revoked</span>' : `<button type="button" class="btn sm" data-aa-revoke="${esc(a.requestId)}" data-aa-task="${esc(a.taskId)}">Revoke</button>`}
       </div>`).join('')}</details>` : ''}`;
   }).join('') : '<div class="queue-empty">No organizations yet.</div>';
-  box.querySelectorAll('input[data-auto-org]').forEach((input) => input.addEventListener('change', async () => {
-    const enabled = input.checked;
-    if (enabled && !confirm('Approve automatically everything your own tasks ask for that you could grant, including GitHub access to repositories you’re an admin of? Anything that can message those tasks could then get it.')) { input.checked = false; return; }
-    input.disabled = true;
-    try {
-      await api('/api/user/auto-approve', { method: 'PUT', body: JSON.stringify({ organizationId: input.dataset.autoOrg, enabled }) });
-      S.autoApprove = undefined;
-      toast(enabled ? 'On: your tasks’ requests within what you hold are approved automatically' : 'Off');
-    } catch (error) { toast(plainError(error.message), true); }
-    await hydrateAutoApprove();
-  }));
   box.querySelectorAll('[data-aa-revoke]').forEach((button) => button.addEventListener('click', async () => {
     button.disabled = true;
     try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke?taskId=${encodeURIComponent(button.dataset.aaTask)}`, { method: 'POST', body: '{}' }); toast('Revoked'); }
@@ -47638,7 +47623,7 @@ async function wireMcpPicker(picker, query = mcpScope()) {
     if (manager) {
       const list = picker.parentElement.querySelector('.connected-app-list');
       const ownId = typeof S.user === 'string' ? S.user : S.user?.id;
-      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip" title="${esc(appTransport(c))}">${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions">${elicitationPolicyControl(c.connector, ownId)}<button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
+      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip" title="${esc(appTransport(c))}">${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions">${elicitationPolicyControl(c.connector)}<button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
         ${(c.connector ? c.connector.ownerId === ownId || c.connector.canManage : mcpManageable(c)) ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}<span data-connection-result role="status"></span></div></div>`).join('');
       list.querySelectorAll('[data-manage]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.manage); c.connector ? connector(undefined, c.connector) : install(undefined, c); });
       list.querySelectorAll('[data-reconnect]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.reconnect); c.connector ? connector(undefined, c.connector) : openMcpEditor(query, reload, undefined, c, true); });

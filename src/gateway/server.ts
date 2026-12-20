@@ -187,6 +187,7 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { budgetLeft, createAutonomy, useAutonomy, type Autonomy } from '../platform/autonomy/index.js';
+import { itemPlace, legacySharing } from '../platform/autonomy/items.js';
 import { AppAutonomy, legacyAnswerPolicy, withAnswerPolicy } from '../platform/autonomy/apps.js';
 import { LooseningRefused } from '../platform/autonomy/tables.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
@@ -15068,7 +15069,7 @@ export class Gateway {
     catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
     if (method === 'PATCH') {
       const body = await this.body(req);
-      try { await relays.saveRelaySharing(store, userId, body.sharing, { person: identity.actor.kind === 'interactive-human' }); }
+      try { await relays.saveRelaySharing(store, userId, body.sharing, { person: identity.actor.kind === 'interactive-human', by: actorPrincipal(identity.actor) }); }
       catch (error) { return failed(error); }
       await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: 'relay.sharing-updated', detail: { owner: userId } });
       void this.relayHub?.recheckAll();
@@ -15324,10 +15325,12 @@ export class Gateway {
     const memberOf = new Set((await store.personReachAsync(userId)).memberOf);
     const names = async (people: Record<string, unknown> | undefined) => Object.fromEntries(await Promise.all(Object.keys(people ?? {})
       .map(async (person) => [person, (await store.userDisplayName(person)) ?? 'a former member'] as const)));
+    // Its old Sharing fields as the person's table says them (their Read and Lending rows at its app; wiki features/autonomy § Personal items).
+    const table = await this.autonomy.deps.tables.get({ kind: 'user', id: userId });
     const shown = async (c: Awaited<ReturnType<ServiceConnections['personalAccounts']>>[number]) => ({
       id: c.id, label: c.label, toolkit: c.toolkit, ...(c.mcp ? { mcp: { type: c.mcp.type, url: c.mcp.url } } : {}), status: c.status,
       organizationId: c.organizationId, organizationName: (await store.getOrganization(c.organizationId))?.name ?? c.organizationId,
-      projectIds: c.projectIds, sharing: c.sharing, createdAt: c.createdAt,
+      projectIds: c.projectIds, sharing: legacySharing(table, itemPlace(c.id), 'read', accountSharing(c)), createdAt: c.createdAt,
       ...(Object.keys(c.sharing.people ?? {}).length ? { peopleNames: await names(c.sharing.people) } : {}) });
     const mine = (await service.personalAccounts(userId)).filter((c) => memberOf.has(c.organizationId));
     if (!id) {
@@ -15338,14 +15341,23 @@ export class Gateway {
     const prior = mine.find((c) => c.id === id);
     if (!prior) return this.json(res, 404, { error: `no app account ${id} of yours` });
     const b = await this.body(req);
+    const was = legacySharing(table, itemPlace(prior.id), 'read', accountSharing(prior));
     let sharing;
-    try { sharing = normalizeSharing(b.sharing, prior.sharing); }
+    try { sharing = normalizeSharing(b.sharing, was); }
     catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-    const widens = widensSharing(prior.sharing, sharing);
-    if (widens && identity.actor.kind !== 'interactive-human')
+    const interactive = identity.actor.kind === 'interactive-human';
+    const widens = widensSharing(was, sharing);
+    if (widens && !interactive)
       return this.json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` });
-    await service.setSharing(prior.organizationId, id, userId, sharing);
-    return this.json(res, 200, await shown((await service.personalAccounts(userId)).find((c) => c.id === id)!));
+    // Its old fields are the person's table's: an agent acting for them only tightens it (logged as it).
+    try { await service.setSharing(prior.organizationId, id, userId, sharing, { by: actorPrincipal(identity.actor), mayLoosen: interactive }); }
+    catch (error) {
+      if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message });
+      throw error;
+    }
+    const after = await this.autonomy.deps.tables.get({ kind: 'user', id: userId });
+    const now = (await service.personalAccounts(userId)).find((c) => c.id === id)!;
+    return this.json(res, 200, { ...(await shown(now)), sharing: legacySharing(after, itemPlace(now.id), 'read', accountSharing(now)) });
   }
 
   /** Whose an app account is, as an agent is told: a project's or a person's

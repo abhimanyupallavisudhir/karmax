@@ -45,11 +45,10 @@ it('registers, shares, limits and removes a card of your own', async () => {
     expect(await row.innerText()).toContain('•••• 4242');
     expect(await row.locator('.personal-limit').inputValue()).toBe('50.00');
     if (process.env.KARMAX_SCREENSHOT_DIR) await section.screenshot({ path: `${process.env.KARMAX_SCREENSHOT_DIR}/personal-cards.png` });
-    await console.step('shares it with only your tasks, and lets your Authorizer decide', async () => {
+    await console.step('shares it with only your tasks (who decides is Profile → Autonomy\'s: no own-tasks or decides select here)', async () => {
       await row.locator('select[data-sharing="visibility"]').selectOption('private');
       await expect.poll(async () => (await f.call('GET', '/api/user/cards')).body[0]?.sharing?.visibility).toBe('private');
-      await section.locator('.personal-row select[data-sharing="decides"]').selectOption('avatar');
-      await expect.poll(async () => (await f.call('GET', '/api/user/cards')).body[0]?.sharing?.decides).toBe('avatar');
+      expect(await row.locator('select[data-sharing="decides"], select[data-sharing="ownTasks"]').count()).toBe(0);
     });
     await console.step('notes it for agents and limits its merchants (wiki features/payments § Card notes)', async () => {
       await row.locator('.card-note-input').fill('Compute only');

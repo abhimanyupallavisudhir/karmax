@@ -28,12 +28,18 @@ import { actionRow, siteAccess, type SiteAccess, type SitePolicyRule } from '../
 import { CONSEQUENCES, RULES, classifyAction, judgeReported, reportedWhy } from '../../browser-extension/lib/classify.js';
 import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
 import { DEFAULT_SHARING, normalizeSharing, possessive, sharingShows, type PersonalSharing } from '../domain/personal-items.js';
+import { applyLegacySharing, legacySharing, storedSharing, viewedAt } from './autonomy/items.js';
+
+/** A person's browser on their table (one per person). */
+const BROWSER_PLACE = { kind: 'item', key: 'browser' } as const;
+/** Its own tasks' use where no exception there says otherwise: its sites ask as Read says, one card each (`viewedAt`). */
+const BROWSER_BASE = 'do' as const;
 import { untrustedBlock } from '../domain/untrusted.js';
 import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
 import { readAvatarCall } from './avatar-decisions.js';
 import { PERSON_BROWSER_ACTIONS } from '../domain/person-browser-tool.js';
-import { PRESETS, tableOf, UNNAMED_SITE, type ActionKind, type AutonomySettings, type Cell, type Place, type Row } from '../domain/autonomy.js';
+import { cellAt, PRESETS, tableOf, UNNAMED_SITE, type ActionKind, type AutonomySettings, type Cell, type Place, type Row } from '../domain/autonomy.js';
 import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/decide.js';
 import { LooseningRefused } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
@@ -245,11 +251,12 @@ export class PersonBrowser {
     } catch { return { sharing: { ...DEFAULT_SHARING } }; }
   }
 
-  /** A person's browser settings: sharing and Stop as stored; sites and the rest from their Autonomy table. */
+  /** A person's browser settings: who sees it and Stop as stored; sites and the rest (its old ownTasks / decides too) from their Autonomy table. */
   async settings(userId: string): Promise<BrowserSettings> {
     const stored = await this.stored(userId);
-    const legacy = legacyFields(await this.tables.get({ kind: 'user', id: userId }));
-    return { sharing: stored.sharing, ...legacy, ...(legacy.answeredBy === 'me' ? { answeredBy: undefined } : {}), ...(stored.stopped ? { stopped: stored.stopped } : {}) };
+    const table = await this.tables.get({ kind: 'user', id: userId });
+    const legacy = legacyFields(table);
+    return { sharing: legacySharing(table, BROWSER_PLACE, 'read', stored.sharing, BROWSER_BASE), ...legacy, ...(legacy.answeredBy === 'me' ? { answeredBy: undefined } : {}), ...(stored.stopped ? { stopped: stored.stopped } : {}) };
   }
 
   /** The stored browser record as it was before Autonomy (for the migration and the read path's fallback). */
@@ -357,8 +364,10 @@ export class PersonBrowser {
     }, who);
   }
 
-  async setSharing(userId: string, sharing: unknown): Promise<BrowserSettings> {
-    return this.change(userId, (settings) => { settings.sharing = normalizeSharing(sharing, settings.sharing); });
+  /** Who sees it (stored) and its old ownTasks / decides (the owner's table at their browser: loosening needs them, `mayLoosen`). */
+  async setSharing(userId: string, sharing: unknown, who: { by: string; mayLoosen: boolean } = { by: `user:${userId}`, mayLoosen: true }): Promise<BrowserSettings> {
+    await applyLegacySharing(this.tables, userId, BROWSER_PLACE, 'read', sharing, { ...who, label: 'Your browser', base: BROWSER_BASE });
+    return this.change(userId, (settings) => { settings.sharing = storedSharing(normalizeSharing(sharing, settings.sharing)); });
   }
 
   /** Stop every agent in all of a person's browsers at once (or let them back in). */
@@ -641,16 +650,18 @@ export class PersonBrowser {
     const own = person === owner;
     if (!own && !sharingShows(stored.sharing, owner, person))
       throw new Refused('no_person', `${possessive(context.ownerName)} browser is not available to this task.`);
-    if (own && stored.sharing.ownTasks === 'allow') return;
-    if (await this.deps.store.kvGet(grantKey(owner, task.id))) return;
     const requester = person ? (await this.deps.store.userDisplayName(person)) ?? 'Someone' : 'Someone';
     const message = own ? `Let your task #${task.num ?? task.id} use your browser?`
       : `Let ${possessive(requester)} task #${task.num ?? task.id} use your browser?`;
-    // Their own task under "My tasks: ask" asks them (Sharing, phase 2 makes it an exception); another person's task: Lending.
-    const verdict: Verdict = own ? { verdict: 'ask', row: 'lending', decider: { kind: 'person', userId: owner }, card: { what: message }, shortcuts: [], cause: 'cell' }
-      : await this.decide(context, { row: 'lending', kind: 'share', what: message, outward: false });
+    // Their own task: only an exception at their browser makes it ask (its old "My tasks: ask"); its sites ask as Read says, one card
+    // each, never a second one for the browser. Another person's task: Lending.
+    if (own && cellAt(viewedAt(await this.tables.get({ kind: 'user', id: owner }), 'read', BROWSER_BASE), 'read', BROWSER_PLACE, 'share') === 'do') return;
+    const verdict = await this.decide(context, { row: own ? 'read' : 'lending', kind: 'share', place: BROWSER_PLACE, resource: { id: 'browser', label: 'Your browser' },
+      what: message, outward: false });
     if (verdict.verdict === 'block') throw new Refused('no_person', `${possessive(context.ownerName)} browser is not available to this task.`);
     if (verdict.verdict === 'allow') return;
+    // Asked and answered for this task already.
+    if (await this.deps.store.kvGet(grantKey(owner, task.id))) return;
     await this.ask(context, 'share', message, {}, verdict);
     await this.deps.store.kvSet(grantKey(owner, task.id), JSON.stringify({ by: `user:${owner}`, at: Date.now() }));
   }

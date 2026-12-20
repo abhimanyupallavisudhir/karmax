@@ -22,25 +22,40 @@ const LOG = (owner: string) => `relay:log:${owner}:`;
 
 export interface RelaySettings { sharing: PersonalSharing }
 
+/** The relay's place on its owner's table (one per person; wiki features/autonomy § Personal items). */
+export const RELAY_PLACE = { kind: 'item', key: 'relay' } as const;
+
+async function tablesOf(store: object) {
+  const { autonomyFor } = await import('./autonomy/index.js');
+  return autonomyFor(store as Store).deps.tables;
+}
+
 /** A person's relay settings (the defaults until they change them: visible in
- * their organizations, their own tasks use it, they decide the rest). */
+ * their organizations, their own tasks use it, they decide the rest). Its old
+ * `ownTasks` / `decides` are what their table says at the relay. */
 export async function relaySettings(store: Pick<Store, 'kvGet'>, userId: string): Promise<RelaySettings> {
+  const { legacySharing } = await import('./autonomy/items.js');
+  let stored: PersonalSharing = { ...DEFAULT_SHARING };
   try {
     const raw = await store.kvGet(SETTINGS(userId));
-    if (raw) return { sharing: normalizeSharing(JSON.parse(raw).sharing) };
+    if (raw) stored = normalizeSharing(JSON.parse(raw).sharing);
   } catch { /* unreadable: the defaults */ }
-  return { sharing: { ...DEFAULT_SHARING } };
+  const table = await (await tablesOf(store)).get({ kind: 'user', id: userId });
+  return { sharing: legacySharing(table, RELAY_PLACE, 'read', stored) };
 }
 
 /** Change who a relay serves. Widening (more tasks, without asking) needs the
- * person themself; an agent acting for them may only narrow. */
-export async function saveRelaySharing(store: Pick<Store, 'kvGet' | 'kvSet'>, userId: string, patch: unknown, opts: { person: boolean }): Promise<RelaySettings> {
+ * person themself; an agent acting for them may only narrow (its old fields: their table's, logged as it). */
+export async function saveRelaySharing(store: Pick<Store, 'kvGet' | 'kvSet'>, userId: string, patch: unknown, opts: { person: boolean; by?: string }): Promise<RelaySettings> {
+  const { applyLegacySharing, storedSharing } = await import('./autonomy/items.js');
   const prior = (await relaySettings(store, userId)).sharing;
   const next = normalizeSharing(patch, prior);
   const widens = widensSharing(prior, next);
   if (widens && !opts.person) throw new ValidationError(`Only you can ${widens}: an agent acting for you may only narrow who your relay serves.`);
-  await store.kvSet(SETTINGS(userId), JSON.stringify({ sharing: next }));
-  return { sharing: next };
+  await applyLegacySharing(await tablesOf(store), userId, RELAY_PLACE, 'read', patch,
+    { by: opts.by ?? `user:${userId}`, mayLoosen: opts.person, label: 'Browsing relay' });
+  await store.kvSet(SETTINGS(userId), JSON.stringify({ sharing: storedSharing(next) }));
+  return relaySettings(store, userId);
 }
 
 /** Whether an organization lets its members' computers carry its tasks' browsing (on unless an admin turned it off). */

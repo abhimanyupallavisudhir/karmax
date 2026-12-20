@@ -29,6 +29,8 @@ import type { AskInput, AutonomyCard, McpElicitations } from '../mcp-elicitation
 import type { ElicitationPolicy } from '../elicitation-policy.js';
 import type { Action, Autonomy, JudgeInput } from './decide.js';
 import { askCardOf, routeOf } from './cards.js';
+import { itemPlace, judgeThing } from './items.js';
+import { accountSharing } from '../../integrations/connection-requests.js';
 
 export type GateOutcome = { go: true; recipients?: string[]; /** Someone said yes on its card: its app's own questions during it are covered (one card per intent). */ approved?: true } | { refused: string } | { waiting: { id: string; text: string } };
 export interface AppCall {
@@ -128,6 +130,14 @@ export class AppAutonomy {
     }
     return { policy: routeOf(verdict), autonomy: askCardOf(verdict, action) };
   }
+}
+
+/** decide() for a task opening a person's account (a connection request offering it): Read for their own task, Lending for anyone else's. */
+export async function judgeAccount(store: Store, taskId: string, account: ServiceConnection & { ownerId: string }, why?: string) {
+  const { autonomyFor } = await import('./index.js');
+  return judgeThing(autonomyFor(store), store, { taskId, organizationId: account.organizationId, owner: account.ownerId, thing: 'account',
+    place: itemPlace(account.id), resource: { id: account.id, label: account.label }, sharing: accountSharing(account),
+    what: `Use “${account.label}”`, surface: 'connection', ...(why ? { why } : {}) });
 }
 
 // ── the old answer policy of a person's account, on the table ──────────────

@@ -1,6 +1,6 @@
 // Profile → Personal (wiki features/personal-items): a person's own logins and
-// keys, each with its sharing (who sees it, whether their own tasks ask, who
-// decides), the people answered "Always for …", and the Authorizer deciding for
+// keys, each with who sees it (whether tasks ask and who decides are Profile →
+// Autonomy's, wiki features/autonomy), the people answered "Always for …", and the Authorizer deciding for
 // them per organization. One compact row per item; explanations in tooltips.
 // Run: node web/profile-personal.browser.test.cjs   (PERSONAL_SCREENSHOTS=<dir> also saves a screenshot)
 const assert = require('node:assert/strict');
@@ -57,11 +57,10 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     const github = card.locator('.personal-row[data-pi="vi1"]');
     assert.match(await github.textContent(), /github\.com · ada/);
     assert.equal(await github.locator('.personal-people .chip').innerText().then((t) => t.replace('×', '').trim()), 'Jane');
-    // Each item's sharing as three selects; the private one shows what it was saved with.
+    // Each item's sharing is only who sees it (whether tasks ask, and who decides, is Profile → Autonomy's).
     const openai = card.locator('.personal-row[data-pi="vi2"]');
     assert.equal(await openai.locator('select[data-sharing="visibility"]').inputValue(), 'private');
-    assert.equal(await openai.locator('select[data-sharing="ownTasks"]').inputValue(), 'ask');
-    assert.equal(await openai.locator('select[data-sharing="decides"]').inputValue(), 'avatar');
+    assert.equal(await card.locator('select[data-sharing="ownTasks"], select[data-sharing="decides"]').count(), 0);
     // Explanations live in tooltips, not on the page.
     assert.ok((await github.locator('select[data-sharing="visibility"]').getAttribute('title')).length > 20, 'the visibility select explains itself on hover');
 

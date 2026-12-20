@@ -18,6 +18,7 @@ import type { CredentialAccessRequest, VaultItem } from '../../../autonomy/vault
 import { normalizeSharing, sharingShows, type PersonalSharing } from '../../../domain/personal-items.js';
 import { automaticAnswer, type PersonOnlyReason } from '../../../mcp/elicitation.js';
 import type { Store } from '../../../store/db.js';
+import { authorizerMay } from '../../autonomy/items.js';
 import type { TaskRecord } from '../../../domain/types.js';
 import type { Capability } from '../../capabilities.js';
 import { elicitationPolicy, type ElicitationPolicy } from '../../elicitation-policy.js';
@@ -204,8 +205,10 @@ async function connection(engine: AuthorizationEngine, principal: Principal, act
     if (decided.reasons.some((reason) => reason.rule === 'owner.avatar')) {
       // Their Authorizer decides only what the request asks of them, as their sharing lets it, and only while they show it to the asking task's person.
       const asker = request.taskId ? await engine.store?.taskPersonUserId(request.taskId) : undefined;
-      const fits = !!request.offers?.includes(account.id) && normalizeSharing(sharing).decides === 'avatar'
-        && sharingShows(normalizeSharing(sharing), account.ownerId, asker ?? undefined);
+      const { judgeAccount } = await import('../../autonomy/apps.js');
+      const fits = !!request.offers?.includes(account.id) && !!request.taskId && !!engine.store
+        && sharingShows(normalizeSharing(sharing), account.ownerId, asker ?? undefined)
+        && authorizerMay((await judgeAccount(engine.store, request.taskId, { ...account, organizationId, ownerId: account.ownerId } as never)).verdict);
       if (!fits) return refused([...decided.reasons, step('owner.avatar.allowed', false, `its owner's sharing doesn't let their Authorizer decide this`)],
         undefined, [`user:${account.ownerId}`]);
     }

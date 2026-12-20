@@ -175,8 +175,9 @@ import { autoReason } from '../domain/auto-size.js';
 import { machineWaits, withMachineWait, type MachineWait } from '../world/machine-wait.js';
 import { restoringWait, withRestoringWait } from '../world/restoring.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem, type VaultItemPolicy, type VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
-import { accountSharing, CONNECTION_PREFIX, connectionRequestsVia, passOnConnectionRequest, withdrawConnectionRequest } from '../integrations/connection-requests.js';
+import { CONNECTION_PREFIX, connectionRequestsVia, passOnConnectionRequest, withdrawConnectionRequest } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
+import { judgeAccount } from './autonomy/apps.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
 import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarReaches, avatarReachesSelection, avatarEnabled, avatarPrincipal, avatarRoleOf, avatarSetting, forkedAvatar, notCallableReason,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
@@ -9460,7 +9461,9 @@ Prefer declining what the task does not need. Then briefly report the decision.`
     let called = 0;
     for (const account of accounts) {
       const owner = account.ownerId!;
-      const avatar = accountSharing(account).decides === 'avatar' ? await personalAvatar(store, owner, organizationId) : undefined;
+      // Their Authorizer answers only where decide() sends this task's use of the account to them.
+      const { verdict } = await judgeAccount(store, task.id, account as ServiceConnection & { ownerId: string }, connection.why);
+      const avatar = verdict.verdict === 'ask' && verdict.decider.kind === 'authorizer' ? await personalAvatar(store, owner, organizationId) : undefined;
       if (!avatar || (named && !named.includes(avatar.id))) continue;
       const ownerName = (await store.userDisplayName(owner)) ?? 'its owner';
       const ask = personalAskText({ requester: requesterName, taskNum: task.num ?? task.id, owner: ownerName, label: account.label,

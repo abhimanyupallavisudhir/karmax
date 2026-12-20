@@ -3,6 +3,7 @@ import { currentTiming, timed, toolFailed } from '../timing/index.js';
 import crypto from 'node:crypto';
 import Composio from '@composio/client';
 import type { Store } from '../store/db.js';
+import { cellAt } from '../domain/autonomy.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { newId } from '../util/id.js';
@@ -556,7 +557,13 @@ export class ServiceConnections {
     if (this.canUse(c, at.chain, at.projectId)) return { c, tier: c.taskId && at.chain.includes(c.taskId) ? 0 : own ? 1 : 2, usable: true };
     const sharing = accountSharing(c);
     if (!sharingShows(sharing, c.ownerId, at.person)) return undefined;
-    return { c, tier: own ? 1 : 4, usable: sharingAllows(sharing, c.ownerId, at.person, 'use') };
+    return { c, tier: own ? 1 : 4, usable: own ? await this.ownTasksUse(c) : sharingAllows(sharing, c.ownerId, at.person, 'use') };
+  }
+  /** Whether its owner's own tasks open their account without asking: their Read row at its app (wiki features/autonomy § Personal items). */
+  private async ownTasksUse(c: ServiceConnection): Promise<boolean> {
+    const { autonomyFor } = await import('../platform/autonomy/index.js');
+    const { itemPlace } = await import('../platform/autonomy/items.js');
+    return cellAt(await autonomyFor(this.store as unknown as Store).deps.tables.get({ kind: 'user', id: c.ownerId! }), 'read', itemPlace(c.id)) === 'do';
   }
   /**
    * May a task use this record now, without asking — judged live: given to it
@@ -570,6 +577,7 @@ export class ServiceConnections {
     if (this.canUse(c, await this.taskChain(taskId), projectId)) return true;
     if (!c.ownerId || c.ownerProjectId || c.grantedConnectionId || c.instant || c.reconnects) return false;
     const person = await this.personOf(taskId);
+    if (person === c.ownerId) return this.ownTasksUse(c);
     return !!person && sharingAllows(accountSharing(c), c.ownerId, person, 'use');
   }
   /** Whom a task acts for: the person whose own accounts are its own (Store.taskPersonUserId). */
@@ -966,7 +974,18 @@ export class ServiceConnections {
   async allow(org: string, cardId: string, accountId: string, opts: { by: string; always?: boolean }) {
     const granted = await this.locked(cardId, async () => this.grantTo((await this.get(org, cardId)), (await this.get(org, accountId)), opts.by));
     const person = opts.always ? await this.personOf(granted.taskId!) : undefined;
-    if (person) await this.locked(accountId, async () => {
+    const owner = (await this.get(org, accountId)).ownerId;
+    if (person && person === owner) {
+      // Their own task: "always" is their own “Always allow” at the app (Read) — theirs alone, never an Authorizer's.
+      if (opts.by === `user:${owner}`) {
+        const { autonomyFor } = await import('../platform/autonomy/index.js');
+        const { itemPlace, withPlaceCell } = await import('../platform/autonomy/items.js');
+        const account = await this.get(org, accountId);
+        await autonomyFor(this.store as unknown as Store).deps.tables.change({ kind: 'user', id: owner },
+          (settings) => withPlaceCell(settings, itemPlace(account.id), 'read', 'do', { by: opts.by, at: Date.now(), via: 'card', label: account.label }),
+          { by: opts.by, via: 'card', mayLoosen: true });
+      }
+    } else if (person) await this.locked(accountId, async () => {
       const account = (await this.get(org, accountId));
       account.sharing = sharingAlwaysFor(accountSharing(account), account.ownerId!, person, 'use');
       (await this.save(account)); (await this.audit(account, opts.by, 'sharing-changed'));
@@ -989,12 +1008,17 @@ export class ServiceConnections {
   }
   /** A person's own account: who reaches it and who decides for it. The
    * gateway checks the person themself widens it. */
-  async setSharing(org: string, id: string, ownerId: string, sharing: PersonalSharing) {
+  /** Who sees it and who always may (stored); its old ownTasks / decides go to the owner's table at its app (opening it:
+   *  `connect`), where only they loosen (`who.mayLoosen`). */
+  async setSharing(org: string, id: string, ownerId: string, sharing: PersonalSharing, who: { by: string; mayLoosen: boolean } = { by: `user:${ownerId}`, mayLoosen: true }) {
     return this.locked(id, async () => {
       const c = (await this.get(org, id));
       if (!c.ownerId || c.grantedConnectionId || c.instant || c.reconnects) throw new ConnectionError('Only a person’s own account has sharing');
       if (c.ownerId !== ownerId) throw await this.ownerOnly(c, 'share');
-      c.sharing = normalizeSharing(sharing);
+      const { autonomyFor } = await import('../platform/autonomy/index.js');
+      const { applyLegacySharing, itemPlace, storedSharing } = await import('../platform/autonomy/items.js');
+      await applyLegacySharing(autonomyFor(this.store as unknown as Store).deps.tables, ownerId, itemPlace(c.id), 'read', sharing, { ...who, label: c.label });
+      c.sharing = storedSharing(normalizeSharing(sharing));
       (await this.audit(c, `user:${ownerId}`, 'sharing-changed'));
       return this.view((await this.save(c)));
     });
