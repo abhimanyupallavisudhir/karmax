@@ -33,6 +33,7 @@ import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
 import { readAvatarCall } from './avatar-decisions.js';
 import { PERSON_BROWSER_ACTIONS } from '../domain/person-browser-tool.js';
+import { RENEWAL_SITES, namesSignInCallback, scrubSignInCodes, signInCodeFrom, type RenewalState } from '../domain/model-login-sign-in.js';
 
 export const PERSON_BROWSER_FLAG = 'person-browser';
 export const BROWSER_CLIENT_ID = 'tavya-browser';
@@ -136,12 +137,43 @@ export function access(settings: Pick<BrowserSettings, 'sites' | 'otherSites'>, 
   return siteAccess(sites, settings, url, { consoleHosts, siteOf });
 }
 
+/** A renewal of a model login in progress (src/platform/model-login-renewal.ts): its card covers its own pages. */
+export interface RenewalHooks {
+  active(taskId: string): Promise<RenewalState | undefined>;
+  /** Claude's code page reached: tavya takes the code (true when `url` was it). */
+  capture(taskId: string, url: unknown): Promise<boolean>;
+}
+
+/** What an agent is told instead of Claude's code page, which it never sees. */
+const CODE_PAGE_NOTE = 'That page is Claude’s sign-in code page: tavya took the code itself, and agents never see it. Call renew_model_login for the result.';
+
 class Refused extends Error {
   constructor(readonly code: string, message: string, readonly extra: Record<string, unknown> = {}) { super(message); }
 }
 
 export class PersonBrowser {
   constructor(private deps: PersonBrowserDeps) {}
+
+  private renewals?: RenewalHooks;
+  setRenewals(hooks: RenewalHooks | undefined): void { this.renewals = hooks; }
+
+  /** The addresses of a task's pages in a person's browser (server-side only: never shown as they are). */
+  async pageUrls(userId: string, taskId: string): Promise<string[]> {
+    const result = await this.deps.hub.command(userId, { taskId, name: 'list_pages', args: {}, task: { id: taskId } }, COMMAND_MS);
+    const pages = result.ok && Array.isArray(result.data.pages) ? result.data.pages as Array<{ url?: unknown }> : [];
+    return pages.map((page) => String(page.url ?? '')).filter(Boolean);
+  }
+
+  async closePage(userId: string, taskId: string, pageId: number): Promise<void> {
+    await this.deps.hub.command(userId, { taskId, pageId, name: 'close_page', args: { page_id: pageId }, task: { id: taskId } }, COMMAND_MS);
+  }
+
+  /** Forget a site's rule if `by` set it (a renewal putting back what it allowed). */
+  async unsetSite(userId: string, siteInput: string, by: string): Promise<void> {
+    const site = normalizeSite(siteInput);
+    if ((await this.settings(userId)).sites[site]?.by !== by) return;
+    await this.change(userId, (settings) => { if (settings.sites[site]?.by === by) delete settings.sites[site]; });
+  }
 
   // ── settings ─────────────────────────────────────────────────────────────
   async settings(userId: string): Promise<BrowserSettings> {
@@ -290,6 +322,11 @@ export class PersonBrowser {
    * checks who and where, asks the person when needed, and runs `action` in their browser.
    */
   async run(input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<BrowserAnswer> {
+    // Claude's sign-in code never leaves tavya: not in an answer, its notes or a refusal.
+    return scrubSignInCodes(await this.runCommand(input));
+  }
+
+  private async runCommand(input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<BrowserAnswer> {
     const { store } = this.deps;
     const action = input.action as BrowserAction;
     if (!BROWSER_ACTIONS.includes(action)) return refused('bad_request', `action must be one of ${BROWSER_ACTIONS.join(', ')}`);
@@ -302,15 +339,18 @@ export class PersonBrowser {
       return refused('disabled', 'This organization’s admins turned off agents in people’s browsers. Use your own browser (the chrome-devtools tools).');
     const person = await store.taskPersonUserId(task.id);
     const named = typeof input.args.person === 'string' && input.args.person.trim() ? input.args.person.trim().replace(/^user:/, '') : undefined;
-    const owner = named ?? (await store.kvGet(taskOwnerKey(task.id))) ?? person;
+    const renewal = await this.renewals?.active(task.id);
+    const owner = named ?? renewal?.owner ?? (await store.kvGet(taskOwnerKey(task.id))) ?? person;
     if (!owner) return refused('no_person', 'This task acts for nobody, so no person’s browser is its to use.');
     if (!(await store.hasOrganizationMembershipAsync(organizationId, owner))) return refused('no_person', 'That person is not a member of this organization.');
     const ownerName = (await store.userDisplayName(owner)) ?? 'The person';
     const label = `${possessive(ownerName)} browser`;
-    const context = { task, organizationId, person, owner, ownerName, label, input };
+    // A renewal its owner allowed on its card covers its own pages: the task, the consent page's site and its clicks.
+    const renewing = !!renewal && renewal.owner === owner;
+    const context = { task, organizationId, person, owner, ownerName, label, input, renewing };
     try {
       let settings = await this.settings(owner);
-      await this.mayUse(context, settings);
+      if (!renewing) await this.mayUse(context, settings);
       if (named && named !== person) await store.kvSet(taskOwnerKey(task.id), owner);
       if (settings.stopped) throw new Refused('stopped', `${ownerName} stopped agents in their browser. Don’t retry: tell them, or pause until they let agents back in from the tavya extension.`);
       if (!this.deps.hub.online(owner).length) throw new Refused('offline', `${possessive(ownerName)} browser isn’t connected to tavya (its tavya extension is signed out, or the browser is closed). Use your own browser (chrome-devtools), or pause and try again later.`);
@@ -328,6 +368,13 @@ export class PersonBrowser {
       for (let round = 0; round < 4; round++) {
         const result = await this.deps.hub.command(owner, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
           name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
+        // Claude's code page (or the redirect to it, stopped): its code is tavya's, its page nobody's to see.
+        const reached = result.ok ? result.data.url : result.url;
+        if (typeof reached === 'string' && namesSignInCallback(reached)) {
+          if (renewing && signInCodeFrom(reached)) await this.renewals!.capture(task.id, reached);
+          await this.record(context, siteFromUrl(reached), 'done');
+          return { status: 'done', ...(typeof args.page_id === 'number' ? { page_id: args.page_id } : {}), note: CODE_PAGE_NOTE };
+        }
         if (result.ok) {
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
           if (unasked) await this.record(context, where, unasked.spend ? 'approved' : 'done', unasked.kind, unasked.label, unasked.spend);
@@ -358,7 +405,8 @@ export class PersonBrowser {
         }
         if (code === 'needs_approval') {
           const reported = { kind: String(result.kind) as Consequence, label: String(result.label ?? ''), site: String(result.site ?? '') };
-          const judged = await this.judgeAction(context, reported, result, settings);
+          const judged = renewing && RENEWAL_SITES.includes(siteOf(reported.site)) && reported.kind !== 'purchase'
+            ? { ask: false, kind: reported.kind } : await this.judgeAction(context, reported, result, settings);
           if (judged.ask) {
             await this.approve(context, action, reported, settings);
             // A payment card's fields approved: the rest of this checkout (its Pay) is the same card's.
@@ -579,6 +627,8 @@ export function cardDecider(settings: Pick<BrowserSettings, 'answeredBy' | 'site
 }
 
 type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organizationId: string; person?: string; owner: string; ownerName: string; label: string;
+  /** A renewal this owner allowed is under way (its pages need no other card). */
+  renewing?: boolean;
   input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal } };
 
 class Waiting extends Error { constructor(readonly card: string, message: string) { super(message); } }

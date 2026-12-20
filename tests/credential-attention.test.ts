@@ -38,9 +38,9 @@ describe('credential attention notifications', () => {
     homes.ensure('claude', 'never-signed-in');
     expect(credentialNotices(homes, 'org_personal', NOW)).toEqual(expect.arrayContaining([
       { kind: 'credential', credentialKey: 'login:claude:lapsing', provider: 'claude', account: 'lapsing',
-        reason: 'expiring', expiresAt: NOW + 2 * DAY },
+        reason: 'expiring', expiresAt: NOW + 2 * DAY, handle: 'model-login:org_personal:claude:lapsing' },
       { kind: 'credential', credentialKey: 'login:claude:gone', provider: 'claude', account: 'gone',
-        reason: 'signed-out', expiresAt: NOW - DAY },
+        reason: 'signed-out', expiresAt: NOW - DAY, handle: 'model-login:org_personal:claude:gone' },
     ]));
     expect(credentialNotices(homes, 'org_personal', NOW)).toHaveLength(2);
   });

@@ -38,7 +38,31 @@ export interface LoginOptions {
   authMethod?: string;
   /** Start provider OAuth even when a native credential file already exists. */
   force?: boolean;
+  /** Fill in this email on the provider's sign-in page (Claude's `--email`, its `login_hint`). */
+  email?: string;
+  /** A renewal (task #1624): the new sign-in is kept only if the provider
+   * account it names is exactly this one; otherwise it is thrown away and the
+   * login stays as it was. */
+  expect?: { accountId: string; organizationId: string };
+  /** The person signing in (`user:<id>` or a user id), recorded as the login's signer. */
+  by?: string;
 }
+
+/** How a sign-in ended: kept (`adopted`), or thrown away (`refused`, with why). */
+export type SignInOutcome = { status: 'adopted'; identity?: SignInIdentity }
+  | { status: 'refused'; code: 'mismatch' | 'unverified'; reason: string; identity?: SignInIdentity }
+  | { status: 'failed'; reason: string };
+
+/** Which provider account a finished sign-in names (never a secret). */
+export interface SignInIdentity { accountId: string; organizationId: string; email?: string; organizationName?: string }
+
+/**
+ * Asked before a finished sign-in replaces a login's credential: which account
+ * it names (`identity`), and — for a renewal with `expect` — whether it may be
+ * kept. It reads the pending home (the access token stays on this host).
+ */
+export type SignInCheck = (input: { provider: Provider; account: string; organizationId: string; configHome: string;
+  home: string; expect?: { accountId: string; organizationId: string } }) => Promise<{ identity?: SignInIdentity; keep: boolean; code?: 'mismatch' | 'unverified'; reason?: string }>;
 
 /** Injectable so tests don't depend on the real CLIs / OAuth. */
 export type LoginCommand = (
@@ -54,6 +78,9 @@ export type LoginStateListener = (state: {
   account: string;
   organizationId: string;
   loggedIn: boolean;
+  /** How the sign-in ended, and who signed in (when known). */
+  outcome?: SignInOutcome;
+  by?: string;
 }) => void | Promise<void>;
 
 export const defaultLoginCommand: LoginCommand = (provider, home, opts) => {
@@ -62,7 +89,10 @@ export const defaultLoginCommand: LoginCommand = (provider, home, opts) => {
     // Full OAuth login (writes a native `.credentials.json`) — pollable for usage (#6)
     // and read directly by the Agent SDK. `setup-token` remains available via override
     // (its token can't read usage). --claudeai = subscription (vs --console = metered).
-    return { cmd: process.env.KARMAX_CLAUDE_LOGIN_CMD ?? localProviderCli('claude'), args: (process.env.KARMAX_CLAUDE_LOGIN_ARGS ?? 'auth login --claudeai').split(' ').filter(Boolean), env };
+    const args = (process.env.KARMAX_CLAUDE_LOGIN_ARGS ?? 'auth login --claudeai').split(' ').filter(Boolean);
+    // A renewal fills in the account it must be (the page still shows who is signed in to claude.ai).
+    if (opts.email && /^[^\s@]+@[^\s@]+$/.test(opts.email)) args.push('--email', opts.email);
+    return { cmd: process.env.KARMAX_CLAUDE_LOGIN_CMD ?? localProviderCli('claude'), args, env };
   }
   if (provider === 'codex') {
     // A hosted server's localhost OAuth callback points at the user's laptop,
@@ -99,13 +129,25 @@ export const defaultLoginCommand: LoginCommand = (provider, home, opts) => {
   return undefined;
 };
 
+interface PendingSignIn {
+  child: ChildProcess;
+  prompt?: ReturnType<typeof parseLoginPrompt>;
+  forced?: boolean;
+  expect?: { accountId: string; organizationId: string };
+  by?: string;
+  cancelled?: boolean;
+  /** Already kept before its CLI exited (it was signed in at once). */
+  settled?: SignInOutcome;
+  /** How it ended, once its CLI exited and the result was checked (and kept or not). */
+  done?: Promise<SignInOutcome>;
+}
+
 export class LoginManager {
-  private pending = new Map<string, {
-    child: ChildProcess;
-    prompt?: ReturnType<typeof parseLoginPrompt>;
-    forced?: boolean;
-  }>();
+  private pending = new Map<string, PendingSignIn>();
+  /** How each login's last sign-in ended (a renewal reads it back). */
+  private outcomes = new Map<string, SignInOutcome & { at: number }>();
   private stateListeners = new Set<LoginStateListener>();
+  private check?: SignInCheck;
 
   constructor(
     private homes: ConfigHomeManager,
@@ -118,6 +160,39 @@ export class LoginManager {
   onStateChange(listener: LoginStateListener): () => void {
     this.stateListeners.add(listener);
     return () => this.stateListeners.delete(listener);
+  }
+
+  /** What every finished sign-in passes before it replaces a login (task #1624). */
+  setSignInCheck(check: SignInCheck | undefined): void {
+    this.check = check;
+  }
+
+  /** How the login's last sign-in ended, if one ended in this process. */
+  lastOutcome(provider: Provider, account: string, organizationId = 'org_personal'): (SignInOutcome & { at: number }) | undefined {
+    return this.outcomes.get(this.pendingKey(provider, account, organizationId));
+  }
+
+  /** Whether a sign-in for the login is waiting (its CLI still runs). */
+  /** Can a sign-in be undone before it is kept (it signs in beside the login, then adopted:
+   * logins in the vault)? Without that a renewal could not throw away a wrong account. */
+  renewable(): boolean {
+    return !!this.homes.logins;
+  }
+
+  isPending(provider: Provider, account: string, organizationId = 'org_personal'): boolean {
+    const pending = this.pending.get(this.pendingKey(provider, account, organizationId));
+    return !!pending && pending.child.exitCode === null && !pending.child.killed;
+  }
+
+  /** Abandon a waiting sign-in: its CLI stops and nothing it wrote is kept. */
+  cancel(provider: Provider, account: string, organizationId = 'org_personal'): boolean {
+    const key = this.pendingKey(provider, account, organizationId);
+    const pending = this.pending.get(key);
+    if (!pending) return false;
+    pending.cancelled = true;
+    this.pending.delete(key);
+    try { pending.child.kill('SIGTERM'); } catch { /* already gone */ }
+    return true;
   }
 
   /** Start (or report) a login for an account. Returns the device URL to open. */
@@ -162,17 +237,28 @@ export class LoginManager {
     } catch (e) {
       return { provider, account, configHome, status: 'failed', detail: `could not launch ${spec.cmd}: ${String((e as Error).message ?? e)}` };
     }
-    const pending: { child: ChildProcess; prompt?: ReturnType<typeof parseLoginPrompt>; forced?: boolean } = {
+    let settle!: (outcome: SignInOutcome) => void;
+    const pending: PendingSignIn = {
       child,
       forced: opts.force,
+      ...(opts.expect ? { expect: opts.expect } : {}),
+      ...(opts.by ? { by: opts.by } : {}),
+      done: new Promise<SignInOutcome>((resolve) => { settle = resolve; }),
     };
+    this.outcomes.delete(pendingKey);
     this.pending.set(pendingKey, pending);
     let finished = false;
     const finish = () => {
       if (finished) return;
       finished = true;
       if (this.pending.get(pendingKey)?.child === child) this.pending.delete(pendingKey);
-      void this.adopt(configHome).finally(() => this.emitStateChange(provider, account, organizationId, configHome));
+      void (async () => {
+        const outcome = pending.cancelled ? { status: 'failed' as const, reason: 'the sign-in was abandoned' }
+          : pending.settled ?? await this.checkedAdopt({ provider, account, organizationId, configHome, home: target, pending });
+        this.outcomes.set(pendingKey, { ...outcome, at: Date.now() });
+        settle(outcome);
+        this.emitStateChange(provider, account, organizationId, configHome, outcome, pending.by);
+      })();
     };
     child.once('exit', finish);
     child.once('error', finish);
@@ -208,9 +294,10 @@ export class LoginManager {
         status: 'awaiting_oauth',
       };
     }
-    if (!opts.force && isFullyAuthed(provider, target)) {
-      await this.adopt(configHome);
-      this.emitStateChange(provider, account, organizationId, configHome);
+    if (!opts.force && !opts.expect && isFullyAuthed(provider, target)) {
+      const outcome = await this.checkedAdopt({ provider, account, organizationId, configHome, home: target, pending });
+      pending.settled = outcome;
+      this.emitStateChange(provider, account, organizationId, configHome, outcome, pending.by);
       return { provider, account, configHome, status: 'logged_in' };
     }
     return { provider, account, configHome, status: 'failed', detail: 'no login URL captured (is the CLI installed?)' };
@@ -222,6 +309,7 @@ export class LoginManager {
     account: string,
     code: string,
     organizationId = 'org_personal',
+    by?: string,
   ): Promise<LoginResult> {
     const configHome = this.homes.ensure(provider, account, organizationId);
     const target = this.signInHome(configHome);
@@ -231,7 +319,16 @@ export class LoginManager {
     const pending = this.pending.get(this.pendingKey(provider, account, organizationId));
     if (!pending?.child.stdin?.writable)
       return { provider, account, configHome, status: 'failed', detail: 'no login is waiting for an authorization code; start it again' };
+    // Whoever completes the sign-in in their browser is its signer.
+    if (by) pending.by = by;
     pending.child.stdin.end(`${value}\n`);
+    // A renewal's account is checked before anything is kept: wait for its verdict.
+    if (pending.expect || this.check) {
+      const outcome = await Promise.race([pending.done, new Promise<undefined>((resolve) => { setTimeout(() => resolve(undefined), 30_000).unref(); })]);
+      if (!outcome) return { provider, account, configHome, status: 'awaiting_oauth', detail: 'authorization code submitted; waiting for the provider' };
+      if (outcome.status === 'adopted') return { provider, account, configHome, status: 'logged_in' };
+      return { provider, account, configHome, status: 'failed', detail: outcome.reason };
+    }
 
     const deadline = Date.now() + 10_000;
     // A forced re-auth starts with an old native credential still on disk. Do
@@ -267,12 +364,41 @@ export class LoginManager {
     catch (error) { console.error(`[login] could not store the sign-in for ${configHome} in the vault:`, error); }
   }
 
+  /**
+   * A finished sign-in, through the check (task #1624): which account it
+   * names, and for a renewal whether it is the expected one. One that may not
+   * be kept is deleted from the pending home before anything reads it, so the
+   * login keeps its old credential. Without a pending home (no vault) a
+   * renewal cannot be undone, so it is never adopted either.
+   */
+  private async checkedAdopt(input: { provider: Provider; account: string; organizationId: string; configHome: string; home: string; pending: PendingSignIn }): Promise<SignInOutcome> {
+    const { provider, account, organizationId, configHome, home, pending } = input;
+    if (!isFullyAuthed(provider, home) && home !== configHome) {
+      fs.rmSync(home, { recursive: true, force: true });
+      return { status: 'failed', reason: 'the provider did not complete the sign-in' };
+    }
+    let verdict: Awaited<ReturnType<SignInCheck>> | undefined;
+    if (this.check) {
+      try { verdict = await this.check({ provider, account, organizationId, configHome, home, ...(pending.expect ? { expect: pending.expect } : {}) }); }
+      catch (error) { verdict = { keep: !pending.expect, code: 'unverified', reason: `could not check the account (${error instanceof Error ? error.message : String(error)})` }; }
+    } else if (pending.expect) verdict = { keep: false, code: 'unverified', reason: 'this installation cannot check which account a sign-in names' };
+    if (verdict && !verdict.keep) {
+      if (home !== configHome) fs.rmSync(home, { recursive: true, force: true });
+      return { status: 'refused', code: verdict.code ?? 'unverified', reason: verdict.reason ?? 'the sign-in was not kept',
+        ...(verdict.identity ? { identity: verdict.identity } : {}) };
+    }
+    await this.adopt(configHome);
+    return { status: 'adopted', ...(verdict?.identity ? { identity: verdict.identity } : {}) };
+  }
+
   private pendingKey(provider: Provider, account: string, organizationId: string): string {
     return JSON.stringify([organizationId, provider, account]);
   }
 
-  private emitStateChange(provider: Provider, account: string, organizationId: string, configHome: string): void {
-    const state = { provider, account, organizationId, loggedIn: isLoggedIn(provider, configHome) };
+  private emitStateChange(provider: Provider, account: string, organizationId: string, configHome: string,
+    outcome?: SignInOutcome, by?: string): void {
+    const state = { provider, account, organizationId, loggedIn: isLoggedIn(provider, configHome),
+      ...(outcome ? { outcome } : {}), ...(by ? { by } : {}) };
     for (const listener of this.stateListeners) {
       try {
         void Promise.resolve(listener(state)).catch(() => undefined);

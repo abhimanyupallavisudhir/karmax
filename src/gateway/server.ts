@@ -53,6 +53,9 @@ import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
+import type { ProjectEventInput } from '../domain/project-events.js';
+import { modelLoginHandle } from '../autonomy/model-logins.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
@@ -1291,6 +1294,8 @@ export class Gateway {
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
   private personBrowserRoutes!: PersonBrowserRoutes;
+  /** Renewals of model logins' sign-ins under way (swept when abandoned). */
+  modelLoginRenewals?: ModelLoginRenewals;
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers!: SignInHandovers;
   private desktopReleases!: DesktopReleases;
@@ -1458,8 +1463,13 @@ export class Gateway {
       tell: async (taskId, text) => deps.api && 'resumeAfterCredentialDecision' in deps.api ? deps.api.resumeAfterCredentialDecision(taskId, text) : undefined,
       relayOnline: (userId) => this.relayHub?.relayStatus(userId).online ?? false,
       organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId), consoleHosts: hosts });
+    // Renewing a model login's sign-in in its signer's browser (task #1624).
+    const renewals = deps.login ? new ModelLoginRenewals({ store: deps.store, login: deps.login, browser: this.personBrowser,
+      elicitations: () => this.elicitations(), online: (userId) => this.browserHub.online(userId).length > 0, consoleHosts: hosts }) : undefined;
+    this.personBrowser.setRenewals(renewals);
+    this.modelLoginRenewals = renewals;
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
-      handovers: this.handovers });
+      handovers: this.handovers, ...(renewals ? { renewals } : {}) });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')
@@ -1495,8 +1505,10 @@ export class Gateway {
       await this.refreshLoginPool();
       // A renewed sign-in withdraws its "sign in again" notice at once.
       const { notifyCredentialAttention } = await import('../agent/credential-health.js');
-      await notifyCredentialAttention({ store: this.deps.store, configHomes: this.deps.configHomes }, Date.now(), [state.organizationId])
-        .catch(() => undefined);
+      const api = this.deps.api;
+      await notifyCredentialAttention({ store: this.deps.store, configHomes: this.deps.configHomes,
+        ...(api && 'recordModelLoginEvents' in api ? { events: { emit: (organizationId: string, events: ProjectEventInput[]) => api.recordModelLoginEvents(organizationId, events) } } : {}) },
+      Date.now(), [state.organizationId]).catch(() => undefined);
       if (!state.loggedIn) return;
       const credential = enumerateCredentials(await gatherCredentialSources({
         configHomes: this.deps.configHomes,
@@ -12415,6 +12427,8 @@ export class Gateway {
           String(b.account),
           String(b.code),
           resourceOrganizationId,
+          // Whoever completes the sign-in is its signer (a renewal runs in their browser, task #1624).
+          callerIdentity.actor.kind === 'interactive-human' ? `user:${callerIdentity.actor.userId}` : undefined,
         );
         await this.refreshLoginPool();
         const { configHome, ...safe } = result;
@@ -12448,6 +12462,7 @@ export class Gateway {
           modelProvider,
           authMethod: provider === 'opencode' ? openCodeSubscription(modelProvider)!.method : authMethod,
           force: b.force === true,
+          ...(callerIdentity.actor.kind === 'interactive-human' ? { by: `user:${callerIdentity.actor.userId}` } : {}),
         }, resourceOrganizationId);
         // Seed the config home's MCP baseline (SPEC §7.5/§3.4): the karmax platform
         // MCP (always) + an optional browser MCP. The scoped token is injected at
@@ -12483,10 +12498,14 @@ export class Gateway {
         const account = decodeURIComponent(loginMatch[2]!);
         if (method === 'DELETE') {
           await this.deps.configHomes.remove(provider, account, resourceOrganizationId);
+          await store.moveModelLoginAccount(modelLoginHandle(resourceOrganizationId, provider, account));
         } else {
           const b = await this.body(req);
           if (!b.account) return this.json(res, 400, { error: 'new account name required' });
           await this.deps.configHomes.rename(provider, account, String(b.account), resourceOrganizationId);
+          // The login's claude.ai account and signer follow it to its new name.
+          await store.moveModelLoginAccount(modelLoginHandle(resourceOrganizationId, provider, account),
+            { handle: modelLoginHandle(resourceOrganizationId, provider, String(b.account)), account: String(b.account) });
         }
         await this.refreshLoginPool();
         return this.json(res, 200, { ok: true });
@@ -12790,16 +12809,35 @@ export class Gateway {
               ? `${accountsPath}/keys/${encodeURIComponent(c.provider)}/${encodeURIComponent(c.account)}` : undefined;
           return !!target && await may('PATCH', target) && await may('DELETE', target);
         };
+        // Which claude.ai account each login is signed in to, and who signed it in (task #1624).
+        const { signInPhase, signInWarningAt } = await import('../domain/model-login-sign-in.js');
+        const accounts = new Map((await store.modelLoginAccounts(scopedOrganizationId)).map((record) => [record.handle, record]));
+        const signerNames = new Map<string, string | undefined>();
+        const whose = async (c: { kind: string; provider: string; account?: string }) => {
+          const record = c.kind === 'login' && c.account ? accounts.get(modelLoginHandle(scopedOrganizationId, c.provider, c.account)) : undefined;
+          if (!record) return {};
+          const signer = record.signedInBy;
+          if (signer && !signerNames.has(signer)) signerNames.set(signer, (await store.userDisplayName(signer).catch(() => undefined)) ?? undefined);
+          return { signedInAs: { ...(record.accountEmail ? { email: record.accountEmail } : {}),
+            ...(record.accountOrganizationName ? { organization: record.accountOrganizationName } : {}) },
+            ...(signer && signerNames.get(signer) ? { signedInBy: signerNames.get(signer) } : {}),
+            ...(record.signedInAt ? { signedInAt: record.signedInAt } : {}) };
+        };
+        const now = Date.now();
         return this.json(res, 200, {
           credentials: await __asyncCollections.map([
             ...creds.map((c) => {
               const signInExpiresAt = c.kind === 'login' && c.provider === 'claude' && c.configHome
                 ? claudeSignInExpiresAt(c.configHome) : undefined;
+              // One rule (src/domain/model-login-sign-in.ts) for the `!`, the inbox notice and the event:
+              // past its deadline a sign-in is signed out, whatever its tokens still say.
+              const phase = signInExpiresAt ? signInPhase({ expiresAt: signInExpiresAt }, now) : 'ok';
               return { key: c.key, label: c.label, provider: c.provider, kind: c.kind, account: c.account,
-                ...(signInExpiresAt ? { signInExpiresAt } : {}) };
+                ...(signInExpiresAt ? { signInExpiresAt, signInWarningAt: signInWarningAt(signInExpiresAt) } : {}),
+                ...(phase === 'signed-out' ? { signedOut: true } : {}) };
             }),
             ...signedOut,
-          ], async (c) => ({ ...c, canManage: await canManage(c) })),
+          ], async (c) => ({ ...c, ...(await whose(c)), canManage: await canManage(c) })),
           global: { own: g ?? {}, ...global },
           ...(projectId && project ? { project: { own: pr ?? {}, ...project } } : {}),
           ...(taskId && task ? { task: { own: tk ?? {}, ...task } } : {}),
