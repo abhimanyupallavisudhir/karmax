@@ -62,7 +62,7 @@ try {
   ];
 
   /** A context as one account's partition, with the shell's plugins as the design specifies them. */
-  async function partition(platform: 'electron' | 'ios', state: Record<string, unknown>, email?: string): Promise<{ context: BrowserContext; page: Page }> {
+  async function partition(platform: 'electron' | 'ios', state: Record<string, unknown> | null, email?: string): Promise<{ context: BrowserContext; page: Page }> {
     const phone = platform === 'ios';
     const context = await browser.newContext(phone
       ? { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true,
@@ -78,11 +78,14 @@ try {
         addListener: async (name, callback) => { (listeners[name] ||= []).push(callback); return { remove: async () => {} }; },
         removeAllListeners: async () => {} });
       const Plugins = {
+        ...(state ? {} : { __before: true }),
         TavyaAccounts: plugin({ list: async () => state, here: async () => ({}), use: async () => {}, add: async () => {},
           cancelAdd: async () => {}, remove: async () => {}, route: async () => window.__route || {} }),
         App: plugin({}),
         TavyaSignIn: plugin({ open: () => new Promise(() => {}) }),
       };
+      // Before: an app holding one account, as released (no TavyaAccounts).
+      if (!state) { delete Plugins.TavyaAccounts; delete Plugins.__before; }
       if (platform === 'electron') Plugins.TavyaDesktop = plugin({ show: async () => {}, setBadge: async () => {}, getHotkey: async () => ({}),
         getLaunchAtLogin: async () => ({ enabled: false }), getUpdateStatus: async () => ({ state: 'none' }) });
       window.Capacitor = { isNativePlatform: () => true, getPlatform: () => platform, isPluginAvailable: (name) => name in Plugins, Plugins };
@@ -99,6 +102,17 @@ try {
     const phone = platform === 'ios';
     const prefix = phone ? 'phone' : 'desktop';
     const home = { here: ada.user.id, active: ada.user.id, adding: false, accounts, canAdd: true };
+
+    // 0. Before: the app as released holds one account; its profile entry is a link to Profile.
+    {
+      const { context, page } = await partition(platform, null, 'ada@acme.test');
+      await page.goto(`${g.url}/acme`);
+      await page.locator('#rail-profile').waitFor();
+      await settle(page);
+      if (phone) { await page.locator('#mobile-menu').click(); await page.waitForTimeout(400); }
+      await shot(page, `${prefix}-0-before`);
+      await context.close();
+    }
 
     // 1. The switcher: the profile entry's menu (on a phone, inside the sidebar).
     {

@@ -79,6 +79,8 @@ describe.skipIf(!runnable)('the desktop app with several accounts', () => {
     g = await hostedGateway(() => ({ desktopReleases: new DesktopReleases({ fetch: (async () => Response.json([])) as unknown as typeof fetch }), hostLocal: true }));
     for (const [name, email, organization] of [['Ada Lovelace', 'ada@acme.test', 'Acme'], ['Niṣāda', 'nisada@studio.test', 'Studio']] as const) {
       const made = await g.owner({ name, email, password: PASSWORD, organization });
+      // Verified, as most people are: the screens show no reminder to confirm the address.
+      await (g.identity as any).db.prepare('UPDATE user SET emailVerified = 1 WHERE id = ?').run(made.user.id);
       const signedIn = await fetch(`${g.url}/api/auth/sign-in/email`, { method: 'POST', headers: { origin: g.url, 'content-type': 'application/json',
         'x-forwarded-for': `198.51.100.${Object.keys(people).length + 10}` }, body: JSON.stringify({ email, password: PASSWORD }) });
       const cookie = signedIn.headers.get('set-cookie')!.match(/better-auth\.session_token=[^;]+/)![0];
