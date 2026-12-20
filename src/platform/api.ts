@@ -185,7 +185,7 @@ import { isTaskReference, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefP
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { DECIDER_RULES, requestDecider, routeWhy, type RequestDecider } from './request-decider.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
-import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
+import { AVATAR_REASON_ASK, askingTaskLine, avatarDeferAsk, avatarTitle, markAvatarCallEnded, oneLineReason, readAvatarCall, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
 import { CEO_PRINCIPAL, ensureCeo, projectCeo, retiredCeoKey, startCeo, untouchedCeoDraft } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
@@ -8714,7 +8714,8 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
       // The task it is about, by id and with its project: its #number alone means another task in the Authorizer's project.
       const about = await this.deps.store.getTask(failure.taskId);
       const asked = [prompt, ...(about ? [askingTaskLine(about, avatar.projectId)] : []),
-        ...(decides ? [AVATAR_REASON_ASK] : [])].join('\n\n');
+        // An app's question has a defer of its own (its prompt says how).
+        ...(decides ? [...(decides.kind === 'elicitation' ? [] : [avatarDeferAsk(failure.taskId, decides.id)]), AVATAR_REASON_ASK] : [])].join('\n\n');
       const { token } = await this.deps.tokens.mint({ taskId: failure.taskId, profileId: 'do', role: MAIN_AGENT,
         principal: 'system:avatar-call', projectId: avatar.projectId, organizationId: avatar.organizationId,
         ceiling: AVATAR_CALL_CAPABILITIES, grantorCaps: AVATAR_CALL_CAPABILITIES, ttlMs: 60_000, bearer: 'system' });
@@ -8810,7 +8811,7 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
    * person's own items) already wait on them; an app's question is left to
    * its people as the Authorizer's "defer" would. The asking task records why.
    */
-  private async leaveAvatarRequestToPeople(call: AvatarCall, end: AvatarCallEnd, error?: string): Promise<void> {
+  private async leaveAvatarRequestToPeople(call: AvatarCall, end: AvatarCallEnd | 'deferred', error?: string, reason?: string): Promise<void> {
     const task = await this.deps.store.getTask(call.failure.taskId);
     let audience: string[] = [];
     if (task && call.subject.kind === 'authorization') audience = await this.summonForAuthorization(task, call);
@@ -8821,11 +8822,39 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
         .leaveToPeople(task.id, call.subject.id);
     const event = { taskId: call.failure.taskId, type: 'avatar.decision-missing', ts: Date.now(),
       payload: { subject: call.subject, avatarId: call.avatarId, forkTaskId: call.forkTaskId, ended: end, attempts: call.attempt,
+        ...(end === 'deferred' ? { deferred: true } : {}), ...(reason ? { reason } : {}),
         ...(error ? { error } : {}), ...(audience.length ? { audience } : {}) } };
     // Its card says the Authorizer didn't decide, keeping the link (avatar-decisions.ts).
     await markAvatarCallEnded(this.deps.store, { taskId: call.failure.taskId, requestId: call.subject.id }).catch(() => false);
     const seq = await this.deps.store.appendEvent(event);
     this.deps.bus?.emit({ ...event, seq });
+  }
+
+  /**
+   * The Authorizer called in to decide a request asks people to decide it
+   * instead (wiki features/authorizer-first): its card says so,
+   * with its one-sentence reason, and the people who can decide it are told at
+   * once, as when it ends undecided. Only that Authorizer, from the task it
+   * decides in, may (recordAvatarDecision).
+   */
+  async deferAvatarDecision(token: string, input: { taskId: string; requestId: string; reason?: unknown }): Promise<{ deferred: true; open: boolean }> {
+    const store = this.deps.store;
+    const ref = { taskId: input.taskId, requestId: input.requestId };
+    const recorded = await readAvatarCall(store, ref);
+    if (!recorded) throw new NotFoundError(`No Authorizer was called in for request ${input.requestId} of task ${input.taskId}.`);
+    const caller = await this.deps.tokens.verify(token);
+    if (!(await recordAvatarDecision(store, caller, ref, 'defer', input.reason)))
+      throw recorded.decided ? new ConflictError('It is decided already.')
+        : new CapabilityError('Only the Authorizer called in to decide it may ask people to, from the task it decides in.');
+    const forkTaskId = (await readAvatarCall(store, ref))?.taskId;
+    const raw = forkTaskId ? await store.kvGet(avatarCallKey(forkTaskId)) : undefined;
+    let call: AvatarCall | undefined;
+    try { call = raw ? JSON.parse(raw) as AvatarCall : undefined; } catch { call = undefined; }
+    const open = !!call && await this.avatarCallOpen(call);
+    if (call && open) await this.leaveAvatarRequestToPeople(call, 'deferred', undefined, oneLineReason(input.reason));
+    // Followed up: the sweep has nothing left to do for it.
+    if (forkTaskId) await store.kvDelete(avatarCallKey(forkTaskId));
+    return { deferred: true, open };
   }
 
   /** Remember an Authorizer call on its request, and tell the asking task's open pages. */
@@ -9055,7 +9084,7 @@ You decide for ${ownerName}: "${item.label}"${item.domains?.length ? ` (${item.d
 ${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}
 ` : ''}${request.via?.note ? `${untrustedBlock(`note from task ${request.via.taskId}, which it came through`, request.via.note)}
 ` : ''}
-Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?organizationId=${organizationId} and body {"action":"once"} (this use only; for a credential given in the agent's environment — an .env bag, an API key under its envVar, an SSH key file — the agent's next turn), {"action":"task"} (for the rest of this task), {"action":"always"} (always for this person's tasks) or {"action":"deny"}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
+Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?organizationId=${organizationId} and body {"action":"once"} (this use only; for a credential given in the agent's environment — an .env bag, an API key under its envVar, an SSH key file — the agent's next turn), {"action":"task"} (for the rest of this task), {"action":"always"} (always for this person's tasks) or {"action":"deny"}. Prefer the narrowest that does the job; if only ${ownerName} should decide, ask them to (below). Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
       { person: owner, subject: { kind: 'credential', id: request.id } });
   }
@@ -9101,10 +9130,12 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     if (created) {
       const ask = await personalRequestTitle(store, taskId, 'use', owner, 'computer to browse');
       const audience = [`user:${owner}`];
-      const event = { taskId, type: 'relay.approval-requested', ts: Date.now(), payload: { requestId: request.id, ownerUserId: owner, audience, ask } };
+      const avatar = sharing.decides === 'avatar' ? await personalAvatar(store, owner, organizationId) : undefined;
+      // Its owner's Authorizer decides first: they are told only if it needs them (Authorizer first).
+      const event = { taskId, type: 'relay.approval-requested', ts: Date.now(), payload: { requestId: request.id, ownerUserId: owner, audience, ask,
+        ...(avatar ? { avatarRecipients: [avatar.id] } : {}) } };
       const seq = await store.appendEvent(event);
       this.deps.bus?.emit({ ...event, seq });
-      const avatar = sharing.decides === 'avatar' ? await personalAvatar(store, owner, organizationId) : undefined;
       if (avatar) {
         const route = `/api/relay/requests/${encodeURIComponent(request.id)}`;
         const quoted = [untrustedBlock('title of the asking task', task.title), untrustedBlock('reason from the requesting agent', args.why)].filter(Boolean).join('\n');
@@ -9112,7 +9143,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
           `${ask}
 You decide for ${ownerName ?? 'its owner'}: their computer’s relay lets tasks’ browsers reach sites through their home connection, so the sites see their IP address and the agent’s actions look like theirs. Task #${task.num ?? task.id} asks to use it.
 ${quoted ? `${quoted}\n` : ''}
-Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'they'} would want this. Decide exactly once with platform_request: POST ${route}/allow with body {} (this task only) or {"always": true} (this person's tasks from now on), or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName ?? 'they'} should decide, do nothing and say so. Then briefly report the decision.`,
+Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'they'} would want this. Decide exactly once with platform_request: POST ${route}/allow with body {} (this task only) or {"always": true} (this person's tasks from now on), or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName ?? 'they'} should decide, ask them to (below). Then briefly report the decision.`,
           { taskId, type: 'avatar.relay-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
           { person: owner, subject: { kind: 'relay', id: request.id } });
       }
@@ -9223,13 +9254,14 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     if (!task) return { audience: [] };
     const ask = await personalSpendAsk(store, request, card);
     const audience = [`user:${owner}`];
+    const avatar = normalizeSharing(card.sharing).decides === 'avatar' ? await personalAvatar(store, owner, request.organizationId) : undefined;
     const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
       payload: { requestId: request.id, cardId: card.id, ownerUserId: owner, audience, amount: request.amount, currency: request.currency, ask,
-        ...(card.note ? { cardNote: card.note } : {}), ...(opts.cardAsk ? { cardAsk: opts.cardAsk } : {}) } };
+        ...(card.note ? { cardNote: card.note } : {}), ...(opts.cardAsk ? { cardAsk: opts.cardAsk } : {}),
+        // Its owner's Authorizer decides first (Authorizer first).
+        ...(avatar ? { avatarRecipients: [avatar.id] } : {}) } };
     const seq = await store.appendEvent(event);
     this.deps.bus?.emit({ ...event, seq });
-    if (normalizeSharing(card.sharing).decides !== 'avatar') return { audience };
-    const avatar = await personalAvatar(store, owner, request.organizationId);
     if (!avatar) return { audience };
     const ownerName = (await store.userDisplayName(owner)) ?? 'its owner';
     const route = `/api/payments/requests/${encodeURIComponent(request.id)}`;
@@ -9241,7 +9273,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
       `${await personalSpendAsk(store, request, card, { merchant: false })}
 You decide for ${ownerName}: “${card.label}” is their own payment card. Task #${task.num ?? task.id} asks to pay with it${opts.cardAsk ? `, though it isn’t one of its cards yet (${opts.cardAsk})` : ''}.
 ${(await (async () => { const rules = cardRulesBlock(card, await this.cardNoteAuthor(card)); return rules ? `${rules}\n` : ''; })())}${quoted ? `${quoted}\n` : ''}
-Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this payment${card.note ? ' and whether it keeps to their note' : ''}. Decide exactly once with platform_request: POST ${route}/approve with body ${opts.cardAsk ? '{"grant": "once"} (this payment only), {"grant": "task"} (this task may use the card), or {"grant": "always"} (this person\'s tasks may pay with it within their budgets from now on)' : '{} (this payment only) or {"always": true} (this person\'s tasks may pay with it within their budgets from now on)'}, or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
+Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this payment${card.note ? ' and whether it keeps to their note' : ''}. Decide exactly once with platform_request: POST ${route}/approve with body ${opts.cardAsk ? '{"grant": "once"} (this payment only), {"grant": "task"} (this task may use the card), or {"grant": "always"} (this person\'s tasks may pay with it within their budgets from now on)' : '{} (this payment only) or {"always": true} (this person\'s tasks may pay with it within their budgets from now on)'}, or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName} should decide, ask them to (below). Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.spend-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
       { person: owner, subject: { kind: 'spend', id: request.id } });
     return { audience, avatarId: avatar.id };
@@ -9378,7 +9410,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     if (audience.length) {
       const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
         payload: { requestId: request.id, cardId: card.id, audience, amount: request.amount, currency: request.currency, ask: extra.ask ?? ask,
-          ...(card.note ? { cardNote: card.note } : {}), ...(route ? { authorizerRoute: route } : {}), ...extra } };
+          ...(card.note ? { cardNote: card.note } : {}), ...(route ? { authorizerRoute: route } : {}),
+          // Its Authorizers decide first (Authorizer first).
+          ...(avatars.length ? { avatarRecipients: avatars.map((avatar) => avatar.id) } : {}), ...extra } };
       const seq = await store.appendEvent(event);
       this.deps.bus?.emit({ ...event, seq });
     }
@@ -9394,7 +9428,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
 ${cardAsk ? `“${card.label}” isn’t one of this task’s cards yet (${cardAsk}). Approving also lets the task use it: for this payment only (body {"grant": "once"}), for this task ({"grant": "task"}), or for this project’s tasks from now on ({"grant": "always"}). Prefer the narrowest that does the job.
 ` : ''}You decide as this task's Authorizer. It is over the task's budget: approving draws the part beyond it from your approval budget${state.left === null ? '' : `, which has ${money(state.left, state.currency)} left`}.
 ${rules ? `${rules}\n` : ''}${quoted ? `${quoted}\n` : ''}
-Read the task (get_task, get_conversation) and judge whether this payment is worth it for what the task is doing${card.note ? ' and keeps to the card owner’s note' : ''}. Decide exactly once with platform_request: POST ${route}/approve with body ${cardAsk ? '{"grant": …}' : '{}'}, or POST ${route}/deny with body {}. If only a person should decide, do nothing and say so. Then briefly report the decision.`,
+Read the task (get_task, get_conversation) and judge whether this payment is worth it for what the task is doing${card.note ? ' and keeps to the card owner’s note' : ''}. Decide exactly once with platform_request: POST ${route}/approve with body ${cardAsk ? '{"grant": …}' : '{}'}, or POST ${route}/deny with body {}. If only a person should decide, ask them to (below). Then briefly report the decision.`,
         { taskId: task.id, type: 'avatar.spend-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
         { subject: { kind: 'spend', id: request.id } });
     }
@@ -9599,7 +9633,7 @@ You decide for ${ownerName}: "${account.label}" (${account.mcp ? `the MCP server
 ${connection.why ? `${untrustedBlock('reason from the requesting agent', connection.why)}
 ` : ''}${connection.via?.note ? `${untrustedBlock(`note from task ${connection.via.taskId}, which it came through`, connection.via.note)}
 ` : ''}
-Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Decide exactly once by calling platform_request with POST ${route} and body {"account":"${account.id}","action":"task"} (for this task), {"account":"${account.id}","action":"always"} (for every task of ${requester === owner ? 'theirs' : `${requesterName ?? 'this person'}'s`}) or {"account":"${account.id}","action":"deny"}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
+Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Decide exactly once by calling platform_request with POST ${route} and body {"account":"${account.id}","action":"task"} (for this task), {"account":"${account.id}","action":"always"} (for every task of ${requester === owner ? 'theirs' : `${requesterName ?? 'this person'}'s`}) or {"account":"${account.id}","action":"deny"}. Prefer the narrowest that does the job; if only ${ownerName} should decide, ask them to (below). Then briefly report the decision.`,
         { taskId: task.id, type: 'avatar.connection-dispatch-failed', payload: { connectionId: connection.id, avatarId: avatar.id } },
         { person: owner, subject: { kind: 'connection', id: connection.id } });
     }

@@ -37,7 +37,7 @@ global.messageCopyButton = (text) => (text ? `<button class="msg-copy" data-copy
 for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'supersedesLiveOutput', 'liveBubbleRole', 'liveBubblesHtml', 'liveBubbleInner', 'liveTextHtml', 'paintLiveText', 'typesetLiveMath',
   'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml',
   'concurrentAgents', 'workingAgents', 'stoppableAgent', 'addressedAgent', 'composerStopTarget', 'composeRecipients', 'locateMentions', 'defaultRecipientFor', 'conversationPartnerOf', 'mentionableAgents', 'typedAgentMentions', 'leadsWithAgentMention', 'boxMentions', 'followupNewAgents', 'typedMentions', 'mentionPeople',
-  'followupMentions', 'followupNewAgents', 'conversationAgents', 'recipientLabel', 'recipientChip', 'chippedText', 'composerStopHtml', 'conversationPresence', 'setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText', 'wireStopAgents', 'updateLiveBubble', 'patchLifecycleView']) eval(extractFn(fn));
+  'followupMentions', 'followupNewAgents', 'conversationAgents', 'recipientLabel', 'recipientChip', 'chippedText', 'composerStopHtml', 'heldOnly', 'conversationPresence', 'setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText', 'wireStopAgents', 'updateLiveBubble', 'patchLifecycleView']) eval(extractFn(fn));
 
 // ── Before the flag: one bubble, exactly as it always was ────────────────────
 const single = { taskId: 't', status: 'active', agentTurn: { turnId: 'turn-a', role: 'do', state: 'running' } };

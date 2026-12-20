@@ -1390,6 +1390,10 @@ export interface TaskNeeds {
   open: number;
   /** The loudest of them (`urgencyRank`: 0 low … 3 critical). */
   urgency: number;
+  /** How many of them an Authorizer is deciding while people are not told (Authorizer first,
+   * src/domain/authorizer-hold.ts), and when the first of those holds ends: past it, they ask as the rest. */
+  held?: number;
+  heldUntil?: number;
 }
 
 export interface AttentionAsk {
