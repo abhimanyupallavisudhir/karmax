@@ -2097,6 +2097,9 @@ export class Store {
       await this.db.exec('ALTER TABLE project_events ADD COLUMN dispatchedCount INTEGER NOT NULL DEFAULT 0');
       await this.db.exec('UPDATE project_events SET dispatchedCount=1 WHERE dispatchedAt IS NOT NULL');
     }
+    // The trigger scheduler's poll (undispatchedProjectEvents) reads only pending events: without
+    // this partial index each poll walked every event ever received (#1666: 1.1 GB of buffers on tavya.io).
+    (await this.db.exec('CREATE INDEX IF NOT EXISTS idx_project_events_undispatched ON project_events(receivedAt, id) WHERE dispatchedAt IS NULL OR count > dispatchedCount'));
     const eventClaimCols = await this.db.prepare('PRAGMA table_info(project_event_claims)').all() as { name: string }[];
     if (!eventClaimCols.some(column => column.name === 'gated')) await this.db.exec('ALTER TABLE project_event_claims ADD COLUMN gated INTEGER NOT NULL DEFAULT 0');
     // What its gate said about a run it let start (a skip says it in \`reason\`).
