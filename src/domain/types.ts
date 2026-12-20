@@ -1846,6 +1846,11 @@ export interface ReviewAction {
   resolved?: 'approved' | 'denied';
   /** Set when served: the Authorizer called in to decide its spend request (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
+  /** `payment`, set when served for its reader (KarmaxApi.spendDecision): whether they may decide it, else whom it
+   * waits on, and the reader's linked account that decides it (wiki features/permission-engine § A decision's scope). */
+  mayDecide?: boolean;
+  waitingOn?: string;
+  linkedDecider?: { userId: string; name: string };
   /** Set when served: the saved copy (its artifact id, which names its content)
    * an `open` file shows now, so a page can tell that it was attached again. */
   artifact?: string;

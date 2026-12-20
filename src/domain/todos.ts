@@ -159,6 +159,8 @@ export interface TodoItemView extends TodoItem {
    *  buttons'); false: it waits on someone else, named in `waitingOn`. */
   mayDecide?: boolean;
   waitingOn?: string;
+  /** The reader's own other account that decides it (#1596's linked accounts): "Open in your … window". */
+  linkedDecider?: { userId: string; name: string };
   /** A request an Authorizer was called in to decide: deciding, what it decided,
    *  or that it stopped (src/platform/avatar-decisions.ts, task #1205). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;

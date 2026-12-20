@@ -12,6 +12,7 @@ import { GithubActionsApi, GithubActionsApiError } from '../src/integrations/git
 import type { TaskPullRequest } from '../src/domain/types.js';
 import { ensureProjectWikiRepository } from '../src/wiki/repository.js';
 import { GitProfiles, userGitScope } from '../src/autonomy/git-profiles.js';
+import { closeWhenTestEnds } from './helpers/temp-database.js';
 
 /** The GitHub pull-request integration (SPEC §5.2, wiki plans/PLAN-git-config §5):
  *  the REST client, the PR stage activity, merge/cancel reconciliation, and the
@@ -120,6 +121,8 @@ async function coreFor(github: { options: { apiBase?: string; fetch?: typeof fet
   const { ProfileResolver } = await import('../src/agent/profiles.js');
   const { makeCoreActivities } = await import('../src/activities/core.js');
   const store = (await Store.create(dbPath));
+  // A database file outlives a restart of the activities, not the test.
+  if (dbPath !== ':memory:') closeWhenTestEnds(store);
   const worlds = new WorldRegistry();
   worlds.register(new WorktreeProvider(path.join(tmp, 'worlds')));
   const core = makeCoreActivities({ store, worlds, adapters: new Map(),
