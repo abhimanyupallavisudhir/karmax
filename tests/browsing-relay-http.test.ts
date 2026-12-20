@@ -174,161 +174,80 @@ describe('browsing relays through the gateway', () => {
     await until(() => p.status().relay.state !== 'online');
   }, 30_000);
 
-  it('an offline relay: the agent’s ask is a step under Needs you that ticks itself and wakes the task when the relay comes online', async () => {
+  // The one step per person for their computer (wiki features/person-devices § The ask), as the agent's use_person_computer {ask: "person"} opens it.
+  const waitInDo = (t: { id: string; title: string; workflow: string }) => store.saveView(t.id, { taskId: t.id, title: t.title, workflow: t.workflow, stage: 'do',
+    status: 'waiting', waitingFor: { kind: 'human', reason: 'request', detail: 'Waiting for Abhimanyu' }, actions: [{ name: 'followUp' }] } as any);
+  const deviceRows = async (user = 'abhi') => (await store.listInbox(user, org)).filter((row) => (row.subject as any)?.kind === 'device');
+  const backs = (taskId: string) => signals.filter((s) => s.id === taskId && s.name === 'followUp').map((s) => (s.args[0] as { text: string }).text);
+
+  it('an offline relay: every task’s ask joins one step for its person — one row, one ring, the exact command — which ticks itself and wakes each task once', async () => {
     const sitePort = await site();
     const own = await task('abhi', 'Book a table');
+    const other = await task('abhi', 'Price check');
+    for (const t of [own, other]) await waitInDo(t);
     const token = await agent(own.id, 'abhi');
-    // Waiting in Do on the step (software-dev RELAY_ONLINE_WAIT).
-    await store.saveView(own.id, { taskId: own.id, title: own.title, workflow: own.workflow, stage: 'do', status: 'waiting',
-      waitingFor: { kind: 'human', reason: 'request', detail: 'Turn on browsing through your computer' }, actions: [{ name: 'followUp' }] } as any);
     const { p, proxyPort } = await proxyOf(own.id, token, 'blocked');
     await until(() => p.status().relay.state === 'offline');
     expect(p.status().relay.message).toMatch(/use_person_computer \{site, ask: "person"\}/);
     // The browser tool's ask, as the launcher sends it: through the task computer's proxy.
     const asked = await (await fetch(`http://127.0.0.1:${proxyPort}/ask`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ owner: 'person', why: 'The restaurant’s site blocks cloud servers.' }) })).json() as any;
-    expect(asked).toMatchObject({ status: 'pending', online: false, message: expect.stringContaining('resumes by itself the moment it is online') });
-    expect((await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { owner: 'person' })).body.requestId).toBe(asked.requestId);
-    // A step the person takes, not an approval nobody can give (pramana#292); it names the account it means.
-    await until(async () => (await store.listInbox('abhi', org)).some((row) => row.taskId === own.id && row.kind === 'needs-you'));
-    expect((await store.listInbox('abhi', org)).filter((row) => row.taskId === own.id && row.kind === 'approval-requested')).toEqual([]);
-    // For me lists the step under the task: what to do, how (its tooltip), and Ignore; never "approval".
-    const forMe = (await call(await person('abhi'), 'GET', `/api/projects/${own.projectId}/search?q=for:me`)).body;
-    expect(forMe.reasons?.[own.id]).toContain('needs-you');
-    expect(forMe.reasons?.[own.id]).not.toContain('approval-requested');
-    expect(forMe.statusSteps?.[own.id]).toEqual([{ id: asked.requestId, title: 'Turn on browsing through your computer (as Abhimanyu)',
-      how: expect.stringContaining('`tavya relay`'), ticksItself: true, ignore: { method: 'POST', path: `/api/relay/requests/${asked.requestId}/deny`, body: { dismiss: true } } }]);
-    const todos = async () => (await call(await person('abhi'), 'GET', `/api/tasks/${own.id}/todos`)).body.items.filter((i: any) => i.kind === 'relay');
-    const [item] = await todos();
-    expect(item).toMatchObject({ title: 'Turn on browsing through your computer (as Abhimanyu)', mayDecide: true, done: false, dismiss: 'ignore' });
-    expect(item.body).toContain('The restaurant’s site blocks cloud servers.');
-    expect(item.body).toContain('`tavya relay --install`');
-    expect(item.actions.map((action: any) => action.label)).toEqual(['I did it']);
-    // Nothing to approve: "Allow" is refused, it ticks itself.
-    expect((await call(await person('abhi'), 'POST', `/api/relay/requests/${asked.requestId}/allow`, {})).status).toBe(400);
-    expect(signals.filter((s) => s.id === own.id)).toEqual([]);
+    expect(asked).toMatchObject({ status: 'pending', online: false, message: expect.stringMatching(/^Asked Abhimanyu: “Turn on browsing through your computer”/) });
+    expect(asked.message).toContain('resumes by itself the moment it is back');
+    const second = (await call(await agent(other.id, 'abhi'), 'POST', `/api/tasks/${other.id}/relay/requests`, { owner: 'person' })).body;
+    expect(second).toMatchObject({ status: 'pending', requestId: asked.requestId, message: expect.stringMatching(/^Abhimanyu already has/) });
+    // One row for both, its command for his own account (the update first: no CLI of his has connected yet); no row per task.
+    const [row, ...more] = await deviceRows();
+    expect(more).toEqual([]);
+    expect(row!.subject).toMatchObject({ device: 'computer', cause: 'never', title: 'Turn on browsing through your computer',
+      command: 'npm install -g @tavya/cli@latest && tavya relay --account abhimanyu' });
+    expect((row!.subject as any).tasks.map((t: any) => t.id)).toEqual([own.id, other.id]);
+    expect((await store.listInbox('abhi', org)).filter((r) => (r.taskId === own.id || r.taskId === other.id) && ['needs-you', 'approval-requested'].includes(r.kind))).toEqual([]);
+    // Nothing to approve: no relay request was written for either task.
+    expect((await call(token, 'GET', `/api/tasks/${own.id}/relay/requests`)).body.requests).toEqual([]);
 
-    // The person turns the relay on.
-    const { handle } = relayOf('abhi', await person('abhi'), sitePort);
-    await until(() => handle.status().status === 'online');
-    await until(async () => (await todos())[0]?.done === true);
-    expect((await todos())[0]).toMatchObject({ done: true, doneBy: 'user:abhi' });
-    await until(() => signals.some((s) => s.id === own.id && s.name === 'followUp'));
-    const wake = signals.find((s) => s.id === own.id && s.name === 'followUp')!;
-    expect((wake.args[0] as { text: string }).text).toBe('Abhimanyu’s computer (“abhi’s laptop”) is online again: browsing through it works now. Continue the work that needed it.');
-    await until(async () => !(await store.listInbox('abhi', org)).some((row) => row.taskId === own.id && row.kind === 'needs-you'));
-    expect((await call(await person('abhi'), 'GET', `/api/projects/${own.projectId}/search?q=for:me`)).body.statusSteps?.[own.id]).toBeUndefined();
-    await until(() => p.status().relay.state === 'online');
-    // Online, a new ask needs no step.
-    expect((await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { owner: 'person' })).body).toMatchObject({ status: 'allowed', online: true });
-  });
-
-  // pramana#292: a console page loaded before turn-on steps were listed drew
-  // Done for every step For me lists and ticked it with PATCH /status/:id, which
-  // answered "no Status item rrq_…". Every id statusSteps lists is now tickable
-  // there: for a turn-on step the tick is "I did it", a re-check of a fact.
-  it('“I did it” on a turn-on step: the tick re-checks the relay, names the account while it is offline, and only that task’s step', async () => {
-    const own = await task('abhi', 'Book a table');
-    const other = await task('abhi', 'Another');
-    const token = await agent(own.id, 'abhi');
-    const asked = (await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Blocked.' })).body;
-    expect(asked).toMatchObject({ status: 'pending', online: false });
-    const id = asked.requestId;
+    // “I did it” while it is off: says what is missing; only the person may press it (not the task's agent).
     const abhi = await person('abhi');
-    await until(async () => (await store.listInbox('abhi', org)).some((row) => row.taskId === own.id && row.kind === 'needs-you'));
-    // For me's step says it ticks itself: its button is "I did it", beside Ignore.
-    const [step] = (await call(abhi, 'GET', `/api/projects/${own.projectId}/search?q=for:me`)).body.statusSteps[own.id];
-    expect(step).toMatchObject({ id, ticksItself: true, ignore: { path: `/api/relay/requests/${id}/deny` } });
-    // The card's item offers the same tick as its action.
-    const [item] = (await call(abhi, 'GET', `/api/tasks/${own.id}/todos`)).body.items.filter((i: any) => i.kind === 'relay');
-    expect(item.actions).toEqual([{ label: 'I did it', primary: true, tip: expect.any(String),
-      route: { method: 'PATCH', path: `/api/tasks/${own.id}/status/${id}`, body: { done: true } } }]);
+    const early = await call(abhi, 'POST', '/api/user/devices/computer/check', {});
+    expect(early).toMatchObject({ status: 409, body: { error: expect.stringMatching(/^Not connected to tavya as Abhimanyu yet/) } });
+    expect((await call(token, 'POST', '/api/user/devices/computer/check', {})).status).toBe(403);
+    expect(backs(own.id)).toEqual([]);
 
-    // Offline: one line naming the account the relay must be signed in as (what an old page's toast shows: body.error).
-    const offline = await call(abhi, 'PATCH', `/api/tasks/${own.id}/status/${id}`, { done: true });
-    expect(offline.status).toBe(409);
-    expect(offline.body).toMatchObject({ error: 'Not online yet as Abhimanyu: turn on browsing in the tavya app, or run `tavya relay`, signed in as that account.' });
-    // Another task's id is no item of this one; nor is anything but a tick.
-    const elsewhere = await call(abhi, 'PATCH', `/api/tasks/${other.id}/status/${id}`, { done: true });
-    expect(elsewhere.status).toBe(404);
-    expect(elsewhere.body.error).toBe(`no Status item ${id} on task ${other.id}`);
-    expect((await call(abhi, 'PATCH', `/api/tasks/${own.id}/status/${id}`, { title: 'Renamed' })).status).toBe(400);
-    // The same right as ticking any Status item: someone who may not edit the task is refused.
-    const outsider = (await tokens.mintPrincipal('user:jane', ['task:read', 'project:read'] as any, shop.id, undefined, org)).token;
-    expect([403, 404]).toContain((await call(outsider, 'PATCH', `/api/tasks/${own.id}/status/${id}`, { done: true })).status);
-    // …and only its owner may say they turned it on: not a teammate who may edit the task, not the task's own agent.
-    const caps = await authorization.capabilities('user:abhi', shop.id, org);
-    expect(caps).toContain('task:conversation:message');
-    const teammate = (await tokens.mintPrincipal('user:jane', caps, shop.id, undefined, org)).token;
-    for (const refused of [teammate, token]) {
-      const answer = await call(refused, 'PATCH', `/api/tasks/${own.id}/status/${id}`, { done: true });
-      expect(answer.status).toBe(403);
-      expect(answer.body.error).toBe('Only the person whose computer it is can say they turned it on.');
-    }
-    expect(signals.filter((s) => s.id === own.id && s.name === 'followUp')).toEqual([]);
-    expect(JSON.parse((await store.kvGet(`relay:request:${id}`))!)).toMatchObject({ status: 'pending' });
+    // He turns the relay on: the step ticks itself, its row goes, each task hears once that it is back.
+    const { handle } = relayOf('abhi', abhi, sitePort);
+    await until(() => handle.status().status === 'online');
+    await until(() => backs(own.id).length === 1 && backs(other.id).length === 1);
+    await (gateway as any).relayHub.settle();
+    await new Promise((r) => setTimeout(r, 200));
+    for (const t of [own, other]) expect(backs(t.id)).toEqual([expect.stringMatching(/^Abhimanyu’s computer \(abhi’s laptop\) is connected to tavya again/)]);
+    expect(await deviceRows()).toEqual([]);
+    await until(() => p.status().relay.state === 'online');
+    // Online, a new ask needs no step; "I did it" now finds nothing left to do.
+    expect((await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { owner: 'person' })).body).toMatchObject({ status: 'allowed', online: true });
+    expect((await call(abhi, 'POST', '/api/user/devices/computer/check', {})).status).toBe(200);
+    expect(backs(own.id)).toHaveLength(1);
   });
 
-  it('“I did it” with the relay online settles the step and wakes the task once, however many presses race it and the relay’s own arrival', async () => {
+  it('“I did it” with the relay online ticks the step and wakes the task once, however many presses race the relay’s arrival', async () => {
     const sitePort = await site();
     const own = await task('abhi', 'Book a table');
+    await waitInDo(own);
     const token = await agent(own.id, 'abhi');
-    const waitOnIt = () => store.saveView(own.id, { taskId: own.id, title: own.title, workflow: own.workflow, stage: 'do', status: 'waiting',
-      waitingFor: { kind: 'human', reason: 'request', detail: 'Turn on browsing through your computer' }, actions: [{ name: 'followUp' }] } as any);
-    await waitOnIt();
-    const id = (await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Blocked.' })).body.requestId;
+    expect((await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Blocked.' })).body).toMatchObject({ status: 'pending' });
     const abhi = await person('abhi');
-    const tick = () => call(abhi, 'PATCH', `/api/tasks/${own.id}/status/${id}`, { done: true });
-    const tick2 = (step: string) => call(abhi, 'PATCH', `/api/tasks/${own.id}/status/${step}`, { done: true });
-    const wakes = () => signals.filter((s) => s.id === own.id && s.name === 'followUp');
-    // The relay starts; the person presses "I did it" over and over while it arrives.
+    const press = () => call(abhi, 'POST', '/api/user/devices/computer/check', {});
     relayOf('abhi', abhi, sitePort);
     const answers: number[] = [];
     for (let i = 0; i < 400 && !answers.includes(200); i++) {
-      answers.push(...(await Promise.all([tick(), tick()])).map((r) => r.status));
+      answers.push(...(await Promise.all([press(), press()])).map((r) => r.status));
       if (!answers.includes(200)) await new Promise((r) => setTimeout(r, 10));
     }
     expect(answers.filter((s) => s !== 409 && s !== 200)).toEqual([]);
-    expect(answers).toContain(200);
     await (gateway as any).relayHub.settle();
-    expect(JSON.parse((await store.kvGet(`relay:request:${id}`))!)).toMatchObject({ status: 'allowed', resolution: { action: 'online', by: 'abhi' } });
-    expect(wakes()).toHaveLength(1);
-    // Ticked: the card shows it done, and pressing again changes nothing.
-    const done = await tick();
-    expect(done.status).toBe(200);
-    expect(done.body).toMatchObject({ kind: 'relay', requestId: id, done: true });
-    await (gateway as any).relayHub.settle();
-    expect(wakes()).toHaveLength(1);
-
-    // A step still open while the relay is online (its arrival came first): the press settles it, once.
-    await waitOnIt();
-    const missed = (await import('../src/platform/relays.js')).openRelayRequest(store, { taskId: own.id, projectId: own.projectId, organizationId: org,
-      owner: 'abhi', requester: 'abhi', want: 'online' });
-    const late = (await missed).request.id;
-    const presses = await Promise.all([1, 2, 3].map(() => call(abhi, 'PATCH', `/api/tasks/${own.id}/status/${late}`, { done: true })));
-    expect(presses.map((r) => r.status)).toEqual([200, 200, 200]);
-    await (gateway as any).relayHub.settle();
-    expect(JSON.parse((await store.kvGet(`relay:request:${late}`))!)).toMatchObject({ status: 'allowed' });
-    expect(wakes()).toHaveLength(2);
-
-    // Online, but settling fails: the press is told so, never 200 with its step still open.
-    const hub = (gateway as any).relayHub;
-    const failing = (await (await import('../src/platform/relays.js')).openRelayRequest(store, { taskId: own.id, projectId: own.projectId,
-      organizationId: org, owner: 'abhi', requester: 'abhi', want: 'online' })).request.id;
-    const returned = hub.returned;
-    hub.returned = async () => { throw new Error('store unavailable'); };
-    try {
-      await expect(hub.confirmOnline('abhi')).rejects.toThrow('store unavailable');
-      expect((await tick2(failing)).status).toBe(500);
-      // …nor when its relay is online and nothing settled the step.
-      hub.returned = async () => new Set<string>();
-      const unsettled = await tick2(failing);
-      expect(unsettled.status).toBe(409);
-      expect(unsettled.body.error).toBe('Online as Abhimanyu, but this step did not tick. Try again in a moment.');
-    } finally { hub.returned = returned; }
-    expect(JSON.parse((await store.kvGet(`relay:request:${failing}`))!)).toMatchObject({ status: 'pending' });
-    expect(wakes()).toHaveLength(2);
-    expect((await tick2(failing)).status).toBe(200);
+    await Promise.all([press(), press(), press()]);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(backs(own.id)).toHaveLength(1);
+    expect(await deviceRows()).toEqual([]);
   }, 30_000);
 
   it('what the relay tells an agent: mid-turn at once, waiting on it now, otherwise on its next turn without waking it', async () => {
@@ -352,28 +271,24 @@ describe('browsing relays through the gateway', () => {
     expect(await store.kvGet(`todo-ask-notices:${done.id}`)).toBeUndefined();
   });
 
-  it('a step put aside on a task not waiting on it tells the agent on its next turn', async () => {
+  it('“Not now” closes the step for every task waiting on it, each woken to carry on without the computer; asking again opens it again', async () => {
     const own = await task('abhi', 'Book a table');
-    const token = await agent(own.id, 'abhi');
-    const asked = await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Blocked.' });
-    expect(asked.body).toMatchObject({ status: 'pending', online: false });
-    const [item] = (await call(await person('abhi'), 'GET', `/api/tasks/${own.id}/todos`)).body.items.filter((i: any) => i.kind === 'relay');
-    expect((await call(await person('abhi'), item.dismissRoute.method, item.dismissRoute.path, item.dismissRoute.body)).status).toBe(200);
-    // The wait checks again (connectionsChanged), and the agent's next turn reads why.
-    expect(signals.some((s) => s.id === own.id && s.name === 'connectionsChanged')).toBe(true);
-    expect(await store.kvGet(`todo-ask-notices:${own.id}`)).toContain('put aside \\"Turn on browsing through your computer\\"');
-  });
-
-  it('a step put aside while the task waits on it resumes the agent at once, not Review', async () => {
-    const own = await task('abhi', 'Book a table');
-    const token = await agent(own.id, 'abhi');
-    await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Blocked.' });
-    await store.saveView(own.id, { taskId: own.id, title: own.title, workflow: own.workflow, actions: [{ name: 'followUp' }],
-      stage: 'do', status: 'waiting', waitingFor: { kind: 'human', reason: 'request', detail: 'x' } } as any);
-    const [item] = (await call(await person('abhi'), 'GET', `/api/tasks/${own.id}/todos`)).body.items.filter((i: any) => i.kind === 'relay');
-    expect((await call(await person('abhi'), item.dismissRoute.method, item.dismissRoute.path, item.dismissRoute.body)).status).toBe(200);
-    expect(signals.filter((s) => s.id === own.id && s.name === 'followUp').map((s) => (s.args[0] as { text: string }).text))
-      .toEqual([expect.stringContaining('without turning it on')]);
+    const other = await task('abhi', 'Price check');
+    for (const t of [own, other]) await waitInDo(t);
+    for (const t of [own, other]) await call(await agent(t.id, 'abhi'), 'POST', `/api/tasks/${t.id}/relay/requests`, { why: 'Blocked.' });
+    expect(await deviceRows()).toHaveLength(1);
+    // Only the person: not the task's agent, not a teammate's session.
+    expect((await call(await agent(own.id, 'abhi'), 'POST', '/api/user/devices/computer/dismiss', {})).status).toBe(403);
+    expect((await call(await person('jane'), 'POST', '/api/user/devices/computer/dismiss', {})).body).toMatchObject({ told: 0 });
+    expect(await deviceRows()).toHaveLength(1);
+    expect((await call(await person('abhi'), 'POST', '/api/user/devices/computer/dismiss', {})).body).toMatchObject({ ok: true, told: 2 });
+    expect(await deviceRows()).toEqual([]);
+    await until(() => backs(own.id).length === 1 && backs(other.id).length === 1);
+    expect(backs(own.id)[0]).toMatch(/^Abhimanyu put aside “Turn on browsing through your computer” for now\. Carry on without their computer/);
+    // Asked again later: a new step, shown again (never a silent no-op after Not now).
+    expect((await call(await agent(own.id, 'abhi'), 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Still blocked.' })).body)
+      .toMatchObject({ status: 'pending', message: expect.stringMatching(/^Asked Abhimanyu/) });
+    expect(await deviceRows()).toHaveLength(1);
   });
 
   it('another person’s task asks the owner, who alone decides — on their inbox and the task’s To-do', async () => {

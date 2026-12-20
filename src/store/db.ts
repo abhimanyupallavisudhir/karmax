@@ -7060,6 +7060,39 @@ export class Store {
     });
   }
 
+  /**
+   * A person's one step for a device of theirs (wiki features/person-devices §
+   * The ask): one row per person and device kind, however many tasks wait on
+   * it, rung once when it is first shown. A task joining it updates the row (its
+   * list of tasks) and rings nothing; `undefined` withdraws it (the device is
+   * back, or the step was put aside). Returns whether it was newly shown.
+   */
+  async syncDeviceInbox(userId: string, device: string, notice: { organizationId: string; askId: string; [key: string]: unknown } | undefined,
+    createdAt = Date.now(), options: { ring?: boolean } = {}): Promise<boolean> {
+    return this.db.transaction(async () => {
+      const id = notice ? `inbox_device_${crypto.createHash('sha256').update(JSON.stringify([userId, device, notice.askId])).digest('hex').slice(0, 24)}` : undefined;
+      const rows = ((await this.db.prepare(`SELECT id, organizationId FROM inbox WHERE userId=? AND json_extract(subject, '$.kind')='device'
+        AND json_extract(subject, '$.device')=?`).all(userId, device)) as Array<{ id: string; organizationId: string }>);
+      const stale = rows.filter((row) => String(row.id) !== id || String(row.organizationId) !== notice?.organizationId).map((row) => String(row.id));
+      if (stale.length) {
+        (await deleteRows(this.db, 'delivery_outbox', 'inboxId', stale));
+        (await deleteRows(this.db, 'inbox', 'id', stale));
+      }
+      if (!notice || !id) return false;
+      const subject = JSON.stringify({ ...notice, kind: 'device', device });
+      const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
+        (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, subject)
+        VALUES (?, ?, ?, ?, ?, 'escalated', ?, 1, 1, ?, ?)`).run(
+        id, notice.organizationId, userId, createdAt * 1000, `device:${userId}:${device}`, urgencyRank('high'), createdAt, subject));
+      if (!Number(inserted.changes)) {
+        (await this.db.prepare('UPDATE inbox SET subject=? WHERE id=?').run(subject, id));
+        return false;
+      }
+      if (options.ring !== false) (await this.queueDeliveries(id, userId, (await this.getDeliveryPreferences(userId, notice.organizationId)), 'high', createdAt, { email: false }));
+      return true;
+    });
+  }
+
   async syncStorageInbox(organizationId: string, userIds: string[],
     notice: { stage: string; retainedBytes: number; quotaBytes: number; deleteAt: number } | undefined, createdAt = Date.now()): Promise<void> {
     return this.db.transaction(async () => {

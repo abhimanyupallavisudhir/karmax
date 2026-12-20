@@ -39890,6 +39890,11 @@ function inboxRowLabel(item) {
     if (item.subject.hibernateAt) return `Out of credits — ${computers} hibernate ${new Date(item.subject.hibernateAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
     return item.subject.trial ? 'Free trial over — choose a plan' : `Out of credits — renew ${new Date(item.subject.renewsAt).toLocaleDateString()}`;
   }
+  // A person's one step for their browser or computer (wiki features/person-devices § The ask): how many tasks wait on it.
+  if (item.subject?.kind === 'device') {
+    const n = (item.subject.tasks || []).length || 1;
+    return `${n} task${n === 1 ? '' : 's'} waiting`;
+  }
   if (item.subject?.kind === 'billing') return `Payment failed — pay by ${new Date(item.subject.graceEndsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
   if (item.subject?.kind === 'storage') return item.subject.stage === 'deleted'
     ? 'Stored data deleted to fit the limit'
@@ -39907,6 +39912,7 @@ function inboxRowLabel(item) {
 function inboxTitle(item, fallback = item.kind) {
   if (item.linked || item.subject?.kind === 'test') return item.alert?.title || fallback;
   if (item.subject?.kind === 'credential') return `${item.subject.provider}:${item.subject.account}`;
+  if (item.subject?.kind === 'device') return item.subject.title || 'Turn on your device';
   if (item.subject?.kind === 'storage') return `Storage · ${formatBytes(item.subject.retainedBytes)} of ${formatBytes(item.subject.quotaBytes)}`;
   if (item.subject?.kind === 'compute') return `${siteName()} credits · $${(item.subject.usedMicros / 1e6).toFixed(2)} of $${(item.subject.creditMicros / 1e6).toFixed(2)}`;
   if (item.subject?.kind === 'billing') return `Plan & billing · ${item.subject.stops} stop${/ and |s$/.test(item.subject.stops) ? '' : 's'} unless paid`;
@@ -39940,6 +39946,22 @@ function inboxNoticeRows() {
   if (S.tab !== 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW) return [];
   return inboxNotices().map((item) => ({ urgency: urgencyRank(item.urgency), at: item.createdAt || 0, html: inboxNoticeHtml(item) }));
 }
+// What a device step asks, in its row: the exact command to copy (when there is one), then I did it · Not now.
+// Its how is the title's tooltip; the tasks waiting on it are the row's second line.
+function deviceStepHtml(item) {
+  const step = item.subject || {};
+  const kind = step.device === 'browser' ? 'browser' : 'computer';
+  const install = kind === 'browser' && step.cause === 'never'
+    ? '<a class="btn sm primary" href="/download#in-your-browser" target="_blank" rel="noopener" data-device-install>Install ↗</a>' : '';
+  return `<div class="row-ask row-steps device-step" data-device-step="${kind}">
+    <div class="row-decision">
+      ${step.command ? `<span class="row-ask-q device-cmd"><code>${esc(step.command)}</code><button type="button" class="btn sm copy-cmd" data-cmd="${esc(step.command)}" data-copy-icon="1" title="Copy" aria-label="Copy command">${ICON.copy}</button></span>` : ''}
+      <span class="row-ask-actions">${install}<button type="button" class="btn sm" data-device-check title="${esc(kind === 'browser' ? 'Checks that your browser is connected now' : 'Checks that your computer is online now')}">I did it</button><button type="button" class="btn sm" data-device-dismiss title="Put it aside: the waiting tasks carry on without it">Not now</button></span>
+    </div></div>`;
+}
+function deviceStepTasks(item) {
+  return (item.subject?.tasks || []).map((t) => `${t.num ? `#${t.num}` : ''}${t.num && t.title ? ' ' : ''}${t.title || ''}`.trim()).filter(Boolean).join(' · ');
+}
 function inboxNoticeHtml(item) {
   const projectId = item.subject?.projectId;
   const organization = organizationById(item.organizationId);
@@ -39948,11 +39970,12 @@ function inboxNoticeHtml(item) {
   return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
     ${statusHtml('', 'human', { className: 'task-lead' })}
     <div class="task-main">
-      <div class="task-title">${esc(inboxTitle(item))}</div>
-      <div class="task-sub">${where}</div>
+      <div class="task-title"${item.subject?.kind === 'device' && item.subject.how ? ` title="${esc(plainStepHow(item.subject.how))}"` : ''}>${esc(inboxTitle(item))}</div>
+      <div class="task-sub">${item.subject?.kind === 'device' ? esc(deviceStepTasks(item)) || where : where}</div>
     </div>
     <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>
     <div class="task-right">${urgencyChip(item.urgency)}</div>
+    ${item.subject?.kind === 'device' ? deviceStepHtml(item) : ''}
   </div>`;
 }
 // One list, most urgent first, then newest (the server's `for:` order): the
@@ -39981,13 +40004,40 @@ function wireInboxNotices() {
       row.classList.remove('unread');
     };
     row.addEventListener('click', (event) => {
+      if (event.target.closest('.device-step')) return;
       if (isNewTabClick(event)) return openedElsewhere(event);
       event.preventDefault();
       openInboxItem(item());
     });
     row.addEventListener('auxclick', (event) => { if (event.button === 1) openedElsewhere(event); });
+    wireDeviceStep(row, item);
     row.addEventListener('keydown', (event) => { if (event.key === 'Enter' && event.target === row) { event.preventDefault(); openInboxItem(item()); } });
   });
+}
+
+// A device step's buttons: copy the command, "I did it" (tavya checks, never takes it on trust) and "Not now".
+// Ticked or put aside, its row leaves at once (the server took it out of the inbox).
+function wireDeviceStep(row, item) {
+  const step = row.querySelector('.device-step');
+  if (!step) return;
+  const kind = step.dataset.deviceStep;
+  step.querySelectorAll('.copy-cmd').forEach((btn) => btn.addEventListener('click', (event) => {
+    event.preventDefault(); event.stopPropagation();
+    copyToClipboard(btn.dataset.cmd || '').then(() => { const prev = btn.innerHTML; btn.textContent = '✓'; setTimeout(() => { btn.innerHTML = prev; }, 1200); })
+      .catch(() => toast('Couldn’t copy the command. Select it and copy it manually.', true));
+  }));
+  const leave = () => { S.inbox = (S.inbox || []).filter((candidate) => candidate.id !== row.dataset.inbox); row.remove(); updateBell(); };
+  const act = (selector, path, done) => step.querySelector(selector)?.addEventListener('click', async (event) => {
+    event.preventDefault(); event.stopPropagation();
+    const button = event.currentTarget;
+    button.disabled = true;
+    try { await api(path, { method: 'POST', body: '{}' }); done(); }
+    catch (error) { toast(error?.message || 'Couldn’t reach tavya. Try again.', true); }
+    finally { button.disabled = false; }
+  });
+  act('[data-device-check]', `/api/user/devices/${kind}/check`, () => { toast('Connected — the waiting tasks go on.'); leave(); });
+  act('[data-device-dismiss]', `/api/user/devices/${kind}/dismiss`, leave);
+  void item;
 }
 
 // ── the phone apps (wiki features/phone-apps) ────────────────────────────────
@@ -41539,6 +41589,11 @@ function inboxItemRoute(item) {
   if (item?.subject?.kind === 'storage') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-storage`;
   if (item?.subject?.kind === 'compute' || item?.subject?.kind === 'billing') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-plan`;
   if (item?.subject?.kind === 'service-limit') return `${installationRoute()}#installation-limits`;
+  // A device step opens the first task waiting on it (its wait says what for).
+  if (item?.subject?.kind === 'device') {
+    const first = (item.subject.tasks || []).find((t) => t.projectId && projectById(t.projectId));
+    return first ? taskUrl(first.id, first) : null;
+  }
   const project = item?.task && projectById(item.task.projectId);
   if (!project) return null;
   return taskUrl(item.task.id, item.task);

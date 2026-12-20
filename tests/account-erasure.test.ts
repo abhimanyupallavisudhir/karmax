@@ -423,7 +423,7 @@ describe('closing an account with its browsing relay connected', () => {
     const { WebSocketServer } = await import('ws');
     const http = await import('node:http');
     const hub = new RelayHub({ store: base.store, tokens: { verify: async () => undefined } as any, recheckMs: 100_000, dropGraceMs: 150,
-      presence: { tell: async () => {}, settled: async () => {} } });
+      presence: { tell: async () => {} } });
     const server = http.createServer();
     const wss = new WebSocketServer({ noServer: true });
     server.on('upgrade', (req, socket, head) => wss.handleUpgrade(req, socket, head, (ws) => hub.acceptRelay(ws, 'u_1', undefined, '198.51.100.7')));
@@ -473,10 +473,11 @@ describe('closing an account with its browsing relay connected', () => {
 describe('closing an account with a browser history', () => {
   it('deletes the history and the waiting tasks; a browser closing afterwards writes nothing for them', async () => {
     const { store, service } = await fixture();
-    const { appendBrowserEvents, markWaiting, browserEvents } = await import('../src/platform/browser-connections.js');
+    const { appendBrowserEvents, browserEvents } = await import('../src/platform/browser-connections.js');
     const event = { at: Date.now(), event: 'online' as const, grant: 'g1', device: 'p1', browser: 'Chrome on macOS', version: '1.3.0' };
     await appendBrowserEvents(store, 'u_1', [event]);
-    await markWaiting(store, 'u_1', 'task_1');
+    // A waiter #1645 wrote (its rows are read as the one mechanism's browser waiters).
+    await store.kvSet('person-browser:waiting:u_1:task_1', String(Date.now()));
     expect(await browserEvents(store, 'u_1')).toHaveLength(1);
     const closed = await service.close('u_1', { fingerprint: (await service.preview('u_1')).fingerprint, confirmation: 'CLOSE u_1', exportHandled: true }, 'user:admin');
     expect(closed.state).toBe('closed');

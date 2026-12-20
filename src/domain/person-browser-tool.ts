@@ -6,7 +6,9 @@
  * (src/platform/mcp.ts). Pure: no I/O.
  */
 export const PERSON_BROWSER_ACTIONS = ['list_pages', 'new_page', 'navigate_page', 'close_page', 'take_snapshot', 'click', 'fill', 'type_text',
-  'take_screenshot', 'list_console_messages', 'wait_for', 'upload_file'] as const;
+  'take_screenshot', 'list_console_messages', 'wait_for', 'upload_file', 'ask_person'] as const;
+/** Answered by tavya itself, never sent to the extension. */
+export const PERSON_BROWSER_SERVER_ACTIONS: readonly string[] = ['ask_person'];
 export const PERSON_BROWSER_CONSEQUENCES = ['send', 'purchase', 'delete', 'account', 'post', 'upload'] as const;
 
 export const PERSON_BROWSER_DESCRIPTION =
@@ -16,6 +18,9 @@ export const PERSON_BROWSER_DESCRIPTION =
   + 'take_snapshot (an accessibility tree with uids), click {uid, dbl_click?}, fill {uid, value} or {elements: [{uid, value}]}, type_text {text?, key? e.g. "Enter", "Control+A"}, '
   + 'take_screenshot {file_path?, full_page?} (saved as a PNG in your world: look at it with your file reader), list_console_messages, wait_for {text, timeout_ms?}, '
   + 'upload_file {uid, file_path} (a file of your world). page_id picks a page (default: the last one used). '
+  + 'ask_person {why}: their browser is not connected (never set up, too old, closed) and the work needs it: asks them once with one step they see '
+  + '(install, update or open it, with the exact account to sign in as), shared by every task waiting on it; it ticks itself and this task resumes by itself, so end your turn then. '
+  + 'Ask with it at once when a refusal says the browser is not there and you cannot do the work another way; never ask them in a message, and never give them a generic instruction instead of the step. '
   + 'Only sites the person allows: a new one, or a sensitive one (email, banking, payments, password managers, government, sign-in such as accounts.google.com), '
   + 'raises a request card for them, each sensitive site on its own even under an allowed one; a page that goes to such a site asks too. Only tavya itself is never open. The person is asked first for the one step that commits money (Place order, Pay, Buy now, Subscribe for a price, Donate, card fields) '
   + 'and for security or identity changes (password, email, phone, 2FA, API keys, authorizing an app, adding or removing members, deleting an account); '
@@ -43,6 +48,7 @@ export const PERSON_BROWSER_PARAMETERS = {
     full_page: { type: 'boolean' },
     timeout_ms: { type: 'number' },
     person: { type: 'string' },
+    why: { type: 'string' },
   },
   required: ['action'],
 };

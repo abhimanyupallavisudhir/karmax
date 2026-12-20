@@ -24,7 +24,7 @@ import { Store } from '../src/store/db.js';
 const ada = { kind: 'user' as const, id: 'ada' };
 /** Where a URL is, as the server's browser judges it (decide()'s places). */
 const browser = new PersonBrowser({ store: {} as never, hub: { onChange: () => {} } as never, elicitations: () => undefined, consoleHosts: () => ['tavya.io'],
-  autonomy: { deps: { tables: { onChange: () => () => {} } } } as never });
+  autonomy: { deps: { tables: { onChange: () => () => {} } } } as never, devices: {} as never });
 const actor = { taskId: 'task_1', personUserId: 'ada', organizationId: 'org_1', projectId: 'proj_1', principal: 'task:task_1' };
 const settingsOf = (preset: AutonomySettings['preset'], extra: Partial<AutonomySettings> = {}) => ({ ...defaultSettings(ada, preset), ...extra });
 const verdict = (settings: AutonomySettings, action: Partial<Action> & { row: Row }, input: Partial<JudgeInput> = {}) =>

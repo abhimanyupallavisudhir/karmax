@@ -11,6 +11,7 @@
  * waiter, the device's hello wakes it.
  */
 import { possessive } from './personal-items.js';
+import { fold, matchAccounts, type AccountUser } from './account-match.js';
 
 export type DeviceKind = 'browser' | 'computer';
 export const DEVICE_KINDS: readonly DeviceKind[] = ['browser', 'computer'];
@@ -31,6 +32,8 @@ export interface DeviceWaiter {
   at: number;
   minVersion?: string;
   feature?: string;
+  /** Why the device was not there when it was refused (absent on rows written before it was kept). */
+  cause?: DeviceCause;
 }
 
 /** A device that came online (or is online now). */
@@ -82,7 +85,8 @@ export function deviceName(kind: DeviceKind, ownerName: string | undefined, labe
 export function deviceMeanwhileText(kind: DeviceKind): string {
   const own = kind === 'browser' ? 'your own browser (chrome-devtools)' : 'this task’s own connection';
   return `tavya wakes this task the moment it is back: to wait for it, pause (e.g. pause {minutes: 240}); or carry on with ${own} meanwhile. `
-    + 'Don’t ask the person in a message.';
+    + `If the work needs it and it may not come back by itself, ask the person with ${deviceAskCall(kind)}: one step they see, which ticks itself. `
+    + 'Don’t ask them in a message.';
 }
 
 /** The device is back: what a task waiting on it hears (it is woken with it). */
@@ -103,4 +107,148 @@ export function deviceTooOldText(args: { kind: DeviceKind; ownerName?: string; v
 export function deviceGaveUpText(args: { kind: DeviceKind; ownerName?: string; at: number }): string {
   return `${deviceName(args.kind, args.ownerName)} has not come back since ${new Date(args.at).toISOString().slice(0, 10)}; tavya stopped waiting for it. `
     + 'Carry on without it, or ask again if you still need it.';
+}
+
+// ── asking the person (wiki features/person-devices § The ask) ──
+
+/**
+ * Why a device a task needs is not there, judged when it is refused:
+ * `never` (no device of this kind ever connected for them), `too-old` (one is
+ * online but older than the feature needs), `dropped` (seen within
+ * DEVICE_DROP_RECENT_MS: likely back by itself) or `away` (longer: asleep or closed).
+ */
+export type DeviceCause = 'never' | 'too-old' | 'dropped' | 'away';
+
+/** Seen this recently, a device is taken to be coming back by itself (a VPN or Wi-Fi switch, a deploy). */
+export const DEVICE_DROP_RECENT_MS = 10 * 60_000;
+
+/**
+ * A step about a device that may come back by itself is shown (and pushed) only
+ * once it has been offline this long (CEO, 2026-12-20). The extension's worst
+ * reconnect after the network returns is ~2 min, the relay's ~1 min: 5 min
+ * covers a network switch or a deploy with margin, so a blip pings no one; the
+ * cost is that a closed laptop's person hears 5 min later.
+ */
+export const DEVICE_STEP_AFTER_MS = 5 * 60_000;
+
+/** Whether a cause can heal without the person (their device reconnects by itself). */
+export const selfHealing = (cause: DeviceCause): boolean => cause === 'dropped' || cause === 'away';
+
+/** The cause, from what tavya knows of the person's devices of this kind. */
+export function deviceCause(args: { lastSeen?: { at: number }; online?: Pick<DeviceSeen, 'version'>; minVersion?: string; now: number }): DeviceCause {
+  if (args.online && !versionAtLeast(args.online.version, args.minVersion)) return 'too-old';
+  if (!args.lastSeen) return 'never';
+  return args.now - args.lastSeen.at <= DEVICE_DROP_RECENT_MS ? 'dropped' : 'away';
+}
+
+/** When a step opened now for this cause is shown: at once, unless the device may still come back by itself. */
+export function deviceStepShowAt(cause: DeviceCause, args: { lastSeenAt?: number; explicit: boolean; now: number }): number {
+  if (!selfHealing(cause)) return args.now;
+  return Math.max(args.now, (args.lastSeenAt ?? args.now) + DEVICE_STEP_AFTER_MS);
+}
+
+/** A selector the shell passes as it is: no quoting needed. */
+const SHELL_SAFE = /^[A-Za-z0-9._@+-]+$/;
+
+/**
+ * The `--account` selector for a person's own account (CEO, 2026-12-20: stable,
+ * certain to resolve to that account): their name's first word without accents
+ * (`nisada`), else their whole name, else their email, else their id — the first
+ * that the CLI's own matcher (src/domain/account-match.ts) resolves to this
+ * account alone among all their linked accounts, and that needs no quoting. It
+ * only ever names the person's own account: the command is shown to them alone.
+ */
+export function accountSelector(self: AccountUser, linked: readonly AccountUser[] = []): string {
+  const all = [self, ...linked.filter((account) => account.id !== self.id)];
+  const resolves = (selector: string) => {
+    const found = matchAccounts(all, selector);
+    return found.length === 1 && found[0]!.id === self.id;
+  };
+  const name = fold(self.name ?? '');
+  const candidates = [name.split(/\s+/)[0] ?? '', name, self.email ?? ''];
+  for (const selector of candidates) if (selector && SHELL_SAFE.test(selector) && resolves(selector)) return selector;
+  return self.id;
+}
+
+/** The first tavya CLI with `tavya relay --account` (older ones need the update first). */
+export const RELAY_ACCOUNT_FROM = '1.5.0';
+/** How a person updates an npm install of the tavya CLI. */
+export const CLI_UPDATE = 'npm install -g @tavya/cli@latest';
+
+/**
+ * The exact command that starts the relay for this account (owner, 2026-12-20:
+ * "with the account name"), the update first when their last CLI was older than
+ * RELAY_ACCOUNT_FROM or none has connected. Every relay instruction tavya
+ * generates uses it: never a bare `tavya relay`.
+ */
+export function relayCommand(args: { selector: string; cliVersion?: string; install?: boolean }): string {
+  const relay = `tavya relay${args.install ? ' --install' : ''} --account ${args.selector}`;
+  const current = args.cliVersion !== undefined && versionAtLeast(args.cliVersion, RELAY_ACCOUNT_FROM);
+  return current ? relay : `${CLI_UPDATE} && ${relay}`;
+}
+
+/** The CLI version of a relay's hello version (`cli 1.5.0` → `1.5.0`; the desktop app's is none). */
+export function cliVersionOfRelay(version: string | undefined): string | undefined {
+  return /^(?:cli\s+)?(\d+\.\d+\.\d+)$/.exec((version ?? '').trim())?.[1];
+}
+
+/** One shared step: what the person does, and how (markdown, with the exact command). */
+export interface DeviceStepText {
+  title: string;
+  how: string;
+  /** The command to copy, when there is one (the console shows it with a copy button). */
+  command?: string;
+}
+
+/**
+ * The person's step for a device kind and cause (wiki features/person-devices §
+ * The ask). `name` is their own name; `email` shown beside it when they have
+ * several accounts, so they sign in as the right one.
+ */
+export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; name?: string; email?: string; selector: string;
+  cliVersion?: string; version?: string; minVersion?: string; severalAccounts?: boolean }): DeviceStepText {
+  const who = args.name ? `**${args.name}**${args.severalAccounts && args.email ? ` (${args.email})` : ''}` : 'your tavya account';
+  if (args.kind === 'browser') {
+    if (args.cause === 'never') return { title: 'Install the tavya extension',
+      how: `Add it to Chrome from [tavya.io/download](/download#in-your-browser), then click its icon and sign in as ${who}.` };
+    if (args.cause === 'too-old') return { title: 'Update the tavya extension',
+      how: `It runs ${args.version || 'an older version'}; this needs ${args.minVersion ?? 'a newer one'}. Chrome updates it by itself within hours; `
+        + 'to update now, open chrome://extensions, turn on Developer mode and click **Update**.' };
+    return { title: 'Open Chrome', how: `Open Chrome (the browser with the tavya extension, signed in as ${who}) on a computer that is online. It reconnects by itself.` };
+  }
+  const command = relayCommand({ selector: args.selector, ...(args.cliVersion ? { cliVersion: args.cliVersion } : {}) });
+  const install = relayCommand({ selector: args.selector, cliVersion: RELAY_ACCOUNT_FROM, install: true });
+  if (args.cause === 'too-old') {
+    const update = `${CLI_UPDATE} && tavya relay --account ${args.selector}`;
+    return { title: 'Update the tavya CLI', command: update,
+      how: `It runs ${args.version || 'an older version'}; this needs ${args.minVersion ?? 'a newer one'}. In a terminal:\n\n\`\`\`\n${update}\n\`\`\`\n\nOr update the tavya app.` };
+  }
+  const title = args.cause === 'never' ? 'Turn on browsing through your computer' : 'Turn on your computer’s browsing';
+  return { title, command,
+    how: `In the tavya app, switch to ${who} and turn on **Route agents’ browsing through this computer**. Or in a terminal:\n\n\`\`\`\n${command}\n\`\`\`\n\n`
+      + `To keep it on while a laptop sleeps, run \`${install}\` on an always-on computer.` };
+}
+
+/**
+ * The one call that asks the person for this device kind, said at the end of
+ * every refusal (CEO: agents ask proactively; never in a message).
+ */
+export const deviceAskCall = (kind: DeviceKind): string =>
+  kind === 'browser' ? 'person_browser {action: "ask_person", why: "…"}' : 'use_person_computer {ask: "person"}';
+
+/** What an agent hears when it asks: the step is open (or will be shown), and it is resumed by itself. */
+export function deviceAskedText(args: { kind: DeviceKind; ownerName?: string; title: string; showAt: number; now: number; joined: boolean }): string {
+  const whose = args.ownerName ?? 'The person';
+  const when = args.showAt > args.now
+    ? ` It may come back by itself first: ${whose} is shown it only if it is still offline at ${new Date(args.showAt).toISOString().slice(11, 16)} UTC.`
+    : '';
+  return `${args.joined ? `${whose} already has` : `Asked ${whose}:`} “${args.title}” — one step for every task waiting on ${args.kind === 'browser' ? 'their browser' : 'their computer'}.${when} `
+    + 'It ticks itself, and this task resumes by itself the moment it is back. End your turn now (or pause with minutes to give up after a while); '
+    + 'do not ask again, and do not tell them in a message: copy the exact command tavya gave if you must mention it.';
+}
+
+/** The person put the step aside: every task waiting on it hears so (and carries on without it). */
+export function devicePutAsideText(args: { kind: DeviceKind; ownerName?: string; title: string }): string {
+  return `${args.ownerName ?? 'The person'} put aside “${args.title}” for now. Carry on without ${args.kind === 'browser' ? 'their browser' : 'their computer'}, `
+    + `or ask again later (${deviceAskCall(args.kind)}) if you still need it.`;
 }

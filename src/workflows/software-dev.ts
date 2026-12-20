@@ -7509,7 +7509,8 @@ Inspect the complete current diff and specifically compare its delta from the re
     // the step is put aside or withdrawn (connectionsChanged).
     if (patched(RELAY_ONLINE_WAIT)) {
       let checkedEpoch = connectionEpoch;
-      for (let ask = await core.pendingRelayAsk(taskId); ask && !cancelled && !mainUnread(); ask = await core.pendingRelayAsk(taskId)) {
+      // A turn that opened its pull request finished without the device: nothing is asked for it by itself.
+      for (let ask = await core.pendingRelayAsk(taskId, { autoAsk: !prRequested }); ask && !cancelled && !mainUnread(); ask = await core.pendingRelayAsk(taskId)) {
         status = 'waiting';
         waitingFor = { kind: 'human', reason: 'request', detail: ask.detail };
         openPrInert = true;

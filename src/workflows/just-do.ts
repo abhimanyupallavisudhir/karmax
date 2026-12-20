@@ -582,7 +582,7 @@ async function justDoImpl(
     // Turning on a person's browsing relay: only they can (wiki features/browsing-relay).
     if (patched(RELAY_ONLINE_WAIT)) {
       let checkedEpoch = connectionEpoch;
-      for (let ask = await core.pendingRelayAsk(taskId); ask && !cancelled && msgs.length === seen; ask = await core.pendingRelayAsk(taskId)) {
+      for (let ask = await core.pendingRelayAsk(taskId, { autoAsk: true }); ask && !cancelled && msgs.length === seen; ask = await core.pendingRelayAsk(taskId)) {
         status = 'waiting';
         waitingFor = { kind: 'human', reason: 'request', detail: ask.detail };
         await publish();

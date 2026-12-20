@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { Worker } from 'node:worker_threads';
+import { fold, matchAccounts, type AccountUser } from '../domain/account-match.js';
+
+export { fold, matchAccounts, type AccountUser };
 
 export const DEFAULT_SERVER = 'https://tavya.io';
 
@@ -15,8 +18,6 @@ export interface StoredCredential {
   expiresAt?: number;
   clientId?: string;
 }
-
-export interface AccountUser { id: string; name?: string; email?: string }
 
 /** One signed-in account as the commands see it. */
 export interface Account extends AccountUser {
@@ -74,11 +75,6 @@ export function normalizeServer(url: string): string {
   return parsed.origin;
 }
 
-/** Lowercase, accents and marks gone, NFC: `nisada` finds “Niṣāda”. */
-export function fold(text: string): string {
-  return text.normalize('NFD').replace(/\p{M}/gu, '').normalize('NFC').toLowerCase().trim();
-}
-
 /** How an account reads to its person: its name, with the email when another signed-in account has the same name. */
 export function accountName(account: AccountUser, among: AccountUser[] = []): string {
   const name = account.name || account.email || account.id;
@@ -86,21 +82,6 @@ export function accountName(account: AccountUser, among: AccountUser[] = []): st
   if (!clash) return name;
   const sameEmail = among.some((other) => other.id !== account.id && other.email && other.email === account.email);
   return `${name} (${account.email && !sameEmail ? account.email : account.id})`;
-}
-
-/**
- * The accounts a selector names: a user id, an email, or a name — whole, or a
- * unique start of a word — compared without case or accents. Several are
- * returned as they are, for the caller to refuse (never a silent pick).
- */
-export function matchAccounts<T extends AccountUser>(accounts: T[], selector: string): T[] {
-  const wanted = fold(selector);
-  if (!wanted) return [];
-  const exact = accounts.filter((a) => a.id === selector || fold(a.email ?? '') === wanted || fold(a.name ?? '') === wanted);
-  if (exact.length) return exact;
-  const words = (a: T) => [a.name ?? '', a.email ?? ''].flatMap((text) => fold(text).split(/[\s@._-]+/)).filter(Boolean);
-  return accounts.filter((a) => fold(a.name ?? '').startsWith(wanted) || fold(a.email ?? '').startsWith(wanted)
-    || words(a).some((word) => word.startsWith(wanted)));
 }
 
 const lockName = (...parts: string[]) => crypto.createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 16);

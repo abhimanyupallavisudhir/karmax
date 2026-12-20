@@ -460,6 +460,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // owner (or their Authorizer) decides a request for it — the handlers check.
   if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
   if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
+  // A person's one step for a device of theirs (wiki features/person-devices § The ask): theirs alone; the handler takes the person.
+  if (/^\/api\/user\/devices\/(?:browser|computer)\/(?:check|dismiss)$/.test(p)) return 'none';
   if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   // A task's Authorizer and "Approve all I hold" (wiki features/task-authorizer): a person's
   // own opt-in and list are theirs (the handler takes the human subject); Revoke and the
@@ -1482,6 +1484,7 @@ export class Gateway {
     // Work waiting on a person's browser or computer is woken when it is back (wiki features/person-devices): one mechanism, durable.
     this.personDevices = new PersonDevices({ store: deps.store,
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
+    if (deps.api && 'setPersonDevices' in deps.api) deps.api.setPersonDevices(this.personDevices);
     this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined)
       .map((c) => ({ user, kind: 'browser' as const, version: c.device.version, ...(c.device.browser ? { label: c.device.browser } : {}) })));
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
@@ -2433,9 +2436,8 @@ export class Gateway {
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
     const relayApi = this.deps.api && 'relayNotice' in this.deps.api ? this.deps.api : undefined;
     this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens, devices: this.personDevices,
-      // A wake (the relay a task waits on is back) goes through the durable queue (deviceNotice); a note waits for the next turn.
-      ...(relayApi ? { presence: { tell: (taskId, text, opts) => opts.wake && 'deviceNotice' in relayApi ? relayApi.deviceNotice(taskId, text) : relayApi.relayNotice(taskId, text, opts),
-        settled: (request) => relayApi.relayAskSettled(request) } } : {}) });
+      // Notes only (a drop, a move, back for a task told of the drop): a task waiting on the relay is woken by personDevices.
+      ...(relayApi ? { presence: { tell: (taskId, text, opts) => relayApi.relayNotice(taskId, text, opts) } } : {}) });
     const relayHub = this.relayHub;
     this.personDevices.setPresence('computer', (user) => relayHub.devices(user));
     let pendingUpgrades = 0;
@@ -2524,6 +2526,10 @@ export class Gateway {
         await this.ensureProjectWiki(project).catch(error => console.warn('[wiki] startup repair failed:', error));
       }
     })().catch(error => console.warn('[wiki] startup scan failed:', error)));
+    // Per-task relay steps from before the one mechanism are carried into it before any relay can say hello.
+    if (this.deps.api && 'adoptRelayOnlineAsks' in this.deps.api)
+      await this.deps.api.adoptRelayOnlineAsks(this.personDevices).then((carried) => { if (carried) console.log(`[devices] carried ${carried} relay step(s) into the one step per person`); },
+        (error) => console.warn('[devices] could not carry the old relay steps:', error?.message ?? error));
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => reject(error);
       server.once('error', onError);
@@ -8485,9 +8491,7 @@ export class Gateway {
           const added = await api.addTodo(token, taskId, await this.body(req));
           return this.json(res, added.created ? 201 : 200, added.item);
         }
-        // A turn-on step's tick ("I did it") asks the relay hub whether that computer is online now (pramana#292).
-        if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req),
-          { confirmOnline: async (owner) => (await this.relayHub?.confirmOnline(owner)) ?? false }));
+        if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req)));
         if (itemId && method === 'DELETE') return this.json(res, 200, { ok: true, ...(await api.deleteTodo(token, taskId, itemId)) });
       }
       const bookmarksMatch = p.match(/^\/api\/tasks\/([^/]+)\/bookmarks(?:\/([^/]+))?$/);
@@ -12639,6 +12643,8 @@ export class Gateway {
       if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p) || /^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)
         || /^\/api\/organizations\/[^/]+\/relay-settings$/.test(p))
         return this.relayRoute(req, res, method, p, callerIdentity, token, authRecord);
+      const deviceStep = p.match(/^\/api\/user\/devices\/(browser|computer)\/(check|dismiss)$/);
+      if (deviceStep) return this.deviceStepRoute(res, method, callerIdentity, deviceStep[1] as 'browser' | 'computer', deviceStep[2] as 'check' | 'dismiss');
 
       // Git profiles: a person's development identity lives at /api/user/…;
       // organization profiles remain a distinct service/automation credential.
@@ -15114,6 +15120,22 @@ export class Gateway {
       void this.relayHub?.recheckAll();
     } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PATCH /api/user/relay' });
     return this.json(res, 200, await this.relayView(userId));
+  }
+
+  /**
+   * A person's one step for their browser or computer (wiki features/person-devices § The ask):
+   * - `POST /api/user/devices/:kind/check` ("I did it"): tavya looks again; 200 once a device of
+   *   theirs of that kind is online (the step ticks and its tasks wake), else 409 saying what is missing;
+   * - `POST /api/user/devices/:kind/dismiss` ("Not now"): put aside, every waiting task carries on without it.
+   * Only the person themself, never an agent: they say what happened on their own computer.
+   */
+  private async deviceStepRoute(res: http.ServerResponse, method: string, identity: CallerIdentity, kind: 'browser' | 'computer', action: 'check' | 'dismiss') {
+    if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
+    if (identity.actor.kind !== 'interactive-human') return this.json(res, 403, { error: 'Only the person whose device it is can say what they did on it.' });
+    const userId = requireHumanSubject(identity).userId;
+    if (action === 'dismiss') return this.json(res, 200, { ok: true, told: await this.personDevices.putAside(userId, kind) });
+    const checked = await this.personDevices.check(userId, kind);
+    return checked.done ? this.json(res, 200, { ok: true }) : this.json(res, 409, { error: checked.text });
   }
 
   /** What a person's profile shows of their relay. */

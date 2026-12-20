@@ -8,8 +8,17 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxBus } from '../src/contrib/bus.js';
 import { PersonDevices, deletePersonDeviceData } from '../src/platform/person-devices.js';
-import { deleteBrowserConnectionData, markWaiting } from '../src/platform/browser-connections.js';
-import { DEVICE_WAIT_KEPT_MS, deviceMeanwhileText, versionAtLeast, type DeviceKind, type DeviceSeen } from '../src/domain/person-devices.js';
+import { deleteBrowserConnectionData } from '../src/platform/browser-connections.js';
+import { openRelayRequest, relayRequest } from '../src/platform/relays.js';
+import { matchAccounts } from '../src/cli/config.js';
+import {
+  DEVICE_KINDS, DEVICE_STEP_AFTER_MS, DEVICE_WAIT_KEPT_MS, accountSelector, deviceMeanwhileText, deviceStepText, relayCommand, versionAtLeast,
+  type DeviceCause, type DeviceKind, type DeviceSeen,
+} from '../src/domain/person-devices.js';
+
+/** A waiter as #1645 wrote it (`person-browser:waiting:<owner>:<task>` = ms), before the one mechanism. */
+const markWaiting = (store: { kvSet(k: string, v: string): Promise<void> }, owner: string, taskId: string) =>
+  store.kvSet(`person-browser:waiting:${owner}:${taskId}`, String(Date.now()));
 
 /**
  * The one mechanism that resumes work waiting on a person's device (wiki
@@ -29,7 +38,7 @@ afterEach(async () => {
 async function fixture(open?: () => Promise<Store>) {
   const store = await (open ?? (() => Store.create(':memory:')))();
   stores.push(store);
-  store.connectUserNames(async () => [{ id: 'ada', name: 'Ada' }, { id: 'nisada', name: 'Niṣāda' }] as any);
+  store.connectUserNames(async () => [{ id: 'ada', name: 'Ada', email: 'ada@example.com' }, { id: 'nisada', name: 'Niṣāda', email: 'nisada@example.com' }] as any);
   const project = await store.createProject(`Devices ${Math.random().toString(36).slice(2, 8)}`);
   const task = async (status = 'active') => {
     const created = await store.createTask({ projectId: project.id, title: 'Needs a device', workflow: 'just-do', workflowVersion: '1', params: { prompt: '' } });
@@ -60,7 +69,9 @@ describe('versions', () => {
   });
   it('the refusal’s ending: woken by itself, how to wait, never ask in a message', () => {
     expect(deviceMeanwhileText('browser')).toMatch(/wakes this task the moment it is back: to wait for it, pause/);
-    expect(deviceMeanwhileText('browser')).toMatch(/Don’t ask the person in a message/);
+    expect(deviceMeanwhileText('browser')).toMatch(/Don’t ask them in a message/);
+    expect(deviceMeanwhileText('browser')).toContain('person_browser {action: "ask_person"');
+    expect(deviceMeanwhileText('computer')).toContain('use_person_computer {ask: "person"}');
     expect(deviceMeanwhileText('computer')).toMatch(/this task’s own connection/);
   });
 });
@@ -282,5 +293,258 @@ describe('waking a task for its device', () => {
     await f.settled();
     expect(f.followUps()).toEqual([]);
     expect(await f.store.kvGet(`pending-messages:${f.task.id}`)).toBeUndefined();
+  });
+});
+
+
+// ── the person's one step (wiki features/person-devices § The ask) ──
+
+describe('a wake that fails is never lost (CEO, 2026-12-20)', () => {
+  it('the claimed waiter is put back, and the next sweep wakes it', async () => {
+    const f = await fixture();
+    let fail = 1;
+    const devices = new PersonDevices({ store: f.store, wake: async (taskId, text) => { if (fail-- > 0) throw new Error('queue unavailable'); f.woke.push({ taskId, text }); } });
+    devices.setPresence('browser', (user) => f.online[`${user}:browser`] ?? []);
+    const task = await f.task();
+    await devices.wait({ user: 'ada', kind: 'browser' }, task.id);
+    expect(await devices.online(f.connect(chrome('ada')))).toBe(0);
+    expect((await devices.waitingFor(task.id)).map((row) => row.user)).toEqual(['ada']);
+    expect(await devices.sweep()).toMatchObject({ woken: 1 });
+    expect(f.woke.map((w) => w.taskId)).toEqual([task.id]);
+    expect(await devices.waitingFor(task.id)).toEqual([]);
+  });
+});
+
+describe('one step per person and device kind, shared by every task waiting on it', () => {
+  it('never set up: shown at once, one row and one ring for two tasks; it ticks itself and wakes both', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    const rings: boolean[] = [];
+    const sync = f.store.syncDeviceInbox.bind(f.store);
+    f.store.syncDeviceInbox = async (...args) => { const fresh = await sync(...args); if (args[2]) rings.push(fresh); return fresh; };
+    const [one, two] = [await f.task(), await f.task()];
+    const first = await devices.ask({ user: 'ada', kind: 'browser', why: 'Their shop account' }, one.id);
+    expect(first).toMatchObject({ status: 'asked', ask: { cause: 'never', title: 'Install the tavya extension' } });
+    expect(first.text).toMatch(/^Asked Ada: “Install the tavya extension”/);
+    expect(first.text).not.toMatch(/ask them in a message|tell them in a message:? (?!copy)/);
+    const second = await devices.ask({ user: 'ada', kind: 'browser' }, two.id, { explicit: true });
+    expect(second.text).toMatch(/^Ada already has “Install the tavya extension”/);
+    expect(rings).toEqual([true, false]);
+    const rows = (await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device');
+    expect(rows).toHaveLength(1);
+    expect((rows[0]!.subject as any).tasks.map((t: any) => t.id)).toEqual([one.id, two.id]);
+    expect((rows[0]!.subject as any).how).toContain('/download#in-your-browser');
+    // Each task's wait says what it waits on (a turn that ends on it parks).
+    expect((await devices.asksFor(one.id)).map((a) => a.ask.title)).toEqual(['Install the tavya extension']);
+    // Installed and signed in: the step ticks, its row goes, both tasks wake, once.
+    expect(await devices.online(f.connect(chrome('ada')))).toBe(2);
+    expect(await devices.openAsk('ada', 'browser')).toBeUndefined();
+    expect((await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device')).toEqual([]);
+    expect(await devices.asksFor(one.id)).toEqual([]);
+    expect(f.woke.map((w) => w.taskId).sort()).toEqual([one.id, two.id].sort());
+  });
+
+  it('another account’s device never ticks it; already online answers “repeat your call”, with no step', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    const task = await f.task();
+    await devices.ask({ user: 'nisada', kind: 'browser' }, task.id, { explicit: true });
+    await devices.online(f.connect(chrome('ada')));
+    expect(await devices.openAsk('nisada', 'browser')).toBeDefined();
+    expect(f.woke).toEqual([]);
+    const other = await f.task();
+    f.connect(chrome('nisada'));
+    expect(await devices.ask({ user: 'nisada', kind: 'browser' }, other.id, { explicit: true })).toMatchObject({ status: 'online', text: expect.stringMatching(/Repeat your call\.$/) });
+  });
+
+  it('a drop that heals inside the threshold shows nothing and pings no one; still away past it, one ring', async () => {
+    const f = await fixture();
+    let now = 1_000_000;
+    const devices = f.devices(() => now);
+    await devices.offline(chrome('ada'), now - 60_000);
+    const task = await f.task();
+    const asked = await devices.ask({ user: 'ada', kind: 'browser' }, task.id, { explicit: true });
+    expect(asked).toMatchObject({ status: 'asked', ask: { cause: 'dropped', title: 'Open Chrome', showAt: now - 60_000 + DEVICE_STEP_AFTER_MS } });
+    expect(asked.text).toMatch(/only if it is still offline at/);
+    const rows = async () => (await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device');
+    now += 2 * 60_000;
+    expect(await devices.sweepAsks()).toEqual({ shown: 0, closed: 0 });
+    expect(await rows()).toEqual([]);
+    // Past the threshold, still away: shown once (a second sweep shows nothing new).
+    now += 3 * 60_000;
+    expect((await devices.sweepAsks()).shown).toBe(1);
+    expect((await devices.sweepAsks()).shown).toBe(0);
+    expect(await rows()).toHaveLength(1);
+
+    // Another person's drop comes back inside it: never shown, the task just woken.
+    const quick = await f.task();
+    await devices.offline(chrome('nisada'), now - 30_000);
+    await devices.ask({ user: 'nisada', kind: 'browser' }, quick.id, { explicit: true });
+    now += 60_000;
+    await devices.online(f.connect(chrome('nisada')));
+    now += 10 * 60_000;
+    await devices.sweepAsks();
+    expect((await f.store.listInbox('nisada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device')).toEqual([]);
+    expect(f.woke.map((w) => w.taskId)).toEqual([quick.id]);
+  });
+
+  it('too old: “Update”; a hello of the old version does not tick it, the new one does', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    f.connect(chrome('ada', '1.2.0'));
+    const task = await f.task();
+    const asked = await devices.ask({ user: 'ada', kind: 'browser', minVersion: '1.3.0', feature: 'blind fill' }, task.id);
+    expect(asked).toMatchObject({ status: 'asked', ask: { cause: 'too-old', title: 'Update the tavya extension', minVersion: '1.3.0' } });
+    await devices.online(chrome('ada', '1.2.0'));
+    expect(await devices.openAsk('ada', 'browser')).toBeDefined();
+    expect(await devices.online(chrome('ada', '1.3.1'))).toBe(1);
+    expect(await devices.openAsk('ada', 'browser')).toBeUndefined();
+  });
+
+  it('“Not now” wakes every waiting task to carry on without it, and a later ask opens it again', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    const [one, two] = [await f.task(), await f.task()];
+    for (const task of [one, two]) await devices.ask({ user: 'ada', kind: 'computer' }, task.id, { explicit: true });
+    expect(await devices.putAside('ada', 'computer')).toBe(2);
+    expect(f.woke.map((w) => w.text)).toEqual([expect.stringMatching(/^Ada put aside “Turn on browsing through your computer” for now\. Carry on without their computer, or ask again later \(use_person_computer \{ask: "person"\}\)/),
+      expect.any(String)]);
+    expect(await devices.waitingFor(one.id)).toEqual([]);
+    // Coming back now wakes nobody again; asking again opens it again (never a silent no-op).
+    expect(await devices.online(f.connect({ user: 'ada', kind: 'computer', version: '1.5.0' }))).toBe(0);
+    f.online['ada:computer'] = [];
+    expect(await devices.ask({ user: 'ada', kind: 'computer' }, one.id, { explicit: true })).toMatchObject({ status: 'asked' });
+  });
+
+  it('“I did it” looks again: offline says what is missing, online ticks it and wakes the task', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    const task = await f.task();
+    await devices.ask({ user: 'nisada', kind: 'computer' }, task.id, { explicit: true });
+    expect(await devices.check('nisada', 'computer')).toEqual({ done: false, text: expect.stringMatching(/^Not connected to tavya as Niṣāda yet\./) });
+    // Signed in as another account on the same computer: still not hers.
+    f.connect({ user: 'ada', kind: 'computer', version: '1.5.0' });
+    expect((await devices.check('nisada', 'computer')).done).toBe(false);
+    f.connect({ user: 'nisada', kind: 'computer', version: '1.5.0' });
+    expect(await devices.check('nisada', 'computer')).toEqual({ done: true });
+    expect(f.woke.map((w) => w.taskId)).toEqual([task.id]);
+  });
+
+  it('a turn that ends on a refusal that cannot heal by itself opens the step by itself, once; a drop does not', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    const [never, dropped] = [await f.task(), await f.task()];
+    await devices.wait({ user: 'ada', kind: 'browser' }, never.id);
+    expect((await devices.waitingFor(never.id))[0]).toMatchObject({ cause: 'never' });
+    // The activity at the turn's end has no hubs: a fresh instance reads the kept rows.
+    const atTurnEnd = new PersonDevices({ store: f.store, wake: async () => { throw new Error('not from here'); } });
+    expect(await atTurnEnd.askIfStuck(never.id)).toBe(true);
+    expect(await atTurnEnd.askIfStuck(never.id)).toBe(false);
+    expect((await atTurnEnd.asksFor(never.id)).map((a) => a.ask.title)).toEqual(['Install the tavya extension']);
+    await devices.offline({ user: 'nisada', kind: 'computer', version: '1.5.0' });
+    await devices.wait({ user: 'nisada', kind: 'computer' }, dropped.id);
+    expect(await atTurnEnd.askIfStuck(dropped.id)).toBe(false);
+    expect(await atTurnEnd.asksFor(dropped.id)).toEqual([]);
+  });
+
+  it('survives a restart: a new process wakes the step’s tasks when the device connects', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'person-devices-'));
+    dirs.push(dir);
+    const file = path.join(dir, 'db.sqlite');
+    const before = await fixture(() => Store.create(file));
+    const task = await before.task();
+    await before.devices().ask({ user: 'ada', kind: 'browser' }, task.id, { explicit: true });
+    await before.store.close?.();
+    stores.splice(stores.indexOf(before.store), 1);
+    const after = await fixture(() => Store.create(file));
+    const devices = after.devices();
+    expect((await devices.asksFor(task.id)).length).toBe(1);
+    expect(await devices.online(after.connect(chrome('ada')))).toBe(1);
+    expect(after.woke.map((w) => w.taskId)).toEqual([task.id]);
+  });
+
+  it('account erasure deletes the steps too', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    const task = await f.task();
+    await devices.ask({ user: 'ada', kind: 'computer' }, task.id, { explicit: true });
+    await deletePersonDeviceData(f.store, 'ada');
+    expect((await f.store.kvEntries('person-device:')).map((row) => row.key).filter((key) => key.includes('ada'))).toEqual([]);
+  });
+});
+
+describe('the exact command, with the account (owner, 2026-12-20)', () => {
+  const nisada = { id: 'u_nisada', name: 'Niṣāda Pallavi', email: 'nisada@example.com' };
+  const main = { id: 'u_main', name: 'Abhimanyu', email: 'abhi@example.com' };
+
+  it('names the person’s own account by a selector the CLI’s own matcher resolves to it alone', () => {
+    const selector = accountSelector(nisada, [main]);
+    expect(selector).toBe('nisada');
+    expect(matchAccounts([main, nisada], selector)).toEqual([nisada]);
+    // Two of their accounts share the name: their email, never an ambiguous name.
+    const twin = { id: 'u_twin', name: 'Niṣāda', email: 'nisada.work@example.com' };
+    const byEmail = accountSelector(nisada, [main, twin]);
+    expect(byEmail).toBe('nisada@example.com');
+    expect(matchAccounts([main, nisada, twin], byEmail)).toEqual([nisada]);
+    // A name the shell would need quoted: the email.
+    expect(accountSelector({ id: 'u_d', name: 'दीपा', email: 'deepa@example.com' })).toBe('deepa@example.com');
+    // No name, no email: the id, which the matcher takes exactly.
+    expect(accountSelector({ id: 'u_x' })).toBe('u_x');
+    expect(matchAccounts([main, { id: 'u_x' }], 'u_x')).toEqual([{ id: 'u_x' }]);
+  });
+
+  it('puts the update first for a CLI too old or never seen', () => {
+    expect(relayCommand({ selector: 'nisada', cliVersion: '1.5.0' })).toBe('tavya relay --account nisada');
+    expect(relayCommand({ selector: 'nisada', cliVersion: '1.4.15' })).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    expect(relayCommand({ selector: 'nisada' })).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    expect(relayCommand({ selector: 'nisada', cliVersion: '1.5.0', install: true })).toBe('tavya relay --install --account nisada');
+  });
+
+  it('every step tavya writes carries the account: no bare `tavya relay`, and the extension names who to sign in as', () => {
+    for (const kind of DEVICE_KINDS) for (const cause of ['never', 'too-old', 'dropped', 'away'] as DeviceCause[]) {
+      const step = deviceStepText({ kind, cause, selector: 'nisada', name: 'Niṣāda', email: 'nisada@example.com', severalAccounts: true, minVersion: '1.3.0' });
+      for (const command of step.how.match(/tavya relay[^`\n]*/g) ?? []) expect(command).toMatch(/--account nisada/);
+      if (kind === 'computer') expect(step.command).toMatch(/tavya relay --account nisada$/);
+      if (kind === 'browser' && cause !== 'too-old') expect(step.how).toContain('**Niṣāda** (nisada@example.com)');
+    }
+  });
+
+  it('the step shown to a person uses their own account, as the server knows it', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    const step = await devices.stepText('nisada', 'computer', { cause: 'never' });
+    expect(step.command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    await devices.offline({ user: 'nisada', kind: 'computer', version: '1.5.0' });
+    expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('tavya relay --account nisada');
+  });
+});
+
+describe('the per-task relay steps from before, carried over at boot', () => {
+  it('each open one joins its person’s one step without ringing again; its old request is withdrawn', async () => {
+    const store = await Store.create(':memory:');
+    stores.push(store);
+    await store.claimPersonalOrganization('owner');
+    store.connectUserNames(async () => [{ id: 'owner', name: 'Owner', email: 'owner@example.com' }] as any);
+    const project = await store.createProject('Carry');
+    const authorization = await AuthorizationService.create(store);
+    const karmax = new KarmaxApi({ store, client: { workflow: { getHandle: () => ({ signal: async () => {}, query: async () => undefined }) } } as any,
+      taskQueue: 'test', tokens: new TokenAuthority(store), authorization, bus: new KarmaxBus() });
+    const task = await store.createTask({ projectId: project.id, title: 'Book', workflow: 'just-do', workflowVersion: '1', params: { prompt: '' } });
+    await store.saveView(task.id, { taskId: task.id, title: 'Book', workflow: 'just-do', stage: 'do', status: 'waiting', messages: [], actions: [], state: {}, updatedAt: 1 } as any);
+    const { request } = await openRelayRequest(store, { taskId: task.id, projectId: project.id, organizationId: 'org_personal', owner: 'owner', requester: 'owner',
+      want: 'online', why: 'Blocked' });
+    const woke: string[] = [];
+    const devices = new PersonDevices({ store, wake: async (taskId) => { woke.push(taskId); } });
+    let rang = 0;
+    const sync = store.syncDeviceInbox.bind(store);
+    store.syncDeviceInbox = async (user, kind, notice, at, options) => { if (notice && options?.ring !== false) rang++; return sync(user, kind, notice, at, options); };
+    expect(await karmax.adoptRelayOnlineAsks(devices)).toBe(1);
+    expect(await karmax.adoptRelayOnlineAsks(devices)).toBe(0);
+    expect((await relayRequest(store, request.id))?.status).toBe('withdrawn');
+    expect((await devices.asksFor(task.id)).map((a) => a.kind)).toEqual(['computer']);
+    expect(rang).toBe(0);
+    expect((await store.listInbox('owner', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device')).toHaveLength(1);
+    expect(await devices.online({ user: 'owner', kind: 'computer', version: '1.5.0' })).toBe(1);
+    expect(woke).toEqual([task.id]);
   });
 });

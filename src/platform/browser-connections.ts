@@ -34,26 +34,6 @@ export async function browserEvents(store: Pick<Store, 'kvGet'>, userId: string,
   return boundBrowserEvents(parse(await store.kvGet(EVENTS(userId))), now);
 }
 
-/** A task was refused because this person's browser is away: it is woken when one of theirs connects. */
-export async function markWaiting(store: Kv, owner: string, taskId: string, now = Date.now()): Promise<void> {
-  await store.kvSet(`${WAITING_PREFIX(owner)}${taskId}`, String(now));
-}
-
-/**
- * The tasks waiting on this person's browser, each taken once: a row is
- * claimed by deleting exactly what was read, so two browsers connecting at
- * once wake a task once. Rows older than WAITING_KEPT_MS are dropped unwoken.
- */
-export async function takeWaiting(store: Kv, owner: string, now = Date.now()): Promise<string[]> {
-  const prefix = WAITING_PREFIX(owner);
-  const out: string[] = [];
-  for (const { key, value } of await store.kvEntries(prefix)) {
-    if (!key.startsWith(prefix) || !(await store.kvCompareAndSet(key, value, undefined))) continue;
-    if (now - Number(value) <= WAITING_KEPT_MS) out.push(key.slice(prefix.length));
-  }
-  return out;
-}
-
 /** Everything kept here about a person (account closure). */
 export async function deleteBrowserConnectionData(store: Kv, userId: string): Promise<void> {
   await store.kvDelete(EVENTS(userId));
