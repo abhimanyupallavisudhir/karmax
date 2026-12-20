@@ -29,7 +29,7 @@ import type { AskInput, AutonomyCard, McpElicitations } from '../mcp-elicitation
 import type { ElicitationPolicy } from '../elicitation-policy.js';
 import type { Action, Autonomy, JudgeInput } from './decide.js';
 import { askCardOf, routeOf } from './cards.js';
-import { itemPlace, judgeThing } from './items.js';
+import { itemPlace, judgeThing, NOBODY_SHARING } from './items.js';
 import { accountSharing } from '../../integrations/connection-requests.js';
 
 export type GateOutcome = { go: true; recipients?: string[]; /** Someone said yes on its card: its app's own questions during it are covered (one card per intent). */ approved?: true } | { refused: string } | { waiting: { id: string; text: string } };
@@ -62,11 +62,13 @@ export class AppAutonomy {
     return classifyAppTool({ toolkit: account.toolkit, ...(account.mcp ? { mcpHost: hostOf(account.mcp.url) } : {}) }, tool, args);
   }
 
-  private async judgeInput(call: Pick<AppCall, 'account' | 'taskId'>): Promise<{ person?: string; sharing: Pick<JudgeInput, 'sharing'> }> {
+  private async judgeInput(call: Pick<AppCall, 'account' | 'taskId'>): Promise<{ person?: string; sharing: Pick<JudgeInput, 'sharing'>; lent?: true }> {
     const owner = call.account.ownerId!;
     const person = await this.deps.store.taskPersonUserId(call.taskId);
+    if (person === owner) return { person, sharing: {} };
+    // A task acting for nobody (shared with its project): lent, at the owner's Lending row, never by Do — never as their own.
+    if (!person) return { sharing: { sharing: NOBODY_SHARING }, lent: true };
     // Lent to someone else's task (its Sharing or a grant let it in): their own limits still apply, strictest wins.
-    if (!person || person === owner) return { ...(person ? { person } : {}), sharing: {} };
     const theirs = await this.deps.autonomy.deps.tables.get({ kind: 'user', id: person });
     return { person, sharing: { sharing: { otherPerson: person, visible: true, always: true, settings: theirs } } };
   }
@@ -81,9 +83,9 @@ export class AppAutonomy {
   async call(call: AppCall): Promise<GateOutcome> {
     if (!personalAccount(call.account)) return { go: true };
     const cls = this.classify(call.account, call.tool, call.args);
-    const { person, sharing } = await this.judgeInput(call);
+    const { person, sharing, lent } = await this.judgeInput(call);
     const actor = { taskId: call.taskId, ...(person ? { personUserId: person } : {}), organizationId: call.organizationId, projectId: call.projectId, principal: `task:${call.taskId}` };
-    const action = this.action(call, cls);
+    const action = this.action(call, cls, lent ? { row: 'lending' } : {});
     const verdict = await this.deps.autonomy.decide(actor, action, sharing);
     if (verdict.verdict === 'allow') return { go: true, ...(cls.recipients ? { recipients: cls.recipients } : {}) };
     if (verdict.verdict === 'block') return { refused: `Not allowed: ${verdict.reason}. Continue without it.` };
@@ -116,9 +118,9 @@ export class AppAutonomy {
     let only: ReturnType<typeof personOnly>;
     try { only = personOnly(checkElicitation(call.params)); } catch (error) { if (error instanceof ElicitationRefused) return undefined; throw error; }
     const cls = this.classify(call.account, call.tool, call.args);
-    const { person, sharing } = await this.judgeInput(call);
+    const { person, sharing, lent } = await this.judgeInput(call);
     const actor = { taskId: call.taskId, ...(person ? { personUserId: person } : {}), organizationId: call.organizationId, projectId: call.projectId, principal: `task:${call.taskId}` };
-    const action = this.action(call, cls, { surface: 'elicitation', kind: 'answer', what: `Answer ${cls.app?.name ?? call.account.label}’s question during ${appWhat(cls, call.tool, call.account.label, call.account.toolkit).replace(/^./, (c) => c.toLowerCase())}`,
+    const action = this.action(call, cls, { surface: 'elicitation', kind: 'answer', ...(lent ? { row: 'lending' as const } : {}), what: `Answer ${cls.app?.name ?? call.account.label}’s question during ${appWhat(cls, call.tool, call.account.label, call.account.toolkit).replace(/^./, (c) => c.toLowerCase())}`,
       ...(only ? { personOnly: true as const } : {}) });
     // The call was approved on its card: its confirmation is the same intent (never what only the person may answer).
     const verdict = await this.deps.autonomy.decide(actor, action, { ...sharing, ...(call.approved ? { intent: {} } : {}) });

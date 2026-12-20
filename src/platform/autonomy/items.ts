@@ -27,10 +27,14 @@ export const USE_ROW: Readonly<Record<ThingKind, Row>> = { vault: 'read', card: 
 /** An item's place: its id (a person's relay and browser: `relay`, `browser` — one each). */
 export const itemPlace = (id: string): Place => ({ kind: 'item', key: id.toLowerCase() });
 
-/** decide()'s Sharing input when `person`'s task uses `owner`'s thing (none for the owner's own task). */
+/** A task acting for nobody (a system's, a trigger's, a team's) using a person's thing: lent, never by Do (Decision 3), never "Always for this person". */
+export const NOBODY_SHARING: NonNullable<JudgeInput['sharing']> = Object.freeze({ otherPerson: 'a task acting for nobody', visible: true, always: false });
+
+/** decide()'s Sharing input when `person`'s task uses `owner`'s thing (none for the owner's own task; a task acting for nobody: NOBODY_SHARING). */
 export async function sharingInput(tables: Pick<AutonomyTables, 'get'>, owner: string, person: string | undefined, sharing: PersonalSharing,
   mode: PersonalMode = 'use'): Promise<Pick<JudgeInput, 'sharing'>> {
-  if (!person || person === owner) return {};
+  if (person === owner) return {};
+  if (!person) return { sharing: NOBODY_SHARING };
   const granted = sharing.people?.[person];
   const always = granted === 'reveal' || (granted === 'use' && mode === 'use');
   return { sharing: { otherPerson: person, visible: sharingShows(sharing, owner, person), always, settings: await tables.get({ kind: 'user', id: person }) } };

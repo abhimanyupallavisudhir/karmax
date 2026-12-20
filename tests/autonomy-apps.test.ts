@@ -90,6 +90,23 @@ describe('execute_connection_tool on decide()', () => {
     expect(backend.execute).toHaveBeenCalledTimes(1);
   });
 
+  it('a task acting for nobody (a system’s, a trigger’s) is never the owner’s own: lent, it asks the owner, even under Full', async () => {
+    const id = await gmail();
+    await service.share(org, id, 'alice', [project]);
+    await preset('full');
+    autonomy.deps.tables.forget();
+    const nobody = (await store.createTask({ projectId: project, title: 'Nightly', workflow: 'just-do', workflowVersion: '1',
+      createdBy: { kind: 'system', principal: 'system:trigger' }, params: { prompt: '' } })).id;
+    for (const [tool, args] of [['GMAIL_FETCH_EMAILS', {}], ['GMAIL_SEND_EMAIL', send]] as const) {
+      const waiting = await service.execute(org, id, nobody, project, tool, args) as { _meta?: Record<string, { id: string }> };
+      const card = await elicitations.get(nobody, waiting._meta?.[WAITING_META]?.id ?? '');
+      expect(card, tool).toMatchObject({ status: 'open', deciders: { userId: 'alice' }, autonomy: { row: 'lending' } });
+    }
+    expect(backend.execute).not.toHaveBeenCalled();
+    // Their own task under Full: both go.
+    await expect(service.execute(org, id, taskId, project, 'GMAIL_FETCH_EMAILS', {})).resolves.toMatchObject({ successful: true });
+  });
+
   it('a task stricter than its person asks although the person is on Full', async () => {
     const id = await gmail();
     await preset('full');
@@ -176,5 +193,21 @@ describe('an app’s questions on decide()', () => {
     expect(card).toMatchObject({ policy: 'ask', autonomy: { kind: 'answer', row: 'act' } });
     await elicitations.answer(taskId, card.id, 'alice', 'decline');
     expect(result(await call)).toEqual({ action: 'decline' });
+  });
+});
+
+describe('a task acting for nobody and a person’s thing (vault item, card, account offer)', () => {
+  it('is lent through Sharing: the owner’s Lending row, never Do, never “Always for this person”', async () => {
+    const { sharingInput, NOBODY_SHARING } = await import('../src/platform/autonomy/items.js');
+    const { judge } = await import('../src/platform/autonomy/decide.js');
+    const { defaultSettings } = await import('../src/domain/autonomy.js');
+    const tables = { get: async () => defaultSettings({ kind: 'user', id: 'x' }, 'full') };
+    const sharing = { visibility: 'organization', ownTasks: 'allow', decides: 'me', people: { bob: 'reveal' } } as never;
+    expect(await sharingInput(tables, 'alice', undefined, sharing)).toEqual({ sharing: NOBODY_SHARING });
+    expect(await sharingInput(tables, 'alice', 'alice', sharing)).toEqual({});
+    const verdict = judge({ actor: { taskId: 't', organizationId: 'o', projectId: 'p', principal: 'task:t' }, owner: 'alice',
+      settings: defaultSettings({ kind: 'user', id: 'alice' }, 'full'), sharing: NOBODY_SHARING,
+      action: { surface: 'vault', row: 'lending', kind: 'use', place: { kind: 'item', key: 'vi_1' }, what: 'Use “Bank”', outward: true } });
+    expect(verdict).toMatchObject({ verdict: 'ask', decider: { kind: 'person', userId: 'alice' } });
   });
 });
