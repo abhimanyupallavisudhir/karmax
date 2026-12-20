@@ -107,6 +107,10 @@ export interface RelayPresence {
 
 /** Streams one relay may carry at once through the hub, whatever it says. */
 const HUB_STREAM_CAP = 512;
+/** How often tavya pings each relay: one that answers nothing for two of these is dropped (≤30 s). */
+export const RELAY_SERVER_PING_MS = 15_000;
+/** A relay that dropped (unreachable) this recently is a blip to its tasks' proxies: they hold new opens for it (≤30 s). */
+export const RELAY_BLIP_MS = 60_000;
 /** How long a relay may be gone before the agents using it are told: a reconnect (backoff ≤ 30 s) fits inside. */
 export const RELAY_DROP_GRACE_MS = 90_000;
 /** A person's relay history is written at most once this often (events in between wait and go in one write)… */
@@ -152,6 +156,8 @@ export class RelayHub {
   private timers: NodeJS.Timeout[] = [];
   /** A person's relays all dropped: the agents are told when this fires (cancelled by a return). */
   private dropTimers = new Map<string, NodeJS.Timeout>();
+  /** When each person's last relay dropped without being turned off (unreachable): a task's proxy holds new opens for it a moment. */
+  private blips = new Map<string, number>();
   /** Presence work, in order (tests await it: `settle`). */
   private pending: Promise<unknown> = Promise.resolve();
   private closing = false;
@@ -167,11 +173,13 @@ export class RelayHub {
 
   constructor(private deps: { store: HubStore; tokens: Pick<TokenAuthority, 'verify'>; presence?: RelayPresence; now?: () => number;
     /** Work waiting on a person's computer (wiki features/person-devices): told when one of theirs connects or the last one goes. */
-    devices?: Pick<PersonDevices, 'online' | 'offline' | 'waitingTasks' | 'openAsk'>;
+    devices?: Pick<PersonDevices, 'online' | 'offline' | 'waitingTasks' | 'openAsk'> & Partial<Pick<PersonDevices, 'wait'>>;
     pingMs?: number; recheckMs?: number; dropGraceMs?: number; signInCheckMs?: number;
     /** At most one write of a person's relay history this often (default RELAY_HISTORY_WRITE_MS). */
     historyWriteMs?: number }) {
-    const ping = setInterval(() => this.heartbeat(), deps.pingMs ?? 25_000);
+    // Every 15 s, and anything a relay sends counts as an answer (its own pings too): a dead one is dropped within 30 s
+    // (wiki features/person-devices § 5).
+    const ping = setInterval(() => this.heartbeat(), deps.pingMs ?? RELAY_SERVER_PING_MS);
     const recheck = setInterval(() => { void this.recheckRelays(); void this.recheckAll(); }, deps.recheckMs ?? 30_000);
     const flush = setInterval(() => { void this.flush(); }, 10_000);
     for (const timer of [ping, recheck, flush]) { timer.unref(); this.timers.push(timer); }
@@ -207,6 +215,8 @@ export class RelayHub {
     let hello = false;
     ws.on('pong', () => { conn.alive = true; conn.lastPong = this.now(); });
     ws.on('message', (data, isBinary) => {
+      // Its traffic proves it is there: a relay busy streaming (or a desktop app answering its own pings) is never taken for dead.
+      conn.alive = true; conn.lastPong = this.now();
       if (!isBinary) return;
       let frame;
       try { frame = decodeFrame(data as Buffer); } catch { return; }
@@ -257,6 +267,7 @@ export class RelayHub {
       const cause: RelayDropCause | undefined = conn.retired || this.closing || (code === 1000 && words === 'reconnect') ? undefined
         : conn.terminated ? 'unreachable' : code === 1000 && words === 'stopped' ? 'stopped'
         : code === 4401 ? 'signed-out' : code === 4403 ? 'turned-off' : 'unreachable';
+      if (cause === 'unreachable' && !mine?.size) this.blips.set(userId, this.now()); else if (cause) this.blips.delete(userId);
       void this.queue(() => this.departed(conn, cause));
       void this.recheckAll();
     });
@@ -279,6 +290,7 @@ export class RelayHub {
       if (old.id === conn.id) { try { old.ws.terminate(); } catch { /* gone */ } } else this.retire(old, conn.label);
     }
     mine.set(conn.id, conn);
+    this.blips.delete(conn.userId);
     void this.deps.store.userDisplayName(conn.userId).then((owner) => {
       // `heartbeat`: it answers the relay's pings (so the relay may treat silence as a dead connection).
       // `took`: it replaced this machine's older relay of the same account (another process): it says so, once.
@@ -502,10 +514,17 @@ export class RelayHub {
     this.tasks.add(conn);
     ws.on('pong', () => { conn.alive = true; });
     ws.on('message', (data, isBinary) => {
+      conn.alive = true;
       if (!isBinary) return;
       let frame;
       try { frame = decodeFrame(data as Buffer); } catch { return; }
-      if (frame.type === FRAME.CONTROL) return;
+      if (frame.type === FRAME.CONTROL) {
+        const message = frameJson(frame.payload);
+        // The proxy's heartbeat (it cannot see WebSocket pings), and its word that the task waits for the person's computer.
+        if (message.type === 'ping') this.sendControl(ws, { type: 'pong' });
+        else if (message.type === 'waiting') void this.queue(() => this.taskWaits(conn));
+        return;
+      }
       if (frame.type === FRAME.OPEN) { this.open(conn, frame.id, frameJson(frame.payload)); return; }
       const pair = conn.streams.get(frame.id);
       if (!pair) {
@@ -525,6 +544,16 @@ export class RelayHub {
     });
     ws.on('error', () => {});
     await this.recheck(conn);
+  }
+
+  /**
+   * The task's proxy fell back (or a site turned it away) while its relay is offline: the task waits for that person's
+   * computer, a 'computer' waiter, and is woken once by PersonDevices when it is back (wiki features/person-devices).
+   */
+  private async taskWaits(conn: TaskConn): Promise<void> {
+    const owner = conn.status?.state === 'offline' ? conn.status.owner : undefined;
+    if (!owner || !this.deps.devices?.wait) return;
+    await this.deps.devices.wait({ user: owner, kind: 'computer' }, conn.taskId);
   }
 
   /** The computer a task's stream goes through: the one it is bound to while online, else the choice (and the binding moves). */
@@ -626,7 +655,9 @@ export class RelayHub {
           ...(organization ? { organization } : {}) }) };
     }
     conn.status = status;
-    const wire = { type: 'status', relay: status.state, message: status.message, ...(status.label ? { label: status.label } : {}),
+    const blip = status.state === 'offline' && status.owner ? this.blips.get(status.owner) : undefined;
+    const wire = { type: 'status', heartbeat: true, relay: status.state, message: status.message,
+      ...(blip && this.now() - blip < RELAY_BLIP_MS ? { blip: true } : {}), ...(status.label ? { label: status.label } : {}),
       ...(status.ownerName && status.owner !== conn.person ? { owner: status.ownerName } : {}),
       ...(status.others.length ? { others: status.others } : {}) };
     const text = JSON.stringify(wire);
