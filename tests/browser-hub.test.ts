@@ -165,12 +165,12 @@ describe('connections', () => {
     const capable = await open('profile-1', 'grant_1', { capabilities: { receipts: 1 } });
     expect(capable.connection.receipts).toBe(true);
     const asked = hub.receipt(capable.connection, 'cmd-1', 1_000);
-    const query = capable.ws.sent.at(-1);
+    const query = capable.ws.sent.at(-1)!;
     expect(query).toMatchObject({ type: 'result-of', of: 'cmd-1' });
     capable.ws.from({ type: 'result', id: query.id, ok: true, data: { receipt: 'done', answer: { type: 'result', id: 'cmd-1', ok: true, data: { clicked: 'Go' } } } });
     expect(await asked).toEqual({ ok: true, data: { clicked: 'Go' } });
     const none = hub.receipt(capable.connection, 'cmd-2', 1_000);
-    capable.ws.from({ type: 'result', id: capable.ws.sent.at(-1).id, ok: true, data: { receipt: 'unknown' } });
+    capable.ws.from({ type: 'result', id: capable.ws.sent.at(-1)!.id, ok: true, data: { receipt: 'unknown' } });
     expect(await none).toBeUndefined();
   });
 
