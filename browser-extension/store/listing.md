@@ -133,7 +133,7 @@ None are granted at install. Only the one site the user gives a sign-in for is r
 
 ### Data usage
 
-- Collected: **Authentication information** (the tavya sign-in token, kept on the device; and, only when the user gives a site's sign-in to a task, that site's cookies and storage, encrypted to that task's computer) and **Website content** (text, screenshots and console of the pages agents open in their own tabs, sent to the user's own tavya task).
+- Collected: **Authentication information** (the tavya sign-in token, kept on the device; only when the user gives a site's sign-in to a task, that site's cookies and storage, encrypted to that task's computer; and logins from the user's own tavya vault that an agent has typed into a page of its tab, received from tavya and held in memory for that one fill, never stored or sent anywhere) and **Website content** (text, screenshots and console of the pages agents open in their own tabs, sent to the user's own tavya task).
 - Not collected: personally identifiable information, health, financial and payment information, personal communications, location, web history (the extension never reads the user's history; its log holds only the site names of agents' own actions), user activity.
 - Certify all three: not sold or transferred to third parties outside the approved use cases; not used or transferred for purposes unrelated to the single purpose; not used to determine creditworthiness or for lending.
 

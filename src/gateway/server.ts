@@ -90,7 +90,7 @@ import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference } from '../platform/task-ref.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { AgentRole, ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store, TEST_ASK_MS } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -101,7 +101,7 @@ import { importConversationShare, importConversationUpload } from '../agent/conv
 import { KarmaxBus } from '../contrib/bus.js';
 import { TokenAuthority, type ScopedToken } from '../platform/tokens.js';
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
-import { participantAuthorization } from '../platform/agent-authority.js';
+import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
 import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
 import { ContributionRegistry } from '../contrib/registry.js';
@@ -189,7 +189,7 @@ import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type Mod
 import type { IdentityService } from '../auth/identity.js';
 import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
@@ -3666,7 +3666,10 @@ export class Gateway {
       (await this.deps.authorization?.audit('anonymous', 'http.denied.scope-conflict', auditScope, { path: p, method, reason: requestedScope.conflict }));
       return this.json(res, 403, { error: requestedScope.conflict });
     }
-    const session = await this.auth(req, requestedScope.projectId, requestedScope.organizationId);
+    // A scope found from a decision's record that this sign-in may not enter (an organization requiring its
+    // single sign-on, entered by the owner of a person's card who is not its member) leaves it as the address had it.
+    const session = await this.auth(req, requestedScope.projectId, requestedScope.organizationId)
+      ?? (requestedScope.fromRecord ? await this.auth(req, undefined, p.match(/^\/api\/organizations\/([^/]+)/)?.[1] ?? url.searchParams.get('organizationId') ?? undefined) : undefined);
     if (!session) {
       // Denials are audited too: cross-tenant probing must be visible to an
       // administrator, not only successful requests.
@@ -10760,16 +10763,12 @@ export class Gateway {
       }
       const paymentRequests = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests$/);
       if (paymentRequests && method === 'GET') {
-        // Each open one says whether the reader may decide it, by the rule decideSpend keeps (the permission engine).
-        const reader = await this.authz.principalOf(authRecord, token);
+        // Each open one says whether the reader may decide it, by the one answer decideSpend judges a click by (spendDecision).
         const requests = await store.listPaymentSpendRequests({ organizationId: paymentRequests[1]! });
         return this.json(res, 200, await __asyncCollections.map(requests, async (request: any) => {
           if (!['pending_approval', 'needs_funding'].includes(request.status)) return request;
-          const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
-          const decision = await this.authz.authorize(reader, { kind: 'decide-request', type: 'spend', verb: 'approve',
-            organizationId: paymentRequests[1]!, request, ...(card ? { card } : {}) } as never);
-          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow,
-            ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}) };
+          const { decision, waitingOn } = await api.spendDecision(token, authRecord, request);
+          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow, ...(waitingOn ? { waitingOn } : {}) };
         }));
       }
       const paymentTransactions = p.match(/^\/api\/organizations\/([^/]+)\/payments\/transactions$/);
@@ -11646,6 +11645,42 @@ export class Gateway {
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
           // A "once" that covers one turn covers this one (the turn the token is for).
           const turn = authRecord?.executionId;
+          // A person's own browser (a uid from person_browser): the value goes to their tavya extension only,
+          // which checks the field's own frame against the item's domains as it writes (wiki features/browser-extension § Vault logins).
+          const uid = b.uid === undefined || b.uid === null ? '' : String(b.uid).trim();
+          if (uid && String(b.selector ?? '').trim())
+            return this.json(res, 400, { error: 'give a uid (a field in a person’s browser, from person_browser take_snapshot) or a selector (your own browser), not both' });
+          if (!uid && !String(b.selector ?? '').trim())
+            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
+          if (uid) {
+            if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential with a uid is a task agent’s: call it with a task’s token' });
+            const browserUse = await this.authz.check(token, 'connection:use', requestedScope);
+            if (!browserUse.ok) return this.json(res, 403, { error: browserUse.reason ?? 'missing capability connection:use' });
+            if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
+            const role = callerIdentity.actor.kind === 'task-agent' ? String(callerIdentity.actor.role ?? 'do') : 'do';
+            const abort = new AbortController();
+            res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+            const answer = await this.personBrowser.fillCredential({ taskId: callerTaskId, role,
+              participant: authRecord?.participant ?? defaultParticipant(role as AgentRole), token, signal: abort.signal,
+              args: { uid, ...(b.page_id !== undefined ? { page_id: b.page_id } : {}), ...(b.person ? { person: b.person } : {}) } }, {
+              domains: item.domains, secret: field !== 'username',
+              mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
+              access: async () => {
+                const decision = await vault.access(caps, callerTaskId, item, 'use', { turn });
+                if (decision.status === 'granted') return undefined;
+                return await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why }) as Record<string, unknown>;
+              },
+              resolve: async () => {
+                if (field === 'username') return item.username!;
+                const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn });
+                if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
+                return field === 'totp'
+                  ? await vault.totp(item, { taskId: callerTaskId, principal })
+                  : await vault.resolveField(item, field as VaultFieldName, { taskId: callerTaskId, principal, mode: 'use' });
+              },
+            });
+            return this.json(res, 200, { ...answer, itemId: item.id });
+          }
           const decision = (await vault.access(caps, callerTaskId, item, 'use', { turn }));
           if (decision.status !== 'granted')
             return this.json(res, 200, (await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why })));
@@ -14652,6 +14687,20 @@ export class Gateway {
    * Cards); the asking task's parent may still decline it. `always` (a
    * person's card) lets the asking task's person pay with it from now on.
    */
+  /**
+   * A refused decision on a request, in the audit log beside the other refusals (`http.denied.<capability>`,
+   * `http.denied.unauthenticated`, `http.denied.scope-conflict`): `http.denied.decide-request`, with what the
+   * person was refused and why in the engine's words, capabilities included (what they read names none: wiki
+   * features/permission-engine § Refusals). pramana#292's refusal left no trace.
+   */
+  private async auditDecisionRefusal(identity: CallerIdentity, subject: { type: string; verb: string; requestId: string; taskId?: string;
+    projectId?: string; organizationId?: string }, decision: Decision): Promise<void> {
+    const scope = subject.projectId ? `project:${subject.projectId}` : subject.organizationId ? `organization:${subject.organizationId}` : 'global';
+    await this.deps.authorization?.audit(actorPrincipal(identity.actor), 'http.denied.decide-request', scope, { ...subject,
+      reason: decision.reasons.filter((reason) => !reason.ok).map((reason) => reason.text).join('; ') || decision.missing?.text || 'refused',
+      ...(decision.missing?.capability ? { missing: decision.missing.capability } : {}), ...identityAuditDetail(identity) }).catch(() => undefined);
+  }
+
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
     decision: 'approve' | 'deny', opts: { always?: boolean;
       /** An Authorizer's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
@@ -14675,11 +14724,18 @@ export class Gateway {
     const gone = card ? await budget.retireUnreachable(request, card) : undefined;
     if (gone) return { status: 200, body: { result: gone, resumed: false } };
     let principal = actorPrincipal(identity.actor);
-    // Who decides is the engine's (src/platform/authz/rules/requests.ts), as the request's buttons show it.
-    const decider = await this.authz.principalOf(caller, token);
-    const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: decision,
-      organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
-    if (!judged.allow) return { status: 403, body: { error: await this.authz.refusal(decider, judged) } };
+    // Who decides is the engine's (src/platform/authz/rules/requests.ts), by the one answer every Approve is drawn by.
+    const { asker: decider, decision: judged, linked } = await this.deps.api!.spendDecision(token, caller, request,
+      { verb: decision, ...(card ? { card } : {}) });
+    if (!judged.allow) {
+      await this.auditDecisionRefusal(identity, { type: 'spend', verb: decision, requestId: request.id, taskId: request.taskId,
+        projectId: request.projectId, organizationId: request.organizationId }, judged);
+      // Someone who may not read its task learns nothing of it (wiki features/public-projects § Zero leakage).
+      if (!(await this.authz.check(token, 'task:read', { taskId: request.taskId })).ok) return { status: 404, body: { error: 'Not found' } };
+      const refusal = await this.authz.refusal(decider, judged);
+      return { status: 403, body: { error: linked ? `${refusal} Open it in your ${linked.name} window.` : refusal,
+        ...(linked ? { linkedDecider: linked } : {}) } };
+    }
     // A task never widens its own reach: neither it nor a task above it lets its request use a card it
     // asked for, or answers "always"; the asking task never approves its own payment at all.
     if (decision === 'approve') {
@@ -15581,6 +15637,23 @@ export class Gateway {
    * The browser is always the calling task's own, never one the agent names
    * (AU-14): its world's, or on the host the one its agent launched.
    */
+  /**
+   * Whether a vault item may be typed into `owner`'s own browser: the value lands in their page, where they can read it
+   * (devtools), so only an item they may see themselves — their own, or one their reveal right covers (credential:reveal,
+   * or a project's own item for its maintainers). The refusal's words otherwise, pointing to the task's own browser.
+   */
+  private async personMayFill(item: VaultItem, owner: string, ownerName: string, organizationId: string): Promise<string | undefined> {
+    const no = `${ownerName} can’t see “${item.label}” themselves, and typing it into their browser would show it to them. `
+      + 'Fill it in your own browser instead: fill_credential with a selector (your browser goes through their computer’s connection when a site turns it away).';
+    if (item.ownerUserId) return item.ownerUserId === owner ? undefined : no;
+    const authorization = this.deps.authorization;
+    if (!authorization) return no;
+    const held = await authorization.capabilities(`user:${owner}`, item.ownerProjectId, organizationId);
+    if (!ownerAuthority(held, 'reveal', item.ownerProjectId, item.ownerProjectId)) return no;
+    if (await operatorOutside(this.deps.store, `user:${owner}`, organizationId)) return no;
+    return undefined;
+  }
+
   private async fillCredential(callerTaskId: string | undefined, args: {
     selector: string; expectDomains?: string[]; resolveText: () => string | Promise<string>;
   }): Promise<string> {
@@ -17571,7 +17644,7 @@ export class Gateway {
     }
   }
 
-  private async requestScope(pathname: string, url: URL): Promise<{ projectId?: string; taskId?: string; organizationId?: string; conflict?: string }> {
+  private async requestScope(pathname: string, url: URL): Promise<{ projectId?: string; taskId?: string; organizationId?: string; conflict?: string; fromRecord?: boolean }> {
     // Routes whose only identifier is a bare record id still belong to exactly
     // one project. Resolving that project here is what arms the tenant guard in
     // `TokenAuthority.check` — without it a `task:edit` token from any project
@@ -17587,8 +17660,13 @@ export class Gateway {
     const artifactRecord = artifact ? (await this.deps.store.getPromotedArtifact(artifact)) : undefined;
     const previewId = pathname.match(/^\/api\/preview-leases\/([^/]+)/)?.[1];
     const previewRecord = previewId ? (await this.deps.store.previewLease(previewId)) : undefined;
+    // A request decided by its id alone is scoped by its own record (decisionRecordScope).
+    const decided = await this.decisionRecordScope(pathname,
+      pathname.match(/^\/api\/organizations\/([^/]+)/)?.[1] ?? url.searchParams.get('organizationId') ?? undefined);
+    const queryTask = url.searchParams.get('taskId') ?? undefined;
+    if (decided?.taskId && queryTask && queryTask !== decided.taskId) return { conflict: 'taskId does not match the addressed record' };
     const taskId = pathname.match(/^\/api\/tasks\/([^/]+)/)?.[1] ?? artifactRecord?.taskId ?? previewRecord?.taskId
-      ?? url.searchParams.get('taskId') ?? undefined;
+      ?? decided?.taskId ?? queryTask;
     // A record the request addresses decides its own tenant. `?projectId=` and
     // `?organizationId=` only name a scope for routes that address none: letting
     // them outrank a task's own project handed any caller the right to read and
@@ -17599,16 +17677,61 @@ export class Gateway {
     const recordProject = (tagId ? (await this.deps.store.getTag(tagId))?.projectId : undefined)
       ?? (viewRecord?.projectId || undefined)
       ?? (templateRecord?.projectId || undefined)
-      ?? (taskId ? await this.deps.store.taskProjectIdAsync(taskId) : undefined);
+      ?? (taskId ? await this.deps.store.taskProjectIdAsync(taskId) : undefined)
+      ?? decided?.projectId;
     const queryProject = url.searchParams.get('projectId') ?? undefined;
     const projects = [recordProject, pathProject, queryProject].filter((value): value is string => Boolean(value));
     if (new Set(projects).size > 1) return { conflict: 'projectId does not match the addressed record' };
     const resolvedProjectId = projects[0];
     const projectOrganization = resolvedProjectId ? await this.deps.store.projectOrganizationAsync(resolvedProjectId) : undefined;
     const organizations = [pathname.match(/^\/api\/organizations\/([^/]+)/)?.[1], url.searchParams.get('organizationId') ?? undefined,
-      projectOrganization, viewRecord?.organizationId, templateRecord?.organizationId].filter((value): value is string => Boolean(value));
+      projectOrganization, viewRecord?.organizationId, templateRecord?.organizationId, decided?.organizationId].filter((value): value is string => Boolean(value));
     if (new Set(organizations).size > 1) return { conflict: 'organizationId does not match the addressed record' };
-    return { projectId: resolvedProjectId, organizationId: organizations[0], ...(taskId ? { taskId } : {}) };
+    return { projectId: resolvedProjectId, organizationId: organizations[0], ...(taskId ? { taskId } : {}), ...(decided ? { fromRecord: true } : {}) };
+  }
+
+  /**
+   * The scope of a request decided by its id alone, from its own record (wiki
+   * features/permission-engine § A decision's scope): a spend's, a vault
+   * credential's, an app account's, a computer's (browsing relay), a
+   * permission's, an authorization's or a repository's. A browser session is
+   * scoped by what its address names, and with nothing named holds only the
+   * person's site-wide grants: an organization's owner, a superadmin there and
+   * nowhere else, was refused their own Approve (pramana#292, 2026-12-20), and a
+   * project's maintainer is refused whatever it holds only in its project.
+   * The routes that read an organization's requests say which (`?organizationId=`);
+   * a spend and a relay request are found by id.
+   */
+  private async decisionRecordScope(pathname: string, organizationId: string | undefined)
+    : Promise<{ taskId?: string; projectId?: string; organizationId?: string } | undefined> {
+    const store = this.deps.store;
+    const id = (pattern: RegExp) => { const raw = pathname.match(pattern)?.[1]; return raw ? decodeURIComponent(raw) : undefined; };
+    const scoped = (record: { taskId?: string; projectId?: string; organizationId?: string } | undefined) => record
+      ? { ...(record.taskId ? { taskId: record.taskId } : {}), ...(record.projectId ? { projectId: record.projectId } : {}),
+        ...(record.organizationId ? { organizationId: record.organizationId } : {}) }
+      : undefined;
+    const spend = id(/^\/api\/(?:organizations\/[^/]+\/)?payments\/requests\/([^/]+)\/(?:approve|deny|route|failed|release)$/);
+    if (spend) return scoped(await store.getPaymentSpendRequest(spend).catch(() => undefined));
+    const relay = id(/^\/api\/relay\/requests\/([^/]+)\/(?:allow|deny)$/);
+    if (relay) return scoped(await (await import('../platform/relays.js')).relayRequest(store, relay).catch(() => undefined));
+    if (!organizationId) return undefined;
+    const vault = id(/^\/api\/vault\/requests\/([^/]+)\/resolve$/);
+    if (vault) return scoped((await new VaultItems(store, undefined, undefined, organizationId).requests().catch(() => [])).find((request) => request.id === vault));
+    const connection = id(/^\/api\/connections\/([^/]+)\/(?:allow|dismiss)$/);
+    if (connection) {
+      const record = await this.connections()?.get(organizationId, connection).catch(() => undefined);
+      return record?.taskId ? { taskId: record.taskId } : undefined;
+    }
+    const permission = id(/^\/api\/permission-requests\/([^/]+)\/resolve$/);
+    if (permission) return scoped((await new PermissionRequests(store, organizationId).requests().catch(() => [])).find((request) => request.id === permission));
+    const authorization = id(/^\/api\/authorization-requests\/([^/]+)\/resolve$/);
+    if (authorization) {
+      const record = (await new AuthorizationRequests(store, organizationId).requests().catch(() => [])).find((request) => request.id === authorization);
+      return record ? { projectId: record.projectId } : undefined;
+    }
+    const repository = id(/^\/api\/repository-access-requests\/([^/]+)\/resolve$/);
+    if (repository) return scoped(await (await import('../integrations/repository-access.js')).repositoryAccessRequest(store, organizationId, repository));
+    return undefined;
   }
   private async sendWebResponse(res: http.ServerResponse, response: Response) {
     const body = Buffer.from(await response.arrayBuffer());

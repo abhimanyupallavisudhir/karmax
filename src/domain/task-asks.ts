@@ -15,7 +15,7 @@ import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'>
+  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
     asker?: string;
@@ -424,6 +424,8 @@ export interface RequestRecord {
   /** For the reader (KarmaxApi.taskRequests): whether they may decide it, else whom it waits on (task #1093's rule, as its buttons). */
   mayDecide?: boolean;
   waitingOn?: string;
+  /** The reader's own other account that decides it (#1596's linked accounts): "Open in your … window". */
+  linkedDecider?: { userId: string; name: string };
   /** Its own Ignore, when the reader may use it. */
   dismissRoute?: TodoRoute;
   /** Its answers, when the reader may give them on the item itself. */
@@ -467,6 +469,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       ...(request.decidedAt ? { doneAt: request.decidedAt } : {}), createdAt: request.createdAt,
       ...(open && request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),
       ...(open && request.waitingOn ? { waitingOn: request.waitingOn } : {}),
+      ...(open && request.linkedDecider ? { linkedDecider: request.linkedDecider } : {}),
       ...(open && request.dismissRoute ? { dismiss: 'ignore' as const, dismissRoute: request.dismissRoute } : {}),
       ...(open && request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
       ...(!open && request.afterActions?.length ? { actions: request.afterActions } : {}),

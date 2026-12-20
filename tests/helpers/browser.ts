@@ -118,11 +118,13 @@ export interface HostedGateway {
  *  (accounts, organizations, billing) never start a workflow, and a stub client
  *  answers the few read-only queries the console makes. */
 export async function hostedGateway(extra: (fixture: { store: Store; broker: CredentialBroker; directory: string; url: string }) =>
-  Promise<Partial<GatewayDeps>> | Partial<GatewayDeps> = () => ({})): Promise<HostedGateway> {
+  Promise<Partial<GatewayDeps>> | Partial<GatewayDeps> = () => ({}),
+  /** Its database (a `storeBackends` entry's `open`): in-memory SQLite by default. */
+  options: { store?: (options: { hosted: boolean }) => Promise<Store> } = {}): Promise<HostedGateway> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-hosted-journey-'));
   const port = await findFreePortFrom(48900);
   const url = `http://127.0.0.1:${port}`;
-  const store = await Store.create(':memory:', { hosted: true });
+  const store = options.store ? await options.store({ hosted: true }) : await Store.create(':memory:', { hosted: true });
   const mailer = new CapturingMailer();
   const identity = await IdentityService.open(':memory:', { baseURL: url });
   identity.mailer = mailer as any;
