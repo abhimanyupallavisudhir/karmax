@@ -19,6 +19,7 @@ import { GitHubAppService } from '../integrations/github-app.js';
 import { startGithubUsageFlush } from '../integrations/github-http.js';
 import { createExecutionServices } from './execution-services.js';
 import { watchProcessStalls } from './stall-watch.js';
+import { keepProcessReportsLocal } from './process-report.js';
 import { assertDataEpoch } from '../config/data-epoch.js';
 import type { ExternalWorkflowRef } from '../packages/bundle.js';
 
@@ -95,6 +96,7 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
       provider: defaultProvider().provider, coordinationDirectory: path.join(p.state, 'world-coordination') });
     // What freezes this process's event loop, named while it does (src/runtime/stall-watch.ts).
     stallWatch = watchProcessStalls('worker');
+    keepProcessReportsLocal();
     const { worlds, adapters, profiles, tokens, checkpoints, runners, payments,
       paymentRegistry, configHomes, resources, objectStore, providerConnections, histories } = services;
     // World setup's side of ready images (choose, use); the primary's sweep builds them.
