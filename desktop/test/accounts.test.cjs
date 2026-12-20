@@ -164,3 +164,40 @@ test('a link opens in the account that can see it, read first', async () => {
   // An `as` not signed in here is ignored.
   assert.deepEqual(await route('/shared', 'u_ada', 'u_stranger'), { id: 'u_ada' });
 });
+
+test('Finder / File Explorer: a project belongs to the account that added it; signing out takes only its own', async () => {
+  const { ownedSync } = require('../src/plugins/owned-sync.cjs');
+  const domains = new Map();
+  const removed = [];
+  let removedAll = 0;
+  const plugin = { methods: {
+    status: async () => ({ available: true, domains: [...domains.keys()].map((projectId) => ({ projectId, name: projectId })) }),
+    add: async ({ projectId }) => { domains.set(projectId, true); return { added: projectId }; },
+    remove: async ({ projectId }) => { domains.delete(projectId); removed.push(projectId); return { removed: projectId, ...(projectId === 'p_kept' ? { kept: '/kept' } : {}) }; },
+    show: async ({ projectId }) => ({ path: `/f/${projectId}` }),
+    signal: async () => ({}),
+    removeAll: async () => { removedAll++; domains.clear(); return { kept: [] }; },
+  } };
+  const owners = {};
+  let held = ['default', 'slotb000001'];
+  const sync = ownedSync(plugin, { owner: (p) => owners[p] ?? 'default', setOwner: (p, s) => { if (s) owners[p] = s; else delete owners[p]; }, held: () => held });
+  assert.deepEqual(Object.keys(sync.methods).sort(), ['add', 'remove', 'removeAll', 'show', 'signal', 'status'], 'only what the plugin has');
+  await sync.methods.add({ projectId: 'p_ada' }, 'default');
+  await sync.methods.add({ projectId: 'p_kept' }, 'slotb000001');
+  await sync.methods.add({ projectId: 'p_nis' }, 'slotb000001');
+  assert.deepEqual((await sync.methods.status({}, 'default')).domains.map((d) => d.projectId), ['p_ada']);
+  assert.deepEqual((await sync.methods.status({}, 'slotb000001')).domains.map((d) => d.projectId), ['p_kept', 'p_nis']);
+  // Another account's: not listed, not removable, not shown, not taken over.
+  await assert.rejects(sync.methods.remove({ projectId: 'p_ada' }, 'slotb000001'), { code: 'invalid' });
+  await assert.rejects(sync.methods.show({ projectId: 'p_ada' }, 'slotb000001'), { code: 'invalid' });
+  await assert.rejects(sync.methods.add({ projectId: 'p_ada' }, 'slotb000001'), { code: 'invalid' });
+  // Signing out of the second account: only its projects go, its kept edits named.
+  assert.deepEqual(await sync.methods.removeAll({}, 'slotb000001'), { kept: ['/kept'] });
+  assert.deepEqual(removed.sort(), ['p_kept', 'p_nis']);
+  assert.deepEqual([...domains.keys()], ['p_ada']);
+  assert.equal(removedAll, 0);
+  // The last account's sign-out clears everything left over.
+  held = ['default'];
+  await sync.methods.removeAll({}, 'default');
+  assert.equal(removedAll, 1);
+});
