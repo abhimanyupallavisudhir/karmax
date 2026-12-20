@@ -38080,10 +38080,18 @@ function placeAskMenu(details) {
   const below = at.bottom + 4;
   menu.style.top = `${below + menu.offsetHeight > innerHeight - 8 ? Math.max(8, at.top - 4 - menu.offsetHeight) : below}px`;
 }
-// One open menu at a time; it closes when the page scrolls under it, or on a click elsewhere.
-globalThis.document?.addEventListener('scroll', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }), true);
-// A resize (a phone turned, a window narrowed) too: the menu was placed for the old size.
-globalThis.addEventListener?.('resize', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }));
+/** An open menu follows its button as the page scrolls or resizes (a phone's address bar, a window narrowed),
+ * and closes once the button is off the screen: closing on every scroll shut menus a person had just opened. */
+function followAskMenus() {
+  document.querySelectorAll('details.ask-always[open]').forEach((d) => {
+    const at = d.querySelector('summary')?.getBoundingClientRect();
+    if (!at || !at.width || at.bottom < 0 || at.top > innerHeight) d.open = false;
+    else placeAskMenu(d);
+  });
+}
+// One open menu at a time; it closes on a click elsewhere.
+globalThis.document?.addEventListener('scroll', followAskMenus, true);
+globalThis.addEventListener?.('resize', followAskMenus);
 globalThis.document?.addEventListener('click', (event) => document.querySelectorAll('details.ask-always[open]').forEach((d) => { if (!d.contains(event.target)) d.open = false; }));
 /** How long after arming “Switch to <preset>” its confirming click is ignored. */
 const ASK_CONFIRM_MS = 400;

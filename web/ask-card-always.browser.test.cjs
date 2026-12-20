@@ -86,12 +86,22 @@ const statusItemOf = (id, shortcuts) => ({ id: `elicitation:${id}`, kind: 'elici
       assert.deepEqual(errors, []);
       await context.close();
     }
-    // A resize closes an open Always ▾: it was placed for the old size (as a scroll does).
+    // An open Always ▾ follows its button through a resize (a phone's address bar, a window narrowed), inside the window.
     {
       const { page, context, errors, ask } = await open([ALL[0]]);
       await ask.locator('summary').click();
       assert.equal(await ask.locator('details.ask-always').evaluate((d) => d.open), true);
       await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForFunction(() => {
+        const menu = document.querySelector('details.ask-always[open] .ask-always-menu')?.getBoundingClientRect();
+        return menu && menu.left >= 0 && menu.right <= innerWidth;
+      });
+      // Scrolled until its button is off the screen, it closes.
+      await page.evaluate(() => {
+        const at = document.querySelector('details.ask-always[open] summary');
+        document.body.style.paddingBottom = '3000px';
+        scrollTo(0, at.getBoundingClientRect().bottom + scrollY + 50);
+      });
       await page.waitForFunction(() => !document.querySelector('details.ask-always[open]'));
       assert.deepEqual(errors, []);
       await context.close();

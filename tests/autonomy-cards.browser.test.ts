@@ -135,6 +135,7 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
         const one = items.filter({ hasText }).first();
         await one.scrollIntoViewIfNeeded();
         if (phone && !(await one.locator('summary', { hasText: 'Always' }).isVisible())) await one.locator('[data-todo-toggle]').first().click();
+        await one.locator('summary', { hasText: 'Always' }).waitFor({ state: 'visible' });
         return one;
       };
       // One card per intent: each ask once.
@@ -145,6 +146,7 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
       const send = await opened('in Gmail');
       await shoot(page, `autonomy-cards-${suffix}`);
       await send.locator('summary', { hasText: 'Always' }).click();
+      await send.getByRole('menuitem').first().waitFor({ state: 'visible' });
       expect(await send.getByRole('menuitem').allInnerTexts()).toEqual(['Always allow this in Gmail', 'Sensitive places: always allow', 'Delegated needs an Authorizer · Choose…']);
       await shoot(page, `autonomy-card-gmail-always-${suffix}`);
       await closeMenus(page);
@@ -153,6 +155,7 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
       for (const [hasText, name] of [['Venue portal', 'vault'], ['pay 49.00 USD', 'spend'], ['review:approve', 'permission'], ['Publish “Offsite”', 'app-question']] as const) {
         const one = await opened(hasText);
         await one.locator('summary', { hasText: 'Always' }).click();
+        await one.getByRole('menuitem').first().waitFor({ state: 'visible' });
         expect((await one.getByRole('menuitem').allInnerTexts()).length, name).toBeGreaterThan(0);
         await shoot(page, `autonomy-card-${name}-always-${suffix}`);
         await closeMenus(page);
