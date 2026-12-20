@@ -52,6 +52,29 @@ describe('the app catalogue', () => {
     expect(classifyAppTool({ toolkit: 'stripe' }, 'STRIPE_CREATE_REFUND')).toMatchObject({ row: 'money', kind: 'purchase' });
   });
 
+  it('a write verb anywhere in the name beats a read verb: find-and-replace is a write, never Read', () => {
+    expect(classifyAppTool({ toolkit: 'googlesheets' }, 'GOOGLESHEETS_FIND_REPLACE')).toMatchObject({ row: 'act', read: false });
+    expect(classifyAppTool({ toolkit: 'googledocs' }, 'GOOGLEDOCS_FIND_AND_REPLACE_TEXT')).toMatchObject({ row: 'act', read: false });
+    expect(classifyAppTool({ toolkit: 'github' }, 'GITHUB_SEARCH_AND_UPDATE_ISSUES').row).toBe('act');
+    expect(classifyAppTool({ toolkit: 'mcp:github', mcpHost: 'api.githubcopilot.com' }, 'getAndDeleteBranch').row).toBe('act');
+    // Reads stay reads.
+    expect(classifyAppTool({ toolkit: 'googledocs' }, 'GOOGLEDOCS_GET_DOCUMENT_BY_ID').row).toBe('read');
+    expect(classifyAppTool({ toolkit: 'slack' }, 'SLACK_FETCH_CONVERSATION_HISTORY').row).toBe('read');
+  });
+
+  it('sending a message is Sensitive by its name, for an app the catalogue does not know too (a name only ever makes it stricter)', () => {
+    for (const [toolkit, tool] of [['zoho_mail', 'ZOHO_MAIL_SEND_EMAIL'], ['sendgrid', 'SENDGRID_SEND_EMAIL'], ['mailchimp', 'MAILCHIMP_REPLY_TO_MESSAGE'],
+      ['twitter', 'TWITTER_POST_TWEET'], ['intercom', 'INTERCOM_FORWARD_CONVERSATION']] as const)
+      expect(classifyAppTool({ toolkit }, tool, { to: 'Bob@Example.com' }), tool).toMatchObject({ row: 'sensitive', kind: 'send', recipients: ['bob@example.com'], read: false });
+    expect(classifyAppTool({ toolkit: 'mcp:Weird', mcpHost: 'tools.weird.example' }, 'send_email', { recipient: 'eve@example.com' }))
+      .toMatchObject({ row: 'sensitive', kind: 'send', recipients: ['eve@example.com'] });
+    expect(classifyAppTool({ toolkit: 'mcp:Weird', mcpHost: 'tools.weird.example' }, 'sendMessage').row).toBe('sensitive');
+    // A known, not sensitive app's message: Sensitive too (Linear's comment stays Act: commenting is no message to someone).
+    expect(classifyAppTool({ toolkit: 'linear' }, 'LINEAR_SEND_EMAIL_INVITE').row).toBe('sensitive');
+    // An unknown app's read is no read (its names are hints), and reading mail is no send.
+    expect(classifyAppTool({ toolkit: 'zoho_mail' }, 'ZOHO_MAIL_LIST_EMAILS')).toMatchObject({ row: 'act', read: false });
+  });
+
   it('an unknown server: every tool Act, whatever its name or annotations say', () => {
     for (const tool of ['list_things', 'get_secret', 'read', 'delete_everything'])
       expect(classifyAppTool({ toolkit: 'mcp:Weird', mcpHost: 'tools.weird.example' }, tool)).toMatchObject({ row: 'act', place: { kind: 'app', key: 'mcp:weird' }, read: false });
