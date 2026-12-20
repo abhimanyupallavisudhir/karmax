@@ -1647,6 +1647,38 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-picker { display: inline-flex; align-items: center; gap: 6px; }
 .status-select { padding: 3px 6px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--ink); font: var(--fs-12)/1.4 var(--font-ui); }
 .status-note-input { width: 180px; flex: none; }
+/* Artifacts (wiki features/task-status § Artifacts): the task's review info at the top of the card.
+   The card: one row of small thumbnails and chips; seen ones fold. The tab: large tiles, each with its ✓. */
+.status-artifacts .status-sh { display: flex; align-items: center; gap: 8px; }
+.status-artifacts .status-sh .status-art-fold { margin: 0 0 0 auto; }
+.status-art-strip { flex-wrap: nowrap; overflow: hidden; gap: 5px; padding: 2px 0 3px; }
+.status-art-strip .status-att-media { width: 48px; height: 32px; border-radius: 6px; }
+.status-art-strip .status-att-chip { flex: 0 1 auto; min-width: 0; max-width: 132px; }
+.status-art-strip.seen { opacity: .7; }
+.status-art-more { flex: none; padding: 0 8px; color: var(--ink-3); }
+.status-art-fold { padding: 0; }
+.status-art-ref { flex: none; padding: 0 6px; border: 0; border-radius: 999px; background: var(--tint); color: var(--ink-3); font: 500 var(--fs-11)/1.7 var(--font-ui); white-space: nowrap; cursor: pointer; }
+.status-art-ref:hover, .status-art-ref:focus-visible { background: var(--accent-weak); color: var(--accent); outline: none; }
+.status-artifacts.flash { animation: status-art-flash 1.2s ease-out; border-radius: 8px; }
+@keyframes status-art-flash { from { background: var(--accent-weak); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .status-artifacts.flash { animation: none; } }
+.todo-ov-artifacts { display: grid; gap: 6px; padding: 0 8px 10px; }
+.todo-ov-artifacts > .todo-ov-gh { display: flex; align-items: center; gap: 6px; margin: 4px 0 0; }
+.status-art-caption { color: var(--ink); font-size: var(--fs-13); line-height: 1.5; white-space: pre-line; }
+.status-art-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; align-items: start; }
+.status-art { position: relative; min-width: 0; }
+.status-art > .review-tile { width: 100%; }
+.status-art:not(.tile) { align-self: center; display: flex; align-items: center; gap: 4px; }
+.status-art-seen { position: absolute; top: 6px; right: 6px; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--ink-3); font-size: 12px; line-height: 1; box-shadow: var(--shadow); opacity: 0; cursor: pointer; transition: opacity .15s; }
+.status-art:not(.tile) .status-art-seen { position: static; flex: none; box-shadow: none; }
+.status-art:hover .status-art-seen, .status-art-seen:focus-visible { opacity: 1; }
+.status-art-seen:hover { color: var(--merged); border-color: var(--merged); }
+@media (hover: none) { .status-art-seen { opacity: .85; } }
+@media (max-width: 640px) {
+  .status-art-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .status-art:not(.tile) { grid-column: 1 / -1; }
+}
 .status-foot:empty, .status-foot[hidden] { display: none; }
 .status-foot { display: grid; gap: 8px; margin: 0 8px 12px; padding: 10px 12px 12px; border-top: 1px solid var(--line); }
 .status-foot-head { color: var(--ink-3); font-size: var(--fs-11); font-weight: 600; letter-spacing: .02em; }

@@ -10674,6 +10674,8 @@ function rowAskDecisionsHtml(t) {
 }
 function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested', 'escalated', 'review-requested'].includes(kind)); }
 // The task's Status asks as a row's pseudo-view: what its evidence opens through.
+// A row's Review: the task's artifacts are what it is reviewed on.
+function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
 function rowAskView(t) { return { taskId: t.id, num: t.num, projectId: t.projectId, todos: { items: rowDecisions.get(t.id)?.asks || [] } }; }
 function rowQuickHtml(t) {
   const quick = rowQuickQuestion(t);
@@ -10725,8 +10727,10 @@ function rowRequestsHtml(t) {
     // Answered with its Status item's own answers; an app's form or page is answered on the task page.
     // A question or Review with evidence shows it, under the quick question that asks it if the row has one.
     ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
-      && (item.actions?.length || item.kind === 'elicitation' || item.attachments?.length)).map((item) => {
-      const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence') : '';
+      && (item.actions?.length || item.kind === 'elicitation' || item.attachments?.length || rowReviewArtifacts(loaded, item).length)).map((item) => {
+      const artifacts = rowReviewArtifacts(loaded, item);
+      const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
+        : artifacts.length ? artifactStripHtml(rowAskView(t), artifacts, 'all', 'ask-evidence row-evidence') : '';
       if (evidence && item.form && rowQuickQuestion(t) && KarmaxMarkdown.parseForm(item.form).form?.quick)
         return `<div class="row-decision row-evidence-only" data-ask="${esc(item.id)}">${evidence}</div>`;
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
@@ -10764,7 +10768,9 @@ async function loadRowDecisions(t) {
       ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
-    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || (item.attachments?.length && todoIsDerived(item)));
+    // Questions with evidence, and a Review with the task's artifacts (what it is reviewed on).
+    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || (item.attachments?.length && todoIsDerived(item))
+      || todoIsReview(item) || isArtifact(item));
     rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
   load.promise = promise;
@@ -17556,9 +17562,15 @@ async function publicArtifact(v, action) {
 }
 function statusAttachmentSource(v, itemId) {
   const current = () => (S.view?.taskId === v.taskId ? S.view : v);
-  // The Review under Needs you shows its own review info, opened as the Review opens it.
-  if (/^review:/.test(itemId)) {
-    const listed = () => (current().todos?.items || []).find((candidate) => candidate.id === itemId)?.attachments || [];
+  // A strip of artifacts (the card's, a For you row's): opened and run as the Review's actions.
+  const strip = /^artifacts:(live|seen|all)$/.exec(itemId)?.[1];
+  if (strip) {
+    const listed = () => {
+      const items = (current().todos?.items || []).filter(isArtifact);
+      const parts = statusArtifacts(items);
+      const chosen = strip === 'all' ? items : parts[strip];
+      return (strip === 'live' ? artifactRow(chosen).shown : chosen).map((item) => item.action);
+    };
     const review = reviewActionSource({ ...v, reviewInfo: current().reviewInfo });
     return { actions: listed, call: (body) => review.call({ ...body, index: listed()[body.index]?.index }) };
   }
@@ -22404,7 +22416,7 @@ const itemSection = (item) => item.section || (item.owner === 'you' ? 'you' : 'w
 const todoClosed = (item) => !!item.done || !!item.dismissed || !!item.replaced || !!item.withdrawn || item.status === 'dropped';
 // Seen by this reader (Answers, Info, finished work), or put away by them.
 const statusSeen = (item) => itemSection(item) !== 'you' && (item.seenAt != null || !!item.putAway) && !item.unseen;
-const statusSeeable = (item) => ['answers', 'info'].includes(itemSection(item)) || (itemSection(item) === 'work' && ['done', 'dropped'].includes(item.status));
+const statusSeeable = (item) => ['answers', 'info', 'artifacts'].includes(itemSection(item)) || (itemSection(item) === 'work' && ['done', 'dropped'].includes(item.status));
 // A step the agent wrote for a person: ticking it says "I did it", and the agent hears.
 const todoAgentAsks = (item) => !todoIsDerived(item) && itemSection(item) === 'you' && item.createdBy === 'agent';
 // Crossed out: a step done or put aside, anything else once the reader has seen it
@@ -22615,7 +22627,7 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${evidence ? '' : statusAttachClip(item, v)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${evidence ? statusAttachmentsHtml(v, item, 'ask-evidence') : ''}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
+    ${evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${evidence ? statusAttachmentsHtml(v, item, 'ask-evidence') : ''}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
   </li>`;
 }
 // A request decided in one click (Allow/Deny, Approve/Deny) carries its
@@ -22636,13 +22648,67 @@ function toggleStatusFold(v, key) {
   if (open.has(key)) open.delete(key); else open.add(key);
 }
 
+// ── Artifacts (wiki features/task-status § Artifacts) ──
+// The task's review info (create_review_info: caption, files, pages, commands)
+// at the top of its card, above Needs you. Each is a read-only item of the
+// card (`artifact:<key>`, section `artifacts`, its review action in `action`
+// with its `index` there), so it is seen, marked and counted as any item is:
+// a seen artifact folds away and comes back only when the agent changes that
+// one (new bytes, label, target or command). Opened and run as the Review's
+// actions are (reviewActionSource).
+const isArtifact = (item) => itemSection(item) === 'artifacts';
+function statusArtifacts(items, held = null) {
+  const mine = items.filter(isArtifact);
+  // Seen two weeks ago is still seen here: artifacts have no Archive.
+  const seen = (item) => item.id !== held && (statusSeen(item) || item.archived);
+  return { live: mine.filter((item) => !seen(item)), seen: mine.filter(seen) };
+}
+// A strip of artifacts as attachments (the card's small thumbnails, For you): `which` names them for their source.
+function artifactStripHtml(v, list, which, cls) {
+  return list.length ? statusAttachmentsHtml(v, { id: `artifacts:${which}`, attachments: list.map((item) => item.action) }, cls) : '';
+}
+// The card holds one row: what fits, then +N (the Status tab has them all). A chip is about two thumbnails wide.
+const ARTIFACT_ROW_UNITS = 5;
+function artifactRow(list) {
+  let units = 0;
+  const shown = [];
+  for (const item of list) {
+    const cost = isReviewTile(item.action) && ['image', 'video'].includes(reviewTileKind(item.action.target)) ? 1 : 2;
+    if (units + cost > ARTIFACT_ROW_UNITS - (shown.length < list.length - 1 ? 1 : 0)) break;
+    units += cost;
+    shown.push(item);
+  }
+  return { shown, more: list.length - shown.length };
+}
+function statusArtifactsCardHtml(v, items, held) {
+  const { live, seen } = statusArtifacts(items, held);
+  if (!live.length && !seen.length) return '';
+  const caption = reviewInfoCaption(v.reviewInfo);
+  const open = statusFoldOpen(v, 'seen:artifacts');
+  const fold = seen.length ? `<button type="button" class="todo-done-toggle status-art-fold" data-status-fold="seen:artifacts" aria-expanded="${open}">${seen.length} seen</button>` : '';
+  const row = artifactRow(live);
+  const more = row.more ? `<button type="button" class="status-att-chip status-art-more" data-status-art-more title="${row.more} more">+${row.more}</button>` : '';
+  return `<div class="status-sec status-artifacts" data-section="artifacts">
+      <div class="status-sh"><span title="${esc(caption || 'What the agent made for you to look at: files, pages, and commands to run')}">Artifacts</span>${live.length ? '' : fold}${live.some((item) => item.unseen)
+        ? `<button type="button" class="status-seen-all" data-status-seen-all="artifacts" title="Mark all as seen" aria-label="Mark all artifacts as seen">✓ all</button>` : ''}</div>
+      ${live.length ? artifactStripHtml(v, row.shown, 'live', 'ask-evidence status-art-strip').replace('</div><pre', `${more}</div><pre`) : ''}
+      ${live.length ? fold : ''}${seen.length && open ? artifactStripHtml(v, seen, 'seen', 'ask-evidence status-art-strip seen') : ''}
+    </div>`;
+}
+// A Review under Needs you points at the artifacts above it rather than repeating them.
+function reviewArtifactsRef(v, item) {
+  if (!todoIsReview(item) || item.requestId !== v?.taskId) return '';
+  const n = (v.todos?.items || []).filter(isArtifact).length;
+  return n ? `<button type="button" class="status-art-ref" data-status-art-ref title="Above, under Artifacts">↑ ${n} artifact${n === 1 ? '' : 's'}</button>` : '';
+}
+
 function statusSection(v) {
   const { items, targets, allDone } = todoView(v);
   const now = statusNow(v);
   if (!items.length && !allDone && !(now.own && now.text)) return '';
   const unseen = items.filter((item) => item.unseen).length;
   const held = statusReplyHeld(v);
-  const archived = items.filter((item) => item.archived && item.id !== held);
+  const archived = items.filter((item) => item.archived && item.id !== held && !isArtifact(item));
   const reply = statusReplyState(v);
   const row = (item) => todoItemHtml(item, reply, v);
   const sections = STATUS_SECTIONS.map(([key, label]) => {
@@ -22665,12 +22731,13 @@ function statusSection(v) {
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments, statusFailure(v.taskId, item.id)?.message,
     (item.actions || []).map((action) => [action.label, !!action.disabled, action.href])]),
-    targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
+    targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v),
+    items.filter(isArtifact).map((item) => item.action), reviewInfoCaption(v.reviewInfo)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button>${S.publicView ? '' : '<button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button>'}</span></div>
     ${statusNowHtml(v, 'card')}
-    ${sections}${archive}
-    ${allDone ? todoAllDoneHtml(v, targets) + allDoneEvidenceHtml(v, targets) : ''}
+    ${statusArtifactsCardHtml(v, items, held)}${sections}${archive}
+    ${allDone ? todoAllDoneHtml(v, targets) : ''}
   </section>`;
 }
 
@@ -22998,13 +23065,6 @@ function todoConfirmLabel(targets) {
   if (count > 1) return `Confirm ${count} PRs`;
   const only = targets[0];
   return only?.kind === 'own' && !only.prs.length && !/\bPR\b/.test(only.action?.label || '') ? 'Confirm' : 'Confirm PR';
-}
-
-// Under "All done → Confirm", what the reader confirms on: the Review's own evidence (its Needs-you item).
-function allDoneEvidenceHtml(v, targets) {
-  if (!targets.some((target) => target.mine)) return '';
-  const review = (v.todos?.items || []).find((item) => item.id === `review:${v.taskId}` && item.attachments?.length);
-  return review ? statusAttachmentsHtml(v, review, 'ask-evidence alldone-evidence') : '';
 }
 
 // The "All done" line: the Confirm the Review would offer this person, or —
@@ -23347,6 +23407,12 @@ function wireTodos() {
       openStatusTab(view(), target.dataset.todoOpen);
     } else if (target.dataset.statusAttOpen) {
       await openStatusAttachments(view(), target.dataset.statusAttOpen);
+    } else if (target.dataset.statusArtMore !== undefined) {
+      openStatusTab(view());
+    } else if (target.dataset.statusArtRef !== undefined) {
+      const strip = card.querySelector('.status-artifacts');
+      strip?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      strip?.classList.remove('flash'); void strip?.offsetWidth; strip?.classList.add('flash');
     } else if (target.id === 'todo-expand') {
       openStatusTab(view());
     } else if (target.id === 'todo-confirm') {
@@ -23547,7 +23613,7 @@ function statusTabItemHtml(v, item, state) {
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${expanded || evidence ? '' : statusAttachClip(item, v)}${statusTagsHtml(item, 'tab')}${dismiss}
+      ${expanded || evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
     ${evidence && !expanded ? `<div class="todo-ov-evidence">${statusAttachmentsHtml(v, item, 'ask-evidence')}</div>` : ''}${statusFailedHtml(v, item)}${detail}${statusReplyHtml(v, item, 'tab')}
@@ -23560,7 +23626,7 @@ function statusTabItemHtml(v, item, state) {
 function statusTabRows(v, state) {
   const { items } = todoView(v);
   const held = statusReplyHeld(v);
-  const rows = [];
+  const rows = [statusArtifactsTabHtml(v, items, held, state)].filter(Boolean);
   for (const [key, label] of STATUS_SECTIONS) {
     const { live, seen } = statusParts(items, key, held);
     if (!live.length && !seen.length) continue;
@@ -23586,7 +23652,7 @@ function statusTabRows(v, state) {
       if (open) rows.push(...seen.map((item) => statusTabItemHtml(v, item, state)));
     }
   }
-  const archived = items.filter((item) => item.archived && item.id !== held);
+  const archived = items.filter((item) => item.archived && item.id !== held && !isArtifact(item));
   if (archived.length) {
     const open = state.folds.has('archive');
     rows.push(`<li class="todo-ov-fold" data-key="${esc(`fold:archive:${archived.length}:${open}`)}" role="presentation"><button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${open}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button></li>`);
@@ -23597,18 +23663,52 @@ function statusTabRows(v, state) {
   return rows.join('');
 }
 
+// The tab's Artifacts, at its top: a heading with its count of new ones and
+// Mark all as seen, the caption, then large tiles (pictures first) and the
+// other actions, each with its ✓; seen ones fold under "N seen". One row of
+// the tab's list (keyed by what it shows), wired by paintStatusTab.
+function statusArtifactsTabHtml(v, items, held, state) {
+  const { live, seen } = statusArtifacts(items, held);
+  if (!live.length && !seen.length) return '';
+  const info = v.reviewInfo || {};
+  const caption = reviewInfoCaption(info);
+  const open = state.folds.has('seen:artifacts');
+  const unseen = live.filter((item) => item.unseen).length;
+  const tiles = (list) => {
+    const one = (item) => {
+      const a = item.action;
+      const body = isReviewTile(a) ? reviewTile(a, a.index) : reviewActionBtn(a, a.index, v);
+      const mark = item.unseen || item.updated
+        ? `<button type="button" class="status-art-seen" data-status-seen="${esc(item.id)}" title="Mark as seen" aria-label="${esc(`Mark as seen: ${a.label || 'artifact'}`)}">✓</button>` : '';
+      return `<div class="status-art${isReviewTile(a) ? ' tile' : ''}${item.updated ? ' updated' : ''}" data-artifact="${esc(item.id)}">${body}${mark}</div>`;
+    };
+    return `<div class="review-actions status-review-actions status-art-tiles">${list.map(one).join('')}</div>`;
+  };
+  const key = JSON.stringify(['artifacts', live.map((item) => [item.id, item.action, item.unseen, item.updated]), seen.map((item) => [item.id, item.action]), caption, open, !!info.html]);
+  return `<li class="todo-ov-artifacts" data-key="${esc(key)}" data-section="artifacts" role="presentation">
+    <div class="todo-ov-gh"><span title="What the agent made for you to look at: files, pages, and commands to run">Artifacts</span>${unseen
+      ? `<span class="status-gh-count" title="New to you">${unseen}</span>` : ''}<span class="q-spacer"></span>${unseen
+      ? '<button type="button" class="btn sm ghost" data-status-seen-all="artifacts">Mark all as seen</button>' : ''}</div>
+    ${caption ? `<div class="status-art-caption">${esc(caption)}</div>` : ''}
+    ${live.length ? tiles(live) : ''}${reviewInfoFrameHtml(v, info)}
+    ${seen.length ? `<button type="button" class="todo-done-toggle" data-status-fold="seen:artifacts" aria-expanded="${open}">${seen.length} seen</button>${open ? tiles(seen) : ''}` : ''}
+    <pre class="raw hidden review-action-out"></pre>
+  </li>`;
+}
+
 // The tab's foot: what else waits on the person, otherwise at the end of the
 // conversation — the Review's caption and actions, its pull requests
 // with All done → Confirm, the changed files, and the resources to include.
 function statusFootHtml(v) {
   const { targets, allDone } = todoView(v);
-  const info = v.reviewInfo || {};
   const atReview = v.stage === 'review' && !['done', 'cancelled', 'failed'].includes(v.status);
-  // The caption, actions (picture tiles first) and the agent's Artifacts:
-  // the one place review info shows outside Review, finished tasks included.
+  // The review info itself is the tab's Artifacts, at its top (statusArtifactsTabHtml);
+  // a task from before artifacts were items of the card still shows it here.
+  const legacy = !(v.todos?.items || []).some(isArtifact);
+  const info = legacy ? v.reviewInfo || {} : {};
   const actionsHtml = reviewInfoActionsHtml(v, info).replace('class="review-actions"', 'class="review-actions status-review-actions"');
-  const frame = reviewInfoFrameHtml(v, info);
-  const caption = reviewInfoCaption(info);
+  const frame = legacy ? reviewInfoFrameHtml(v, info) : '';
+  const caption = legacy ? reviewInfoCaption(info) : '';
   const review = caption || actionsHtml || frame
     ? `<div class="status-foot-review review-info">
       ${caption ? `<div class="status-foot-caption">${esc(caption)}</div>` : ''}
@@ -23672,6 +23772,11 @@ function paintStatusTab() {
   if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
   wireMessageForms(list, v);
   wireStatusAttachments(v, list);
+  const artifacts = list.querySelector('.todo-ov-artifacts .status-art-tiles');
+  if (artifacts) {
+    list.querySelectorAll('.todo-ov-artifacts .status-art-tiles').forEach((wrap) => wireReviewActions(v, wrap, list.querySelector('.todo-ov-artifacts .review-action-out')));
+    list.querySelectorAll('.todo-ov-artifacts .status-art-tiles').forEach((wrap) => loadReviewThumbnails(v, wrap));
+  }
   typesetMath(list);
   if (state.scrollTo) {
     const row = state.scrollTo === 'add' ? list.querySelector('.todo-ov-add') : list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
@@ -23766,6 +23871,9 @@ function wireStatusTab(host) {
     // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
     if (button.closest('.status-att')) return;
+    // An artifact opens or runs as wired where it is drawn; only its ✓ is the tab's.
+    if (button.closest('.status-art-tiles') && !button.dataset.statusSeen) return;
+    if (button.dataset.statusArtRef !== undefined) { list.querySelector('.todo-ov-artifacts')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); return; }
     if (button.dataset.statusAttOpen) { await openStatusAttachments(v(), button.dataset.statusAttOpen); return; }
     const st = state();
     if (await statusReplyClick(v(), button, 'tab')) return;

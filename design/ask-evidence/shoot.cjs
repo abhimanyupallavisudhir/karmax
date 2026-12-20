@@ -1,28 +1,31 @@
-// Screenshots of evidence on an ask (wiki features/task-status § Evidence on an
-// ask): an agent's question carrying the screenshots it asks a person to decide
-// on, drawn where the ask is — the rail's Status card (Needs you), the Status
-// tab, the asking message in the conversation, a For you row — and the Review
-// under Needs you with its review info. The console is loaded from web/ with a
-// scripted /api (tests/helpers/fake-console.cjs), at 1280 px and 390 px.
+// Screenshots of the Status card's Artifacts and of evidence on an ask (wiki
+// features/task-status § Artifacts, § Evidence on an ask): the task's review
+// info at the top of its card (one row of thumbnails on the rail, large tiles
+// in the Status tab, seen ones folded), an agent's question carrying the
+// screenshots it asks a person to decide on, a Review under Needs you pointing
+// at the artifacts, For you rows. The console is loaded from web/ with a
+// scripted /api (tests/helpers/fake-console.cjs), at 1280×800 and 390 px.
 //
-//   node design/ask-evidence/shoot.cjs [out-dir]
+//   node design/ask-evidence/shoot.cjs [out-dir] [prefix]
+// Run from a checkout of master with the same script for the "before" shots.
 const fs = require('node:fs');
 const path = require('node:path');
 const { fakeConsole, launch, taskView } = require('../../tests/helpers/fake-console.cjs');
 
 const out = path.resolve(process.argv[2] || path.join(__dirname, 'shots'));
+const prefix = process.argv[3] || '';
 fs.mkdirSync(out, { recursive: true });
-const MIN = 60_000, now = Date.now();
+const MIN = 60_000, DAY = 24 * 60 * MIN, now = Date.now();
 
-// The evidence itself: three made-up screens of an "Autonomy" settings page, rendered once.
+// The evidence itself: made-up screens, rendered once and served as the saved copies.
 const SCREENS = {
-  'autonomy-desktop.png': { w: 1280, h: 800, body: (dark) => page('Autonomy', dark, false) },
-  'autonomy-phone.png': { w: 390, h: 844, body: (dark) => page('Autonomy', dark, true) },
-  'autonomy-limits.png': { w: 1280, h: 800, body: (dark) => page('Spending limits', dark, false, true) },
-  'apps-accounts.png': { w: 1280, h: 800, body: (dark) => page('Apps · accounts', dark, false, true) },
+  'autonomy-desktop.png': [1280, 800, 'Autonomy', false, false], 'autonomy-phone.png': [390, 844, 'Autonomy', true, false],
+  'autonomy-limits.png': [1280, 800, 'Spending limits', false, true], 'apps-accounts.png': [1280, 800, 'Apps · accounts', false, true],
+  'apps-picker.png': [1280, 800, 'Choose an account', false, false], 'apps-phone.png': [390, 844, 'Apps', true, true],
+  'pricing.png': [1280, 800, 'Pricing', false, true],
 };
-function page(title, dark, phone, table) {
-  const bg = dark ? '#16181d' : '#f7f6f3', ink = dark ? '#e8e6e1' : '#1d1c1a', line = dark ? '#2c2f36' : '#e3e0d9', accent = '#c2410c';
+function page(title, phone, table) {
+  const bg = '#f7f6f3', ink = '#1d1c1a', line = '#e3e0d9', accent = '#c2410c';
   const rows = ['Agents may spend', 'Ask before paying above', 'Approve sign-ins', 'Auto-approve what I hold', 'Quiet hours'];
   return `<html><body style="margin:0;font:15px Inter,system-ui,sans-serif;background:${bg};color:${ink}">
     <div style="display:flex;height:100%">${phone ? '' : `<div style="width:220px;border-right:1px solid ${line};padding:24px 18px">
@@ -36,13 +39,20 @@ function page(title, dark, phone, table) {
 const item = (over) => ({ section: 'work', owner: 'agent', done: false, createdBy: 'agent', createdByLabel: 'Agent',
   createdAt: now - 60 * MIN, updatedAt: now - 60 * MIN, changedAt: now - 60 * MIN, ...over });
 const shot = (target, label) => ({ kind: 'open', label, target, artifact: `review-${target}` });
+const run = (label, command) => ({ kind: 'run', label, command, server: true });
+// A task's review info, and its artifacts as the card lists them (one read-only item each).
+// "before-" shots run on master, which has no artifact items: leave them out there.
+const artifactItems = (actions, seen) => prefix.startsWith('before') ? [] : actions.map((action, index) => item({ id: `artifact:${index}${action.label.replace(/\W/g, '').slice(0, 6)}`, kind: 'artifact', section: 'artifacts',
+  title: action.label, action: { ...action, index }, createdBy: 'system:artifacts', ...(seen ? { seenAt: now - 30 * MIN } : { unseen: true }) }));
+
+// #1555: a question with its own evidence, in a task that also keeps artifacts.
 const evidence = [shot('shots/autonomy-desktop.png', 'Autonomy · desktop'), shot('shots/autonomy-phone.png', 'Autonomy · phone'),
   shot('shots/autonomy-limits.png', 'Spending limits'), { kind: 'open', label: 'Design notes', target: 'docs/autonomy.md', artifact: 'review-docs/autonomy.md' }];
 const form = '{"label": "Approve the Autonomy screens?", "options": ["Approve", "Needs changes"]}';
 const askText = 'The Autonomy page, rebuilt from your notes: one switch per rule, limits beside it.\n\n```form\n' + form + '\n```';
-const reviewEvidence = [{ ...shot('shots/apps-accounts.png', 'Apps · accounts'), index: 0 }, { kind: 'run', label: 'Start the console', command: 'npm start', server: true, index: 1 }];
-
-const todos = { now: { text: 'Waiting on your answer', at: now - 5 * MIN, state: 'do/waiting/human' }, reviewsForYou: [], unseen: 2, items: [
+const info1 = { caption: 'Settings → Autonomy: one switch per rule', actions: [shot('shots/autonomy-desktop.png', 'Autonomy'), shot('shots/autonomy-limits.png', 'Limits'), run('Start the console', 'npm start')] };
+const todos1 = { now: { text: 'Waiting on your answer', at: now - 5 * MIN, state: 'do/waiting/human' }, reviewsForYou: [], unseen: 4, items: [
+  ...artifactItems(info1.actions),
   item({ id: 'form:ask-14:0', kind: 'question', section: 'you', owner: 'you', title: 'Approve the Autonomy screens?', createdBy: 'system:asks', messageId: 'ask-14', mayDecide: true, open: true, wait: true,
     form, body: 'The Autonomy page, rebuilt from your notes: one switch per rule, limits beside it.', attachments: evidence,
     dismiss: 'not-now', dismissRoute: { method: 'POST', path: '/api/tasks/t1/status/form%3Aask-14%3A0/dismiss' } }),
@@ -52,27 +62,39 @@ const todos = { now: { text: 'Waiting on your answer', at: now - 5 * MIN, state:
   item({ id: 'w2', title: 'Apps: several accounts per app', status: 'working' }),
   item({ id: 'w3', title: 'Read the current Settings code', status: 'done', done: true, seenAt: now - 30 * MIN }),
 ] };
-const messages = [
+const messages1 = [
   { id: 'm0', role: 'user', text: 'Rebuild the Autonomy settings page from my notes, and let Apps hold several accounts.', ts: now - 120 * MIN },
   { id: 'a3', role: 'agent', text: 'Read the Settings code; the Autonomy page now has one switch per rule. Screens next.', ts: now - 70 * MIN },
   { id: 'ask-14', role: 'agent', text: askText, ts: now - 5 * MIN, asks: true, attachments: evidence },
 ];
 
-// The Review variant: the same task waiting in Review, its review info under Needs you.
-const reviewTodos = { now: { text: '', at: now, state: '' }, reviewsForYou: ['t2'], unseen: 0, items: [
-  item({ id: 'review:t2', kind: 'review', section: 'you', owner: 'you', title: 'Review and confirm', createdBy: 'system:asks', mayDecide: true, open: true, requestId: 't2', attachments: reviewEvidence }),
+// #1556: in Review, a step of the person's still open: the Review item points at the artifacts.
+const info2 = { caption: 'Apps → an app with two accounts; a task picks one', actions: [shot('shots/apps-accounts.png', 'Apps · accounts'), shot('shots/apps-picker.png', 'Account picker'),
+  shot('shots/apps-phone.png', 'Phone'), { kind: 'open', label: 'Test report', target: 'reports/apps.html', artifact: 'review-reports/apps.html' }, run('Start the console', 'npm start')] };
+const todos2 = { now: { text: '', at: now, state: '' }, reviewsForYou: ['t2'], unseen: 5, items: [
+  ...artifactItems(info2.actions),
+  item({ id: 'gh', section: 'you', owner: 'you', title: 'Allow the GitHub app on the new org', body: 'In **GitHub → Settings → Applications**, approve tavya.' }),
+  item({ id: 'review:t2', kind: 'review', section: 'you', owner: 'you', title: 'Review and confirm', createdBy: 'system:asks', mayDecide: true, open: true, requestId: 't2' }),
   item({ id: 'w1', title: 'Apps: several accounts per app', status: 'done', done: true, unseen: true }),
 ] };
+// #1540: finished; its artifacts new to this reader.
+const info4 = { caption: 'Pricing page: three plans, yearly toggle', actions: [shot('shots/pricing.png', 'Pricing'), shot('shots/autonomy-phone.png', 'Phone'), { kind: 'open', label: 'https://tavya.io/pricing', target: 'https://tavya.io/pricing' }] };
+const todos4 = { now: { text: '', at: now, state: '' }, reviewsForYou: [], unseen: 3, items: [
+  ...artifactItems(info4.actions),
+  item({ id: 'w1', title: 'Pricing page copy', status: 'done', done: true, seenAt: now - DAY }),
+  item({ id: 'w2', title: 'Yearly toggle', status: 'done', done: true, seenAt: now - DAY }),
+] };
+// #1541: the same finished task with every artifact seen: they fold.
+const todos6 = { ...todos4, unseen: 0, items: [...artifactItems(info4.actions, true), ...todos4.items.filter((i) => i.section !== 'artifacts')] };
 
 (async () => {
   const browser = await launch();
-  // Render the evidence screens into the out dir (and serve them as the saved copies).
   const files = {};
   {
     const p = await browser.newPage();
-    for (const [name, s] of Object.entries(SCREENS)) {
-      await p.setViewportSize({ width: s.w, height: s.h });
-      await p.setContent(s.body(false));
+    for (const [name, [w, h, title, phone, table]] of Object.entries(SCREENS)) {
+      await p.setViewportSize({ width: w, height: h });
+      await p.setContent(page(title, phone, table));
       files[name] = await p.screenshot();
     }
     await p.close();
@@ -82,16 +104,27 @@ const reviewTodos = { now: { text: '', at: now, state: '' }, reviewsForYou: ['t2
   const tasks = [
     record('t1', 1555, 'Autonomy screens', { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', detail: askText } }),
     record('t2', 1556, 'Apps: several accounts per app', { stage: 'review', status: 'waiting', waitingFor: { kind: 'human' } }),
-    record('t3', 1557, 'Pricing page copy', { stage: 'do', status: 'active' }),
+    record('t4', 1540, 'Pricing page', { stage: 'done', status: 'done' }),
+    record('t6', 1541, 'Pricing page (all seen)', { stage: 'done', status: 'done' }),
   ];
-  const view1 = () => taskView(tasks[0], { num: 1555, stage: 'do', status: 'waiting', branch: 'tavya/t1', targetBranch: 'master', editableParams: [], agents: {}, worldAvailable: true,
-    waitingFor: { kind: 'human', detail: askText, audience: ['@creator'] },
-    actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true, args: [{ name: 'text' }] }], messages, todos });
-  const view2 = () => taskView(tasks[1], { num: 1556, stage: 'review', status: 'waiting', branch: 'tavya/t2', targetBranch: 'master', editableParams: [], agents: {}, worldAvailable: true,
-    reviewInfo: { caption: 'Apps → an app with two accounts', actions: [{ kind: 'open', label: 'Apps · accounts', target: 'shots/apps-accounts.png', artifact: 'review-shots/apps-accounts.png' }, { kind: 'run', label: 'Start the console', command: 'npm start', server: true }] },
-    actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }, { name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true, args: [{ name: 'text' }] }],
-    messages: [{ id: 'm0', role: 'user', text: 'Let Apps hold several accounts per app.', ts: now - 90 * MIN },
-      { id: 'a2', role: 'agent', text: 'Done: an app lists each account, and a task picks one. Ready for your review.', ts: now - 10 * MIN }], todos: reviewTodos });
+  const cards = { t1: todos1, t2: todos2, t4: todos4, t6: todos6 };
+  for (const card of Object.values(cards)) card.unseen = card.items.filter((it) => it.unseen).length;
+  const fresh = JSON.parse(JSON.stringify(cards));
+  const reset = () => Object.keys(cards).forEach((id) => { cards[id] = JSON.parse(JSON.stringify(fresh[id])); });
+  const followUp = { name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true, args: [{ name: 'text' }] };
+  const base = (t, extra) => taskView(t, { num: t.num, branch: `tavya/${t.id}`, targetBranch: 'master', editableParams: [], agents: {}, worldAvailable: true, ...extra });
+  const done = (t, info) => base(t, { stage: 'done', status: 'done', reviewInfo: info, actions: [followUp], todos: cards[t.id],
+    messages: [{ id: 'm0', role: 'user', text: 'Write the pricing page.', ts: now - 3 * DAY }, { id: 'a1', role: 'agent', text: 'Landed: three plans and a yearly toggle.', ts: now - 2 * DAY }] });
+  const views = {
+    t1: () => base(tasks[0], { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', detail: askText, audience: ['@creator'] }, reviewInfo: info1, actions: [followUp], messages: messages1, todos: cards.t1 }),
+    t2: () => base(tasks[1], { stage: 'review', status: 'waiting', reviewInfo: info2, todos: cards.t2,
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }, followUp],
+      messages: [{ id: 'm0', role: 'user', text: 'Let Apps hold several accounts per app.', ts: now - 90 * MIN },
+        { id: 'a2', role: 'agent', text: 'Done: an app lists each account, and a task picks one. Ready for your review.', ts: now - 10 * MIN }] }),
+    t4: () => done(tasks[2], info4),
+    t6: () => done(tasks[3], info4),
+  };
+  const infos = { t1: info1, t2: info2, t4: info4, t6: info4 };
   const forMe = { t1: ['escalated'], t2: ['review-requested'] };
   const search = (q) => {
     const mine = /(^|\s)for:me\b/.test(q);
@@ -99,20 +132,26 @@ const reviewTodos = { now: { text: '', at: now, state: '' }, reviewsForYou: ['t2
     return { tasks: listed, total: listed.length, offset: 0, limit: 200, tags: [], projects: [{ id: 'p', name: 'tavya', slug: 'tavya', organizationId: 'o' }],
       ...(mine ? { reasons: Object.fromEntries(listed.map((t) => [t.id, forMe[t.id]])) } : {}), mine: forMe };
   };
-  const opened = (target) => ({ kind: 'open', url: `/evidence/${path.basename(target)}`, external: false, name: path.basename(target),
-    mediaType: target.endsWith('.png') ? 'image/png' : 'text/markdown', artifact: `review-${target}` });
+  const opened = (target) => /^https?:/.test(target) ? { kind: 'open', url: target, external: true }
+    : { kind: 'open', url: `/evidence/${path.basename(target)}`, external: false, name: path.basename(target),
+      mediaType: target.endsWith('.png') ? 'image/png' : target.endsWith('.html') ? 'text/html' : 'text/markdown', artifact: `review-${target}` };
   const api = (p, req, url) => {
-    if (p === '/api/tasks/t1') return view1();
-    if (p === '/api/tasks/t2') return view2();
-    if (p === '/api/tasks/t1/status') return todos;
-    if (p === '/api/tasks/t2/status') return reviewTodos;
+    const id = p.match(/^\/api\/tasks\/(t\d)/)?.[1];
+    if (id && p === `/api/tasks/${id}`) return views[id]();
+    if (id && p === `/api/tasks/${id}/status`) return cards[id];
+    if (id && p === `/api/tasks/${id}/status/seen`) {
+      const { ids, seen } = req.postDataJSON();
+      for (const it of cards[id].items) if (ids.includes(it.id)) Object.assign(it, seen === false ? { unseen: true, seenAt: undefined } : { unseen: false, updated: false, seenAt: Date.now() });
+      cards[id].unseen = cards[id].items.filter((it) => it.unseen).length;
+      return cards[id];
+    }
     if (p === '/api/organizations/o/search' || p === '/api/search' && url.searchParams.get('countBy') !== 'project') return search(url.searchParams.get('q') || '');
     if (p === '/api/search') return { total: 2, counts: { p: 2 }, organizations: { o: 2 } };
     if (p === '/api/inbox') return [];
-    const att = p.match(/^\/api\/tasks\/(t\d)\/(?:status\/[^/]+\/attachment|review-action)$/);
+    const att = p.match(/^\/api\/tasks\/(t\d)\/(status\/([^/]+)\/attachment|review-action)$/);
     if (att) {
       const body = req.postDataJSON() || {};
-      const list = att[1] === 't1' ? evidence : view2().reviewInfo.actions;
+      const list = att[2] === 'review-action' ? infos[att[1]].actions : evidence;
       const action = body.target ? list.find((a) => a.target === body.target) : list[Number(body.index)];
       return opened(action?.target || 'shots/autonomy-desktop.png');
     }
@@ -122,49 +161,45 @@ const reviewTodos = { now: { text: '', at: now, state: '' }, reviewsForYou: ['t2
   };
 
   const sizes = [['desktop', { width: 1280, height: 800 }], ['phone', { width: 390, height: 844 }]];
-  for (const [name, viewport] of sizes) {
-    const context = await browser.newContext({ serviceWorkers: 'block', viewport, deviceScaleFactor: 2, ...(name === 'phone' ? { isMobile: true, hasTouch: true } : {}) });
+  for (const [size, viewport] of sizes) {
+    const context = await browser.newContext({ serviceWorkers: 'block', viewport, deviceScaleFactor: 2, ...(size === 'phone' ? { isMobile: true, hasTouch: true } : {}) });
     await fakeConsole(context, { project, tasks, schema: [{ name: 'software-dev', params: [{ name: 'prompt', type: 'text', label: 'Prompt', scopes: ['task'], bind: 'prompt' }], stages: [{ key: 'do', label: 'Working' }] }], api });
     await context.route('http://console.test/evidence/**', (route) => {
       const file = path.basename(new URL(route.request().url()).pathname);
-      return files[file] ? route.fulfill({ body: files[file], contentType: 'image/png' }) : route.fulfill({ body: '# Design notes\n\nOne switch per rule.', contentType: 'text/markdown' });
+      return files[file] ? route.fulfill({ body: files[file], contentType: 'image/png' }) : route.fulfill({ body: '# Notes\n\nOne switch per rule.', contentType: 'text/markdown' });
     });
     const page = await context.newPage();
     page.on('pageerror', (error) => console.error('page:', error.message));
-    const settle = async () => { await page.waitForTimeout(900); };
-    // A page the console is itself navigating may abort the first try.
     const go = async (url) => { try { await page.goto(url); } catch { await page.waitForTimeout(300); await page.goto(url); } };
+    const snap = async (name, wait) => {
+      if (wait) await page.locator(wait).first().waitFor({ timeout: 6000 }).catch(() => console.error(`${prefix}${size}-${name}: no ${wait}`));
+      await page.waitForTimeout(900);
+      await page.screenshot({ path: path.join(out, `${prefix}${size}-${name}.png`) });
+    };
+    const task = (num, tab = '') => go(`http://console.test/org/tavya/tasks/${num}${tab}`);
+    reset();
 
-    // 1. The task page: the asking message (conversation) and, on desktop, the rail's card.
-    await go('http://console.test/org/tavya/tasks/1555');
-    await page.locator('.msg-evidence').first().waitFor();
-    await settle();
-    await page.screenshot({ path: path.join(out, `${name}-task-page.png`) });
-    if (name === 'desktop') {
-      const card = page.locator('#task-status');
-      if (await card.count()) await card.screenshot({ path: path.join(out, `${name}-status-card.png`) });
-      // Clicking a thumbnail opens the viewer on it, ← → through the others.
-      await page.locator('#task-status .ask-evidence .status-att-thumb').first().click();
-      await page.waitForTimeout(800);
-      await page.screenshot({ path: path.join(out, `${name}-viewer.png`) });
-      await page.keyboard.press('Escape');
+    await task(1555); await snap('1-ask-task-page', '.msg-text');
+    await task(1555, '/status'); await snap('2-ask-status-tab', '#todo-ov-list li');
+    if (size === 'desktop') {
+      await task(1555);
+      const thumb = page.locator('#task-status [data-todo-id="form:ask-14:0"] .status-att-thumb').first();
+      await thumb.waitFor({ timeout: 6000 }).catch(() => console.error('no thumbnail to open'));
+      if (await thumb.count()) { await thumb.click(); await page.waitForTimeout(800); await snap('3-viewer'); await page.keyboard.press('Escape'); }
     }
-    // 2. The Status tab (on a phone, the way to the card).
-    await go('http://console.test/org/tavya/tasks/1555/status');
-    await page.locator('.todo-ov-evidence, .todo-ov-item .ask-evidence').first().waitFor();
-    await settle();
-    await page.screenshot({ path: path.join(out, `${name}-status-tab.png`) });
-    // 3. For you: the row carries the ask's evidence, and the Review's.
-    await go('http://console.test/org?q=for%3Ame');
-    await page.locator('.row-evidence').first().waitFor({ timeout: 8000 }).catch(() => console.error('no row evidence'));
-    await settle();
-    await page.screenshot({ path: path.join(out, `${name}-for-you.png`) });
-    // 4. The Review under Needs you.
-    // (A phone has no rail: its Review is the Status tab's foot, as before.)
-    await go(`http://console.test/org/tavya/tasks/1556${name === 'phone' ? '/status' : ''}`);
-    await page.locator('.alldone-evidence, [data-todo-id="review:t2"], .status-foot').first().waitFor({ timeout: 8000 }).catch(() => console.error('no review evidence'));
-    await settle();
-    await page.screenshot({ path: path.join(out, `${name}-review.png`) });
+    await go('http://console.test/org?q=for%3Ame'); await snap('4-for-you', '.task-row');
+    await task(1556); await snap('5-review-task-page', '.msg-text');
+    await task(1556, '/status'); await snap('6-review-status-tab', '#todo-ov-list li');
+    await task(1540); await snap('7-finished-task-page', '.msg-text');
+    await task(1540, '/status'); await snap('8-finished-status-tab', '#todo-ov-list li');
+    await task(1541); await snap('9-all-seen-task-page', '.msg-text');
+    await task(1541, '/status'); await snap('10-all-seen-status-tab', '#todo-ov-list li');
+    // Marking all as seen from the card folds them (desktop) / from the tab (phone).
+    if (await page.locator('[data-status-seen-all="artifacts"]').count() === 0) {
+      await task(1540, size === 'phone' ? '/status' : '');
+      const all = page.locator('[data-status-seen-all="artifacts"]').first();
+      if (await all.count()) { await all.click(); await snap('11-after-mark-all-seen'); }
+    }
     await context.close();
   }
   await browser.close();
