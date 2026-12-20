@@ -2297,7 +2297,8 @@ export class Gateway {
     const token = header?.startsWith('Bearer ') ? header.slice(7) : '';
     if (!token || isAppBearer(token)) return undefined;
     const record = await this.deps.tokens.verify(token);
-    if (!record?.taskId || record.kind !== 'agent') return undefined;
+    // A turn's token, held by the task's agent (whoever granted its authority: TokenAuthority.mint).
+    if (!record?.taskId || record.taskId === '*' || record.kind !== 'agent') return undefined;
     return { kind: 'task', taskId: record.taskId, token };
   }
 
@@ -2458,7 +2459,9 @@ export class Gateway {
           });
           wssRelay.handleUpgrade(req, socket, head, (ws) => {
             ws.on('error', () => {});
-            if (!admitted) { ws.close(undecided ? 1013 : 4401, undecided ? 'try again later' : 'sign in to tavya'); return; }
+            // A task's computer is no person to sign in: it is told its turn's token was refused.
+            if (!admitted) { ws.close(undecided ? 1013 : 4401, undecided ? 'try again later'
+              : url.pathname === '/ws/relay/task' ? 'tavya refused this turn’s token' : 'sign in to tavya'); return; }
             if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
               () => this.relaySignIn(admitted.userId, admitted.signIn), clientAddress(req));
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
