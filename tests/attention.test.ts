@@ -4,6 +4,10 @@ import { Store } from '../src/store/db.js';
 import { AttentionLedger, attentionReport, personWait } from '../src/platform/attention.js';
 import { askSignature, failureCause, parseJudgment, sameAsk, saysAgentWasWrong } from '../src/domain/attention.js';
 import { touchesBetween } from '../src/store/attention.js';
+import { ModelTextError } from '../src/agent/explanation.js';
+import { judgeOutage, JUDGE_MAX_TRIES } from '../src/domain/attention.js';
+import { DEFAULT_THRESHOLDS } from '../src/domain/metrics.js';
+import { evaluateThresholds, MetricsLedger, metricsReport } from '../src/platform/metrics.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
 import { lifecycleEventPayload } from '../src/domain/view-publication.js';
 
@@ -320,9 +324,10 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.event(other.id, 'task.transition-requested', { signal: 'retry', by: OWNER, person: OWNER }, f.at(NOW - DAY + 30 * MIN));
       await f.say(secret.id, OWNER, 'You forgot the budget', f.at(NOW - 2 * DAY));
       await f.ledger.project();
+      await new MetricsLedger(f.store, { now: () => NOW }).project();
       const report = await attentionReport(f.store, f.organization.id, { days: 7, now: NOW, coverageFrom: NOW - 30 * DAY,
         readable: (projectId) => projectId === f.web.id });
-      expect(report.totals).toMatchObject({ touches: 4, avoidable: 3, necessary: 0, unsure: 1, completed: 1, perTask: 4 });
+      expect(report.totals).toMatchObject({ touches: 4, avoidable: 3, necessary: 0, unsure: 1, landed: 1, perTask: 4 });
       expect(report.totals.waitedMs).toBe(30 * MIN + 90 * MIN + 30 * MIN);
       expect(report.kinds.map((k) => [k.kind, k.touches])).toEqual([['retry', 2], ['question', 1], ['message', 1]]);
       // Avoidable causes first, the biggest on top, each with example tasks.
@@ -339,12 +344,12 @@ describe.each(BACKENDS)('%s', (name) => {
       expect(report.projects.map((p) => p.name).sort()).toEqual(['Another project', 'Web']);
       expect(report.people.map((p) => [p.id, p.touches])).toEqual([[OWNER, 3], [DEV, 1]]);
       expect(report.weeks).toHaveLength(12);
-      expect(report.weeks.at(-1)).toMatchObject({ touches: 4, completed: 1, covered: true });
+      expect(report.weeks.at(-1)).toMatchObject({ touches: 4, landed: 1, covered: true });
       expect(report.weeks[0]).toMatchObject({ touches: 0, covered: false });
       expect(report.judgedBy).toEqual({ rule: 3, model: 0, none: 1 });
       // Filters: one project, one person.
       const web = await attentionReport(f.store, f.organization.id, { days: 7, now: NOW, projectId: f.web.id });
-      expect(web.totals).toMatchObject({ touches: 2, completed: 1 });
+      expect(web.totals).toMatchObject({ touches: 2, landed: 1 });
       expect(web.projects).toHaveLength(2);
       const dev = await attentionReport(f.store, f.organization.id, { days: 7, now: NOW, userId: DEV });
       expect(dev.totals.touches).toBe(1);
@@ -359,7 +364,7 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.say(t.id, OWNER, 'You forgot the footer', f.at(NOW - DAY + 30 * MIN));
       await f.ledger.project();
       const asked: string[] = [];
-      const judged = await f.ledger.judge(async (_org, _touch, _prompt, input) => { asked.push(input); return '1 taste 0.7\n2 could-find-out 0.9'; });
+      const judged = await f.ledger.judge(async (_org, _prompt, input) => { asked.push(input); return '1 taste 0.7\n2 could-find-out 0.9'; });
       expect(judged).toBe(1);
       expect(asked[0]).toMatch(/^1\. \[questions, answer\] "Should the hero say/);
       expect((await f.touches()).map((t) => [t.cause, t.judgedBy, t.confidence])).toEqual([['taste', 'model', 0.7], ['agent-wrong', 'rule', 0.7]]);
@@ -371,6 +376,168 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.ledger.judge(async () => { calls++; return undefined; });
       await f.ledger.judge(async () => { calls++; return '1 taste 0.5'; });
       expect(calls).toBe(1);
+      await f.store.close();
+    });
+
+    // #1627: one batch the model failed on every hour (newest first, the whole
+    // organization held after it) left 64 touches unjudged for five days.
+    it('tries a touch the model failed on alone, gives it up after three tries, and never lets it hold back the rest (#1627)', async () => {
+      const f = await seed();
+      let clock = NOW;
+      const ledger = new AttentionLedger(f.store, { now: () => clock });
+      const t = await f.task(f.web.id, 'Many follow-ups');
+      // 25 follow-ups, an hour apart; the newest is one the model cannot answer.
+      for (let i = 0; i < 25; i++) await f.say(t.id, OWNER, i === 24 ? 'POISON please rename it' : `Also do step ${i} of the plan`, f.at(NOW - 2 * DAY + i * 60 * MIN));
+      await ledger.project();
+      const calls: number[] = [];
+      const ask = async (_org: string, _prompt: string, input: string) => {
+        const lines = input.split('\n');
+        calls.push(lines.length);
+        if (input.includes('POISON')) throw new ModelTextError('openrouter explanation API returned no text (content_filter)');
+        return lines.map((_, index) => `${index + 1} direction 0.6`).join('\n');
+      };
+      // Pass 1: the 20 newest fail together (the poison is among them); the other 5 are judged; no hold.
+      expect(await ledger.judge(ask)).toBe(5);
+      expect(calls).toEqual([20, 5]);
+      expect((await ledger.judgeStatus(f.organization.id)).heldUntil).toBeUndefined();
+      // Pass 2, at once: each of the 20 alone; 19 are judged, the poison fails only itself.
+      calls.length = 0;
+      expect(await ledger.judge(ask)).toBe(19);
+      expect(calls).toEqual(Array(20).fill(1));
+      // Pass 3: its third try; then it is given up, and nobody asks the model about it again.
+      clock += 1000;
+      expect(await ledger.judge(ask)).toBe(0);
+      calls.length = 0;
+      clock += 2 * 3600_000;
+      expect(await ledger.judge(ask)).toBe(0);
+      expect(calls).toEqual([]);
+      const touches = await f.touches();
+      expect(touches.filter((touch) => touch.judgedBy === 'model')).toHaveLength(24);
+      expect(touches.filter((touch) => touch.judgedBy === 'none').map((touch) => [touch.detail, touch.judgeTries])).toEqual([['POISON please rename it', JUDGE_MAX_TRIES]]);
+      const report = await attentionReport(f.store, f.organization.id, { days: 7, now: clock });
+      expect(report.judgedBy).toEqual({ rule: 0, model: 24, none: 1 });
+      expect(report.judge).toMatchObject({ gaveUp: 1, error: 'openrouter explanation API returned no text (content_filter)' });
+      expect(report.judge.okAt).toBeLessThan(report.judge.failedAt!);
+      await f.store.close();
+    });
+
+    it('rests the organization an hour on an outage (no key, credit, rate limit, the provider down), counting it against no touch', async () => {
+      expect(judgeOutage(new ModelTextError('openrouter explanation API 402: Insufficient credits', 402))).toBe(true);
+      expect(judgeOutage(new ModelTextError('openrouter explanation API 429: Rate limited', 429))).toBe(true);
+      expect(judgeOutage(new ModelTextError('openrouter explanation API 503: down', 503))).toBe(true);
+      expect(judgeOutage(new TypeError('fetch failed'))).toBe(true);
+      expect(judgeOutage(new ModelTextError('openrouter explanation API 400: bad request', 400))).toBe(false);
+      expect(judgeOutage(new ModelTextError('openrouter explanation API returned no text'))).toBe(false);
+      const f = await seed();
+      let clock = NOW;
+      const ledger = new AttentionLedger(f.store, { now: () => clock });
+      const t = await f.task(f.web.id, 'Copy');
+      await f.say(t.id, OWNER, 'Use the blue logo', f.at(NOW - DAY));
+      await f.say(t.id, OWNER, 'And a bigger header', f.at(NOW - DAY + 60 * MIN));
+      await ledger.project();
+      let calls = 0;
+      const outage = async () => { calls++; throw new ModelTextError('openrouter explanation API 402: Insufficient credits', 402); };
+      expect(await ledger.judge(outage)).toBe(0);
+      expect(await ledger.judgeStatus(f.organization.id)).toEqual({ failedAt: clock, error: 'openrouter explanation API 402: Insufficient credits', heldUntil: clock + 3600_000 });
+      await ledger.judge(outage);
+      expect(calls).toBe(1);
+      expect((await f.touches()).map((touch) => touch.judgeTries ?? 0)).toEqual([0, 0]);
+      // No key: the same, and said.
+      clock += 3600_001;
+      expect(await ledger.judge(async () => undefined)).toBe(0);
+      expect(await ledger.judgeStatus(f.organization.id)).toMatchObject({ error: 'The organization has no API key for its Explain model', noKey: true });
+      // The hour over and the key back: everything is judged, and the hold is gone.
+      clock += 3600_001;
+      expect(await ledger.judge(async () => '1 direction 0.6\n2 taste 0.5')).toBe(2);
+      const status = await ledger.judgeStatus(f.organization.id);
+      expect(status.okAt).toBe(clock);
+      expect(status.heldUntil).toBeUndefined();
+      // A touch the model leaves out of its answer counts one try, and is asked again alone.
+      await f.say(t.id, OWNER, 'Make the footer smaller', f.at(NOW - 30 * MIN));
+      await f.say(t.id, OWNER, 'Use serif for headings', f.at(NOW - 10 * MIN));
+      await ledger.project();
+      const asked: string[] = [];
+      expect(await ledger.judge(async (_o, _p, input) => { asked.push(input); return '1 taste 0.6'; })).toBe(1);
+      expect(await ledger.judge(async (_o, _p, input) => { asked.push(input); return '1 taste 0.6'; })).toBe(1);
+      expect(asked.map((input) => input.split('\n').length)).toEqual([2, 1]);
+      await f.store.close();
+    });
+
+    it('divides by the tasks the metrics count as landed, so the page and the attentionPerTask alert agree (#1627)', async () => {
+      const f = await seed();
+      // Shipped work: a pull request's task and a report, each with a touch.
+      const work = await f.task(f.web.id, 'Feature');
+      const report = await f.task(f.web.id, 'Report');
+      // Not work the metrics count: an Ask chat and tavya's own smoke check.
+      const chat = await f.task(f.web.id, 'Ask', { computer: { provider: 'none' } });
+      const smoke = await f.task(f.web.id, 'Smoke check 2026-12-02T10:00Z');
+      await f.view(work.id, { status: 'active' }, f.at(NOW - 3 * DAY));
+      await f.ask(work.id, 'Which colour?', f.at(NOW - 3 * DAY + MIN));
+      await f.say(work.id, OWNER, 'Blue', f.at(NOW - 3 * DAY + 30 * MIN));
+      await f.view(work.id, { stage: 'done', status: 'done', pr: { number: 1 } }, f.at(NOW - 2 * DAY));
+      await f.view(report.id, { status: 'active' }, f.at(NOW - 3 * DAY));
+      await f.say(report.id, OWNER, 'Also cover December', f.at(NOW - 2 * DAY));
+      await f.view(report.id, { stage: 'done', status: 'done' }, f.at(NOW - DAY));
+      for (const other of [chat, smoke]) {
+        await f.view(other.id, { status: 'active' }, f.at(NOW - 2 * DAY));
+        await f.view(other.id, { stage: 'done', status: 'done' }, f.at(NOW - 2 * DAY + MIN));
+      }
+      // A question answered in the chat: people's attention, counted, but not per landed task.
+      await f.ask(chat.id, 'Which city should the report cover?', f.at(NOW - 2 * DAY + 2 * MIN));
+      await f.say(chat.id, OWNER, 'London', f.at(NOW - 2 * DAY + 3 * MIN));
+      await f.ledger.project();
+      await new MetricsLedger(f.store, { now: () => NOW }).project();
+      const page = await attentionReport(f.store, f.organization.id, { days: 7, now: NOW });
+      const metrics = await metricsReport(f.store, f.organization.id, { days: 7, now: NOW });
+      const alert = (await evaluateThresholds(f.store, f.organization.id, DEFAULT_THRESHOLDS, NOW)).find((finding) => finding.rule === 'attentionPerTask')!;
+      expect(page.totals).toMatchObject({ touches: 3, inChats: 1, landed: 2, perTask: 1 });
+      expect(metrics.attention.perLanded.now).toBe(1);
+      expect(metrics.attention.inChats.now).toBe(1);
+      expect(alert.value).toBe(1);
+      expect(alert.summary).toMatch(/^Last 7 days: 1\.00 touches per landed task \(2 landed\) vs — \(0 landed\) the 7 days before \(1 more in Ask and co-ordinator chats, not counted per task\)/);
+      // Both touches are follow-ups nobody judged yet: the alert says so.
+      expect(alert.summary).toMatch(/; 2 of the 2 touches of the last 7 days are not judged avoidable or necessary yet \(0 the 7 days before; the model has not judged any\)$/);
+      await f.store.close();
+    });
+
+    it('wakes the CEO when touches stay unjudged, saying why the model failed', async () => {
+      const f = await seed();
+      const ledger = new AttentionLedger(f.store, { now: () => NOW });
+      const t = await f.task(f.web.id, 'Chatty');
+      for (let i = 0; i < 5; i++) await f.say(t.id, OWNER, `Another idea number ${i}`, f.at(NOW - DAY + i * 10 * MIN));
+      await f.say(t.id, OWNER, 'A fresh one', f.at(NOW - 60 * MIN));
+      await ledger.project();
+      await ledger.judge(async () => { throw new ModelTextError('openrouter explanation API 401: User not found.', 401); });
+      const finding = async () => (await evaluateThresholds(f.store, f.organization.id, DEFAULT_THRESHOLDS, NOW)).find((entry) => entry.rule === 'attentionUnjudged')!;
+      // Five answered more than 6 h ago; the one of an hour ago is not late yet.
+      expect(await finding()).toMatchObject({ firing: true, value: 5, examples: [t.id] });
+      expect((await finding()).summary).toBe('5 touches answered more than 6 h ago are not judged avoidable or necessary (the oldest 2026-12-02 12:00 UTC, in 1 task); '
+        + 'the model has not judged any; it last failed at 2026-12-03 12:00 UTC: openrouter explanation API 401: User not found.');
+      await ledger.judge(async () => '1 direction 0.6');
+      // Still held for the hour: nothing judged, still firing.
+      expect((await finding()).firing).toBe(true);
+      await new AttentionLedger(f.store, { now: () => NOW + 3600_001 }).judge(async (_o, _p, input) => input.split('\n').map((_, i) => `${i + 1} direction 0.6`).join('\n'));
+      expect(await finding()).toMatchObject({ firing: false, value: 0 });
+      await f.store.close();
+    });
+
+    it('never alerts an organization that has no Explain key and never had judging, but does once judging worked (#1627)', async () => {
+      const f = await seed();
+      const ledger = new AttentionLedger(f.store, { now: () => NOW });
+      const t = await f.task(f.web.id, 'Chatty');
+      for (let i = 0; i < 6; i++) await f.say(t.id, OWNER, `Another idea number ${i}`, f.at(NOW - 2 * DAY + i * 10 * MIN));
+      await ledger.project();
+      const finding = async () => (await evaluateThresholds(f.store, f.organization.id, DEFAULT_THRESHOLDS, NOW)).find((entry) => entry.rule === 'attentionUnjudged')!;
+      // Before the judge has tried: nothing to say yet.
+      expect((await finding()).firing).toBe(false);
+      // No key, and never judged: told on the page, not alerted.
+      await ledger.judge(async () => undefined);
+      expect(await finding()).toMatchObject({ firing: false, value: 6 });
+      expect((await attentionReport(f.store, f.organization.id, { days: 7, now: NOW })).judge).toMatchObject({ noKey: true, gaveUp: 0 });
+      // Judging worked before (a touch the model judged), then the key went: alerted.
+      await f.store.db.prepare(`UPDATE attention_touches SET judgedBy = 'model', cause = 'direction', verdict = 'necessary', confidence = 0.6
+        WHERE detail = ?`).run('Another idea number 0');
+      expect(await finding()).toMatchObject({ firing: true, value: 5 });
       await f.store.close();
     });
   });
