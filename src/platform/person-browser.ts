@@ -52,7 +52,18 @@ export const CONSEQUENCE_KINDS = Object.keys(CONSEQUENCES) as Consequence[];
 
 const SETTINGS_PREFIX = 'person-browser:settings:';
 /** Another person's task was lent the owner's browser (decided, logged and counted once): judged again on each command without effect. */
-const lentKey = (owner: string, taskId: string) => `person-browser:lent:${owner}:${taskId}`;
+const lentKey = (owner: string, taskId: string) => `${LENT_PREFIX}${owner}:${taskId}`;
+const LENT_PREFIX = 'person-browser:lent:';
+
+/** A person's lending markers go: their sharing changed (every grant is new), or their account is erased. */
+export async function forgetLending(store: Pick<Store, 'kvEntries' | 'kvDelete'>, owner: string): Promise<void> {
+  for (const { key } of await store.kvEntries(`${LENT_PREFIX}${owner}:`)) await store.kvDelete(key);
+}
+
+/** A task ended: what it was lent is forgotten (a task continued later is decided, and logged, again). */
+export async function forgetTaskLending(store: Pick<Store, 'kvEntries' | 'kvDelete'>, taskId: string): Promise<void> {
+  for (const { key } of await store.kvEntries(LENT_PREFIX)) if (key.endsWith(`:${taskId}`)) await store.kvDelete(key);
+}
 const settingsKey = (userId: string) => `${SETTINGS_PREFIX}${userId}`;
 /** The browser's stored record (unreadable: nothing stored). */
 function parseStored(raw: string | undefined): Partial<StoredBrowser> {
@@ -346,10 +357,14 @@ export class PersonBrowser {
     for (let attempt = 0; attempt < 5; attempt++) {
       const raw = await this.deps.store.kvGet(key);
       const stored = await this.stored(userId);
+      const sharingWas = JSON.stringify(stored.sharing);
       edit(stored);
       // Stop all is the table's (setStopped): never copied into this record, so an Undo of it there is the browser's too.
       const { stopped: _table, ...record } = stored;
+      const sharingChanged = JSON.stringify(record.sharing) !== sharingWas;
       if (await this.deps.store.kvCompareAndSet(key, raw, JSON.stringify(record))) {
+        // What another person's task was lent was lent under the sharing that was: a changed one grants anew.
+        if (sharingChanged) await forgetLending(this.deps.store, userId);
         await this.pushPolicies(userId);
         return this.settings(userId);
       }

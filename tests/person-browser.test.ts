@@ -6,7 +6,7 @@ import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
-import { PersonBrowser, access, breachKey, normalizeSite, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, totalsFit } from '../src/platform/person-browser.js';
+import { PersonBrowser, access, breachKey, normalizeSite, forgetTaskLending, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, totalsFit } from '../src/platform/person-browser.js';
 import { PRESETS, PRESETS_ORDER, ROWS as AUTONOMY_ROWS } from '../src/domain/autonomy.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
 import { storeBackends } from './helpers/store-backends.js';
@@ -1476,6 +1476,14 @@ describe.each(storeBackends)('phase 3 review: lending is logged once per grant, 
     // Taken back (she no longer lends): it asks again, and a new grant is logged once more.
     await f.service.setSharing('ada', { people: null });
     expect((await f.run(borrowing.id, 'take_snapshot', { person: 'ada' })).status).not.toBe('done');
+    // Lent again: a new grant, logged (and counted) once more.
+    await f.service.setSharing('ada', { visibility: 'organization', people: { jane: 'use' } });
+    for (let n = 0; n < 3; n++) expect((await f.run(borrowing.id, 'take_snapshot', { person: 'ada' })).status).toBe('done');
+    expect((await f.autonomy.deps.actions!.list('ada', { row: 'lending' })).actions).toHaveLength(2);
+    // The task ends: nothing of its lending is kept.
+    expect((await f.store.kvEntries('person-browser:lent:')).length).toBe(1);
+    await forgetTaskLending(f.store, borrowing.id);
+    expect(await f.store.kvEntries('person-browser:lent:')).toEqual([]);
   });
 
   it('an action the extension reports after the fact while the brake is tripped is logged (it happened)', async () => {
