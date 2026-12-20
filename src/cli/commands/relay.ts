@@ -6,7 +6,7 @@ import { CliError, EXIT, bytes, interactive, table, type Output } from '../util.
 import { VERSION } from '../version.js';
 import { decider } from './personal.js';
 import { createBudget, DEFAULT_CAPS, startRelay, type RelayEvent, type RelayHandle } from '../../relay/tunnel.mjs';
-import { accountName, Credentials, type Account } from '../config.js';
+import { accountName, Credentials, matchAccounts, type Account } from '../config.js';
 import { login, pickAccount } from './auth.js';
 import { installService, realServiceHost, serviceArgs, servicePaths, ServiceError, uninstallService, type ServiceHost } from '../relay-service.js';
 import { exchangeForService, exchangeSupported, revokeCredential, serviceConfigDir, serviceCredentials, serviceSettings, writeServiceSettings } from '../service-accounts.js';
@@ -32,8 +32,9 @@ export async function relay(context: RelayContext, args: string[], out: Output, 
   if (sub === 'log') return log(await context.api(), out);
   if (sub === 'share') return share(await context.api(), out, flags);
   if (sub) throw new CliError(`unknown relay command "${sub}"\n${RELAY_HELP}`, EXIT.usage);
-  if (flags.install) return install(context.server, out, flags, context.store);
   if (flags.uninstall) return uninstall(context.server, out);
+  if (!context.bearer && context.accounts?.length) await signInNamed(context.server, context.store, context.accounts, out, flags);
+  if (flags.install) return install(context.server, out, flags, context.store);
   return run(context, out, flags);
 }
 
@@ -49,6 +50,28 @@ export interface RelayContext {
 }
 
 export { serviceConfigDir };
+
+/**
+ * `tavya relay --account nisada` works from any state (wiki features/person-devices § Exact commands): an account it names
+ * that is not signed in here signs in first, as that account only (another is refused and nothing saved), then it relays.
+ * With no terminal it says the exact command instead. A service waits out an ended sign-in of an account it knows.
+ */
+export async function signInNamed(server: string, store: Credentials, selectors: string[], out: Output, flags: Record<string, any>,
+  signIn: typeof login = login): Promise<void> {
+  for (const selector of selectors) {
+    const found = matchAccounts(store.accounts(server), selector);
+    if (found.length > 1) continue; // pickAccount refuses with the choices
+    const account = found[0];
+    if (account && (!account.signedOut || flags.service)) continue;
+    const name = account ? accountName(account, store.accounts(server)) : selector;
+    if (!interactive()) {
+      throw new CliError(`${account ? `${name}’s sign-in to ${server} ended` : `no account “${selector}” is signed in to ${server} here`}; `
+        + `run \`tavya login --account ${selector}\`, then \`tavya relay${flags.install ? ' --install' : ''} --account ${selector}\``, EXIT.auth);
+    }
+    process.stderr.write(`Sign in to ${server} as ${name} first.\n`);
+    await signIn(server, quiet(out), { browser: flags.browser !== false, credentials: store, account: account?.id ?? selector });
+  }
+}
 
 /**
  * Give the relay service its own sign-in for each account it serves (minted

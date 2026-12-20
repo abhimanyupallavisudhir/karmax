@@ -686,6 +686,84 @@ describe('a server without the multi-account additions (deployed before them)', 
   }, 40_000);
 });
 
+describe('`tavya relay --account <x>` from any state (wiki features/person-devices § Exact commands)', () => {
+  it('a device sign-in started for “nisada” names her on the page: approving as Ada is refused, as Nisada it signs in', async () => {
+    const start = await f.form('/oauth/device', { client_id: 'tavya-cli', name: 'laptop', account_hint: 'nisada' });
+    expect(start.status).toBe(200);
+    const shownToAda = await f.call('GET', `/api/oauth/device?code=${start.body.user_code}`, { cookie: f.cookie });
+    expect(shownToAda.body).toMatchObject({ forAnotherAccount: true, signInAs: 'nisada' });
+    expect((await f.call('POST', '/api/oauth/device/approve', { cookie: f.cookie }, { code: start.body.user_code })).status).toBe(403);
+    const shownToNisada = await f.call('GET', `/api/oauth/device?code=${start.body.user_code}`, { cookie: nisada.cookie });
+    expect(shownToNisada.body.forAnotherAccount).toBeUndefined();
+    expect(shownToNisada.body.signInAs).toBeUndefined();
+    expect((await f.call('POST', '/api/oauth/device/approve', { cookie: nisada.cookie }, { code: start.body.user_code })).status).toBe(200);
+    // Matched as the CLI matches: accents and case do not matter, a word of the email counts, another name does not.
+    const hinted = async (hint: string) => (await f.call('GET', `/api/oauth/device?code=${(await f.form('/oauth/device',
+      { client_id: 'tavya-cli', account_hint: hint })).body.user_code}`, { cookie: nisada.cookie })).body.forAnotherAccount ?? false;
+    expect(await hinted('NIṢĀDA')).toBe(false);
+    expect(await hinted('nisada@example.test')).toBe(false);
+    expect(await hinted('ada')).toBe(true);
+  }, 30_000);
+
+  it('`tavya login --account nisada` with only Ada here: confirmed as Ada it is refused, naming her, and nothing is saved; as Nisada it is added', async () => {
+    // Through a server that ignores the hint, so the CLI's own check is what refuses.
+    const old = await oldServer();
+    try {
+      const config = fresh();
+      expect((await login(config, f.cookie, [], { url: old.url })).code).toBe(0);
+      const wrong = await login(config, f.cookie, ['--account', 'nisada'], { url: old.url });
+      expect(wrong.code).toBe(3);
+      expect(wrong.stderr).toContain('Confirm in a browser signed in to tavya as nisada');
+      expect(wrong.stderr).toContain('that was Ada, not “nisada”; nothing was saved');
+      expect(Object.keys(stored(config, old.url).accounts)).toEqual([f.user.id]);
+      const right = await login(config, nisada.cookie, ['--account', 'nisada'], { url: old.url });
+      expect(right.code, right.stderr).toBe(0);
+      expect(Object.keys(stored(config, old.url).accounts).sort()).toEqual([f.user.id, nisada.user.id].sort());
+    } finally { await old.close(); }
+  }, 60_000);
+
+  it('with no terminal, `tavya relay --account nisada` (and --install) says the exact sign-in command instead of relaying as anyone else', async () => {
+    const config = fresh();
+    seed(config, [{ user: ada(), credential: await signIn(f.cookie) }], f.user.id);
+    for (const install of [false, true]) {
+      const run = await tavya(config, ['relay', ...(install ? ['--install'] : []), '--account', 'nisada']);
+      expect(run.code).toBe(3);
+      expect(run.stderr).toContain(`no account “nisada” is signed in to ${f.g.url} here; run \`tavya login --account nisada\`, then \`tavya relay${install ? ' --install' : ''} --account nisada\``);
+      expect(run.stderr).not.toContain('Routing');
+    }
+  }, 30_000);
+
+  it('on a terminal it signs in as the named account first (refusing another), then relays: signInNamed', async () => {
+    const config = fresh();
+    seed(config, [{ user: ada(), credential: await signIn(f.cookie) }], f.user.id);
+    const store = new Credentials(config, { keychain: false });
+    const tty = { stdin: process.stdin.isTTY, stderr: process.stderr.isTTY, ci: process.env.CI };
+    Object.assign(process.stdin, { isTTY: true }); Object.assign(process.stderr, { isTTY: true }); delete process.env.CI;
+    const asked: Array<string | undefined> = [];
+    try {
+      // The person confirms in the wrong browser first: refused, nothing saved, so the relay would not start.
+      const confirmAs = (cookie: string) => async (server: string, _out: any, options: any) => {
+        asked.push(options.account);
+        const start = await f.form('/oauth/device', { client_id: 'tavya-cli', account_hint: options.account });
+        const approved = await f.call('POST', '/api/oauth/device/approve', { cookie }, { code: start.body.user_code });
+        if (approved.status !== 200) throw new Error(`refused: ${approved.body.error}`);
+        return { id: nisada.user.id, server, active: true } as any;
+      };
+      const { signInNamed } = await import('../src/cli/commands/relay.js');
+      await expect(signInNamed(f.g.url, store, ['nisada'], output(true), {}, confirmAs(f.cookie)))
+        .rejects.toThrow('refused: This sign-in was started for another account');
+      expect(asked).toEqual(['nisada']);
+      // Already signed in as the named account: nothing is asked.
+      seed(config, [{ user: ada(), credential: await signIn(f.cookie) }, { user: nisada.user, credential: await signIn(nisada.cookie) }], f.user.id);
+      await signInNamed(f.g.url, new Credentials(config, { keychain: false }), ['nisada', 'ada'], output(true), {}, confirmAs(nisada.cookie));
+      expect(asked).toEqual(['nisada']);
+    } finally {
+      Object.assign(process.stdin, { isTTY: tty.stdin }); Object.assign(process.stderr, { isTTY: tty.stderr });
+      if (tty.ci !== undefined) process.env.CI = tty.ci;
+    }
+  }, 30_000);
+});
+
 /** In front of the gateway: answers as a tavya from before several accounts (no actsFor, no token exchange). */
 async function oldServer() {
   const seen: string[] = [];
@@ -697,7 +775,7 @@ async function oldServer() {
     req.on('end', () => {
       let body = Buffer.concat(chunks);
       // The older device endpoint knew no login_hint: it ignored it.
-      if (req.url === '/oauth/device') body = Buffer.from(new URLSearchParams([...new URLSearchParams(body.toString())].filter(([k]) => k !== 'login_hint')).toString());
+      if (req.url === '/oauth/device') body = Buffer.from(new URLSearchParams([...new URLSearchParams(body.toString())].filter(([k]) => k !== 'login_hint' && k !== 'account_hint')).toString());
       const upstream = http.request({ host: target.hostname, port: target.port, path: req.url, method: req.method,
         headers: { ...req.headers, host: target.host, 'content-length': String(body.length) } }, (answer) => {
         const parts: Buffer[] = [];

@@ -5,7 +5,7 @@ import type { ScopedToken } from '../platform/tokens.js';
 import { actorPrincipal, requireHumanSubject, type CallerIdentity } from '../platform/identity.js';
 import { allows, type Capability } from '../platform/capabilities.js';
 import { AppGrants, ceilingScope, type AppGrant, type AppGrantCeiling } from '../auth/app-grants.js';
-import { DEVICE_CODE_GRANT, OAuthError, OAuthServer, TOKEN_EXCHANGE_GRANT, type Approval } from '../auth/oauth-server.js';
+import { DEVICE_CODE_GRANT, OAuthError, OAuthServer, TOKEN_EXCHANGE_GRANT, deviceHintNames, type Approval } from '../auth/oauth-server.js';
 import { serveRemoteMcp, remoteMcpServerCard } from '../platform/remote-mcp.js';
 import { BRAND } from '../domain/brand.js';
 import { clientAddress } from './client-address.js';
@@ -185,7 +185,8 @@ export class OAuthRoutes {
       if (p === '/oauth/device') {
         json(res, 200, await this.deps.oauth.startDevice({ clientId: params.get('client_id') ?? undefined,
           name: params.get('name') ?? undefined, scope: params.get('scope') ?? undefined,
-          resource: this.resource(params, issuer), loginHint: params.get('login_hint') ?? undefined }, `${issuer}/device`), NO_STORE);
+          resource: this.resource(params, issuer), loginHint: params.get('login_hint') ?? undefined,
+          accountHint: params.get('account_hint') ?? undefined }, `${issuer}/device`), NO_STORE);
       } else if (p === '/oauth/token' && params.get('grant_type') === TOKEN_EXCHANGE_GRANT) {
         // A relay service's own sign-in (wiki features/cli-multi-account): audited as the person's.
         const client = await this.deps.oauth.client(params.get('client_id') ?? undefined);
@@ -343,10 +344,12 @@ export class OAuthRoutes {
       if (request === null) return true;
       if (!request) { json(res, 404, { error: 'That code is not valid or has expired.' }); return true; }
       // Who approves (the page says so, and offers another account); a code started for another account says that, never whose.
-      const { loginHint, ...shown } = request;
+      // An `account_hint` is what the person typed (`tavya relay --account nisada`): the page names it so they can switch.
+      const { loginHint, accountHint, ...shown } = request;
       const person = await this.deps.userName(subject.userId);
+      const other = (loginHint && loginHint !== subject.userId) || (accountHint && !deviceHintNames(accountHint, { id: subject.userId, ...person }));
       json(res, 200, { ...shown, approver: { name: person?.name ?? null, email: person?.email ?? null },
-        ...(loginHint && loginHint !== subject.userId ? { forAnotherAccount: true } : {}), levels: await this.levels() });
+        ...(other ? { forAnotherAccount: true } : {}), ...(other && accountHint ? { signInAs: accountHint } : {}), levels: await this.levels() });
       return true;
     }
     const device = p.match(/^\/api\/oauth\/device\/(approve|deny)$/);
@@ -354,7 +357,8 @@ export class OAuthRoutes {
       const body = await jsonBody(req);
       const approval = device[1] === 'deny' ? 'deny' as const : await this.approval(res, ctx, body);
       if (!approval) return true;
-      const decided = await this.oauthCall(res, () => this.deps.oauth.decideDevice(String(body.code ?? ''), limiter, approval));
+      const approver = approval === 'deny' ? undefined : await this.deps.userName(approval.userId);
+      const decided = await this.oauthCall(res, () => this.deps.oauth.decideDevice(String(body.code ?? ''), limiter, approval, approver));
       if (decided === null) return true;
       if (decided) await this.audit(ctx, `app-grant.device-${device[1] === 'deny' ? 'denied' : 'approved'}`,
         approval === 'deny' ? {} : { scope: ceilingScope(approval.ceiling) });
