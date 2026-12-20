@@ -1,4 +1,5 @@
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
+import { routeLabel, withAccessCaller } from '../world/access-holders.js';
 import type { HistoryArchive } from '../agent/history-archive.js';
 import { choosableResource } from '../domain/task-data.js';
 import { historyTime } from '../platform/task-history.js';
@@ -2386,7 +2387,8 @@ export class Gateway {
         req.once('end', () => { req.setTimeout(0); if (whole) clearTimeout(whole); });
         req.once('close', () => { if (whole) clearTimeout(whole); });
       }
-      void this.handle(req, res).catch((e) => this.fail(res, e, req));
+      // A world access this request takes is named by its route (a park that waits for it says so; tavya#1599).
+      void withAccessCaller(routeLabel(req.method, (req.url ?? '/').split('?')[0]!), () => this.handle(req, res)).catch((e) => this.fail(res, e, req));
     }, { exempt: (path) => path.startsWith(GITHUB_GIT_ROUTE) });
     // Node's whole-request limit is the server's, for every route; it is ours instead (above), per route: off where a large body
     // may take long (bodyDeadlineMs), 5 minutes elsewhere. Headers keep their 60 s.

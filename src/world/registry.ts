@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { WorldOperationLock } from './operation-lock.js';
 import { SharedWorldCoordination } from './shared-coordination.js';
+import { accessCaller } from './access-holders.js';
 import { World, WorldHandle, WorldKind, WorldLifecycleState, WorldOpenOptions, WorldProvider, WorldSpec, WorldNotRunningError } from './types.js';
 import { WorktreeProvider } from './worktree.js';
 import { MemoryWorldProvider } from './memory.js';
@@ -20,6 +21,8 @@ export class WorldRegistry {
   private readonly operations: WorldOperationLock;
   private readonly shared?: SharedWorldCoordination;
   private readonly accessors = new Map<string, number>();
+  /** Who holds each world's access in this process: label → count. */
+  private readonly holderLabels = new Map<string, Map<string, number>>();
   private providers = new Map<WorldKind, WorldProvider>();
   private resolveHandle?: (handle: WorldHandle) => WorldHandle | undefined | Promise<WorldHandle | undefined>;
   private recover?: (handle: WorldHandle, error: unknown) => Promise<WorldHandle | undefined>;
@@ -90,9 +93,15 @@ export class WorldRegistry {
     return this.operations.run(worldId, operation);
   }
 
-  async holdAccess(worldId: string): Promise<() => void> {
-    const releaseShared = await this.shared?.holdAccess(worldId);
+  /** Pin `worldId` until the returned release. `holder` names who holds it
+   * (default: the request's route or the activity, src/world/access-holders.ts),
+   * which `accessHolders` reports to a park that waits for it. */
+  async holdAccess(worldId: string, holder = accessCaller()): Promise<() => void> {
+    const releaseShared = await this.shared?.holdAccess(worldId, holder);
     this.accessors.set(worldId, this.activeAccessCount(worldId) + 1);
+    const labels = this.holderLabels.get(worldId) ?? new Map<string, number>();
+    labels.set(holder, (labels.get(holder) ?? 0) + 1);
+    this.holderLabels.set(worldId, labels);
     let released = false;
     return () => {
       if (released) return;
@@ -101,9 +110,20 @@ export class WorldRegistry {
       const count = this.activeAccessCount(worldId) - 1;
       if (count > 0) this.accessors.set(worldId, count);
       else this.accessors.delete(worldId);
+      const left = (labels.get(holder) ?? 1) - 1;
+      if (left > 0) labels.set(holder, left); else labels.delete(holder);
+      if (!labels.size && this.holderLabels.get(worldId) === labels) this.holderLabels.delete(worldId);
     };
   }
   activeAccessCount(worldId: string): number { return this.accessors.get(worldId) ?? 0; }
+
+  /** Who holds `worldId`'s access now: in this process or, with shared
+   * coordination, any process (`<label> (pid N)`). For events and logs only:
+   * whether it is held is `hasActiveAccess`. */
+  async accessHolders(worldId: string): Promise<string[]> {
+    if (this.shared) return this.shared.accessHolders(worldId);
+    return [...(this.holderLabels.get(worldId)?.keys() ?? [])];
+  }
 
   async hasActiveAccess(worldId: string): Promise<boolean> {
     return this.shared ? this.shared.hasAccess(worldId) : this.activeAccessCount(worldId) > 0;

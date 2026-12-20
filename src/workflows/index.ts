@@ -1,5 +1,6 @@
 export { githubLandingWatch } from './github-landing-watch.js';
 export { mergeQueueWatch } from './merge-queue-watch.js';
+export { parkWaitingTaskWorld } from './view-publication.js';
 /**
  * Workflow bundle entry. The Temporal worker bundles this module into the
  * deterministic sandbox and registers the exported workflow functions. Only the
