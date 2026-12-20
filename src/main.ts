@@ -284,6 +284,12 @@ async function main() {
     const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
     if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
   } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // The "Agent got it wrong" rule reads "still …" as a correction only beside a word about the agent's own work
+  // (#1633): touches it judged that the new rule does not are given back to the model, or dropped on chats (once).
+  try {
+    const still = await (await import('./platform/attention-still-migration.js')).rejudgeStillCorrections(store);
+    if (still) console.log(`  • Attention "still …" rule: of ${still.judged} touch(es) judged "Agent got it wrong", ${still.unjudged.length} given back to the model, ${still.removed.length} chat follow-up(s) dropped${still.unjudged.length + still.removed.length ? ` (${[...still.unjudged, ...still.removed].join(', ')})` : ''}${still.failures.length ? `; ${still.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Attention "still …" rule migration failed (retried at the next boot): ${(error as Error).message}`); }
   // The store Authorizer approves requests only (wiki features/avatars § The judge): routes that forked it for
   // its Responder/Reviewer duties become plain agents, before any task is made against them (once).
   try {

@@ -3,7 +3,8 @@ import { Pool } from 'pg';
 import { Store } from '../src/store/db.js';
 import { AttentionLedger, attentionReport, personWait } from '../src/platform/attention.js';
 import { askSignature, failureCause, parseJudgment, sameAsk, saysAgentWasWrong } from '../src/domain/attention.js';
-import { touchesBetween } from '../src/store/attention.js';
+import { insertTouch, touchesBetween } from '../src/store/attention.js';
+import { rejudgeStillCorrections } from '../src/platform/attention-still-migration.js';
 import { ModelTextError } from '../src/agent/explanation.js';
 import { judgeOutage, JUDGE_MAX_TRIES } from '../src/domain/attention.js';
 import { DEFAULT_THRESHOLDS } from '../src/domain/metrics.js';
@@ -61,6 +62,18 @@ describe('attention vocabulary', () => {
     expect(saysAgentWasWrong("That's not what I asked: you forgot the tests")).toBe(true);
     expect(saysAgentWasWrong('It still doesn’t work on mobile'.replace('’', "'"))).toBe(true);
     expect(saysAgentWasWrong('Also add a dark mode, please')).toBe(false);
+  });
+
+  it('reads "still …" as a correction only beside a word about the agent’s own work (#1633)', () => {
+    // The owner's question on the co-ordinator, 2026-12-18 08:26 UTC (its organization's address left out).
+    expect(saysAgentWasWrong('Why does https://tavya.io/an-organization/pramana/tasks/292 still show "needs approval" even though the user approved the request?')).toBe(false);
+    expect(saysAgentWasWrong('your fix still shows the bug')).toBe(true);
+    expect(saysAgentWasWrong('You said it was fixed, but the banner is still there')).toBe(true);
+    expect(saysAgentWasWrong('The PR still shows the old label')).toBe(true);
+    expect(saysAgentWasWrong("You've merged it and the build is still failing")).toBe(true);
+    // Asking for help is not saying the agent did it.
+    expect(saysAgentWasWrong('Can you check why the sidebar still shows the old count?')).toBe(false);
+    expect(saysAgentWasWrong('Is the nightly job still failing?')).toBe(false);
     expect(failureCause('Sandbox is probably not running anymore').cause).toBe('crash');
     expect(failureCause('Out of compute: the month’s credit is spent').cause).toBe('money');
     expect(failureCause('Claude usage limit reached; resets at 5pm').cause).toBe('out-of-quota');
@@ -294,6 +307,51 @@ describe.each(BACKENDS)('%s', (name) => {
       // The first answer is before the record starts; it still tells the later one apart.
       expect((await f.touches()).map((t) => [t.cause, t.answeredAt])).toEqual([['asked-again', NOW - 29 * DAY + MIN]]);
       expect((await f.ledger.coverage())?.from).toBe(NOW - 30 * DAY);
+      await f.store.close();
+    });
+
+    it('re-reads the touches the old "still …" rule judged, from their full words, and changes only those (#1633)', async () => {
+      const f = await seed();
+      const ceo = await f.task(f.web.id, 'CEO (Organization Co-ordinator)', { coordinator: { wakeHours: 24 } });
+      const work = await f.task(f.web.id, 'Fix the deploy');
+      const said = new Map<string, { taskId: string; seq: number; at: number }>();
+      const say = async (name: string, taskId: string, text: string, at: number) =>
+        said.set(name, { taskId, seq: await f.say(taskId, OWNER, text, f.at(at)), at });
+      await say('question', ceo.id, 'Why does https://tavya.io/an-organization/pramana/tasks/292 still show "needs approval" even though the user approved the request?', NOW - 2 * DAY);
+      await say('asking', work.id, 'Why is the nightly deploy still failing?', NOW - DAY);
+      await say('yours', work.id, 'your fix still shows the bug', NOW - DAY + 30 * MIN);
+      // A burst folded into one touch: its second message is the correction.
+      await say('burst', work.id, 'The menu still shows on mobile', NOW - DAY + 60 * MIN);
+      await f.say(work.id, OWNER, 'you broke the header too', f.at(NOW - DAY + 62 * MIN));
+      await say('model', work.id, 'The banner is still there', NOW - DAY + 90 * MIN);
+      // As the old rule recorded them (the chat's question too), and one the model judged.
+      const record = (name: string, judgedBy: 'rule' | 'model', acts = 1) => {
+        const { taskId, seq, at } = said.get(name)!;
+        return insertTouch(f.store.db, { id: `${taskId}:${seq}`, organizationId: f.organization.id, projectId: f.web.id, taskId,
+          kind: 'message', action: 'message', userId: OWNER, raisedAt: at, answeredAt: at, cause: 'agent-wrong', verdict: 'avoidable',
+          confidence: judgedBy === 'rule' ? 0.7 : 0.6, judgedBy, detail: name, acts });
+      };
+      for (const name of ['question', 'asking', 'yours']) await record(name, 'rule');
+      await record('burst', 'rule', 2);
+      await record('model', 'model');
+      const id = (name: string) => `${said.get(name)!.taskId}:${said.get(name)!.seq}`;
+
+      const report = await rejudgeStillCorrections(f.store);
+      expect(report).toMatchObject({ judged: 4, unjudged: [id('asking')], removed: [id('question')], failures: [] });
+      const after = new Map((await f.touches()).map((touch) => [touch.id, touch]));
+      // The chat's question is no touch: the projector records a chat's follow-up only when it corrects.
+      expect(after.has(id('question'))).toBe(false);
+      expect(after.get(id('asking'))).toMatchObject({ cause: 'unclassified', verdict: 'unsure', judgedBy: 'none', confidence: 0 });
+      expect(after.get(id('asking'))!.judgeTries).toBeUndefined();
+      for (const name of ['yours', 'burst']) expect(after.get(id(name))).toMatchObject({ cause: 'agent-wrong', judgedBy: 'rule' });
+      expect(after.get(id('model'))).toMatchObject({ cause: 'agent-wrong', judgedBy: 'model' });
+      // Once; and projecting the same events afresh gives the same touches.
+      expect(await rejudgeStillCorrections(f.store)).toBeUndefined();
+      await f.store.kvDelete('attention:cursor');
+      await f.ledger.project();
+      const again = await f.touches();
+      expect(again.find((touch) => touch.id === id('question'))).toBeUndefined();
+      expect(again.map((touch) => [touch.id, touch.judgedBy, touch.cause])).toEqual([...after.values()].map((touch) => [touch.id, touch.judgedBy, touch.cause]));
       await f.store.close();
     });
 

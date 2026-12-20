@@ -70,6 +70,33 @@ export async function judgeTouch(db: SqlDatabase, id: string, judgment: Judgment
     .run(judgment.cause, verdictOf(judgment.cause), judgment.confidence, judgment.judgedBy, id);
 }
 
+/** Every touch a rule judged as this cause, in every organization (a rule changed: re-judge the ones it judged). */
+export async function ruleJudgedTouches(db: SqlDatabase, cause: Cause): Promise<TouchRow[]> {
+  const rows = await db.prepare(`SELECT * FROM attention_touches WHERE judgedBy = 'rule' AND cause = ? ORDER BY answeredAt`).all(cause);
+  return rows.map(fromRow);
+}
+
+/** A rule's judgment withdrawn: the touch goes back to the model, with every try it has. */
+export async function unjudgeRuleTouch(db: SqlDatabase, id: string, cause: Cause): Promise<boolean> {
+  const result = await db.prepare(`UPDATE attention_touches SET cause = 'unclassified', verdict = ?, confidence = 0, judgedBy = 'none', judgeTries = 0
+    WHERE id = ? AND judgedBy = 'rule' AND cause = ?`).run(verdictOf('unclassified'), id, cause);
+  return Number(result.changes) > 0;
+}
+
+/** A touch the projector would no longer record (a chat's follow-up that corrects nothing). */
+export async function deleteRuleTouch(db: SqlDatabase, id: string, cause: Cause): Promise<boolean> {
+  const result = await db.prepare(`DELETE FROM attention_touches WHERE id = ? AND judgedBy = 'rule' AND cause = ?`).run(id, cause);
+  return Number(result.changes) > 0;
+}
+
+/** A task's conversation messages from `fromSeq` on, in order: the acts a message touch was made of. */
+export async function conversationMessagesFrom(db: SqlDatabase, taskId: string, fromSeq: number, limit: number):
+  Promise<Array<{ seq: number; ts: number; payload: string }>> {
+  const rows = await db.prepare(`SELECT seq, ts, payload FROM events WHERE taskId = ? AND type = 'conversation.message' AND seq >= ?
+    ORDER BY seq LIMIT ?`).all(taskId, fromSeq, limit) as Row[];
+  return rows.map((row) => ({ seq: num(row.seq), ts: num(row.ts), payload: String(row.payload) }));
+}
+
 /** An organization's touches answered in [from, to), optionally of one project or person. */
 export async function touchesBetween(db: SqlDatabase, organizationId: string, from: number, to: number,
   filter: { projectId?: string; userId?: string } = {}): Promise<TouchRow[]> {
