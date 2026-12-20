@@ -344,7 +344,8 @@ export class Autonomy {
     const verdict = await this.run(actor, action, extra, false);
     if (verdict.verdict !== 'allow') return undefined;
     const owner = action.owner?.userId ?? actor.personUserId!;
-    return this.log(owner, actor, action, verdict.via, 0, (await this.chainOf(actor.taskId)).root);
+    // (No tree root: the brake's window, re-read from the log after a restart, counts only rows with one.)
+    return this.log(owner, actor, action, verdict.via, 0, '');
   }
 
   private log(owner: string, actor: Actor, action: Action, via: Extract<Verdict, { verdict: 'allow' }>['via'], fresh: number, root: string): string | undefined {

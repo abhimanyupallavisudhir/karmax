@@ -1339,7 +1339,9 @@ export class VaultItems {
    */
   private async noteStandingUse(taskId: string, item: VaultItem): Promise<void> {
     try {
-      if (!(await this.store.kvCompareAndSet(`vault:used-logged:${taskId}:${item.id}`, undefined, String(Date.now())))) return;
+      const key = `vault:used-logged:${taskId}:${item.id}`;
+      if (this.store.kvClaim ? !(await this.store.kvClaim(key, String(Date.now()))) : (await this.store.kvGet(key)) !== undefined) return;
+      if (!this.store.kvClaim) await this.store.kvSet(key, String(Date.now()));
       const { autonomy, actor, action, sharing } = await this.personalAction(taskId, item, 'use');
       await autonomy.used(actor, { ...action, what: `${action.what} (in its environment)` }, sharing);
     } catch (error) {

@@ -130,7 +130,7 @@ describe('only the access itself is decided (logged, counted by the burst brake)
 describe('an item put into a task’s environment at turn start', () => {
   it('is in its owner’s “What agents did as you” once per task (every turn gets it; never counted by the brake)', async () => {
     const f = await fixture();
-    const key = await f.abhi.save({ type: 'api-key', label: 'Maps key', envVar: 'MAPS_KEY', secrets: { secret: 'k' }, sharing: { people: { jane: 'use' } } });
+    await f.abhi.save({ type: 'api-key', label: 'Maps key', envVar: 'MAPS_KEY', secrets: { secret: 'k' }, sharing: { people: { jane: 'use' } } });
     const mine = await f.task('abhi');
     const janes = await f.task('jane');
     for (let turn = 0; turn < 3; turn++) expect((await f.forTask(mine.id).envFor(mine.id, [], undefined, undefined, { turn: `t${turn}` })).MAPS_KEY).toBe('k');
@@ -141,7 +141,8 @@ describe('an item put into a task’s environment at turn start', () => {
     const logged = (await actions.list('abhi')).actions;
     expect(logged.map((a) => [a.taskId, a.surface, a.row, a.what]).sort()).toEqual([
       [janes.id, 'vault', 'lending', 'Use “Maps key” (in its environment)'], [mine.id, 'vault', 'read', 'Use “Maps key” (in its environment)']].sort());
-    expect(logged.every((a) => !a.fresh)).toBe(true);
+    // Not in any task tree's window: the burst brake, re-reading it after a restart, counts none of them.
+    for (const task of [mine, janes]) expect(await f.store.agentActionsWindow('abhi', task.id, 0)).toEqual([]);
   });
 });
 
