@@ -543,6 +543,46 @@ describe.each(storeBackends)('one step per person and device kind, shared by eve
     void devices;
   });
 
+  it('a step ticking never nudges a task still waiting on a newer version than the step’s (CEO, 2026-12-20)', async () => {
+    const f = await fixture(open);
+    const nudged: string[] = [];
+    const devices = new PersonDevices({ store: f.store, wake: async (taskId, text) => { f.woke.push({ taskId, text }); }, nudge: async (taskId) => { nudged.push(taskId); } });
+    for (const kind of ['browser', 'computer'] as DeviceKind[]) devices.setPresence(kind, (user) => (f.online[`${user}:${kind}`] ?? []));
+    const [a, b] = [await f.task(), await f.task()];
+    await devices.ask({ user: 'ada', kind: 'browser' }, a.id, { explicit: true });
+    await devices.ask({ user: 'ada', kind: 'browser' }, b.id, { explicit: true });
+    // B is refused again, now needing 1.4.0: its waiter says so, the step (any version) does not.
+    await devices.wait({ user: 'ada', kind: 'browser', minVersion: '1.4.0', feature: 'blind fill' }, b.id);
+    expect((await devices.openAsk('ada', 'browser'))!.minVersion).toBeUndefined();
+    // 1.3.0 connects: the step ticks and A wakes; B hears it is too old and is not nudged to end its turn.
+    expect(await devices.online(f.connect(chrome('ada', '1.3.0')))).toBe(1);
+    expect(await devices.openAsk('ada', 'browser')).toBeUndefined();
+    expect(f.woke.map((w) => w.taskId).sort()).toEqual([a.id, b.id].sort());
+    expect(f.woke.find((w) => w.taskId === b.id)!.text).toMatch(/1\.4\.0 or later/);
+    expect(nudged).toEqual([]);
+    expect((await devices.waitingFor(b.id))).toMatchObject([{ minVersion: '1.4.0' }]);
+    // 1.4.0 wakes it.
+    expect(await devices.online(f.connect(chrome('ada', '1.4.0')))).toBe(1);
+    expect(await devices.waitingFor(b.id)).toEqual([]);
+  });
+
+  it('a waiter rewritten without the hubs (the turn-end activity) keeps the cause its refusal recorded (CEO, 2026-12-20)', async () => {
+    const f = await fixture(open);
+    const devices = f.devices();
+    const task = await f.task();
+    await devices.wait({ user: 'ada', kind: 'browser', minVersion: '1.3.0' }, task.id);
+    await devices.offline({ user: 'ada', kind: 'browser', version: '1.2.0' });
+    await devices.wait({ user: 'ada', kind: 'browser', minVersion: '1.3.0' }, task.id);
+    const cause = (await devices.waitingFor(task.id))[0]!.cause;
+    expect(cause).toBeTruthy();
+    const atTurnEnd = new PersonDevices({ store: f.store, wake: async () => { throw new Error('not from here'); } });
+    await atTurnEnd.wait({ user: 'ada', kind: 'browser', minVersion: '1.3.0' }, task.id);
+    expect((await atTurnEnd.waitingFor(task.id))[0]!.cause).toBe(cause);
+    // askIfStuck's ask() → wait() keeps it too.
+    await atTurnEnd.askIfStuck(task.id);
+    expect((await atTurnEnd.waitingFor(task.id))[0]!.cause).toBe(cause);
+  });
+
   it('a waiter given up on after 7 days frees its task from the step, and a step nobody waits on closes', async () => {
     const f = await fixture(open);
     let now = 1_000_000;
