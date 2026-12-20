@@ -6,8 +6,8 @@ Built on task #1632 after the owner approved these screens (2026-12-20). The scr
 
 | Task | Request | Asked | Authorizer called | Decided |
 |---|---|---|---|---|
-| #1563 | 2 vault items (Microsoft login, contact note) | the Authorizer only | +1.0 s | by the owner at +24.2 s and +23.9 s, on the task page (he had turned the relay on 6 s earlier) |
-| #1566 | `payment:read` | `@creator` and the Authorizer, together, at high urgency | +8.5 s | by the owner at +27.9 s (he had answered a form there 69 s before) |
+| #1563 | 2 vault items (Microsoft login, contact note) | the Authorizer only | +1.0 s | by the owner at +24.2 s and +23.9 s, on the task page (they had turned the relay on 6 s earlier) |
+| #1566 | `payment:read` | `@creator` and the Authorizer, together, at high urgency | +8.5 s | by the owner at +27.9 s (they had answered a form there 69 s before) |
 | #1496 | GitHub login | the Authorizer only | — | by the owner at +7.6 s |
 | #1496 | X login | the Authorizer only | — | **by the Authorizer** at +31.7 s |
 
