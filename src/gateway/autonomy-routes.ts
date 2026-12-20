@@ -53,13 +53,18 @@ type Body = (req: http.IncomingMessage) => Promise<any>;
 
 export { changeSummary };
 
+type AgentScope = { taskId: string; organizationId: string; reads(taskId: string): Promise<boolean> } | 'none' | undefined;
+
 export class AutonomyRoutes {
   constructor(private deps: AutonomyRouteDeps) {}
 
   private get tables() { return this.deps.autonomy.deps.tables; }
 
-  /** What Profile → Autonomy shows. `organizationId`: whose Authorizer (it is chosen per organization). */
-  async view(userId: string, organizationId?: string) {
+  /**
+   * What Profile → Autonomy shows. `organizationId`: whose Authorizer (it is chosen per organization). `viewer`: an
+   * agent acting for the person sees only its own organization's paused tasks that it may read (agentScope).
+   */
+  async view(userId: string, organizationId?: string, viewer?: AgentScope) {
     const scope = { kind: 'user' as const, id: userId };
     const settings = await this.tables.get(scope);
     const table = tableOf(settings);
@@ -73,9 +78,18 @@ export class AutonomyRoutes {
       breaches: (await this.deps.breaches?.(userId)) ?? 0,
       stopped: settings.stopped ?? null,
       // Tasks the burst brake paused (waiting on its card) or the person kept paused.
-      paused: await Promise.all((await this.deps.autonomy.deps.brake?.pausedFor(userId) ?? []).map(async (p) => ({ taskId: p.taskId, ...await this.taskLabel(p.taskId),
-        state: p.state, at: p.at, summary: p.summary ?? '', ...(p.card ? { card: p.card.id } : {}) }))),
+      paused: viewer === 'none' ? [] : (await Promise.all((await this.deps.autonomy.deps.brake?.pausedFor(userId) ?? []).map(async (p) => {
+        if (viewer && !(await this.visibleTo(viewer, p.taskId))) return undefined;
+        return { taskId: p.taskId, ...await this.taskLabel(p.taskId), state: p.state, at: p.at, summary: p.summary ?? '', ...(p.card ? { card: p.card.id } : {}) };
+      }))).filter((p) => p !== undefined),
     };
+  }
+
+  /** A task of the viewer's organization that it may read. */
+  private async visibleTo(viewer: Exclude<AgentScope, 'none' | undefined>, taskId: string): Promise<boolean> {
+    const task = await this.deps.store.taskMetadata(taskId).catch(() => undefined);
+    const organizationId = task ? (await this.deps.store.getProject(task.projectId))?.organizationId : undefined;
+    return organizationId === viewer.organizationId && await viewer.reads(taskId);
   }
 
   private async taskLabel(taskId: string): Promise<{ taskNum?: number; taskTitle?: string; projectId?: string }> {
@@ -91,7 +105,7 @@ export class AutonomyRoutes {
    * What of the person's log an agent acting for them may see: its own organization's rows, of tasks it may read
    * (the person sees all of theirs). `undefined`: the person.
    */
-  private async agentScope(identity: CallerIdentity, token: string | undefined): Promise<{ taskId: string; organizationId: string; reads(taskId: string): Promise<boolean> } | 'none' | undefined> {
+  private async agentScope(identity: CallerIdentity, token: string | undefined): Promise<AgentScope> {
     if (identity.actor.kind === 'interactive-human') return undefined;
     if (identity.actor.kind !== 'task-agent' || !token || !this.deps.mayReadTask) return 'none';
     const taskId = identity.actor.taskId;
@@ -116,6 +130,8 @@ export class AutonomyRoutes {
     const themself = identity.actor.kind === 'interactive-human';
     const by = actorPrincipal(identity.actor);
     const organizationId = url.searchParams.get('organizationId') ?? undefined;
+    // What this caller may see of Profile → Autonomy (an agent: its own organization's tasks it may read).
+    const view = async () => this.view(userId, organizationId, await this.agentScope(identity, ctx.token));
     try {
       if (p === '/api/user/autonomy') {
         if (method === 'PATCH') {
@@ -132,7 +148,7 @@ export class AutonomyRoutes {
             return normalizeSettings(next, scope);
           }, { by, via: themself ? 'profile' : 'api', mayLoosen: themself, ...(Number.isInteger(b.version) ? { expectVersion: b.version } : {}) });
         } else if (method !== 'GET') return json(res, 405, { error: 'GET or PATCH /api/user/autonomy' }), true;
-        return json(res, 200, await this.view(userId, organizationId)), true;
+        return json(res, 200, await view()), true;
       }
       if (p === '/api/user/autonomy/history') {
         if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/autonomy/history' }), true;
@@ -143,7 +159,7 @@ export class AutonomyRoutes {
         const b = (await ctx.body(req)) ?? {};
         if (!Number.isInteger(b.version) || b.version < 1) return json(res, 400, { error: 'version: the change to undo' }), true;
         await this.tables.undo(scope, b.version, { by, mayLoosen: themself });
-        return json(res, 200, await this.view(userId, organizationId)), true;
+        return json(res, 200, await view()), true;
       }
       if (p === '/api/user/autonomy/stop') {
         if (method !== 'POST') return json(res, 405, { error: 'POST /api/user/autonomy/stop {stopped}' }), true;
@@ -155,7 +171,7 @@ export class AutonomyRoutes {
         else await this.tables.change(scope, (draft) => { if (stopped) draft.stopped = draft.stopped ?? { by, at: Date.now() }; else delete draft.stopped; },
           { by, via: themself ? 'profile' : 'api', mayLoosen: themself });
         await this.deps.store.appendAudit({ principalId: by, action: stopped ? 'autonomy.stop' : 'autonomy.resume', scopeKey: `user:${userId}`, detail: {} });
-        return json(res, 200, await this.view(userId, organizationId)), true;
+        return json(res, 200, await view()), true;
       }
       if (p === '/api/user/autonomy/actions') {
         if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/autonomy/actions' }), true;
@@ -189,7 +205,7 @@ export class AutonomyRoutes {
             return json(res, 403, { error: 'An agent may undo only what its own task did; the person undoes the rest.' }), true;
         }
         const action = await actions.undo(userId, id, { by, mayLoosen: themself });
-        return json(res, 200, { action, autonomy: await this.view(userId, organizationId) }), true;
+        return json(res, 200, { action, autonomy: await view() }), true;
       }
       if (p === '/api/user/autonomy/release') {
         if (method !== 'POST') return json(res, 405, { error: 'POST /api/user/autonomy/release {task}' }), true;
@@ -199,7 +215,7 @@ export class AutonomyRoutes {
         if (typeof b.task !== 'string' || !b.task) return json(res, 400, { error: 'task: the paused task' }), true;
         // Its open card is answered too (the brake's released hook: one place to say it; the agent is told).
         await this.deps.autonomy.deps.brake?.release(userId, b.task, by);
-        return json(res, 200, await this.view(userId, organizationId)), true;
+        return json(res, 200, await view()), true;
       }
       if (p === '/api/autonomy/shortcut') {
         if (method !== 'POST') return json(res, 405, { error: 'POST /api/autonomy/shortcut {card, task, kind: here|kind|preset}' }), true;

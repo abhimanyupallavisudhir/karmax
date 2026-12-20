@@ -496,6 +496,28 @@ describe('phase 3 review: a legacy Stop, the log by organization and task, Undo 
     expect(theirs.map((a: any) => a.what)).toEqual(['Bea’s own']);
   });
 
+  it('the paused tasks in Profile → Autonomy: an agent sees only its own organization’s that it may read, in every answer; the person sees all', async () => {
+    const { bearer, task } = await delegatedAgent(f.user.id);
+    const hidden = await f.g.store.createTask({ projectId: f.docs.id, title: 'Unreadable', workflow: 'just-do', workflowVersion: '1', createdBy: { kind: 'user', userId: f.user.id }, params: { prompt: 'x' } });
+    const other = await f.g.owner({ name: 'Cy', email: 'cy-review@example.test', password: 'long-fixture-password', organization: 'Cy Co' });
+    const otherSite = await f.g.store.createProject('Cy site', undefined, other.organization.id);
+    const away = await f.g.store.createTask({ projectId: otherSite.id, title: 'Other organization', workflow: 'just-do', workflowVersion: '1', createdBy: { kind: 'user', userId: other.user.id }, params: { prompt: 'x' } });
+    const keys = [task, hidden, away].map((t) => `autonomy:brake:${f.user.id}:${t.id}`);
+    try {
+      for (const t of [task, hidden, away])
+        await f.g.store.kvSet(`autonomy:brake:${f.user.id}:${t.id}`, JSON.stringify({ owner: f.user.id, taskId: t.id, state: 'held', at: Date.now(), summary: 'did 21 things as you in 10 minutes' }));
+      const titles = (body: any) => (body.paused as any[]).map((p) => p.taskTitle).sort();
+      expect(titles((await f.call('GET', '/api/user/autonomy', { cookie: f.cookie })).body)).toEqual(['Other organization', 'Unreadable', 'Work']);
+      expect(titles((await f.call('GET', '/api/user/autonomy', { bearer })).body)).toEqual(['Work']);
+      // Every answer that carries the view: a tightening, a Stop.
+      expect(titles((await f.call('PATCH', '/api/user/autonomy', { bearer }, { burstBrake: true })).body)).toEqual(['Work']);
+      expect(titles((await f.call('POST', '/api/user/autonomy/stop', { bearer }, {})).body)).toEqual(['Work']);
+    } finally {
+      for (const key of keys) await f.g.store.kvDelete(key);
+      await f.call('POST', '/api/user/autonomy/stop', { cookie: f.cookie }, { stopped: false });
+    }
+  });
+
   it('an agent undoes only its own task’s rows', async () => {
     const autonomy = f.g.gateway.autonomy;
     const actions = autonomy.deps.actions!;
