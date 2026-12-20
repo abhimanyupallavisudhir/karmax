@@ -219,4 +219,14 @@ describe('device sign-in for a named account (login_hint)', () => {
     const start = await f.form('/oauth/device', { client_id: CLI_CLIENT_ID, login_hint: 'not an id!' });
     expect(start.status).toBe(400);
   });
+
+  it('ignores login_hint from a third-party client: an email hint still starts a code anyone may approve', async () => {
+    const client = (await (await fetch(`${f.g.url}/oauth/register`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['http://127.0.0.1/callback'] }) })).json() as any).client_id;
+    const start = await f.form('/oauth/device', { client_id: client, name: 'tool', login_hint: 'alice@x.com' });
+    expect(start.status).toBe(200);
+    const shown = await f.call('GET', `/api/oauth/device?code=${start.body.user_code}`);
+    expect(shown.body.forAnotherAccount).toBeUndefined();
+    expect((await f.call('POST', '/api/oauth/device/approve', { cookie: f.cookie }, { code: start.body.user_code })).status).toBe(200);
+  });
 });

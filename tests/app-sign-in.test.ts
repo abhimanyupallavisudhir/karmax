@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { appGrantFixture, pkce, type AppGrantFixture } from './helpers/app-grants.js';
+import type { GatewayDeps } from '../src/gateway/server.js';
 
 /**
  * The phone apps sign in through the system browser (wiki features/phone-apps):
@@ -11,7 +12,8 @@ import { appGrantFixture, pkce, type AppGrantFixture } from './helpers/app-grant
  */
 const APP = 'tavya-app', REDIRECT = 'io.tavya.app://signed-in';
 let f: AppGrantFixture;
-beforeAll(async () => { f = await appGrantFixture(); });
+// Push to the phone app is set up (its sending is not under test here: registering is).
+beforeAll(async () => { f = await appGrantFixture({ nativePush: { available: async () => true } as unknown as GatewayDeps['nativePush'] }); });
 afterAll(async () => { await f.g.close(); });
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -261,6 +263,31 @@ describe('the apps\' device token', () => {
     expect((await refresh(revoked.token)).body.error).toBe('invalid_grant');
   });
 
+  it('moves an account\'s push row to the phone\'s new token from the app itself, as the same sign-in its page registered', async () => {
+    // The page (its cookie) registers this account's row for the phone's token, beside its other accounts.
+    const { cookie, token } = await signedInWithToken();
+    const phone = { kind: 'fcm', platform: 'ios', label: 'iPhone', alongside: true };
+    const row = await f.call('POST', '/api/user/push-subscriptions', { cookie }, { ...phone, token: 'a'.repeat(40) });
+    expect(row.status).toBe(200);
+    // FCM rotates the token while another account is on screen: the app sends it with this account's device token.
+    const access = (await refresh(token)).body.access_token;
+    const rotate = (bearer: string, value: string) => f.call('POST', '/api/user/push-subscriptions', { bearer },
+      { kind: 'fcm', platform: 'ios', token: value, rotated: true });
+    const moved = await rotate(access, 'b'.repeat(40));
+    expect(moved).toMatchObject({ status: 200, body: { id: row.body.id, label: 'iPhone' } });
+    const rows = (await f.g.store.listPushSubscriptions(f.user.id)).filter((device) => device.kind === 'fcm' && device.signIn);
+    expect(rows.map((device) => device.kind === 'fcm' && [device.id, device.token])).toEqual([[row.body.id, 'b'.repeat(40)]]);
+    // The page registering the new token itself (at its next start) keeps that one row.
+    expect((await f.call('POST', '/api/user/push-subscriptions', { cookie }, { ...phone, token: 'b'.repeat(40), replaces: row.body.id })).body.id).toBe(row.body.id);
+    // Turning push off from the page takes it away; a later rotation then adds nothing.
+    expect((await f.call('DELETE', `/api/user/push-subscriptions/${row.body.id}`, { cookie })).status).toBe(200);
+    expect((await rotate(access, 'c'.repeat(40))).status).toBe(404);
+    // An account that never turned push on on this phone gets no row from a rotation either.
+    const other = await signedInWithToken();
+    expect((await rotate((await refresh(other.token)).body.access_token, 'c'.repeat(40))).status).toBe(404);
+    expect((await f.g.store.listPushSubscriptions(f.user.id)).filter((device) => device.kind === 'fcm' && device.signIn)).toEqual([]);
+  });
+
   it('dies with the session\'s expiry, and using it does not extend the session', async () => {
     const { cookie, token, grantId } = await signedInWithToken();
     const before = (await grants()).find((grant) => grant.id === grantId);
@@ -280,5 +307,94 @@ describe('the apps\' device token', () => {
     // (The cookie itself is Better Auth's to expire, by its own clock.)
     void cookie;
     expect((await grants()).some((grant) => grant.id === grantId)).toBe(false);
+  });
+});
+
+/**
+ * Several accounts in one app (wiki features/apps-multi-account): the app signs an account in again by naming it
+ * (`login_hint`), and asks each of its accounts, reading only, whether that one can see a link before opening it.
+ */
+describe('an app holding several accounts', () => {
+  async function authorize(hint?: string) {
+    const { challenge } = pkce();
+    return fetch(`${f.g.url}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: APP, redirect_uri: REDIRECT,
+      code_challenge: challenge, code_challenge_method: 'S256', ...(hint !== undefined ? { login_hint: hint } : {}) })}`, { redirect: 'manual' });
+  }
+  const requestOf = (response: Response) => new URL(response.headers.get('location')!, f.g.url).searchParams.get('request');
+
+  it('signs an account in again only as that account (login_hint)', async () => {
+    const own = requestOf(await authorize(f.user.id))!;
+    const view = (await f.call('GET', `/api/oauth/authorizations/${own}`)).body;
+    expect(view.forAnotherAccount).toBeUndefined();
+    expect(view.loginHint).toBeUndefined();
+    expect((await f.call('POST', `/api/oauth/authorizations/${own}/approve`, { cookie: f.cookie }, {})).status).toBe(200);
+
+    // Started for someone else while Ada is signed in: the page says who would allow it, and allowing is refused.
+    const other = requestOf(await authorize('user_someone_else'))!;
+    const otherView = (await f.call('GET', `/api/oauth/authorizations/${other}`)).body;
+    expect(otherView).toMatchObject({ forAnotherAccount: true, approver: { name: 'Ada', email: 'ada@example.test' } });
+    expect(JSON.stringify(otherView)).not.toContain('user_someone_else');
+    const refused = await f.call('POST', `/api/oauth/authorizations/${other}/approve`, { cookie: f.cookie }, {});
+    expect(refused.status).toBe(403);
+    expect(refused.body.error_description ?? refused.body.error).toMatch(/another account/);
+    // Denying it is still allowed: nobody is signed in by it.
+    expect((await f.call('POST', `/api/oauth/authorizations/${other}/deny`, { cookie: f.cookie }, {})).status).toBe(200);
+
+    // A hint that is not a user id never starts a sign-in.
+    expect(requestOf(await authorize('ada@example.test'))).toBeNull();
+  });
+
+  it('ignores login_hint from every other client, as before: an OIDC-style email hint still signs in', async () => {
+    const client = (await (await fetch(`${f.g.url}/oauth/register`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['http://127.0.0.1/callback'] }) })).json() as any).client_id;
+    const { verifier, challenge } = pkce();
+    const authorize = await fetch(`${f.g.url}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: client,
+      redirect_uri: 'http://127.0.0.1/callback', code_challenge: challenge, code_challenge_method: 'S256', login_hint: 'alice@x.com' })}`,
+    { redirect: 'manual' });
+    const id = requestOf(authorize)!;
+    expect(id).toBeTruthy();
+    const view = (await f.call('GET', `/api/oauth/authorizations/${id}`)).body;
+    expect(view.forAnotherAccount).toBeUndefined();
+    const approved = await f.call('POST', `/api/oauth/authorizations/${id}/approve`, { cookie: f.cookie }, {});
+    expect(approved.status).toBe(200);
+    const code = new URL(approved.body.redirectUri).searchParams.get('code')!;
+    const token = await f.form('/oauth/token', { grant_type: 'authorization_code', client_id: client, code,
+      redirect_uri: 'http://127.0.0.1/callback', code_verifier: verifier });
+    expect(token.body.access_token).toBeTruthy();
+    // A user id as hint is no different for it: someone else's never blocks the person signed in.
+    const other = pkce();
+    const second = requestOf(await fetch(`${f.g.url}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: client,
+      redirect_uri: 'http://127.0.0.1/callback', code_challenge: other.challenge, code_challenge_method: 'S256', login_hint: 'user_someone_else' })}`,
+    { redirect: 'manual' }))!;
+    expect((await f.call('POST', `/api/oauth/authorizations/${second}/approve`, { cookie: f.cookie }, {})).status).toBe(200);
+  });
+
+  it('answers whether this account can see a link, and nothing about one it cannot', async () => {
+    const task = await f.g.store.createTask({ projectId: f.site.id, title: 'Linked', workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: 'x' }, createdBy: { kind: 'user', userId: f.user.id } });
+    await f.g.store.numberTask(task.id);
+    const number = (await f.g.store.getTask(task.id))!.num!;
+    const access = (path: string, auth: { cookie?: string; bearer?: string } = { cookie: f.cookie }) =>
+      f.call('GET', `/api/user/link-access?path=${encodeURIComponent(path)}`, auth);
+    expect(await access('/acme')).toMatchObject({ status: 200, body: { kind: 'organization' } });
+    expect(await access('/acme/settings')).toMatchObject({ status: 200, body: { kind: 'organization' } });
+    expect(await access('/acme/site')).toMatchObject({ status: 200, body: { kind: 'project' } });
+    expect(await access('/acme/site/tasks?q=open')).toMatchObject({ status: 200, body: { kind: 'project' } });
+    expect(await access(`/acme/site/tasks/${number}/status`)).toMatchObject({ status: 200, body: { kind: 'task', actsFor: f.user.id } });
+    expect(await access('/inbox')).toMatchObject({ status: 200, body: { kind: 'page' } });
+    expect(await access('/')).toMatchObject({ status: 200, body: { kind: 'page' } });
+    for (const missing of ['/acme/nope', '/acme/site/tasks/999999', '/nowhere', '/nowhere/site', 'https://evil.test/acme', '//evil.test/acme', '/%E0%A4%A'])
+      expect((await access(missing)).status, missing).toBe(404);
+
+    // Another person: Acme's things are not found, exactly as things that do not exist.
+    const { user: grace } = await f.g.owner({ name: 'Grace', email: 'grace@example.test', password: f.password, organization: 'Beta' });
+    const signIn = await fetch(`${f.g.url}/api/auth/sign-in/email`, { method: 'POST', headers: { origin: f.g.url, 'content-type': 'application/json',
+      'x-forwarded-for': '198.51.100.7' }, body: JSON.stringify({ email: grace.email, password: f.password }) });
+    const graceCookie = signIn.headers.get('set-cookie')!.match(/better-auth\.session_token=[^;]+/)![0];
+    for (const path of ['/acme', '/acme/site', `/acme/site/tasks/${number}`])
+      expect(await access(path, { cookie: graceCookie }), path).toMatchObject({ status: 404, body: (await access('/nowhere', { cookie: graceCookie })).body });
+    expect(await access('/beta', { cookie: graceCookie })).toMatchObject({ status: 200, body: { kind: 'organization' } });
+    // Self-service for a person; a signed-out caller is refused.
+    expect((await fetch(`${f.g.url}/api/user/link-access?path=%2Facme`)).status).toBe(401);
   });
 });

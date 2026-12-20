@@ -22,6 +22,8 @@
  * with (its app grant or console session) still holds, never the one-hour
  * access token it presented, and a re-check that fails keeps it (§ Sign-in).
  */
+import type { PersonDevices } from '../platform/person-devices.js';
+import type { DeviceSeen } from '../domain/person-devices.js';
 import type { WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 import { decodeFrame, encodeFrame, frameJson, FRAME, normalizeCaps } from '../relay/tunnel.mjs';
@@ -92,6 +94,11 @@ interface TaskConn {
 
 interface Pair { task: TaskConn; taskSid: number; relay: RelayConn; relaySid: number; host: string; port: number; bytes: number; opened: boolean }
 
+/** A relay as a device tasks wait on: its version without the `cli `/`desktop ` word, so it compares. */
+function relayDevice(conn: Pick<RelayConn, 'userId' | 'version' | 'label'>): DeviceSeen {
+  return { user: conn.userId, kind: 'computer', version: conn.version.replace(/^[a-z]+\s+/i, ''), ...(conn.label ? { label: conn.label } : {}) };
+}
+
 /** What the hub tells tasks' agents, and the asks it settles (the gateway's KarmaxApi). */
 export interface RelayPresence {
   /** Tell a task's agent: mid-turn at once; otherwise on its next turn, or now when `wake` (it waits on this). */
@@ -161,6 +168,8 @@ export class RelayHub {
   private readonly startedAt: number;
 
   constructor(private deps: { store: HubStore; tokens: Pick<TokenAuthority, 'verify'>; presence?: RelayPresence; now?: () => number;
+    /** Work waiting on a person's computer (wiki features/person-devices): told when one of theirs connects or the last one goes. */
+    devices?: Pick<PersonDevices, 'online' | 'offline'>;
     pingMs?: number; recheckMs?: number; dropGraceMs?: number; signInCheckMs?: number;
     /** At most one write of a person's relay history this often (default RELAY_HISTORY_WRITE_MS). */
     historyWriteMs?: number }) {
@@ -184,6 +193,8 @@ export class RelayHub {
   private computers(userId: string): RelayComputer[] {
     return this.online(userId).map((c) => ({ id: c.id, service: c.service, ip: c.ip, since: c.since, label: c.label }));
   }
+  /** A person's relays online now, as the devices tasks wait on (wiki features/person-devices). */
+  devices(userId: string): DeviceSeen[] { return this.online(userId).map(relayDevice); }
   private relay(userId: string, id: string | undefined) { return id ? this.relays.get(userId)?.get(id) : undefined; }
 
   // ── the person's relay ──
@@ -281,6 +292,7 @@ export class RelayHub {
       for (const old of previous.filter((o) => o.id !== conn.id)) await this.rebindAll(old, conn);
       const told = await this.returned(conn, wasOnline);
       await this.moved(conn, told);
+      await this.deps.devices?.online(relayDevice(conn));
     });
     void this.recheckAll();
   }
@@ -399,6 +411,7 @@ export class RelayHub {
     }
     if (remaining.length) return;
     const at = this.now();
+    void this.deps.devices?.offline(relayDevice(conn), conn.lastPong || at).catch(() => undefined);
     clearTimeout(this.dropTimers.get(conn.userId));
     const timer = setTimeout(() => {
       this.dropTimers.delete(conn.userId);

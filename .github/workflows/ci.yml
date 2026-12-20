@@ -134,11 +134,13 @@ jobs:
 
       # xvfb and xdotool: the sign-in handover test presses keys in a real
       # Chrome window (its permission prompt; tests/sign-in-handover.browser.test.ts);
-      # they come with this step so its name, which CI triage knows, stays.
+      # zsh and fish: the tavya CLI's Tab completion runs in them
+      # (tests/cli-completion-shells.test.ts). They come with this step so its
+      # name, which CI triage knows, stays.
       - name: Install password-store interoperability tools
         run: |
           .github/actions/apt-sources/retry.sh bash -c 'sudo apt-get update -qq &&
-            sudo apt-get install -y --no-install-recommends age gnupg oathtool pass pass-extension-otp xvfb xdotool'
+            sudo apt-get install -y --no-install-recommends age gnupg oathtool pass pass-extension-otp xvfb xdotool zsh fish'
       - uses: ./.github/actions/pinned-download
         with:
           url: https://github.com/gopasspw/gopass/releases/download/v1.17.2/gopass-1.17.2-linux-amd64.tar.gz
@@ -165,6 +167,26 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gopass-1.16.1"
           tar -xzf "$RUNNER_TEMP/gopass-1.16.1.tar.gz" -C "$RUNNER_TEMP/gopass-1.16.1" gopass
           GOPASS_BIN="$RUNNER_TEMP/gopass-1.16.1/gopass" npx vitest run tests/git-pass-interop.test.ts
+
+      # The CLI's Tab completion in every shell it supports, bash 3.2 (macOS's
+      # /bin/bash) included: built from source here (~30 s), one extra run of
+      # that file on one shard. TAVYA_TEST_SHELLS=require fails a missing shell
+      # instead of skipping it.
+      - if: matrix.shard == 1
+        uses: ./.github/actions/pinned-download
+        with:
+          url: https://ftp.gnu.org/gnu/bash/bash-3.2.57.tar.gz
+          sha256: 3fa9daf85ebf35068f090ce51283ddeeb3c75eb5bc70b1a4a7cb05868bfe06a4
+          path: ${{ runner.temp }}/bash-3.2.57.tar.gz
+      - name: Tab completion in bash 3.2, bash, zsh and fish
+        if: matrix.shard == 1
+        run: |
+          .github/actions/apt-sources/retry.sh sudo apt-get install -y --no-install-recommends bison
+          tar -xzf "$RUNNER_TEMP/bash-3.2.57.tar.gz" -C "$RUNNER_TEMP"
+          # Its shipped parser predates its own patches: regenerated with bison. GNU C89, as its era's compilers,
+          # in CC itself: its build tools (mkbuiltins…) take CC but not CFLAGS, and GCC 15's default C23 rejects them.
+          (cd "$RUNNER_TEMP/bash-3.2.57" && rm -f y.tab.c y.tab.h && CC="gcc -std=gnu89" CFLAGS="-O2 -Wno-error" ./configure --quiet --without-bash-malloc && make -s -j4)
+          TAVYA_TEST_SHELLS=require TAVYA_TEST_BASH32="$RUNNER_TEMP/bash-3.2.57/bash" npx vitest run tests/cli-completion-shells.test.ts
 
       # WebDAV interoperability (tests/webdav-interop.test.ts, wiki features/project-files § WebDAV):
       # the litmus suite (0.13, built here) and rclone (v1.69.1, mount through FUSE), one extra run of

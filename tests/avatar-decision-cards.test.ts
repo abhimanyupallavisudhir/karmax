@@ -340,8 +340,8 @@ describe('the Authorizer call record', () => {
     expect(await recordAvatarDecision(s, { principal: 'avatar:av', taskId: 'task_decider', kind: 'agent' }, ref, 'deny')).toBe(false);
   });
 
-  it('reads a deferral as leaving it to people, and a decline as a denial', async () => {
-    for (const [action, state] of [['defer', 'stopped'], ['decline', 'denied'], ['disconnect', 'denied'], ['accept', 'approved'], ['always', 'approved']] as const) {
+  it('reads a deferral as asking people (escalated), and a decline as a denial', async () => {
+    for (const [action, state] of [['defer', 'escalated'], ['decline', 'denied'], ['disconnect', 'denied'], ['accept', 'approved'], ['always', 'approved']] as const) {
       const s = fakeStore();
       await recordAvatarCall(s, { requestId: ref.requestId, avatarId: 'av', taskId: 'task_decider', forTaskId: ref.taskId });
       await recordAvatarDecision(s, { principal: 'avatar:av', taskId: 'task_decider', kind: 'agent' }, ref, action);

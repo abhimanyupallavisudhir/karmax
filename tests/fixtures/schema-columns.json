@@ -1114,7 +1114,8 @@
     "actionable": {"notnull":true,"default":false,"type":"INTEGER"},
     "createdAt": {"notnull":true,"default":false,"type":"INTEGER"},
     "readAt": {"notnull":false,"default":false,"type":"INTEGER"},
-    "subject": {"notnull":false,"default":false,"type":"TEXT"}
+    "subject": {"notnull":false,"default":false,"type":"TEXT"},
+    "heldUntil": {"notnull":false,"default":false,"type":"INTEGER"}
    },
    "unique": ["(id)","(userId, eventSeq, kind)","taskId, kind)"],
    "checks": []
@@ -1611,7 +1612,9 @@
     "createdAt": {"notnull":true,"default":false,"type":"INTEGER"},
     "lastPushedAt": {"notnull":false,"default":false,"type":"INTEGER"},
     "kind": {"notnull":true,"default":true,"type":"TEXT"},
-    "platform": {"notnull":false,"default":false,"type":"TEXT"}
+    "platform": {"notnull":false,"default":false,"type":"TEXT"},
+    "token": {"notnull":false,"default":false,"type":"TEXT"},
+    "signIn": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(endpoint)","(id)"],
    "checks": []
@@ -2206,7 +2209,9 @@
     "kinds": {"notnull":true,"default":false,"type":"TEXT"},
     "open": {"notnull":true,"default":false,"type":"INTEGER"},
     "urgency": {"notnull":true,"default":false,"type":"INTEGER"},
-    "updatedAt": {"notnull":true,"default":false,"type":"INTEGER"}
+    "updatedAt": {"notnull":true,"default":false,"type":"INTEGER"},
+    "held": {"notnull":false,"default":false,"type":"INTEGER"},
+    "heldUntil": {"notnull":false,"default":false,"type":"INTEGER"}
    },
    "unique": ["(taskId)"],
    "checks": []
@@ -3685,7 +3690,8 @@
     "actionable": {"notnull":true,"default":false,"type":"BIGINT"},
     "createdAt": {"notnull":true,"default":false,"type":"BIGINT"},
     "readAt": {"notnull":false,"default":false,"type":"BIGINT"},
-    "subject": {"notnull":false,"default":false,"type":"TEXT"}
+    "subject": {"notnull":false,"default":false,"type":"TEXT"},
+    "heldUntil": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(\"userId\", \"eventSeq\", kind)","(\"userId\", \"taskId\", kind)","(id)"],
    "checks": [],
@@ -4236,7 +4242,9 @@
     "createdAt": {"notnull":true,"default":false,"type":"BIGINT"},
     "lastPushedAt": {"notnull":false,"default":false,"type":"BIGINT"},
     "kind": {"notnull":true,"default":true,"type":"TEXT"},
-    "platform": {"notnull":false,"default":false,"type":"TEXT"}
+    "platform": {"notnull":false,"default":false,"type":"TEXT"},
+    "token": {"notnull":false,"default":false,"type":"TEXT"},
+    "signIn": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(endpoint)","(id)"],
    "checks": [],
@@ -4846,7 +4854,9 @@
     "kinds": {"notnull":true,"default":false,"type":"TEXT"},
     "open": {"notnull":true,"default":false,"type":"BIGINT"},
     "urgency": {"notnull":true,"default":false,"type":"BIGINT"},
-    "updatedAt": {"notnull":true,"default":false,"type":"BIGINT"}
+    "updatedAt": {"notnull":true,"default":false,"type":"BIGINT"},
+    "held": {"notnull":false,"default":false,"type":"BIGINT"},
+    "heldUntil": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(\"taskId\")"],
    "checks": [],

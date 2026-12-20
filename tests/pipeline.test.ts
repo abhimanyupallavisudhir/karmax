@@ -840,7 +840,9 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
 
     await handle.signal('cancel');
     expect((await handle.result()).stage).toBe('cancelled');
-  });
+    // Its own waits (15 s + 15 s + a worker restart + 30 s) exceed the 30 s default:
+    // on a loaded CI runner the retried turn alone took longer than that.
+  }, 90_000);
 
   it('marks a Review reached without signal_completion as a stall, so the reviewer is warned', async () => {
     const repo = await h.makeRepo('app');

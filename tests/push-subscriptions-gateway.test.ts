@@ -268,6 +268,19 @@ describe('push subscriptions through the gateway', () => {
     expect((await call('bob', 'GET', '/api/user/push-subscriptions')).body.some((device: any) => device.kind === 'fcm')).toBe(false);
     expect((await call('bob', 'DELETE', `/api/user/push-subscriptions/${rotated.body.id}`)).status).toBe(404);
 
+    // A phone app holding several accounts registers its one token for each, alongside the others (wiki features/apps-multi-account).
+    const shared = { ...phone, token: 'h'.repeat(40), alongside: true };
+    expect((await call('alice', 'POST', '/api/user/push-subscriptions', { ...shared, alongside: 'yes' })).status).toBe(400);
+    const aliceRow = await call('alice', 'POST', '/api/user/push-subscriptions', shared);
+    const bobRow = await call('bob', 'POST', '/api/user/push-subscriptions', shared);
+    expect([aliceRow.status, bobRow.status]).toEqual([200, 200]);
+    expect(aliceRow.body.id).not.toBe(bobRow.body.id);
+    expect(JSON.stringify([aliceRow.body, bobRow.body])).not.toMatch(/h{40}|signIn/);
+    expect((await call('alice', 'GET', '/api/user/push-subscriptions')).body.map((device: any) => device.id)).toContain(aliceRow.body.id);
+    expect((await call('bob', 'GET', '/api/user/push-subscriptions')).body.map((device: any) => device.id)).toContain(bobRow.body.id);
+    expect((await call('bob', 'DELETE', `/api/user/push-subscriptions/${bobRow.body.id}`)).status).toBe(200);
+    expect((await call('alice', 'GET', '/api/user/push-subscriptions')).body.map((device: any) => device.id)).toContain(aliceRow.body.id);
+
     // Removing the key: the app's switch goes away, registration is refused again.
     expect((await call('robot', 'DELETE', '/api/settings/native-push')).body).toEqual({ configured: false });
     expect(await meta()).toBe(false);

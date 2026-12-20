@@ -16,6 +16,12 @@ import UIKit
 /// the next run asks tavya where the upload stands, so nothing depends on
 /// hearing back. Settings and the record live in Application Support,
 /// excluded from backups.
+///
+/// With several accounts (wiki features/apps-multi-account) the backup is the
+/// account's that turned it on (the file `slot`; none = `default`, the one
+/// account of before): its runs use that account's device token, whichever
+/// account is in front, and stop when it signs out. The other accounts'
+/// consoles see it off (TavyaCameraBackupPlugin).
 final class CameraBackupService: NSObject, PHPhotoLibraryChangeObserver {
     static let shared = CameraBackupService()
     static let taskIdentifier = "io.tavya.app.camera-backup"
@@ -65,6 +71,17 @@ final class CameraBackupService: NSObject, PHPhotoLibraryChangeObserver {
     var settings: BackupSettings {
         get { BackupSettings.from(read("settings.json")) }
         set { write("settings.json", newValue.json()); startObserving() }
+    }
+
+    /// The account (slot) the backup belongs to.
+    var ownerSlot: String {
+        get {
+            let slot = (try? String(contentsOf: dir.appendingPathComponent("slot"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return AccountsStore.isSlot(slot) ? slot : DeviceToken.defaultSlot
+        }
+        set {
+            try? newValue.data(using: .utf8)?.write(to: dir.appendingPathComponent("slot"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
 
     var status: BackupStatus {
@@ -206,7 +223,7 @@ final class CameraBackupService: NSObject, PHPhotoLibraryChangeObserver {
             let store = try BackupRecordStore(url: dir.appendingPathComponent("records-\(projectId.replacingOccurrences(of: "/", with: "_")).log"))
             defer { store.close() }
             let server = BackupServer(http: SplitHttp(parts: uploads.http(wifiOnly: settings.wifiOnly)), origin: TavyaServer.shared.origin,
-                                      projectId: projectId, organizationId: settings.organizationId, tokens: DeviceTokens())
+                                      projectId: projectId, organizationId: settings.organizationId, tokens: DeviceTokens(slot: ownerSlot))
             let device = Phone(path: { self.path })
             // One run at a time: an export left by a run the app was killed in is no one's now.
             let exports = dir.appendingPathComponent("exports")
@@ -241,24 +258,26 @@ final class CameraBackupService: NSObject, PHPhotoLibraryChangeObserver {
         func sleep(ms: Int64) { Thread.sleep(forTimeInterval: Double(ms) / 1000) }
     }
 
+    /// The owner's device token.
     struct DeviceTokens: BackupTokens {
+        let slot: String
         func token() throws -> String {
             let done = DispatchSemaphore(value: 0)
             var result: Result<String, Error> = .failure(BackupSignedOut())
             Task {
-                do { result = .success(try await TavyaServer.shared.accessToken()) } catch { result = .failure(error) }
+                do { result = .success(try await TavyaServer.forSlot(slot).accessToken()) } catch { result = .failure(error) }
                 done.signal()
             }
             done.wait()
             do { return try result.get() } catch TavyaServerError.signedOut { throw BackupSignedOut() }
         }
-        func forget() { TavyaServer.shared.forget() }
+        func forget() { TavyaServer.forSlot(slot).forget() }
         func account() -> String? { CameraBackupService.currentGrant() }
     }
 
-    /// The device token's grant (`tvr_<grant>.<secret>`; it stays the same as the secret rotates), or nil when signed out.
+    /// The owner's device token's grant (`tvr_<grant>.<secret>`; it stays the same as the secret rotates), or nil when signed out.
     static func currentGrant() -> String? {
-        guard let token = DeviceToken.read(), token.hasPrefix("tvr_"), let dot = token.firstIndex(of: ".") else { return nil }
+        guard let token = DeviceToken.read(slot: shared.ownerSlot), token.hasPrefix("tvr_"), let dot = token.firstIndex(of: ".") else { return nil }
         let grant = token[token.index(token.startIndex, offsetBy: 4)..<dot]
         return grant.isEmpty ? nil : String(grant)
     }

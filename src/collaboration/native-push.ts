@@ -33,19 +33,22 @@ const collapseId = (tag: string) => crypto.createHash('sha256').update(tag).dige
  * and are delivered at once; the rest arrive quietly when the device is next
  * awake. `data.url` is the console path the app opens when it is tapped.
  */
-export function fcmRequestBody(token: string, message: PushMessage, ttlSeconds: number, now = Date.now()): object {
+/** `to.user`: the person it is for (the app opens it in that account); `to.account`: their name, shown when the
+ *  phone holds several accounts (iOS: the subtitle; Android: the start of the text). */
+export function fcmRequestBody(token: string, message: PushMessage, ttlSeconds: number, now = Date.now(), to: { user?: string; account?: string } = {}): object {
   const loud = message.urgency === 'high' || message.urgency === 'critical';
+  const account = to.account?.trim().slice(0, 60);
   return { message: {
     token,
     notification: { title: message.title, body: message.body },
-    data: { url: message.url, tag: message.tag, urgency: message.urgency },
+    data: { url: message.url, tag: message.tag, urgency: message.urgency, ...(to.user ? { user: to.user } : {}) },
     android: { priority: loud ? 'HIGH' : 'NORMAL', ttl: `${ttlSeconds}s`, collapse_key: collapseId(message.tag),
       // The tag (one per task) replaces its earlier notification instead of stacking.
-      notification: { tag: message.tag, ...(loud ? { sound: 'default' } : {}) } },
+      notification: { tag: message.tag, ...(loud ? { sound: 'default' } : {}), ...(account ? { body: `${account} · ${message.body}` } : {}) } },
     apns: {
       headers: { 'apns-priority': loud ? '10' : '5', 'apns-push-type': 'alert',
         'apns-expiration': String(Math.floor(now / 1000) + ttlSeconds), 'apns-collapse-id': collapseId(message.tag) },
-      payload: { aps: loud ? { sound: 'default' } : {} },
+      payload: { aps: { ...(loud ? { sound: 'default' } : {}), ...(account ? { alert: { title: message.title, subtitle: account, body: message.body } } : {}) } },
     },
   } };
 }
@@ -101,8 +104,8 @@ export class NativePush {
   }
 
   /** Send one message to one device. Throws only when native push is not configured. */
-  async send(token: string, message: PushMessage, ttlSeconds: number): Promise<FcmOutcome> {
-    return this.post(fcmRequestBody(token, message, ttlSeconds));
+  async send(token: string, message: PushMessage, ttlSeconds: number, to: { user?: string; account?: string } = {}): Promise<FcmOutcome> {
+    return this.post(fcmRequestBody(token, message, ttlSeconds, Date.now(), to));
   }
 
   /** Tell an Android phone to refresh what it shows outside the app (best effort). */

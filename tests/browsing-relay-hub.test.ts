@@ -60,13 +60,15 @@ async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceM
   /** Where each person's relay is seen from now (their network), over the URL's `ip`. */
   network?: Record<string, string>;
   /** Each relay's sign-in re-check (default: none, as for a relay without one). */
-  signIn?: (user: string) => () => Promise<import('../src/domain/browsing-relay.js').RelaySignInState> } = {}) {
+  signIn?: (user: string) => () => Promise<import('../src/domain/browsing-relay.js').RelaySignInState>;
+  /** What the hub tells the one mechanism of waiters on a person's devices (wiki features/person-devices). */
+  devices?: { online(device: any): Promise<number>; offline(device: any, at?: number): Promise<void> } } = {}) {
   /** What the hub told agents, and the asks it settled. */
   const told: Array<{ taskId: string; text: string; wake: boolean }> = [];
   const settled: string[] = [];
   const hub = new RelayHub({ store: store as any, tokens: { verify: async (token: string) => token.startsWith('task:') && !revoked.has(token)
     ? { taskId: token.slice(5), kind: 'agent' } as any : undefined }, recheckMs: 200, dropGraceMs: opts.dropGraceMs ?? 300,
-    ...(opts.signInCheckMs ? { signInCheckMs: opts.signInCheckMs } : {}), ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.signInCheckMs ? { signInCheckMs: opts.signInCheckMs } : {}), ...(opts.now ? { now: opts.now } : {}), ...(opts.devices ? { devices: opts.devices } : {}),
     presence: { tell: async (taskId, text, { wake }) => { told.push({ taskId, text, wake }); }, settled: async (request) => { settled.push(request.id); } } });
   const revoked = new Set<string>();
   const server = http.createServer();
@@ -518,6 +520,25 @@ describe('browsing through a person’s computer', () => {
     expect(JSON.parse(store.kv.get('relay:request:rrq_on')!)).toMatchObject({ status: 'allowed', resolution: { action: 'online', by: 'ada' } });
     expect(told).toEqual([{ taskId: 't1', wake: true,
       text: 'Ada’s computer (“ThinkPad”) is online again: browsing through it works now. Continue the work that needed it.' }]);
+  });
+
+  it('tells the waiters on a person’s devices when their computer connects (its version comparable) and when the last one goes', async () => {
+    const store = fakeStore();
+    const seen: Array<{ event: string; device: any }> = [];
+    const devices = { online: async (device: any) => { seen.push({ event: 'online', device }); return 0; },
+      offline: async (device: any) => { seen.push({ event: 'offline', device }); } };
+    const { url, hub, sleep } = await hubServer(store, { devices });
+    const laptop = relay(url, 'ada', { label: 'ThinkPad' });
+    await until(() => laptop.handle.status().status === 'online');
+    await until(async () => { await hub.settle(); return seen.length === 1; });
+    expect(seen[0]).toMatchObject({ event: 'online', device: { user: 'ada', kind: 'computer', label: 'ThinkPad' } });
+    // The relay's `cli 1.5.0` without its word, so a floor compares (none sent here).
+    expect(seen[0]!.device.version).not.toMatch(/^[a-z]/i);
+    expect(hub.devices('ada')).toEqual([expect.objectContaining({ user: 'ada', kind: 'computer', label: 'ThinkPad' })]);
+    expect(hub.devices('jane')).toEqual([]);
+    sleep('ada');
+    await until(() => seen.some((s) => s.event === 'offline'));
+    expect(seen.find((s) => s.event === 'offline')!.device).toMatchObject({ user: 'ada', kind: 'computer' });
   });
 
   it('caps: connections beyond the relay’s limit are refused and go straight out', async () => {

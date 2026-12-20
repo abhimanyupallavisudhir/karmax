@@ -112,6 +112,8 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     desktop?: DesktopPushSockets;
     fetcher?: typeof fetch;
     log?: (line: string) => void;
+    /** Whether the sign-in that registered a phone holding several accounts is still signed in (TokenAuthority.identitySessionLive). */
+    signInLive?: (signIn: string, userId: string) => Promise<boolean>;
     /** Until when a person counts as at a tavya page (PresenceBoard.activeUntil): their devices wait. */
     presence?: (userId: string) => number | undefined;
     now?: () => number;
@@ -220,7 +222,18 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
   private async devices(userId: string): Promise<PushSubscriptionRecord[]> {
     const { store, native, desktop } = this.options;
     const all = await store.listPushSubscriptions(userId);
-    const phones = all.filter((device): device is NativePushDevice => device.kind === 'fcm');
+    const phones: NativePushDevice[] = [];
+    for (const device of all) {
+      if (device.kind !== 'fcm') continue;
+      // A phone holding several accounts keeps an account's row only while that account is signed in there
+      // (wiki features/apps-multi-account): a revoked or ended sign-in stops its pushes even if the app never said.
+      if (device.signIn && this.options.signInLive && !(await this.options.signInLive(device.signIn, userId).catch(() => true))) {
+        await store.dropEndedPushDevice(device.id);
+        this.options.log?.(`removed fcm device ${device.id}: its sign-in ended`);
+        continue;
+      }
+      phones.push(device);
+    }
     // A desktop app is reachable only while it runs (a connection announced it); otherwise it is skipped, never retried.
     const desktops = desktop ? all.filter((device) => device.kind === 'desktop' && desktop.connected(device.id) > 0) : [];
     return [...all.filter((device) => device.kind === 'web'), ...desktops,
@@ -250,7 +263,11 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
         }
         if (device.kind === 'fcm') {
           if ('close' in message) return sent('Firebase', 'skipped', undefined, 'phone apps clear their own notifications');
-          const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS);
+          // Whose it is (the app opens it in that account), named on the phone when it holds several: by email address,
+          // as mail apps do, since one person's accounts often share a name.
+          const person = device.alongside && await store.pushTokenPeople(device.token) > 1 ? await store.findPerson({ id: userId }) : undefined;
+          const account = person?.email || person?.name || undefined;
+          const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS, { user: userId, ...(account ? { account } : {}) });
           if (outcome === 'sent') {
             await store.markPushed(device.id);
             // Its home-screen widget's count, which an alert alone does not wake the app to update.

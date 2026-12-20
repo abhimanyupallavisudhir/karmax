@@ -14,6 +14,10 @@ import org.json.JSONObject;
  * the count changes (TavyaPhone.setContext, "on app use"); a push arriving in
  * the background, the widget's periodic update and a new sign-in read the
  * count from the server with the device token instead.
+ *
+ * With several accounts (wiki features/apps-multi-account) it is the account
+ * in front's: a switch forgets the other one's organization and count until
+ * the new console sets them.
  */
 final class PhoneState {
 
@@ -38,6 +42,16 @@ final class PhoneState {
         if (organizationId == null) edit.remove("organizationId").putInt("forMe", UNKNOWN).putBoolean("signedOut", true);
         else edit.putString("organizationId", organizationId).putInt("forMe", Math.max(0, forMe)).putBoolean("signedOut", false);
         edit.apply();
+        if (organizationId != null) {
+            Accounts.of(context).setForMe(Accounts.front(context), forMe);
+            Accounts.changed();
+        }
+        ForMeWidget.updateAll(context);
+    }
+
+    /** Another account is in front now: its organization and count are not known yet. */
+    static void switched(Context context) {
+        prefs(context).edit().remove("organizationId").putInt("forMe", UNKNOWN).putBoolean("signedOut", false).commit();
         ForMeWidget.updateAll(context);
     }
 
