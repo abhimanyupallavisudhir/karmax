@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BARRIER_TASK, BrowserHub, type BrowserConnection } from '../src/gateway/browser-hub.js';
+import { addBrowserEvents, browserCloseOf, browserLogLine, lastDrop, BROWSER_EVENTS_LIMIT, type BrowserEvent } from '../src/domain/browser-connections.js';
 
 /**
  * The hub's policy versions (wiki features/autonomy § Old extensions): a browser holds a policy
@@ -71,5 +72,139 @@ describe('policy acknowledgements', () => {
     expect(connection.policy.acked).toBeLessThan(version);
     ws.from({ type: 'policy-ack', version });
     expect(connection.policy.acked).toBe(version);
+  });
+});
+
+/**
+ * Connects and drops (wiki features/browser-extension § Connection; tavya #1644): the hub says
+ * who ended a connection and why, answers the extension's own ping, lets the same browser
+ * profile's new socket replace its dead one at once, and wakes commands waiting for a browser.
+ */
+describe('connections', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** A socket that can go silent (`dead`), like one whose route a VPN switch took away. */
+  class Socket extends FakeSocket {
+    dead = false;
+    override send(raw: string) { if (!this.dead) super.send(raw); }
+    override close(code = 1005, reason = '') { this.readyState = 3; this.emit('close', code, Buffer.from(reason)); }
+    override terminate() { this.readyState = 3; this.emit('close', 1006, Buffer.from('')); }
+  }
+  function hubWith() {
+    const closes: Array<{ id: string; code: number; reason: string; endedBy?: string; lastHeard: number }> = [];
+    const hellos: BrowserConnection[] = [];
+    const hub = new BrowserHub({ hello: async (c) => { hellos.push(c); }, message: async () => {}, grantLive: async () => true,
+      closed: async (c, close) => { closes.push({ id: c.id, ...close, lastHeard: c.lastHeard }); } });
+    const open = async (device = 'profile-1', grant = 'grant_1') => {
+      const ws = new Socket();
+      hub.accept(ws as never, { id: grant, userId: 'ada' });
+      ws.from({ type: 'hello', device: { id: device, browser: 'Chrome on macOS', version: '1.3.0' }, policy: { decide: 1 } });
+      await vi.waitFor(() => expect(hellos.at(-1)?.ws).toBe(ws));
+      return { ws, connection: hellos.at(-1)! };
+    };
+    return { hub, open, closes, hellos };
+  }
+
+  it('a browser that stops answering is ended by the heartbeat within 40 s, recorded as such with when it was last heard', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { hub, open, closes } = hubWith();
+    const { ws, connection } = await open();
+    const heard = connection.lastHeard;
+    ws.dead = true;
+    await vi.advanceTimersByTimeAsync(41_000);
+    expect(hub.online('ada')).toEqual([]);
+    expect(closes).toEqual([expect.objectContaining({ code: 1006, endedBy: 'heartbeat', lastHeard: heard })]);
+  });
+
+  it('answers the extension’s own ping (its check after a network change)', async () => {
+    const { open } = hubWith();
+    const { ws } = await open();
+    ws.from({ type: 'ping' });
+    expect(ws.sent.at(-1)).toEqual({ type: 'pong' });
+  });
+
+  it('the same profile reconnecting replaces its dead socket at once: its commands fail now, its tasks stay attached', async () => {
+    const { hub, open, closes } = hubWith();
+    const first = await open();
+    first.connection.attached.set('task_1', { organizationId: 'o', projectId: 'p', at: 1 });
+    first.ws.dead = true;
+    const waiting = hub.commandOn(first.connection, { taskId: 'task_1', name: 'click', args: {} }, 60_000);
+    const second = await open();
+    expect(await waiting).toMatchObject({ ok: false, code: 'offline' });
+    expect(hub.online('ada')).toEqual([second.connection]);
+    expect(second.connection.attached.has('task_1')).toBe(true);
+    expect(closes).toEqual([expect.objectContaining({ id: first.connection.id, endedBy: 'replaced' })]);
+    // Another profile of the same person is another browser: both stay.
+    await open('profile-2', 'grant_2');
+    expect(hub.online('ada')).toHaveLength(2);
+  });
+
+  it('a close the extension sends, a revoked sign-in and tavya stopping each say who ended it', async () => {
+    const { hub, open, closes } = hubWith();
+    (await open()).ws.close(1001, '');
+    expect(closes.at(-1)).toMatchObject({ code: 1001 });
+    expect(closes.at(-1)!.endedBy).toBeUndefined();
+    await open();
+    hub.disconnectGrant('grant_1');
+    expect(closes.at(-1)).toMatchObject({ code: 4003, endedBy: 'signed out' });
+    await open();
+    await hub.close();
+    expect(closes.at(-1)).toMatchObject({ endedBy: 'restarting' });
+  });
+
+  it('a socket that never says hello is not a browser: nothing recorded', async () => {
+    const { hub, closes } = hubWith();
+    const ws = new Socket();
+    hub.accept(ws as never, { id: 'grant_1', userId: 'ada' });
+    ws.close(1006);
+    expect(closes).toEqual([]);
+  });
+
+  it('whenOnline: true when one of the person’s browsers says hello in time; false on time-out or abort', async () => {
+    const { hub, open } = hubWith();
+    const back = hub.whenOnline('ada', 5_000);
+    const other = hub.whenOnline('bob', 30);
+    await open();
+    expect(await back).toBe(true);
+    expect(await other).toBe(false);
+    const abort = new AbortController();
+    const aborted = hub.whenOnline('ada', 5_000, abort.signal);
+    abort.abort();
+    expect(await aborted).toBe(false);
+  });
+});
+
+describe('the history of a person’s browsers', () => {
+  const at = Date.UTC(2026, 11, 20, 5, 58);
+  const online = (t: number, device = 'p1'): BrowserEvent => ({ at: t, event: 'online', grant: 'g1', device, browser: 'Chrome on macOS', version: '1.3.0' });
+  const closed = (t: number, extra: Partial<BrowserEvent> = {}): BrowserEvent => ({ ...online(t), event: 'closed', code: 1006, closer: 'network', up: 20, ...extra });
+
+  it('who ended it: tavya with its reason, the network (no close), or the extension in its own words', () => {
+    expect(browserCloseOf(1006, '', 'heartbeat')).toEqual({ closer: 'tavya', reason: 'heartbeat' });
+    expect(browserCloseOf(1006, '')).toEqual({ closer: 'network' });
+    expect(browserCloseOf(1001, '')).toEqual({ closer: 'browser', reason: 'going away' });
+    expect(browserCloseOf(4000, 'no heartbeat<script>')).toEqual({ closer: 'browser', reason: 'no heartbeatscript' });
+    expect(browserLogLine(closed(at, { heard: at - 39_000 }), 'ada'))
+      .toBe('[browser] closed: user ada browser g1 profile p1 (Chrome on macOS 1.3.0) code 1006 by the connection (ended without a close: network, VPN, sleep); 39000 ms since last heard, up 20 s');
+  });
+
+  it('a flapping network is one pair counted up, not a flood; the history stays bounded', () => {
+    let events: BrowserEvent[] = [];
+    for (let i = 0; i < 50; i++) events = addBrowserEvents(events, [online(at + i * 30_000), closed(at + i * 30_000 + 20_000)], at + 2 * 3_600_000);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({ count: 50, first: at + 20_000, at: at + 49 * 30_000 + 20_000 });
+    // Another kind of close starts a new pair.
+    events = addBrowserEvents(events, [online(at + 3_000_000), closed(at + 3_000_100, { closer: 'tavya', reason: 'heartbeat' })], at + 2 * 3_600_000);
+    expect(events).toHaveLength(4);
+    let many: BrowserEvent[] = [];
+    for (let i = 0; i < 300; i++) many = addBrowserEvents(many, [online(at + i, `p${i}`)], at + 1_000);
+    expect(many).toHaveLength(BROWSER_EVENTS_LIMIT);
+  });
+
+  it('what tavya last knew skips a socket replaced by the same browser reconnecting', () => {
+    const drop = closed(at + 50, { closer: 'tavya', reason: 'heartbeat' });
+    expect(lastDrop([online(at), drop])).toBe(drop);
+    expect(lastDrop([online(at), drop, online(at + 60), closed(at + 61, { closer: 'tavya', reason: 'replaced' })])).toMatchObject({ event: 'online', at: at + 60 });
+    expect(lastDrop([])).toBeUndefined();
   });
 });
