@@ -204,13 +204,17 @@ ok(typeAheadPick(rows, 'lo') === 4, 'two letters narrow it');
 ok(typeAheadPick(rows, 'g') === -1 && typeAheadPick(rows, 'xyz') === -1, 'nothing starts with it: -1 (the key keeps its shortcut)');
 ok(typeAheadPick(['my file', 'my-file'], 'my ') === 0, 'a space is part of a name');
 // Linear: a 20k-photo camera folder must not freeze the page (#1342's review: the first version copied an array per match).
+// Timed against one plain scan of the same names on the same machine, each the best of 5 runs, so a loaded
+// runner slows both alike (master CI #4879 took 51.6 ms against a fixed 50 ms): a linear pick takes at most
+// about 2 scans (a repeated letter scans twice), a quadratic one thousands.
 const big = Array.from({ length: 100_000 }, (_, i) => `img_${i}.jpg`);
+const bestOf5 = (fn) => { let best = Infinity; for (let run = 0; run < 5; run++) { const started = performance.now(); fn(); best = Math.min(best, performance.now() - started); } return best; };
+const scan = bestOf5(() => big.findIndex((name) => String(name).toLowerCase().startsWith('zzz')));
 for (const [query, want] of [['i', 0], ['img_99999', 99_999], ['ii', 1], ['iii', 2], ['x', -1]]) {
-  const started = performance.now();
-  const got = typeAheadPick(big, query);
-  const took = performance.now() - started;
+  let got;
+  const took = bestOf5(() => { got = typeAheadPick(big, query); });
   ok(got === want, `100k names, “${query}” → ${want} (got ${got})`);
-  ok(took < 50, `100k names, “${query}” answers in under 50 ms (took ${took.toFixed(1)} ms)`);
+  ok(took < 5 * scan, `100k names, “${query}” answers within 5 plain scans (took ${took.toFixed(1)} ms; a scan ${scan.toFixed(1)} ms)`);
 }
 
 // ── one registry: every Files key the console binds, the server declares ──

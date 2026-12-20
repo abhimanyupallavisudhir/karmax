@@ -1,7 +1,8 @@
 // The fixture behind web/task-origin*.browser.test.cjs: the console shell with one
 // project of 60 tasks (#2 is #1's sub-task, #99 what Ask tavya starts), a Memory
 // entry and an empty Insights, and the steps those tests take. `run(label, steps)`
-// runs `steps(t)` and fails on any page error.
+// runs `steps(t)` and fails on any page error; `{ newTabs: true }` launches the browser
+// that reliably reports tabs the page opens (tests/helpers/fake-console.cjs launch).
 const assert = require('node:assert/strict');
 const { fakeConsole, launch, taskView } = require('./fake-console.cjs');
 
@@ -9,8 +10,8 @@ const ORIGIN = 'http://console.test';
 const PROJECT = '/org/workspace';
 const HOME = '/org';
 
-async function run(label, steps) {
-  const browser = await launch();
+async function run(label, steps, { newTabs = false } = {}) {
+  const browser = await launch({ newTabs });
   try {
     const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1400, height: 900 } });
     context.setDefaultTimeout(8000);
