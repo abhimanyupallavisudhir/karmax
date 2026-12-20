@@ -1951,6 +1951,10 @@ export class Store {
     }
     // A task's searchable history (wiki features/history-search): derived, indexed on demand.
     for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
+    // Its steps are read once more, the agent's notes on the way with them (wiki features/conversation-find).
+    const historyStateCols = await this.db.prepare('PRAGMA table_info(task_history_state)').all() as { name: string }[];
+    if (!historyStateCols.some(column => column.name === 'narration'))
+      await this.db.exec('ALTER TABLE task_history_state ADD COLUMN narration INTEGER NOT NULL DEFAULT 0');
     if (!(await this.kvGet('migration:unset-max-prices'))) {
       await this.clearUnsetMaxPrices();
       await this.kvSet('migration:unset-max-prices', '1');

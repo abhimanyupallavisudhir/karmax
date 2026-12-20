@@ -1,8 +1,8 @@
 import type { PrincipalRef } from '../domain/types.js';
 import { ValidationError, NotFoundError } from './errors.js';
 import type { Store } from '../store/db.js';
-import { HISTORY_WINDOW_MAX, historyEntry, indexTaskHistory, readTaskHistory, searchTaskHistory, type HistoryEntry, type HistoryKind,
-  type HistoryTask, type Scrubbing } from '../store/task-history.js';
+import { HISTORY_WINDOW_MAX, findTaskSteps, historyEntry, historyStepsBehind, indexTaskHistory, readTaskHistory, searchTaskHistory,
+  type HistoryEntry, type HistoryKind, type HistoryTask, type Scrubbing, type StepFindHit } from '../store/task-history.js';
 
 /**
  * search_history / read_history (wiki features/history-search): a task's whole
@@ -76,6 +76,29 @@ export class TaskHistoryService {
         ...(task?.num != null ? { num: task.num } : {}), ...(task?.attempt ? { attempt: task.attempt } : {}),
         ts: hit.ts, kind: hit.kind, who: scrubbing.scrub(hit.who), snippet: scrubbed === plain ? hit.snippet : scrubbed };
     }) };
+  }
+
+  /** Bringing a task's steps into the index, once at a time per task: finds typed in a row share it. */
+  private stepIndexing = new Map<string, Promise<unknown>>();
+
+  /**
+   * Find in one task's steps (wiki features/conversation-find): the console's
+   * find bar with Tool calls and/or Reasoning ticked. Only steps new since the
+   * last find are indexed (and only then are its secrets read); the
+   * conversation is the console's to search.
+   */
+  async findSteps(taskId: string, input: { query: string; words: boolean; tools: boolean }): Promise<{ hits: StepFindHit[]; more: boolean }> {
+    if (!input.query.trim()) throw new ValidationError('Say what to find (q).');
+    if (await historyStepsBehind(this.deps.store, taskId)) {
+      let indexing = this.stepIndexing.get(taskId);
+      if (!indexing) {
+        indexing = (async () => indexTaskHistory(this.deps.store, taskId, await this.deps.secrets([taskId]), { conversation: false }))()
+          .finally(() => this.stepIndexing.delete(taskId));
+        this.stepIndexing.set(taskId, indexing);
+      }
+      await indexing;
+    }
+    return findTaskSteps(this.deps.store, taskId, input.query, { words: input.words, tools: input.tools });
   }
 
   async read(scope: HistoryScope, input: { around?: string; before?: number; after?: number; from?: number; to?: number; last?: number;

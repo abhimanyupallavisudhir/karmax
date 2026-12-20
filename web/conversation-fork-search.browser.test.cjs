@@ -1,7 +1,8 @@
 // A forked conversation reads from its beginning: what the agent said in the
 // task it was forked from comes first, then a line naming that task where the
-// fork happened, then this task's own. And ⌘F finds words anywhere in it,
-// folded work and the inherited part included, surviving live refreshes.
+// fork happened, then this task's own. And ⌘F finds words in what was said in
+// it, the inherited part included, not in folded work (wiki
+// features/conversation-find), surviving live refreshes.
 // Full console shell, Chromium, deterministic local API fakes.
 // Run: node web/conversation-fork-search.browser.test.cjs
 const assert = require('node:assert/strict');
@@ -63,35 +64,38 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'ck-find-input', '⌘F puts the cursor in the find box');
     await input.fill('HERON');
     const count = page.locator('.ck-find-count');
+    const counted = (text) => page.waitForFunction((want) => document.querySelector('.ck-find-count')?.textContent === want, text).catch(async (e) => { console.error('count was', JSON.stringify(await count.innerText())); throw e; });
     const current = () => page.evaluate(() => {
       const range = [...(CSS.highlights.get('conversation-search-current') || [])][0];
       const el = range?.startContainer.parentElement;
-      return range && { text: range.toString(), fold: !!el.closest('details.conv-fold'), open: !!el.closest('details.conv-fold')?.open,
+      return range && { text: range.toString(), step: !!el.closest('.agent-activity'),
         inherited: !!el.closest('[data-conversation-key^="fork:"]'), marks: CSS.highlights.get('conversation-search').size };
     });
-    assert.equal(await count.innerText(), '1/3', 'every match counts, case-insensitively: a folded step, the inherited answer and this task\'s');
-    assert.deepEqual(await current(), { text: 'heron', fold: true, open: true, inherited: true, marks: 3 },
-      'the first match is the folded step, and its fold opens to show it');
+    await counted('1 of 2');
+    assert.deepEqual(await current(), { text: 'heron', step: false, inherited: true, marks: 2 },
+      'what was said counts, case-insensitively, across bold text: the inherited answer and this task\'s, not the folded step');
+    assert.equal(await page.locator('#ck-thread details.conv-fold[open]').count(), 0, 'no fold opens for a message hit');
     await input.press('Enter');
-    assert.equal(await count.innerText(), '2/3');
-    assert.deepEqual(await current(), { text: 'heron', fold: false, open: false, inherited: true, marks: 3 }, 'a match across bold text is found');
-    await input.press('Enter');
-    assert.equal(await count.innerText(), '3/3');
+    await counted('2 of 2');
     assert.equal((await current()).inherited, false, "the last match is in this task's own answer");
     await input.press('Enter');
-    assert.equal(await count.innerText(), '1/3', 'Enter wraps around');
+    await counted('1 of 2');
     await input.press('Shift+Enter');
-    assert.equal(await count.innerText(), '3/3', 'Shift+Enter goes back');
+    await counted('2 of 2');
 
-    // A live refresh keeps the box, what is typed in it and the marks; new text is found.
+    // A live refresh keeps the box, what is typed in it and the marks; a step is not a message, a message said since is found.
     sockets.at(-1).send(JSON.stringify({ seq: 50, type: 'agent.activity', taskId: 'f', projectId: 'p', ts: Date.now(),
       payload: { role: 'do', turnId: 'turn-9', attempt: 1, id: 'cmd-9', kind: 'command', phase: 'completed', title: 'echo heron again' } }));
-    await page.waitForFunction(() => document.querySelector('.ck-find-count')?.textContent === '3/4');
+    await page.locator('#ck-thread').getByText('echo heron again').waitFor({ state: 'attached' });
+    assert.equal(await count.innerText(), '2 of 2', 'a step is not among the messages');
+    sockets.at(-1).send(JSON.stringify({ seq: 51, type: 'conversation.message', taskId: 'f', projectId: 'p', ts: Date.now(),
+      payload: { role: 'do', message: { id: 'u9', role: 'user', author: 'u', text: 'Heron, once more.', ts: Date.now() } } }));
+    await counted('2 of 3');
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'ck-find-input', 'the find box keeps the cursor through a refresh');
     assert.equal(await input.inputValue(), 'HERON');
 
     await input.fill('no such words');
-    assert.equal(await count.innerText(), '0/0');
+    await counted('0 of 0');
     assert.equal(await page.locator('#ck-find.empty').count(), 1, 'nothing found reads so');
 
     // Esc closes it and wipes the marks; the toolbar's Find opens it again.
