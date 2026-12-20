@@ -45,19 +45,30 @@ export async function deleteBrowserConnectionData(store: Kv, userId: string): Pr
 
 /**
  * A sign-in given from the extension (`handover-give`) carrying a `giveId`: its answer kept 10 minutes, so the same give
- * sent again after the socket dropped (its answer lost on the way) is answered as the first, never made twice.
+ * sent again after the socket dropped (its answer lost on the way) is answered as the first, never made twice. A resend
+ * that arrives while the first is still being given (the extension waits up to 60 s for an answer) awaits that one:
+ * {@link givesInFlight}, in this process. A resend that reaches the other app during a deploy drain is not seen by it;
+ * the worst it does is give the sign-in a second time, which replaces the first (same site, same task).
  */
 const GIVE_PREFIX = (userId: string) => `handover:give:${userId}:`;
 const GIVE_KEEP_MS = 10 * 60_000;
-export async function onceGiven<T>(store: Kv, userId: string, giveId: unknown, give: () => Promise<T>, now = Date.now()): Promise<T> {
+const givesInFlight = new Map<string, Promise<unknown>>();
+export function onceGiven<T>(store: Kv, userId: string, giveId: unknown, give: () => Promise<T>, now = Date.now()): Promise<T> {
   if (typeof giveId !== 'string' || !/^[\w-]{8,64}$/.test(giveId)) return give();
-  for (const { key, value } of await store.kvEntries(GIVE_PREFIX(userId))) {
-    try { if (now - (JSON.parse(value) as { at: number }).at > GIVE_KEEP_MS) await store.kvDelete(key); } catch { await store.kvDelete(key); }
-  }
   const key = `${GIVE_PREFIX(userId)}${giveId}`;
-  const prior = await store.kvGet(key);
-  if (prior) return (JSON.parse(prior) as { result: T }).result;
-  const result = await give();
-  await store.kvSet(key, JSON.stringify({ at: now, result }));
-  return result;
+  // Looked up and set before anything awaits: two calls in one tick cannot both miss it.
+  const running = givesInFlight.get(key);
+  if (running) return running as Promise<T>;
+  const once = (async () => {
+    for (const { key: old, value } of await store.kvEntries(GIVE_PREFIX(userId))) {
+      try { if (now - (JSON.parse(value) as { at: number }).at > GIVE_KEEP_MS) await store.kvDelete(old); } catch { await store.kvDelete(old); }
+    }
+    const prior = await store.kvGet(key);
+    if (prior) return (JSON.parse(prior) as { result: T }).result;
+    const result = await give();
+    await store.kvSet(key, JSON.stringify({ at: now, result }));
+    return result;
+  })().finally(() => { if (givesInFlight.get(key) === once) givesInFlight.delete(key); });
+  givesInFlight.set(key, once);
+  return once;
 }
