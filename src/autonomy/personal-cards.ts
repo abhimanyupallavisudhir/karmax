@@ -74,10 +74,13 @@ export class PersonalCards {
     const label = String(input.label ?? '').trim();
     if (!label) throw new ValidationError('a card needs a name');
     const card = await this.rail().provisionCard({ scope: 'user', scopeId: userId, label, cap: Number(input.cap),
-      currency: input.currency, details: input.details, sharing: storedSharing(normalizeSharing(input.sharing)),
+      currency: input.currency, details: input.details, sharing: { ...normalizeSharing(input.sharing), ownTasks: 'ask', decides: 'me' },
       ...(input.merchantLock?.length ? { merchantLock: input.merchantLock } : {}), ...(input.note ? { note: input.note, noteBy: `user:${userId}` } : {}) });
-    await applyLegacySharing(autonomyFor(this.store).deps.tables, userId, itemPlace(card.id), USE_ROW.card, input.sharing,
+    const tables = autonomyFor(this.store).deps.tables;
+    await applyLegacySharing(tables, userId, itemPlace(card.id), USE_ROW.card, input.sharing,
       { by: who.by ?? `user:${userId}`, mayLoosen: !!who.mayLoosen, label });
+    // (Its id is known only now: its old fields as its table now says them.)
+    await this.store.updateCard(card.id, { sharing: await storedSharing(tables, userId, itemPlace(card.id), USE_ROW.card, normalizeSharing(input.sharing)) });
     return this.view(await this.asTableSays(userId, card));
   }
 
@@ -105,7 +108,7 @@ export class PersonalCards {
     if (patch.sharing !== undefined) {
       await applyLegacySharing(autonomyFor(this.store).deps.tables, userId, itemPlace(id), USE_ROW.card, patch.sharing,
         { by: who.by ?? `user:${userId}`, mayLoosen: !!who.mayLoosen, label: next.label ?? card.label });
-      next.sharing = storedSharing(normalizeSharing(patch.sharing, card.sharing));
+      next.sharing = await storedSharing(autonomyFor(this.store).deps.tables, userId, itemPlace(id), USE_ROW.card, normalizeSharing(patch.sharing, card.sharing));
     }
     await this.store.paymentTransaction(async () => {
       // What is left to declare on the card follows its new cap.

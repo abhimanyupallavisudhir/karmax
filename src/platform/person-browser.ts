@@ -471,7 +471,9 @@ export class PersonBrowser {
   /** Who sees it (stored) and its old ownTasks / decides (the owner's table at their browser: loosening needs them, `mayLoosen`). */
   async setSharing(userId: string, sharing: unknown, who: { by: string; mayLoosen: boolean } = { by: `user:${userId}`, mayLoosen: true }): Promise<BrowserSettings> {
     await applyLegacySharing(this.tables, userId, BROWSER_PLACE, 'read', sharing, { ...who, label: 'Your browser', base: BROWSER_BASE });
-    return this.change(userId, (settings) => { settings.sharing = storedSharing(normalizeSharing(sharing, settings.sharing)); });
+    const settings = await this.settings(userId);
+    const stored = await storedSharing(this.tables, userId, BROWSER_PLACE, 'read', normalizeSharing(sharing, settings.sharing), BROWSER_BASE);
+    return this.change(userId, (settings) => { settings.sharing = stored; });
   }
 
   /**

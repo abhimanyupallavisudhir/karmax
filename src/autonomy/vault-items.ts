@@ -922,8 +922,11 @@ export class VaultItems {
     const username = args.username !== undefined ? args.username.trim() : prior?.username ?? described?.username;
     const tags = args.tags !== undefined ? list(args.tags) : prior?.tags;
     const ownerProjectId = args.ownerProjectId === null ? undefined : args.ownerProjectId?.trim() || prior?.ownerProjectId;
-    // A person's item keeps only who sees it and who always may (the rest is their table's, `tableFields`).
-    const sharing = this.person ? { ...normalizeSharing(args.sharing, prior?.sharing ?? DEFAULT_SHARING), ownTasks: 'allow' as const, decides: 'me' as const } : undefined;
+    // A person's item keeps who sees it and who always may; its old fields and policy as their table now says them
+    // (`tableFields` wrote it; never looser, for a release that still reads them: storedSharing).
+    const { autonomyFor } = await import('../platform/autonomy/index.js');
+    const settings = this.person ? await autonomyFor(this.store as unknown as Store).deps.tables.get({ kind: 'user', id: this.person }) : undefined;
+    const sharing = settings ? legacySharing(settings, itemPlace(id), 'read', normalizeSharing(args.sharing, prior?.sharing ?? DEFAULT_SHARING)) : undefined;
     const item: VaultItem = {
       id,
       type,
@@ -940,7 +943,8 @@ export class VaultItems {
       fields: [...fields],
       policy: this.person
         // A person's: `never` is the item's (an invariant); use and an allowed reveal are their table's.
-        ? { use: 'auto', reveal: (args.policy?.reveal ?? prior?.policy.reveal) === 'never' ? 'never' : 'ask' }
+        ? { use: sharing!.ownTasks === 'allow' ? 'auto' : 'ask', reveal: (args.policy?.reveal ?? prior?.policy.reveal) === 'never' ? 'never'
+          : cellAt(settings!, 'security', itemPlace(id)) === 'do' ? 'auto' : 'ask' }
         : {
           use: args.policy?.use ?? prior?.policy.use ?? 'auto',
           reveal: args.policy?.reveal ?? prior?.policy.reveal ?? 'ask',

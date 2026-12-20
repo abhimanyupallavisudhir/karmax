@@ -90,13 +90,13 @@ describe('execute_connection_tool on decide()', () => {
     expect(backend.execute).toHaveBeenCalledTimes(1);
   });
 
-  it('a task acting for nobody (a system’s, a trigger’s) is never the owner’s own: lent, it asks the owner, even under Full', async () => {
+  it('a task acting for nobody (a team’s, a trigger’s) is never the owner’s own: lent, it asks the owner, even under Full', async () => {
     const id = await gmail();
     await service.share(org, id, 'alice', [project]);
     await preset('full');
     autonomy.deps.tables.forget();
     const nobody = (await store.createTask({ projectId: project, title: 'Nightly', workflow: 'just-do', workflowVersion: '1',
-      createdBy: { kind: 'system', principal: 'system:trigger' }, params: { prompt: '' } })).id;
+      createdBy: { kind: 'team', teamId: 'team_ops' }, params: { prompt: '' } })).id;
     for (const [tool, args] of [['GMAIL_FETCH_EMAILS', {}], ['GMAIL_SEND_EMAIL', send]] as const) {
       const waiting = await service.execute(org, id, nobody, project, tool, args) as { _meta?: Record<string, { id: string }> };
       const card = await elicitations.get(nobody, waiting._meta?.[WAITING_META]?.id ?? '');

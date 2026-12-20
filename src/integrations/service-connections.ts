@@ -1017,8 +1017,9 @@ export class ServiceConnections {
       if (c.ownerId !== ownerId) throw await this.ownerOnly(c, 'share');
       const { autonomyFor } = await import('../platform/autonomy/index.js');
       const { applyLegacySharing, itemPlace, storedSharing } = await import('../platform/autonomy/items.js');
-      await applyLegacySharing(autonomyFor(this.store as unknown as Store).deps.tables, ownerId, itemPlace(c.id), 'read', sharing, { ...who, label: c.label });
-      c.sharing = storedSharing(normalizeSharing(sharing));
+      const tables = autonomyFor(this.store as unknown as Store).deps.tables;
+      await applyLegacySharing(tables, ownerId, itemPlace(c.id), 'read', sharing, { ...who, label: c.label });
+      c.sharing = await storedSharing(tables, ownerId, itemPlace(c.id), 'read', normalizeSharing(sharing));
       (await this.audit(c, `user:${ownerId}`, 'sharing-changed'));
       return this.view((await this.save(c)));
     });

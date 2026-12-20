@@ -169,6 +169,24 @@ describe('the item’s old settings are exceptions at it', () => {
   });
 });
 
+describe('what is stored for a release that still reads the old fields (one draining beside this one, a rollback)', () => {
+  it('the old fields as the table says them when written, never looser: an item that asks is stored asking', async () => {
+    const f = await fixture();
+    const stored = async () => JSON.parse((await f.store.kvGet('vault:personal-items:abhi'))!).find((i: { id: string }) => i.id === f.item.id);
+    // Balanced: its own tasks use it (Read Do), a reveal asks.
+    expect(await stored()).toMatchObject({ sharing: { ownTasks: 'allow', decides: 'me' }, policy: { use: 'auto', reveal: 'ask' } });
+    await f.abhi.save({ id: f.item.id, sharing: { ownTasks: 'ask' } });
+    expect(await stored()).toMatchObject({ sharing: { ownTasks: 'ask' }, policy: { use: 'ask', reveal: 'ask' } });
+    // Saving it again for another reason (a new label) keeps it asking.
+    await f.abhi.save({ id: f.item.id, label: 'GitHub (work)' });
+    expect(await stored()).toMatchObject({ label: 'GitHub (work)', sharing: { ownTasks: 'ask' }, policy: { use: 'ask' } });
+    // Its Authorizer decides: stored so.
+    await f.authorizer();
+    await f.abhi.save({ id: f.item.id, sharing: { decides: 'avatar' } });
+    expect(await stored()).toMatchObject({ sharing: { ownTasks: 'ask', decides: 'avatar' } });
+  });
+});
+
 describe('someone else’s task (Lending, through Sharing)', () => {
   it('asks the owner whatever their preset (Do never lends), unless “Always for this person”', async () => {
     const f = await fixture();

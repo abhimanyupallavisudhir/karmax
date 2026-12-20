@@ -91,6 +91,16 @@ describe.each(storeBackends)('a person’s card on decide() ($name)', ({ open })
     expect((await actions.list('abhi')).actions.map((a) => a.what)).toEqual(['Pay names.example with “Visa ••4242”', 'Pay host.example with “Visa ••4242”']);
   });
 
+  it('a card’s stored old fields say what its table does (never looser for a release that still reads them)', async () => {
+    const f = await fixture();
+    // Balanced: its own payments ask (Money) — stored asking.
+    const card = await f.personal.register('abhi', { label: 'Amex', cap: 5_000, details: TEST_CARD });
+    expect(((await f.store.getCard(card.id)) as { sharing: { ownTasks: string } }).sharing.ownTasks).toBe('ask');
+    await f.preset('abhi', 'full');
+    await f.personal.update('abhi', card.id, { sharing: { visibility: 'private' } });
+    expect(((await f.store.getCard(card.id)) as { sharing: { ownTasks: string } }).sharing.ownTasks).toBe('allow');
+  });
+
   it('Money’s “always” never goes past the budget; caps still hold', async () => {
     const f = await fixture();
     await f.preset('abhi', 'full');

@@ -52,9 +52,10 @@ export async function saveRelaySharing(store: Pick<Store, 'kvGet' | 'kvSet'>, us
   const next = normalizeSharing(patch, prior);
   const widens = widensSharing(prior, next);
   if (widens && !opts.person) throw new ValidationError(`Only you can ${widens}: an agent acting for you may only narrow who your relay serves.`);
-  await applyLegacySharing(await tablesOf(store), userId, RELAY_PLACE, 'read', patch,
+  const tables = await tablesOf(store);
+  await applyLegacySharing(tables, userId, RELAY_PLACE, 'read', patch,
     { by: opts.by ?? `user:${userId}`, mayLoosen: opts.person, label: 'Browsing relay' });
-  await store.kvSet(SETTINGS(userId), JSON.stringify({ sharing: storedSharing(next) }));
+  await store.kvSet(SETTINGS(userId), JSON.stringify({ sharing: await storedSharing(tables, userId, RELAY_PLACE, 'read', next) }));
   return relaySettings(store, userId);
 }
 

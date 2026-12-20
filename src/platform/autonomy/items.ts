@@ -149,5 +149,11 @@ export async function applyLegacySharing(tables: Pick<AutonomyTables, 'change'>,
     { by: who.by, via: 'api', mayLoosen: who.mayLoosen });
 }
 
-/** What a Sharing stores now: who sees it and who always may; its old fields neutral (the table says them). */
-export const storedSharing = (sharing: PersonalSharing): PersonalSharing => ({ ...sharing, ownTasks: 'allow', decides: 'me' });
+/**
+ * What a Sharing stores now: who sees it and who always may, and its old fields as the owner's table says them at the
+ * thing when it is written (never looser), so a release that still reads them — draining beside this one, or after a
+ * rollback — does not let go what the table asks about. Nothing in this release reads them stored (`legacySharing`).
+ */
+export async function storedSharing(tables: Pick<AutonomyTables, 'get'>, owner: string, place: Place, useRow: Row, sharing: PersonalSharing, base?: Cell): Promise<PersonalSharing> {
+  return legacySharing(await tables.get({ kind: 'user', id: owner }), place, useRow, sharing, base);
+}
