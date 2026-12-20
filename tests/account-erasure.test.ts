@@ -484,3 +484,26 @@ describe('closing an account with a browser history', () => {
     expect((await store.kvEntries('person-browser:')).filter(({ key }) => key.includes('u_1') && /events|waiting/.test(key))).toEqual([]);
   });
 });
+
+// ── Autonomy phase 3: what agents did as them, who they wrote to, the burst brake's records and lending markers go with their account ──
+describe('closing an account with agents that acted as them', () => {
+  it('deletes their agent_actions and agent_recipients rows, their brake records and their lending markers; nobody else’s', async () => {
+    const { store, service } = await fixture();
+    const row = (personId: string, id: string) => ({ id, personId, at: Date.now(), taskId: 'task_1', rootId: 'task_1', organizationId: 'org_1', surface: 'app',
+      row: 'act', what: 'Send a message', via: 'table', recipients: [`friend-of-${personId}@example.test`], fresh: 1 }) as never;
+    await store.appendAgentActions([row('u_1', 'aa_1'), row('u_other', 'aa_2')]);
+    for (const person of ['u_1', 'u_other']) {
+      await store.kvSet(`autonomy:brake:${person}:task_1`, JSON.stringify({ owner: person, taskId: 'task_1', state: 'held', at: 1 }));
+      await store.kvSet(`person-browser:lent:${person}:task_9`, JSON.stringify({ at: 1 }));
+    }
+    expect((await store.agentActions('u_1')).length).toBe(1);
+    const closed = await service.close('u_1', { fingerprint: (await service.preview('u_1')).fingerprint, confirmation: 'CLOSE u_1', exportHandled: true }, 'user:admin');
+    expect(closed.state).toBe('closed');
+    expect(await store.agentActions('u_1')).toEqual([]);
+    expect(await store.knownAgentRecipients('u_1', ['friend-of-u_1@example.test'])).toEqual([]);
+    expect((await store.kvEntries('autonomy:brake:')).map((r) => r.key)).toEqual(['autonomy:brake:u_other:task_1']);
+    expect((await store.kvEntries('person-browser:lent:')).map((r) => r.key)).toEqual(['person-browser:lent:u_other:task_9']);
+    expect((await store.agentActions('u_other')).length).toBe(1);
+    expect(await store.knownAgentRecipients('u_other', ['friend-of-u_other@example.test'])).toEqual(['friend-of-u_other@example.test']);
+  });
+});

@@ -421,6 +421,20 @@ describe.each(storeBackends)('phase 3 review: the brake across processes, cancel
     } finally { await store.close(); }
   });
 
+  it('erasing a person deletes their log rows and recipients only', async () => {
+    const store = await open();
+    try {
+      const row = (personId: string, id: string) => ({ id, personId, at: Date.now(), taskId: 't', rootId: 't', surface: 'app', row: 'act', what: 'Send',
+        via: 'table', recipients: [`to-${personId}@example.test`], fresh: 1 }) as never;
+      await store.appendAgentActions([row('ada', 'e_1'), row('bea', 'e_2')]);
+      await store.deleteAgentActionData('ada');
+      expect(await store.agentActions('ada')).toEqual([]);
+      expect(await store.knownAgentRecipients('ada', ['to-ada@example.test'])).toEqual([]);
+      expect((await store.agentActions('bea')).map((r) => r.id)).toEqual(['e_2']);
+      expect(await store.knownAgentRecipients('bea', ['to-bea@example.test'])).toEqual(['to-bea@example.test']);
+    } finally { await store.close(); }
+  });
+
   it('two processes tripping one spike make one card: the second waits on the card the first is making', async () => {
     const store = await open();
     try {

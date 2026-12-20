@@ -15147,6 +15147,12 @@ export class Store {
     return rows.map((row) => ({ id: String(row.id), at: Number(row.at), fresh: Number(row.fresh) || 0, ...(row.recipients ? { recipients: JSON.parse(String(row.recipients)) as string[] } : {}) }));
   }
 
+  /** A person's account is erased: what their agents did as them, and everyone those agents wrote to. */
+  async deleteAgentActionData(personId: string): Promise<void> {
+    await this.db.prepare('DELETE FROM agent_actions WHERE person_id = ?').run(personId);
+    await this.db.prepare('DELETE FROM agent_recipients WHERE person_id = ?').run(personId);
+  }
+
   /** Which of `recipients` the person's agents already wrote to. */
   async knownAgentRecipients(personId: string, recipients: string[]): Promise<string[]> {
     if (!recipients.length) return [];
