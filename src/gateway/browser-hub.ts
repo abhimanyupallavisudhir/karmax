@@ -28,6 +28,8 @@ export interface BrowserConnection {
   decides: boolean;
   /** It types vault values tavya sends (`capabilities: {credentials: 1}` in its hello, extension 1.3.0): fill_credential. */
   credentials?: boolean;
+  /** It keeps a receipt of each command it ran (`capabilities: {receipts: 1}`, extension 1.3.x): asked with `result-of` after a drop (receipt()). */
+  receipts?: boolean;
   /** The policy this browser holds (wiki features/autonomy § Old extensions): the version last sent, the JSON sent, the version it acknowledged. */
   policy: { version: number; json: string; acked: number; waiters: Array<() => void> };
   /** Tasks attached to it (they hold pages or sent it a command), each with what decide() needs to judge for it; sites decide() allowed for one of them. */
@@ -39,7 +41,7 @@ export type BrowserResult = { ok: true; data: Record<string, unknown> } | ({ ok:
 
 export interface HubEvents {
   /** The extension connected (after `hello`): send it the person's policy. */
-  hello(connection: BrowserConnection, stopped: boolean): Promise<void>;
+  hello(connection: BrowserConnection, stopped: boolean, said?: { resumed?: { of?: number } }): Promise<void>;
   /** A message the extension sent on the person's behalf (stop, resume, a site's rule). */
   message(connection: BrowserConnection, message: Record<string, unknown>): Promise<void>;
   /** Whether its grant still stands (checked on every ping: revoking signs it out at once). */
@@ -83,6 +85,7 @@ export class BrowserHub {
         connection.device = { id: String(device.id ?? '').slice(0, 64), browser: String(device.browser ?? '').slice(0, 80), version: String(device.version ?? '').slice(0, 20) };
         connection.decides = Number(message.policy?.decide) >= 1;
         connection.credentials = Number(message.capabilities?.credentials) >= 1;
+        connection.receipts = Number(message.capabilities?.receipts) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);
@@ -98,7 +101,8 @@ export class BrowserHub {
           old.ws.terminate();
         }
         connection.helloAt = Date.now();
-        void this.events.hello(connection, message.stopped === true).then(() => this.arrived(connection.userId), () => ws.close(1011, 'unavailable'));
+        void this.events.hello(connection, message.stopped === true,
+          message.resumed && typeof message.resumed === 'object' ? { resumed: { of: Number(message.resumed.of) } } : {}).then(() => this.arrived(connection.userId), () => ws.close(1011, 'unavailable'));
         this.ensureTimer();
         return;
       }
@@ -130,6 +134,8 @@ export class BrowserHub {
       if (!this.connections.get(grant.userId)?.size) this.connections.delete(grant.userId);
       for (const [, waiting] of connection.pending) { clearTimeout(waiting.timer); waiting.resolve(DISCONNECTED); }
       connection.pending.clear();
+      // A wait for its policy-ack ends now (not after ACK_WAIT_MS): the command it guards finds the socket closed.
+      for (const waiter of connection.policy.waiters.splice(0)) waiter();
       if (connection.helloAt === undefined || !this.events.closed) return;
       const written = this.events.closed(connection, { code: Number(code) || 1006, reason: String(reason ?? ''), ...(connection.endedBy ? { endedBy: connection.endedBy } : {}) })
         .catch((error) => console.warn('[browser] history write failed:', error?.message ?? error));
@@ -259,10 +265,13 @@ export class BrowserHub {
     return this.commandOn(connection, command, ms);
   }
 
-  /** Run a command on one browser. */
-  async commandOn(connection: BrowserConnection, command: { taskId: string; pageId?: number; name: string } & Record<string, unknown>, ms: number): Promise<BrowserResult> {
-    if (connection.ws.readyState !== 1) return { ok: false, error: 'not connected', code: 'offline' };
-    const id = crypto.randomUUID();
+  /**
+   * Run a command on one browser, as command `id` (the receipt it is asked about after a drop).
+   * A socket already closed sends nothing: `unsent`, so it may be sent elsewhere as it is.
+   */
+  async commandOn(connection: BrowserConnection, command: { taskId: string; pageId?: number; name: string } & Record<string, unknown>, ms: number,
+    id: string = crypto.randomUUID()): Promise<BrowserResult> {
+    if (connection.ws.readyState !== 1) return { ok: false, error: 'not connected', code: 'offline', unsent: true };
     const { taskId: _taskId, pageId: _pageId, ...message } = command;
     const result = await new Promise<BrowserResult>((resolve) => {
       const timer = setTimeout(() => { connection.pending.delete(id); resolve({ ok: false, error: 'The browser did not answer in time', code: 'timeout' }); }, ms);
@@ -277,6 +286,25 @@ export class BrowserHub {
       for (const page of data.pages as Array<{ page_id?: number }>) if (typeof page.page_id === 'number') connection.pages.add(`${command.taskId}:${page.page_id}`);
     }
     return result;
+  }
+
+  /**
+   * What became of command `of`, sent on a socket that dropped before it answered (wiki
+   * features/person-devices § 3): asked of the browser that is back. Its own answer when it kept
+   * a receipt of having run it (waiting for one still running, up to `ms`); undefined when it has
+   * none (never received, or cut off mid-run), so the caller never sends a click twice blind.
+   */
+  async receipt(connection: BrowserConnection, of: string, ms: number): Promise<BrowserResult | undefined> {
+    if (!connection.receipts || connection.ws.readyState !== 1) return undefined;
+    const id = crypto.randomUUID();
+    const answer = await new Promise<BrowserResult>((resolve) => {
+      const timer = setTimeout(() => { connection.pending.delete(id); resolve({ ok: false, error: 'timeout', code: 'timeout' }); }, ms);
+      connection.pending.set(id, { resolve, timer });
+      this.send(connection, { type: 'result-of', id, of });
+    });
+    if (!answer.ok || answer.data.receipt !== 'done' || !answer.data.answer || typeof answer.data.answer !== 'object') return undefined;
+    const { type: _type, id: _id, ok, data, ...rest } = answer.data.answer as Record<string, unknown>;
+    return ok === true ? { ok: true, data: (data ?? {}) as Record<string, unknown> } : { ok: false, error: String(rest.error ?? 'failed'), ...rest };
   }
 
   /**
@@ -317,7 +345,11 @@ export class BrowserHub {
       connection.endedBy ??= 'restarting';
       // A real socket says `close` a moment after terminate(): its history write starts then.
       if (connection.ws.readyState !== 3) closed.push(new Promise((resolve) => connection.ws.once('close', resolve)));
-      connection.ws.terminate();
+      // 1012 (service restart) first, so the extension spreads its return over a wider window (jitter
+      // after a deploy); a socket that does not finish the handshake at once is cut.
+      try { connection.ws.close(1012, 'tavya restarting'); } catch {}
+      const ws = connection.ws;
+      setTimeout(() => { if (ws.readyState !== 3) ws.terminate(); }, 500).unref?.();
     }
     this.connections.clear();
     const deadline = new Promise((resolve) => setTimeout(resolve, 2_000).unref());
