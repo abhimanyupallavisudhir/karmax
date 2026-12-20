@@ -17115,6 +17115,10 @@ function reviewActionBtn(a, i, v) {
       : `<span class="review-resolved" role="status">${a.resolved === 'denied' ? '✕ Spend denied' : '✓ Spend approved'}</span>` : '';
   const isRun = a.kind === 'run';
   const isPayment = a.kind === 'payment';
+  // A spend's buttons are its deciders' alone (the server's `mayDecide`, the answer its route gives a click):
+  // anyone else reads whom it waits on, and opens it in their own account that decides it (pramana#292).
+  if (isPayment && a.mayDecide === false)
+    return a.operation === 'approve' ? `<span class="review-waiting">${waitingOnHtml(a)}${linkedDeciderHtml(a.linkedDecider)}</span>` : '';
   const icon = isPayment ? (a.operation === 'deny' ? '✕' : '✓') : isRun ? (a.server ? '▶' : '⚡') : '↗';
   const label = `${icon} ${esc(a.label || (isPayment ? 'Resolve spend' : isRun ? 'Run' : 'Open'))}`;
   const title = isPayment ? `Payment request ${esc(a.requestId || '')}` : isRun ? esc(a.command || '') : esc(a.target || '');
@@ -23492,7 +23496,7 @@ function statusTabItemHtml(v, item, state) {
         : askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const askAct = act && item.actions?.length && statusAskCardAttrs(item) ? `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${act}${statusAskAlways(item)}</span>` : act;
-    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
+    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}` : '';
     // The question (or failure) the task waits on now can be passed to someone who can answer it (it was the Input requested card's).
     const escalate = statusEscalatable(v, item) && !readOnly
       ? `<button type="button" class="btn sm ghost" data-status-escalate title="${esc(`Pass this to someone who can answer. ${conceptText('escalation')}`)}">Escalate…</button>` : '';
@@ -23515,7 +23519,7 @@ function statusTabItemHtml(v, item, state) {
     </div>`;
   }
   const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
+    item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
     statusFailure(v.taskId, item.id)?.message]);
@@ -37584,6 +37588,14 @@ function mayApproveRequest(request) { return request.mayApprove === true; }
 function mayDenyRequest(request) { return request.mayDeny === true; }
 function waitingOnHtml(request) {
   return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
+}
+// The reader's own other account that decides an ask (#1596's linked accounts): this page, marked `?as=`,
+// says it is that account's and gives its link to open there, as a linked account's alert does.
+function linkedDeciderHtml(linked) {
+  if (!linked?.userId) return '';
+  const url = new URL(location.href);
+  url.searchParams.set('as', linked.userId);
+  return ` <a class="linked-decider" href="${esc(`${url.pathname}${url.search}${url.hash}`)}" title="You decide this there">Open in your ${esc(linked.name || 'other account')} window</a>`;
 }
 // Who decides a request, as one muted line at the foot of its card, and why in
 // its ⓘ (wiki reviews/concept-consolidation CC-2): the server's `decider`
