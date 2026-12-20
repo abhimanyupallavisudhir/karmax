@@ -49,6 +49,7 @@ import { recoverClaudeToolInputs } from './claude-history.js';
 import { ensureClaudeAccessTokenFresh, refreshClaudeAccessToken } from './usage.js';
 import { boundedStartupProbe, startupStderrSummary } from './startup-diagnostics.js';
 import { BRAND } from '../domain/brand.js';
+import { claudeCodeExecutableOption } from './provider-cli.js';
 
 /**
  * Claude provider adapter (SPEC §7.1, §9.1: the Claude Agent SDK / Messages API,
@@ -775,6 +776,7 @@ export class ClaudeAdapter implements AgentAdapter {
     const iterator = query({
       prompt: promptArg,
       options: {
+        ...claudeCodeExecutableOption(),
         abortController,
         maxTurns: input.maxTurns ?? input.profile.maxTurns ?? RUNAWAY_BACKSTOP,
         ...(workSettings ? { settings: workSettings } : {}),
