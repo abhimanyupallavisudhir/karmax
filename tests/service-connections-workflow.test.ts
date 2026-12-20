@@ -20,8 +20,8 @@ describe('service connection workflow wait (real Temporal)', () => {
         expect((await view()).stage).toBe('do');
         // Restart while the task is idle in its sign-in wait, as in production:
         // no workflow task or activity pending. Restarting mid workflow task
-        // abandons that task, and Temporal only reschedules it after its 10 s
-        // workflow-task timeout: a CI flake. (A signal-driven wait need not
+        // abandons that task, and Temporal only reschedules it after its
+        // workflow-task timeout (60 s, WORKFLOW_TASK_TIMEOUT): a CI flake. (A signal-driven wait need not
         // leave a timer as its last event, so the history's tail can't tell.)
         await expect.poll(async () => {
           const { raw } = await handle.describe();
