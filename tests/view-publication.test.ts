@@ -475,6 +475,40 @@ describe('durable conversation publication', () => {
       return { publish, writes };
     };
 
+    // tavya-error d12f284100afa330: a replacement run (a stage move, an
+    // escalation) reads its conversation from a snapshot the platform stored for
+    // it, never inline in its start. It holds while the run builds on it, a late
+    // frame of the run it replaced cannot drop it, and it goes once superseded.
+    it('keeps a replacement run\'s conversation until that run has built on it', async () => {
+      const f = await publisher();
+      try {
+        const old = conversationPublisher('run-one', (view, reference) => f.core.publishView(f.task.id, view, reference), { patches: () => true });
+        await old(f.view('do', 1, 'first'));
+        await old(f.view('do', 2, 'second'));
+        // The platform stops run-one and stores the conversation the next run starts from.
+        await f.store.retireViewRun(f.task.id, 'run-one');
+        const conversation = { messages: [{ id: 'm', role: 'agent' as const, text: 'second', ts: 0 }, { id: 'q', role: 'agent' as const, text: 'Asked?', ts: 1, asks: true }] };
+        const reference = await f.store.publishLifecycleConversation(f.task.id, conversation);
+        expect(reference).toMatch(/^lifecycle-.+:0$/);
+        expect(await snapshots(f)).toEqual([reference]);
+        expect(await f.stored()).toMatchObject({ messages: conversation.messages });
+        // A late frame of the stopped run is stale: it neither shows nor drops anything.
+        await old(f.view('do', 3, 'late'));
+        expect(await f.stored()).toMatchObject({ messages: conversation.messages });
+        expect(await snapshots(f)).toContain(reference);
+        // The replacement loads it and publishes deltas on it, holding it until one has landed.
+        f.useRun('run-two');
+        const next = conversationPublisher('run-two', (view, ref) => f.core.publishView(f.task.id, view, ref), { patches: () => true });
+        next.seed(reference, conversation);
+        const answered = [...conversation.messages, { id: 'a', role: 'user' as const, text: 'Yes', ts: 2 }];
+        await next({ ...f.view('do', 1), messages: answered });
+        expect(await snapshots(f)).toEqual(expect.arrayContaining([reference, 'run-two:0']));
+        expect(await f.stored()).toMatchObject({ messages: answered });
+        await next({ ...f.view('do', 2), messages: [...answered, { id: 'b', role: 'agent' as const, text: 'Done', ts: 3 }] });
+        expect(await snapshots(f)).toEqual(['run-two:0', 'run-two:1']);
+      } finally { await f.close(); }
+    });
+
     it('keeps the snapshot a running turn started from until its role starts another turn', async () => {
       const f = await publisher();
       const { publish } = deltas(f);
