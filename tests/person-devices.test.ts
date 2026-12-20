@@ -680,19 +680,22 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
   const nisada = { id: 'u_nisada', name: 'Niṣāda Pallavi', email: 'nisada@example.com' };
   const main = { id: 'u_main', name: 'Abhimanyu', email: 'abhi@example.com' };
 
-  it('names the person’s own account by a selector the CLI’s own matcher resolves to it alone', () => {
+  it('names the person’s own account by their email, which the CLI’s own matcher resolves to it alone, never by a name (CEO, 2026-12-20)', () => {
     const selector = accountSelector(nisada, [main]);
-    expect(selector).toBe('nisada');
+    expect(selector).toBe('nisada@example.com');
     expect(matchAccounts([main, nisada], selector)).toEqual([nisada]);
-    // Two of their accounts share the name: their email, never an ambiguous name.
-    const twin = { id: 'u_twin', name: 'Niṣāda', email: 'nisada.work@example.com' };
-    const byEmail = accountSelector(nisada, [main, twin]);
-    expect(byEmail).toBe('nisada@example.com');
-    expect(matchAccounts([main, nisada, twin], byEmail)).toEqual([nisada]);
-    // A name the shell would need quoted: the email.
-    expect(accountSelector({ id: 'u_d', name: 'दीपा', email: 'deepa@example.com' })).toBe('deepa@example.com');
-    // No name, no email: the id, which the matcher takes exactly.
-    expect(accountSelector({ id: 'u_x' })).toBe('u_x');
+    // Another account on the computer, with the same first name and an email starting alike: a name or a prefix
+    // would find it; the email finds only the person's own account, or none (then the CLI signs in as them).
+    const other = { id: 'u_other', name: 'Niṣāda Other', email: 'nisada@example.com.au' };
+    expect(matchAccounts([main, other], 'nisada')).toEqual([other]);
+    expect(matchAccounts([main, other], selector)).toEqual([]);
+    expect(matchAccounts([main, other, nisada], selector)).toEqual([nisada]);
+    expect(matchAccounts([main, other], 'nisada@')).toEqual([]);
+    // Case and accents still do not matter.
+    expect(matchAccounts([main, nisada], 'Nisada@Example.com')).toEqual([nisada]);
+    // No email (or one the shell would need quoted): the id, which the matcher takes exactly.
+    expect(accountSelector({ id: 'u_x', name: 'Xavier' })).toBe('u_x');
+    expect(accountSelector({ id: 'u_q', email: "o'neil@example.com" })).toBe('u_q');
     expect(matchAccounts([main, { id: 'u_x' }], 'u_x')).toEqual([{ id: 'u_x' }]);
   });
 
@@ -730,18 +733,18 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     const f = await fixture();
     const devices = f.devices();
     await devices.offline(relayDevice({ userId: 'nisada', version: 'cli 1.5.0 service', label: 'Server' }));
-    expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('tavya relay --account nisada');
+    expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('tavya relay --account nisada@example.com');
     await devices.offline(relayDevice({ userId: 'nisada', version: 'desktop 1.0.2', label: 'Laptop' }));
-    expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada@example.com');
   });
 
   it('the step shown to a person uses their own account, as the server knows it', async () => {
     const f = await fixture();
     const devices = f.devices();
     const step = await devices.stepText('nisada', 'computer', { cause: 'never' });
-    expect(step.command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    expect(step.command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada@example.com');
     await devices.offline({ user: 'nisada', kind: 'computer', version: '1.5.0', app: 'cli' });
-    expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('tavya relay --account nisada');
+    expect((await devices.stepText('nisada', 'computer', { cause: 'away' })).command).toBe('tavya relay --account nisada@example.com');
   });
 });
 
