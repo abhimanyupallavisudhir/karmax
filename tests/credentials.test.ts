@@ -8,7 +8,7 @@ import {
   normalizePolicy,
   providerKey,
 } from '../src/platform/credentials.js';
-import { agentAccountHandles, credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../src/platform/credential-sources.js';
+import { agentAccountHandles, credPolicyKey, gatherCredentialSources, readPolicyLayers, remapCredentialPolicy } from '../src/platform/credential-sources.js';
 
 const sources = {
   logins: [
@@ -143,21 +143,19 @@ describe('enable / disable across scopes (task → project → global)', () => {
   it('a project "on" opts in an API key that the global default leaves off', () => {
     expect(keys(resolveCredentials(all, { project: { on: ['key:handle:claude:broker1'] } }))).toContain('key:handle:claude:broker1');
   });
-  it('a retired explainer-only entry reads as off, and a lower scope can still turn the key on', () => {
+  it('a project "off" disables a key the organization turned on, and a task "on" turns it back on', () => {
     const key = 'key:handle:claude:broker1';
-    const legacy = parsePolicy(JSON.stringify({ order: [key], explainerOnly: [key] }));
-    expect(legacy).toEqual({ order: [key], off: [key] });
-    expect(keys(resolveCredentials(all, { global: { on: [key] }, project: legacy }))).not.toContain(key);
-    expect(keys(resolveCredentials(all, { project: legacy, task: { on: [key] } }))).toContain(key);
+    expect(keys(resolveCredentials(all, { global: { on: [key] }, project: { off: [key] } }))).not.toContain(key);
+    expect(keys(resolveCredentials(all, { project: { off: [key] }, task: { on: [key] } }))).toContain(key);
   });
   it('the organization’s own services find its key whatever a project switched off (#1627)', async () => {
     // tavya.io, 2026-12-20: the organization turned its OpenRouter key on; one
-    // project still held the retired explainer-only entry, which reads as off.
+    // project kept it off (a retired explainer-only entry, since written as off).
     const key = 'key:handle:openrouter:mats';
     const credentials = enumerateCredentials({ ...sources, logins: [], envKeys: {}, handles: ['openrouter:mats'] });
     const stored = new Map<string, string>([
       [credPolicyKey.organization('org_personal'), JSON.stringify({ order: [key], on: [key] })],
-      [credPolicyKey.project('proj_tavya'), JSON.stringify({ on: [], off: [], explainerOnly: [key] })],
+      [credPolicyKey.project('proj_tavya'), JSON.stringify({ on: [], off: [key] })],
     ]);
     const layers = (scope: { projectId?: string }) => readPolicyLayers((k) => stored.get(k), { organizationId: 'org_personal', ...scope });
     // In that project's scope the key is off: the judge, asking there, found none and rested the organization.
@@ -166,8 +164,8 @@ describe('enable / disable across scopes (task → project → global)', () => {
     expect(providerKey(credentials, await layers({}), ['openrouter'])?.key).toBe(key);
     expect(providerKey(credentials, await layers({}), ['anthropic'])).toBeUndefined();
   });
-  it('normalizePolicy keeps a key that is also on, on, and drops anything that is not a list of ids', () => {
-    expect(normalizePolicy({ on: ['a'], off: ['b'], explainerOnly: ['a', 'c'], junk: 1 })).toEqual({ on: ['a'], off: ['b', 'c'] });
+  it('normalizePolicy keeps the three lists of ids and drops everything else, the retired explainerOnly too', () => {
+    expect(normalizePolicy({ on: ['a'], off: ['b', 'b'], explainerOnly: ['a', 'c'], junk: 1 })).toEqual({ on: ['a'], off: ['b'] });
     expect(normalizePolicy({ order: 'x', off: [1, 'd'] })).toEqual({ off: ['d'] });
     expect(normalizePolicy(null)).toEqual({});
   });

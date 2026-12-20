@@ -2,10 +2,13 @@ import { setupWait } from './setup-log.js';
 import { WorldBusy } from './shared-coordination.js';
 import { reportError } from '../platform/error-reports.js';
 import { branchUnpublished, checkpointStale } from './checkpoint-staleness.js';
+import { leavesWorldIdle, lifecyclePublication } from '../domain/view-publication.js';
+import { pullRequestOf } from '../domain/pull-requests.js';
+import type { SweptParkStarter } from '../temporal/swept-park.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import type { Store } from '../store/db.js';
-import type { Project, RunnerPool, WorldHandleRef } from '../domain/types.js';
+import type { Project, RunnerPool, TaskView, WorldHandleRef } from '../domain/types.js';
 import type { ProviderSandboxRef, WorldHandle } from './types.js';
 import { ANY_PROVIDER, LOCAL_WORLD_KINDS, describeMachine, isAnyProvider, machineShape, sameMachine, type MachineShape } from '../domain/computer.js';
 import { assertComputerFits, providerLabel, type AccountPool, type ComputerLimits } from '../domain/computer-limits.js';
@@ -320,6 +323,8 @@ export class WorldLifecycleManager {
   /** Each project's ready image (wiki features/ready-images): its builds start
    * and end here, and the orphan reaper spares a builder's machine. */
   readyImages?: import('./ready-images.js').ReadyImages;
+  /** Runs the task's own park for a wait it missed (parkMissedWaits); src/main.ts sets it. */
+  parkWaiting?: SweptParkStarter;
 
   /** Ask a task waiting for a machine to try again now (its workflow's Retry);
    * false when it is not waiting for one. Set where the workflow client is. */
@@ -505,6 +510,7 @@ export class WorldLifecycleManager {
     }
     for (const [key, probedAt] of this.probedAt)
       if (probedAt < now - Math.max(2 * reconcileAfter, 60_000)) { this.probedAt.delete(key); this.strayRunning.delete(key); }
+    await this.step('missed parks', () => this.parkMissedWaits(now));
     if (this.loginSandboxes) await this.step('login sandboxes', async () => { await this.loginSandboxes!.housekeep(); });
     await this.step('orphan sandboxes', () => this.reapOrphanSandboxes());
     if (this.readyImages) await this.step('ready images', () => this.readyImages!.housekeep());
@@ -1194,12 +1200,82 @@ export class WorldLifecycleManager {
       release: async (leaseId, provider) => this.runners?.release(leaseId, provider) };
   }
 
+  /**
+   * The safety net under the waiting-world park (tavya#1599): a ready world
+   * whose task has left it idle for `MISSED_PARK.idleMs` since it published
+   * its wait (waiting, with no
+   * turn, job or retry due in it, and no agent of its own or of a pull request
+   * in it working) that nothing uses (no access, no operation, no runner lease
+   * but its own) is handed to the task's own park, run outside the task's
+   * workflow (`parkWaiting`: the `parkWaitingTaskWorld` workflow). That park
+   * re-checks everything under the world's operation lock, checkpoints and
+   * pushes as any park does, and records `world.park-swept`, so a park missed
+   * for any reason shows instead of being hidden. This is where a world an
+   * access held past the task's own park (PARK_IN_USE_WAIT) is parked. A wait
+   * for a model login is left to the task's park, which knows whether jobs
+   * still run there.
+   */
+  async parkMissedWaits(now = Date.now()): Promise<number> {
+    if (!this.parkWaiting) return 0;
+    let started = 0;
+    for (const candidate of await this.store.listWorldInstances('ready', now - MISSED_PARK.idleMs)) {
+      const handle = candidate.handle as WorldHandle;
+      let provider: ReturnType<WorldRegistry['get']>;
+      try { provider = this.worlds.get(handle.kind); } catch { continue; }
+      if (!provider.parkable) continue;
+      const view = (await this.store.taskMetadata(handle.id))?.lastView;
+      if (!view || !idleInWorld(view) || view.waitingFor?.kind === 'account' || view.world?.id !== handle.id) continue;
+      // Idle since the wait was published (the `view.updated` event its fence
+      // names: a view's own updatedAt counts workflow history, not time) or
+      // the world last changed, whichever is later: the task's own park has
+      // had its chance by then.
+      const fence = await this.store.kvGet(`view-lifecycle:${handle.id}`);
+      if (typeof fence !== 'string') continue;
+      const publication = await this.store.eventBySeq(handle.id, Number(fence.split(':')[0]));
+      if (publication?.type !== 'view.updated') continue;
+      const idleMs = now - Math.max(Number(publication.ts), Number(candidate.updatedAt));
+      if (idleMs < MISSED_PARK.idleMs) continue;
+      const current = (await this.store.currentWorld(handle.id)) as WorldHandle | undefined;
+      if (!current || (current.generation ?? 1) !== (handle.generation ?? 1)) continue;
+      const ownLease = typeof current.meta?.worldLeaseId === 'string'
+        && (await this.store.worldLease(current.meta.worldLeaseId))?.state === 'active' ? 1 : 0;
+      if ((await this.store.activeWorldLeaseCount(handle.id)) > ownLease || (await this.worlds.inUse(handle.id))) continue;
+      // A pull request of the task (SPEC §11.1) works in this same world.
+      let shared = false;
+      for (const child of await this.store.childTasks(handle.id)) {
+        if (!pullRequestOf(child)) continue;
+        const pr = (await this.store.taskMetadata(child.id))?.lastView;
+        if (pr && !['done', 'cancelled', 'failed'].includes(pr.status) && !idleInWorld(pr)) { shared = true; break; }
+      }
+      if (shared) continue;
+      await this.step(`missed park ${handle.id}`, async () => {
+        await this.parkWaiting!(handle.id, lifecyclePublication(view), fence, { idleMs });
+        started++;
+      });
+    }
+    return started;
+  }
+
   private async recordLifecycle(handle: WorldHandleRef, type: string, payload: Record<string, unknown>): Promise<void> {
     if (!(await this.store.taskMetadata(handle.id))) return;
     (await this.store.appendEvent({ taskId: handle.id, type, ts: Date.now(), payload: {
       provider: handle.provider ?? handle.kind, generation: handle.generation ?? 1, ...payload,
     } }));
   }
+}
+
+/** How long a waiting task's ready world may stay idle before the sweep parks
+ * it (`parkMissedWaits`): past the task's own park (a 15 s grace, at most a
+ * minute's wait for an access, PARK_IN_USE_WAIT, then its checkpoint, under
+ * the operation lock the sweep sees), so a world an access held parks about
+ * this long after its wait began, or within a sweep of the access ending.
+ * Mutable for tests. */
+export const MISSED_PARK = { idleMs: 5 * 60_000 };
+
+/** Whether a task leaves its world idle and no agent of it is in a turn. */
+function idleInWorld(view: TaskView): boolean {
+  return leavesWorldIdle(view) && !view.agentTurn
+    && !(view.participants ?? []).some((p) => p.turn || p.state === 'running' || p.state === 'queued');
 }
 
 /** First retry delay after a failed hibernation; doubles per failure up to the cap. */

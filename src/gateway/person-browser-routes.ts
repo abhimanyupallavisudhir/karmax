@@ -27,6 +27,7 @@ import { personalAvatar } from '../platform/personal-owner.js';
 import type { BrowserConnection, BrowserHub } from './browser-hub.js';
 import { hostOf } from '../../browser-extension/lib/policy.js';
 import type { SignInHandovers } from '../platform/sign-in-handover.js';
+import type { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 
 export const BROWSER_SOCKET_PATH = '/ws/browser';
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
@@ -35,6 +36,8 @@ export const BROWSER_PROTOCOL = 'tavya-browser.v1';
 export function personBrowserRouteCapability(p: string, read: boolean): string | undefined {
   // An agent using a person's browser uses one of their accounts, as an app connection does.
   if (p === '/api/person-browser') return 'connection:use';
+  // Renewing a model login's sign-in in its signer's browser (task #1624): narrower than credential:write.
+  if (p === '/api/model-logins/renew') return 'model-login:renew';
   // The person's own settings: the handler checks the subject.
   if (p === '/api/user/browser' || p.startsWith('/api/user/browser/')) return 'none';
   if (/^\/api\/organizations\/[^/]+\/browser-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
@@ -50,6 +53,8 @@ export interface PersonBrowserRouteDeps {
   consoleHosts(): string[];
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers?: SignInHandovers;
+  /** `renew_model_login` (src/platform/model-login-renewal.ts). */
+  renewals?: ModelLoginRenewals;
 }
 
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
@@ -164,6 +169,18 @@ export class PersonBrowserRoutes {
         // Which agent acts: its own budget (Money's Do) may be smaller than the task's.
         const participant = ctx.record.participant ?? defaultParticipant(role as AgentRole);
         return json(res, 200, await service.run({ taskId, role, participant, token: ctx.token, action: String(action ?? ''), args, signal: abort.signal })), true;
+      }
+
+      if (p === '/api/model-logins/renew') {
+        if (method !== 'POST') return json(res, 405, { error: 'POST /api/model-logins/renew {login}' }), true;
+        const taskId = ctx.record.taskId && ctx.record.taskId !== '*' ? ctx.record.taskId : undefined;
+        if (!taskId) return json(res, 400, { error: 'renew_model_login is a task agent’s tool: call it with a task’s token' }), true;
+        if (!this.deps.renewals) return json(res, 400, { error: 'Renewing sign-ins is not available here' }), true;
+        const b = await ctx.body(req);
+        const role = ctx.identity.actor.kind === 'task-agent' ? String(ctx.identity.actor.role ?? 'do') : 'do';
+        const abort = new AbortController();
+        res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+        return json(res, 200, await this.deps.renewals.renew({ taskId, role, token: ctx.token, login: String(b?.login ?? ''), signal: abort.signal })), true;
       }
 
       const organizationSettings = p.match(/^\/api\/organizations\/([^/]+)\/browser-settings$/);

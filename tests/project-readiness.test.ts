@@ -93,9 +93,9 @@ describe('project readiness: can a task here start?', () => {
     // Google's own id needs Google's key: an OpenRouter key does not run it.
     expect((await readiness('opencode:google/gemini-4-argon')).agents[0]).toMatchObject({ ready: false, need: { provider: 'google' } });
 
-    // A project policy saved while explainer-only existed keeps the key out of
-    // agents: the fix is switching it on here, not adding another account.
-    await store.kvSet(credPolicyKey.project(project.id), JSON.stringify({ explainerOnly: [key] }));
+    // A project that keeps the key out of its agents: the fix is switching it
+    // on here, not adding another account.
+    await store.kvSet(credPolicyKey.project(project.id), JSON.stringify({ off: [key] }));
     expect((await readiness(argon)).agents[0]).toMatchObject({ ready: false, need: { provider: 'openrouter', off: 'project' } });
     await store.kvSet(credPolicyKey.project(project.id), JSON.stringify({ on: [key] }));
     expect((await readiness(argon)).agents[0]).toMatchObject({ ready: true });

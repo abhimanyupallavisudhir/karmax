@@ -202,7 +202,7 @@ describe('hosted console journeys (real gateway, stubbed paid providers)', () =>
       const home = `/${organization.slug}/${project.slug ?? 'lab'}`;
       const { credentials } = await consoleRequest(context, g.url, 'GET', `/api/organizations/${organization.id}/credentials`);
       const key = credentials.find((credential: any) => credential.provider === 'openrouter').key;
-      await g.store.kvSet(`credpolicy:project:${project.id}`, JSON.stringify({ explainerOnly: [key] }));
+      await g.store.kvSet(`credpolicy:project:${project.id}`, JSON.stringify({ off: [key] }));
 
       await step('open the project', () => page.goto(`${g.url}${home}`));
       await page.locator('#expand-task').click();

@@ -1,12 +1,13 @@
 // Real browser regression: a task page's ← and `u` go back to the page the person
 // opened it from, else the organization home — never the task's own project home
 // by guess. Here: lists (with their query and scroll), task-to-task steps, a
-// reload, Ask tavya, typed URLs, the browser's own Back, new tabs and a phone.
-// Other pages (Insights, Files, Memory, settings): task-origin-pages.browser.test.cjs.
+// reload, Ask tavya, typed URLs, the browser's own Back and a phone.
+// New tabs: task-origin-tabs.browser.test.cjs. Other pages (Insights, Files, Memory,
+// settings): task-origin-pages.browser.test.cjs.
 const assert = require('node:assert/strict');
 const { run, ORIGIN, PROJECT, HOME } = require('../tests/helpers/task-origin.cjs');
 
-run('task origin browser regression', async ({ context, page, watch, path, onList, onTask, openRow, pressU, backHref }) => {
+run('task origin browser regression', async ({ page, path, onList, onTask, openRow, pressU, backHref }) => {
     // 1. Project home → task → u: the project home.
     await page.goto(`${ORIGIN}${PROJECT}`);
     await onList();
@@ -83,38 +84,7 @@ run('task origin browser regression', async ({ context, page, watch, path, onLis
     await onTask(3);
     assert.equal(await backHref(), HOME, 'Forward to the task finds its origin in its history entry');
 
-    // 8. A new tab opened from a list (Ctrl/⌘-click) knows where it came from; its address stays clean.
-    await page.goto(`${ORIGIN}${HOME}`);
-    await onList();
-    // Whatever the page still loads can move the rows under the pointer: a click that lands on another
-    // spot opens no tab (CI #4658, about 1 in 20 under load). Click once it is done.
-    await page.waitForLoadState('networkidle');
-    const row = page.locator('#main [data-id="t5"] .row-link');
-    const [tab] = await Promise.all([context.waitForEvent('page'), row.click({ modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'] })]);
-    watch(tab);
-    await onTask(5, tab);
-    assert.equal(path(tab), `${PROJECT}/tasks/5`, 'the new tab\'s address carries no ?back=');
-    assert.equal(await row.getAttribute('href'), `${PROJECT}/tasks/5`, 'the row\'s own link is left as it was');
-    assert.equal(await backHref(tab), HOME, 'the new tab goes back to the list it was opened from');
-    await tab.reload();
-    await onTask(5, tab);
-    assert.equal(await backHref(tab), HOME, '…and keeps that across its own reload');
-    // A middle click opens a new tab too.
-    const [middle] = await Promise.all([context.waitForEvent('page'), page.locator('#main [data-id="t6"] .row-link').click({ button: 'middle' })]);
-    watch(middle);
-    await onTask(6, middle);
-    assert.equal(await backHref(middle), HOME, 'a middle-clicked tab knows its origin');
-    await tab.close(); await middle.close();
-    // Shift tapped, then Enter on a row (#1491's new tab): the same.
-    await page.locator('#main [data-id="t7"]').focus();
-    await page.keyboard.press('Shift');
-    const [shifted] = await Promise.all([context.waitForEvent('page'), page.keyboard.press('Enter')]);
-    watch(shifted);
-    await onTask(7, shifted);
-    assert.equal(await backHref(shifted), HOME, 'a Shift-tap new tab knows its origin');
-    await shifted.close();
-
-    // 9. A phone's back control follows the same rule.
+    // 8. A phone's back control follows the same rule.
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${ORIGIN}${PROJECT}`);
     await onList();

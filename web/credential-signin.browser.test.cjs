@@ -10,15 +10,20 @@ let signedIn = false;
 const credentials = () => ({
   credentials: [
     { key: 'login:claude:mats', label: 'claude:mats', provider: 'claude', kind: 'login', account: 'mats',
-      signInExpiresAt: Date.now() + 2 * 86_400_000 - 60_000 },
+      // The server says when to warn (signInWarningAt); the console keeps no 3-day rule of its own.
+      signInExpiresAt: Date.now() + 2 * 86_400_000 - 60_000, signInWarningAt: Date.now() - 86_400_000,
+      signedInAs: { email: 'ada@example.com', organization: 'Ada’s Org' }, signedInBy: 'Ada' },
+    // Within three days of its end but not yet warned by the server: no `!`.
+    { key: 'login:claude:later', label: 'claude:later', provider: 'claude', kind: 'login', account: 'later',
+      signInExpiresAt: Date.now() + 2 * 86_400_000, signInWarningAt: Date.now() + 3_600_000 },
     { key: 'login:codex:personal', label: 'codex:personal', provider: 'codex', kind: 'login', account: 'personal' },
     { key: 'login:claude:personal', label: 'claude:personal', provider: 'claude', kind: 'login', account: 'personal',
       ...(signedIn ? {} : { signedOut: true }) },
   ],
   global: {
     own: { order: ['login:claude:personal', 'login:claude:mats'] },
-    enabled: ['login:claude:mats', 'login:codex:personal', ...(signedIn ? ['login:claude:personal'] : [])],
-    modes: { 'login:claude:mats': 'on', 'login:codex:personal': 'on' },
+    enabled: ['login:claude:mats', 'login:claude:later', 'login:codex:personal', ...(signedIn ? ['login:claude:personal'] : [])],
+    modes: { 'login:claude:mats': 'on', 'login:claude:later': 'on', 'login:codex:personal': 'on' },
   },
 });
 const accounts = { handles: [], logins: [] };
@@ -61,7 +66,7 @@ async function run(scope, local, screenshot) {
     await page.goto('http://cred.test/');
     const signedOut = page.locator('.cred-row[data-key="login:claude:personal"]');
     await signedOut.waitFor();
-    assert.equal(await page.locator('.cred-row').count(), 3, `${scope}: the signed-out login is listed, not hidden`);
+    assert.equal(await page.locator('.cred-row').count(), 4, `${scope}: the signed-out login is listed, not hidden`);
     assert.match(await signedOut.getAttribute('class'), /signed-out/);
     assert.equal(await signedOut.locator('.cred-toggle').count(), 0, 'a signed-out login cannot be toggled on');
     const alert = signedOut.getByRole('button', { name: 'Signed out — click to sign in again' });
@@ -69,6 +74,8 @@ async function run(scope, local, screenshot) {
     const renew = page.locator('.cred-row[data-key="login:claude:mats"]')
       .getByRole('button', { name: 'Sign-in expires in 2 days — click to renew' });
     assert.equal(await renew.textContent(), '!');
+    assert.equal(await page.locator('.cred-row[data-key="login:claude:later"] [aria-label^="Sign-in expires"]').count(), 0,
+      'the `!` waits for the server\'s warning time');
     assert.equal(await page.locator('.cred-row[data-key="login:codex:personal"] .cred-signin').count(), 0);
     if (screenshot) await page.screenshot({ path: screenshot });
 
