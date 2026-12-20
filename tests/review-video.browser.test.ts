@@ -65,6 +65,15 @@ const RECORD_WEBM = `(async () => {
  * object store is throttled to 10 MB/s, so playing early proves the bytes are
  * streamed in ranges rather than fetched whole first.
  */
+/** Files under `root` this process holds open (none known off Linux). */
+function openFilesUnder(root: string): string[] {
+  const real = `${fs.realpathSync(root)}/`;
+  let fds: string[];
+  try { fds = fs.readdirSync('/proc/self/fd'); } catch { return []; }
+  return fds.map((fd) => { try { return fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { return ''; } })
+    .filter((target) => target.startsWith(real));
+}
+
 it('a ~100 MB saved video starts playing in the Review viewer', async () => {
   const priorHome = process.env.KARMAX_HOME;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-video-'));
@@ -212,9 +221,10 @@ it('a ~100 MB saved video starts playing in the Review viewer', async () => {
     expect(await page.evaluate(() => (globalThis as any).opened.length)).toBe(0);
     await page.screenshot({ path: path.join(os.tmpdir(), 'review-video-viewer.png') });
 
-    // Closing the viewer stops the stream.
+    // Closing the viewer stops the stream: the gateway lets go of the saved file.
     await page.keyboard.press('Escape');
     await expect.poll(() => page.locator('dialog.artifact-reader').count()).toBe(0);
+    await expect.poll(() => openFilesUnder(path.join(dir, 'objects')), { timeout: 10_000 }).toEqual([]);
     expect(errors).toEqual([]);
   } finally {
     await browser.close();
