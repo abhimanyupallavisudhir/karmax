@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import net from 'node:net';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { chromium, type BrowserContext, type Locator, type Page, type Worker } from 'playwright';
 import { bootHarness, type Harness } from './helpers/harness.js';
@@ -544,6 +545,92 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(JSON.stringify(local.log)).not.toContain('gift wrap');
   await h.client.workflow.getHandle(task.id).cancel();
 }, 600_000);
+
+/**
+ * A network between the browser and tavya that can "switch VPN" (tavya #1644, 19–20 Dec 2026): the
+ * connections already open stop carrying anything in either direction, and nothing closes them —
+ * the route is just gone — while new connections are refused until the new route is up (`thaw`).
+ */
+async function switchableNetwork(target: number) {
+  const pairs = new Set<{ client: net.Socket; upstream: net.Socket; frozen: boolean }>();
+  let refusing = false;
+  const server = net.createServer((client) => {
+    if (refusing) return void client.destroy();
+    const upstream = net.connect(target, '127.0.0.1');
+    const pair = { client, upstream, frozen: false };
+    pairs.add(pair);
+    client.on('data', (data) => { if (!pair.frozen) upstream.write(data); });
+    upstream.on('data', (data) => { if (!pair.frozen) client.write(data); });
+    client.on('close', () => { if (!pair.frozen) upstream.destroy(); });
+    upstream.on('close', () => { if (!pair.frozen) client.destroy(); });
+    client.on('error', () => {});
+    upstream.on('error', () => {});
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
+    connections: () => [...pairs].filter((p) => !p.frozen && !p.client.destroyed).length,
+    switchVpn: () => { refusing = true; for (const pair of pairs) pair.frozen = true; },
+    thaw: () => { refusing = false; },
+    close: async () => { for (const pair of pairs) { pair.client.destroy(); pair.upstream.destroy(); } await new Promise((resolve) => server.close(resolve)); },
+  };
+}
+
+it('a VPN switch silently kills its socket: it notices within a minute, says so, reconnects, and tavya keeps both (tavya #1644)', async () => {
+  const network = await switchableNetwork(Number(new URL(url).port));
+  try {
+    // The extension reaches tavya through that network from now on.
+    await inExtension(`chrome.storage.local.set({ server: ${JSON.stringify(network.url)} })`);
+    for (const connection of gateway.gateway.browserHub.online(userId)) connection.ws.close(1012, 'moving');
+    await expect.poll(() => network.connections(), { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.some((b: any) => b.online), { timeout: 20_000 }).toBe(true);
+    const page = await popup();
+    await expect.poll(() => page.locator('#who').innerText()).toBe('Ada');
+
+    const switched = Date.now();
+    network.switchVpn();
+    // tavya's side: the heartbeat ends the silent socket (no pong within 20–40 s) and keeps why.
+    await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.some((b: any) => b.online), { timeout: 60_000, interval: 1_000 }).toBe(false);
+    // The browser's side: the extension gives up on its "open" socket within a minute, and its popup says so.
+    await expect.poll(() => page.locator('#who').innerText(), { timeout: 75_000, interval: 1_000 }).toBe('Ada · reconnecting…');
+    const noticed = Date.now() - switched;
+    expect(noticed).toBeLessThan(75_000);
+    expect(await page.locator('#who').getAttribute('title')).toMatch(/^Not connected to .* since \d\d:\d\d( [AP]M)?\. It reconnects by itself/);
+    await shot(page, 'popup-reconnecting');
+
+    // The new route is up: it reconnects by itself, through its backoff.
+    network.thaw();
+    await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.some((b: any) => b.online), { timeout: 60_000, interval: 1_000 }).toBe(true);
+    await expect.poll(() => page.locator('#who').innerText(), { timeout: 15_000 }).toBe('Ada');
+    await page.close();
+
+    // Every connect and drop, newest first: the drop tavya's heartbeat ended, the reconnect after it.
+    const { history } = await api('GET', '/api/user/browser');
+    const dropAt = history.findIndex((e: any) => e.event === 'closed' && e.closer === 'tavya' && e.reason === 'heartbeat');
+    expect(dropAt).toBeGreaterThan(0);
+    expect(history[dropAt - 1]).toMatchObject({ event: 'online' });
+    expect(history[dropAt]).toMatchObject({ grant: expect.any(String), device: expect.any(String), browser: expect.any(String), version: '1.3.0', code: 1006 });
+    expect(history[dropAt].heard).toBeLessThanOrEqual(switched + 1_000);
+    // Profile → Browser shows it.
+    const profilePage = await context.newPage();
+    await profilePage.goto(`${url}/profile`);
+    const box = profilePage.locator('[data-personal="browser"]');
+    await box.locator('details.browser-history > summary').click();
+    await expect.poll(() => box.locator('.browser-history tbody').innerText()).toMatch(/Dropped \(network, VPN or sleep\)[\s\S]*Connected/);
+    if (SHOTS) {
+      await box.scrollIntoViewIfNeeded();
+      fs.mkdirSync(SHOTS, { recursive: true });
+      await box.screenshot({ path: path.join(SHOTS, 'profile-browser-connection.png') });
+    }
+    await profilePage.close();
+  } finally {
+    // Back on tavya's own address for what follows.
+    await inExtension(`chrome.storage.local.set({ server: ${JSON.stringify(url)} })`);
+    for (const connection of gateway.gateway.browserHub.online(userId)) connection.ws.close(1012, 'moving');
+    await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.some((b: any) => b.online), { timeout: 30_000 }).toBe(true);
+    await network.close();
+  }
+}, 240_000);
 
 it('signs out: its tokens are revoked and forgotten, the popup offers Sign in, and it stays offline', async () => {
   const { auth } = await inExtension<{ auth: { refresh: string } }>(`chrome.storage.local.get('auth')`);

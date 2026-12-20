@@ -1462,7 +1462,7 @@ export class Gateway {
     let routes: PersonBrowserRoutes | undefined;
     this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
       message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
-      request: (c, m) => routes!.hubEvents().request(c, m) });
+      request: (c, m) => routes!.hubEvents().request(c, m), closed: (c, close) => routes!.hubEvents().closed(c, close) });
     this.autonomy = createAutonomy(deps.store, {
       defaultFor: async (taskId) => {
         const task = await deps.store.getTask(taskId);
@@ -1475,7 +1475,10 @@ export class Gateway {
       const { BudgetService } = await import('../autonomy/payments.js');
       return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
     } });
+    const noticeApi = deps.api && 'relayNotice' in deps.api ? deps.api : undefined;
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
+      // A person's browser came back: the agents refused while it was away are woken, as for a relay (api.relayNotice).
+      ...(noticeApi ? { tell: (taskId: string, text: string, opts: { wake: boolean }) => noticeApi.relayNotice(taskId, text, opts) } : {}),
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
     this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
       taskComputer: (taskId, opts) => this.taskComputer(taskId, opts),
@@ -2575,7 +2578,7 @@ export class Gateway {
           // browser/test connection therefore used to wedge shutdown and leave
           // the Temporal worker/runtime installed. Close clients explicitly,
           // then force any remaining HTTP keep-alive sockets to drain.
-          this.browserHub.close();
+          await this.browserHub.close();
           await this.relayHub?.close().catch(() => undefined);
           for (const wss of [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser]) {
             for (const ws of wss.clients) ws.terminate();

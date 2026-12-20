@@ -108,7 +108,7 @@ export class ModelLoginRenewals {
     if (!owner) return refused('no_person', 'Nobody signed this login in that is still in the organization, and this task acts for nobody.');
     const ownerName = (await store.userDisplayName(owner)) ?? 'The person';
     if (!this.deps.online(owner))
-      return refused('offline', `${possessive(ownerName)} browser isn’t connected to tavya (Chrome closed, or its tavya extension signed out).`);
+      return refused('offline', await this.deps.browser.offlineText(owner, ownerName, task.id));
     if (this.deps.login.isPending(provider, parts.account, organizationId))
       return refused('busy', `Someone is signing ${parts.account} in right now; nothing to do.`);
 

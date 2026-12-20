@@ -211,6 +211,8 @@ export class AccountErasureService {
         await this.store.deleteUserCards(userId);
         // Their browsing relay's settings, log and requests (wiki features/browsing-relay).
         await (await import('../platform/relays.js')).deleteRelayData(this.store, userId);
+        // Their browsers' connection history and the tasks waiting on them (wiki features/browser-extension § Connection).
+        await (await import('../platform/browser-connections.js')).deleteBrowserConnectionData(this.store, userId);
         // Crypto-shred everything else the user owns in the vault (SS-1).
         await this.broker.destroyScope(userScope(userId));
       });
