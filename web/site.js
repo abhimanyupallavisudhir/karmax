@@ -151,7 +151,8 @@
   // How tavya compares, on the landing and on /compare: grouped rows in three tones.
   // 'yes' is green ✓; ['partial', 'text'] is amber: most of it, in a weaker form (owner's
   // list, 2026-12-15: 'fixed harness', 'env vars only', 'no versions', 'no blind-use',
-  // 'extension only'; 2026-12-20, the Memory row only: 'personal only', 'alpha plugin');
+  // 'extension only'; 2026-12-20, the Memory row only: 'personal only', 'alpha plugin';
+  // and Devin's vault, close to blind use but with no password-manager link: 'no 1Password / Bitwarden');
   // 'no' is red ✕, and a bare string is a red shortfall: what it offers falls short of
   // the row (e.g. 'personal only' for team workspaces). ['yes', 'text'] is a green ✓ with a qualifier.
   const partial = (text) => ['partial', text];
@@ -167,7 +168,7 @@
       ['Shared project & org Memory for agents', { tavya: 'yes', claude: partial('personal only'), codex: 'no', devin: partial('personal only'), cursor: 'no', paperclip: partial('alpha plugin') }],
     ]],
     ['Real-world agency', [
-      ['Blind-use vault + 1Password / Bitwarden / pass', { tavya: 'yes', claude: 'no', codex: partial('no blind-use'), devin: partial('no blind-use'), cursor: 'no', paperclip: 'BYO service' }],
+      ['Blind-use vault + 1Password / Bitwarden / pass', { tavya: 'yes', claude: 'no', codex: partial('no blind-use'), devin: partial('no 1Password / Bitwarden'), cursor: 'no', paperclip: 'BYO service' }],
       ['Agent mailbox (create & verify accounts)', { tavya: 'yes', claude: 'no', codex: 'no', devin: 'no', cursor: 'no', paperclip: 'BYO service' }],
       ['Payment cards with task budgets & approval', { tavya: 'yes', claude: 'no', codex: 'asks each time', devin: 'no', cursor: 'no', paperclip: 'no' }],
       ['Your own browser & residential IP relay', { tavya: 'yes', claude: partial('extension only'), codex: 'no', devin: 'no', cursor: 'no', paperclip: 'no' }],

@@ -271,7 +271,7 @@ describe('public landing page', () => {
     expect(await shown('Shared project & org Memory for agents')).toEqual(['✓', '◐ personal only', '✕', '◐ personal only', '✕', '◐ alpha plugin']);
     expect(await tones('Shared project & org Memory for agents')).toEqual(['yes', 'partial', 'no', 'partial', 'no', 'partial']);
     expect(await read('Shared project & org Memory for agents')).toEqual(['Yes', 'Partly: personal only', 'No', 'Partly: personal only', 'No', 'Partly: alpha plugin']);
-    expect(await shown('Blind-use vault + 1Password / Bitwarden / pass')).toEqual(['✓', '✕', '◐ no blind-use', '◐ no blind-use', '✕', '✕ BYO service']);
+    expect(await shown('Blind-use vault + 1Password / Bitwarden / pass')).toEqual(['✓', '✕', '◐ no blind-use', '◐ no 1Password / Bitwarden', '✕', '✕ BYO service']);
     expect(await shown('Agent mailbox (create & verify accounts)')).toEqual(['✓', '✕', '✕', '✕', '✕', '✕ BYO service']);
     expect(await shown('Payment cards with task budgets & approval')).toEqual(['✓', '✕', '✕ asks each time', '✕', '✕', '✕']);
     expect(await shown('Your own browser & residential IP relay')).toEqual(['✓', '◐ extension only', '✕', '✕', '✕', '✕']);
