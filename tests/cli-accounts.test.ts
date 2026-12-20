@@ -762,6 +762,44 @@ describe('`tavya relay --account <x>` from any state (wiki features/person-devic
       if (tty.ci !== undefined) process.env.CI = tty.ci;
     }
   }, 30_000);
+
+  it('the step’s `--account <email>` never resolves to another account signed in here, even one with the same name (CEO, 2026-12-20)', async () => {
+    const config = fresh();
+    // Someone else, also called Niṣāda, is signed in on this computer; the person whose step it is is not.
+    const other = { id: 'u_other_nisada', name: 'Niṣāda Other', email: 'nisada.other@example.test' };
+    seed(config, [{ user: ada(), credential: await signIn(f.cookie) }, { user: other as any, credential: await signIn(f.cookie) }], f.user.id);
+    const store = new Credentials(config, { keychain: false });
+    expect(matchAccounts(store.accounts(f.g.url), 'nisada').map((a) => a.id)).toEqual([other.id]);
+    expect(matchAccounts(store.accounts(f.g.url), 'nisada@example.test')).toEqual([]);
+    expect(matchAccounts(store.accounts(f.g.url), 'nisada@example')).toEqual([]);
+    // No terminal: the exact sign-in command, never a relay as the other Niṣāda.
+    const run = await tavya(config, ['relay', '--account', 'nisada@example.test']);
+    expect(run.code).toBe(3);
+    expect(run.stderr).toContain('no account “nisada@example.test” is signed in');
+    expect(run.stderr).not.toContain('Routing');
+    // A terminal: a sign-in for that email only; confirmed as anyone else it is refused.
+    const tty = { stdin: process.stdin.isTTY, stderr: process.stderr.isTTY, ci: process.env.CI };
+    Object.assign(process.stdin, { isTTY: true }); Object.assign(process.stderr, { isTTY: true }); delete process.env.CI;
+    const asked: Array<string | undefined> = [];
+    try {
+      const confirmAs = (cookie: string) => async (server: string, _out: any, options: any) => {
+        asked.push(options.account);
+        const start = await f.form('/oauth/device', { client_id: 'tavya-cli', account_hint: options.account });
+        const approved = await f.call('POST', '/api/oauth/device/approve', { cookie }, { code: start.body.user_code });
+        if (approved.status !== 200) throw new Error(`refused: ${approved.body.error}`);
+        return { id: nisada.user.id, server, active: true } as any;
+      };
+      const { signInNamed } = await import('../src/cli/commands/relay.js');
+      await expect(signInNamed(f.g.url, store, ['nisada@example.test'], output(true), {}, confirmAs(f.cookie)))
+        .rejects.toThrow('refused: This sign-in was started for another account');
+      expect(asked).toEqual(['nisada@example.test']);
+      await signInNamed(f.g.url, store, ['nisada@example.test'], output(true), {}, confirmAs(nisada.cookie));
+      expect(asked).toEqual(['nisada@example.test', 'nisada@example.test']);
+    } finally {
+      Object.assign(process.stdin, { isTTY: tty.stdin }); Object.assign(process.stderr, { isTTY: tty.stderr });
+      if (tty.ci !== undefined) process.env.CI = tty.ci;
+    }
+  }, 30_000);
 });
 
 /** In front of the gateway: answers as a tavya from before several accounts (no actsFor, no token exchange). */

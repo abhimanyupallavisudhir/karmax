@@ -225,7 +225,7 @@ describe('browsing relays through the gateway', () => {
     const [row, ...more] = await deviceRows();
     expect(more).toEqual([]);
     expect(row!.subject).toMatchObject({ device: 'computer', cause: 'never', title: 'Turn on browsing through your computer',
-      command: 'npm install -g @tavya/cli@latest && tavya relay --account abhimanyu' });
+      command: 'npm install -g @tavya/cli@latest && tavya relay --account abhi' });
     expect((row!.subject as any).tasks.map((t: any) => t.id)).toEqual([own.id, other.id]);
     expect((await store.listInbox('abhi', org)).filter((r) => (r.taskId === own.id || r.taskId === other.id) && ['needs-you', 'approval-requested'].includes(r.kind))).toEqual([]);
     // Nothing to approve: no relay request was written for either task.
