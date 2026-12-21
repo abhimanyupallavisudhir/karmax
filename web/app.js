@@ -1573,6 +1573,9 @@ function appRoutePath(href) {
 // Delegated because policyTip()'s markup is re-rendered constantly and app.js is
 // a module (an inline handler cannot see `toast`).
 function installInfoDotTips() {
+  // Once: public pages (/download's ⓘ) install it before the console does.
+  if (installInfoDotTips.installed) return;
+  installInfoDotTips.installed = true;
   document.addEventListener('click', (ev) => {
     const dot = ev.target.closest('.info-dot, .disk-meter, .computer-quote');
     if (!dot) return;
@@ -6978,7 +6981,7 @@ async function boot() {
     interReady(),
   ]);
   applyDocumentBrand();
-  if (publicPage) return siteView(publicPage);
+  if (publicPage) { installInfoDotTips(); return siteView(publicPage); }
   // Better Auth redirects the confirmation link back here with ?verified=1 after
   // marking the address verified. Note it, strip it from the URL, and surface it
   // (a toast in-app, or a line on the sign-in card if the link was opened while
@@ -47921,9 +47924,15 @@ function downloadTarget(agent = navigator.userAgent, platform = navigator.platfo
   return /Ubuntu|Debian/i.test(agent) ? { file: `tavya-linux-${arch}.deb`, label: 'Download for Linux', detail: '.deb' }
     : { file: `tavya-linux-${arch}.AppImage`, label: 'Download for Linux', detail: 'AppImage' };
 }
+// The Windows installer is unsigned until the Microsoft Store listing signs tavya (desktop/README.md § Windows signing):
+// SmartScreen stops a new unsigned file once. Said in an ⓘ beside each Windows download, not on the page.
+const WINDOWS_UNSIGNED_TIP = 'Windows SmartScreen may stop the installer at first, as it does for apps it doesn’t know yet: choose More info → Run anyway.';
 async function enhanceDownloadPage() {
   const article = $('.docs-page');
   if (!article) return;
+  for (const link of article.querySelectorAll('a[href="/download/desktop/tavya-windows-x64.exe"]')) {
+    if (!link.nextElementSibling?.classList.contains('info-dot')) link.insertAdjacentHTML('afterend', ` ${policyTip(WINDOWS_UNSIGNED_TIP)}`);
+  }
   const stores = S.launch?.appStores || {};
   const badges = [stores.ios && `<a href="${esc(stores.ios)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/app-store.svg" alt="Download on the App Store" height="40"></a>`,
     stores.android && `<a href="${esc(stores.android)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/google-play.png" alt="Get it on Google Play" height="58"></a>`].filter(Boolean);
@@ -47948,7 +47957,11 @@ async function enhanceDownloadPage() {
   if (latest && (!latest.version || (target.file === 'tavya-windows-x64.exe' && !latest.files?.[target.file]))) {
     $('#download-this')?.replaceWith(Object.assign(document.createElement('span'), { className: 'landing-sign-in lp-large', textContent: 'Coming soon' }));
     version.textContent = '';
-  } else if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
+    return;
+  }
+  if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
+  // Inside the version's line, so the ⓘ never wraps alone onto a line of its own.
+  if (target.file === 'tavya-windows-x64.exe') version.insertAdjacentHTML('beforeend', ` ${policyTip(WINDOWS_UNSIGNED_TIP)}`);
 }
 
 async function renderLegalPage(slug) {

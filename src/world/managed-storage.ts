@@ -4,6 +4,7 @@ import { resourceRevisionRow } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
 import type { StorageReconciliation } from '../store/object-reconciliation.js';
 import type { ProjectResourceService } from './resources.js';
+import type { ResourceRevision } from '../domain/types.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -93,6 +94,9 @@ export interface StorageContentsView {
 /** Retention, the over-quota policy and the customer's view of what managed
  * storage holds. Runs hourly; every step is bounded and idempotent. */
 export class ManagedStorageService {
+  /** Aborted by {@link stop}: a running prune ends (restic deletes its lock) and none starts. */
+  private readonly stopping = new AbortController();
+
   constructor(private deps: {
     store: Store;
     resources: ProjectResourceService;
@@ -106,6 +110,9 @@ export class ManagedStorageService {
     reconciler?: { run(now?: number): Promise<unknown>; report(): Promise<StorageReconciliation | undefined> };
   }) {}
 
+  /** A shutdown or deploy drain: stop the prune running now, if any, cleanly. */
+  stop(): void { this.stopping.abort(new Error('the app is stopping')); }
+
   async run(now = Date.now()): Promise<{ expiredCheckpoints: number; releasedHolds: number; deletedRevisions: number; expiredVersions: number; notices: number }> {
     const { store } = this.deps;
     const expiredCheckpoints = (await store.expireFinishedWorldCheckpoints(now - STORAGE_POLICY.finishedTaskCheckpointMs));
@@ -118,9 +125,9 @@ export class ManagedStorageService {
     let expiredVersions = 0;
     if (store.hosted) for (const revision of (await store.expiredResourceVersions(now - STORAGE_POLICY.olderVersionMs)))
       if ((await this.deps.resources.deleteRevision(revision.id))) expiredVersions++;
-    // Forget unused restic snapshots, prune, and convert pre-restic versions,
-    // before usage is measured against quotas.
-    await this.deps.resources.maintainRepositories(now);
+    // Forget unused restic snapshots, prune what is worth it, and convert
+    // pre-restic versions, before usage is measured against quotas.
+    await this.deps.resources.maintainRepositories(now, { signal: this.stopping.signal });
     // A failure to list the bucket must not hold up the quota policy.
     await this.deps.reconciler?.run(now)
       .catch((error) => console.warn(`[storage] reconciliation failed: ${error instanceof Error ? error.message : String(error)}`));
@@ -259,27 +266,41 @@ export class ManagedStorageService {
    * never deleted. Returns the retained bytes afterwards. */
   async reduceToQuota(organizationId: string, quotaBytes: number, now = Date.now(), limit = 200): Promise<number> {
     const { store, resources } = this.deps;
+    const { signal } = this.stopping;
     const retained = async () => (await this.managedUsage(organizationId))?.retainedBytes ?? 0;
     if ((await store.expireFinishedWorldCheckpoints(now, { limit: 10_000, organizationId }))) await this.deps.checkpoints?.collectGarbage();
     let left = (await retained());
     if (left <= quotaBytes) return left;
     const managed = (await this.managedLocationId(organizationId));
     const contents = (await store.organizationStorageContents(organizationId));
+    // Garbage first: what the organization's repositories hold and no version
+    // needs is pruned now, whatever its size or the last prune's time, before
+    // anything a person kept is deleted. While a prune of it has not finished
+    // (a save holds the repository, a failure waits for its retry) or the app
+    // is stopping, nothing is deleted: the next run looks again.
+    const resourceIds = contents.attachments.map((attachment) => attachment.id);
+    await resources.pruneResources(resourceIds, { signal });
+    if (signal.aborted) return (await retained());
+    left = (await retained());
+    if (left <= quotaBytes || await resources.prunesPending(resourceIds)) return left;
     const inManaged = (locationId?: string) => !locationId || locationId === managed;
     const current = new Set(contents.attachments.map((attachment) => attachment.currentRevisionId).filter(Boolean));
     const older = contents.revisions.filter((revision) => inManaged(revision.storageLocationId) && !current.has(revision.id));
     const latest = contents.revisions.filter((revision) => inManaged(revision.storageLocationId) && current.has(revision.id));
-    const steps: Array<() => Promise<unknown>> = [
-      ...older.map((revision) => () => resources.deleteRevision(revision.id)),
-      ...contents.artifacts.map((artifact) => () => this.deleteArtifact(artifact.id, artifact.objectKey)),
-      ...latest.map((revision) => () => resources.deleteRevision(revision.id, { allowCurrent: true })),
+    const steps: Array<{ run: () => Promise<ResourceRevision | undefined | void>; attachmentId?: string }> = [
+      ...older.map((revision) => ({ run: () => resources.deleteRevision(revision.id), attachmentId: revision.attachmentId })),
+      ...contents.artifacts.map((artifact) => ({ run: () => this.deleteArtifact(artifact.id, artifact.objectKey) })),
+      ...latest.map((revision) => ({ run: () => resources.deleteRevision(revision.id, { allowCurrent: true }), attachmentId: revision.attachmentId })),
     ];
     for (const step of steps.slice(0, limit)) {
-      await step();
-      // A deleted restic version frees its data once the repository is pruned.
-      await resources.pruneRepositories();
+      if (signal.aborted) break;
+      const deleted = await step.run();
+      // A deleted restic version frees its data once its repository is pruned: now, over quota.
+      if (deleted) await resources.pruneRevisions([deleted], { signal });
       left = (await retained());
       if (left <= quotaBytes) break;
+      // Its space not freed yet (the prune waits or was stopped): no more deletions until it is.
+      if (step.attachmentId && (signal.aborted || await resources.prunesPending([step.attachmentId]))) break;
     }
     return left;
   }
@@ -357,14 +378,16 @@ export class ManagedStorageService {
     const attachment = (await this.deps.store.getResourceAttachment(attachmentId));
     if (!attachment) throw new Error('resource attachment not found');
     const before = (await this.deps.store.resourceStoredBytes(attachmentId));
-    let deleted = 0;
+    const deleted: ResourceRevision[] = [];
     for (const revision of (await this.deps.store.listResourceRevisions(attachmentId))) {
       if (revision.id === attachment.currentRevisionId) continue;
-      if ((await this.deps.resources.deleteRevision(revision.id))) deleted++;
+      const gone = await this.deps.resources.deleteRevision(revision.id);
+      if (gone) deleted.push(gone);
     }
-    await this.deps.resources.pruneRepositories();
+    // Asked for by a person: pruned now, not at the next scheduled prune (stopping: at the next run).
+    await this.deps.resources.pruneRevisions(deleted, { signal: this.stopping.signal });
     // What was freed: only data no remaining version shares.
-    return { deleted, bytes: Math.max(0, before - (await this.deps.store.resourceStoredBytes(attachmentId))) };
+    return { deleted: deleted.length, bytes: Math.max(0, before - (await this.deps.store.resourceStoredBytes(attachmentId))) };
   }
 
   /** Delete the saved workspaces of a project's done and cancelled tasks now,

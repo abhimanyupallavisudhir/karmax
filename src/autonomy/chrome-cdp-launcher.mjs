@@ -76,7 +76,29 @@ function alive(pid) {
 }
 
 const readSafely = (fn) => { try { return fn(); } catch { return undefined; } };
-const cmdline = (pid) => readSafely(() => fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')) ?? [];
+/** A process's arguments. One that rewrote its title (setproctitle) shows them as one string, joined by spaces:
+ * Chrome's browser process did on every VM world (AWS, Google Cloud, Hetzner), its child processes do everywhere. */
+const cmdline = (pid) => (readSafely(() => fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')) ?? []).filter(Boolean);
+
+/** Whether `pid` was started with `flag` (`--user-data-dir=<profile>`): one of its arguments, or, when its
+ * title was rewritten into one string, one of that string's space-separated words. */
+function startedWith(pid, flag) {
+  const args = cmdline(pid);
+  return args.includes(flag) || (args.length === 1 && ` ${args[0]} `.includes(` ${flag} `));
+}
+
+/**
+ * One process for good, as the owner record keeps it: this boot's id and the
+ * process's start time (clock ticks after boot, /proc/<pid>/stat field 22). A
+ * pid alone is not: a VM world boots afresh on every wake and hands the same
+ * pids to other processes (d0faa6506). Empty where /proc is not.
+ */
+function identity(pid) {
+  const boot = readSafely(() => fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim());
+  const stat = readSafely(() => fs.readFileSync(`/proc/${pid}/stat`, 'utf8'));
+  const start = stat?.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  return boot && start ? { boot, start } : {};
+}
 
 /**
  * Linux processes that hold the socket a connection to 127.0.0.1:`port`
@@ -102,25 +124,32 @@ function portListeners(port) {
   });
 }
 
-/**
- * Processes holding `port` that were started on `profile` (`--user-data-dir`).
- * Naming the profile is not proof on its own; holding the port's listening
- * socket as well is. Elsewhere this finds nothing, so an unrecorded browser
- * stays refused.
- */
-function profileBrowsers(port, profile) {
-  return portListeners(port).filter((pid) => cmdline(pid).includes(`--user-data-dir=${profile}`));
-}
-
 /** The durable job (src/world/jobs.ts) a process belongs to: every process a job starts carries KARMAX_JOB. */
 function jobOf(pid) {
   const environ = readSafely(() => fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')) ?? [];
   return environ.find((entry) => entry.startsWith('KARMAX_JOB='))?.slice('KARMAX_JOB='.length) || undefined;
 }
 
+/**
+ * Whether `pid` is a process of a browser an earlier launcher opened on
+ * `profile`: the browser or one of its child processes (renderer, GPU,
+ * utility: each carries the browser's --user-data-dir), alive now, that no job
+ * of the agent's started. An agent's own shells end with their turn, so
+ * nothing else runs on the world's profile; an agent's job that does is its
+ * own, and is named instead (blocker).
+ */
+const leftover = (pid, profile) => !!profile && pid !== process.pid && startedWith(pid, `--user-data-dir=${profile}`) && !jobOf(pid);
+
+/** Every process left by a browser of `profile` (leftover), on Linux; elsewhere none. */
+function profileLeftovers(profile) {
+  if (process.platform !== 'linux' || !profile) return [];
+  return fs.readdirSync('/proc').filter((entry) => /^\d+$/.test(entry)).map(Number).filter((pid) => leftover(pid, profile));
+}
+
 /** "your job job-1 (chrome, pid 7)" / "process 7 (chrome)", for the agent. */
 function holderWords(pid) {
-  const command = path.basename(cmdline(pid)[0] || 'process');
+  const [first = 'process', ...rest] = cmdline(pid);
+  const command = path.basename(rest.length ? first : first.split(' ')[0]);
   const job = jobOf(pid);
   return job ? `your job ${job} (${command}, pid ${pid})` : `process ${pid} (${command})`;
 }
@@ -134,7 +163,7 @@ function holderWords(pid) {
  * profile is a browser of it.
  */
 function onProfile(pid, profile) {
-  return Number.isSafeInteger(pid) && pid > 0 && alive(pid) && cmdline(pid).includes(`--user-data-dir=${profile}`);
+  return Number.isSafeInteger(pid) && pid > 0 && alive(pid) && startedWith(pid, `--user-data-dir=${profile}`);
 }
 
 /** The process holding `profile`'s Chrome lock on this machine (Chrome
@@ -147,16 +176,28 @@ function profileLockHolder(profile) {
   return onProfile(pid, profile) ? pid : undefined;
 }
 
-/** The browser the owner record names, while it still runs on the profile and serves the port. */
-const recordedBrowser = (owner, profile) => KEEP_ALIVE && owner?.port === PORT && !!profile && onProfile(owner?.pid, profile);
+/**
+ * Whether the process the owner record names still runs: the very process, by
+ * its boot and start time (identity), whatever its arguments look like now.
+ * A record from before identities were kept falls back to its pid running on
+ * the profile.
+ */
+function recordedProcess(owner, profile) {
+  if (!profile || !Number.isSafeInteger(owner?.pid) || owner.pid <= 0) return false;
+  if (!owner.boot) return onProfile(owner.pid, profile);
+  const now = identity(owner.pid);
+  return now.boot === owner.boot && now.start === owner.start;
+}
+
+/** The browser the owner record names on this port, while it runs (recordedProcess). */
+const recordedBrowser = (owner, profile) => KEEP_ALIVE && owner?.port === PORT && recordedProcess(owner, profile);
 
 /** A process holding the world profile that is this launcher's to replace: the
  * browser its record names, or (no record) a browser on the profile that no
  * job of the agent's started: an agent's own shells end with their turn, so it
  * is a browser an earlier launcher opened, on this or the old port (9222). */
 function ownBrowser(pid, owner, profile) {
-  if (KEEP_ALIVE && owner?.pid === pid) return true;
-  return cmdline(pid).includes(`--user-data-dir=${profile}`) && !jobOf(pid);
+  return (KEEP_ALIVE && owner?.pid === pid && recordedProcess(owner, profile)) || leftover(pid, profile);
 }
 
 /**
@@ -167,11 +208,13 @@ function ownBrowser(pid, owner, profile) {
  */
 async function blocker(profile, owner) {
   // Anything listening keeps Chrome from binding, a browser or not.
-  if (portListeners(PORT).length || await cdpUp(PORT)) {
+  const listeners = portListeners(PORT);
+  if (listeners.length || await cdpUp(PORT)) {
     const recorded = recordedBrowser(owner, profile);
-    const stale = KEEP_ALIVE && profile ? profileBrowsers(PORT, profile) : [];
-    if (!recorded && !stale.length) {
-      const holders = portListeners(PORT);
+    // tavya's own browser, or what is left of one, is the launcher's to reuse or replace, never a blocker.
+    const ours = (pid) => KEEP_ALIVE && ((recorded && pid === owner.pid) || leftover(pid, profile));
+    const holders = listeners.filter((pid) => !ours(pid));
+    if (holders.length || (!listeners.length && !recorded)) {
       const who = holders.length ? holders.map(holderWords).join(', ') : 'a browser they did not open';
       const fix = holders.some(jobOf) ? 'stop it (stop_job) or start your own browser on another port' : 'stop it or start it on another port';
       return { reason: 'port', message: `port ${PORT}, which your browser tools' browser uses, is held by ${who}: ${fix}` };
@@ -185,13 +228,16 @@ async function blocker(profile, owner) {
   return undefined;
 }
 
+/** Whether nothing holds the port: no listener (Linux), and no endpoint answers. */
+const portFree = async () => !portListeners(PORT).length && !await cdpUp(PORT);
+
 /** SIGTERM (Chrome flushes its profile), SIGKILL after 5s; true once they have
  * exited, releasing the port and the profile lock, or false after 10s. */
 async function stop(pids) {
   for (const [signal, waits] of [['SIGTERM', 20], ['SIGKILL', 20]]) {
     for (const pid of pids) { try { process.kill(pid, signal); } catch { /* already gone */ } }
     for (let i = 0; i < waits; i++) {
-      if (!pids.some(alive) && !await cdpUp(PORT)) return true;
+      if (!pids.some(alive) && await portFree()) return true;
       await new Promise((r) => setTimeout(r, 250));
     }
   }
@@ -600,7 +646,8 @@ async function main() {
   // A cause no retry fixes ends here, saying why, before anything is started or stopped.
   const blocked = await blocker(profile, owner);
   if (blocked) throw Object.assign(new Error(blocked.message), { blocked });
-  if (await cdpUp(PORT)) {
+  // A port held without an answer is one too: a child process of a browser that is gone can keep its socket.
+  if (!await portFree()) {
     const recorded = recordedBrowser(owner, profile);
     // A browser opened before relays (or with another proxy port) is replaced once, keeping its profile:
     // its proxy setting is fixed at launch.
@@ -617,13 +664,14 @@ async function main() {
       log(`replacing the browser on :${PORT} (pid ${owner.pid}) so it browses through the relay proxy; its profile stays`);
       if (!await stop([owner.pid])) throw new Error(`CDP port ${PORT} is still held by a browser that would not stop`);
     } else {
-      // A browser serving this port from the world's own profile is this world's,
-      // opened by a launcher that predates the owner record or whose record was
-      // lost. Reusing it would keep that launcher's flags (it allowed any Origin),
-      // so stop it and open a fresh one below; the profile, and its logins, stay.
-      // (Any other browser on the port is `blocker`'s.)
-      const stale = profileBrowsers(PORT, profile);
-      log(`replacing the unrecorded browser on :${PORT} (pid ${stale.join(', ')})`);
+      // What holds this port from the world's own profile is this world's: a
+      // browser opened by a launcher that predates the owner record or whose
+      // record was lost, or the child processes of one that is gone, one of them
+      // keeping its socket. Reusing a browser it does not know would keep that
+      // launcher's flags (it allowed any Origin), so stop all of them and open a
+      // fresh one below; the profile, and its logins, stay. (Any other holder is `blocker`'s.)
+      const stale = profileLeftovers(profile);
+      log(`replacing what is left of an unrecorded browser on :${PORT} (pid ${stale.join(', ')})`);
       if (!await stop(stale)) throw new Error(`CDP port ${PORT} is still held by a browser that would not stop`);
     }
   }
@@ -696,7 +744,8 @@ async function main() {
     return;
   }
 
-  if (KEEP_ALIVE && ownerFile) fs.writeFileSync(ownerFile, JSON.stringify({ port: PORT, pid: browser.pid, ...(RELAY_PROXY ? { relay: RELAY_PORT } : {}) }), { mode: 0o600 });
+  if (KEEP_ALIVE && ownerFile) fs.writeFileSync(ownerFile, JSON.stringify({ port: PORT, pid: browser.pid, ...identity(browser.pid),
+    ...(RELAY_PROXY ? { relay: RELAY_PORT } : {}) }), { mode: 0o600 });
   signOutPending();
   log(`Chrome ready on :${PORT}${RELAY_PROXY ? `, through the relay proxy on :${RELAY_PORT}${relayed ? '' : ' (not answering yet: direct until it does)'}` : ''}; attaching chrome-devtools-mcp`);
   const mcp = runMcp(`http://127.0.0.1:${PORT}`);
