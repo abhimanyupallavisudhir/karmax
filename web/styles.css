@@ -7013,7 +7013,7 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 @media (prefers-reduced-motion: reduce) { .sel-spin { animation-duration: 2.4s; } }
 /* The screenshot, large. "Copied" only when the clipboard took it; else what to do instead. */
 .shot-overlay {
-  position: fixed; inset: 0; z-index: 120; display: grid; place-items: center; padding: 24px;
+  position: fixed; inset: 0; z-index: 97; display: grid; place-items: center; padding: 24px; /* over the selection menu (96), under toasts (100) */
   background: color-mix(in srgb, #0b0b14 55%, transparent); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
   animation: shot-in .14s ease-out;
 }

@@ -100,6 +100,15 @@ const focused = (page) => page.evaluate(() => {
       });
       assert.ok(box.imgW >= 380 && box.w <= 1280 && box.h <= 800, `large, inside the window (${JSON.stringify(box)})`);
       assert.equal(box.modal, 'true', 'a modal dialog');
+      // It covers the selection menu, and toasts (an error while it is open) still show above it.
+      const layers = await page.evaluate(() => {
+        const menu = document.querySelector('.sel-menu').getBoundingClientRect();
+        const hit = document.elementFromPoint(menu.left + menu.width / 2, menu.top + menu.height / 2);
+        const z = (el) => Number(getComputedStyle(el).zIndex);
+        return { covered: !!hit?.closest('.shot-overlay'), overlay: z(document.querySelector('.shot-overlay')), toasts: z(document.getElementById('toasts')) };
+      });
+      assert.ok(layers.covered, 'the overlay covers the selection menu');
+      assert.ok(layers.overlay < layers.toasts, `toasts stack above it (${JSON.stringify(layers)})`);
       assert.equal(await focused(page), 'close', 'the focus moves into it');
       await page.keyboard.press('Tab');
       assert.equal(await focused(page), 'download');
