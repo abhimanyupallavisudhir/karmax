@@ -22160,6 +22160,8 @@ function waitingText(w) {
   }
   // A paused agent's ask carries the time it carries on without an answer.
   if (w?.kind === 'human') return Number.isFinite(w.until) ? `Needs you: an answer until ${waitDeadline(w.until)}` : 'Needs you: an answer';
+  // Another task's agent holds the Review: who ("Task #2 reviews it"), so a person sees whom Confirm steps in for.
+  if (w?.kind === 'confirm' && w.reviewerTask && typeof w.detail === 'string' && w.detail.trim()) return w.detail.trim().slice(0, 72);
   // A CI failure the target shares: who is fixing it.
   if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 96);
   // A permanent co-ordinator's rest says when it checks in; a task with
@@ -22239,6 +22241,11 @@ function conversationWaitNotice(v) {
     const link = name && w.repairTask.url
       ? said.replace(name, `<a href="${esc(safeHref(w.repairTask.url))}" data-app-link>${name}</a>`) : said;
     return `<div class="msg system wait-notice" role="status"${w.detail ? ` title="${esc(String(w.detail).replace(/\[([^\]\n]+)\]\([^\s)]+\)/g, '$1'))}"` : ''}>${link}</div>`;
+  }
+  // Another task's agent holds the Review: who, beside the Confirm that steps in for it (#1629).
+  if (w?.kind === 'confirm' && w.reviewerTask && w.detail) {
+    const canConfirm = (v.actions || []).some((action) => action.name === 'confirm' && action.enabled);
+    return `<div class="msg system wait-notice" role="status"${canConfirm ? ' title="Or confirm it yourself."' : ''}>${esc(waitingText(w))}</div>`;
   }
   const reason = w?.kind === 'account' ? accountWaitReason(w) : '';
   if (reason === 'held')
