@@ -24,7 +24,7 @@ interface Old {
   use: 'auto' | 'ask'; reveal: 'auto' | 'ask' | 'never'; answer: 'auto' | 'avatar' | 'ask' | undefined; inBudget: boolean;
 }
 const decided = (judgeLive: boolean): Level => judgeLive ? 2 : 1;
-const OLD = {
+const OLD: Record<'spend' | 'use' | 'reveal' | 'lend' | 'memberLends' | 'call' | 'question', (o: Old) => Level> = {
   spend: (o: Old): Level => o.inBudget ? 3 : 1,
   use: (o: Old): Level => o.use === 'auto' ? 3 : decided(o.judge),
   reveal: (o: Old): Level => o.reveal === 'auto' ? 3 : o.reveal === 'never' ? 0 : decided(o.judge),
@@ -32,12 +32,12 @@ const OLD = {
   lend: (o: Old): Level => decided(o.judge),
   // Members' own “Approve all I hold”: on unless the switch is off (then the request routes as any other).
   memberLends: (o: Old): Level => o.switchOff ? decided(o.judge) : 3,
-  call: (_o: Old): Level => 3,
+  call: (): Level => 3,
   question: (o: Old): Level => {
     const policy = o.answer ?? (o.autonomous ? 'avatar' : 'ask');
     return policy === 'auto' ? 3 : policy === 'avatar' ? decided(o.judge) : 1;
   },
-} as const;
+};
 
 // ── the new: the migrated tables through judge() ────────────────────────────
 const level = (v: Verdict): Level => v.verdict === 'allow' ? 3 : v.verdict === 'block' ? 0
