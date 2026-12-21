@@ -4689,11 +4689,20 @@ html[data-theme="dark"] .github-signin-btn:active,
 .vm-source { flex: none; font-size: var(--fs-10); font-weight: 600; letter-spacing: .02em; color: var(--ink-3); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; line-height: 16px; }
 .vm-meta { font-size: var(--fs-12); color: var(--ink-3); overflow-wrap: anywhere; }
 .vm-meta .mono { font-size: var(--fs-11); }
-/* A vault item's id and store paths (vaultPlaceChips): quiet chips, a click copies one. */
+/* A vault item's id and store paths (vaultPlaceChips): quiet chips, a click copies one.
+   One line each: the head stays, the rest gives way from its start ("tavya/…c80014.login").
+   Its box is a whole number of characters (monospace), so the "…" meets the head with no
+   gap; what is left over falls at the chip's end, as padding. */
 .vault-place { font-family: var(--font-mono); font-size: var(--fs-11); font-weight: normal; line-height: inherit; color: inherit; background: var(--surface-2);
-  border: 0; border-radius: 3px; padding: 0 3px; margin: 0; cursor: copy; display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
-  text-align: start; vertical-align: top; }
+  border: 0; border-radius: 3px; padding: 0 3px; margin: 0; cursor: copy; display: inline-flex; max-width: 100%; overflow: hidden; white-space: pre;
+  text-align: start; vertical-align: bottom; }
+.vault-place-head { flex: none; }
+.vault-place-rest { flex: 0 1 auto; min-width: 0; }
+.vault-place-cut { display: block; overflow: hidden; text-overflow: ellipsis; direction: rtl;
+  max-width: calc(round(down, calc(100% + .05ch), 1ch) + .05ch); }
+.vault-place-cut > span { unicode-bidi: isolate; }
 .vault-place-at { white-space: nowrap; }
+.vault-place-at .vault-place { max-width: calc(100% - 1.5em); }
 .vault-place:hover { color: var(--ink-2); background: var(--line); }
 .vault-place:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .vm-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }

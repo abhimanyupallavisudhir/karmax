@@ -13023,10 +13023,15 @@ function vaultItemPlaces(item) {
 
 // The item's id and its places as quiet monospace chips for a meta line, each
 // after a " · " that wraps with it (`dot: false` where a flex row spaces them);
-// a click copies one (the listener below).
+// a click copies one (the listener below). A chip keeps to one line: one too
+// long for it keeps its first segment (`tavya/`, `vi_`) and cuts the rest from
+// its start, so the distinctive end (`…c80014.login`) stays; the tooltip names
+// the store and holds the whole value.
 function vaultPlaceChips(item, { dot = true } = {}) {
   return [{ path: item.id, store: 'Vault item id' }, ...vaultItemPlaces(item)].map(({ path, store }) => {
-    const chip = `<button type="button" class="vault-place mono" data-copy-place="${esc(path)}" title="${esc(store)}" aria-label="Copy ${esc(store)}: ${esc(path)}">${esc(path)}</button>`;
+    const folder = path.match(/^[^/]{1,12}\/+/)?.[0];
+    const head = folder && folder.length < path.length ? folder : path.slice(0, 3);
+    const chip = `<button type="button" class="vault-place mono" data-copy-place="${esc(path)}" title="${esc(`${store}: ${path}`)}" aria-label="Copy ${esc(store)}: ${esc(path)}"><span class="vault-place-head">${esc(head)}</span><span class="vault-place-rest"><span class="vault-place-cut"><span dir="ltr">${esc(path.slice(head.length))}</span></span></span></button>`;
     return dot ? ` <span class="vault-place-at">·&nbsp;${chip}</span>` : chip;
   }).join('');
 }

@@ -35,10 +35,22 @@ const recordClipboard = (context) => context.addInitScript(() => {
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied = text; }, readText: async () => copied } });
 });
 
-const chips = (row) => row.locator('[data-copy-place]').evaluateAll((all) => all.map((chip) => [chip.textContent, chip.title, chip.dataset.copyPlace]));
+// [text, store, copied]: the tooltip is "<store>: <the full value>".
+const chips = (row) => row.locator('[data-copy-place]').evaluateAll((all) => all.map((chip) => [chip.textContent,
+  chip.title.endsWith(`: ${chip.dataset.copyPlace}`) ? chip.title.slice(0, -chip.dataset.copyPlace.length - 2) : `tooltip lacks the value: ${chip.title}`, chip.dataset.copyPlace]));
 
-async function settingsVault(browser) {
-  const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+// On a phone each chip stays on one line: a long one keeps its first segment and
+// its end (`tavya/…c80014.login`), cut between them.
+const oneLine = (scope) => scope.locator('[data-copy-place]').evaluateAll((all) => all.map((chip) => {
+  const box = chip.getBoundingClientRect();
+  const rest = chip.querySelector('.vault-place-rest');
+  const cut = rest.firstElementChild;
+  return { value: chip.dataset.copyPlace, oneLine: box.height < 2 * parseFloat(getComputedStyle(chip).fontSize),
+    endShown: rest.getBoundingClientRect().right <= box.right + 0.5, cut: cut.scrollWidth > cut.clientWidth + 0.5 };
+}));
+
+async function settingsVault(browser, viewport = { width: 1200, height: 800 }) {
+  const context = await browser.newContext({ viewport });
   await recordClipboard(context);
   const page = await context.newPage();
   const errors = [];
@@ -121,6 +133,26 @@ async function settingsVault(browser) {
       await picker.locator('.vault-search').fill(`tavya/${GOOGLE}`);
       assert.deepEqual(await picker.locator('[data-vault-item]:not([hidden])').evaluateAll((rows) => rows.map((r) => r.dataset.vaultItem)), [GOOGLE]);
 
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── Phone width: one line per chip ──
+    {
+      const { context, page, errors } = await settingsVault(browser, { width: 390, height: 844 });
+      await page.locator('#vault-manage-open:not([disabled])').click();
+      const dialog = page.getByRole('dialog', { name: 'Vault' });
+      await dialog.locator(`[data-vi="${GOOGLE}"]`).waitFor();
+      const shown = await oneLine(dialog);
+      assert.deepEqual(shown.filter((chip) => !chip.oneLine || !chip.endShown), [], 'every chip on one line, its tail shown');
+      assert.ok(shown.find((chip) => chip.value === `tavya/${GOOGLE}.login`).cut, 'a path too long for the line is cut after its first segment');
+      await dialog.locator(`[data-copy-place="tavya/${GOOGLE}.login"]`).click();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), `tavya/${GOOGLE}.login`, 'a cut chip copies the whole value');
+      await page.keyboard.press('Escape');
+      await page.evaluate(() => window.openPicker());
+      const picker = page.getByRole('dialog', { name: 'Vault' });
+      await picker.locator(`[data-vault-item="${GOOGLE}"]`).waitFor();
+      assert.deepEqual((await oneLine(picker)).filter((chip) => !chip.oneLine || !chip.endShown), [], 'in the picker too');
       assert.deepEqual(errors, []);
       await context.close();
     }
