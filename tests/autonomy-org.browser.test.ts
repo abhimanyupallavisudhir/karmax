@@ -31,6 +31,8 @@ afterAll(async () => { await g?.close(); await browser?.close(); });
 const shoot = async (page: Page, name: string, target?: string) => {
   if (!SHOTS) return;
   fs.mkdirSync(SHOTS, { recursive: true });
+  // The toasts of the steps before (each change's Undo) would cover the page shown: gone from the shot.
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
   if (target) await page.locator(target).first().screenshot({ path: path.join(SHOTS, `${name}.png`) });
   else await page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
 };
