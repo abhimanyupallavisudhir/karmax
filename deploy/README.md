@@ -316,6 +316,19 @@ app offline for under a minute. `./deploy/karmax doctor` prints each container's
 use against its cap, what the caps leave the host, and PostgreSQL's settings
 with its connections in use.
 
+**Statement statistics.** PostgreSQL preloads `pg_stat_statements`
+(`pg_stat_statements.track=top`, in `compose.turnkey.yml`), and the
+`karmax-database` job creates its view, as the superuser, in the `postgres`
+database: it counts every database's statements, normalised, by time, rows and
+blocks. `doctor` says whether it is on and since when. A preloaded library, like
+any setting in PostgreSQL's `command`, takes effect only when the server
+starts: Compose restarts it when its configuration changed, so the first
+`update` (or `up`) that brings such a change restarts PostgreSQL once, with the
+app's own restart, and `doctor` names that restart before it happens. Read
+the top statements with the superuser, e.g. `docker exec karmax-postgresql-1
+psql -U temporal -d postgres -c 'SELECT calls, total_exec_time, rows, query
+FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 20'`.
+
 **A 16 GB server** (8 vCPU; tavya.io since 2026-10-10):
 
 ```bash
@@ -381,7 +394,7 @@ release their execution lease when finished.
 ## Operations
 
 ```bash
-./deploy/karmax doctor              # Compose, secrets, containers, memory caps, database role, DNS/HTTPS
+./deploy/karmax doctor              # Compose, secrets, containers, memory caps, statement statistics, database role, DNS/HTTPS
 ./deploy/karmax status
 ./deploy/karmax restart             # a new app container (re-reads .turnkey.env), draining its turns; refuses a stopped app
 ./deploy/karmax logs                # or: logs temporal

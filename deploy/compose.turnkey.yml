@@ -33,8 +33,17 @@ services:
     entrypoint: [/usr/local/bin/karmax-postgres]
     # A segment is switched and shipped at least every minute: the most a lost
     # host can lose once backups are on (RPO). Off, archiving reports success.
+    # pg_stat_statements: what each normalised statement cost (time, rows,
+    # blocks) across every database, read with the superuser (wiki
+    # ops/diagnostics § Top queries; karmax-database creates its view). Only a
+    # server start loads a preloaded library. Every setting here is part of
+    # the container's configuration, so a change to this command takes effect
+    # in the first update that brings it: that update recreates PostgreSQL
+    # once, while it replaces the app anyway, and `doctor` names it before.
+    # Never restart PostgreSQL by hand for one (wiki incidents/lessons § Deploy).
     command: [postgres, -c, wal_level=replica, -c, archive_mode=on, -c, archive_timeout=60,
-      -c, "archive_command=/usr/local/bin/karmax-pg-backup wal-push %p"]
+      -c, "archive_command=/usr/local/bin/karmax-pg-backup wal-push %p",
+      -c, shared_preload_libraries=pg_stat_statements, -c, pg_stat_statements.track=top]
     environment:
       <<: *pg-backup-env
       POSTGRES_USER: temporal

@@ -36,13 +36,23 @@ if (args.includes('cp')) {
 if (args.join(' ').includes('karmax-pg-backup restore')) fs.appendFileSync(process.env.FAKE_LOG + '.memory', (process.env.KARMAX_PG_BACKUP_MEM_LIMIT ?? '') + '\\n');
 if (args.includes('--sign-checksums')) { fs.readFileSync(0); process.stdout.write('signature-fixture'); }
 if (args.includes('pg_dump')) process.stdout.write('dump-' + args.at(-1));
+if (args.join(' ').includes('pg_stat_statements_info')) process.stdout.write(process.env.FAKE_PG_STATEMENTS_COUNT ?? '');
+else if (args.join(' ').includes('shared_preload_libraries')) process.stdout.write(process.env.FAKE_PG_STATEMENTS ?? '');
+if (args[0] === 'compose' && args.includes('--hash')) process.stdout.write(process.env.FAKE_CONFIG_HASH ?? '');
+if (args[0] === 'compose' && args.includes('--images')) process.stdout.write('karmax-postgresql:16\\n');
+if (args[0] === 'image' && args[1] === 'inspect') process.stdout.write(process.env.FAKE_IMAGE ?? '');
 if (args.join(' ').includes('shared_buffers')) {
   if (process.env.FAKE_PG_MEMORY === undefined) process.exit(1);
   process.stdout.write(process.env.FAKE_PG_MEMORY);
 } else if (args.join(' ').includes('pg_stat_activity')) process.stdout.write(process.env.FAKE_SESSIONS ?? '');
 if (args.includes('ps') && args.includes('-q')) process.stdout.write(process.env.FAKE_CONTAINERS ?? '');
 if (args[0] === 'stats') process.stdout.write(process.env.FAKE_STATS ?? '');
-if (args[0] === 'inspect') process.stdout.write(process.env.FAKE_CAPS ?? '');
+if (args[0] === 'inspect') {
+  const format = args.join(' ');
+  if (format.includes('config-hash')) process.stdout.write(process.env.FAKE_RUNNING_HASH ?? '');
+  else if (format.includes('{{.Image}}')) process.stdout.write(process.env.FAKE_RUNNING_IMAGE ?? '');
+  else process.stdout.write(process.env.FAKE_CAPS ?? '');
+}
 if (args.join(' ').includes('object-store-check')) {
   process.stdout.write(process.env.FAKE_OBJECT_STORE ?? 'object store: local\\n');
   if (process.env.FAKE_OBJECT_STORE_FAIL) process.exit(1);
@@ -423,6 +433,42 @@ it('doctor prints each container\'s memory cap, what the caps leave the host, an
   const none = h.run(['doctor'], '', '', { FAKE_SESSIONS: 'karmax|f\n' });
   expect(none.status, none.stderr).toBe(0);
   expect(none.stdout).toContain('No container is running');
+});
+
+// pg_stat_statements (wiki ops/diagnostics § Top queries) is preloaded, so it
+// takes effect only when PostgreSQL starts: doctor says whether it is on, and
+// whether the next update will restart PostgreSQL to apply its configuration.
+it('doctor reports PostgreSQL\'s statement statistics and a restart the next update would make', () => {
+  const h = deployment();
+  const current = { FAKE_SESSIONS: 'karmax|f\n', FAKE_CONTAINERS: 'c-pg\n', FAKE_CONFIG_HASH: 'postgresql abc\n',
+    FAKE_RUNNING_HASH: 'abc', FAKE_IMAGE: 'sha256:pg', FAKE_RUNNING_IMAGE: 'sha256:pg' };
+  const on = h.run(['doctor'], '', '', { ...current, FAKE_PG_STATEMENTS: 't|t|top\n',
+    FAKE_PG_STATEMENTS_COUNT: '812 statements since 2026-12-21 01:57 UTC\n' });
+  expect(on.status, on.stderr).toBe(0);
+  expect(on.stdout).toContain('PostgreSQL statement statistics: on (pg_stat_statements, track top; 812 statements since 2026-12-21 01:57 UTC).');
+  expect(on.stdout).toContain('PostgreSQL runs the configuration of this checkout.');
+  expect(on.stderr).not.toMatch(/statement statistics|pg_stat_statements|compare the running PostgreSQL/);
+  expect(h.calls().some(args => args.join(' ').includes('exec -T postgresql psql -U temporal -d postgres'))).toBe(true);
+
+  // Before the update that loads it: off, and that update restarts PostgreSQL.
+  const pending = h.run(['doctor'], '', '', { ...current, FAKE_PG_STATEMENTS: 'f|f|\n', FAKE_CONFIG_HASH: 'postgresql new\n' });
+  expect(pending.status, pending.stderr).toBe(0);
+  expect(pending.stdout).toContain('PostgreSQL statement statistics: off (pg_stat_statements is not loaded).');
+  expect(pending.stdout).toMatch(/PostgreSQL runs an older configuration than this checkout's: the next update \(or `up`\) restarts it/);
+  // A new image restarts it too.
+  const image = h.run(['doctor'], '', '', { ...current, FAKE_PG_STATEMENTS: 't|t|top\n', FAKE_IMAGE: 'sha256:new' });
+  expect(image.stdout).toContain('the next update (or `up`) restarts it');
+
+  // Loaded without its view: the role job creates it at the next start.
+  const missing = h.run(['doctor'], '', '', { ...current, FAKE_PG_STATEMENTS: 't|f|top\n' });
+  expect(missing.status, missing.stderr).toBe(0);
+  expect(missing.stderr).toContain('pg_stat_statements is loaded but its extension is missing from the postgres database');
+
+  // What cannot be read is a warning, never a failure.
+  const unread = h.run(['doctor'], '', '', { FAKE_SESSIONS: 'karmax|f\n', FAKE_CONTAINERS: 'c-pg\n' });
+  expect(unread.status, unread.stderr).toBe(0);
+  expect(unread.stderr).toContain('could not read PostgreSQL statement statistics');
+  expect(unread.stderr).toContain('could not compare the running PostgreSQL with its configuration');
 });
 
 it('doctor reports the active object store and fails when an S3 store does not answer its probe', () => {
