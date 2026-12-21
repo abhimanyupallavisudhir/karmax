@@ -164,4 +164,39 @@ describe.each(storeBackends)('migrateAutonomyPhase4 ($name)', ({ open }) => {
     (tables as any).change = real;
     await store.close?.();
   });
+
+  it('the report’s dry run reads as the run does: projects with no organization, stored tables, judges from before the store (review #1460)', async () => {
+    const store = await open();
+    const rows = { all: (sql: string, params: unknown[]) => (store as any).readRows(sql, params) };
+    const firm = (await store.createOrganization({ name: 'Firm', ownerUserId: 'owner' })).id;
+    const team = (await store.createOrganization({ name: 'Team', ownerUserId: 'owner' })).id;
+    // Firm: its switch off and a judge from before the store (an autonomous project's Authorizer): it gets stricter.
+    await store.kvSet(autoApproveOrganizationKey(firm), 'disabled');
+    const shop = await store.createProject('Shop', {}, firm);
+    const authorizer = await store.createTask({ projectId: shop.id, title: 'Authorizer', workflow: 'just-do', workflowVersion: '1',
+      createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: '', avatar: { callableBy: ['*'] } } });
+    await store.kvSet(AUTONOMY_KEY(shop.id), JSON.stringify({ scope: 'project', avatarTaskId: authorizer.id, coordinatorTaskId: 'none', wikiPage: 'x', budget: null }));
+    // A personal project (no organization) that runs itself: the personal organization's.
+    const mine = await store.createProject('Mine', {});
+    // As older rows have it: no organization at all.
+    await (store as any).db.prepare('UPDATE projects SET organizationId = NULL WHERE id = ?').run(mine.id);
+    await store.kvSet(AUTONOMY_KEY(mine.id), JSON.stringify({ scope: 'project', avatarTaskId: 'none', coordinatorTaskId: 'none', wikiPage: 'x', budget: null }));
+    // Team: its table already stored (Lending Ask), and an autonomous project whose table is already Full.
+    const tables = autonomyFor(store as never).deps.tables;
+    await tables.change({ kind: 'organization', id: team }, (t) => ({ ...t, cells: { lending: 'ask' } }), { by: 'user:owner', via: 'settings', mayLoosen: true });
+    const lab = await store.createProject('Lab', {}, team);
+    await store.kvSet(AUTONOMY_KEY(lab.id), JSON.stringify({ scope: 'project', avatarTaskId: 'none', coordinatorTaskId: 'none', wikiPage: 'x', budget: null }));
+    await tables.change({ kind: 'project', id: lab.id }, (t) => ({ ...t, preset: 'full', cells: {} }), { by: 'user:owner', via: 'settings', mayLoosen: true, force: true });
+    const { phase4DryRun } = await import('../src/platform/autonomy/migration-phase4-report.js');
+    const dry = await phase4DryRun(rows);
+    expect(dry.byOrganization[firm]).toMatchObject({ preset: 'custom', switchOff: true, judge: true });
+    expect(dry.switchOffWithJudge).toBe(1);
+    expect(dry.byOrganization.org_personal?.projectsFull).toBe(1);
+    expect(dry.byOrganization[team]).toMatchObject({ preset: 'custom', projectsFull: 0 });
+    expect(await store.kvGet(AUTONOMY_PHASE4_KEY)).toBeUndefined();
+    // The run counts the same.
+    const run = await migrateAutonomyPhase4(store as never, tables, { judge: async (id) => dry.byOrganization[id]?.judge ?? false });
+    expect({ ...run!, at: 0, byOrganization: {} }).toEqual({ ...dry, at: 0, byOrganization: {} });
+    await store.close?.();
+  });
 });

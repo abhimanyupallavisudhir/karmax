@@ -25,8 +25,8 @@ import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { openSqlDatabase } from '../store/sql.js';
 import { AUTONOMY_MIGRATION_KEY, migrateAutonomyPhase1 } from '../platform/autonomy/migration.js';
 import { AUTONOMY_PHASE2_KEY, migrateAutonomyPhase2 } from '../platform/autonomy/migration-phase2.js';
-import { AUTONOMY_PHASE4_KEY, migrateAutonomyPhase4 } from '../platform/autonomy/migration-phase4.js';
-import { JUDGE_KEY } from '../domain/judge.js';
+import { AUTONOMY_PHASE4_KEY } from '../platform/autonomy/migration-phase4.js';
+import { phase4DryRun } from '../platform/autonomy/migration-phase4-report.js';
 
 const { values: args } = parseArgs({ options: { done: { type: 'boolean', default: false }, phase: { type: 'string', default: '1' } } });
 const phase2 = args.phase === '2';
@@ -61,37 +61,8 @@ if (args.done) {
   };
   const already = await kvGet(marker);
   if (already) console.log('Already migrated (its report: --done). What a fresh run would do now:');
-  const report = phase4 ? await migrateAutonomyPhase4(phase4Store(), undefined, { dryRun: true, judge: liveJudge })
+  const report = phase4 ? await phase4DryRun({ all: async (sql, params) => (await db.prepare(sql).all(...params)) as Array<Record<string, unknown>> })
     : phase2 ? await migrateAutonomyPhase2(store, undefined, { dryRun: true }) : await migrateAutonomyPhase1(store, undefined, { dryRun: true });
   console.log(JSON.stringify(report, null, 2));
 }
 await db.close?.();
-
-/** Phase 4 reads organizations, their projects and the tables already stored (a dry run's tables: none passed, so it reads the kv). */
-function phase4Store() {
-  return {
-    kvGet,
-    listOrganizations: async () => (await db.prepare('SELECT id FROM organizations').all()) as Array<{ id: string }>,
-    listOrganizationProjects: async (organizationId: string) => (await db.prepare('SELECT id FROM projects WHERE organizationId = ?').all(organizationId)) as Array<{ id: string }>,
-  };
-}
-
-/**
- * Whether an organization has a live judge: a project's judge record, active and approving, naming a task that is
- * neither cancelled nor gone (as approvingJudges reads it; an autonomous project's Authorizer from before the store
- * is recorded the same way since its migration).
- */
-async function liveJudge(organizationId: string): Promise<boolean> {
-  for (const { id } of await phase4Store().listOrganizationProjects(organizationId)) {
-    const raw = await kvGet(JUDGE_KEY(id));
-    let record: { taskId?: string; active?: boolean } | undefined;
-    try { record = raw ? JSON.parse(raw) : undefined; } catch { record = undefined; }
-    if (!record?.taskId || !record.active) continue;
-    const task = (await db.prepare('SELECT params, lastView FROM tasks WHERE id = ?').get(record.taskId)) as { params?: string; lastView?: string } | undefined;
-    if (!task) continue;
-    const params = typeof task.params === 'string' ? JSON.parse(task.params) : task.params ?? {};
-    const view = typeof task.lastView === 'string' ? JSON.parse(task.lastView) : task.lastView;
-    if (view?.status !== 'cancelled' && params?.judge?.approves !== false) return true;
-  }
-  return false;
-}
