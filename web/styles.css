@@ -6483,6 +6483,22 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
   .traffic-stat b { font-size: 18px; }
 }
 
+/* ── Installation → Response times (wiki ops/diagnostics § Route latency) ── */
+.route-latency .traffic-head { display: flex; flex-wrap: wrap; gap: 8px; }
+.latency-summary { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px 28px; flex-wrap: wrap; margin-top: 14px; }
+.latency-spark { position: relative; line-height: 0; }
+.latency-spark svg { display: block; max-width: 100%; touch-action: none; }
+.latency-spark path { fill: none; stroke: var(--viz-1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.latency-spark .base { stroke: var(--line); }
+.latency-spark .cursor { stroke: var(--line-strong); }
+.latency-spark circle { fill: var(--viz-1); stroke: var(--surface); stroke-width: 2; }
+.latency-spark .ins-tip { top: 44px; line-height: 1.4; }
+.latency-table { margin-top: 14px; }
+.latency-table td.num, .latency-table th.num { white-space: nowrap; }
+.latency-route { font-family: var(--font-mono); font-size: var(--fs-12); white-space: normal; overflow-wrap: anywhere; }
+.latency-sort { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; }
+.latency-sort.on { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+
 /* ── Keep on this device (wiki features/offline-files): marks, the device view, Recently opened, the offline shell ── */
 .offline-mark { display: inline-flex; flex: none; color: var(--merged); line-height: 0; }
 /* Finder / File Explorer: what stops a project syncing, beside Show in … (its words in the tooltip). */

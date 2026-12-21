@@ -289,7 +289,8 @@ linux('names who holds a world, in another process too, and forgets a holder who
 });
 
 it('labels an access with the route of the request that takes it, else the activity it runs in', async () => {
-  expect(routeLabel('GET', '/api/tasks/task_mxuwcjl03b81cd8e30/files/src/a.ts')).toBe('GET /api/tasks/:id/files/src/a.ts');
+  // Only the routes' own words: a file's path or name never names a holder.
+  expect(routeLabel('GET', '/api/tasks/task_mxuwcjl03b81cd8e30/files/src/a.ts')).toBe('GET /api/tasks/:id/files/:id/:id');
   expect(routeLabel('POST', '/api/tasks/task_abcdef123/preview/0123456789abcdef0123')).toBe('POST /api/tasks/:id/preview/:id');
   const worlds = new WorldRegistry();
   const release = await withAccessCaller(routeLabel('GET', '/api/tasks/task_abcdef123/agent-diagnostics'), () => worlds.holdAccess('world'));

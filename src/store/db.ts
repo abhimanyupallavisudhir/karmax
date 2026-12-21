@@ -173,6 +173,7 @@ import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { carries, completesMessage, liveSpeaker, sameAttempt, settlesLiveOutput, unsettledDraft, type AttemptRecord, type LiveDraft } from '../domain/live-output.js';
 import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
+import { addRouteLatency, pruneRouteLatency, readRouteLatency, ROUTE_LATENCY_TABLES, type RouteLatencyRow } from './route-latency.js';
 import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, POSTGRES_JSON_FUNCTION, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
@@ -869,6 +870,8 @@ export class Store {
     await this.db.exec(AGENT_STEP_TABLES);
     // What each world used at most: Auto sizes new tasks from it (store/world-usage.ts).
     await this.db.exec(WORLD_USAGE_TABLES);
+    // The gateway's per-route latency rollups (store/route-latency.ts).
+    await this.db.exec(ROUTE_LATENCY_TABLES);
     // Each project's ready images and the plan of the next (store/ready-images.ts).
     await this.db.exec(READY_IMAGE_TABLES);
     if (this.db.dialect === 'postgres') {
@@ -12528,6 +12531,21 @@ export class Store {
       (await this.db.prepare('DELETE FROM site_visitors WHERE day<?').run(beforeDay));
       (await this.db.prepare('DELETE FROM site_salts WHERE day<?').run(beforeDay));
     });
+  }
+
+  /** Add a flush of the gateway's per-route latency counts (store/route-latency.ts). */
+  async addRouteLatency(rows: readonly RouteLatencyRow[]): Promise<void> {
+    if (rows.length) await this.db.transaction(() => addRouteLatency(this.db, rows));
+  }
+
+  /** Delete latency buckets that started before `before` (epoch ms). */
+  async pruneRouteLatency(before: number): Promise<void> {
+    await pruneRouteLatency(this.db, before);
+  }
+
+  /** Latency rollups of [from, to), per route or, with `step`, per step. */
+  async routeLatency(options: { from: number; to: number; step?: number; route?: string; kind?: string }): Promise<RouteLatencyRow[]> {
+    return readRouteLatency(this.db, options);
   }
 
   /** The counted rows of the days `fromDay` to `toDay` (inclusive, UTC). */
