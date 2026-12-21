@@ -15,6 +15,7 @@ export type {
   AgentLanded,
   ShareGuardOverwrite,
   TaskView,
+  ViewQueryOptions,
   AccountWaitReason,
   Stage,
   TaskStatus,

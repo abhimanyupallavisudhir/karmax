@@ -186,7 +186,9 @@ describe('failed software-dev recovery', () => {
       sessionHome: '(profile)',
       seen: 2,
     });
-    expect(options.args[0].recovery.messages.map((m: any) => m.text)).toEqual(
+    // The conversation travels by reference: stored for the run, never inline in its start.
+    expect(options.args[0].recovery.messages).toEqual([]);
+    expect((await store.conversationSnapshot(task.id, options.args[0].recovery.conversation))!.messages.map((m: any) => m.text)).toEqual(
       expect.arrayContaining(['Also keep the compatibility layer.', expect.stringMatching(/recovered this task/i)]),
     );
     expect(fs.readFileSync(path.join(world, 'dirty-work.txt'), 'utf8')).toBe('must survive');
@@ -266,7 +268,7 @@ describe('failed software-dev recovery', () => {
       repairValidationPending: true,
       landing: { authorization: 'authorized', provider: 'ejected', authorizedHeads: { 'acme/app#392': 'a1' } },
     });
-    expect(recovery.messages.at(-1).text).toMatch(/recovered this task.*Workflow history size exceeds limit/s);
+    expect((await store.conversationSnapshot(task.id, recovery.conversation))!.messages.at(-1)!.text).toMatch(/recovered this task.*Workflow history size exceeds limit/s);
     // The terminated run never released its merge-queue place, and the queue
     // cannot tell it from the replacement, which shares its id.
     expect(withdrawals).toEqual(mergeQueueDomains(world as any, 'main', project.id)

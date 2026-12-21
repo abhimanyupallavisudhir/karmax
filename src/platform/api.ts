@@ -98,6 +98,7 @@ import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSettin
   readRolePromptMarker, ROLE_PROMPT_PARAM, type RolePromptMarker } from '../domain/coordinator.js';
 import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, applyRepoBranches, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor, repositoryBranchDefaults, targetChosen } from './branch-defaults.js';
 import { withTimeout } from '../util/timeout.js';
+import { liveViewFailure, queryLiveView, withoutConversation } from './live-view.js';
 import { firstRunInput } from './task-start.js';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -7316,10 +7317,15 @@ export class KarmaxApi {
       // Async snapshot reads may overlap a lifecycle replacement. Resolve the
       // currently pinned run immediately before querying, not the earlier record.
       const current = await this.deps.store.taskMetadataAsync(taskId);
-      const q = (await this.workflowHandle(taskId, current ?? null)).query('view') as Promise<TaskView>;
+      const q = queryLiveView(await this.workflowHandle(taskId, current ?? null));
       q.catch(() => undefined); // swallow the late rejection if we time out first
-      const view = await withTimeout(q, QUERY_TIMEOUT_MS);
-      return enrich((view as TaskView) ?? await snapshot());
+      const live = await withTimeout(q, QUERY_TIMEOUT_MS);
+      if (!live) return enrich(await snapshot());
+      // Its lifecycle from the run, its conversation from the store (live-view.ts).
+      const { conversationRef: _reference, ...view } = live;
+      const stored = view.messages ? undefined : await snapshot();
+      return enrich({ ...view, messages: view.messages ?? stored?.messages ?? [],
+        ...(view.messages ? {} : stored?.transcripts ? { transcripts: stored.transcripts } : {}) } as TaskView);
     } catch {
       return enrich(await snapshot());
     }
@@ -7337,14 +7343,31 @@ export class KarmaxApi {
     if (!snapshot) throw new Error('task has no lifecycle state yet');
     if (['done', 'cancelled', 'failed'].includes(snapshot.status)) return (await this.deps.store.withPendingReviewInfo(task.id, snapshot));
     try {
-      const query = (await this.workflowHandle(task.id)).query('view') as Promise<TaskView>;
-      query.catch(() => undefined);
-      const view = await withTimeout(query, QUERY_TIMEOUT_MS);
-      if (!view || typeof view !== 'object' || !view.stage || !view.status)
-        throw new Error('the workflow returned no lifecycle view');
-      return (await this.deps.store.withPendingReviewInfo(task.id, view));
+      return (await this.deps.store.withPendingReviewInfo(task.id, await this.liveViewWithConversation(task.id)));
     } catch (error) {
-      throw new Error(`Cannot move ${task.title}: the live workflow stage is unavailable (${unwrapCause(error)}). Try again once the worker is healthy.`);
+      throw new Error(`Cannot move ${task.title}: the live workflow stage is unavailable (${liveViewFailure(unwrapCause(error))}). Try again once the worker is healthy.`);
+    }
+  }
+
+  /** The run's live view with its exact conversation: the lifecycle from the
+   * run (`queryLiveView`), the conversation from the publication the run names
+   * as holding exactly it. While a newer publication is still being saved the
+   * run names none, so ask again until it has, within the query's bound. */
+  private async liveViewWithConversation(taskId: string): Promise<TaskView> {
+    const deadline = Date.now() + QUERY_TIMEOUT_MS;
+    for (;;) {
+      const query = queryLiveView(await this.workflowHandle(taskId));
+      query.catch(() => undefined);
+      const live = await withTimeout(query, Math.max(1, deadline - Date.now()));
+      if (!live || typeof live !== 'object' || !live.stage || !live.status)
+        throw new Error('the workflow returned no lifecycle view');
+      const { conversationRef: reference, ...view } = live;
+      if (view.messages) return view as TaskView;
+      const conversation = reference ? await this.deps.store.conversationSnapshot(taskId, reference) : undefined;
+      if (conversation) return { ...view, messages: conversation.messages,
+        ...(conversation.transcripts ? { transcripts: conversation.transcripts } : {}) };
+      if (Date.now() >= deadline) throw new Error('its newest messages are still being saved');
+      await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
 
@@ -8009,12 +8032,14 @@ export class KarmaxApi {
         /* malformed legacy metadata: the transcript still preserves context */
       }
     }
+    // A checkpoint a manual Done kept holds no conversation: the task's own is it.
+    const conversation = saved && !saved.messages?.length && !saved.transcripts?.length ? view : source;
     return {
       ...stableSource,
       ...(session ? { session } : {}),
       ...(sessionHome ? { sessionHome } : {}),
-      messages: source.messages.map((message) => ({ ...message })),
-      transcripts: source.transcripts?.map((transcript) => ({
+      messages: conversation.messages.map((message) => ({ ...message })),
+      transcripts: conversation.transcripts?.map((transcript) => ({
         ...transcript,
         messages: transcript.messages.map((message) => ({ ...message })),
       })),
@@ -8249,6 +8274,19 @@ export class KarmaxApi {
     }
   }
 
+  /** A replacement run's checkpoint with its conversation stored, carried by
+   * reference (`publishLifecycleConversation`): inline, a long conversation
+   * exceeds Temporal's payload limit and the run never starts. The runs it
+   * replaces are stopped by now; they publish no more. */
+  private async conversationByReference(task: TaskRecord, checkpoint: TaskRecoveryCheckpoint): Promise<TaskRecoveryCheckpoint> {
+    if (task.workflow !== 'software-dev' && task.workflow !== 'goal') return checkpoint;
+    const stopped = await this.currentRunId(task.id);
+    if (stopped) await this.deps.store.retireViewRun(task.id, stopped);
+    const { messages, transcripts, ...rest } = checkpoint;
+    const conversation = await this.deps.store.publishLifecycleConversation(task.id, { messages, transcripts });
+    return { ...rest, messages: [], conversation };
+  }
+
   private async startTransitionReplacement(
     task: TaskRecord,
     view: TaskView,
@@ -8259,7 +8297,8 @@ export class KarmaxApi {
   ): Promise<TaskView> {
     await this.waitForTerminalCleanup(task, view);
     const { startType, input, version } = await this.buildStart(task, true);
-    input.recovery = (await this.transitionCheckpoint(view, resumeStage, pausedForHuman, humanWait, reviewConfirmed));
+    input.recovery = await this.conversationByReference(task,
+      await this.transitionCheckpoint(view, resumeStage, pausedForHuman, humanWait, reviewConfirmed));
     const started = await withTimeout(this.deps.client.workflow.start(startType, {
       taskQueue: this.deps.taskQueue,
       workflowId: task.id,
@@ -8313,7 +8352,8 @@ export class KarmaxApi {
       },
       updatedAt: Date.now(),
     };
-    (await this.deps.store.saveView(task.id, starting));
+    // Its conversation is stored already when the run reads it by reference.
+    (await this.deps.store.saveView(task.id, input.recovery.conversation ? withoutConversation(starting) : starting));
     return {
       ...starting,
       actions: this.lifecycleActions(starting, task),
@@ -8372,8 +8412,10 @@ export class KarmaxApi {
           ...view.state,
           draft: false,
           manuallyDoneFrom: from,
-          ...(checkpoint ? { transitionCheckpoint: checkpoint } : {}),
-          ...(['cancelled', 'failed'].includes(view.status) ? { manuallyDoneView: view } : {}),
+          // Both without the conversation, which the task keeps as its own:
+          // copies of it made a long task's every list row megabytes.
+          ...(checkpoint ? { transitionCheckpoint: { ...checkpoint, messages: [], transcripts: undefined } } : {}),
+          ...(['cancelled', 'failed'].includes(view.status) ? { manuallyDoneView: withoutConversation(view) } : {}),
         },
         updatedAt: Date.now(),
       };
@@ -8393,8 +8435,9 @@ export class KarmaxApi {
     if (view.status === 'done' && (target === 'cancelled' || target === 'failed')) {
       const previous = view.state?.manuallyDoneView as TaskView | undefined;
       if (!previous || previous.stage !== target) throw new Error(`the prior ${target} state is unavailable`);
-      const restored = { ...previous, updatedAt: Date.now() };
-      (await this.deps.store.saveView(taskId, restored));
+      // A kept view saved before it was kept without its conversation has one: it is the task's.
+      const restored = { ...previous, messages: view.messages, transcripts: view.transcripts, updatedAt: Date.now() };
+      (await this.deps.store.saveView(taskId, withoutConversation(restored)));
       (await this.deps.store.updateTaskParams(taskId, { ...task.params, archived: false }));
       return { ...restored, stageTransitions: (await this.availableStageTransitions((await this.deps.store.getTask(taskId))!, restored)) };
     }
@@ -12583,7 +12626,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       text: `${BRAND} recovered this task after its prior execution failed. Continue from the existing worktree and conversation; preserve and finish the work already present. Previous failure: ${view.error ?? 'unknown error'}`,
       ts: now,
     }];
-    input.recovery = { ...checkpoint, world, messages };
+    input.recovery = await this.conversationByReference(task, { ...checkpoint, world, messages });
 
     const execution = await withTimeout(
       this.deps.client.workflow.start(startType, {
@@ -12618,7 +12661,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     // Close the short acceptance→first-publish window so the UI cannot offer a
     // second recovery while the replacement run is already starting.
     const { failedFrom: _failedFrom, ...recoveredState } = view.state;
-    (await this.deps.store.saveView(taskId, {
+    const recovered: TaskView = {
       ...view,
       stage: 'do',
       status: 'active',
@@ -12627,7 +12670,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       waitingFor: undefined,
       actions: view.pointOfNoReturnPassed ? [] : [{ name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }],
       state: { ...recoveredState, recoveryWorld: world },
-    }));
+    };
+    (await this.deps.store.saveView(taskId, input.recovery.conversation ? withoutConversation(recovered) : recovered));
   }
 
   async signalTask(token: string, taskId: string, signal: string, text?: string, role?: string, images?: ImageRef[], files?: FileRef[], attemptChoice?: { otherAttempts?: 'keep' | 'cancel'; saveOtherAttemptsDefault?: boolean }, receivedAt?: { monoMs: number; wallMs: number }): Promise<SentMessage | undefined> {
