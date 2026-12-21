@@ -59,7 +59,7 @@ describe('deploy/postgres/karmax-role.sh', () => {
     const file = path.join(home, 'credentials', 'database_url');
     fs.mkdirSync(bin, { recursive: true });
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(path.join(bin, 'psql'), `#!/bin/sh\nprintf '%s\\n' "$PGOPTIONS" "$*" > "${home}/psql"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'psql'), `#!/bin/sh\nprintf '%s\\n' "$PGOPTIONS" "$*" >> "${home}/psql"\n`, { mode: 0o755 });
     fs.rmSync(path.join(home, 'psql'), { force: true });
     if (url !== undefined) fs.writeFileSync(file, `${url}\n`);
     const result = spawnSync('sh', [path.join(deployDir, 'postgres', 'karmax-role.sh')], {
@@ -80,6 +80,17 @@ describe('deploy/postgres/karmax-role.sh', () => {
     expect(psql![0]).toBe(`-c karmax.app_role=karmax -c karmax.app_password=${password} `
       + '-c karmax.private_databases=temporal,temporal_visibility');
     expect(psql![1]).toBe(`-v ON_ERROR_STOP=1 -d karmax -f ${path.join(deployDir, 'postgres', 'karmax-role.sql')}`);
+  });
+
+  // Only a superuser may create pg_stat_statements. Its view in the postgres
+  // database reads every database's statements, so the app's database and its
+  // dumps never carry the extension; and the superuser's connection options
+  // (the app's password) are not given to it.
+  it('creates the statement statistics extension in the postgres database, as the superuser', () => {
+    const { status, psql } = tracked(`postgres://karmax:${'cd'.repeat(32)}@postgresql:5432/karmax`);
+    expect(status).toBe(0);
+    expect(psql!.slice(2, 4)).toEqual(['', '-v ON_ERROR_STOP=1 -d postgres -c CREATE EXTENSION IF NOT EXISTS pg_stat_statements']);
+    expect(read('postgres/karmax-role.sql')).not.toContain('pg_stat_statements');
   });
 
   it('generates the URL once, readable by the app, when the volume has none', () => {

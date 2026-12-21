@@ -16,7 +16,9 @@
 # release's; --before-update runs an operator's workaround in the install
 # first). Everything is verified through TO's API; then the pre-update
 # backup is restored onto a fresh TO stack and verified again. Timings are
-# printed; any failure exits non-zero.
+# printed, with the seconds PostgreSQL was out of reach during the update (an
+# update that recreates it, e.g. for a new server setting); any failure exits
+# non-zero.
 #
 # With --drain, an agent turn runs through the update (it answers after
 # --drain-turn seconds, default 150), with KARMAX_DEPLOY_DRAIN_MINUTES set to
@@ -439,6 +441,35 @@ if [ -n "$DRAIN" ]; then
   edge_loop > "$LOGS/edge-loop.txt" 2>/dev/null & MONITORS="$MONITORS $!"
   sample_stack > "$LOGS/stack-samples.txt" 2>/dev/null & MONITORS="$MONITORS $!"
 fi
+# PostgreSQL as the stack reaches it, through the update: one that recreates it
+# (a changed server setting or image) costs seconds without a database under
+# the running app (wiki incidents/lessons § Deploy), and this measures them.
+postgresql_container() { by_project --filter status=running --filter label=com.docker.compose.service=postgresql | head -n 1; }
+probe_postgresql() {
+  local id state
+  while :; do
+    id=$(postgresql_container) state=down
+    [ -z "$id" ] || ! docker exec "$id" pg_isready -q -h 127.0.0.1 -U temporal -d postgres >/dev/null 2>&1 || state=ok
+    printf '%s %s\n' "$(date +%s%3N)" "$state"
+    sleep 0.2
+  done
+}
+# What the probe saw: the time without a database, and how the server stopped.
+postgresql_report() {
+  local now; now=$(postgresql_container)
+  awk 'function close_gap(at) { gap = at - from; total += gap; if (gap > max) max = gap; n++; from = 0 }
+    prev == "ok" && $2 == "down" { from = $1 } prev == "down" && $2 == "ok" && from { close_gap($1) }
+    { prev = $2; last = $1 } END { if (from) close_gap(last); printf "PostgreSQL out of reach during the update: %.1f s in %d gap(s), the longest %.1f s.\n", total / 1000, n, max / 1000 }' \
+    "$LOGS/postgresql-probe.txt"
+  if [ "$now" = "$previous_postgresql" ]; then echo 'Its container was kept.'
+  else
+    echo "Its container was recreated (${previous_postgresql:0:12} -> ${now:0:12}):"
+    docker logs "$now" 2>&1 | grep -E 'database system was|ready to accept|redo (starts|done)' | head -n 5 || true
+  fi
+}
+previous_postgresql=$(postgresql_container)
+probe_postgresql > "$LOGS/postgresql-probe.txt" 2>/dev/null & PG_PROBE=$!
+MONITORS="$MONITORS $PG_PROBE"
 previous_app=$(app_container)
 watch_app & WATCHER=$!
 update_started=$(date +%s)
@@ -470,6 +501,9 @@ else
   step '   After the failed update: FROM serves again' rolled-back.log serves_again || true
   judge_edge '   After the failed update: HTTPS through Caddy' rolled-back-edge.log edge_probe reach rollback
 fi
+kill "$PG_PROBE" 2>/dev/null || true
+observe '   PostgreSQL through the update' postgresql-report.log postgresql_report
+record info "   $(sed -n 1p "$LOGS/postgresql-report.log") $(sed -n 2p "$LOGS/postgresql-report.log")"
 # The first boot: from the new app container's start to its first ready
 # answer. The container FROM ran before the update does not count.
 sleep 2
