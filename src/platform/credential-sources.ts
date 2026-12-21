@@ -124,10 +124,16 @@ export function remapCredentialPolicy(
   };
 }
 
-/** Read the resolved policy layers for a task from a kv getter. */
+/** Where credentials resolve: an organization, one of its projects, or a task of
+ * that project. A task always comes with its project, whose switches sit between
+ * the organization's and the task's (#1633: a task alone skipped them). */
+export type PolicyScope = { organizationId?: string }
+  & ({ projectId?: undefined; taskId?: undefined } | { projectId: string; taskId?: string });
+
+/** Read the resolved policy layers for a scope from a kv getter. */
 export async function readPolicyLayers(
   get: (k: string) => string | undefined | Promise<string | undefined>,
-  scope: { organizationId?: string; projectId?: string; taskId?: string },
+  scope: PolicyScope,
 ): Promise<{ global?: CredPolicy; project?: CredPolicy; task?: CredPolicy }> {
   const organizationId = scope.organizationId ?? 'org_personal';
   return {

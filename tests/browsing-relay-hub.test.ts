@@ -19,6 +19,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { decodeFrame, encodeFrame, FRAME, frameJson, retryDelay, startRelay } from '../src/relay/tunnel.mjs';
 import { createProxy } from '../src/relay/world-proxy.mjs';
 import { RelayHub, relayCloseLine } from '../src/gateway/relay-hub.js';
+import { PersonDevices } from '../src/platform/person-devices.js';
 // @ts-expect-error a plain .mjs module shipped into the task's computer beside the sign-in handover helper
 import { routeThroughRelay } from '../src/autonomy/relay-route.mjs';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
@@ -56,18 +57,22 @@ function fakeStore(opts: { people?: Record<string, string>; members?: string[]; 
 }
 
 /** The hub behind a WebSocket server, admitting `/ws/relay?user=<id>` and `/ws/relay/task` with a bearer `task:<id>`. */
-async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceMs?: number; signInCheckMs?: number; now?: () => number;
+async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceMs?: number; signInCheckMs?: number; now?: () => number; pingMs?: number;
+  besideAnotherApp?: () => boolean;
   /** Where each person's relay is seen from now (their network), over the URL's `ip`. */
   network?: Record<string, string>;
   /** Each relay's sign-in re-check (default: none, as for a relay without one). */
-  signIn?: (user: string) => () => Promise<import('../src/domain/browsing-relay.js').RelaySignInState> } = {}) {
-  /** What the hub told agents, and the asks it settled. */
+  signIn?: (user: string) => () => Promise<import('../src/domain/browsing-relay.js').RelaySignInState>;
+  /** What the hub tells the one mechanism of waiters on a person's devices (wiki features/person-devices). */
+  devices?: { online(device: any): Promise<number>; offline(device: any, at?: number): Promise<void>; waitingTasks(user: string, kind: string): Promise<string[]>;
+    openAsk(user: string, kind: string): Promise<any> } } = {}) {
+  /** What the hub told agents. */
   const told: Array<{ taskId: string; text: string; wake: boolean }> = [];
-  const settled: string[] = [];
   const hub = new RelayHub({ store: store as any, tokens: { verify: async (token: string) => token.startsWith('task:') && !revoked.has(token)
     ? { taskId: token.slice(5), kind: 'agent' } as any : undefined }, recheckMs: 200, dropGraceMs: opts.dropGraceMs ?? 300,
-    ...(opts.signInCheckMs ? { signInCheckMs: opts.signInCheckMs } : {}), ...(opts.now ? { now: opts.now } : {}),
-    presence: { tell: async (taskId, text, { wake }) => { told.push({ taskId, text, wake }); }, settled: async (request) => { settled.push(request.id); } } });
+    ...(opts.signInCheckMs ? { signInCheckMs: opts.signInCheckMs } : {}), ...(opts.pingMs ? { pingMs: opts.pingMs } : {}),
+    ...(opts.besideAnotherApp ? { besideAnotherApp: opts.besideAnotherApp } : {}), ...(opts.now ? { now: opts.now } : {}), ...(opts.devices ? { devices: opts.devices } : {}),
+    presence: { tell: async (taskId, text, { wake }) => { told.push({ taskId, text, wake }); } } });
   const revoked = new Set<string>();
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
@@ -90,8 +95,8 @@ async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceM
   /** A relay's computer going to sleep: its socket dies without a word (the hub sees it as a drop it cannot explain). */
   const sleep = (user: string, which = -1) => relaySockets.filter((r) => r.user === user && r.ws.readyState === 1).at(which)!.ws.terminate();
   /** tavya restarting (a deploy): every relay socket closed with 1001, as RelayHub.close does. */
-  const restart = () => { for (const r of relaySockets) if (r.ws.readyState === 1) r.ws.close(1001, 'tavya is restarting'); };
-  return { hub, url, revoked, told, settled, sleep, restart };
+  const restart = (code = 1001) => { for (const r of relaySockets) if (r.ws.readyState === 1) r.ws.close(code, code === 1012 ? 'tavya was updated; reconnect' : 'tavya is restarting'); };
+  return { hub, url, revoked, told, sleep, restart };
 }
 
 /**
@@ -144,11 +149,11 @@ function relay(url: string, user: string, extra: Partial<Parameters<typeof start
   return { handle, events };
 }
 
-async function proxy(url: string, taskId: string, mode: 'off' | 'blocked' | 'always') {
+async function proxy(url: string, taskId: string, mode: 'off' | 'blocked' | 'always', extra: Partial<Parameters<typeof createProxy>[0]> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-proxy-'));
   const sessionFile = path.join(dir, 'session.json');
   fs.writeFileSync(sessionFile, JSON.stringify({ gateway: url, token: `task:${taskId}`, mode, taskId }));
-  const p = createProxy({ port: 0, sessionFile, connect: (host, port) => net.connect({ host: host === SITE ? '127.0.0.1' : host, port }) });
+  const p = createProxy({ port: 0, sessionFile, connect: (host, port) => net.connect({ host: host === SITE ? '127.0.0.1' : host, port }), ...extra });
   const port = await p.listen();
   cleanup.push(() => { p.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const notes = async () => ((await (await fetch(`http://127.0.0.1:${port}/notes`)).json()) as { notes: Array<{ text: string }> }).notes.map((n) => n.text);
@@ -255,6 +260,74 @@ describe('browsing through a person’s computer', () => {
     expect(blocked.p.route(SITE, 'direct')).toMatchObject({ ok: true });
     await pooledClosed;
     expect(from(await socksGet(blocked.port, SITE, sitePort))).toBe('127.0.0.1');
+  });
+
+  it('a relay that drops for a moment keeps its route: a new connection waits for it instead of going out from the blocked address', async () => {
+    const store = fakeStore();
+    const { url, sleep } = await hubServer(store);
+    const sitePort = await site();
+    // Its reconnect waits a full second (the top of its first jittered try): long enough to open a page in the gap.
+    const { handle, events } = relay(url, 'ada', { random: () => 1 });
+    await until(() => handle.status().status === 'online');
+    const { port, p, notes } = await proxy(url, 't1', 'always');
+    await until(() => p.status().relay.state === 'online');
+    sleep('ada');
+    await until(() => p.status().relay.state === 'offline');
+    const asked = Date.now();
+    expect(from(await socksGet(port, SITE, sitePort))).toBe('127.0.0.2');
+    expect(Date.now() - asked).toBeGreaterThan(300);
+    expect(events.filter((e) => e.type === 'status' && e.status === 'online')).toHaveLength(2);
+    expect((await notes()).join('\n')).not.toMatch(/own connection/);
+  });
+
+  it('a relay that is away is not waited for; a fall-back writes no waiter (nothing is blocked), a site turning the task away does', async () => {
+    const store = fakeStore({ tasks: { t1: { person: 'ada', num: 1 }, t2: { person: 'ada', num: 2 } } });
+    const woke: Array<{ taskId: string; text: string }> = [];
+    const devices = new PersonDevices({ store: store as any, wake: async (taskId, text) => { woke.push({ taskId, text }); } });
+    const { url, hub } = await hubServer(store, { devices });
+    devices.setPresence('computer', (user) => hub.devices(user));
+    const sitePort = await site();
+    // Never online: the fall-back is at once, and the page loads through the task's own connection.
+    const routed = await proxy(url, 't1', 'always', { holdMs: 5000 });
+    await until(() => routed.p.status().relay.state === 'offline');
+    const asked = Date.now();
+    expect(from(await socksGet(routed.port, SITE, sitePort))).toBe('127.0.0.1');
+    expect(from(await socksGet(routed.port, SITE, sitePort))).toBe('127.0.0.1');
+    expect(Date.now() - asked).toBeLessThan(2000);
+    expect((await routed.notes()).join('\n')).toMatch(/through the task’s own connection/);
+    // …and that is not a wait: no 'waiting' reached tavya, so no waiter (its turn may end, Review is not disturbed).
+    await new Promise((r) => setTimeout(r, 300));
+    await hub.settle();
+    expect(await devices.waitingTasks('ada', 'computer')).toEqual([]);
+    // A site that turns t2's computer away while the relay is offline is blocked: that task waits for the computer.
+    const blocked = await proxy(url, 't2', 'blocked');
+    await until(() => blocked.p.status().relay.state === 'offline');
+    const report = await (await fetch(`http://127.0.0.1:${blocked.port}/blocked`, { method: 'POST', body: JSON.stringify({ host: 'relay-test.example', status: 403 }) })).json();
+    expect(report).toMatchObject({ retry: false, relay: 'offline' });
+    expect((await blocked.notes()).join('\n')).toMatch(/This task is woken when it is back/);
+    await until(async () => { await hub.settle(); return (await devices.waitingTasks('ada', 'computer')).length === 1; });
+    expect(await devices.waitingTasks('ada', 'computer')).toEqual(['t2']);
+    // The relay comes back: only the blocked task is woken; the one that merely fell back hears no wake.
+    const laptop = relay(url, 'ada', { label: 'ThinkPad' });
+    await until(() => laptop.handle.status().status === 'online');
+    await until(async () => { await hub.settle(); return woke.length >= 1; }, 3000);
+    await new Promise((r) => setTimeout(r, 200));
+    await hub.settle();
+    expect(woke.map((w) => w.taskId)).toEqual(['t2']);
+  });
+
+  it('the task’s tunnel to tavya that falls silent is given up and made again, with jitter', async () => {
+    const store = fakeStore();
+    const { url: hubUrl } = await hubServer(store);
+    const path_ = await silentPath(hubUrl);
+    const { handle } = relay(hubUrl, 'ada');
+    await until(() => handle.status().status === 'online');
+    const { p } = await proxy(path_.url, 't1', 'always', { pingMs: 50, deadMs: 300 });
+    await until(() => p.status().relay.state === 'online');
+    path_.cut();
+    // Silent: no close ever comes. It is given up within deadMs (+ a ping) and reconnects through a fresh connection.
+    await until(() => p.status().relay.state !== 'online', 2000);
+    await until(() => p.status().relay.state === 'online', 4000);
   });
 
   it('pausing the relay stops routing at once: open connections end, new ones go straight out, and the agent is told', async () => {
@@ -506,18 +579,62 @@ describe('browsing through a person’s computer', () => {
     expect(told.find((t) => t.taskId === 't1')).toEqual({ taskId: 't1', wake: false, text: 'Ada’s computer (“ThinkPad”) is online again: browsing through it works now.' });
   });
 
-  it('turning it on answers the ask: the step ticks itself and the waiting task is woken', async () => {
-    const store = fakeStore();
-    const { url, told, settled, hub } = await hubServer(store);
-    store.kv.set('relay:request:rrq_on', JSON.stringify({ id: 'rrq_on', taskId: 't1', projectId: 'p1', organizationId: 'o1', owner: 'ada', requester: 'ada',
-      want: 'online', status: 'pending', createdAt: 1, updatedAt: 1 }));
+  it('one mechanism: a returning relay sends exactly one “back” per waiting task (through the person-device waiters), and the hub’s note only to the others', async () => {
+    const store = fakeStore({ tasks: { t1: { person: 'ada', num: 1 }, t4: { person: 'ada', num: 4 } } });
+    const woke: Array<{ taskId: string; text: string }> = [];
+    const devices = new PersonDevices({ store: store as any, wake: async (taskId, text) => { woke.push({ taskId, text }); } });
+    const { url, told, sleep, hub } = await hubServer(store, { devices });
+    devices.setPresence('computer', (user) => hub.devices(user));
+    const sitePort = await site();
     const laptop = relay(url, 'ada', { label: 'ThinkPad' });
     await until(() => laptop.handle.status().status === 'online');
-    await until(async () => { await hub.settle(); return told.length === 1; });
-    expect(settled).toEqual(['rrq_on']);
-    expect(JSON.parse(store.kv.get('relay:request:rrq_on')!)).toMatchObject({ status: 'allowed', resolution: { action: 'online', by: 'ada' } });
-    expect(told).toEqual([{ taskId: 't1', wake: true,
-      text: 'Ada’s computer (“ThinkPad”) is online again: browsing through it works now. Continue the work that needed it.' }]);
+    for (const taskId of ['t1', 't4']) {
+      const used = await proxy(url, taskId, 'always');
+      await until(() => used.p.status().relay.state === 'online');
+      expect(from(await socksGet(used.port, SITE, sitePort))).toBe('127.0.0.2');
+    }
+    // Asleep: both used it, so both hear of the drop (a note); t1 then asks for it and waits on it.
+    sleep('ada');
+    laptop.handle.stop();
+    await until(async () => { await hub.settle(); return told.length >= 2; }, 6000);
+    expect(told.map((t) => t.taskId).sort()).toEqual(['t1', 't4']);
+    told.length = 0;
+    expect(await devices.ask({ user: 'ada', kind: 'computer' }, 't1', { explicit: true })).toMatchObject({ status: 'asked' });
+    // A second ask of the same task is the same waiter (and the same step), never a second wake.
+    await devices.ask({ user: 'ada', kind: 'computer' }, 't1', { explicit: true });
+    const back = relay(url, 'ada', { label: 'ThinkPad' });
+    await until(() => back.handle.status().status === 'online');
+    await until(async () => { await hub.settle(); return woke.length >= 1 && told.length >= 1; }, 3000);
+    await new Promise((r) => setTimeout(r, 200));
+    await hub.settle();
+    // t1, waiting: one message, the one mechanism's (a wake); the hub told it nothing.
+    expect(woke).toEqual([{ taskId: 't1', text: expect.stringMatching(/^Ada’s computer \(ThinkPad\) is connected to tavya again/) }]);
+    expect(told.filter((t) => t.taskId === 't1')).toEqual([]);
+    // t4, told of the drop but not waiting: the hub's note, never a wake.
+    expect(told).toEqual([{ taskId: 't4', wake: false, text: 'Ada’s computer (“ThinkPad”) is online again: browsing through it works now.' }]);
+    // The step ticked itself; another hello wakes nobody again.
+    expect(await devices.openAsk('ada', 'computer')).toBeUndefined();
+    expect(await devices.online({ user: 'ada', kind: 'computer', version: '1.5.0' })).toBe(0);
+    expect(woke).toHaveLength(1);
+  });
+
+  it('tells the waiters on a person’s devices when their computer connects (its version comparable) and when the last one goes', async () => {
+    const store = fakeStore();
+    const seen: Array<{ event: string; device: any }> = [];
+    const devices = { online: async (device: any) => { seen.push({ event: 'online', device }); return 0; },
+      offline: async (device: any) => { seen.push({ event: 'offline', device }); }, waitingTasks: async () => [], openAsk: async () => undefined };
+    const { url, hub, sleep } = await hubServer(store, { devices });
+    const laptop = relay(url, 'ada', { label: 'ThinkPad' });
+    await until(() => laptop.handle.status().status === 'online');
+    await until(async () => { await hub.settle(); return seen.length === 1; });
+    expect(seen[0]).toMatchObject({ event: 'online', device: { user: 'ada', kind: 'computer', label: 'ThinkPad' } });
+    // The relay's `cli 1.5.0` without its word, so a floor compares (none sent here).
+    expect(seen[0]!.device.version).not.toMatch(/^[a-z]/i);
+    expect(hub.devices('ada')).toEqual([expect.objectContaining({ user: 'ada', kind: 'computer', label: 'ThinkPad' })]);
+    expect(hub.devices('jane')).toEqual([]);
+    sleep('ada');
+    await until(() => seen.some((s) => s.event === 'offline'));
+    expect(seen.find((s) => s.event === 'offline')!.device).toMatchObject({ user: 'ada', kind: 'computer' });
   });
 
   it('caps: connections beyond the relay’s limit are refused and go straight out', async () => {
@@ -673,17 +790,38 @@ describe('browsing through a person’s computer', () => {
     expect(relayCloseLine({ ...conn, endedBy: undefined }, 1000, 'stopped', 90_000)).toContain('code 1000 by the relay (turned off)');
   });
 
-  it('after tavya restarts, relays come back spread over seconds, not all at once', async () => {
+  it('anything a relay sends counts as alive (its own pings too); one silent for two pings is dropped', async () => {
+    const store = fakeStore({ people: { chatty: 'Chatty', mute: 'Mute' } });
+    const { hub, url } = await hubServer(store, { pingMs: 100 });
+    // Neither answers WebSocket pings (as a desktop app's socket may not): only what it sends tells the hub it is there.
+    const open = (user: string) => new Promise<WebSocket>((resolve) => {
+      const ws = new WebSocket(`${url.replace('http', 'ws')}/ws/relay?user=${user}`, { autoPong: false });
+      ws.on('open', () => { ws.send(encodeFrame(FRAME.CONTROL, 0, { type: 'hello', label: user, version: 'cli 1.5.0', protocol: 2, instance: `${user}-instance-1` })); resolve(ws); });
+    });
+    const chatty = await open('chatty');
+    const mute = await open('mute');
+    const pinging = setInterval(() => { if (chatty.readyState === 1) chatty.send(encodeFrame(FRAME.CONTROL, 0, { type: 'ping' })); }, 40);
+    try {
+      await until(() => hub.devices('chatty').length === 1 && hub.devices('mute').length === 1);
+      await until(() => mute.readyState === WebSocket.CLOSED, 1000);
+      await new Promise((r) => setTimeout(r, 500));
+      expect(chatty.readyState).toBe(WebSocket.OPEN);
+      expect(hub.devices('chatty')).toHaveLength(1);
+      expect(hub.devices('mute')).toHaveLength(0);
+    } finally { clearInterval(pinging); chatty.terminate(); }
+  });
+
+  it.each([[1001, 'tavya is restarting; reconnecting.'], [1012, 'tavya was updated; reconnecting.']])('after tavya restarts (%i), relays come back spread over seconds, not all at once', async (code, said) => {
     const people = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`p${i}`, `Person ${i}`]));
     const store = fakeStore({ people });
     const { url, restart } = await hubServer(store);
     const relays = Object.keys(people).map((user) => relay(url, user));
     await until(() => relays.every((r) => r.handle.status().status === 'online'));
     const at = Date.now();
-    restart();
+    restart(code);
     await until(() => relays.every((r) => r.events.filter((e) => e.type === 'status' && e.status === 'online').length === 2), 8000);
     const back = relays.map((r) => r.events.filter((e) => e.type === 'status' && e.status === 'online')[1].at - at);
-    for (const r of relays) expect(r.events.find((e) => e.status === 'offline').detail).toBe('tavya is restarting; reconnecting.');
+    for (const r of relays) expect(r.events.find((e) => e.status === 'offline').detail).toBe(said);
     // Full jitter from 0.5 s to 4 s (BUSY_RETRY): none rushes back, none waits past the ceiling, and they spread out.
     expect(Math.min(...back)).toBeGreaterThanOrEqual(450);
     expect(Math.max(...back)).toBeLessThan(4600);
@@ -895,6 +1033,21 @@ describe('a relay a restart left behind', () => {
     const back = relay(again.url, 'ada', { version: 'cli 1.4.22' });
     await until(() => back.handle.status().status === 'online');
     await until(() => again.told.some((t) => t.taskId === 't1' && /is online again/.test(t.text)));
+  });
+
+  it('mid-drain, a relay still on the other app is not reported: it is looked at again once the drain is over', async () => {
+    const store = fakeStore();
+    const now = Date.now();
+    await appendRelayEvents(store as any, 'ada', [{ at: now - 60_000, event: 'online', relay: 'ada-cli', label: 'ada’s laptop', version: 'cli 1.4.11', kind: 'cli' }]);
+    await saveRelayBinding(store as any, 't1', { owner: 'ada', relay: 'ada-cli', ip: '198.51.100.1', label: 'ada’s laptop', at: now, used: now });
+    let draining = true;
+    const { told } = await hubServer(store, { dropGraceMs: 150, besideAnotherApp: () => draining });
+    await new Promise((r) => setTimeout(r, 600));
+    expect(told).toEqual([]);
+    // The old app handed off and its relays did not come here: now it is reported, once.
+    draining = false;
+    await until(() => told.length === 1);
+    expect(told[0]!.text).toMatch(lostText);
   });
 
   it('a killed process (no close recorded) counts too; a relay that comes back within the grace is not reported', async () => {

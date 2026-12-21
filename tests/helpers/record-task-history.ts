@@ -22,6 +22,10 @@
  * (pause needs_input), the Responder asks a question of its own and waits on a
  * person (#1391), then a message to the main agent arrives, which (before
  * software-dev-asker-wakes-v1) woke nothing.
+ * reply-pause: a person asks the main agent twice; each time it answers and
+ * pauses on a timer (before software-dev-unasked-reply-news-v1 the answer
+ * mentioned nobody). coordinator-rest: the same for a permanent co-ordinator,
+ * whose answers end its turn and it rests until its check-in.
  */
 import fs from 'node:fs';
 import { ApplicationFailure } from '@temporalio/common';
@@ -80,6 +84,8 @@ const counted = Object.fromEntries(Object.entries({
       return { output: role === 'responder' ? 'Which option, CEO?' : 'Staging server?', providerCompleted: true,
         wait: { needsInput: { message: role === 'responder' ? 'Which option, CEO?' : 'Staging server?' } } };
     }
+    if (scenario === 'reply-pause' || scenario === 'coordinator-rest')
+      return { output: replies(turns++), providerCompleted: true, ...(scenario === 'reply-pause' ? { wait: { minutes: 30 } } : {}) };
     if (scenario === 'turn-failed') throw ApplicationFailure.nonRetryable('agent refused the task', 'agent-error');
     if (scenario === 'infra-retry') throw ApplicationFailure.retryable('fetch failed', 'agent-infra');
     if (scenario === 'resource-review') return { output: 'Done.', providerCompleted: true, completed: true, openPrRequested: true };
@@ -116,6 +122,10 @@ const inputs: Record<string, unknown> = {
       landing: { authorization: 'authorized', validation: 'pending', provider: 'admitting', authorizedHeads: { 'test/repo#1': 'abc' } } } },
   'responder-ask': { taskId: workflowId, projectId: 'fixture', title: 'Responder ask fixture', prompt: 'Measure staging',
     project: { repos: ['/fixture'] }, responder: { kind: 'agent', provider: 'mock' } },
+  'reply-pause': { taskId: workflowId, projectId: 'fixture', title: 'Reply then pause fixture', prompt: 'Start',
+    project: { repos: ['/fixture'] } },
+  'coordinator-rest': { taskId: workflowId, projectId: 'fixture', title: 'Co-ordinator rest fixture', prompt: 'Co-ordinate',
+    project: { repos: ['/fixture'] }, coordinator: { wakeHours: 24 } },
   long: { taskId: workflowId, projectId: 'fixture', title: 'Long task', prompt: `Start. ${'p'.repeat(500)}`,
     project: { repos: ['/fixture'], remote: 'pr' } },
 };
@@ -179,6 +189,15 @@ try {
       return view.status === 'waiting' && view.waitingFor?.participant === 'responder'; });
     await handle.signal('followUp', { id: 'u1', role: 'user', author: 'task:ceo-fixture', authorLabel: 'Task #2', text: 'DECISION: Both.', ts: 1 });
     await new Promise((resolve) => setTimeout(resolve, 2_000));
+  } else if (scenario === 'reply-pause' || scenario === 'coordinator-rest') {
+    // Each answer then waits without asking: a timer (pause), or a co-ordinator's check-in.
+    const resting = async (n: number) => { const view: any = await handle.query('view');
+      return turns >= n && view.status === 'waiting' && view.waitingFor?.kind === 'timer'; };
+    await wait(() => resting(1));
+    for (const [i, text] of ['Why is pigeon missing?', 'And the sparrow?'].entries()) {
+      await handle.signal('followUp', { id: `u${i + 1}`, role: 'user', author: 'user:bea', authorLabel: 'Bea', to: ['agent:do'], text, ts: i + 1 });
+      await wait(() => resting(i + 2));
+    }
   } else await wait(until[scenario]!);
   if (scenario === 'subtask-barrier') {
     // A follow-up wakes the barrier, so the parked wait is followed by events

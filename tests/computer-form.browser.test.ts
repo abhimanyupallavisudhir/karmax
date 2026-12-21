@@ -81,7 +81,7 @@ describe('the Computer block', () => {
     await block.waitFor();
     // The computer sits between the agents and the branches; triggers, then the Avatar and permanent co-ordinator settings, come last.
     expect(await body.locator('.tf-main > section').evaluateAll((sections) => sections.map((section) => section.className.replace('tf-section ', ''))))
-      .toEqual(['tf-agent', 'tf-responder', 'tf-authorizer', 'tf-confirmer', 'tf-computer', 'tf-data', 'tf-where', 'tf-triggers', 'tf-avatar', 'tf-coordinator']);
+      .toEqual(['tf-agent', 'tf-responder', 'tf-authorizer', 'tf-autonomy', 'tf-confirmer', 'tf-computer', 'tf-data', 'tf-where', 'tf-triggers', 'tf-avatar', 'tf-coordinator']);
     expect(await values(block)).toEqual({ provider: 'e2b', cpu: '2', memory: '4', disk: '50', flavor: 'headless', hibernate: '7', network: 'unrestricted' });
     await body.locator('textarea[data-field="prompt"]').fill('Download the dataset');
     await block.locator('.cf-disk').fill('60');

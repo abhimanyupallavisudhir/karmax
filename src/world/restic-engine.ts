@@ -8,6 +8,7 @@ import { readPolicies, skipExcludes } from './resource-policy.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ResourceAttachment, ResourceChangeSummary, ResourceRevision } from '../domain/types.js';
 import type { Store } from '../store/db.js';
+import type { RepositoryPruneOutcome } from '../store/repository-prunes.js';
 import type { ObjectStore } from '../store/objects.js';
 import { uploadAnchors } from '../store/file-uploads.js';
 import { SYSTEM_JOB_ROOT, WORLD_TICKS_MS, followJob, jobStatuses, startJob, stopJobs } from './jobs.js';
@@ -205,7 +206,11 @@ export interface ChangeSet { files: Map<string, '+' | 'M' | '-'>; removedDirecto
   bytes?: number }
 
 export interface ResticProgress { files: number; totalFiles: number; bytes: number; totalBytes: number }
-export interface ResticCapture { snapshot: string; files: number; bytes: number; added: number }
+export interface ResticCapture {
+  snapshot: string; files: number; bytes: number; added: number;
+  /** Nothing changed since the parent: no snapshot was made, `snapshot` is the parent's (a save with `skipIfUnchanged`). */
+  unchanged?: boolean;
+}
 
 /** Where a resource lives in a world: a directory saved whole, or one file. */
 export interface ResticPlace {
@@ -319,6 +324,13 @@ const JOB_LOST = 'restic stopped without finishing (its job ended without record
  * ({@link ResticResources.forgetDiscarded}): `restic-discard:<repository>:<snapshot>`. */
 const DISCARD_PREFIX = 'restic-discard:';
 const HOST_CORES = Math.max(1, Math.min(2, Math.floor(os.cpus().length / 2)));
+/** restic's exit code when it could not lock the repository (restic ≥ 0.17). */
+const RESTIC_LOCK_FAILED = 11;
+const UPLOAD_ANCHOR_TAG = 'tavya-upload';
+
+function formatBytes(bytes: number): string {
+  return bytes >= 2 ** 30 ? `${(bytes / 2 ** 30).toFixed(2)} GiB` : `${(bytes / 2 ** 20).toFixed(1)} MiB`;
+}
 
 export class ResticResources {
   private initialized = new Set<string>();
@@ -357,8 +369,12 @@ export class ResticResources {
   /** Save `place` as a new snapshot. A file that changes while it is read
    * makes the save run again (incrementally, from what it just stored), so a
    * snapshot never mixes the before and after of a write. */
-  async backup(place: ResticPlace, attachment: Repository, options: ResticRunOptions & { parent?: string; quota: boolean }): Promise<ResticCapture> {
+  async backup(place: ResticPlace, attachment: Repository, options: ResticRunOptions & { parent?: string; quota: boolean;
+    /** A save that changes nothing since `parent` makes no snapshot and answers `unchanged` with the parent's
+     * (restic's `--skip-if-unchanged`): for a caller that keeps the parent then, never one that discards what it gets. */
+    skipIfUnchanged?: boolean }): Promise<ResticCapture> {
     await this.ensureRepository(attachment);
+    const began = Date.now();
     const superseded: string[] = [];
     let parent = options.parent;
     // Files its `.tavyamerge` says to skip are never saved (resource-policy.ts).
@@ -366,7 +382,9 @@ export class ResticResources {
       ...(place.exclude ?? []).map((relative) => exactPattern(path.posix.join(place.path, relative)))];
     for (let round = 0; round < SETTLE_ROUNDS; round++) {
       let summary: ResticCapture & { changed: boolean };
-      try { summary = await this.backupOnce(place, attachment, { ...options, parent, exclude, key: `${options.key}:${round}` }); }
+      // Only the first round compares with the caller's parent: a later one's parent is a snapshot this save superseded.
+      const skipIfUnchanged = round === 0 && Boolean(options.skipIfUnchanged && parent);
+      try { summary = await this.backupOnce(place, attachment, { ...options, parent, exclude, key: `${options.key}:${round}`, skipIfUnchanged }); }
       catch (error) {
         // Every file deleted: a folder is saved as an empty snapshot.
         if (error instanceof NothingToSave && !place.file && !place.entries) {
@@ -375,7 +393,7 @@ export class ResticResources {
           return empty;
         }
         // What it uploaded before failing is in no index: the next prune deletes it.
-        await this.deps.store.kvSet(`restic-prune:${attachment.name}`, String(Date.now()));
+        await this.failedSave(attachment, began);
         throw error instanceof NothingToSave ? error.failure : error;
       }
       // Emptied while it was saved: changed, so the next round saves it empty.
@@ -385,9 +403,11 @@ export class ResticResources {
         if (superseded.length) await this.discard(attachment, superseded);
         // The finished figures, also for a save shorter than restic's progress interval.
         options.onProgress?.({ files: summary.files, totalFiles: summary.files, bytes: summary.bytes, totalBytes: summary.bytes });
-        return { snapshot: summary.snapshot, files: summary.files, bytes: summary.bytes, added: summary.added };
+        return { snapshot: summary.snapshot, files: summary.files, bytes: summary.bytes, added: summary.added,
+          ...(summary.unchanged ? { unchanged: true } : {}) };
       }
-      superseded.push(summary.snapshot);
+      // A round restic skipped made none: its snapshot is the parent, not this save's to discard.
+      if (!summary.unchanged) superseded.push(summary.snapshot);
       parent = summary.snapshot;
       // A writer that is finishing (a job flushing its output) gets a while,
       // longer each time; one that keeps running (a server, an open database)
@@ -624,10 +644,11 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   /** Save `entry` (`.`: all of it) of a directory on this host: an upload, an import. */
   async backupDirectory(directory: string, attachment: Repository, options: { quota: boolean; parent?: string; entry?: string }): Promise<ResticCapture> {
     await this.ensureRepository(attachment);
+    const began = Date.now();
     const run = await this.saving(attachment, crypto.randomUUID(), {}, () =>
       this.onHost(attachment, 'append', options.quota, [...backupArgs(options.parent), options.entry ?? '.'], { key: 'host', cwd: directory }));
     if (run.code !== 0) {
-      await this.deps.store.kvSet(`restic-prune:${attachment.name}`, String(Date.now()));
+      await this.failedSave(attachment, began);
       throw resticFailure(run, 'saving the resource');
     }
     return captureOf(run.stdout);
@@ -823,13 +844,13 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       return writeVersion(native, base && { ...(base.snapshot ? { snapshot: base.snapshot } : {}), ...(base.parts ? { parts: base.parts } : {}),
         ...(base.files !== undefined ? { files: base.files } : {}), ...(base.bytes !== undefined ? { bytes: base.bytes } : {}) },
       batches, { quota: options.quota, ...(options.partOf ? { partOf: options.partOf } : {}), lock: { waitMs: NATIVE_LOCK_WAIT_MS },
-        schedulePrune: () => this.schedulePrune(repository) });
+        schedulePrune: (bytes) => this.schedulePrune(repository, bytes) });
     }));
   }
 
-  /** The next upkeep prunes `repository`: something a write sent is in no snapshot. */
-  private async schedulePrune(repository: Repository): Promise<void> {
-    await this.deps.store.kvSet(`restic-prune:${repository.name}`, String(Date.now()));
+  /** Something a write sent (`bytes` of it, as stored) is in no snapshot: recorded for a prune. */
+  private async schedulePrune(repository: Repository, bytes: number): Promise<void> {
+    await this.deps.store.markRepositoryGarbage(repository.name, bytes > 0 ? { bytes } : { unestimated: 1 });
   }
 
   /**
@@ -874,13 +895,13 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       const root = await writer.saveTree(treeJson([...folders, ...(rest ? [file('tail', [rest], saved.tail!.length)] : [])]));
       await writer.flush();
       const anchor = await writer.saveUnpacked('snapshots', { time: at, tree: root, paths: ['/'], hostname: 'tavya', username: 'tavya',
-        tags: ['tavya-upload', `upload:${upload.id}`], program_version: 'tavya (restic format, written natively)' });
+        tags: [UPLOAD_ANCHOR_TAG, `upload:${upload.id}`], program_version: 'tavya (restic format, written natively)' });
       lock.check();
       return { content: saved.content, size: saved.size, ...(rest ? { tail: rest } : {}), tailSize: saved.tail?.length ?? 0,
         ...(tree ? { tree } : {}), anchor, added: writer.stats.dataAddedPacked };
     } catch (error) {
       // A client that went away or stopped sending, the quota, the storage: what the part stored goes, and a prune takes the rest.
-      await abandoned(writer, error, () => this.schedulePrune(repository));
+      await abandoned(writer, error, (bytes) => this.schedulePrune(repository, bytes));
       throw error;
     } finally { await lock.release(); }
   }
@@ -895,7 +916,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   /** Split a snapshot of a whole resource into parts, one per top-level
    * entry (ROOT_PART: the files beside the folders), each a snapshot holding
    * just that entry. `restic rewrite` only writes new trees: no data moves. */
-  async split(repository: Repository, snapshot: string): Promise<{ parts: Parts; fresh: string[] }> {
+  async split(repository: Repository, snapshot: string, options: { reuse?: Parts } = {}): Promise<{ parts: Parts; fresh: string[] }> {
     const listed = await this.onHost(repository, 'read', false, ['ls', '--json', '--no-lock', snapshot, '/'], { key: 'host' });
     if (listed.code !== 0) throw resticFailure(listed, 'listing the resource');
     const folders: string[] = []; let loose = false;
@@ -919,6 +940,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
         made.push({ name, snapshot: rewritten }); fresh.push(rewritten);
       };
       for (const [index, folder] of folders.entries()) {
+        // The same folder as a part already saved: that part, not a new snapshot of it to discard (task #1677).
+        const kept = options.reuse?.[folder];
+        if (kept) { made.push({ name: folder, snapshot: kept.snapshot }); continue; }
         const include = path.join(scratch, `include-${index}`);
         fs.writeFileSync(include, patternList([folder]));
         await rewrite(folder, ['--include-file', include]);
@@ -934,6 +958,32 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       await this.discard(repository, fresh);
       throw error;
     } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  }
+
+  /**
+   * Those of `parts` (folders, not the loose files) whose folder in `snapshot`
+   * holds exactly what the part holds: the same files with the same contents,
+   * as a diff tells them (times and inodes aside: a new import's or a laptop's
+   * files differ in those alone). A split need not rewrite them. Read
+   * natively, each part's trees once; empty when it cannot tell (native reads
+   * off, a read failing), and then the split rewrites every part as before.
+   */
+  async unchangedParts(repository: Repository, snapshot: string, parts: Parts): Promise<Parts> {
+    const same: Parts = {};
+    if (!nativeReads()) return same;
+    try {
+      const native = await this.native(repository);
+      const top = async (id: string) => native.tree((await native.snapshot(id, { cached: true })).tree);
+      const now = new Map((await top(snapshot)).filter((node) => node.type === 'dir').map((node) => [node.name, node.subtree]));
+      for (const [name, part] of Object.entries(parts)) {
+        if (name === ROOT_PART || !now.get(name)) continue;
+        const before = (await top(part.snapshot)).find((node) => node.name === name && node.type === 'dir');
+        if (!before?.subtree) continue;
+        // The same content (files saved elsewhere differ in times and inodes, not in what they hold).
+        if (before.subtree === now.get(name) || !(await diffTrees(native, before.subtree, now.get(name)!)).length) same[name] = part;
+      }
+    } catch { return {}; }
+    return same;
   }
 
   /** Files and bytes of snapshots, from restic's summary of each. */
@@ -1233,10 +1283,52 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     const anchors = await uploadAnchors(this.deps.store.db, attachment.name);
     const gone = [...new Set(snapshots)].filter((snapshot) => present.has(snapshot) && !anchors.has(snapshot));
     if (!gone.length) return 0;
+    // What they stored is what a prune may free; read before they go. Unread: each counts without a figure.
+    const garbage = await this.storedBy(attachment, gone).catch(() => ({ bytes: 0, unestimated: gone.length }));
     const run = await this.onHost(attachment, 'admin', false, ['forget', '--json', '--retry-lock', UPKEEP_LOCK_WAIT, ...gone], { key: 'host' });
     if (run.code !== 0) throw resticFailure(run, 'forgetting resource versions');
-    await this.deps.store.kvSet(`restic-prune:${attachment.name}`, String(Date.now()));
+    await this.deps.store.markRepositoryGarbage(attachment.name, garbage);
     return gone.length;
+  }
+
+  /**
+   * What `snapshots` stored, as each one's own summary says (restic's
+   * `data_added_packed`, which tavya's native writer records too): an upper
+   * bound on what forgetting them leaves for a prune (less when a version kept
+   * uses some of it). A snapshot that stored nothing (a save that changed
+   * nothing, made with the same tree) adds nothing. One with no figure of its
+   * own counts in `unestimated`: no summary (restic before 0.17), or
+   * rewritten (`restic rewrite` copies the original's summary: a split's
+   * parts, an emptied snapshot). An upload's anchor adds nothing: its blobs
+   * are in the anchor that replaced it or the version that wrote them, and a
+   * given-up upload counts what it received when it goes (discardUpload).
+   */
+  private async storedBy(repository: Repository, snapshots: string[]): Promise<{ bytes: number; unestimated: number }> {
+    let bytes = 0; let unestimated = 0;
+    const seen = new Set<string>();
+    for (const chunk of chunks(snapshots, 200)) {
+      const run = await this.onHost(repository, 'read', false, ['snapshots', '--json', '--no-lock', ...chunk], { key: 'host' });
+      if (run.code !== 0) throw resticFailure(run, 'reading resource versions');
+      for (const entry of JSON.parse(run.stdout.slice(run.stdout.indexOf('['))) as Array<{ id: string; original?: string; tags?: string[]; summary?: Record<string, unknown> }>) {
+        if (seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        if (entry.tags?.includes(UPLOAD_ANCHOR_TAG)) continue;
+        const added = Number(entry.summary?.data_added_packed ?? entry.summary?.data_added);
+        if (!entry.summary || entry.original || !Number.isFinite(added)) unestimated++;
+        else bytes += Math.max(0, added);
+      }
+    }
+    return { bytes, unestimated: unestimated + snapshots.filter((id) => !seen.has(id)).length };
+  }
+
+  /** A save failed: whatever packs reached the repository while it ran are
+   * in no snapshot (in no index, if it failed before writing one), and a
+   * prune deletes them. None arrived (it failed before storing anything: a
+   * lock, a refused grant, nothing to save): nothing to prune. Another save's
+   * packs meanwhile count too, which only makes the estimate larger. */
+  private async failedSave(repository: Repository, began: number): Promise<void> {
+    const bytes = await this.deps.store.repositoryPackBytesSince(repository.name, began - 5_000).catch(() => 0);
+    if (bytes > 0) await this.deps.store.markRepositoryGarbage(repository.name, { bytes });
   }
 
   /** Drop those of `snapshots` that no version of the resource names (an
@@ -1395,12 +1487,32 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     return added;
   }
 
-  /** Delete the data no snapshot uses. Upkeep only, when no save holds the
-   * repository; locks left by a process that died expire on the server. */
-  async prune(attachment: Repository): Promise<void> {
-    const run = await this.onHost(attachment, 'admin', false, ['prune', '--max-unused', '5%', '--retry-lock', UPKEEP_LOCK_WAIT], { key: 'host' });
-    if (run.code !== 0) throw resticFailure(run, 'pruning the resource');
-    await this.deps.store.kvDelete(`restic-prune:${attachment.name}`);
+  /**
+   * Delete the data no snapshot uses. Upkeep only, when no save holds the
+   * repository (ProjectResourceService.pruneRepositories decides when). Its
+   * start is recorded before restic runs, so a prune a deploy kills is told
+   * from one that finished (src/store/repository-prunes.ts). `signal` stops
+   * it (a shutdown): restic gets SIGTERM and deletes its exclusive lock before
+   * it exits; one killed outright leaves its lock to expire on the server
+   * (resource-repository.ts STALE_LOCK_MS).
+   */
+  async prune(attachment: Repository, options: { signal?: AbortSignal } = {}): Promise<RepositoryPruneOutcome> {
+    const name = attachment.name;
+    const bytesBefore = await this.deps.store.repositoryStoredBytes(name);
+    const attempt = await this.deps.store.startRepositoryPrune(name);
+    const run = await this.onHost(attachment, 'admin', false, ['prune', '--max-unused', '5%', '--retry-lock', UPKEEP_LOCK_WAIT],
+      { key: 'host', ...(options.signal ? { signal: options.signal } : {}) });
+    if (run.code !== 0) {
+      // Never ran (a save or another instance holds the lock): as if not started, so it is tried at the next run.
+      // Only restic's own exit 11: a backend failing while the lock is written is a failure, and backs off.
+      if (run.code === RESTIC_LOCK_FAILED) await this.deps.store.abandonRepositoryPrune(attempt);
+      throw resticFailure(run, 'pruning the resource');
+    }
+    const outcome = { bytesBefore, bytesAfter: await this.deps.store.repositoryStoredBytes(name), durationMs: Date.now() - attempt.startedAt };
+    await this.deps.store.finishRepositoryPrune(attempt, outcome);
+    console.log(`[restic] pruned ${name} in ${Math.round(outcome.durationMs / 1000)} s: ${formatBytes(bytesBefore)} → ${formatBytes(outcome.bytesAfter)}`
+      + ` (freed ${formatBytes(Math.max(0, bytesBefore - outcome.bytesAfter))})`);
+    return outcome;
   }
 
   /** Every repository of the attachment goes, with it. */
@@ -1417,6 +1529,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     }
     this.initialized.delete(repository.name);
     this.opened.evict(repository.name);
+    await this.deps.store.deleteRepositoryPruneState(repository.name);
     await this.deps.store.kvDelete(`restic-prune:${repository.name}`);
     await this.deps.store.kvDelete(`${FAST_KEY_PREFIX}${repository.name}`);
   }
@@ -1508,7 +1621,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   }
 
   private async backupOnce(place: ResticPlace, attachment: Repository, options: ResticRunOptions & { parent?: string;
-    quota: boolean; dryRun?: boolean; exclude?: string[] }): Promise<ResticCapture & { changed: boolean }> {
+    quota: boolean; dryRun?: boolean; exclude?: string[]; skipIfUnchanged?: boolean }): Promise<ResticCapture & { changed: boolean }> {
     // A one-file resource is its content: a link is saved as what it points to.
     const file = place.file ? await this.realPath(place) : undefined;
     const directory = file ? path.posix.dirname(file) : place.path;
@@ -1526,6 +1639,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     const run = async (edge?: ResourceEdge) => {
       const connections = edge && await this.deps.endpoints.direct?.(attachment) ? EDGE_CONNECTIONS : CONNECTIONS;
       const args = [...backupArgs(options.parent, connections), ...(options.dryRun ? ['--dry-run'] : []),
+        ...(options.skipIfUnchanged && options.parent && !options.dryRun ? ['--skip-if-unchanged'] : []),
         ...(options.exclude ?? []).flatMap((pattern) => ['--exclude', pattern]),
         ...(list ? ['--files-from-verbatim', path.posix.join(place.world.handle.root, list)] : [file ? path.posix.basename(file) : '.'])];
       return remote
@@ -1555,7 +1669,11 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     if (ran.code !== 0 && /snapshot is empty/.test(`${ran.stdout}\n${ran.stderr}`)) throw new NothingToSave(resticFailure(ran, 'saving the resource'));
     if (ran.code !== 0) throw resticFailure(ran, 'saving the resource');
     const summary = summaryOf(ran.stdout);
-    return { ...captureOf(ran.stdout, options.dryRun), changed: Number(summary.files_new ?? 0) + Number(summary.files_changed ?? 0) > 0 };
+    const changed = Number(summary.files_new ?? 0) + Number(summary.files_changed ?? 0) > 0;
+    // restic made none: the tree is the parent's (`--skip-if-unchanged`).
+    if (options.skipIfUnchanged && options.parent && !options.dryRun && !summary.snapshot_id)
+      return { ...captureOf(ran.stdout, true), snapshot: options.parent, added: 0, unchanged: true, changed };
+    return { ...captureOf(ran.stdout, options.dryRun), changed };
   }
 
   private async realPath(place: ResticPlace): Promise<string> {
@@ -1575,12 +1693,14 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   }
 
   private async onHost(attachment: Repository, access: RepositoryAccess, quota: boolean, args: string[],
-    options: ResticRunOptions & { cwd?: string; create?: boolean }): Promise<ResticRun> {
+    options: ResticRunOptions & { cwd?: string; create?: boolean; signal?: AbortSignal }): Promise<ResticRun> {
     // Half of a small host at most: the app serves everyone meanwhile.
     const env = { ...await this.env(attachment, await this.deps.endpoints.host(), access, quota, options.create),
       ...(this.deps.cacheDir ? { RESTIC_CACHE_DIR: this.deps.cacheDir } : {}), GOMAXPROCS: String(HOST_CORES) };
     const controller = new AbortController();
     let cancelled: unknown;
+    const stop = () => { cancelled ??= options.signal!.reason ?? new Error('stopped'); controller.abort(); };
+    if (options.signal?.aborted) stop(); else options.signal?.addEventListener('abort', stop, { once: true });
     const watch = options.checkContinue && setInterval(() => {
       options.checkContinue!().catch((error) => { cancelled = error; controller.abort(); });
     }, POLL_MS);
@@ -1593,6 +1713,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       return run;
     } finally {
       if (watch) clearInterval(watch);
+      options.signal?.removeEventListener('abort', stop);
       this.trimCache();
     }
   }

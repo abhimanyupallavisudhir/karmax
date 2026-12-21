@@ -4,6 +4,7 @@ import { authHosts } from './auth/origins.js';
 import { temporalConnectionFromEnv } from './temporal/connection-env.js';
 import { createExecutionServices } from './runtime/execution-services.js';
 import { watchProcessStalls } from './runtime/stall-watch.js';
+import { quietProcessReport } from './runtime/process-report.js';
 import { AsyncInterval } from './util/async-interval.js';
 import * as __asyncCollections from './util/async-collections.js';
 import path from 'node:path';
@@ -14,6 +15,7 @@ import { startDevServer, watchDevServer } from './temporal/dev-server.js';
 import { makeClient } from './temporal/client.js';
 import { WorkerManager, terminateOnWorkerFailure } from './temporal/worker-pool.js';
 import { WorkerProcessManager } from './temporal/worker-process.js';
+import { deriveProcessSnapshotFrom } from './platform/derive-metrics.js';
 import { workflowCacheSize, workflowTaskConcurrency } from './temporal/worker.js';
 import { noteFollowUpEvent, wireFollowUpWakes } from './activities/follow-up-wakes.js';
 import { memoryBudget } from './runtime/memory-budget.js';
@@ -88,6 +90,8 @@ const DRAINING_GATEWAY_POOL_SIZE = 4;
  * rejection case, where the failure is confined to one awaited chain, is caught.
  */
 function installProcessGuards(): void {
+  // No diagnostic report a dependency asks for may resolve socket names on this loop (tavya-error e009eba06ae68e7e).
+  quietProcessReport();
   process.on('unhandledRejection', (reason) => {
     console.error('  ⚠ unhandled rejection (app kept running):', reason instanceof Error ? reason.stack ?? reason.message : reason);
     reportError({ kind: 'rejection', error: reason, where: 'gateway process' });
@@ -284,6 +288,21 @@ async function main() {
     const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
     if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
   } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Credential policies from before explanation models were retired: `explainerOnly` (read as off since
+  // db1a9a99) is written as `off`, so nothing reads it any more and no agent's credentials change (once).
+  try {
+    const policies = await (await import('./platform/credential-policy-migration.js')).retireExplainerOnlyPolicies(store);
+    if (policies) {
+      for (const row of policies.rows) console.log(`  • Credential policy ${row.key}: ${row.before} → ${row.after}`);
+      console.log(`  • Credential policies: ${policies.rows.length} explainerOnly row(s) written as off${policies.failures.length ? `; ${policies.failures.length} failed (retried at the next boot): ${policies.failures.join('; ')}` : ''}`);
+    }
+  } catch (error) { console.error(`  • Credential policy migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // The "Agent got it wrong" rule reads "still …" as a correction only beside a word about the agent's own work
+  // (#1633): touches it judged that the new rule does not are given back to the model, or dropped on chats (once).
+  try {
+    const still = await (await import('./platform/attention-still-migration.js')).rejudgeStillCorrections(store);
+    if (still) console.log(`  • Attention "still …" rule: of ${still.judged} touch(es) judged "Agent got it wrong", ${still.unjudged.length} given back to the model, ${still.removed.length} chat follow-up(s) dropped${still.unjudged.length + still.removed.length ? ` (${[...still.unjudged, ...still.removed].join(', ')})` : ''}${still.failures.length ? `; ${still.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Attention "still …" rule migration failed (retried at the next boot): ${(error as Error).message}`); }
   // The store Authorizer approves requests only (wiki features/avatars § The judge): routes that forked it for
   // its Responder/Reviewer duties become plain agents, before any task is made against them (once).
   try {
@@ -325,6 +344,14 @@ async function main() {
     const actions = await (await import('./platform/person-browser-migration.js')).pinOrdinaryActionsForExistingPeople(store);
     if (actions) console.log(`  • Browser “Actions on ordinary sites”: ${actions.pinned} person(s) kept on Ask first, ${actions.kept} stored choice(s) kept, ${actions.allowed} set to Don't ask on request; per organization ${JSON.stringify(actions.byOrganization)}`);
   } catch (error) { console.error(`  • Browser “Actions on ordinary sites” migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Autonomy (wiki features/autonomy): everyone's browser settings become their table — the nearest preset rounded
+  // stricter, cells and site rules kept where stricter, never wider; the owner gets Balanced. Once; its marker holds
+  // the counts per organization and per preset.
+  try {
+    const { createAutonomy } = await import('./platform/autonomy/index.js');
+    const autonomy = await (await import('./platform/autonomy/migration.js')).migrateAutonomyPhase1(store, createAutonomy(store).deps.tables);
+    if (autonomy) console.log(`  • Autonomy: ${autonomy.people} person(s) given a table ${JSON.stringify(autonomy.byPreset)}, ${autonomy.customized} customized, ${autonomy.exceptions} exception(s), ${autonomy.answeredByAuthorizer} answered by an Authorizer → Ask me, ${autonomy.kept} kept; per organization ${JSON.stringify(autonomy.byOrganization)}`);
+  } catch (error) { console.error(`  • Autonomy migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
   try {
@@ -388,6 +415,9 @@ async function main() {
   const readyImages = readyImagesFor({ store, worlds, resources, githubApp, providerConnections,
     log: (line) => console.log(`[ready images] ${line}`) });
   worldLifecycle.readyImages = readyImages;
+  // A waiting world its task's own park left running is parked by that same park, in a workflow of its own (tavya#1599).
+  const { sweptParkStarter } = await import('./temporal/swept-park.js');
+  worldLifecycle.parkWaiting = sweptParkStarter(client, TASK_QUEUE);
   // The project Files page and the wiki's view of a parked task read through
   // one service, so a saved task world is read the same way everywhere.
   const { ProjectFiles, projectRepositoryCredential } = await import('./world/project-files.js');
@@ -402,6 +432,14 @@ async function main() {
     void convertOwnerLinksToLatest({ store, check: filesPathCheck(store, projectFiles), log: (line) => console.log(`  • ${line}`) })
       .catch((error: unknown) => console.warn(`[file links] the owner's links to Latest: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
   }
+  // The trigger scheduler's index of pending events, built CONCURRENTLY on PostgreSQL beside the boot (#1666; SQLite: Store.create).
+  {
+    const { ensureUndispatchedEventsIndex } = await import('./store/project-events-index.js');
+    const started = Date.now();
+    void ensureUndispatchedEventsIndex(store.db)
+      .then((outcome) => { if (outcome === 'built') console.log(`  • project events: pending-events index built (${((Date.now() - started) / 1000).toFixed(1)} s, writes not held)`); })
+      .catch((error: unknown) => console.warn(`[project events] building the pending-events index: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
+  }
   // Latest links follow their file through moves the activity log saw (src/platform/file-link-follow.ts): the log's old moves get
   // their old path hashed and indexed, in batches beside the boot (Latest links answer as unknown until it is done); once.
   {
@@ -411,18 +449,15 @@ async function main() {
       .catch((error: unknown) => console.warn(`[file activity] indexing moves' old paths: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
   }
   // Thumbnails and previews, made at write time (wiki features/project-files § Thumbnails and previews; ops/deriver):
-  // the queue's worker here, the converters in the deriver container (KARMAX_DERIVE_SOCKET) or, off hosted, KARMAX_DERIVE=local.
-  const { Derivations } = await import('./platform/derivations.js');
-  const { Converters } = await import('./world/derive/converters.js');
-  const { FilesActivity } = await import('./platform/files-activity.js');
-  const deriveLog = (line: string) => console.warn(`[derive] ${line}`);
-  const converters = Converters.fromEnv(process.env, { hosted: deployment.hosted, log: deriveLog });
-  const filesActivity = new FilesActivity({ store, files: projectFiles, git: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }) });
-  const derivations = new Derivations({ store, objects: objectStore, files: projectFiles, converters, log: deriveLog,
-    activity: filesActivity,
-    concurrency: Math.max(1, Number(process.env.KARMAX_DERIVE_CONCURRENCY) || 2) });
+  // the converters in the deriver container (KARMAX_DERIVE_SOCKET) or, off hosted, KARMAX_DERIVE=local. This process serves
+  // listings and derived objects and queues jobs; the queue's worker runs where the activity worker runs (src/runtime/derive-worker.ts):
+  // the worker child in process mode, which serves no HTTP, so a job's index loads and parsing never hold a request (#1666).
+  const { processDerivations } = await import('./runtime/derive-worker.js');
+  const derive = await processDerivations({ store, objects: objectStore, files: projectFiles, hosted: deployment.hosted,
+    gitCredential: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }) });
+  const { derivations, converters, activity: filesActivity } = derive;
   resources.derivedFiles = derivations;
-  derivations.start();
+  if (!separateWorker) derivations.start();
   if (!converters) console.log('  • Thumbnails: no converters here (set KARMAX_DERIVE_SOCKET for a deriver); files show their icons');
   // Web Push needs nothing configured: the VAPID key is made on first use and kept in the vault.
   const pushKeys = vaultVapidKeys(broker);
@@ -434,10 +469,11 @@ async function main() {
   const presence = new PresenceBoard();
   const pushDelivery = new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
     presence: (userId) => presence.activeUntil(userId),
+    signInLive: (signIn, userId) => tokens.identitySessionLive(signIn, userId),
     siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
     log: (line) => console.warn(`[push] ${line}`) });
   const deliveryAdapters = {
-    browser: new BrowserDeliveryAdapter(),
+    browser: new BrowserDeliveryAdapter((userIds) => gateway.inboxChanged(userIds)),
     push: pushDelivery,
     ...(process.env.KARMAX_EMAIL_DELIVERY_URL ? { email: new WebhookDeliveryAdapter(process.env.KARMAX_EMAIL_DELIVERY_URL, 'email') } : {}),
     ...(process.env.KARMAX_SLACK_DELIVERY_URL ? { slack: new WebhookDeliveryAdapter(process.env.KARMAX_SLACK_DELIVERY_URL, 'slack') } : {}),
@@ -445,6 +481,7 @@ async function main() {
   // What can reach a person is what these deliver (Store.alertReach; nothing queued for a channel without one).
   store.deliveryChannels = new Set(Object.keys(deliveryAdapters) as DeliveryChannel[]);
   store.desktopOnline = (deviceId) => desktopPush.connected(deviceId) > 0;
+  desktopPush.onArrive = (userId, deviceId) => pushDelivery.catchUpDesktop(userId, deviceId);
   const delivery = new DeliveryDispatcher(store, deliveryAdapters, async (id) => {
     const user = await identity.userById(id);
     return user ? { id: user.id, name: user.name, email: user.email } : undefined;
@@ -479,6 +516,12 @@ async function main() {
   });
   const { LoginManager } = await import('./autonomy/login.js');
   const login = new LoginManager(configHomes);
+  // Which claude.ai account each login is signed in to, and who signed it in (task #1624):
+  // a renewal is kept only for the same account, and runs in its signer's browser.
+  const { ModelLoginAccounts } = await import('./platform/model-login-accounts.js');
+  const modelLoginAccounts = new ModelLoginAccounts({ store, configHomes });
+  login.setSignInCheck(modelLoginAccounts.check);
+  login.onStateChange(modelLoginAccounts.signedIn);
   // A managed worker so newly-installed workflow packages can be picked up by
   // rolling the worker without a restart (§21d/§21e).
   const workerEnvironment: NodeJS.ProcessEnv = { ...process.env, KARMAX_TEMPORAL_ADDRESS: conn.address,
@@ -549,6 +592,7 @@ async function main() {
     runtimeReady: () => startupReady && !workerManager.failure,
     besideAnotherApp: () => api.isDraining() || foreignProcessesLive(),
     workerStoreMetrics: () => workerManager instanceof WorkerProcessManager ? workerManager.storeMetrics : undefined,
+    workerDeriveMetrics: () => workerManager instanceof WorkerProcessManager ? deriveProcessSnapshotFrom(workerManager.deriveMetrics) : undefined,
     memory: () => ({ heap: workerManager.heap, separate: workerManager instanceof WorkerProcessManager }),
     api,
     store,
@@ -701,9 +745,13 @@ async function main() {
   const attention = new AttentionLedger(store);
   const attentionStop = new AbortController();
   const attentionTimer = new AsyncInterval(async () => {
-    const projected = await attention.project({ signal: attentionStop.signal });
-    if (projected.touches && !projected.caughtUp) console.log(`  • Attention: recorded ${projected.touches} touch(es), catching up (event ${projected.seq})`);
-    if (projected.caughtUp) await attention.judge((organizationId, touch, prompt, input) => gateway.judgeAttention(organizationId, touch, prompt, input));
+    try {
+      const projected = await attention.project({ signal: attentionStop.signal });
+      if (projected.touches && !projected.caughtUp) console.log(`  • Attention: recorded ${projected.touches} touch(es), catching up (event ${projected.seq})`);
+    } finally {
+      // Touches already recorded are judged whether or not the record is caught up (#1627).
+      if (!attentionStop.signal.aborted) await attention.judge((organizationId, prompt, input) => gateway.judgeAttention(organizationId, prompt, input));
+    }
   }, 30_000, (error) => console.warn('  • Attention record failed (the next pass retries):', error instanceof Error ? error.message : String(error)));
   attentionTimer.unref();
   const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
@@ -921,10 +969,32 @@ async function main() {
 
   // Claude sign-ins lapse about four weeks after sign-in and only a person can
   // renew them: warn owners critically three days ahead, and when one lapses.
+  // The same moment starts the `model_login.*` event in the CEO project (the store
+  // automation "Sign back in to Claude before it expires"): a timer wakes the sweep
+  // at the next sign-in's warning or deadline, so it starts then, not up to an hour late.
   const { notifyCredentialAttention } = await import('./agent/credential-health.js');
-  const credentialAttentionTimer = new AsyncInterval(() => notifyCredentialAttention({ store, configHomes }), 3600_000);
+  let credentialWake: NodeJS.Timeout | undefined;
+  const credentialAttention = async () => {
+    // Accounts not known yet (a login signed in before tavya recorded them): from Anthropic while its token is valid.
+    await modelLoginAccounts.fill(undefined, { signers: false }).catch((error) => console.warn('  • model logins: could not fill in accounts:', error instanceof Error ? error.message : String(error)));
+    const { next } = await notifyCredentialAttention({ store, configHomes,
+      events: { emit: (organizationId, events) => api.recordModelLoginEvents(organizationId, events) } });
+    if (credentialWake) clearTimeout(credentialWake);
+    credentialWake = undefined;
+    // Within the hour the interval covers anyway; setTimeout's ceiling is ~24.8 days.
+    if (next !== undefined && next - Date.now() < 3600_000 && !shuttingDown)
+      (credentialWake = setTimeout(() => { void credentialAttentionTimer.wake(); }, Math.max(1_000, next - Date.now() + 1_000))).unref();
+    await gateway.modelLoginRenewals?.sweep().catch(() => undefined);
+  };
+  const credentialAttentionTimer = new AsyncInterval(credentialAttention, 3600_000);
   credentialAttentionTimer.unref();
-  void credentialAttentionTimer.run();
+  startupJobs.push(async () => {
+    if (shuttingDown) return;
+    // Once: what tavya already knows of existing logins (their account, the one person who signed them in).
+    const filled = await modelLoginAccounts.fillOnce().catch((error) => { console.warn('  • model logins: fill-in failed:', error instanceof Error ? error.message : String(error)); return undefined; });
+    if (filled) console.log(`  • model logins: ${filled.logins} logins, ${filled.accounts} accounts and ${filled.signers} signers filled in`);
+    await credentialAttentionTimer.run();
+  });
 
   // Re-derive effective plans from the last signed provider state at boot and
   // throughout the process lifetime. In particular, this closes past-due grace
@@ -1195,18 +1265,20 @@ async function main() {
   let backgroundStopped: Promise<unknown> | undefined;
   const stopBackground = () => backgroundStopped ??= (async () => {
     clearInterval(orphanSweep);
+    // A prune running now ends cleanly (restic deletes its exclusive lock), not killed with the process.
+    managedStorage.stop();
     stepCountStop.abort();
     attentionStop.abort();
     metricsStop.abort();
     const loops = Promise.allSettled([
       startupMaintenance, stepCountTimer.stop(), attentionTimer.stop(), metricsTimer.stop(),
-      retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
+      retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop().finally(() => { if (credentialWake) clearTimeout(credentialWake); }), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
       reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
       managedStorageTimer.stop(), historyTimer?.stop(), computeNoticeTimer.stop(), billingNoticeTimer.stop(),
       computeTopUpTimer.stop(), coordinatorRevival.stop(),
       triggerScheduler.stop(), fileEvents.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
-      derivations.stop().finally(() => converters?.close()),
+      derive.stop(),
     ]);
     await withTimeout(Promise.resolve(entitlementQueues.stop()), 3500).catch(() => {});
     projectGithubAccess.stop();

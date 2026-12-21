@@ -87,7 +87,7 @@ describe('Project settings', () => {
     let dialog = await open();
     expect(await dialog.getAttribute('aria-modal')).toBe('true');
     expect(await ui.page.locator('#modal-root .new-project-dialog').count()).toBe(1);
-    expect(await dialog.locator('input').first().getAttribute('placeholder')).toBe('e.g. Work/Clients/Website');
+    expect(await dialog.locator('input').first().getAttribute('placeholder')).toBe('Use slash / for folders, e.g. research/math/p_v_np');
     await ui.page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'detached' });
     dialog = await open();

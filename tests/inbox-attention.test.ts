@@ -332,3 +332,122 @@ describe.each(storeBackends)('attention asks ($name)', ({ open }) => {
     expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['review-requested']);
   });
 });
+
+/**
+ * pramana#231: an answer the task goes on from (a pause, a co-ordinator's
+ * rest) reaches the people it answers as news, and the owner's own account,
+ * which works in that organization without being a member of it, heard
+ * nothing there at all: `user:` recipients were members only.
+ */
+describe.each(storeBackends)('answers that ask nothing, and the people who spoke ($name)', ({ open }) => {
+  const setup = async () => {
+    const store = await open();
+    const organization = await store.createOrganization({ name: 'Nisada', ownerUserId: 'owner' });
+    const authorization = await AuthorizationService.create(store);
+    await authorization.bootstrapOrganizationOwner('system:test', 'owner', organization.id);
+    await store.setOrganizationMembership(organization.id, 'member', 'member');
+    // Not members: an installation God, and an administrator by grant alone.
+    await authorization.grant('system:test', { principalId: 'user:god', scopeKey: 'global', profileId: 'god' });
+    await authorization.grant('system:test', { principalId: 'user:reader', scopeKey: 'global', profileId: 'god' });
+    await authorization.grant('system:test', { principalId: 'user:guest', scopeKey: organizationScope(organization.id), profileId: 'administrator' });
+    const project = await store.createProject('pramana', {}, organization.id);
+    const task = await store.createTask({ projectId: project.id, title: 'Chronology', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'p' }, createdBy: { kind: 'user', userId: 'owner' } });
+    const said = (author: string, text: string) => store.appendEvent({ taskId: task.id, type: 'conversation.message', ts: Date.now(),
+      payload: { role: 'do', message: { id: `u-${author}-${text.length}`, role: 'user', author, text, ts: Date.now(), to: ['agent:do'] } } });
+    const reply = (recipients: string[], text: string) => store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: Date.now(),
+      payload: { recipients, by: 'agent:do', text, ask: false } });
+    const wait = async (audience: string[]) => {
+      await store.saveView(task.id, { taskId: task.id, title: 'Chronology', workflow: 'software-dev', stage: 'do', status: 'waiting',
+        waitingFor: { kind: 'human', audience, detail: 'Which reading?' }, messages: [], actions: [], state: {}, updatedAt: Date.now() } as any,
+        undefined, undefined, undefined, { lifecycleEvent: false });
+      await store.appendEvent({ taskId: task.id, type: 'view.updated', ts: Date.now(),
+        payload: { stage: 'do', status: 'waiting', waitingFor: 'human', waitingDetail: 'Which reading?' } });
+    };
+    const rows = async (userId: string) => (await store.listInbox(userId, organization.id)).filter((item) => item.taskId === task.id)
+      .map((item) => ({ kind: item.kind, actionable: item.actionable, unread: item.unread }));
+    const channels = async (userId: string) => ((await (store as any).db.prepare(`SELECT d.channel FROM delivery_outbox d
+      JOIN inbox i ON i.id=d.inboxId WHERE i.taskId=? AND i.userId=? ORDER BY d.channel`).all(task.id, userId)) as Array<{ channel: string }>)
+      .map((row) => row.channel);
+    return { store, organization, authorization, project, task, said, reply, wait, rows, channels };
+  };
+
+  it('a reply that asks nothing is one row until read, rings no device, and gives way to a later ask', async () => {
+    const { store, organization, reply, wait, rows, channels } = await setup();
+    // Someone who wants every normal notice by email and on their phone.
+    await store.setDeliveryPreferences({ userId: 'owner', organizationId: organization.id, browser: true, email: true, slack: false,
+      routine: true, emailUrgencies: { normal: true }, pushUrgencies: { normal: true } });
+    await store.savePushSubscription('owner', { endpoint: 'https://fcm.googleapis.com/fcm/send/owner', keys: { p256dh: 'p', auth: 'a' } });
+    await reply(['user:owner'], 'The Mahabharata core moves to 561 BCE.');
+    await reply(['user:owner'], 'Rerunning the fit, back in an hour.');
+    expect(await rows('owner')).toEqual([{ kind: 'mentioned', actionable: false, unread: true }]);
+    // Listed for them; nothing emailed or pushed (the page alone is told).
+    expect(await channels('owner')).toEqual(['browser']);
+    expect((await store.attentionAsks('owner', organization.id)).size).toBe(1);
+    for (const item of await store.listInbox('owner', organization.id)) await store.markInbox('owner', item.id, false);
+    expect((await store.attentionAsks('owner', organization.id)).size).toBe(0);
+    // An ask still rings as it did.
+    await reply(['user:owner'], 'Done for today.');
+    await wait(['@creator']);
+    expect(await rows('owner')).toEqual([{ kind: 'escalated', actionable: true, unread: true }]);
+    expect(await channels('owner')).toEqual(expect.arrayContaining(['browser', 'email', 'push']));
+  });
+
+  it('a reply before Review is that Review alone for the people it asks, whichever comes first', async () => {
+    const { store, task, reply, rows } = await setup();
+    const review = async () => {
+      await store.saveView(task.id, { taskId: task.id, title: 'Chronology', workflow: 'software-dev', stage: 'review', status: 'waiting',
+        waitingFor: { kind: 'human', audience: ['@creator'] }, messages: [], actions: [], state: {}, updatedAt: Date.now() } as any,
+        undefined, undefined, undefined, { lifecycleEvent: false });
+      await store.appendEvent({ taskId: task.id, type: 'view.updated', ts: Date.now(),
+        payload: { stage: 'review', status: 'waiting', waitingFor: 'human' } });
+    };
+    await reply(['user:owner', 'user:member'], 'The second reading; the PR is ready.');
+    await review();
+    expect(await rows('owner')).toEqual([{ kind: 'review-requested', actionable: true, unread: true }]);
+    // Review does not ask the member: the answer stays theirs, as news.
+    expect(await rows('member')).toEqual([{ kind: 'mentioned', actionable: false, unread: true }]);
+    // News after the ask is no second row.
+    await reply(['user:owner'], 'Also rebased.');
+    expect(await rows('owner')).toEqual([{ kind: 'review-requested', actionable: true, unread: true }]);
+  });
+
+  it('a person who spoke in a task and can read it hears its answers and questions, member or not', async () => {
+    const { said, reply, wait, rows } = await setup();
+    await said('user:god', 'Why is the Ramayana dated so late?');
+    await said('user:member', 'And the Jatakas?');
+    await reply(['user:god', 'user:member', 'user:reader'], 'Because one gatha is shared with Ram 2.98.');
+    expect(await rows('god')).toEqual([{ kind: 'mentioned', actionable: false, unread: true }]);
+    expect(await rows('member')).toEqual([{ kind: 'mentioned', actionable: false, unread: true }]);
+    // Can read it, never spoke there: nobody here.
+    expect(await rows('reader')).toEqual([]);
+    // A question answering them asks them (the task waits on the creator and the speakers).
+    await wait(['@creator', 'user:god']);
+    expect(await rows('god')).toEqual([{ kind: 'escalated', actionable: true, unread: true }]);
+    expect(await rows('owner')).toEqual([{ kind: 'escalated', actionable: true, unread: true }]);
+  });
+
+  it('a speaker who can no longer read the task hears nothing of it', async () => {
+    const { store, task, organization, authorization, said, reply, wait, rows } = await setup();
+    await said('user:guest', 'Is Kausambi in the model?');
+    expect(await store.humanAudience(task.id, ['user:guest'])).toEqual(['guest']);
+    await authorization.revoke('system:test', 'user:guest', organizationScope(organization.id));
+    await reply(['user:guest'], 'Yes, as a settlement horizon.');
+    await wait(['@creator', 'user:guest']);
+    expect(await rows('guest')).toEqual([]);
+  });
+
+  it('a speaker with read access by grant alone is admitted, and the same selectors resolve the same way everywhere', async () => {
+    const { store, task, said } = await setup();
+    await said('user:guest', 'Is Kausambi in the model?');
+    // humanAudience is what a wait's audience, a mention and a Confirm's "who it waits on" all read.
+    expect((await store.humanAudience(task.id, ['user:guest', 'user:reader', 'user:member', 'user:nobody'])).sort())
+      .toEqual(['guest', 'member']);
+    // A message that only names them is not theirs.
+    await said('user:reader', '');
+    expect(await store.humanAudience(task.id, ['user:reader'])).toEqual(['reader']);
+    await store.appendEvent({ taskId: task.id, type: 'conversation.message', ts: Date.now(),
+      payload: { role: 'do', message: { id: 'a1', role: 'agent', author: 'do', text: 'user:nobody asked', ts: Date.now(), to: ['user:nobody'] } } });
+    expect(await store.humanAudience(task.id, ['user:nobody'])).toEqual([]);
+  });
+});

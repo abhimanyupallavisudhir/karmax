@@ -47,6 +47,7 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
   let closeClient: (() => Promise<void>) | undefined;
   let githubCalls: { stop(): Promise<void> } | undefined;
   let stallWatch: { stop(): Promise<void> } | undefined;
+  let derive: import('./derive-worker.js').ProcessDerivations | undefined;
   let closed = false;
   let ownership = true;
   const releaseOwnership = () => { if (ownership) { ownership = false; release(); } };
@@ -56,6 +57,7 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
     // Close both independent resources even if either fails. Retain ownership
     // until cleanup completes; the outer supervisor bounds a stuck shutdown.
     try {
+      await derive?.stop().catch(() => undefined);
       await githubCalls?.stop().catch(() => undefined);
       await stallWatch?.stop().catch(() => undefined);
       const results = await Promise.allSettled([closeClient?.(), store?.close()]);
@@ -96,7 +98,19 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
     // What freezes this process's event loop, named while it does (src/runtime/stall-watch.ts).
     stallWatch = watchProcessStalls('worker');
     const { worlds, adapters, profiles, tokens, checkpoints, runners, payments,
-      paymentRegistry, configHomes, resources, objectStore, providerConnections, histories } = services;
+      paymentRegistry, configHomes, resources, objectStore, providerConnections, histories, worldAccess } = services;
+    // Files' derive queue runs here, beside the activities and under this home's worker lock, never in the gateway that serves
+    // requests (src/runtime/derive-worker.ts, #1666): its own Files reader, the restic pool this process already has.
+    const { ProjectFiles, projectRepositoryCredential } = await import('../world/project-files.js');
+    const { WorkspaceService } = await import('../world/workspace.js');
+    const gitCredential = projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp });
+    const files = new ProjectFiles({ store, workspaces: new WorkspaceService(store, resources), resources, checkpoints, gitCredential,
+      openWorld: async (taskId, handle) => { const access = await worldAccess.open(taskId, handle, { wake: false }); return { world: access.world, release: () => access.release(false) }; } });
+    const { processDerivations } = await import('./derive-worker.js');
+    derive = await processDerivations({ store, objects: objectStore, files, gitCredential, hosted: deployment.hosted });
+    resources.derivedFiles = derive.derivations;
+    const deriving = derive;
+    const { deriveProcessSnapshot } = await import('../platform/derive-metrics.js');
     // World setup's side of ready images (choose, use); the primary's sweep builds them.
     const { readyImagesFor } = await import('../world/ready-images.js');
     const readyImages = readyImagesFor({ store, worlds, resources, githubApp, providerConnections });
@@ -113,14 +127,18 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
         throw new Error('hosted workers cannot load external workflow packages');
     };
     return { worker: {
-      async start(packages) { validatePackages(packages); await worker.start(packages); },
+      // The derive queue once this process polls: it holds the worker lock since admission, so it is the installation's only one.
+      async start(packages) { validatePackages(packages); await worker.start(packages); deriving.derivations.start(); },
       async refresh(packages) { validatePackages(packages); await worker.refresh(packages); },
-      async stop() { await worker.stop(); },
-      drain: () => worker.drain(),
+      async stop() { await Promise.all([deriving.stop(), worker.stop()]); },
+      // A deploy drain: the queue claims nothing more from this call on, and has stopped before this home's worker lock is given
+      // up (drained(), after this resolves), so the new release's worker, which starts its own once it holds the lock, never
+      // claims beside it; jobs in hand hand back, nothing counted.
+      drain: async () => { await Promise.all([deriving.stop(), worker.drain()]); },
       endDrain: () => worker.endDrain(),
       idle: () => worker.idle(),
       inFlight: () => worker.inFlight(),
-    }, close, drained() {
+    }, close, derive: () => deriveProcessSnapshot(), drained() {
       // Polling has stopped: the new release's worker may take this home's
       // worker lock (src/util/instance.ts). Two releases' pools share the
       // database while this one finishes (wiki planned/deploy-drain).

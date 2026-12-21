@@ -59,7 +59,7 @@ test('a reason chip says only what the row\'s status does not', () => {
 test('a hold reads in a few words, alike on the row and the page', () => {
   const ctx = vm.createContext({ esc: (value) => String(value), ACCOUNT_PROVIDER_LABELS: { claude: 'Claude' }, S: {} });
   vm.runInContext(['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve',
-    'needsYou', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'taskLabel', 'viewStatusHtml', 'taskRecord'].map(fn).join('\n'), ctx);
+    'needsYou', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'taskRecord'].map(fn).join('\n'), ctx);
   const label = (v) => ctx.taskLabel({ stage: 'do', ...v }).parts[0];
   assert.equal(label({ status: 'waiting', waitingFor: { kind: 'human', reason: 'error' } }).label, 'Failed');
   assert.equal(label({ status: 'waiting', waitingFor: { kind: 'human', reason: 'ci' } }).label, 'CI failed');

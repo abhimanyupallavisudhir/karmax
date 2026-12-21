@@ -66,6 +66,17 @@ const authorizerField = (): FieldSpec => ({
   help: 'Who approves this task’s requests for more access, credentials or spending. If they can’t grant something, everyone who can is asked.',
   scopes: ALL, bind: 'top', default: ['@creator'],
 });
+// How much its agents do without asking (wiki features/autonomy § The task's field):
+// `same` follows the person's own table; a preset only adds checks (decide()
+// takes the row-wise strictest of the person, this field and every task that
+// created it). Fixed at first start; afterwards only stricter (PUT /api/tasks/:id/autonomy).
+const autonomyField = (): FieldSpec => ({
+  name: 'autonomy', type: 'select', label: 'Autonomy',
+  options: ['same', 'careful', 'balanced', 'delegated', 'full'],
+  optionLabels: { same: 'Same as mine', careful: 'Careful', balanced: 'Balanced', delegated: 'Delegated', full: 'Full' },
+  help: 'How much this task’s agents do as you without asking. A preset here can only add checks: your own Autonomy still applies.',
+  scopes: ALL, bind: 'top', default: 'same',
+});
 const baseField = (): FieldSpec => ({ name: 'base', type: 'branch', label: 'Base branch', help: 'The branch the work starts from.', default: 'main', placeholder: 'Repository default', scopes: ALL, bind: 'top' });
 // `untilUsed`: editable in-flight until the target becomes load-bearing (a PR
 // opened against it or the merge enqueue). software-dev re-reads `target` at
@@ -512,6 +523,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       ...(RESOLVE_AGENT_ENABLED ? [agentField('resolve', 'Resolve agent', 'always')] : []),
       responderField(),
       authorizerField(),
+      autonomyField(),
       confirmerField(),
     ],
   },
@@ -532,7 +544,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       { key: 'review', label: 'Review' },
       { key: 'done', label: 'Done' },
     ],
-    params: [promptField(), agentField('do', 'Agent'), baseField(), computerField(), reposField(), confirmerField()],
+    params: [promptField(), agentField('do', 'Agent'), baseField(), computerField(), reposField(), autonomyField(), confirmerField()],
   },
   {
     name: 'script-exec',
@@ -569,7 +581,7 @@ export const MANIFESTS: WorkflowManifest[] = [
     // goal delegates to softwareDev, so it shares the Do/Review machinery.
     roles: [DO_ROLE, ...(RESOLVE_AGENT_ENABLED ? [LEGACY_RESOLVE_ROLE] : []), RESPONDER_ROLE, CONFIRM_ROLE],
     stages: SOFTWARE_DEV_STAGES,
-    params: [promptField(), agentField('do', 'Agent'), commandField(), onCommandFailureField(), baseField(), targetField(), repoBranchesField(), computerField(), reposField(), copyGlobsField(), remoteField(), landingAuthorityField(), responderField(), authorizerField(), confirmerField()],
+    params: [promptField(), agentField('do', 'Agent'), commandField(), onCommandFailureField(), baseField(), targetField(), repoBranchesField(), computerField(), reposField(), copyGlobsField(), remoteField(), landingAuthorityField(), responderField(), authorizerField(), autonomyField(), confirmerField()],
   },
   {
     name: 'merge-only',
@@ -704,6 +716,8 @@ export const PLATFORM_EVENTS: EventSchemaDecl[] = [
   { type: 'world.created', description: "A task's local or cloud world was provisioned.", fields: {} },
   { type: 'setup.ended', description: "Setting up or restoring a task's computer ended: how long it took, phase by phase.", fields: { run: 'setup | restore', outcome: 'completed | failed | stopped', ms: 'from the computer asked for to its end', machineMs: 'ms less waiting for a machine', phases: 'ms per phase (pick, start, checkout, data, files, command, services, …)' } },
   { type: 'world.parked', description: "A waiting task's metered world compute was paused while durable state was retained.", fields: {} },
+  { type: 'world.park-deferred', description: "A waiting task's world was not parked for now: it still had work (jobs running), the wait ended, or something held it through the park's short wait (reason in-use, with what held it: the lifecycle sweep parks it once nothing does).", fields: { reason: 'jobs-running | accepted-follow-up | accepted-cancellation | accepted-transition | in-use', heldBy: 'in-use: who held the world (a route or an activity, with its pid)', waitedMs: 'in-use: how long the park waited' } },
+  { type: 'world.park-swept', description: "A waiting task's world was parked by the lifecycle sweep (the task's own park, run outside its workflow) after it stayed running and idle for over 5 minutes: something held it through the task's park, or that park was missed. Recorded after its world.parked.", fields: { task: 'task id', waitingFor: 'what the task waits for', idleMs: 'how long the world had been idle' } },
   { type: 'world.destroyed', description: "A task's world was torn down.", fields: {} },
   { type: 'spend.requested', description: 'An agent requested a payment under its task budget.', fields: { status: 'string', reason: 'string' } },
 ];

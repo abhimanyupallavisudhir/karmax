@@ -1,14 +1,16 @@
 import type { Store } from '../store/db.js';
+import { asksAnAuthorizer } from '../domain/authorizer-hold.js';
 import {
-  agentReviews, askSignature, CAUSES, conversationalTask, failureCause, judged, JUDGE_PROMPT, judgeInput, parseJudgment, sameAsk,
-  saysAgentWasWrong, TOUCH_KINDS, TOUCH_KIND_NAMES, TOUCH_MERGE_MS, touchDetail, UNJUDGED, verdictOf,
-  type Cause, type Judgment, type TouchKind, type Verdict,
+  agentReviews, askSignature, CAUSES, conversationalTask, failureCause, judged, JUDGE_HOLD_MS, JUDGE_MAX_TRIES, JUDGE_PROMPT, judgeInput,
+  judgeOutage, parseJudgment, sameAsk, saysAgentWasWrong, TOUCH_KINDS, TOUCH_KIND_NAMES, TOUCH_MERGE_MS, touchDetail, UNJUDGED, verdictOf,
+  type Cause, type JudgeStatus, type Judgment, type TouchKind, type Verdict,
 } from '../domain/attention.js';
 import {
-  approvedBefore, attentionEvents, attentionTasks, completedTasks, eventBounds, foldIntoTouch, insertTouch, judgeTouch,
+  approvedBefore, attentionEvents, attentionTasks, chatTaskIds, countJudgeTry, eventBounds, foldIntoTouch, insertTouch, judgeTouch,
   organizationsToJudge, readTaskStates, tickedYouSteps, touchesBetween, unjudgedTouches, writeTaskState, type TouchRow,
 } from '../store/attention.js';
 import { taskRequests } from './task-asks.js';
+import { readOutcomes } from '../store/metrics.js';
 import { CONNECTION_PREFIX } from '../integrations/connection-requests.js';
 import type { RequestRecord } from '../domain/task-asks.js';
 
@@ -34,6 +36,8 @@ export const ATTENTION_EVENT_TYPES = [
   'mcp.elicitation-requested', 'connection.requested', 'spend.approval-requested', 'environment.approval-requested',
   'permission.approval-resolved', 'authorization.approval-resolved', 'credential.approval-resolved', 'repository-access.approval-resolved',
   'mcp.elicitation-resolved', 'connection.resolved', 'spend.approval-resolved', 'environment.approval-resolved',
+  // An Authorizer that asked people to decide (its defer, Authorizer first): their decision is theirs to make.
+  'avatar.decision-missing',
 ] as const;
 const RAISES = new Set<string>(ATTENTION_EVENT_TYPES.filter((type) => type.endsWith('-requested') || type === 'connection.requested'));
 const RESOLVES = new Set<string>(ATTENTION_EVENT_TYPES.filter((type) => type.endsWith('-resolved') || type === 'connection.resolved'));
@@ -57,7 +61,9 @@ interface Wait {
   /** When a person answered it: a later act is a new touch, and the same ask again is asked again. */
   answeredAt?: number;
 }
-interface OpenRequest { kind: TouchKind; at: number; detail?: string; subject?: string; avatar?: boolean }
+interface OpenRequest { kind: TouchKind; at: number; detail?: string; subject?: string; avatar?: boolean;
+  /** Its Authorizer looked and asked people to decide (`avatar.decision-missing` with `deferred`). */
+  asked?: boolean }
 interface TaskState {
   /** The last event applied: a range applied again (a crash before the cursor moved) changes nothing. */
   seq?: number;
@@ -341,13 +347,19 @@ export class AttentionLedger {
         detail: wait?.kind === 'failed' ? touchDetail(wait.error) ?? wait.detail : wait?.detail });
     }
 
+    if (type === 'avatar.decision-missing') {
+      const subject = payload.subject as { id?: unknown } | undefined;
+      const open = typeof subject?.id === 'string' ? state.requests[subject.id] : undefined;
+      if (open && payload.deferred) open.asked = true;
+      return;
+    }
+
     if (RAISES.has(type)) {
       const requestId = String(payload.requestId ?? payload.id ?? '');
       const family = requestFamily(type);
       const kind = REQUEST_KIND[family] ?? 'approval';
       if (!requestId) return;
-      const avatar = Boolean(payload.avatar) || (Array.isArray(payload.avatarRecipients) && payload.avatarRecipients.length > 0)
-        || (Array.isArray(payload.audience) && payload.audience.some((entry: unknown) => String(entry).startsWith('avatar:')));
+      const avatar = asksAnAuthorizer(payload);
       const detail = touchDetail(payload.ask ?? payload.why ?? payload.reason ?? (payload.toolkit ? `Connect ${payload.toolkit}` : undefined));
       const subject = requestSubject(type, payload);
       state.requests[requestId] ??= { kind, at: ts, ...(detail ? { detail } : {}), ...(subject ? { subject } : {}), ...(avatar ? { avatar } : {}) };
@@ -379,6 +391,7 @@ export class AttentionLedger {
       if (declined) judgment = judged('refused', 0.8);
       else if (kind === 'spend') judgment = judged('money', 0.8);
       else if (kind === 'connect') judgment = /sign in again/i.test(record?.title ?? '') ? judged('sign-in-again', 0.8) : judged('access', 0.6);
+      else if (open?.asked) judgment = judged('authorizer-asked', 0.9);
       else if (open?.avatar) judgment = judged('avatar-could', 0.8);
       else if (record?.kind === 'elicitation') judgment = UNJUDGED;
       else if (subject && (await approvedBefore(this.store.db, task.projectId, subject, ts, touchId)
@@ -400,36 +413,74 @@ export class AttentionLedger {
     } catch { return undefined; }
   }
 
-  /** Let the cheap model judge touches no rule could, a few organizations at a time. */
-  async judge(ask: (organizationId: string, touch: TouchRow, prompt: string, input: string) => Promise<string | undefined>,
+  /** How the judge of an organization fares (wiki features/attention § Avoidable or necessary). */
+  async judgeStatus(organizationId: string): Promise<JudgeStatus> {
+    try { return JSON.parse((await this.store.kvGet(judgeStatusKey(organizationId))) ?? '{}') as JudgeStatus; } catch { return {}; }
+  }
+
+  /**
+   * Let the cheap model judge touches no rule could, a few organizations at a
+   * time. A touch the model failed on is tried alone, and after
+   * JUDGE_MAX_TRIES is left "Not judged" for good, so it never holds back the
+   * others; only a failure that is not the touches' own (no key, the
+   * provider refusing or down: judgeOutage) rests the organization for an
+   * hour. Each organization's last success and failure are kept for the page
+   * and the CEO's alerts: a judge that stops judging is never silent (#1627).
+   */
+  async judge(ask: (organizationId: string, prompt: string, input: string) => Promise<string | undefined>,
     { perOrganization = 40, batch = 20 }: { perOrganization?: number; batch?: number } = {}): Promise<number> {
     const since = this.now() - 90 * DAY;
     let judgedCount = 0;
-    for (const organizationId of await organizationsToJudge(this.store.db, since)) {
-      const holdKey = `attention:judge-hold:${organizationId}`;
-      if (Number(await this.store.kvGet(holdKey) ?? 0) > this.now()) continue;
-      const touches = await unjudgedTouches(this.store.db, organizationId, since, perOrganization);
-      for (let i = 0; i < touches.length; i += batch) {
-        const items = touches.slice(i, i + batch);
+    for (const organizationId of await organizationsToJudge(this.store.db, since, JUDGE_MAX_TRIES)) {
+      const status = await this.judgeStatus(organizationId);
+      if ((status.heldUntil ?? 0) > this.now()) continue;
+      const touches = await unjudgedTouches(this.store.db, organizationId, since, perOrganization, JUDGE_MAX_TRIES);
+      // Never tried: together. Failed before: alone, so a touch the model cannot judge fails only itself.
+      const batches: TouchRow[][] = [];
+      const fresh = touches.filter((touch) => !touch.judgeTries);
+      for (let i = 0; i < fresh.length; i += batch) batches.push(fresh.slice(i, i + batch));
+      for (const touch of touches) if (touch.judgeTries) batches.push([touch]);
+      let ok = false, failure: string | undefined, outage = false, noKey = false;
+      for (const items of batches) {
         let answer: string | undefined;
-        try { answer = await ask(organizationId, items[0]!, JUDGE_PROMPT, judgeInput(items)); }
-        catch (error) {
-          console.warn(`  • Attention judge for ${organizationId} failed: ${error instanceof Error ? error.message : String(error)}`);
-          answer = undefined;
+        try {
+          answer = await ask(organizationId, JUDGE_PROMPT, judgeInput(items));
+          if (answer === undefined) { failure = 'The organization has no API key for its Explain model'; outage = true; noKey = true; }
+        } catch (error) {
+          failure = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+          outage = judgeOutage(error);
         }
-        // No key, or the model failed: try again in an hour, never in a loop.
-        if (!answer) { await this.store.kvSet(holdKey, String(this.now() + 3600_000)); break; }
-        const judgments = parseJudgment(answer, items.length);
-        for (const [index, judgment] of judgments.entries()) {
-          if (!judgment) continue;
-          await judgeTouch(this.store.db, items[index]!.id, judgment);
+        if (outage) break;
+        const judgments = answer === undefined ? [] : parseJudgment(answer, items.length);
+        const left: string[] = [];
+        for (const [index, item] of items.entries()) {
+          const judgment = judgments[index];
+          if (!judgment) { left.push(item.id); continue; }
+          await judgeTouch(this.store.db, item.id, judgment);
           judgedCount++;
+          ok = true;
+        }
+        // What the model failed on, or left out, counts against those touches only.
+        if (left.length) {
+          await countJudgeTry(this.store.db, left);
+          if (answer !== undefined && left.length === items.length) failure = `The model's answer judged none of ${items.length} (unreadable)`;
         }
       }
+      if (!ok && !failure) continue;
+      const now = this.now();
+      const next: JudgeStatus = { ...status, ...(ok ? { okAt: now } : {}),
+        ...(failure ? { failedAt: now, error: failure } : {}), ...(outage ? { heldUntil: now + JUDGE_HOLD_MS } : {}) };
+      if (!outage) delete next.heldUntil;
+      if (noKey) next.noKey = true;
+      else if (failure || ok) delete next.noKey;
+      if (failure && (outage || !ok)) console.warn(`  • Attention judge for ${organizationId} failed${outage ? ' (resting an hour)' : ''}: ${failure}`);
+      await this.store.kvSet(judgeStatusKey(organizationId), JSON.stringify(next));
     }
     return judgedCount;
   }
 }
+
+const judgeStatusKey = (organizationId: string) => `attention:judge:${organizationId}`;
 
 function parse(payload: string): Record<string, any> {
   try { return JSON.parse(payload) ?? {}; } catch { return {}; }
@@ -446,7 +497,15 @@ export interface AttentionTotals {
   touches: number; avoidable: number; necessary: number; unsure: number;
   /** How long work waited on people, summed over the touches. */
   waitedMs: number; medianWaitMs: number | null;
-  completed: number; perTask: number | null;
+  /** Tasks landed in the same days (metric_outcomes: Done with a pull request or as a report, each task once,
+   * Ask and co-ordinator chats and tavya's smoke checks left out), exactly what the attentionPerTask alert divides by. */
+  landed: number;
+  /** Of `touches`, those in Ask and co-ordinator chats: counted, but not per task, since no chat counts as landed. */
+  inChats: number;
+  /** (touches − inChats) ÷ landed: both sides count the same tasks. */
+  perTask: number | null;
+  /** The touches on work (all but `inChats`) by verdict: what `perTask` counts, so a chart of it stacks these. */
+  work: { touches: number; avoidable: number; necessary: number; unsure: number };
 }
 export interface AttentionTaskRef { taskId: string; projectId: string; num?: number; title?: string }
 export interface AttentionReport {
@@ -458,6 +517,8 @@ export interface AttentionReport {
   causes: Array<{ cause: Cause; label: string; tip: string; verdict: Verdict; touches: number; waitedMs: number; confidence: number;
     examples: AttentionTaskRef[] }>;
   judgedBy: { rule: number; model: number; none: number };
+  /** How the model judge fares: `none` above is touches it has not judged yet; `gaveUp` of them it failed on JUDGE_MAX_TRIES times. */
+  judge: JudgeStatus & { gaveUp: number };
   touches: Array<{ at: number; raisedAt: number; kind: TouchKind; cause: Cause; verdict: Verdict; confidence: number; acts: number;
     taskId: string; projectId: string; num?: number; title?: string; userId?: string; detail?: string }>;
   projects: Array<{ id: string; name: string; touches: number }>;
@@ -465,18 +526,24 @@ export interface AttentionReport {
   coverage: { from?: number; notBackfilled: string[] };
 }
 
-const totalsOf = (touches: readonly TouchRow[], completed: number): AttentionTotals => {
+const verdicts = (touches: readonly TouchRow[]) => ({
+  touches: touches.length,
+  avoidable: touches.filter((touch) => touch.verdict === 'avoidable').length,
+  necessary: touches.filter((touch) => touch.verdict === 'necessary').length,
+  unsure: touches.filter((touch) => touch.verdict === 'unsure').length,
+});
+const totalsOf = (touches: readonly TouchRow[], landed: number, chats: ReadonlySet<string>): AttentionTotals => {
+  const work = touches.filter((touch) => !chats.has(touch.taskId));
+  const inChats = touches.length - work.length;
   const waits = touches.map((touch) => Math.max(0, touch.answeredAt - touch.raisedAt));
   const sorted = [...waits].sort((a, b) => a - b);
   const mid = sorted.length >> 1;
   return {
-    touches: touches.length,
-    avoidable: touches.filter((touch) => touch.verdict === 'avoidable').length,
-    necessary: touches.filter((touch) => touch.verdict === 'necessary').length,
-    unsure: touches.filter((touch) => touch.verdict === 'unsure').length,
+    ...verdicts(touches),
     waitedMs: waits.reduce((sum, value) => sum + value, 0),
     medianWaitMs: sorted.length ? (sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2)) : null,
-    completed, perTask: completed ? Math.round((touches.length / completed) * 100) / 100 : null,
+    landed, inChats, perTask: landed ? Math.round((work.length / landed) * 100) / 100 : null,
+    work: verdicts(work),
   };
 };
 
@@ -503,13 +570,17 @@ export async function attentionReport(store: Store, organizationId: string, opti
   const weeksFrom = end - WEEKS * 7 * DAY;
   const filter = { ...(options.projectId ? { projectId: options.projectId } : {}), ...(options.userId ? { userId: options.userId } : {}) };
   const earliest = Math.min(previousFrom, weeksFrom);
-  const [all, done, projects] = await Promise.all([
+  const [all, done, projects, judge] = await Promise.all([
     touchesBetween(store.db, organizationId, earliest, end, filter),
-    completedTasks(store.db, organizationId, earliest, end, options.projectId),
+    // The denominator is the metrics' landed tasks, so this page and the attentionPerTask alert agree (#1627).
+    readOutcomes(store.db, organizationId, earliest, end, options.projectId ? { projectId: options.projectId } : {})
+      .then((rows) => rows.filter((row) => row.outcome === 'landed')),
     store.listProjects(),
+    new AttentionLedger(store).judgeStatus(organizationId),
   ]);
+  const chats = await chatTaskIds(store.db, [...new Set(all.map((touch) => touch.taskId))]);
   const inRange = (a: number, b: number) => all.filter((touch) => touch.answeredAt >= a && touch.answeredAt < b);
-  const doneIn = (a: number, b: number) => done.filter((task) => task.doneAt >= a && task.doneAt < b).length;
+  const doneIn = (a: number, b: number) => done.filter((task) => task.at >= a && task.at < b).length;
   const window = inRange(from, end);
   const coverageFrom = options.coverageFrom;
 
@@ -558,7 +629,7 @@ export async function attentionReport(store: Store, organizationId: string, opti
     const weekTo = end - (WEEKS - 1 - index) * 7 * DAY;
     const weekFrom = weekTo - 7 * DAY;
     return { from: weekFrom, to: weekTo, covered: coverageFrom == null || weekFrom >= coverageFrom - DAY,
-      ...totalsOf(inRange(weekFrom, weekTo), doneIn(weekFrom, weekTo)) };
+      ...totalsOf(inRange(weekFrom, weekTo), doneIn(weekFrom, weekTo), chats) };
   });
 
   const ribbon = await Promise.all(window.slice(-RIBBON_MAX).map(async (touch) => {
@@ -584,10 +655,11 @@ export async function attentionReport(store: Store, organizationId: string, opti
 
   const judgedBy = { rule: 0, model: 0, none: 0 };
   for (const touch of window) judgedBy[touch.judgedBy]++;
+  const gaveUp = window.filter((touch) => touch.judgedBy === 'none' && (touch.judgeTries ?? 0) >= JUDGE_MAX_TRIES).length;
   return {
     days, from, to: now, utcOffsetMinutes: offset / 60_000, filter,
-    totals: totalsOf(window, doneIn(from, end)), previous: totalsOf(inRange(previousFrom, from), doneIn(previousFrom, from)),
-    weeks, kinds, causes, judgedBy, touches: ribbon, projects: projectChoices, people,
+    totals: totalsOf(window, doneIn(from, end), chats), previous: totalsOf(inRange(previousFrom, from), doneIn(previousFrom, from), chats),
+    weeks, kinds, causes, judgedBy, judge: { ...judge, gaveUp }, touches: ribbon, projects: projectChoices, people,
     coverage: { ...(coverageFrom != null ? { from: coverageFrom } : {}), notBackfilled: NOT_BACKFILLED },
   };
 }

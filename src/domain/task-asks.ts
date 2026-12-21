@@ -8,14 +8,14 @@
  */
 import { formFences, parseForm, type MessageForm } from './message-forms.js';
 import type { Message, TaskView } from './types.js';
-import type { TodoAction, TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
+import type { AskShortcut, TodoAction, TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
 import { TODO_TITLE_SPLIT } from './todos.js';
 import { DECISION_KINDS, type RequestKind } from './decision-kinds.js';
 import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision'
+  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
   | 'attachments'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
@@ -232,7 +232,7 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     requestsOpen?: boolean; closed?: AskClosures;
     /** Asks from then on stay open until answered (default ASKS_STAY_OPEN_FROM); earlier ones follow the earlier rule. */
     openFrom?: number;
-    /** The tasks whose messages answer this one's questions: the tasks it reports to (its parent, the task that created it). */
+    /** The tasks whose messages answer this one's questions: the tasks it reports to (its parent, the tasks above it by who created it). */
     answeringTasks?: readonly string[];
   } = {}): TodoAsk[] {
   const settled = SETTLED.has(view.status);
@@ -428,12 +428,17 @@ export interface RequestRecord {
   /** For the reader (KarmaxApi.taskRequests): whether they may decide it, else whom it waits on (task #1093's rule, as its buttons). */
   mayDecide?: boolean;
   waitingOn?: string;
+  /** The reader's own other account that decides it (#1596's linked accounts): "Open in your … window". */
+  linkedDecider?: { userId: string; name: string };
   /** Its own Ignore, when the reader may use it. */
   dismissRoute?: TodoRoute;
   /** Its answers, when the reader may give them on the item itself. */
   actions?: TodoAction[];
   /** What the reader may still do once it is decided (a settled payment's Not charged, wiki features/payments § Payments that didn't go through). */
   afterActions?: TodoAction[];
+  /** A card decide() asked: its person's “Always ▾” and that no Authorizer was there (wiki features/autonomy § Cards). */
+  shortcuts?: AskShortcut[];
+  noAuthorizer?: boolean;
   /** The Authorizer called in to decide it (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
   /** A step its person takes, not a decision (turning their computer's relay on): it reads as a step. */
@@ -468,9 +473,12 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       ...(request.decidedAt ? { doneAt: request.decidedAt } : {}), createdAt: request.createdAt,
       ...(open && request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),
       ...(open && request.waitingOn ? { waitingOn: request.waitingOn } : {}),
+      ...(open && request.linkedDecider ? { linkedDecider: request.linkedDecider } : {}),
       ...(open && request.dismissRoute ? { dismiss: 'ignore' as const, dismissRoute: request.dismissRoute } : {}),
       ...(open && request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
       ...(!open && request.afterActions?.length ? { actions: request.afterActions } : {}),
+      ...(open && request.mayDecide && request.shortcuts?.length ? { shortcuts: request.shortcuts } : {}),
+      ...(open && request.noAuthorizer ? { noAuthorizer: true } : {}),
       ...(request.avatarDecision ? { avatarDecision: request.avatarDecision } : {}),
     };
   });

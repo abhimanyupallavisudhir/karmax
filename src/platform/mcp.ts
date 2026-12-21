@@ -43,6 +43,7 @@ import { continuedReply } from '../domain/forks.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, type CloudWorldProvider } from '../domain/computer.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
+import { RENEW_MODEL_LOGIN_DESCRIPTION } from '../domain/model-login-sign-in.js';
 import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** person_browser's arguments as zod (its JSON Schema is PERSON_BROWSER_PARAMETERS). */
@@ -51,7 +52,7 @@ function personBrowserShape() {
     type: z.enum(['url', 'back', 'forward', 'reload']).optional(), uid: z.string().optional(), value: z.string().optional(),
     elements: z.array(z.object({ uid: z.string(), value: z.string() })).optional(), text: z.string().optional(), key: z.string().optional(),
     dbl_click: z.boolean().optional(), consequence: z.enum(PERSON_BROWSER_CONSEQUENCES).optional(), file_path: z.string().optional(),
-    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional() };
+    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional(), why: z.string().optional() };
 }
 
 // Re-exported so the platform MCP module stays the one place a reader looks for
@@ -826,7 +827,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     description: 'Hear about something later. When it happens the agent gets a message; if the task cannot take one it waits until it can, and if the task is done a fork of it carries on. To wait for it, add it and pause: the message ends the pause.',
     inputSchema: {
       taskId: z.string().describe(`Usually your own task. ${TASK_REF}`),
-      trigger: z.record(z.string(), z.unknown()).describe('Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" or at:<epoch ms>}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.'),
+      trigger: z.record(z.string(), z.unknown()).describe('Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" (UTC) or at:"2027-11-18T10:00:00Z" (ISO 8601 with its zone, or epoch ms)}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.'),
     },
   }, async ({ taskId, trigger }) => wrap(async () => (await ops.addFollowUpTrigger(taskId, trigger))));
   server.registerTool('update_status', {
@@ -1081,8 +1082,9 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'fill_credential',
     {
       description:
-        `Type a vault credential into the page open in your browser WITHOUT the secret entering your context — ${BRAND} resolves and types it over CDP after verifying the page origin matches the credential's domains. Call once per field (username, password, then totp for a one-time code); an API key's secret or an SSH key's privateKey can be typed into a field (e.g. a CI secret form) the same way. The ${BRAND} browser MCP already runs a Chrome that exposes this DevTools endpoint, so just drive the page normally — no manual Chrome launch needed. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
-      inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), field: z.enum(['username', 'password', 'totp', 'secret', 'privateKey']).optional(), selector: z.string() },
+        `Type a vault credential into a field WITHOUT the secret entering your context — ${BRAND} resolves it and types it after verifying the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page; ${BRAND} types it over CDP, no manual Chrome launch needed); uid (+ page_id, person) → a field in a person's own browser, the uid from person_browser take_snapshot (their tavya extension types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call once per field (username, password, then totp for a one-time code); an API key's secret or an SSH key's privateKey can be typed into a field (e.g. a CI secret form) the same way. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
+      inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), field: z.enum(['username', 'password', 'totp', 'secret', 'privateKey']).optional(),
+        selector: z.string().optional(), uid: z.string().optional(), page_id: z.number().optional(), person: z.string().optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/fill', a))),
   );
@@ -1243,6 +1245,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         return { content: [{ type: 'text' as const, text: JSON.stringify(text) }, { type: 'image' as const, data: png as string, mimeType: 'image/png' }] };
       } catch (error) { return wrap(async () => { throw error; }); }
     },
+  );
+  server.registerTool(
+    'renew_model_login',
+    { description: RENEW_MODEL_LOGIN_DESCRIPTION, inputSchema: { login: z.string() } },
+    async (a: { login: string }) => wrap(async () => ops.platformRequest('POST', '/api/model-logins/renew', { login: a.login })),
   );
   server.registerTool(
     'describe_platform',

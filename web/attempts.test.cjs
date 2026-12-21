@@ -64,7 +64,7 @@ global.markTaskAsksRead = () => {};
 global.ICON = { fork: '', trash: '', close: '' };
 for (const name of ['ARCHIVE_ICON', 'UNARCHIVE_ICON']) global[name] = eval(src.match(new RegExp(`const ${name} = ('[^\\n]*');`))[1]);
 for (const name of ['rowTime', 'fmtWhen', 'rowWhen', 'awaitingApproval', 'awaitingApprovalStatus', 'restingAvatar', 'archiveTitle', 'archiveButtonHtml', 'taskRow', 'taskFormTitle',
-  'statusTone', 'statusHtml', 'viewStatusHtml', 'needsLabel', 'taskLabel', 'waitTitle', 'needsOnlyHtml', 'accountWaitReason']) eval(extractFn(name));
+  'statusTone', 'statusHtml', 'viewStatusHtml', 'needsLabel', 'heldOnly', 'taskLabel', 'waitTitle', 'needsOnlyHtml', 'accountWaitReason']) eval(extractFn(name));
 global.PARKED_WAITS = eval(src.match(/const PARKED_WAITS = ([^\n]*);/)[1]);
 global.conceptText = () => '';
 global.avatarChip = eval(src.match(/const avatarChip = (\(\) => [^\n]*);/)[1]);

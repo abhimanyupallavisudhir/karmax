@@ -69,6 +69,7 @@ import {
   TaskLandingState,
   TaskContinuation,
   TaskRecoveryCheckpoint,
+  ViewQueryOptions,
   TaskParticipant,
   AgentCheckout,
   AgentSettle,
@@ -283,6 +284,10 @@ const SUBTASK_UNASKED_REPLY = 'software-dev-subtask-unasked-reply-v1';
 /** A top-level reply that no human wait carries mentions nobody: the agent
  * notifies whoever must act on it (krmax#752). */
 const AGENT_DECIDES_MENTIONS = 'software-dev-agent-decides-mentions-v1';
+/** …and since pramana#231 it reaches them again, as routine news (`ask: false`):
+ * agents almost never notified the person they had just answered (0 of 143
+ * such replies in a week), so answers to questions reached nobody. */
+const UNASKED_REPLY_NEWS = 'software-dev-unasked-reply-news-v1';
 export const raiseFromChildSignal = defineSignal<[ChildRaise]>('raiseFromChild');
 export const subtaskRedirectedSignal = defineSignal<[{ childTaskId: string }]>(SIG.subtaskRedirected);
 /** A draft sub-task of this task was queued (POST /api/tasks/:id/queue): the
@@ -325,7 +330,7 @@ export const updateAuthorizationUpdate = defineUpdate<
 /** Switch between the two compatible policies sharing this execution. This is a
  * mode update, not a Temporal workflow-type hot swap; the execution stays pinned. */
 export const changeWorkflowUpdate = defineUpdate<{ workflow: 'software-dev' | 'goal' }, ['software-dev' | 'goal']>('changeWorkflow');
-export const viewQuery = defineQuery<TaskView>('view');
+export const viewQuery = defineQuery<TaskView, [ViewQueryOptions?]>('view');
 /**
  * Live follow-up feed for in-flight injection (SPEC §5.6). A running agent turn
  * (the activity) polls this to pull messages queued in the addressed role's
@@ -390,6 +395,14 @@ const LIVE_CREATOR_REVIEW = 'software-dev-live-creator-review-v1';
  * to answer before any person's: a Responder's own question included, which
  * went to the person behind it (#1391). */
 const ASK_CREATOR_AGENT = 'software-dev-ask-creator-agent-v1';
+/** That agent is the nearest one still working up the chain of tasks that
+ * created the task, not only the one that created it: once that task ended,
+ * its question went straight to a person although an agent above it worked
+ * (#1610, 8 h). One whose asked agent stops before answering goes to the next
+ * one above that works, then to people. */
+const ASK_CREATOR_CHAIN = 'software-dev-ask-creator-chain-v1';
+/** At most this many moves up the creator chain for one question (as CREATOR_CHAIN_MAX in src/domain/creator-chain.ts). */
+const CREATOR_ASK_MOVES = 16;
 /** An agent waiting for the answer to its question wakes on any message to it,
  * whoever's pause holds the stage meanwhile: a Responder's or Reviewer's own
  * pause no longer hides it (#1391: two answers sat unread for 46 h). */
@@ -2086,7 +2099,9 @@ async function softwareDevImpl(
   // Until a continued run has loaded its conversation, the view would show an
   // empty one: the view query refuses, publications wait, and messages that
   // arrive meanwhile are appended after the loaded conversation.
-  let loadingConversation = !!continued;
+  // A replacement run (a stage move, an escalation, a recovery) carries its
+  // conversation by reference too, when the platform stored it for it.
+  let loadingConversation = !!continued || !!recovery?.conversation;
   const afterLoad: (() => void)[] = [];
   const whenLoaded = (append: () => void) => { if (loadingConversation) afterLoad.push(append); else append(); };
   /** Concurrent agents publish from several coroutines: one write at a time,
@@ -2634,7 +2649,16 @@ async function softwareDevImpl(
   const conversationFor = (role?: string): Message[] =>
     role === 'merge' ? mergeMsgs : role === 'resolve' ? resolveMsgs : role === 'confirm' ? confirmMsgs
       : role === 'responder' ? responderMsgs : msgs;
-  setHandler(viewQuery, () => {
+  setHandler(viewQuery, (options?: ViewQueryOptions) => {
+    // Without its conversation (the platform's lifecycle reads): a long
+    // conversation is larger than any query answer may be (gRPC's 4 MB), and
+    // the store holds it already. `conversationRef` names the publication
+    // that holds exactly this conversation; none while one is still saving.
+    if (options?.conversation === false) {
+      const { messages, transcripts, ...lifecycle } = buildView();
+      const reference = loadingConversation ? undefined : publishConversation.acknowledges({ messages, transcripts });
+      return { ...lifecycle, ...(reference ? { conversationRef: reference } : {}) } as TaskView;
+    }
     if (loadingConversation) throw new Error('The task is loading its conversation after continuing as new; try again.');
     return buildView();
   });
@@ -5628,29 +5652,42 @@ async function softwareDevImpl(
    * passes to people with escalate. The wait names that task (`reviewerTask`),
    * which is what lets it escalate. Undefined when a person created the task,
    * its creator no longer works, or it could not be asked: people are asked
-   * (ASK_CREATOR_AGENT).
+   * (ASK_CREATOR_AGENT). Since ASK_CREATOR_CHAIN, "its creator" is the nearest
+   * agent still working up the chain of tasks that created it: people are
+   * asked only when none works.
    */
   async function askCreatorAgent(asker: string, detail: string, items?: string[])
     : Promise<{ kind: 'parent'; reviewerTask: string; detail: string; items?: string[] } | undefined> {
     if (managedByParent || !multiAgent || !patched(ASK_CREATOR_AGENT)) return undefined;
-    const creator = await coreChild.creatorAgent(taskId);
+    const chain = patched(ASK_CREATOR_CHAIN);
+    const creator = chain ? await coreChild.creatorAgent(taskId, { chain: true }) : await coreChild.creatorAgent(taskId);
     if (!creator?.live) return undefined;
+    if (!(await sendCreatorAsk(creator, asker, detail))) return undefined;
+    watchCreatorAsk(creator.taskId, asker, detail, chain);
+    return { kind: 'parent', reviewerTask: creator.taskId, detail, ...(items ? { items } : {}) };
+  }
+
+  /** Put agent `asker`'s question to `creator`'s agent (askCreatorAgent): false when it could not be told. */
+  async function sendCreatorAsk(creator: { taskId: string; role: string; task: string; via?: string[] }, asker: string,
+    detail: string, movedFrom?: string): Promise<boolean> {
     const asking = asker === MAIN_AGENT ? creator.task : `${creator.task}'s ${agentLabel(asker)}`;
+    // Asked of an agent above the one that created it: the ended tasks between, as it reads them.
+    const lineage = creator.via?.length ? `made by ${creator.via.join(', made by ')}, which you made` : 'which you created';
     const ask: Message = {
       id: `u-ask-${taskId}-${workflowInfo().runId}-${++liveReviewAsks}`,
       role: 'user', author: `task:${taskId}`, authorLabel: creator.task,
       to: [agentSelector(creator.role)], ts: Date.now(),
-      text: `${asking} ("${input.title}", which you created) asks you:\n\n${detail}\n\n`
+      text: `${asking} ("${input.title}", ${lineage}) asks you:\n\n${detail}\n\n`
+        + (creator.via?.length ? `You are asked as the nearest agent above it still working${movedFrom ? ` (${movedFrom} stopped before it answered)` : ''}. ` : '')
         + `It waits for your answer: reply with message_agent (task_id: "${taskId}"${asker === MAIN_AGENT ? '' : `, role: "${asker}"`}). `
         + `If only a person can answer, escalate it to them (escalate with task_id: "${taskId}").`,
     };
     try {
       await getExternalWorkflowHandle(creator.taskId).signal(followUpSignal, ask, creator.role);
+      return true;
     } catch {
-      return undefined;
+      return false;
     }
-    watchCreatorAsk(creator.taskId, asker, detail);
-    return { kind: 'parent', reviewerTask: creator.taskId, detail, ...(items ? { items } : {}) };
   }
 
   /**
@@ -5658,21 +5695,49 @@ async function softwareDevImpl(
    * answer, check every LIVE_REVIEW_CHECK_MS that its task still works, as a
    * live Review does: once it does not (finished, cancelled, failed), nothing
    * would ever answer, so the question goes to the person behind it ("the
-   * creator"), and the wait is theirs from then on.
+   * creator"), and the wait is theirs from then on. With `chain`
+   * (ASK_CREATOR_CHAIN) it first goes to the next agent above that still
+   * works, and is watched there: only upward, so at most once per task in the
+   * chain (CREATOR_ASK_MOVES bounds it besides).
    */
-  function watchCreatorAsk(creatorTask: string, asker: string, detail: string): void {
+  function watchCreatorAsk(firstAsked: string, asker: string, detail: string, chain = false): void {
+    let creatorTask = firstAsked;
     const own = (view: TaskView['waitingFor'] | undefined) => view?.kind === 'parent' && view.reviewerTask === creatorTask
       && (view.participant ?? MAIN_AGENT) === asker;
     const asked = () => !cancelled && (asker === MAIN_AGENT ? own(waitingFor)
       : participantWaits[asker]?.ask?.kind === 'parent' && (participantWaits[asker]!.ask as { reviewerTask?: string }).reviewerTask === creatorTask);
     const checkMs = input.liveReviewCheckMs ?? LIVE_REVIEW_CHECK_MS;
     const withoutReviewer = ({ reviewerTask: _gone, ...rest }: NonNullable<TaskView['waitingFor']>) => rest;
+    let moves = 0;
     void (async () => {
       // The wait on it is set up just after it is asked (parked, or the asker's own entry).
       if (!(await condition(asked, checkMs))) return;
       while (asked()) {
         if (await condition(() => !asked(), checkMs)) return;
-        if ((await coreChild.creatorAgent(taskId))?.live !== false || !asked()) continue;
+        const now = chain ? await coreChild.creatorAgent(taskId, { chain: true, asked: creatorTask }) : await coreChild.creatorAgent(taskId);
+        if (!asked()) return;
+        if (now?.live !== false && (!chain || !now || now.taskId === creatorTask)) continue;
+        if (chain && now?.live && moves < CREATOR_ASK_MOVES) {
+          // The agent asked stopped before it answered: the next one above that works is asked instead.
+          if (await sendCreatorAsk(now, asker, detail, 'the agent asked before you')) {
+            moves++;
+            const previous = creatorTask;
+            creatorTask = now.taskId;
+            if (asker !== MAIN_AGENT) {
+              const entry = participantWaits[asker]!;
+              entry.ask = { ...entry.ask!, reviewerTask: now.taskId } as typeof entry.ask;
+              const view = participantWaitViews[asker];
+              if (view) participantWaitViews[asker] = { ...view, reviewerTask: now.taskId };
+              participantWaitsVersion++;
+            }
+            if (waitingFor?.kind === 'parent' && waitingFor.reviewerTask === previous && (waitingFor.participant ?? MAIN_AGENT) === asker)
+              waitingFor = { ...waitingFor, reviewerTask: now.taskId };
+            msgs.push({ id: `ask-moved-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+              text: `The agent asked stopped working before it answered, so the question goes to ${now.creator}, the nearest agent above still working.` });
+            await publish();
+            continue;
+          }
+        }
         const human = { kind: 'human' as const, audience: ['@creator'], detail };
         if (asker !== MAIN_AGENT) {
           const question = msgs.findLast((m) => m.role === 'agent' && messageAuthor(m) === asker && m.asks);
@@ -5685,7 +5750,8 @@ async function softwareDevImpl(
         }
         if (own(waitingFor)) waitingFor = { ...withoutReviewer(waitingFor!), ...human };
         msgs.push({ id: `ask-moved-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-          text: 'The task that created this one stopped working before it answered, so the question goes to people.' });
+          text: chain ? 'The agent asked stopped working before it answered, and no agent above it still works, so the question goes to people.'
+            : 'The task that created this one stopped working before it answered, so the question goes to people.' });
         await publish();
         return;
       }
@@ -5914,8 +5980,10 @@ async function softwareDevImpl(
   }
 
   /** A permanent co-ordinator's turn ended asking nothing: it rests until its
-   * next check-in, a message to it, or Open PR. Nobody is asked or notified. */
+   * next check-in, a message to it, or Open PR. Nobody is asked; whoever it
+   * answered hears its reply as news (UNASKED_REPLY_NEWS). */
   async function coordinatorRest(): Promise<void> {
+    if (speakersReply && patched(UNASKED_REPLY_NEWS)) await replyUnasked();
     stage = 'do';
     status = 'waiting';
     waitingFor = coordinatorRestWait(Date.now());
@@ -6751,25 +6819,32 @@ Inspect the complete current diff and specifically compare its delta from the re
    * reference. Everything carried by value is restored where it is declared. */
   async function resumeContinuedRun(c: TaskContinuation): Promise<void> {
     if (c.runPinned) await core.adoptTaskRun(taskId);
+    await loadConversation(c.conversation);
+    // The predecessor learned of a child that failed or was terminated from
+    // its handle, which this run lacks; the child's durable view still says.
+    if (outstanding.size) for (const child of await coreChild.settledChildTasks(taskId, [...outstanding]))
+      if (outstanding.has(child.taskId)) settled.push({ childTaskId: child.taskId, stage: child.stage });
+    runStart = { events: workflowInfo().historyLength, bytes: workflowInfo().historySize };
+  }
+
+  /** Load a conversation carried by reference (a continued run's, or a
+   * replacement's: `recovery.conversation`), page by page: it may be larger
+   * than any one payload Temporal carries. */
+  async function loadConversation(reference: string): Promise<void> {
     const loaded = new Map<string, Message[]>();
     let offset: number | undefined = 0;
     while (offset !== undefined) {
       const page: { roles: { role: string; messages: Message[] }[]; next?: number } =
-        await core.readConversationPage(taskId, c.conversation, offset);
+        await core.readConversationPage(taskId, reference, offset);
       for (const { role, messages } of page.roles) loaded.set(role, [...(loaded.get(role) ?? []), ...messages]);
       offset = page.next;
     }
     for (const role of ['do', 'merge', 'resolve', 'confirm', 'responder'])
       conversationFor(role).push(...(loaded.get(role) ?? []));
     // The publisher adopts exactly the snapshot, so later writes stay deltas.
-    publishConversation.seed(c.conversation, { messages: msgs, transcripts: buildTranscripts() });
+    publishConversation.seed(reference, { messages: msgs, transcripts: buildTranscripts() });
     loadingConversation = false;
     for (const append of afterLoad.splice(0)) append();
-    // The predecessor learned of a child that failed or was terminated from
-    // its handle, which this run lacks; the child's durable view still says.
-    if (outstanding.size) for (const child of await coreChild.settledChildTasks(taskId, [...outstanding]))
-      if (outstanding.has(child.taskId)) settled.push({ childTaskId: child.taskId, stage: child.stage });
-    runStart = { events: workflowInfo().historyLength, bytes: workflowInfo().historySize };
   }
 
   /** A question ending the agent's turn asks the task's usual people and,
@@ -6783,16 +6858,21 @@ Inspect the complete current diff and specifically compare its delta from the re
     return speakers.length && !managedByParent && patched(UNASKED_REPLY_TO_SPEAKERS) ? askOf(route) : route;
   }
 
-  /** A top-level reply to people when the task then waits on something else
-   * (a pause, its sub-tasks). From pramana#22 it went to them as a mention, an
-   * ask until #613, then news. Since krmax#752 it mentions nobody: "waiting on
-   * the tests, then I'll open the PR" landed in For me as "Mentioned". It is
-   * in the conversation; the agent notifies whoever must act on it, and asks
-   * with a needs_input pause. */
+  /** A top-level reply to people when the task then goes on without asking
+   * them (a pause, its sub-tasks, a co-ordinator's rest). From pramana#22 it
+   * went to them as a mention, an ask until #613, then news. krmax#752 made it
+   * mention nobody ("waiting on the tests, then I'll open the PR" sat in For me
+   * as "Mentioned"), leaving it to the agent to notify; agents didn't, so the
+   * answer to a person's question reached nobody (pramana#231). Since
+   * UNASKED_REPLY_NEWS it is news to them again: listed until read, ringing
+   * nothing, and replaced by any later ask of theirs on the task. A question
+   * asks them instead (`asked`); Review asks its own people, so the reply
+   * before it is news to the rest (the inbox keeps an ask over news). */
   async function replyUnasked(): Promise<void> {
     const reply = speakersReply;
     speakersReply = undefined;
-    if (reply && !managedByParent && patched(UNASKED_REPLY_TO_SPEAKERS) && !patched(AGENT_DECIDES_MENTIONS))
+    if (reply && !managedByParent && patched(UNASKED_REPLY_TO_SPEAKERS)
+      && (patched(UNASKED_REPLY_NEWS) || !patched(AGENT_DECIDES_MENTIONS)))
       await deliverReply(reply, speakers, false);
   }
 
@@ -6842,6 +6922,7 @@ Inspect the complete current diff and specifically compare its delta from the re
 
   try {
   // ── Setup ──
+  if (!continued && recovery?.conversation) await loadConversation(recovery.conversation);
   if (continued) {
     await resumeContinuedRun(continued);
     // Agents that were waiting on their own pause go on waiting, to the same deadline.
@@ -7461,7 +7542,8 @@ Inspect the complete current diff and specifically compare its delta from the re
     // the step is put aside or withdrawn (connectionsChanged).
     if (patched(RELAY_ONLINE_WAIT)) {
       let checkedEpoch = connectionEpoch;
-      for (let ask = await core.pendingRelayAsk(taskId); ask && !cancelled && !mainUnread(); ask = await core.pendingRelayAsk(taskId)) {
+      // A turn that opened its pull request finished without the device: nothing is asked for it by itself.
+      for (let ask = await core.pendingRelayAsk(taskId, { autoAsk: !prRequested }); ask && !cancelled && !mainUnread(); ask = await core.pendingRelayAsk(taskId)) {
         status = 'waiting';
         waitingFor = { kind: 'human', reason: 'request', detail: ask.detail };
         openPrInert = true;
@@ -7894,6 +7976,7 @@ Inspect the complete current diff and specifically compare its delta from the re
               // Pull requests carry code only; the task's data is still its own to publish.
               if (resourceCandidateReview && patched(SEVERAL_BRANCHES_DATA_REVIEW)
                 && await withResolve('pr', () => resourceActivities.resourcesToReview(taskId))) {
+                if (speakersReply && patched(UNASKED_REPLY_NEWS)) await replyUnasked();
                 stage = 'review';
                 status = 'waiting';
                 const reviewOutcome = await playReviewGate({ turnFinished, messagesSeen: unreadFrom() });
@@ -8107,6 +8190,8 @@ Inspect the complete current diff and specifically compare its delta from the re
       }
       reviewedHeads = world && patched(UNCHANGED_PROPOSAL_RETURNS)
         ? await core.cleanCheckoutHeads(world as WorldHandle).catch(() => undefined) : undefined;
+      // Review asks its own people; whoever else the last reply answered hears it as news.
+      if (speakersReply && patched(UNASKED_REPLY_NEWS)) await replyUnasked();
       stage = 'review';
       status = 'waiting';
       // `confirmed` is a GATE token, not a latch. Clear it the instant we enter the

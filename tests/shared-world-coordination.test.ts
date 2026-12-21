@@ -11,6 +11,7 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { acquireFileLock } from '../src/util/file-lock.js';
 import { lockProbeStats, resetLockProbeForTests } from '../src/util/lock-probe.js';
 import { lockContended } from './helpers/lock-waiters.js';
+import { routeLabel, withAccessCaller } from '../src/world/access-holders.js';
 
 const linux = process.platform === 'linux' ? it : it.skip;
 const directories: string[] = [];
@@ -32,14 +33,14 @@ afterEach(async () => {
   for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-async function childOwner(dir: string, kind: 'operation' | 'access') {
+async function childOwner(dir: string, kind: 'operation' | 'access', holder?: string) {
   const module = new URL('../src/world/shared-coordination.ts', import.meta.url).href;
   const code = `
     import { SharedWorldCoordination } from ${JSON.stringify(module)};
     const coordination = new SharedWorldCoordination(${JSON.stringify(dir)});
     setInterval(() => {}, 1000);
     if (${JSON.stringify(kind)} === 'access') {
-      await coordination.holdAccess('world');
+      await coordination.holdAccess('world', ${JSON.stringify(holder ?? 'unnamed')});
       process.send('acquired');
     } else {
       await coordination.operation('world', async () => {
@@ -267,3 +268,36 @@ linux('stops waiting when its activity is cancelled', async () => {
     expect(result.message).toBe('cancelled');
   } finally { activity.restore(); restore(); }
 }, 30_000);
+
+// tavya#1599: a park in the worker gave up because something held the world,
+// and nothing said what. Each process names its holders beside the lock.
+linux('names who holds a world, in another process too, and forgets a holder whose process died', async () => {
+  const dir = directory();
+  const owner = await childOwner(dir, 'access', 'GET /api/tasks/:id/files');
+  const coordination = new SharedWorldCoordination(dir);
+  expect(coordination.accessHolders('world')).toEqual([`GET /api/tasks/:id/files (pid ${owner.pid})`]);
+  const release = await coordination.holdAccess('world', 'activity parkWaitingWorld');
+  expect(coordination.accessHolders('world').sort()).toEqual([`GET /api/tasks/:id/files (pid ${owner.pid})`,
+    `activity parkWaitingWorld (pid ${process.pid})`].sort());
+  release();
+  expect(coordination.accessHolders('world')).toEqual([`GET /api/tasks/:id/files (pid ${owner.pid})`]);
+  const closed = once(owner, 'close');
+  owner.kill('SIGKILL');
+  await closed;
+  expect(coordination.accessHolders('world')).toEqual([]);
+  expect(fs.readdirSync(path.join(dir, 'holders'))).toEqual([]);
+});
+
+it('labels an access with the route of the request that takes it, else the activity it runs in', async () => {
+  // Only the routes' own words: a file's path or name never names a holder.
+  expect(routeLabel('GET', '/api/tasks/task_mxuwcjl03b81cd8e30/files/src/a.ts')).toBe('GET /api/tasks/:id/files/:id/:id');
+  expect(routeLabel('POST', '/api/tasks/task_abcdef123/preview/0123456789abcdef0123')).toBe('POST /api/tasks/:id/preview/:id');
+  const worlds = new WorldRegistry();
+  const release = await withAccessCaller(routeLabel('GET', '/api/tasks/task_abcdef123/agent-diagnostics'), () => worlds.holdAccess('world'));
+  vi.spyOn(Context, 'current').mockReturnValue({ info: { activityType: 'runAgentTurn' } } as any);
+  const turn = await worlds.holdAccess('world');
+  expect((await worlds.accessHolders('world')).sort()).toEqual(['GET /api/tasks/:id/agent-diagnostics', 'activity runAgentTurn']);
+  release(); turn();
+  expect(await worlds.accessHolders('world')).toEqual([]);
+  vi.restoreAllMocks();
+});

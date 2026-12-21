@@ -1,5 +1,5 @@
 /**
- * Autonomous projects and organizations (wiki features/autonomy): every setting
+ * Autonomous projects and organizations (wiki features/autonomous-projects): every setting
  * that would wait for a person is given to agents instead. One Authorizer holds the
  * authority and approves requests; the Responder and the Reviewer are plain
  * agents; a permanent co-ordinator runs the work; a `default` wiki page tells

@@ -701,8 +701,7 @@ export const DEFAULT_CONTEXT_TOKENS = ['[[proj:tag:default]]', '[[org:tag:defaul
  *  as the opener); inline spans close only on an equal-length backtick run.
  *  Unclosed inline delimiters are ordinary text, while an unclosed fence owns
  *  the remainder of the document. */
-function markdownCodeRanges(text: string): Array<[number, number]> {
-  const ranges: Array<[number, number]> = [];
+export function markdownCodeRanges(text: string): Array<[number, number]> {
   const fenced: Array<[number, number]> = [];
   const indented: Array<[number, number]> = [];
   let open: { char: '`' | '~'; length: number; start: number } | undefined;
@@ -726,29 +725,39 @@ function markdownCodeRanges(text: string): Array<[number, number]> {
     offset = end;
   }
   if (open) fenced.push([open.start, text.length]);
-  ranges.push(...fenced, ...indented);
-
-  const blockAt = (at: number) => ranges.find(([start, end]) => at >= start && at < end);
+  // Blocks never overlap (a line is in a fence, indented, or neither): sorted
+  // once, they are passed in order. Each character is looked at a bounded
+  // number of times, so a long prompt costs linear time (#1666: 2.4 s of the
+  // worker's event loop per turn, scanning every range for every character).
+  const blocks = [...fenced, ...indented].sort((a, b) => a[0] - b[0]);
+  const ranges: Array<[number, number]> = [...blocks];
+  /** Backtick runs of a length known to have no closer before a block start (or the end). */
+  const unclosedUntil = new Map<number, number>();
+  let block = 0;
   for (let i = 0; i < text.length;) {
-    const block = blockAt(i);
-    if (block) {
-      const range = block;
-      i = range[1];
-      continue;
-    }
-    if (text[i] !== '`') { i++; continue; }
+    while (block < blocks.length && blocks[block]![1] <= i) block++;
+    const next = blocks[block];
+    if (next && next[0] <= i) { i = next[1]; continue; }
+    const boundary = next ? next[0] : text.length;
+    const tick = text.indexOf('`', i);
+    if (tick < 0 || tick >= boundary) { i = boundary; continue; }
+    i = tick;
     let length = 1;
     while (text[i + length] === '`') length++;
-    const boundary = ranges.filter(([start]) => start > i).reduce((min, [start]) => Math.min(min, start), text.length);
-    let close = i + length;
-    while (close < boundary) {
-      close = text.indexOf('`'.repeat(length), close);
-      if (close < 0 || close >= boundary) { close = -1; break; }
-      const exact = text[close - 1] !== '`' && text[close + length] !== '`';
-      if (exact) break;
-      close += length;
+    let close = -1;
+    if (unclosedUntil.get(length) !== boundary) {
+      const run = '`'.repeat(length);
+      for (let from = i + length; from < boundary;) {
+        const at = text.indexOf(run, from);
+        if (at < 0 || at >= boundary) break;
+        if (text[at - 1] !== '`' && text[at + length] !== '`') { close = at; break; }
+        from = at + length;
+      }
+      // Every later opener of this length before the same boundary searches a part of
+      // what was just searched, so it would find no closer either.
+      if (close < 0) unclosedUntil.set(length, boundary);
     }
-    if (close >= 0 && close < text.length) {
+    if (close >= 0) {
       ranges.push([i, close + length]);
       i = close + length;
     } else {

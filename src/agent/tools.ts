@@ -38,6 +38,7 @@ import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 import { isAuthorizerSelector } from '../domain/authorizer.js';
+import { RENEW_MODEL_LOGIN_DESCRIPTION, RENEW_MODEL_LOGIN_PARAMETERS } from '../domain/model-login-sign-in.js';
 import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
@@ -316,7 +317,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           minItems: 1,
           maxItems: 32,
-          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent; for a task another task\'s agent created, that agent).',
+          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent; for a task another task\'s agent created, the nearest agent still working up the tasks that created it).',
         },
         urgency: URGENCY_PARAMETER,
         headline: HEADLINE_PARAMETER,
@@ -582,16 +583,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_credential',
     description:
-      `Type a vault credential into the page open in your browser WITHOUT the secret ever entering your context: ${BRAND} resolves it and types it over CDP, verifying the page origin matches the credential's domains first. Focus the login page, then call this per field (username, password, then totp if the site asks for a code). An API key's secret or an SSH key's privateKey is typed into a field (e.g. a CI secret form) the same way: never copy a key into a login item to fill it. The ${BRAND} browser MCP already runs a Chrome that exposes the DevTools endpoint, so just drive the page normally — no manual Chrome launch needed. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
+      `Type a vault credential into a field WITHOUT the secret ever entering your context: ${BRAND} resolves it and types it, verifying first that the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page, typed over CDP; no manual Chrome launch needed); uid (+ page_id, person) → a field in a person's own browser, the uid from person_browser take_snapshot (their tavya extension types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call this per field (username, password, then totp if the site asks for a code). An API key's secret or an SSH key's privateKey is typed into a field (e.g. a CI secret form) the same way: never copy a key into a login item to fill it. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
     parameters: {
       type: 'object',
       properties: {
         item_id: { type: 'string' },
         domain: { type: 'string', description: 'Alternative to item_id: the site domain.' },
         field: { type: 'string', enum: ['username', 'password', 'totp', 'secret', 'privateKey'], description: 'Default: the item\'s secret (password, secret or privateKey). totp types the current one-time code.' },
-        selector: { type: 'string', description: 'CSS selector of the input element to fill.' },
+        selector: { type: 'string', description: 'Your own browser: CSS selector of the input element to fill.' },
+        uid: { type: 'string', description: 'A person’s browser: the field’s uid from person_browser take_snapshot (instead of selector).' },
+        page_id: { type: 'number', description: 'With uid: the person_browser page (default: the last one used).' },
+        person: { type: 'string', description: 'With uid: whose browser (as person_browser’s person).' },
       },
-      required: ['selector'],
     },
   },
   {
@@ -804,6 +807,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   // A person's own browser through their tavya extension (wiki features/browser-extension).
   { name: 'person_browser', description: PERSON_BROWSER_DESCRIPTION, parameters: PERSON_BROWSER_PARAMETERS },
+  // A model login's sign-in renewed in its signer's browser (task #1624; wiki features/model-logins).
+  { name: 'renew_model_login', description: RENEW_MODEL_LOGIN_DESCRIPTION, parameters: RENEW_MODEL_LOGIN_PARAMETERS },
   // ─── task list operations ────────────────────────────────────────────────
   // These mirror the platform MCP server one-for-one. They used to exist ONLY
   // there, so an agent in a remote/cloud world — which falls back to these
@@ -815,7 +820,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'create_task',
     description:
       'Create a new task on a project task list. It is queued and started immediately unless `draft` is true. '
-      + '`params` carries the full task-form field values for the chosen workflow (including `triggers`, so a draft can be armed on a schedule/dependency/event); '
+      + '`params` carries the full task-form field values for the chosen workflow (including `triggers`, which arm it to start later instead of now: '
+      + '{kind:"schedule", at:"2027-11-18T10:00:00Z"} (an ISO 8601 time with its zone, or epoch ms) once, or cron:"0 9 * * *" (UTC) recurring; {kind:"dependency", tasks:[id]}; {kind:"event", type}); '
       + 'Its Review comes to you: to you yourself while you still work (answer it with respond_to_sub_task), to a fork of you once you have finished; '
       + '`params.confirm` routes it otherwise, e.g. {"layers": [{"kind": "human", "audience": ["@creator"]}]} for the person you work for, {"layers": []} for none. '
       + '`tags` accepts names or `a/b` paths and creates missing ones. '
@@ -873,7 +879,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       type: 'object',
       properties: {
         task_id: { type: 'string', description: `Usually your own task. ${TASK_REF}` },
-        trigger: { type: 'object', description: 'Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" or at:<epoch ms>}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.' },
+        trigger: { type: 'object', description: 'Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" (UTC) or at:"2027-11-18T10:00:00Z" (ISO 8601 with its zone, or epoch ms)}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.' },
       },
       required: ['task_id', 'trigger'],
     },
@@ -1853,9 +1859,9 @@ export function platformToolHandlers(
           : `Asking ${who}. End your turn now${question}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes!)} min to carry on without it. ${REPLY_ONCE}`);
       }
       // pramana#22: an agent paused, then ended its turn with two questions that showed nobody Needs input.
-      // krmax#752: the reply itself mentions nobody; whether someone must see it is the agent's call.
+      // krmax#752 left the reply to reach nobody; pramana#231: it reaches the people it answers, as news.
       // #1134: told here to answer "in your final response", agents restated the reply they had written just before.
-      const reply = `${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them.`;
+      const reply = `${REPLY_ONCE} It answers anything you were just asked and reaches the people it answers, as news: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone else must act on it, notify them.`;
       return withdrawn + (jobs.length
         ? `Waiting for ${jobNames.length === jobs.length ? jobNames.join(', ') : jobs.join(', ')} (at most ${Math.round(minutes!)} min). End your turn now; you will be resumed when ${jobs.length > 1 ? 'they finish' : 'it finishes'}, a message arrives, or the time is up. ${reply}`
         : `Pausing for ${Math.round(minutes!)} min. End your turn now; you will be resumed then, or sooner if a message arrives. ${reply}`);
@@ -1991,7 +1997,7 @@ export function platformToolHandlers(
     async fill_credential(args) {
       return JSON.stringify(await platformRequest('POST', '/api/vault/fill', {
         itemId: args?.item_id, domain: args?.domain, field: args?.field,
-        selector: String(args?.selector ?? ''),
+        ...(args?.uid !== undefined ? { uid: String(args.uid), page_id: args?.page_id, person: args?.person } : { selector: String(args?.selector ?? '') }),
       }));
     },
     async get_credential(args) {
@@ -2172,6 +2178,9 @@ export function platformToolHandlers(
         return JSON.stringify({ ...result, saved: where, next: 'Open the saved PNG with your file reader to see it.' });
       }
       return JSON.stringify(result);
+    },
+    async renew_model_login(args) {
+      return JSON.stringify(await platformRequest('POST', '/api/model-logins/renew', { login: String(args?.login ?? '') }));
     },
     // ─── task list operations (mirroring the platform MCP server) ─────────
     async create_task(args) {

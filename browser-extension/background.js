@@ -17,7 +17,28 @@ const GROUP_COLOR = 'yellow';
 const IDLE_DETACH_MS = 120_000;
 const LOG_KEPT = 300;
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+// The connection's own checks (wiki features/browser-extension § Connection). tavya pings every 20 s:
+// nothing at all heard for this long and the socket is dead, however "open" Chrome says it is (a VPN
+// switched, the Wi-Fi changed: tavya #1644). Two missed pings and a half, so one late ping is no reconnect.
+const HEARD_WITHIN_MS = 50_000;
+/** After Chrome says the network changed: an answer to our own ping within this, or the socket is dead. */
+const PROBE_MS = 5_000;
+/** A socket that has not opened by then is given up (a handshake into a dead route can hang for minutes). */
+const OPEN_WITHIN_MS = 15_000;
+/** A token request that has not answered by then is given up (it held every later reconnect hostage). */
+const TOKEN_MS = 15_000;
+/** How often the heartbeat looks, while the service worker runs (the 30 s alarm looks too when it was asleep). */
+const CHECK_MS = 10_000;
 const VERSION = chrome.runtime.getManifest().version;
+/** Receipts kept of the commands it ran (wiki features/person-devices § 3): tavya asks for one after a drop. */
+const RECEIPTS_KEPT = 50;
+/** Commands that only read: tavya sends them again after a drop, so they need no receipt (and a screenshot would fill storage). */
+const READS = new Set(['list_pages', 'take_snapshot', 'take_screenshot', 'list_console_messages', 'wait_for']);
+/** Closed by tavya restarting or updating (1001, 1012) or asking to come back later (1013): the first return is spread wider. */
+const BUSY_CODES = new Set([1001, 1012, 1013]);
+const BUSY_RETRY_MS = 8_000;
+/** How long a sign-in being given waits for tavya to come back before it is sent again (once, same giveId). */
+const GIVE_RECONNECT_MS = 90_000;
 
 let sitesList;
 const sensitiveSites = () => sitesList ??= fetch(chrome.runtime.getURL('lib/sites.json')).then((r) => r.json());
@@ -81,7 +102,7 @@ async function signIn(server) {
 
 async function tokenRequest(server, params) {
   const response = await fetch(`${server}/oauth/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ client_id: CLIENT_ID, ...params }) });
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...params }), signal: AbortSignal.timeout(TOKEN_MS) });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(new Error(body.error_description || body.error || `HTTP ${response.status}`), { code: body.error });
   return { access: body.access_token, refresh: body.refresh_token, expiresAt: Date.now() + (body.expires_in ?? 3600) * 1000 - 60_000 };
@@ -103,7 +124,7 @@ async function accessToken() {
 async function signedOut() {
   // remove(), not set({auth: undefined}): chrome.storage skips undefined values, which kept the tokens.
   await chrome.storage.local.remove(['auth', 'user']);
-  try { socket?.close(); } catch {}
+  if (socket) drop(socket, 1000, 'signed out', false);
   await releaseAll('signed out');
   await badge();
 }
@@ -116,31 +137,109 @@ async function signOut() {
 }
 
 // ── the connection to tavya ───────────────────────────────────────────────
-let socket, connecting, retryMs = 1000, retryTimer;
+// One socket, reconnected with a backoff (1 s doubling to 60 s). Chrome's
+// `readyState` says OPEN for a socket whose route died (a VPN or network
+// change closes nothing): so the connection counts as live only while tavya
+// is heard from (`lastHeard`), and a socket that goes quiet, does not open in
+// time, or does not answer our ping after Chrome reports a network change is
+// dropped here and replaced through the same backoff.
+let socket, connecting, retryMs = 1000, retryTimer, lastHeard = 0, probing;
+/** Whether tavya is really there: an open socket heard from within HEARD_WITHIN_MS (the popup, the badge and the requests read this). */
+const live = () => socket?.readyState === 1 && Date.now() - lastHeard <= HEARD_WITHIN_MS;
+
+/** What the popup shows (it re-renders on every storage change): connected, or since when not, and why. */
+async function linkState(online, why) {
+  const { link } = await chrome.storage.session.get('link');
+  if (online === !!link?.online && (online || link?.why === why)) return;
+  await chrome.storage.session.set({ link: online ? { online, since: Date.now() } : { online, since: link?.online === false ? link.since : Date.now(), why } });
+}
+
+/** The next try at a random moment within the backoff (full jitter, at least 0.5 s): browsers dropped together (a tavya deploy) do not all come back at once. */
+function retry() {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => { retryTimer = undefined; void connect(); }, 500 + Math.random() * (retryMs - 500));
+  retryMs = Math.min(retryMs * 2, 60_000);
+}
+
+/**
+ * Give up on this socket now: its handlers go first, so a dead socket that
+ * finishes closing minutes later changes nothing, and the next one is tried
+ * through the backoff (unless signed out). What waited on it fails at once.
+ */
+function drop(ws, code, why, again = true) {
+  if (socket !== ws) return;
+  socket = undefined;
+  ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+  try { ws.close(code, why); } catch {}
+  for (const [id, waiting] of asked) { clearTimeout(waiting.timer); waiting.reject(new Error('Not connected to tavya')); asked.delete(id); }
+  void linkState(false, why);
+  void badge();
+  if (again) retry();
+}
+
+/** The heartbeat: a socket open but silent past HEARD_WITHIN_MS, or still opening past OPEN_WITHIN_MS, is dead. */
+function check() {
+  const ws = socket;
+  // None: the backoff's next try is pending (or, the worker having slept, gone with it).
+  if (!ws) { if (!retryTimer) void connect(); return; }
+  if (ws.readyState === 0 && Date.now() - ws.startedAt > OPEN_WITHIN_MS) drop(ws, 4000, 'did not open');
+  else if (ws.readyState === 1 && Date.now() - lastHeard > HEARD_WITHIN_MS) drop(ws, 4000, 'no heartbeat');
+  else if (ws.readyState > 1) drop(ws, 4000, 'closed');
+}
+
+/**
+ * Chrome says the network changed (back online, another connection type): the
+ * old route may be gone. Our own ping must be answered within PROBE_MS, or the
+ * socket is replaced. A socket that still works is kept (a false alarm costs
+ * one round trip, not a reconnect).
+ */
+function networkChanged() {
+  const ws = socket;
+  if (!ws || ws.readyState !== 1) return void connect(true);
+  if (probing) return;
+  const sent = Date.now();
+  probing = setTimeout(() => { probing = undefined; if (socket === ws && lastHeard < sent) drop(ws, 4000, 'network changed'); }, PROBE_MS);
+  try { ws.send(JSON.stringify({ type: 'ping' })); } catch { drop(ws, 4000, 'network changed'); }
+}
+
 async function connect(now = false) {
   if (connecting || (socket && socket.readyState <= 1)) return;
   connecting = true;
   try {
     const { server } = await local('server');
     const token = await accessToken().catch(() => undefined);
-    if (!token || !server) return;
+    if (!server) return;
+    // Signed in, but no token now (no network, tavya unreachable): tried again through the backoff.
+    if (!token) { if ((await local('auth')).auth?.refresh) { void linkState(false, 'unreachable'); retry(); } return; }
+    if (socket && socket.readyState <= 1) return;
     const url = `${server.replace(/^http/, 'ws')}/ws/browser`;
     const ws = new WebSocket(url, [PROTOCOL, token]);
+    ws.startedAt = Date.now();
     socket = ws;
     ws.onopen = async () => {
-      retryMs = 1000;
-      const { stopped = false } = await local('stopped');
+      lastHeard = Date.now();
+      const { stopped = false, resumed } = await local(['stopped', 'resumed']);
       const map = await agents();
+      // `policy.decide`: it asks tavya (decide()) before every action its rules flag, and acknowledges each policy it is sent.
+      // `resumed`: the person let agents back in while tavya was out of reach; `of` names the stop they lifted (tavya's own time for it).
       ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped,
+        ...(!stopped && resumed ? { resumed } : {}), policy: { decide: 1 },
+        // `credentials`: it types vault values tavya sends (fill_credential), checking the field's own frame first.
+        // `receipts`: it keeps what each command did, and says so when asked (`result-of`) after a drop.
+        capabilities: { credentials: 1, receipts: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
-    ws.onmessage = (event) => { void onMessage(ws, event.data); };
-    ws.onclose = () => {
-      if (socket === ws) socket = undefined;
-      void badge();
-      clearTimeout(retryTimer);
-      retryTimer = setTimeout(() => connect(), retryMs);
-      retryMs = Math.min(retryMs * 2, 60_000);
+    ws.onmessage = (event) => {
+      lastHeard = Date.now();
+      // tavya's first answer: connected for real (and the backoff starts over).
+      if (retryMs !== 1000) retryMs = 1000;
+      void linkState(true);
+      void onMessage(ws, event.data);
+    };
+    ws.onclose = (event) => {
+      // tavya restarting (a deploy): every browser comes back, spread over the first few seconds.
+      if (BUSY_CODES.has(event.code) && socket === ws) retryMs = Math.max(retryMs, BUSY_RETRY_MS);
+      drop(ws, 1000, event.code === 1000 ? 'closed' : `closed (${event.code})`);
     };
   } finally { connecting = false; if (now) void badge(); }
 }
@@ -150,7 +249,7 @@ const reply = (ws, message) => { if (ws.readyState === 1) ws.send(JSON.stringify
 /** Ask tavya something over the socket and wait for its answer. */
 const asked = new Map();
 function request(op, args = {}, ms = 30_000) {
-  if (socket?.readyState !== 1) return Promise.reject(new Error('Not connected to tavya'));
+  if (!live()) return Promise.reject(new Error('Not connected to tavya'));
   const id = crypto.randomUUID();
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { asked.delete(id); reject(new Error('tavya did not answer in time')); }, ms);
@@ -159,33 +258,98 @@ function request(op, args = {}, ms = 30_000) {
   });
 }
 
+/** A request sent again once, with the same arguments, if tavya dropped before answering it (it must be one tavya answers once). */
+async function requestAgain(op, args, ms) {
+  try { return await request(op, args, ms); } catch (error) {
+    if (!/Not connected|did not answer/.test(String(error?.message))) throw error;
+    const until = Date.now() + GIVE_RECONNECT_MS;
+    while (!live() && Date.now() < until) { if (!socket && !retryTimer) void connect(); await new Promise((resolve) => setTimeout(resolve, 1000)); }
+    return await request(op, args, ms);
+  }
+}
+
 async function onMessage(ws, data) {
   let message;
   try { message = JSON.parse(data); } catch { return; }
   if (message.type === 'ping') return reply(ws, { type: 'pong' });
+  if (message.type === 'pong') return;
   if (message.type === 'response' && asked.has(message.id)) {
     const waiting = asked.get(message.id);
     asked.delete(message.id);
     clearTimeout(waiting.timer);
     return message.ok ? waiting.resolve(message.data) : waiting.reject(new Error(message.error || 'failed'));
   }
+  if (message.type === 'result-of') {
+    // Storage failing to read is no receipt: tavya then says "check the page" (the safe side).
+    const data = await receiptOf(String(message.of ?? '')).catch((error) => { console.warn('[tavya] receipt unreadable', error); return { receipt: 'unknown' }; });
+    return reply(ws, { type: 'result', id: message.id, ok: true, data });
+  }
   if (message.type === 'welcome' || message.type === 'policy') {
     await setLocal({ user: message.user ?? (await local('user')).user, policy: message.policy, consoleHosts: message.consoleHosts ?? [] });
+    // tavya has spoken on stopping: a Resume made while away is settled (taken, or a newer stop made elsewhere wins).
+    if (message.policy) await chrome.storage.local.remove('resumed');
     if (message.policy?.stopped && !(await local('stopped')).stopped) await stopAll('stopped from tavya', false);
     if (message.policy && !message.policy.stopped && (await local('stopped')).stopped) await setLocal({ stopped: false });
+    // Held from now on: until tavya hears this, it treats every action from this browser as one to ask about.
+    if (message.policy?.policyVersion !== undefined) reply(ws, { type: 'policy-ack', version: message.policy.policyVersion });
     return badge();
   }
   if (message.type === 'command') {
     const started = Date.now();
+    const kept = typeof message.id === 'string' && !READS.has(message.name) && message.task?.id;
+    if (kept) await keepReceiptOrSay(message.id, { state: 'running' });
+    let answer;
     try {
-      const data = await run(message);
-      reply(ws, { type: 'result', id: message.id, ok: true, data });
+      answer = { type: 'result', id: message.id, ok: true, data: await run(message) };
     } catch (error) {
-      reply(ws, { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra });
+      answer = { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra };
     } finally {
       if (Date.now() - started > 0) void badge();
     }
+    if (kept) await keepReceiptOrSay(message.id, { state: 'done', answer });
+    // On the socket it came on: if that one died meanwhile, tavya asks the one that is back (`result-of`).
+    reply(ws, answer);
   }
+}
+
+// ── receipts (wiki features/person-devices § 3) ─────────────────────────────
+// What each command that acts did, kept in session storage (it outlives the
+// service worker, not the browser): after a drop, tavya asks for a command's
+// receipt instead of sending a click twice. A command still running is waited
+// for; one whose run this service worker never finished (it was stopped) has no
+// receipt, and the agent checks the page.
+const running = new Map();
+let receiptsWrite = Promise.resolve();
+function keepReceipt(id, receipt) {
+  if (receipt.state === 'running') { let done; running.set(id, { promise: new Promise((resolve) => { done = resolve; }), done }); }
+  else { running.get(id)?.done(); running.delete(id); }
+  const next = receiptsWrite.then(async () => {
+    const { receipts = {} } = await chrome.storage.session.get('receipts');
+    receipts[id] = { ...receipt, at: Date.now() };
+    const ids = Object.keys(receipts).sort((a, b) => receipts[a].at - receipts[b].at);
+    for (const old of ids.slice(0, Math.max(0, ids.length - RECEIPTS_KEPT))) delete receipts[old];
+    await chrome.storage.session.set({ receipts });
+  });
+  receiptsWrite = next.catch(() => {});
+  return next;
+}
+
+// A receipt that cannot be written (session storage full, a storage error) never
+// keeps a command from running or its answer from being sent. 'running' not kept =
+// no receipt: a later result-of says 'unknown' and the agent checks the page;
+// 'done' not kept leaves 'running' = 'interrupted', the same. Neither sends a click twice.
+async function keepReceiptOrSay(id, receipt) {
+  try { await keepReceipt(id, receipt); }
+  catch (error) { console.warn(`[tavya] receipt ${receipt.state} of ${id} not kept`, error); }
+}
+
+async function receiptOf(id) {
+  await receiptsWrite;
+  const read = async () => (await chrome.storage.session.get('receipts')).receipts?.[id];
+  let receipt = await read();
+  if (receipt?.state === 'running' && running.has(id)) { await running.get(id).promise; receipt = await read(); }
+  if (receipt?.state === 'done') return { receipt: 'done', answer: receipt.answer };
+  return { receipt: receipt ? 'interrupted' : 'unknown' };
 }
 
 // ── policy ────────────────────────────────────────────────────────────────
@@ -281,6 +445,7 @@ async function releaseAll(reason) {
 
 async function stopAll(reason, tell = true) {
   await setLocal({ stopped: true });
+  await chrome.storage.local.remove('resumed');
   await releaseAll('stopped');
   await record({ action: 'stop', outcome: reason });
   if (tell && socket?.readyState === 1) socket.send(JSON.stringify({ type: 'stop' }));
@@ -288,11 +453,13 @@ async function stopAll(reason, tell = true) {
 }
 
 async function resume() {
-  await setLocal({ stopped: false });
+  // Away from tavya, the Resume is kept and said in the next hello, naming the stop it lifts.
+  const { policy } = await local('policy');
+  await setLocal({ stopped: false, ...(live() ? {} : { resumed: { of: policy?.stoppedAt ?? null, at: Date.now() } }) });
   const map = await agents();
   for (const task of Object.values(map.tasks)) if (task.groupId !== undefined)
     await chrome.tabGroups.update(task.groupId, { title: `tavya #${task.num ?? '?'}` }).catch(() => {});
-  if (socket?.readyState === 1) socket.send(JSON.stringify({ type: 'resume' }));
+  if (live()) socket.send(JSON.stringify({ type: 'resume' }));
   await badge();
 }
 
@@ -300,7 +467,7 @@ async function badge() {
   const { auth, stopped } = await local(['auth', 'stopped']);
   const map = await agents();
   const count = Object.keys(map.tabs).length;
-  const online = socket?.readyState === 1;
+  const online = live();
   let text = '', color = '#7A6A3A', title = 'tavya';
   if (!auth?.refresh) title = 'tavya — signed out';
   else if (stopped) { text = '■'; color = '#B3261E'; title = 'tavya — agents stopped'; }
@@ -371,12 +538,23 @@ async function unapproved(verdict, site, approved) {
   return actionAsks(await sensitiveSites(), policy, verdict, site);
 }
 
+/** What a flagged action did, for tavya's audit (it checks what ran without its approval). */
+const did = (verdict, site) => verdict ? { did: { kind: verdict.kind, label: verdict.label, site } } : {};
+
 /** `rules`: these rules judged it (tavya re-judges an older extension's). A payment says what totals the page shows, for a spend the person approved. */
 async function needsApproval(verdict, site, extra = {}, tabId) {
   const totals = verdict.kind === 'purchase' && tabId !== undefined
     ? await cdp.evaluate(tabId, `(${cdp.PAGE_TOTAL.toString()})()`).catch(() => undefined) : undefined;
   return refuse(`Asks the person first: this ${CONSEQUENCES[verdict.kind]} (${verdict.why}).`,
     { code: 'needs_approval', kind: verdict.kind, label: verdict.label, site, rules: RULES, ...(Array.isArray(totals) ? { totals } : {}), ...extra });
+}
+
+/** What an action would land on (DESCRIBE), with a value tavya filled from the vault never among its words (a card or the log shows them). */
+async function describe(tabId, backendNodeId) {
+  const described = await cdp.callOn(tabId, backendNodeId, cdp.DESCRIBE);
+  if (described?.label) described.label = await cdp.shown(tabId, described.label);
+  if (described?.form?.submitLabel) described.form.submitLabel = await cdp.shown(tabId, described.form.submitLabel);
+  return described;
 }
 
 async function node(tabId, uid) {
@@ -484,14 +662,14 @@ async function act(name, args, task, approved, logged) {
       const { tabId, pageId } = await page(task, args.page_id);
       const { site } = await checkPage(tabId);
       const target = await node(tabId, args.uid);
-      const described = await cdp.callOn(tabId, target, cdp.DESCRIBE);
+      const described = await describe(tabId, target);
       const verdict = classifyAction('click', described, args.consequence);
       if (verdict && verdict.kind === 'upload') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
       if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
       await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
       const result = await outcome(tabId, pageId);
       await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-      return { ...result, clicked: described.label || described.tag };
+      return { ...result, clicked: described.label || described.tag, ...did(verdict, site) };
     }
     case 'fill': {
       const { tabId, pageId } = await page(task, args.page_id);
@@ -500,7 +678,7 @@ async function act(name, args, task, approved, logged) {
       const targets = [];
       for (const element of elements) {
         const target = await node(tabId, element.uid);
-        const described = await cdp.callOn(tabId, target, cdp.DESCRIBE);
+        const described = await describe(tabId, target);
         // Ticking a box is a click on it.
         const verdict = classifyAction('fill', described, undefined)
           ?? (/^(checkbox|radio)$/.test(described.inputType ?? '') || /checkbox|switch|radio/.test(described.role ?? '') ? classifyAction('click', described, undefined) : undefined);
@@ -511,6 +689,34 @@ async function act(name, args, task, approved, logged) {
       await logged(site, 'done');
       return { ...(await pageInfo(tabId, pageId)), filled: targets.length };
     }
+    case 'fill_credential': {
+      // A vault value tavya sends (never the agent): typed only into a text field whose own frame is on one of the
+      // item's domains, checked in that frame at the moment of writing. Refused → the value is dropped, nothing typed.
+      // Without `value`, only checked (tavya then resolves the value and sends it).
+      const { tabId, pageId } = await page(task, args.page_id);
+      const { site } = await checkPage(tabId);
+      const target = await node(tabId, args.uid);
+      const domains = Array.isArray(args.domains) ? args.domains.map(String).filter(Boolean) : [];
+      if (!domains.length) throw refuse('No domains to check the field against.', { code: 'bad_request' });
+      const described = await describe(tabId, target).catch(() => undefined);
+      if (!described) throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
+      // Asked about as typing it would be: a sign-in form's password never asks, a change-password form does.
+      const verdict = classifyAction('fill', described, undefined);
+      if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
+      const value = typeof args.value === 'string' ? args.value : null;
+      const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true);
+      if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
+      if (written?.error === 'not_text') throw refuse('That element is not a text field.', { code: 'bad_request' });
+      if (written?.error === 'insecure') throw refuse(`Refused: the field's page (${written.origin}) is not https.`, { code: 'origin_mismatch', origin: written.origin });
+      if (written?.error || !written?.origin) {
+        throw refuse(`Refused: the field is on ${written?.origin ?? 'another page'}, which is not one of the credential's sites (${domains.join(', ')}).`,
+          { code: 'origin_mismatch', origin: written?.origin ?? '' });
+      }
+      if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin };
+      if (args.secret === true) await cdp.remember(tabId, target, value);
+      await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
+      return { ...(await pageInfo(tabId, pageId)), filled: true, origin: written.origin, ...(written.masked ? { masked: true } : {}), ...did(verdict, site) };
+    }
     case 'type_text': {
       const { tabId, pageId } = await page(task, args.page_id);
       const { site } = await checkPage(tabId);
@@ -518,13 +724,13 @@ async function act(name, args, task, approved, logged) {
       if (args.key) {
         const { key, modifiers } = cdp.parseKey(args.key);
         const active = await cdp.activeNode(tabId);
-        const described = active ? await cdp.callOn(tabId, active, cdp.DESCRIBE) : { tag: 'body' };
+        const described = active ? await describe(tabId, active) : { tag: 'body' };
         const verdict = classifyAction('key', { ...described, key, modifiers }, args.consequence);
         if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, args.text ? { typed: true } : {}, tabId);
         await cdp.press(tabId, args.key);
         const result = await outcome(tabId, pageId);
         await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-        return result;
+        return { ...result, ...did(verdict, site) };
       }
       await logged(site);
       return await pageInfo(tabId, pageId);
@@ -570,7 +776,7 @@ async function act(name, args, task, approved, logged) {
       if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
       await cdp.upload(tabId, target, name, String(args.type ?? ''), String(args.data ?? ''));
       await logged(site, approved ? 'done (approved)' : 'done', 'upload');
-      return { ...(await pageInfo(tabId, pageId)), uploaded: name };
+      return { ...(await pageInfo(tabId, pageId)), uploaded: name, ...did(verdict, site) };
     }
     default:
       throw refuse(`Unknown action ${name}`, { code: 'bad_request' });
@@ -595,6 +801,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     // The page itself opens a tab (a link to a new tab, window.open): tabs.onCreated claims it for the agent.
     entry.openedAt = Date.now();
     for (const waiter of entry.openWaiters.splice(0)) waiter();
+  } else if (method === 'Page.frameNavigated' && !params.frame?.parentId) {
+    // Another document in the tab (a reload too): what was filled there is gone with it.
+    cdp.forgetSecrets(tabId);
   } else if (method === 'Page.frameStartedLoading' && params.frameId === entry.mainFrameId) {
     entry.loading = true;
   } else if ((method === 'Page.loadEventFired') || (method === 'Page.frameStoppedLoading' && params.frameId === entry.mainFrameId)) {
@@ -611,7 +820,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     void (async () => {
       const { site } = await checkPage(tabId).catch(() => ({ site: '' }));
       const { policy } = await local('policy');
-      if (site && siteRule(policy, site).downloads) return;
+      // `downloads: 'allow'`: tavya's decide() lets every task here download, on any site it may open.
+      if (site && (policy?.downloads === 'allow' || siteRule(policy, site).downloads)) return;
       entry.notes.push(`A download (${params.suggestedFilename || 'a file'}) was stopped: downloads are off for ${site || 'this site'}. The person can turn them on for it in the extension.`);
       blockDownload(params.url);
     })();
@@ -695,11 +905,16 @@ chrome.windows.onRemoved.addListener((windowId) => { void changeAgents((value) =
 // Idle tabs are detached, so Chrome's debugging bar shows only while an agent is at work.
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== 'tick') return;
-  void connect();
+  check();
   for (const [tabId, entry] of cdp.tabs) if (entry.attached && Date.now() - (entry.lastAt ?? 0) > IDLE_DETACH_MS) void cdp.detach(tabId);
 });
 chrome.alarms.create('tick', { periodInMinutes: 0.5 });
 chrome.runtime.onStartup.addListener(() => { void connect(); void badge(); });
+// The heartbeat while the worker runs (tavya's pings every 20 s keep it running while connected; the alarm wakes it otherwise).
+setInterval(check, CHECK_MS);
+// Chrome noticed the network change (back online; another network, or a VPN switched): check the socket now.
+self.addEventListener('online', networkChanged);
+navigator.connection?.addEventListener?.('change', networkChanged);
 chrome.runtime.onInstalled.addListener(() => { void connect(); void badge(); });
 
 // ── giving a site's sign-in to a task (wiki features/browser-extension § Sign-in handover) ──
@@ -760,7 +975,8 @@ async function giveOnce() {
         fitted = fitSession(fitted.saved, { limit });
       }
     }
-    const answer = await request('handover-give', { taskId, site, scope, ...body }, 60_000);
+    // Sent again once after a drop, under the same giveId: tavya answers it once (never a second sign-in).
+    const answer = await requestAgain('handover-give', { taskId, site, scope, giveId: crypto.randomUUID(), ...body }, 60_000);
     return await finish({ given: answer.given, omitted: [...omitted, ...fitted.omitted], cookies: fitted.saved.cookies.length });
   } catch (error) {
     return await finish({ error: String(error?.message ?? error) });
@@ -782,7 +998,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const { auth, user, server, stopped, policy, log = [] } = await local(['auth', 'user', 'server', 'stopped', 'policy', 'log']);
         const map = await agents();
         const here = message.url ? await access(message.url) : undefined;
-        return { signedIn: !!auth?.refresh, user, server: server ?? DEFAULT_SERVER, online: socket?.readyState === 1, stopped: !!stopped,
+        return { signedIn: !!auth?.refresh, user, server: server ?? DEFAULT_SERVER, online: live(), link: (await chrome.storage.session.get('link')).link ?? null, stopped: !!stopped,
           tabs: Object.keys(map.tabs).length, tasks: Object.values(map.tasks).map((t) => ({ num: t.num, title: t.title })),
           policy: policy ?? { sites: {}, otherSites: 'allow' }, here, log: log.slice(0, 30) };
       }
@@ -810,7 +1026,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         return answer;
       }
       case 'set-site': case 'set-other-sites': {
-        if (socket?.readyState !== 1) throw new Error('Not connected to tavya');
+        if (!live()) throw new Error('Not connected to tavya');
         socket.send(JSON.stringify(message.type === 'set-site' ? { type: 'set-site', site: message.site, rule: message.rule } : { type: 'set-other-sites', value: message.value }));
         return { ok: true };
       }

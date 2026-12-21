@@ -294,8 +294,10 @@ describe('resumable uploads (tus 1.0)', () => {
     // Upkeep forgets the anchor the second part replaced, never the current one, and a prune runs at once: no waiting for uploads.
     expect(await f.resources.restic.forget(repository, [second])).toBe(0);
     await f.resources.maintainRepositories();
-    await f.store.kvSet(`restic-prune:${repository.name}`, String(Date.now()));
-    expect(await f.resources.pruneRepositories()).toBe(1);
+    // A replaced anchor counts as no garbage (the new one holds its blobs); a prune asked for now runs.
+    expect(await f.store.repositoryPruneStates([repository.name])).toEqual([]);
+    await f.store.markRepositoryGarbage(repository.name, { unestimated: 1 });
+    expect(await f.resources.pruneResources([f.data.id])).toBe(1);
     const snapshots = await f.files('snapshots');
     expect(snapshots).not.toContain(first);
     expect(snapshots).toContain(second);
@@ -317,7 +319,10 @@ describe('resumable uploads (tus 1.0)', () => {
     const withDropped = await f.files('data');
     expect((await f.terminate(dropped)).status).toBe(204);
     expect((await f.head(dropped)).status).toBe(404);
-    await f.resources.maintainRepositories();
+    // Counted as the bytes it received: too little to prune today, so the week's bound reclaims it.
+    expect((await f.store.repositoryPruneStates([repository.name]))[0]!.estimateBytes).toBe(3 * 1024 * 1024);
+    expect((await f.resources.maintainRepositories()).pruned).toBe(0);
+    expect(await f.resources.pruneRepositories({ now: Date.now() + 8 * 86_400_000 })).toBe(1);
     expect((await f.files('data')).length).toBeLessThan(withDropped.length);
     // Left alone past its expiry: upkeep reclaims it the same way.
     const left = await f.created(4 * 1024 * 1024, { path: 'site/data/raw/left.bin' });
@@ -327,6 +332,7 @@ describe('resumable uploads (tus 1.0)', () => {
     expect((await f.patch(left, 3 * 1024 * 1024, Buffer.alloc(10))).status).toBe(410);
     await f.resources.maintainRepositories();
     expect((await f.head(left)).status).toBe(404);
+    expect(await f.resources.pruneRepositories({ now: Date.now() + 8 * 86_400_000 })).toBe(1);
     expect((await f.files('data')).length).toBeLessThan(withLeft.length);
     expect((await f.files('data')).length).toBeGreaterThanOrEqual(before.length);
     expect(await f.read('site/data/raw/kept.bin')).toEqual(file);
@@ -379,8 +385,8 @@ const postgres = process.env.KARMAX_TEST_POSTGRES_URL;
     const location = await f.created(file.length, { path: 'site/data/raw/pg.bin' });
     expect((await f.patch(location, 0, file.subarray(0, 1_000_000))).status).toBe(204);
     // A real prune between parts: the anchor keeps what the first part stored.
-    await f.store.kvSet(`restic-prune:${f.data.id}@default`, String(Date.now()));
-    expect(await f.resources.pruneRepositories()).toBe(1);
+    await f.store.markRepositoryGarbage(`${f.data.id}@default`, { unestimated: 1 });
+    expect(await f.resources.pruneResources([f.data.id])).toBe(1);
     await patchThenDrop(`${f.server.url}${location}`, f.maintainer, 1_000_000, file.subarray(1_000_000), 2 * 1024 * 1024);
     let kept = 0;
     await eventually(async () => (kept = await f.offset(location)) > 1_000_000 && (await f.patch(location, kept, Buffer.alloc(0))).status === 204);

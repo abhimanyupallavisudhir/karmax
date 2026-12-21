@@ -151,8 +151,10 @@
   // How tavya compares, on the landing and on /compare: grouped rows in three tones.
   // 'yes' is green ✓; ['partial', 'text'] is amber: most of it, in a weaker form (owner's
   // list, 2026-12-15: 'fixed harness', 'env vars only', 'no versions', 'no blind-use',
-  // 'extension only'); 'no' is red ✕, and a bare string is a red shortfall: what it offers
-  // falls short of the row (e.g. 'personal only'). ['yes', 'text'] is a green ✓ with a qualifier.
+  // 'extension only'; 2026-12-20, the Memory row only: 'personal only', 'alpha plugin';
+  // and Devin's vault, close to blind use but with no password-manager link: 'no 1Password');
+  // 'no' is red ✕, and a bare string is a red shortfall: what it offers falls short of
+  // the row (e.g. 'personal only' for team workspaces). ['yes', 'text'] is a green ✓ with a qualifier.
   const partial = (text) => ['partial', text];
   const compareGroups = [
     ['Models & teams', [
@@ -163,10 +165,10 @@
     ['Beyond Git', [
       ['.env & key files put back in place', { tavya: 'yes', claude: partial('env vars only'), codex: partial('env vars only'), devin: partial('env vars only'), cursor: partial('env vars only'), paperclip: 'local only' }],
       ['Versioned large files, datasets & databases', { tavya: 'yes', claude: partial('no versions'), codex: 'no', devin: 'no', cursor: 'no', paperclip: 'no' }],
-      ['Shared project & org Memory for agents', { tavya: 'yes', claude: 'personal only', codex: 'no', devin: 'personal only', cursor: 'no', paperclip: 'alpha plugin' }],
+      ['Shared project & org Memory for agents', { tavya: 'yes', claude: partial('personal only'), codex: 'no', devin: partial('personal only'), cursor: 'no', paperclip: partial('alpha plugin') }],
     ]],
     ['Real-world agency', [
-      ['Blind-use vault + 1Password / Bitwarden / pass', { tavya: 'yes', claude: 'no', codex: partial('no blind-use'), devin: partial('no blind-use'), cursor: 'no', paperclip: 'BYO service' }],
+      ['Blind-use vault + 1Password / Bitwarden / pass', { tavya: 'yes', claude: 'no', codex: partial('no blind-use'), devin: partial('no 1Password'), cursor: 'no', paperclip: 'BYO service' }],
       ['Agent mailbox (create & verify accounts)', { tavya: 'yes', claude: 'no', codex: 'no', devin: 'no', cursor: 'no', paperclip: 'BYO service' }],
       ['Payment cards with task budgets & approval', { tavya: 'yes', claude: 'no', codex: 'asks each time', devin: 'no', cursor: 'no', paperclip: 'no' }],
       ['Your own browser & residential IP relay', { tavya: 'yes', claude: partial('extension only'), codex: 'no', devin: 'no', cursor: 'no', paperclip: 'no' }],
@@ -264,6 +266,7 @@
     ]],
     ['Who decides', [
       ['responder', 'Responder', 'Answers when a task’s agent asks something. You by default, or an agent. A sub-task’s parent answers for it.'],
+      ['autonomy', 'Autonomy', 'How much agents do as you without asking: Do, your Authorizer decides, or Ask me, for each kind of action. A task can be stricter, never looser.', 'params.autonomy, /api/user/autonomy, preset, exception, Always ▾'],
       ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for access, vault items or money: its creator, or people, teams or agents you name. If they can’t, everyone who can is asked.', 'params.authorizer, Approve all I hold'],
       ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back.', 'Review route, confirm (API, CLI)'],
       ['request', 'Request', 'An agent asks for something it wasn’t given: access, a vault item, an app or money. Each says who decides it, and why.', 'approval, Access request, permission request, authorization request'],

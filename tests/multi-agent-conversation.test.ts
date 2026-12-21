@@ -315,10 +315,13 @@ describe('software-dev 1.27: one conversation, several agents (real Temporal + g
   });
 
   /** krmax#752: the Agent said "waiting on the tests, then I'll open the PR"
-   * and paused on its job; tavya put that in its owner's For me as "Mentioned".
-   * Whether a reply needs anyone's attention is the agent's call: notify, or a
-   * needs_input pause. Otherwise it is in the conversation and alerts nobody. */
-  it('a reply to a person does not mention them when the Agent then pauses', async () => {
+   * and paused on its job; tavya put that in its owner's For me as "Mentioned",
+   * so such replies came to mention nobody, the agent to notify. Agents didn't:
+   * on pramana#231 answers to the owner's questions reached nobody (0 of 143
+   * such replies in a week were notified). A reply the task goes on from
+   * without asking is news to the people it answers: listed until read,
+   * ringing nothing, replaced by a later ask. */
+  it('a reply to a person reaches them as news when the Agent then pauses', async () => {
     const repo = await h.makeRepo('pause-reply');
     const taskId = newId('task');
     const handle = await start(taskId, { ...input({ taskId, repo, title: 'PauseReply', prompt: 'Start.\n@incomplete' }), waitMinuteMs: 60_000 });
@@ -327,14 +330,36 @@ describe('software-dev 1.27: one conversation, several agents (real Temporal + g
       text: 'Why is pigeon missing?\n@pause 30' });
     await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 20_000 }).toBe('timer');
     const reply = (await view(handle)).messages.at(-1);
-    expect(reply).toMatchObject({ role: 'agent', text: expect.stringContaining('Pausing for 30 min') });
-    expect(reply.to).toBeUndefined();
-    expect(await h.store.eventsOfType(taskId, ['task.mentioned'])).toEqual([]);
+    expect(reply).toMatchObject({ role: 'agent', text: expect.stringContaining('Pausing for 30 min'), to: ['user:bea'] });
+    expect((await h.store.eventsOfType(taskId, ['task.mentioned'])).map((e: any) => e.payload))
+      .toEqual([expect.objectContaining({ recipients: ['user:bea'], by: 'agent:do', messageId: reply.id, ask: false })]);
     await handle.signal('cancel');
     await handle.result();
   });
 
-  it('a reply to a person does not mention them when the Agent then waits on its sub-tasks', async () => {
+  it('a reply to a person who interrupted the Agent’s pause is news, and the pause goes on', async () => {
+    const repo = await h.makeRepo('interrupt-reply');
+    const taskId = newId('task');
+    // The current version: a pause goes on after the turn that answers a message.
+    const handle = await h.client.workflow.start('softwareDev@1.30.0', { taskQueue: TASK_QUEUE, workflowId: taskId,
+      args: [{ ...input({ taskId, repo, title: 'InterruptReply', prompt: 'Build.\n@pause 30' }), waitMinuteMs: 60_000 }] });
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 20_000 }).toBe('timer');
+    const until = (await view(handle)).waitingFor.until;
+    expect(await h.store.eventsOfType(taskId, ['task.mentioned'])).toEqual([]);
+    await handle.signal('followUp', { id: 'u-bea', role: 'user', author: 'user:bea', authorLabel: 'Bea', ts: Date.now(),
+      text: 'How is it going?\n@incomplete' });
+    await expect.poll(async () => (await view(handle)).messages.at(-1), { timeout: 20_000 })
+      .toMatchObject({ role: 'agent', to: ['user:bea'] });
+    // The same pause, to its deadline (re-derived from the minutes left, so within a few ms).
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 10_000 }).toBe('timer');
+    expect(Math.abs((await view(handle)).waitingFor.until - until)).toBeLessThan(1_000);
+    expect((await h.store.eventsOfType(taskId, ['task.mentioned'])).map((e: any) => e.payload))
+      .toEqual([expect.objectContaining({ recipients: ['user:bea'], ask: false })]);
+    await handle.signal('cancel');
+    await handle.result();
+  });
+
+  it('a reply to a person reaches them as news when the Agent then waits on its sub-tasks', async () => {
     const repo = await h.makeRepo('subtasks-reply');
     const taskId = newId('task');
     const handle = await start(taskId, input({ taskId, repo, title: 'SubtasksReply', prompt: 'Start.\n@incomplete' }));
@@ -342,11 +367,31 @@ describe('software-dev 1.27: one conversation, several agents (real Temporal + g
     await handle.signal('followUp', { id: 'u-bea', role: 'user', author: 'user:bea', authorLabel: 'Bea', ts: Date.now(),
       text: 'Split it up.\n@subtask Child :: Work.\\n@sleep 60000\n@wait' });
     await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('subtask');
-    expect((await view(handle)).messages.findLast((m: any) => m.role === 'agent').to).toBeUndefined();
-    expect(await h.store.eventsOfType(taskId, ['task.mentioned'])).toEqual([]);
+    expect((await view(handle)).messages.findLast((m: any) => m.role === 'agent').to).toEqual(['user:bea']);
+    expect((await h.store.eventsOfType(taskId, ['task.mentioned'])).map((e: any) => e.payload))
+      .toEqual([expect.objectContaining({ recipients: ['user:bea'], ask: false })]);
     await handle.signal('cancel');
     await handle.result();
   }, 60_000);
+
+  it('a reply whose turn goes to Review is news to whoever Review does not ask', async () => {
+    const repo = await h.makeRepo('review-reply');
+    const taskId = newId('task');
+    // Since 1.30 a turn that asks nothing is its report: Review, which asks the creator.
+    const handle = await h.client.workflow.start('softwareDev@1.30.0', { taskQueue: TASK_QUEUE, workflowId: taskId,
+      args: [input({ taskId, repo, title: 'ReviewReply', prompt: 'Start.\n@incomplete' })] });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 20_000 }).toBe('review');
+    expect(await h.store.eventsOfType(taskId, ['task.mentioned'])).toEqual([]);
+    await handle.signal('followUp', { id: 'u-bea', role: 'user', author: 'user:bea', authorLabel: 'Bea', ts: Date.now(),
+      text: 'Which one is it?\n@say The second.\n@incomplete' });
+    await expect.poll(async () => (await view(handle)).messages.at(-1), { timeout: 20_000 })
+      .toMatchObject({ role: 'agent', text: 'The second.', to: ['user:bea'] });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 20_000 }).toBe('review');
+    expect((await h.store.eventsOfType(taskId, ['task.mentioned'])).map((e: any) => e.payload))
+      .toEqual([expect.objectContaining({ recipients: ['user:bea'], ask: false })]);
+    await handle.signal('cancel');
+    await handle.result();
+  });
 
   it('a needs_input pause answering a person asks them too', async () => {
     const repo = await h.makeRepo('pause-ask');

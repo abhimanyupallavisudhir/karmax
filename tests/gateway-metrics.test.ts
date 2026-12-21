@@ -6,6 +6,7 @@ import { countStoreFailure, storeMetricsSnapshot } from '../src/store/transactio
 it('bounds labels, omits sensitive URL values, and counts completion/abort only once', () => {
   const metrics = new GatewayMetrics();
   try {
+    const before = metrics.prometheus().length;
     for (let i = 0; i < 500; i++) {
       const end = metrics.begin(`/api/tasks/private-${i}?token=secret-${i}`);
       end(i % 2 ? 200 : 499); end(500);
@@ -15,8 +16,10 @@ it('bounds labels, omits sensitive URL values, and counts completion/abort only 
     expect(output).toContain('karmax_http_request_duration_seconds_count{route="task"} 500');
     expect(output).toContain('karmax_http_errors_total{route="task"} 250');
     expect(output).not.toMatch(/private-|secret-|NaN|Infinity/);
-    // HTTP routes plus the fixed block of Store timings for two processes.
-    expect(output.length).toBeLessThan(10_000);
+    // 500 distinct paths add one route's series (about 1.3 KB), not 500. Measured
+    // against this process's own output before them: the Store and derivation
+    // blocks hold whatever earlier test files in the same process recorded.
+    expect(output.length - before).toBeLessThan(2_500);
   } finally { metrics.close(); }
 });
 
@@ -116,4 +119,41 @@ it('counts console tabs and requests as current, outdated or unknown, with bound
     expect(output).toContain('karmax_console_tabs{build="outdated"} 1\n');
     expect(output).toContain('karmax_console_tabs{build="current"} 0\n');
   } finally { metrics.close(); }
+});
+
+it('reports derivation jobs from the worker child that runs the queue, and each process\'s readers (wiki ops/deriver)', async () => {
+  const { DeriveMetrics, deriveProcessSnapshot, deriveProcessSnapshotFrom } = await import('../src/platform/derive-metrics.js');
+  // A deriver name only this child has: the suite shares one process, whose own totals hold earlier files' jobs.
+  const child = new DeriveMetrics();
+  child.record('child-ocr', { open: 200, extract: 1_500, write: 20 }, true);
+  child.record('child-ocr', { open: 300 }, false);
+  // What the child sends with its heartbeat, through IPC (JSON) and the supervisor's check.
+  const sent = deriveProcessSnapshotFrom(JSON.parse(JSON.stringify({ ...deriveProcessSnapshot(child), pools: { indexBytes: 4096, repositories: 2, forcedEvictions: 1 } })))!;
+  expect(sent.jobs.derivers['child-ocr']?.jobs).toBe(2);
+  const split = new GatewayMetrics(() => ({ separate: true }));
+  const combined = new GatewayMetrics(() => ({ separate: false }));
+  try {
+    const output = split.prometheus(undefined, sent);
+    expect(output).toContain('karmax_derive_jobs_total{deriver="child-ocr",outcome="ok"} 1');
+    expect(output).toContain('karmax_derive_jobs_total{deriver="child-ocr",outcome="failed"} 1');
+    expect(output).toContain('karmax_derive_step_seconds_count{deriver="child-ocr",step="open"} 2');
+    expect(output).toContain('karmax_derive_step_seconds_bucket{deriver="child-ocr",step="extract",le="2.5"} 1');
+    expect(output).toContain('karmax_restic_pool_index_bytes{process="worker"} 4096');
+    expect(output).toContain('karmax_restic_pool_forced_evictions_total{process="worker"} 1');
+    expect(output).toMatch(/^karmax_restic_pool_index_bytes\{process="gateway"\} \d+$/m);
+    expect(output).toMatch(/^karmax_git_mirror_clones_total\{process="worker"\} \d+$/m);
+    expect(output.match(/^# TYPE karmax_git_mirrors gauge$/gm)).toHaveLength(1);
+    // Before the child's first heartbeat: no job series, nothing invented.
+    expect(split.prometheus()).not.toMatch(/^karmax_derive_jobs_total/m);
+    expect(split.prometheus()).not.toContain('process="worker"');
+    // One combined process runs the queue itself: its own jobs, the child's numbers (stale, from some earlier mode) never.
+    expect(combined.prometheus(undefined, sent)).not.toContain('deriver="child-ocr"');
+    expect(combined.prometheus(undefined, sent)).not.toContain('process="worker"');
+  } finally { split.close(); combined.close(); }
+  // A malformed report reads as nothing, and odd labels never reach the output.
+  expect(deriveProcessSnapshotFrom({ jobs: { derivers: {} }, mirrors: { clones: -1 }, pools: {} })).toBeUndefined();
+  expect(deriveProcessSnapshotFrom('x')).toBeUndefined();
+  const odd = deriveProcessSnapshotFrom({ ...sent, jobs: { derivers: { 'a"}x': sent.jobs.derivers['child-ocr'] } }, mirrors: { ...sent.mirrors, evictions: { 'b"': 3, size: 2 } } })!;
+  expect(Object.keys(odd.jobs.derivers)).toEqual([]);
+  expect(odd.mirrors.evictions).toEqual({ size: 2 });
 });

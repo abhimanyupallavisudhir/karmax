@@ -197,6 +197,11 @@ function noticeText(subject: Record<string, unknown>, organization: string): Ale
     case 'storage': return { title: subject.stage === 'deleted' ? 'Stored data was removed' : 'Free up storage', body: organization };
     case 'compute': return { title: subject.trial ? 'Choose a plan' : 'Add credits', body: organization };
     case 'billing': return { title: 'Update the payment method', body: organization };
+    // A person's one step for their browser or computer (wiki features/person-devices § The ask): one ring however many tasks wait.
+    case 'device': {
+      const n = Array.isArray(subject.tasks) ? subject.tasks.length : 1;
+      return { title: scrubTaskTitle(subject.title) || 'Turn on your device', body: `${n} task${n === 1 ? '' : 's'} waiting · ${organization}` };
+    }
     // Profile → Notifications → Test (#1596): a real ask of the person to themself, through the real path.
     case 'test': {
       const level = ['low', 'normal', 'high', 'critical'].includes(String(subject.urgency)) ? String(subject.urgency) : 'critical';

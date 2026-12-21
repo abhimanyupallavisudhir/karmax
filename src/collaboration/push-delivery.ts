@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE } from '../autonomy/vault-keys.js';
-import type { InboxItem, NativePushDevice, PushSend, PushSendKind, PushSubscriptionRecord } from '../domain/types.js';
+import { urgencyRank, type InboxItem, type NativePushDevice, type PushSend, type PushSendKind, type PushSubscriptionRecord } from '../domain/types.js';
 import type { NativePush } from './native-push.js';
 import type { DesktopPushSockets } from './desktop-push.js';
 import type { Store } from '../store/db.js';
@@ -112,6 +112,8 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     desktop?: DesktopPushSockets;
     fetcher?: typeof fetch;
     log?: (line: string) => void;
+    /** Whether the sign-in that registered a phone holding several accounts is still signed in (TokenAuthority.identitySessionLive). */
+    signInLive?: (signIn: string, userId: string) => Promise<boolean>;
     /** Until when a person counts as at a tavya page (PresenceBoard.activeUntil): their devices wait. */
     presence?: (userId: string) => number | undefined;
     now?: () => number;
@@ -145,7 +147,10 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
           const theirs = await this.devices(userId);
           if (theirs.length) linked.push({ userId, devices: theirs });
         }
-    if (!devices.length && !linked.length) return;
+    // Only a desktop app, closed now: what would ring now is kept, and rings once the app connects (catchUpDesktop).
+    const closedDesktop = !devices.length && !linked.length && inbox.kind !== 'test'
+      && (await store.listPushSubscriptions(inbox.userId)).some((device) => device.kind === 'desktop');
+    if (!devices.length && !linked.length && !closedDesktop) return;
     // Rings now, later or never (src/domain/ring-policy.ts). A test (Profile → Notifications) rings at once.
     const now = this.options.now?.() ?? Date.now();
     const tag = pushTag(inbox.taskId);
@@ -170,6 +175,8 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     const organization = await store.getOrganization(inbox.organizationId);
     const project = envelope.task?.projectId ? await store.getProject(envelope.task.projectId) : undefined;
     const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName(), renotify });
+    // The same decision as a ring now (held: the held delivery comes back; dropped: never kept), then kept for the app.
+    if (closedDesktop) { await this.remember(inbox.userId, message, { inboxId: inbox.id, taskId: inbox.taskId }); return; }
     // A test ask (Profile's Test) is logged as a test: its devices say "Test alert", and it counts against no cap.
     const about = { inboxId: inbox.id, taskId: inbox.taskId, tag, urgency: inbox.urgency, kind: 'ring' as const, ...(inbox.kind === 'test' ? { test: true } : {}) };
     const sends = devices.length ? await this.send(inbox.userId, devices, message, about) : [];
@@ -216,11 +223,69 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     return this.send(userId, devices, message, { test: true, tag: message.tag, urgency, kind: 'test' });
   }
 
+  /**
+   * A desktop app that was closed (or offline) when its person was rung (G10, wiki features/person-devices § 5): once it
+   * connects, each ring of the past day whose ask is still open and that never reached this device is sent to it, once
+   * (the push log then holds it). The message is the one the other devices showed (`push:last:<user>:<tag>`). More than
+   * {@link CATCH_UP_EACH} due: one summary instead ("5 things need you", opening the Inbox), and each tag it covers is
+   * logged against the device (`skipped`, {@link IN_SUMMARY}: no ring of the day's cap), so none is replayed later.
+   */
+  async catchUpDesktop(userId: string, deviceId: string): Promise<number> {
+    const { store, desktop } = this.options;
+    const device = (await store.listPushSubscriptions(userId)).find((entry) => entry.id === deviceId && entry.kind === 'desktop');
+    if (!device || !desktop?.connected(deviceId)) return 0;
+    const now = this.options.now?.() ?? Date.now();
+    const open = new Set(await store.openPushTags(userId));
+    const reached = await store.listPushSends(userId, { deviceId, limit: 500 });
+    const due: Array<{ at: number; message: PushMessage; inboxId?: string; taskId?: string }> = [];
+    for (const { key, value } of await store.kvEntries(lastRingKey(userId, ''))) {
+      let last: { at: number; message: PushMessage; inboxId?: string; taskId?: string } | undefined;
+      try { last = JSON.parse(value); } catch { /* unreadable */ }
+      if (!last || now - last.at > RING_DAY_MS) { await store.kvDelete(key); continue; }
+      const tag = last.message.tag;
+      if (!open.has(tag) || reached.some((send) => send.tag === tag && send.at >= last.at
+        && (send.outcome === 'accepted' || (send.outcome === 'skipped' && send.detail === IN_SUMMARY)))) continue;
+      due.push(last);
+    }
+    const about = (last: (typeof due)[number]) => ({ ...(last.inboxId ? { inboxId: last.inboxId } : {}), ...(last.taskId ? { taskId: last.taskId } : {}),
+      tag: last.message.tag, urgency: last.message.urgency, kind: 'ring' as const });
+    if (due.length <= CATCH_UP_EACH) {
+      let sent = 0;
+      for (const last of due) {
+        const sends = await this.send(userId, [device], { ...last.message, renotify: true }, about(last));
+        if (sends.some((send) => send.outcome === 'accepted')) sent++;
+      }
+      return sent;
+    }
+    const urgency = due.map((last) => last.message.urgency).reduce((a, b) => (urgencyRank(b) > urgencyRank(a) ? b : a));
+    const summary: PushMessage = { title: `${due.length} things need you`, body: await this.options.siteName(), url: '/inbox',
+      tag: CATCH_UP_TAG, urgency, renotify: true };
+    const sends = await this.send(userId, [device], summary, { tag: CATCH_UP_TAG, urgency, kind: 'ring' });
+    if (!sends.some((send) => send.outcome === 'accepted')) return 0;
+    const at = this.options.now?.() ?? Date.now();
+    for (const last of due)
+      await store.recordPushSends(userId, [{ id: newId('pushsend'), deviceId, kind: 'desktop', ...(device.label ? { label: device.label } : {}),
+        service: 'desktop app', outcome: 'skipped', detail: IN_SUMMARY }], { ...about(last), at })
+        .catch((error) => this.options.log?.(`push log not written: ${error instanceof Error ? error.message : String(error)}`));
+    return 1;
+  }
+
   /** The person's devices a push can reach now: browsers, a running desktop app, phones once Firebase is set up. */
   private async devices(userId: string): Promise<PushSubscriptionRecord[]> {
     const { store, native, desktop } = this.options;
     const all = await store.listPushSubscriptions(userId);
-    const phones = all.filter((device): device is NativePushDevice => device.kind === 'fcm');
+    const phones: NativePushDevice[] = [];
+    for (const device of all) {
+      if (device.kind !== 'fcm') continue;
+      // A phone holding several accounts keeps an account's row only while that account is signed in there
+      // (wiki features/apps-multi-account): a revoked or ended sign-in stops its pushes even if the app never said.
+      if (device.signIn && this.options.signInLive && !(await this.options.signInLive(device.signIn, userId).catch(() => true))) {
+        await store.dropEndedPushDevice(device.id);
+        this.options.log?.(`removed fcm device ${device.id}: its sign-in ended`);
+        continue;
+      }
+      phones.push(device);
+    }
     // A desktop app is reachable only while it runs (a connection announced it); otherwise it is skipped, never retried.
     const desktops = desktop ? all.filter((device) => device.kind === 'desktop' && desktop.connected(device.id) > 0) : [];
     return [...all.filter((device) => device.kind === 'web'), ...desktops,
@@ -250,7 +315,11 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
         }
         if (device.kind === 'fcm') {
           if ('close' in message) return sent('Firebase', 'skipped', undefined, 'phone apps clear their own notifications');
-          const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS);
+          // Whose it is (the app opens it in that account), named on the phone when it holds several: by email address,
+          // as mail apps do, since one person's accounts often share a name.
+          const person = device.alongside && await store.pushTokenPeople(device.token) > 1 ? await store.findPerson({ id: userId }) : undefined;
+          const account = person?.email || person?.name || undefined;
+          const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS, { user: userId, ...(account ? { account } : {}) });
           if (outcome === 'sent') {
             await store.markPushed(device.id);
             // Its home-screen widget's count, which an alert alone does not wake the app to update.
@@ -275,11 +344,30 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
         return sent(service, 'retry', undefined, error instanceof Error ? error.message : String(error));
       }
     }));
-    await store.recordPushSends(userId, sends, { ...about, at: this.options.now?.() ?? Date.now() }).catch((error) =>
+    const at = this.options.now?.() ?? Date.now();
+    await store.recordPushSends(userId, sends, { ...about, at }).catch((error) =>
       this.options.log?.(`push log not written: ${error instanceof Error ? error.message : String(error)}`));
+    if (about.kind === 'ring' && !about.test && !('close' in push) && push.tag !== CATCH_UP_TAG) await this.remember(userId, push, about, at);
     return sends;
   }
+
+  /** What a ring said, kept a day for a desktop app that was closed to catch up on (catchUpDesktop). */
+  private async remember(userId: string, message: PushMessage, about: { inboxId?: string; taskId?: string }, at = this.options.now?.() ?? Date.now()) {
+    const { id: _copy, ...shown } = message;
+    await this.options.store.kvSet(lastRingKey(userId, message.tag), JSON.stringify({ at, message: shown, ...(about.inboxId ? { inboxId: about.inboxId } : {}),
+      ...(about.taskId ? { taskId: about.taskId } : {}) })).catch(() => undefined);
+  }
 }
+
+/** At most this many missed rings are sent one by one when a desktop app connects; more are one summary. */
+export const CATCH_UP_EACH = 3;
+/** The summary's tag: no task's (`tavya:` + id), so no close is ever due for it; a later summary replaces it. */
+export const CATCH_UP_TAG = 'tavya-catch-up';
+/** A missed ring the summary covered, as its device's push log says. */
+const IN_SUMMARY = 'in a summary';
+
+/** The last ring of a tag on a person's devices (a day at most), for a desktop app that missed it. */
+export const lastRingKey = (userId: string, tag: string) => `push:last:${userId}:${tag}`;
 
 /** A push service's host, as people know it (fcm.googleapis.com, web.push.apple.com, updates.push.services.mozilla.com). */
 export function pushServiceHost(endpoint: string): string {

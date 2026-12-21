@@ -296,6 +296,10 @@ export interface InboxItem {
   unread: boolean;
   actionable: boolean;
   createdAt: number;
+  /** When it was put in front of the person, if later than `createdAt`: a row held for an Authorizer
+   * (Authorizer first) is listed once its hold ends, with the createdAt of its raise. A page announces a
+   * row as new only if it was listed after what it had already read (web/app.js inboxArrivals, #1673). */
+  listedAt?: number;
   readAt?: number;
   /** Resource-backed asks use the inbox without manufacturing a task merely to
    * carry a notification. */
@@ -340,6 +344,8 @@ export interface CredentialNotice {
   account: string;
   reason: 'expiring' | 'signed-out';
   expiresAt: number;
+  /** The login's vault handle (model-login:<org>:<provider>:<account>). */
+  handle?: string;
 }
 
 export interface DeliveryPreferences {
@@ -429,6 +435,11 @@ export interface NativePushDevice extends PushDeviceBase {
   kind: 'fcm';
   token: string;
   platform: 'android' | 'ios';
+  /** Registered by an app holding several accounts (wiki features/apps-multi-account): the phone's token is
+   * shared with its other accounts, each a row of its own, and this row lasts only while `signIn` does. */
+  alongside?: boolean;
+  /** The sign-in (identity session or app grant) that registered it: once it ends, the row goes. */
+  signIn?: string;
 }
 
 /** A desktop app (wiki features/desktop-apps): reached over the person's own
@@ -445,7 +456,9 @@ export type PushSubscriptionRecord = WebPushDevice | NativePushDevice | DesktopP
 /** What subscribing a device sends: a browser's subscription, a phone's FCM token, or a desktop app's key. */
 export type PushSubscriptionInput =
   | { kind?: 'web'; endpoint: string; keys: { p256dh: string; auth: string }; label?: string }
-  | { kind: 'fcm'; token: string; platform: 'android' | 'ios'; label?: string; replaces?: string }
+  | { kind: 'fcm'; token: string; platform: 'android' | 'ios'; label?: string; replaces?: string;
+    /** The phone's other accounts keep their rows for this token (an app holding several), tied to `signIn`. */
+    alongside?: boolean; signIn?: string }
   | { kind: 'desktop'; key: string; label?: string };
 
 export interface OrganizationIdentityPolicy {
@@ -1381,6 +1394,10 @@ export interface TaskNeeds {
   open: number;
   /** The loudest of them (`urgencyRank`: 0 low … 3 critical). */
   urgency: number;
+  /** How many of them an Authorizer is deciding while people are not told (Authorizer first,
+   * src/domain/authorizer-hold.ts), and when the first of those holds ends: past it, they ask as the rest. */
+  held?: number;
+  heldUntil?: number;
 }
 
 export interface AttentionAsk {
@@ -1859,6 +1876,11 @@ export interface ReviewAction {
   resolved?: 'approved' | 'denied';
   /** Set when served: the Authorizer called in to decide its spend request (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
+  /** `payment`, set when served for its reader (KarmaxApi.spendDecision): whether they may decide it, else whom it
+   * waits on, and the reader's linked account that decides it (wiki features/permission-engine § A decision's scope). */
+  mayDecide?: boolean;
+  waitingOn?: string;
+  linkedDecider?: { userId: string; name: string };
   /** Set when served: the saved copy (its artifact id, which names its content)
    * an `open` file shows now, so a page can tell that it was attached again. */
   artifact?: string;
@@ -2087,7 +2109,7 @@ export interface ParticipantWait {
   /** Its question, when it asked: whom, and the ask items it opened. */
   ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[]; route?: 'responder' }
     | { kind: 'parent' | 'responder'; detail: string; items?: string[];
-      /** A top-level task's question put to the agent that created it: that task (#1391). */
+      /** A top-level task's question put to the agent that created it, or the nearest one above still working (#1391, ASK_CREATOR_CHAIN): that task. */
       reviewerTask?: string };
   /** `wait_for_subtasks`: the sub-tasks it waits for (any finishing resumes it). */
   subTasks?: string[];
@@ -2266,8 +2288,20 @@ export interface InheritedConversation {
   bookmarks?: string[];
 }
 
+/** Arguments of a task workflow's `view` query. */
+export interface ViewQueryOptions {
+  /** false: answer without `messages` and `transcripts`, naming instead the
+   * stored publication that holds them (`TaskView.conversationRef`). A long
+   * conversation is larger than a query's answer may be (gRPC's 4 MB). */
+  conversation?: boolean;
+}
+
 export interface TaskView {
   taskId: string;
+  /** Only on a `view` query asked without its conversation: the stored
+   * conversation publication (`view-conversation:<task>:<ref>`) that holds
+   * exactly this run's conversation. Absent while a newer one is still saving. */
+  conversationRef?: string;
   /**
    * Human-facing sequential id (SPEC §10.6), mirrored onto the view from the task
    * record by the gateway so the UI can show `#num` and build permalinks. Not
@@ -2651,6 +2685,10 @@ export interface TaskRecoveryCheckpoint {
   pointOfNoReturnPassed?: boolean;
   /** Set when the run continued as new to bound its history. */
   continued?: TaskContinuation;
+  /** The conversation by reference: a stored publication the run loads page by
+   * page before it publishes, with `messages` and `transcripts` left empty. A
+   * replacement's conversation may exceed Temporal's 2 MB payload limit. */
+  conversation?: string;
 }
 
 /** What a software-dev run that continued as new at the top of Do carries

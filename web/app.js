@@ -657,6 +657,8 @@ function firstProjectForOrganization(organizationId) {
 function ordinaryProjectForOrganization(organizationId) {
   return (S.projects || []).find((p) => p.organizationId === organizationId && !p.coordinator);
 }
+// What a project's name field says, wherever one is typed (New project, Project settings).
+const PROJECT_PATH_HINT = 'Use slash / for folders, e.g. research/math/p_v_np';
 const COORDINATOR_PROJECT_TIP = 'The organization’s own project, where its CEO and what you Ask live. It can’t be renamed, moved or deleted.';
 // Resolve a URL slug back to a project, optionally scoped to one organization
 // (project slugs need only be unique within their org). Matches the slugified name
@@ -1049,6 +1051,11 @@ async function applyRoute() {
     const clean = new URL(location.href);
     clean.searchParams.delete('as');
     if (as === S.user.id) return go(`${clean.pathname}${clean.search}${clean.hash}`, { replace: true });
+    // In the apps, that account may be signed in here too: it opens there.
+    if (appAccountList().some((account) => account.id === as && !account.signedOut)) {
+      appAccounts().use({ id: as, path: `${clean.pathname}${clean.search}${clean.hash}` }).catch((error) => toast(plainError(error), true));
+      return go(homeRoute(), { replace: true });
+    }
     closeTaskDom();
     S.otherAccount = { userId: as, url: clean.href, name: S.linkedAsks?.find((ask) => ask.linked?.accountId === as)?.linked.account };
     S.tab = 'other-account';
@@ -1566,6 +1573,9 @@ function appRoutePath(href) {
 // Delegated because policyTip()'s markup is re-rendered constantly and app.js is
 // a module (an inline handler cannot see `toast`).
 function installInfoDotTips() {
+  // Once: public pages (/download's ⓘ) install it before the console does.
+  if (installInfoDotTips.installed) return;
+  installInfoDotTips.installed = true;
   document.addEventListener('click', (ev) => {
     const dot = ev.target.closest('.info-dot, .disk-meter, .computer-quote');
     if (!dot) return;
@@ -6034,12 +6044,17 @@ function ensureMathJax() {
 // ── Select text → Copy (Markdown) / Screenshot (card) ──────────────────────
 // web/selection-share.js draws the menu; the console says what each rendered
 // surface is (a message: who said it and when, its exact text; a file: its
-// path, language and text) and what a card's footer names. Design:
-// design/selection-share/DESIGN.md.
+// path, language and text), what else sits in the conversation (an item: a
+// tool group, a step, a card, a note), what of it is a control, and what a
+// card's footer names. Design: design/selection-share/DESIGN.md.
 function installSelectionMenu() {
   globalThis.TavyaSelection?.install({
     areas: '#ck-thread, #files-body',
     roots: '.msg-text, .files-source-view',
+    items: '.thread > *',
+    // Of a message, all but its text (describe says who and when); a disclosure's own
+    // "Details"/"Output" toggle; the controls that read more of the conversation; text for screen readers.
+    chrome: '.msg:has(> .msg-meta) > :not(.msg-text), details:not(.conv-fold) > summary, .btn, .info-dot, .conv-earlier, .conv-gap, .fold-earlier, .sr-only',
     describe: selectionSurface,
     card: selectionCard,
     brand: selectionBrand,
@@ -6079,7 +6094,7 @@ function selectionCard(parts) {
   const title = v?.title || record?.title || '';
   const stamps = parts.map((part) => part.ts).filter(Boolean);
   return {
-    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], parts.length === 1),
+    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], stamps.length === 1),
       where: [project?.name, [num != null ? `#${num}` : '', title].filter(Boolean).join(' ')].filter(Boolean).join(' · ') },
     name: `${siteName().toLowerCase()}${num != null ? `-${num}` : ""}`,
   };
@@ -6541,10 +6556,21 @@ async function signInRefusal(res) {
   return /[.!?]$/.test(said) ? said : `${said.charAt(0).toUpperCase()}${said.slice(1)}.`;
 }
 
+// ── Toasts ───────────────────────────────────────────────────────────────────
+// One component for every passing message (wiki features/settings-design § Toasts).
+// How long each kind stays, in ms: an error is often a form's only feedback and
+// may need reading twice; an action (Undo, Reload, Report…) needs time to decide.
+// Twice what they were until 2026-12 (3.2 s, 6.5 s, 9 s): people could not read them.
+const TOAST_MS = { info: 6400, action: 13000, error: 18000 };
+// At most this many at once: a burst of failures drops the oldest, never the page.
+const TOAST_LIMIT = 5;
 function toast(msg, err = false, action) {
   const t = document.createElement('div');
   t.className = 'toast' + (err ? ' err' : '');
+  // Errors interrupt (assertive); the rest wait their turn in #toasts' polite region.
+  if (err) t.setAttribute('role', 'alert');
   const span = document.createElement('span');
+  span.className = 'toast-text';
   span.textContent = err ? plainError(msg) : msg;
   if (msg?.exact || span.textContent !== String(msg)) span.title = String(msg?.exact ?? msg); // the exact text, for whoever reports it
   t.appendChild(span);
@@ -6553,9 +6579,7 @@ function toast(msg, err = false, action) {
   // and is never done for them (it would lose a half-typed message) (pramana#292).
   if (err && !action) action = (S.consoleOutdated ? { label: 'Reload', fn: () => location.reload() } : undefined)
     ?? setupFix(String(msg?.message ?? msg ?? '')) ?? reportAction(msg);
-  // An optional action (e.g. Undo) — gives the toast a clickable button and more
-  // dwell time. Backward-compatible: existing toast(msg[, err]) calls are unchanged.
-  // An action with an `href` is a link (so it opens in a new tab too) instead.
+  // An optional action (e.g. Undo): a button, or a link when it has an `href` (so it opens in a new tab too).
   if (action) {
     const btn = document.createElement(action.href ? 'a' : 'button');
     btn.className = 'toast-action';
@@ -6568,20 +6592,56 @@ function toast(msg, err = false, action) {
     btn.addEventListener('click', () => { setTimeout(() => t.remove()); action.fn?.(); });
     t.appendChild(btn);
   }
-  if (err) {
-    // An error is often a form's only feedback and may need reading twice, so it
-    // dwells longer than a "Saved" and can be dismissed by hand, whatever it offers (Reload, Report).
-    const close = document.createElement('button');
-    close.className = 'toast-dismiss';
-    close.type = 'button';
-    close.setAttribute('aria-label', 'Dismiss');
-    close.textContent = '×';
-    close.addEventListener('click', () => t.remove());
-    t.appendChild(close);
-  }
-  $('#toasts').appendChild(t);
-  setTimeout(() => t.remove(), err ? 9000 : action ? 6500 : 3200);
+  // Only × (or Esc on it) puts a toast away: its text stays selectable for copying.
+  const close = document.createElement('button');
+  close.className = 'toast-dismiss';
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Dismiss');
+  close.textContent = '×';
+  close.addEventListener('click', () => t.remove());
+  t.appendChild(close);
+  t.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); t.remove(); } });
+  const stack = $('#toasts');
+  stack.appendChild(t);
+  const shown = stack.querySelectorAll(':scope > .toast');
+  for (let i = 0; i < shown.length - TOAST_LIMIT; i++) shown[i].remove();
+  dwell(t, err ? TOAST_MS.error : action ? TOAST_MS.action : TOAST_MS.info);
 }
+
+// A message that leaves by itself (a toast, a finished Files tray): a thin bar
+// along its bottom edge runs down its time, and it goes when the bar is empty.
+// The bar's animation is the timer, so the two never drift. It holds while the
+// pointer is on it, focus is in it, text in it is selected or the tab is hidden
+// (WCAG 2.2.1), and resumes with the time that was left.
+const dwelling = new Set();
+function dwell(box, ms, leave = () => box.remove()) {
+  const bar = document.createElement('div'); // not a span: tests read a toast's text as its spans
+  bar.className = 'dwell-bar';
+  bar.setAttribute('aria-hidden', 'true');
+  box.appendChild(bar);
+  const clock = bar.animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0)' }], { duration: ms, easing: 'linear', fill: 'forwards' });
+  const holds = new Set();
+  const entry = { box, sync };
+  function sync() {
+    if (!box.isConnected) { dwelling.delete(entry); clock.cancel(); return; }
+    holds.delete('hidden'); holds.delete('selected');
+    if (document.hidden) holds.add('hidden');
+    const selection = document.getSelection?.();
+    if (selection && !selection.isCollapsed && selection.rangeCount && box.contains(selection.getRangeAt(0).commonAncestorContainer)) holds.add('selected');
+    if (holds.size) { if (clock.playState === 'running') clock.pause(); }
+    else if (clock.playState === 'paused') clock.play();
+  }
+  const hold = (why, on) => { if (on) holds.add(why); else holds.delete(why); sync(); };
+  box.addEventListener('pointerenter', () => hold('pointer', true));
+  box.addEventListener('pointerleave', () => hold('pointer', false));
+  box.addEventListener('focusin', () => hold('focus', true));
+  box.addEventListener('focusout', (event) => { if (!box.contains(event.relatedTarget)) hold('focus', false); });
+  clock.finished.then(() => { dwelling.delete(entry); if (box.isConnected) leave(); }, () => {});
+  dwelling.add(entry);
+  sync();
+  return clock;
+}
+for (const type of ['visibilitychange', 'selectionchange']) globalThis.document?.addEventListener(type, () => { for (const entry of dwelling) entry.sync(); });
 
 // A request that failed where nothing caught it (a handler without its own
 // error path) is still told, instead of failing silently. Only failed
@@ -6921,7 +6981,7 @@ async function boot() {
     interReady(),
   ]);
   applyDocumentBrand();
-  if (publicPage) return siteView(publicPage);
+  if (publicPage) { installInfoDotTips(); return siteView(publicPage); }
   // Better Auth redirects the confirmation link back here with ?verified=1 after
   // marking the address verified. Note it, strip it from the URL, and surface it
   // (a toast in-app, or a line on the sign-in card if the link was opened while
@@ -6962,7 +7022,15 @@ async function boot() {
   if (sessionSignedOut(session)) {
     // The phone app signs in through the system browser (wiki features/phone-apps).
     // Signed out (or its app revoked): nothing of the last person stays on the device.
-    if (nativeApp()) { offlineFiles()?.wipe().catch(() => {}); return renderAppSignIn(); }
+    // With several accounts, only this account's own storage is this page's (wiki features/apps-multi-account).
+    if (nativeApp()) {
+      offlineFiles()?.wipe().catch(() => {});
+      await wireAppAccounts();
+      // Tell the shell this account's sign-in ended here (revoked, expired): its page then says so (`here({})`).
+      await appAccounts()?.here({}).catch(() => {});
+      await loadAppAccounts();
+      return renderAppSignIn();
+    }
     // A page of a public organization or project opens read-only, without an
     // account (wiki features/public-projects); one that is not public asks to
     // sign in at its own address, so signing in opens it there.
@@ -6987,6 +7055,7 @@ async function boot() {
   S.user = session.user || null;
   forgetOldDrafts();
   wireNativeApp().catch(() => {});
+  wireAppAccounts().then(announceAppAccount).catch(() => {});
   startOfflineFiles(S.user).catch(() => {});
   startCameraBackup(S.user).catch(() => {});
   if (location.pathname === '/mcp-callback') return finishMcpCallback();
@@ -7264,7 +7333,7 @@ async function loadInbox(changed) {
   const before = S.inboxState;
   S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
-  S.announcedInbox = new Map([...S.inbox, ...S.linkedAsks || []].map((item) => [item.id, { rank: urgencyRank(item.urgency), at: Number(item.createdAt || 0) }]));
+  S.announcedInbox = new Map([...S.inbox, ...S.linkedAsks || []].map((item) => [item.id, { rank: urgencyRank(item.urgency), at: inboxListedAt(item), group: arrivalGroup(item) }]));
   // What arrives about the task in front of the person is read as it arrives,
   // and is not announced to someone already looking at it…
   const arrived = inboxArrivals(seen, S.inbox);
@@ -8208,6 +8277,7 @@ function connectWs() {
   // gap were never re-fetched. Surface the gap; the gateway sends what was
   // missed, or `hello` says to read the page again (reloadShown).
   ws.onopen = () => {
+    ws.opened = true;
     wsRetryMs = 0;
     wsHeardAt = Date.now();
     setWsOnline(true);
@@ -8219,7 +8289,9 @@ function connectWs() {
     wsHadDropped = false;
   };
   ws.onclose = () => {
+    const neverOpened = !ws.opened;
     wsHadDropped = true; setWsOnline(false);
+    if (neverOpened) wsConnectFailed();
     if (wsReplaying) { wsReplaying = false; releaseHeldReads(); }
     // Most drops are over by the time anyone sees them (a background tab the
     // browser froze, a laptop that slept: the gateway let go of a socket that
@@ -8293,16 +8365,42 @@ function watchWsLiveness() {
   window.addEventListener('online', () => { if (S.ws) reconnectWs(); });
 }
 // A gap the next connection closes at once is not worth a word: the page
-// re-reads what it missed. Only one that lasts says live updates are paused.
+// re-reads what it missed. Only one that lasts says live updates are paused:
+// 4 s once the gateway refused two connections in a row (it is away: a
+// restart) or the browser is offline. A busy gateway is slow, not away: a
+// connection it is still opening, or refused once, is retried quietly for up
+// to 15 s, as what the page misses meanwhile is sent when it opens (#1666:
+// 4–5 s gateway freezes said "paused" at every reconnect that met one).
 const WS_OFFLINE_NOTICE_MS = 4_000;
+const WS_SLOW_NOTICE_MS = 15_000;
 let wsOfflineNotice;
 let wsOfflineShown = false;
+let wsGapSince = 0;
+let wsFailedConnects = 0; // connections in a row that closed before opening, during this gap
 function setWsOnline(online) {
   if (online === S.wsOnline) return;
   S.wsOnline = online;
   clearTimeout(wsOfflineNotice);
-  if (online) { wsOfflineShown = false; paintReconnecting(); }
-  else wsOfflineNotice = setTimeout(() => { wsOfflineShown = true; paintReconnecting(); }, WS_OFFLINE_NOTICE_MS);
+  if (online) { wsOfflineShown = false; paintReconnecting(); return; }
+  wsGapSince = Date.now();
+  wsFailedConnects = 0;
+  noticeWsGap();
+}
+/** A connection of this gap closed without ever opening. */
+function wsConnectFailed() {
+  wsFailedConnects++;
+  noticeWsGap();
+}
+/** Says live updates are paused once the gap lasts (see WS_OFFLINE_NOTICE_MS), else asks again when it might. */
+function noticeWsGap() {
+  if (S.wsOnline || wsOfflineShown) return;
+  clearTimeout(wsOfflineNotice);
+  const gap = Date.now() - wsGapSince;
+  const away = wsFailedConnects >= 2 || navigator.onLine === false;
+  const after = (away ? WS_OFFLINE_NOTICE_MS : WS_SLOW_NOTICE_MS) - gap;
+  if (after > 0) { wsOfflineNotice = setTimeout(noticeWsGap, Math.min(after, away ? after : WS_OFFLINE_NOTICE_MS)); return; }
+  wsOfflineShown = true;
+  paintReconnecting();
 }
 /** The Reconnecting pill: a socket gap that lasted, or a session not yet confirmed. */
 function paintReconnecting() {
@@ -8756,7 +8854,7 @@ function renderShell() {
             <button class="rail-icon" id="rail-help" type="button" data-shortcut="help.keyboard" aria-label="Keyboard shortcuts" title="${esc(commandHint('Keyboard shortcuts', 'help.keyboard'))}" aria-haspopup="dialog">${ICON.keyboard}</button>
           </div>
           <div class="rail-person">
-            <a class="rail-profile" id="rail-profile" data-spa data-shortcut="nav.profile" href="${profileRoute()}" title="${esc(commandHint('Your profile', 'nav.profile'))}"><span class="avatar">${userAvatarHtml()}</span><span class="rail-person-name">${esc(userDisplayName())}</span></a>
+            ${railProfileHtml()}
             <a class="rail-icon has-badge" id="bell" data-shortcut="nav.notifications" data-spa href="${esc(inboxRoute(DEFAULT_LIST_QUERY))}" title="${esc(commandHint('For me — what needs you, in every organization', 'nav.notifications'))}" aria-label="For me">${ICON.bell}<span class="badge hidden" id="bell-badge">0</span></a>
           </div>
         </div>
@@ -8807,10 +8905,12 @@ function renderShell() {
   syncRailToggle();
   $('#rail-scrim')?.addEventListener('click', closeMobileNav);
   $('#rail')?.addEventListener('click', (event) => {
-    if (event.target.closest('.folder-toggle, .rail-edit-action, .rail-inline-edit, .organization-combo')) return;
+    if (event.target.closest('.folder-toggle, .rail-edit-action, .rail-inline-edit, .organization-combo, #rail-profile')) return;
     if (event.target.closest('a, button, [data-project], [data-nav]')) closeMobileNav();
   });
   // #rail-profile and #bell are real <a> links (open profile / inbox, incl. in a new tab); installLinkRouter() handles them.
+  // In the apps #rail-profile opens the accounts menu instead (Profile is its last item).
+  wireAccountMenu();
   wireOrganizationCombo($('#org-switcher'), () => currentOrg()?.id, async (id) => {
     if (id === '__new') return createOrganization();
     // Recheck membership before entering an organization discovered on focus.
@@ -9487,6 +9587,7 @@ function renderMain() {
   else if (S.tab === 'settings') content = settingsView(proj);
   else if (S.tab === 'global') content = globalSettingsView();
   else if (S.tab === 'other-account') content = otherAccountView();
+  else if (S.tab === 'no-account') content = noAccountView();
 
   // Background refreshes (a WebSocket event fires renderMain while a task runs)
   // must not blow away whatever the user is mid-typing in #main. Snapshot the
@@ -9498,6 +9599,7 @@ function renderMain() {
   $('#project-local-checkout')?.addEventListener('click', () => openProjectCheckout(proj));
   if (isTaskListTab() && !(S.publicView && S.tab === 'home')) wireTasksView();
   if (S.tab === 'other-account') wireOtherAccountView();
+  if (S.tab === 'no-account') wireNoAccountView();
   if (S.tab === 'queue') wireQueueView();
   if (S.tab === 'wiki') wireWikiView(proj);
   if (S.tab === 'files') wireFilesView(proj);
@@ -9814,9 +9916,9 @@ function tasksView() {
       // Done and cancelled tasks archive themselves, so an empty default list
       // does not mean the project has never had a task.
       : `<div class="card queue-empty">No open tasks ${policyTip('Finished tasks move to Archived.')}</div>`;
-  // Home creates in one of its projects; with none yet there is nowhere to put a task.
+  // Home (and the CEO project) creates in one of the organization's projects; with none yet there is nowhere to put a task.
   // A stand-in for the full task form: the field opens it (so does the sidebar's New task).
-  const composer = everywhere || (home && !newTaskProjectId()) ? '' : `
+  const composer = everywhere || (!impliedProjectId() && !newTaskProjectId()) ? '' : `
     <div class="composer">
       <button type="button" class="new-task-field" id="expand-task" data-shortcut="nav.newTaskDefault">New task…</button>
       <button type="button" class="new-task-template" id="new-from-template" data-shortcut="nav.newTask" title="${esc(commandHint('New task from template', 'nav.newTask'))}" aria-label="New task from template">${ICON.template}</button>
@@ -9864,10 +9966,10 @@ function setProjectClause(q, slug) {
 
 // ── Task store: ready-made tasks (src/domain/task-store.ts) ──────────────────
 // An ordinary one runs at once; a repeatable one installs as a series, and is on
-// offer again once that series is deleted. On the organization home they go to
-// the project a new task would.
+// offer again once that series is deleted. On the organization home and the CEO
+// project's page (organizationPage) they go to the project a new task would.
 function storeProjectId() {
-  return S.tab === 'home' ? newTaskProjectId() : S.tab === 'inbox' ? null : S.projectId;
+  return organizationPage() ? newTaskProjectId() : S.tab === 'inbox' ? null : S.projectId;
 }
 // Fetches a project's store (at most one request at a time); resolves whether it changed.
 async function loadTaskStore(projectId, { force = false } = {}) {
@@ -9931,7 +10033,7 @@ function judgeWhereHtml(project) {
 // The project a store row is about: on the organization home, the
 // organization's Authorizer is its CEO project's, and every other row's project is chosen.
 function storeItemProjectId(item) {
-  return S.tab === 'home' && storeItemIsAvatar(item) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
+  return organizationPage() && (storeItemIsAvatar(item) || item?.organizationWide) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
 }
 function storeActionHtml(item, projectId) {
   const need = storeNeed(item);
@@ -9948,15 +10050,17 @@ function storeTaskRoute(projectId, id) { return `${projectBase(projectId)}/store
 // row's state and actions there would be about a project nobody chose. With
 // one project there is nobody to ask, so it shows that project's.
 function storeAsksProject() {
-  return S.tab === 'home' && (S.projects || []).filter((project) => project.organizationId === S.organizationId).length > 1;
+  return organizationPage() && (S.projects || []).filter((project) => project.organizationId === S.organizationId).length > 1;
 }
 function storeRowHtml(listed) {
   const avatar = storeItemIsAvatar(listed);
   // On the organization home the Authorizer is the organization's (its CEO
   // project's) until asked otherwise; with no CEO project it can only be a
   // project's, chosen like any other row's.
-  const ceo = avatar && S.tab === 'home' ? organizationCeoProjectId() : null;
-  const home = storeAsksProject() && (!avatar || !ceo);
+  const ceo = avatar && organizationPage() ? organizationCeoProjectId() : null;
+  // An organization-wide automation (the organization's model logins…) is installed in its CEO project, from anywhere.
+  const wide = listed.organizationWide ? projectById(organizationCeoProjectId()) : null;
+  const home = storeAsksProject() && (!avatar || !ceo) && !wide;
   const projectId = storeItemProjectId(listed);
   const item = S.taskStore?.[projectId]?.find((candidate) => candidate.id === listed.id) || listed;
   const installed = !home && storeItemKept(item) ? item.installed?.length || 0 : 0;
@@ -9968,9 +10072,9 @@ function storeRowHtml(listed) {
     : asksWhere ? `<button class="btn sm" data-store-where="${esc(item.id)}" title="Whole organization or a specific project?">Install…</button>`
     : storeActionHtml(item, projectId);
   // Where it decides: under its name, once that is settled.
-  const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
+  const where = wide || (avatar && !home && !asksWhere ? projectById(projectId) : null);
   const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
-    : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
+    : organizationPage() ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
   // The project's Authorizer or CEO, once there, opens itself: there is only
   // ever one. The CEO has no form: Install starts it.
   const ceoItem = storeItemIsCeo(item);
@@ -10060,7 +10164,7 @@ function storeViewHtml() {
 function taskStoreForQuery() {
   if (isStoreQuery(S.search)) {
     // On the organization home the Authorizer row is the CEO project's.
-    const ceo = S.tab === 'home' ? organizationCeoProjectId() : null;
+    const ceo = organizationPage() ? organizationCeoProjectId() : null;
     return Promise.all([loadTaskStore(storeProjectId(), { force: true }), ceo && ceo !== storeProjectId() ? loadTaskStore(ceo, { force: true }) : false])
       .then((changed) => changed.some(Boolean));
   }
@@ -10135,7 +10239,7 @@ async function runStoreItem(projectId, id, button) {
     }
     else if (storeItemKept(item || {})) {
       // A project's Authorizer installed from the organization home is not the row's: say where it went.
-      const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
+      const elsewhere = avatar && organizationPage() && projectId !== organizationCeoProjectId();
       toast(elsewhere ? `Installed in ${projectById(projectId)?.name || 'the project'}` : 'Installed', false,
         elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task), { from }) } : undefined);
       renderMain();
@@ -10228,21 +10332,39 @@ function projectLabel(t) {
   return `<span class="task-project" title="${esc(org ? `${org.name} › ${name}` : name)}">${org ? `<span class="task-project-org">${esc(orgSlug(org))}/</span>` : ''}${esc(project.slug || projectSlug(project))}</span>`;
 }
 
-// Where a new task created on an organization's Home goes: the project its
-// query names, else the one last chosen for a new task there, else the project
-// you were last in. A choice is remembered per organization, in this browser.
+// Where a new task goes without asking: the project where you are — its page,
+// one of its tasks, its files — or the one a home narrowed by `project:` names.
+// Never the organization's CEO project: that is the whole organization's
+// (where its CEO and Ask live), so there, as on the organization home, you
+// choose (pickProject), and nothing defaults to it. A project's own CEO is a
+// task of an ordinary project, which stays implied.
+function isCeoProject(projectId) { return !!projectById(projectId)?.coordinator; }
+function impliedProjectId(projectId = placeProjectId()) {
+  return projectById(projectId) && !isCeoProject(projectId) ? projectId : null;
+}
+function placeProjectId() {
+  if (S.tab !== 'home') return S.projectId;
+  const named = queryProjectSlug(S.search);
+  return named ? (S.projects || []).find((p) => p.organizationId === S.organizationId && projectSlug(p) === named)?.id || null : null;
+}
+// A page that stands for the whole organization: its home, or its CEO project's.
+function organizationPage() { return S.tab === 'home' || (S.tab !== 'inbox' && isCeoProject(S.projectId)); }
+
+// Which project new tasks default to where you choose (the home, the CEO
+// project): the one the home's query names, else the one last chosen for a new
+// task in the organization, else the project you were last in, else its first
+// — never its CEO project. A choice is remembered per organization, in this browser.
 const NEW_TASK_PROJECT_KEY = 'karmax-new-task-project';
 function newTaskProjectId(organizationId = S.organizationId) {
-  const inOrganization = (id) => (projectById(id)?.organizationId === organizationId ? id : null);
-  const named = S.tab === 'home' ? queryProjectSlug(S.search) : '';
-  const fromQuery = named && (S.projects || []).find((p) => p.organizationId === organizationId && projectSlug(p) === named)?.id;
+  const ordinary = (id) => (projectById(id)?.organizationId === organizationId && !isCeoProject(id) ? id : null);
   let remembered = null;
   try { remembered = JSON.parse(localStorage.getItem(NEW_TASK_PROJECT_KEY) || '{}')[organizationId]; } catch {}
-  return fromQuery || inOrganization(remembered) || inOrganization(S.projectId) || ordinaryProjectForOrganization(organizationId)?.id || null;
+  return (S.tab === 'home' && ordinary(placeProjectId())) || ordinary(remembered) || ordinary(S.projectId) || ordinaryProjectForOrganization(organizationId)?.id || null;
 }
+// Choosing the CEO project for one task does not make it the default.
 function rememberNewTaskProject(projectId) {
   const organizationId = projectById(projectId)?.organizationId;
-  if (!organizationId) return;
+  if (!organizationId || isCeoProject(projectId)) return;
   try {
     const chosen = JSON.parse(localStorage.getItem(NEW_TASK_PROJECT_KEY) || '{}') || {};
     localStorage.setItem(NEW_TASK_PROJECT_KEY, JSON.stringify({ ...chosen, [organizationId]: projectId }));
@@ -10734,6 +10856,12 @@ function rowRequestsHtml(t) {
       if (evidence && item.form && rowQuickQuestion(t) && KarmaxMarkdown.parseForm(item.form).form?.quick)
         return `<div class="row-decision row-evidence-only" data-ask="${esc(item.id)}">${evidence}</div>`;
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
+      // A browser card: the one ask card (Allow once · Deny · Always ▾), compact.
+      if (item.shortcuts || item.noAuthorizer) return askCard({ compact: true,
+        attrs: `data-ask="${esc(item.id)}" data-ask-card="${esc(item.shortcuts?.[0]?.route?.body?.card || '')}" data-ask-task="${esc(t.id)}"`,
+        title: `${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}`, noAuthorizer: item.noAuthorizer, note: item.noAuthorizer ? 'No Authorizer here · Choose one' : '',
+        buttons: (item.actions || []).map((action, index) => ({ label: action.label, primary: action.primary, tip: action.tip, attr: `data-ask-act="${index}"${action.disabled ? ' disabled' : ''}` })),
+        shortcuts: item.shortcuts });
       const answers = (item.actions || []).map((action, index) => askActionHtml(action, `data-ask-act="${index}"`)).join('');
       return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}</span>
         <span class="row-ask-actions">${answers || (evidence ? '' : '<span class="task-sub">Open to answer</span>')}</span>${evidence}</div>`;
@@ -10792,6 +10920,16 @@ function wireRowAsks(root = $('#main')) {
     const t = taskOf(id);
     if (!live || !t) return;
     if (mainPointerDown) { bgRenderQueued = true; return; }
+    // An open Always ▾ is the person's: the row is drawn again once it closes.
+    const open = live.querySelector('details.ask-always[open]');
+    if (open) {
+      if (!open.redrawQueued) {
+        open.redrawQueued = true;
+        const closed = () => { if (open.open) return; open.removeEventListener('toggle', closed); open.redrawQueued = false; redraw(id); };
+        open.addEventListener('toggle', closed);
+      }
+      return;
+    }
     const html = rowAskHtml(t) || '';
     const next = document.createElement('template');
     next.innerHTML = html;
@@ -10844,6 +10982,7 @@ function wireRowAsks(root = $('#main')) {
     wireRepositoryAccessRequestActions(box, organizationId, done, failed);
     // A connection settles when its sign-in does: its own events reload the row.
     wireConnectionActions(box, organizationId, resolved);
+    wireAskShortcuts(box, (card) => done(undefined, card));
     // A Status ask's answer: exactly the call its item makes (answerTodo).
     box.querySelectorAll('[data-ask] [data-ask-act]').forEach((button) => button.addEventListener('click', async () => {
       const row = button.closest('[data-ask]');
@@ -11130,6 +11269,11 @@ function waitTitle(v) {
 // decided request leaves every place at once (#1566 said "Needs approval ·
 // Critical" in the list for a spend already approved, while its page said
 // "Waiting").
+/** A task waiting on people only through requests its Authorizer is deciding (task_needs' `held`). */
+function heldOnly(v, needs = v?.needs) {
+  return v?.status === 'waiting' && v.waitingFor?.kind === 'human' && needs?.held > 0 && needs.held >= needs.open && needs.heldUntil > Date.now();
+}
+const AUTHORIZER_DECIDING_TIP = 'Its Authorizer is deciding a request. You’re told only if it needs you.';
 /** What a task needs from people, in words: an open request, else a Status step, else nothing. */
 function needsLabel(needs) {
   return needs?.open ? 'Needs you: approval' : needs?.kinds?.includes('step') ? 'Needs you: a step' : '';
@@ -11150,10 +11294,13 @@ function taskLabel(view, needs = view?.needs) {
     review: ['Needs you: review', 'Waiting for your review'],
   }[w.reason || (v.stage === 'review' && !w.participant && !Number.isFinite(w.until) ? 'review' : '')];
   if (hold) [first.label, first.title] = hold;
+  // Waiting only on requests its Authorizer is deciding (`held`, Authorizer first): nobody is asked yet.
+  const held = heldOnly(v, needs);
+  if (held) Object.assign(first, { label: 'Authorizer deciding', tone: 'waiting', title: AUTHORIZER_DECIDING_TIP });
   // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
   else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = 'Add or sign in to a login in Settings → Agents';
   const parts = [first];
-  const ask = needsLabel(needs);
+  const ask = held ? '' : needsLabel(needs);
   // A generic hold on a person that is really this ask says so; otherwise the
   // ask is a second status beside what the task is doing.
   if (ask && first.tone === 'human' && /^Needs you: an answer\b/.test(first.label)) parts[0] = { label: first.label.replace(/^Needs you: an answer/, ask), tone: 'human' };
@@ -11162,7 +11309,7 @@ function taskLabel(view, needs = view?.needs) {
   const levels = ['low', 'normal', 'high', 'critical'];
   const rank = Math.max(Number.isFinite(needs?.urgency) ? needs.urgency : -1,
     first.tone === 'human' && w?.kind === 'human' ? levels.indexOf(w.urgency) : -1);
-  return { parts, human: parts.some((part) => part.tone === 'human'), urgency: rank >= 2 ? levels[rank] : '' };
+  return { parts, human: parts.some((part) => part.tone === 'human'), urgency: rank >= 2 && !held ? levels[rank] : '' };
 }
 /** A task's status as HTML: what every list row, sub-task row and its page's header show. */
 function viewStatusHtml(view, needs = view?.needs) {
@@ -11882,8 +12029,8 @@ function wireTasksView() {
   $('#main').querySelectorAll('.task-row').forEach((r) => r.addEventListener('focus', () => { S.cursorId = rowKey(r); applyCursor(); }));
 }
 
-// The quick composer above a project's list, and above the organization home,
-// where it first asks which project (withNewTaskProject).
+// The quick composer above a project's list, and above the organization home
+// (and the CEO project's), where it first asks which project (withNewTaskProject).
 // `template`: start from a task template instead of the Task defaults alone; a
 // project's own template starts in that project.
 function openNewTaskForm(template, projectId = template?.projectId) {
@@ -11891,7 +12038,8 @@ function openNewTaskForm(template, projectId = template?.projectId) {
   openTaskForm(template?.workflow || NEW_TASK_WORKFLOW, undefined, '', template?.params,
     { projectId, ...(template ? { template } : {}) });
 }
-function newTaskTarget() { return S.tab === 'home' ? newTaskProjectId() : S.projectId; }
+// The project whose templates and defaults to have ready: where you are, else the one the picker would offer first.
+function newTaskTarget() { return impliedProjectId() || newTaskProjectId(); }
 
 // ── message drafts ────────────────────────────────────────────────────────────
 // What someone has half written in a message box (a task's follow-up, Ask) —
@@ -12235,15 +12383,13 @@ function pickProject(placeholder, onPick, keep = () => true) {
     entries: projects.map((project, i) => ({ n: i + 1, name: projectPath(project) || project.name, search: `${projectPath(project)} ${projectSlug(project)}`, project })),
     pick: (entry) => open(entry.project.id) });
 }
-// Runs `then(projectId)` in the project a new task goes to. On the
-// organization home that is a choice, unless its query names a project
-// already; elsewhere it is the project you are in.
-function withNewTaskProject(then) {
-  if (S.tab !== 'home' || queryProjectSlug(S.search)) {
-    const projectId = newTaskTarget();
-    // A task lives in a project: with none yet, make one first.
-    return projectId ? then(projectId) : toast('Create a project first', false, { label: 'New project', fn: () => newProject() });
-  }
+// Runs `then(projectId)` in the project a new task goes to: the one where you
+// are (`projectId`, by default the page's), unless that is none or the CEO
+// project (impliedProjectId) — then a choice, as on the organization home.
+function withNewTaskProject(then, projectId = placeProjectId()) {
+  const implied = impliedProjectId(projectId);
+  if (implied) return then(implied);
+  // A task lives in a project: with none yet, make one first.
   if (!ordinaryProjectForOrganization(S.organizationId)) {
     return toast('Create a project first', false, { label: 'New project', fn: () => newProject() });
   }
@@ -13405,7 +13551,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The main column reads like the task it describes: the prompt, the agent
   // that does it, who answers its questions, who reviews it, the computer it
   // runs on, then its branches and when it starts.
-  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
+  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'authorizer' ? 1.5 : f.name === 'autonomy' ? 1.6 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
   const agentFields = restFields.filter((f) => agentRank(f) < 3).sort((a, b) => agentRank(a) - agentRank(b));
   // "Allow several branches" does nothing for a task without repositories.
   const otherFields = restFields.filter((f) => agentRank(f) === 3 && (f.name !== 'multiPr' || worksInRepositories(projectId, inherited)));
@@ -13464,7 +13610,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             ${draft?.id && !templateEdit ? taskCreatorHtml({ taskId: draft.id, creator: recordCreator(draft) }) : ''}
             ${promptField ? renderField(promptField, values[promptField.name], inherited[promptField.name], true) : ''}
             ${judgeForm ? avatarSectionTag : ''}
-            ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
+            ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.name === 'autonomy' ? 'autonomy' : f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
               ? '<p class="tf-basic-model" id="tf-basic-model" hidden></p>' : ''}</section>`).join('')}
             ${judgeForm ? '' : '<section class="tf-section tf-data" id="tf-data" hidden></section>'}
             ${otherFields.length && !judgeForm ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
@@ -14527,7 +14673,8 @@ function silentAsk(v) {
   const said = Math.max(0, ...(v.messages || []).filter((message) => message.role !== 'user').map((message) => Number(message.ts) || 0));
   const request = (item) => item.requestId && (Number(item.createdAt) || 0) >= said;
   const held = (item) => item.wait && !item.requestId;
-  return sortedTodos(v.todos?.items || []).find((item) => itemSection(item) === 'you' && !todoClosed(item)
+  // (A request its Authorizer is deciding asks nobody yet: Authorizer first.)
+  return sortedTodos(v.todos?.items || []).find((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item)
     && item.mayDecide !== false && !item.messageId && (request(item) || held(item)));
 }
 // Bring it into view: its item in the Status tab (on a phone, where the rail
@@ -15195,20 +15342,6 @@ async function loadMessagesAround(role, messageId) {
   const page = await readTranscript(role, `around:${messageId}`, `around=${encodeURIComponent(messageId)}&limit=${CONVERSATION_WINDOW}`);
   return !!page;
 }
-// The whole conversation (Find looks through all of it): above the first run, and every gap.
-async function loadAllMessages(role) {
-  const v = S.view;
-  try {
-    for (let from = heldRuns(S.view, role)[0]?.from; from && S.view?.taskId === v?.taskId; from = heldRuns(S.view, role)[0]?.from) {
-      const page = await readTranscript(role, `before:${from}`, `before=${from}&limit=1000`);
-      if (!page) return;
-    }
-    for (let gap = conversationGaps(S.view, role)[0]; gap && S.view?.taskId === v?.taskId; gap = conversationGaps(S.view, role)[0]) {
-      const page = await readTranscript(role, `gap:${gap.from}:later`, `after=${gap.from}&limit=${Math.min(1000, gap.to - gap.from)}`);
-      if (!page?.messages?.length) return;
-    }
-  } catch (error) { toast(error.message, true); }
-}
 
 // A task page reads the newest STEP_WINDOW steps of its agents' turns, not
 // events: a step writes one each time it changes. The server names each turn it
@@ -15397,6 +15530,18 @@ const TASK_WALK_SETTLE_MS = 150;
 function showsTaskApprovals(view) {
   return !!(view?.approvalRequests || S.approvalHistoryOpen);
 }
+// A held request (Authorizer first) becomes the normal ask at its hold's end
+// whether or not anything is written then: the page reads it again at that time.
+function rereadAtHoldEnd(taskId, requests) {
+  clearTimeout(rereadAtHoldEnd.timer);
+  const until = Math.min(...requests.map(holdUntil).filter(Number.isFinite));
+  if (!Number.isFinite(until)) return;
+  rereadAtHoldEnd.timer = setTimeout(() => {
+    if (S.selected !== taskId) return;
+    void ensureTaskApprovals(taskId, { force: true });
+    void refreshTask();
+  }, Math.max(0, until - Date.now()) + 1000);
+}
 function ensureTaskApprovals(taskId, { force = false } = {}) {
   if (!force && S.taskApprovalsFor === taskId) return Promise.resolve();
   const epoch = S.taskOpenEpoch;
@@ -15422,6 +15567,7 @@ function ensureTaskApprovals(taskId, { force = false } = {}) {
     if (S.selected !== taskId || S.taskOpenEpoch !== epoch || ensureTaskApprovals.pending?.promise !== promise) return;
     Object.assign(S, { approvalRequests, permissionRequests, authorizationRequests, repositoryAccessRequests, approvalItems, elicitations,
       ...(connections ? { connections } : {}), taskApprovalsFor: taskId, taskApprovalsCount: count });
+    rereadAtHoldEnd(taskId, [...approvalRequests, ...permissionRequests, ...authorizationRequests, ...(connections || []), ...elicitations]);
     scheduleTaskPageRender();
   })().finally(() => { if (ensureTaskApprovals.pending?.promise === promise) ensureTaskApprovals.pending = null; });
   ensureTaskApprovals.pending = { taskId, epoch, promise };
@@ -16257,6 +16403,8 @@ function morphStatusNode(old, next) {
   }
   // An open reply box is the person's: its text, caret and composition stay as they are.
   if (old.classList.contains('status-reply-box') && old.dataset.replyTo === next.dataset.replyTo) return old;
+  // So is an open Always ▾: a live update never closes it under the person (or undoes an armed Switch).
+  if (old.matches('details.ask-always[open]') && next.matches('details.ask-always')) return old;
   syncAttributes(old, next);
   const fresh = [...next.childNodes];
   const olds = [...old.childNodes];
@@ -16753,7 +16901,24 @@ function conversationApprovalRequests(v = S.view) {
     + authorizationRequestRows(pending(S.authorizationRequests))
     + repositoryAccessRequestRows(pending(S.repositoryAccessRequests))
     + credentialRequestRows(pending(S.approvalRequests), S.approvalItems, { showEmpty: false, inTask: true });
-  return rows ? `<div class="msg agent" id="task-approval-requests"><div class="role">Requests</div><div class="approval-list">${rows}</div></div>` : '';
+  const decided = authorizerDecidedRows(v);
+  return rows || decided ? `<div class="msg agent" id="task-approval-requests"><div class="role">Requests</div><div class="approval-list">${decided}${rows}</div></div>` : '';
+}
+// What an Authorizer just decided stays where its card was, as one settled
+// line, until the agent's next message: a card must not vanish under the
+// reader (Authorizer first). Earlier ones live in the rail's request history.
+function authorizerDecidedRows(v) {
+  const since = Math.max(0, ...(v?.messages || []).filter((message) => message.role === 'agent').map((message) => message.ts || 0));
+  const fresh = (request) => ['approved', 'denied'].includes(request.avatarDecision?.state) && request.status !== 'pending'
+    && (request.resolution?.at || 0) > since;
+  const line = (attr, request, ask) => `<div class="approval-request authorizer-decided" ${attr}="${esc(request.id)}"><div class="approval-request-main">
+    <div class="approval-request-title">${ask}${avatarDecisionHtml(request.avatarDecision)}</div></div></div>`;
+  return [
+    ...(S.permissionRequests || []).filter(fresh).map((request) => line('data-preq', request, permissionAskHtml(request, 'approval-request-ask'))),
+    ...(S.authorizationRequests || []).filter(fresh).map((request) => line('data-areq', request, authorizationAskHtml(request, S.approvalItems, 'approval-request-ask'))),
+    ...(S.approvalRequests || []).filter(fresh).map((request) => line('data-vreq', request,
+      `<span class="approval-request-ask">${esc(request.ask || (S.approvalItems || []).find((item) => item.id === request.itemId)?.label || 'A vault item')}</span>`)),
+  ].join('');
 }
 
 function wireTaskApprovalRequests(v, id = 'task-approval-requests') {
@@ -17114,6 +17279,10 @@ function reviewActionBtn(a, i, v) {
       : `<span class="review-resolved" role="status">${a.resolved === 'denied' ? '✕ Spend denied' : '✓ Spend approved'}</span>` : '';
   const isRun = a.kind === 'run';
   const isPayment = a.kind === 'payment';
+  // A spend's buttons are its deciders' alone (the server's `mayDecide`, the answer its route gives a click):
+  // anyone else reads whom it waits on, and opens it in their own account that decides it (pramana#292).
+  if (isPayment && a.mayDecide === false)
+    return a.operation === 'approve' ? `<span class="review-waiting">${waitingOnHtml(a)}${linkedDeciderHtml(a.linkedDecider)}</span>` : '';
   const icon = isPayment ? (a.operation === 'deny' ? '✕' : '✓') : isRun ? (a.server ? '▶' : '⚡') : '↗';
   const label = `${icon} ${esc(a.label || (isPayment ? 'Resolve spend' : isRun ? 'Run' : 'Open'))}`;
   const title = isPayment ? `Payment request ${esc(a.requestId || '')}` : isRun ? esc(a.command || '') : esc(a.target || '');
@@ -17349,7 +17518,10 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
         toast(`Could not open ${item.name}`, true);
       });
     }
-    if (gallery) dialog.querySelector('.artifact-reader-count').textContent = `${gallery.at + 1} / ${gallery.order.length}`;
+    count();
+    // Focus on something this replaced (a tool, a link in the file) would fall
+    // out of the card, where ← → and Esc no longer reach it: it goes to the file.
+    if (dialog.open && !dialog.contains(document.activeElement)) content.focus({ preventScroll: true });
   };
   // A browser too old for pdf.js hands the file to its own viewer; a signed
   // URL that expired is asked for again, once.
@@ -17379,20 +17551,66 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
       });
     }, handoff);
   }
-  let stepping = 0;
+  // A step answers at once: every press moves the place (the count says where),
+  // and only the newest place's file ever shows. Loading one can take a round
+  // trip (a Review file asks which copy it shows), so the places either side of
+  // the one shown load ahead and show the moment they are stepped to. What
+  // shows is still asked as it opens, never assumed: a file attached again
+  // since it loaded ahead is shown anew once the answer names the new copy.
+  const total = gallery?.order.length || 0;
+  const ahead = new Map(); // place → Promise of its file, as last asked
+  const ask = (place) => {
+    const item = Promise.resolve().then(() => gallery.load(gallery.order[place]));
+    item.catch(() => { if (ahead.get(place) === item) ahead.delete(place); });
+    ahead.set(place, item);
+    return item;
+  };
+  const loadAround = (place) => {
+    const near = new Set([place, (place + 1) % total, (place + total - 1) % total]);
+    for (const key of ahead.keys()) if (!near.has(key)) ahead.delete(key);
+    for (const key of near) {
+      if (key === place || ahead.has(key)) continue;
+      // An image's bytes too, so it shows as soon as it is stepped to.
+      ask(key).then((item) => { if (!closed && item.view === 'image' && item.url) Object.assign(new Image(), { decoding: 'async', src: item.url }); }, () => {});
+    }
+  };
+  const sameFile = (a, b) => a.view === b.view && a.url === b.url && a.text === b.text;
+  let stepping = 0, shownAt = gallery?.at;
+  const count = () => { if (gallery) dialog.querySelector('.artifact-reader-count').textContent = `${gallery.at + 1} / ${total}`; };
+  const loading = (on) => { dialog.classList.toggle('stepping', on); if (on) dialog.setAttribute('aria-busy', 'true'); else dialog.removeAttribute('aria-busy'); };
   const step = async (delta) => {
     if (!gallery) return;
-    const at = (gallery.at + delta + gallery.order.length) % gallery.order.length;
+    const place = (gallery.at + delta + total) % total;
     const ticket = ++stepping;
+    const live = () => !closed && ticket === stepping;
+    const show = (item) => { mount(item); shownAt = place; content.scrollTo?.(0, 0); loading(false); loadAround(place); };
+    gallery.at = place;
+    count();
+    loading(true);
+    const early = ahead.get(place);
+    const asked = ask(place);
+    let shown = null;
     try {
-      const item = await gallery.load(gallery.order[at]);
-      if (closed || ticket !== stepping) return;
-      gallery.at = at;
-      mount(item);
-      content.scrollTo?.(0, 0);
-    } catch (error) { toast(error.message, true); }
+      if (early) {
+        shown = await early.catch(() => null);
+        if (!live()) return;
+        if (shown) show(shown);
+      }
+      const item = await asked;
+      if (!live()) return;
+      if (!shown || !sameFile(shown, item)) show(item);
+    } catch (error) {
+      if (!live()) return;
+      // What could not load is not stepped to: the place goes back to what shows.
+      if (!shown) { gallery.at = shownAt; count(); }
+      toast(error.message, true);
+    } finally {
+      if (ticket === stepping) loading(false);
+    }
   };
-  mount({ name, path, url, view, text, images, refresh, links: places, writer, tex, share });
+  const first = { name, path, url, view, text, images, refresh, links: places, writer, tex, share };
+  mount(first);
+  if (gallery) { ahead.set(gallery.at, Promise.resolve(first)); loadAround(gallery.at); }
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
   // The name, cut to one line, shows whole on a tap (its path is its tooltip).
@@ -17471,7 +17689,9 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
   if (current.view === 'image' && media) await Promise.race([media.decode().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 1000))]);
   document.body.appendChild(dialog);
   dialog.showModal();
-  dialog.querySelector('[data-close]').focus();
+  // The file has the focus, as a reader's page does: the keys are the viewer's
+  // (← → step, ↑ ↓ scroll, Esc closes) and no button lights up at the first one.
+  content.focus({ preventScroll: true });
   return dialog;
 }
 
@@ -18415,7 +18635,8 @@ function sentenceCase(text) {
 // waiting it is only their history.
 function approvalHistoryLink(v) {
   const pending = v.pendingDecisions || 0;
-  return `<button type="button" class="btn tool rail-link${pending ? ' pending' : ''}" id="approval-history-open" title="Every app, vault and access request this task raised">${pending ? 'Requests' : 'Request history'}${pending
+  // Only requests its Authorizer is deciding: counted, but not marked as waiting on you (Authorizer first).
+  return `<button type="button" class="btn tool rail-link${pending && !heldOnly(v) ? ' pending' : ''}" id="approval-history-open" title="Every app, vault and access request this task raised">${pending ? 'Requests' : 'Request history'}${pending
     ? ` <span class="rail-link-count" aria-label="${pending} pending">${pending}</span>` : ''}</button>`;
 }
 
@@ -18830,24 +19051,146 @@ function setConversationFullscreen(active) {
   button.focus({ preventScroll: true });
 }
 
-// ── conversation search ──
-// Find in the open conversation: every row drawn, folded work and the history
-// a fork inherited included (the loaded window of it, like the page). Matches
-// are marked with the CSS Custom Highlight API, which paints text without
-// touching the DOM the live refresh morphs, so marks are redrawn after every
-// render (`paintConversationSearch`); the current match opens the folds around
-// it. State: S.conversationSearch = { key: '<task>/<role>', query, index }.
+// ── Find in the conversation (wiki features/conversation-find) ──
+// Find searches the conversation's data, never the page: what was said (the
+// conversation's messages, and what a fork inherited) in this browser, and,
+// only when the reader ticks Tool calls or Reasoning, its agents' steps on the
+// server (GET …/history/find). Opening it reads the messages the page has not
+// (the transcript's pages) into a store of its own and draws none of them; a
+// hit the page has not drawn is drawn with the messages around it from that
+// store, and a step hit reads that one turn's steps, so only its own group
+// opens. Marks are painted with the CSS Custom Highlight API in the rows of
+// hits the page has drawn, so the live refresh's morph never sees them, and
+// again after every render (`paintConversationSearch`).
+// State: S.conversationSearch = { key: '<task>/<role>', query, hits, at:
+// { key, nth } (the current hit and which of its matches), steps: the step
+// find answered for `steps.q` }; S.findCorpus: the messages, by index.
 const CONVERSATION_SEARCH_SKIP = 'script, style, svg, button, textarea, .msg-meta, .fold-head, .activity-state, .explain-tools, .hidden, mjx-container';
+// The boxes widen find to its agents' steps; what each person ticked follows them to every device.
+const FIND_SCOPES = [{ key: 'tools', label: 'Tool calls', pref: 'find:tool-calls' }, { key: 'reasoning', label: 'Reasoning', pref: 'find:reasoning' }];
+// Steps that are the agent's words: its reasoning and its notes on the way (src/store/task-history.ts STEP_WORDS).
+const FIND_STEP_WORDS = ['reasoning', 'message', 'interrupted'];
+// A transcript read in pages this large; what the typing waits for, and the server's.
+const FIND_PAGE = 1000;
+const FIND_TYPING_MS = 80;
+const FIND_STEPS_MS = 250;
+// A hit the page has not drawn is drawn once the typing has paused this long: drawing is a render.
+const FIND_DRAW_MS = 300;
+// Messages drawn either side of a hit the page had not drawn.
+const FIND_AROUND = 50;
+
+// What the query matches: its text, any case, any run of spaces as one; null for nothing.
+function findPattern(query) {
+  const needle = String(query ?? '').trim();
+  return needle ? new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'), 'giu') : null;
+}
+// A message's text as the reader sees it: its Markdown's marks and link targets left out.
+function findPlainText(text) {
+  return String(text ?? '')
+    .replace(/```[^\n]*\n?/g, '')
+    .replace(/!?\[([^\]\n]*)\]\((?:<[^>\n]*>|[^\s)]*)(?:\s+["'][^\n)]*["'])?\s*\)/g, '$1')
+    .replace(/^[ \t]{0,3}(?:#{1,6}[ \t]+|>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+)/gm, '')
+    .replace(/\*\*|__|~~|`/g, '')
+    .replace(/(^|[\s(])[*_]([^\s*_][^*_\n]*?)[*_](?=[\s).,;:!?]|$)/gm, '$1$2')
+    .replace(/<\/?[a-z][^>\n]*>/gi, '');
+}
+const findPlainCache = new WeakMap();
+function findPlainOf(message) {
+  let plain = findPlainCache.get(message);
+  if (plain === undefined) findPlainCache.set(message, plain = findPlainText(message.text));
+  return plain;
+}
+// How often `pattern` (findPattern's) occurs in `text`.
+function findCount(text, pattern) {
+  if (!pattern || !text) return 0;
+  pattern.lastIndex = 0;
+  let n = 0;
+  for (const match of text.matchAll(pattern)) if (match[0]) n++;
+  return n;
+}
+// The hits of `pattern` in `messages` (each { message, prefix?, sortTs }), in conversation order.
+function findMessageHits(messages, pattern) {
+  const hits = [];
+  for (const { message, prefix = '', sortTs } of messages) {
+    const count = findCount(findPlainOf(message), pattern);
+    if (count) hits.push({ type: 'message', key: `${prefix}message:${message.id}`, id: message.id, prefix, ts: sortTs, count });
+  }
+  return hits;
+}
+// Message hits and step hits as one list, in time order (a step stands after the message said at its moment).
+function findMergeHits(messageHits, stepHits) {
+  if (!stepHits.length) return messageHits;
+  const out = [];
+  let i = 0, j = 0;
+  while (i < messageHits.length || j < stepHits.length) {
+    if (j >= stepHits.length || (i < messageHits.length && messageHits[i].ts <= stepHits[j].ts)) out.push(messageHits[i++]);
+    else out.push(stepHits[j++]);
+  }
+  return out;
+}
+// Which hit, and which of its matches, the `n`th match of all is (0-based).
+function findNth(hits, n) {
+  for (let i = 0, seen = 0; i < hits.length; i++) {
+    if (n < seen + hits[i].count) return { index: i, nth: n - seen };
+    seen += hits[i].count;
+  }
+  return null;
+}
+// The `n` of hit `key`'s `nth` match; -1 when it is no longer a hit.
+function findOrdinal(hits, key, nth) {
+  for (let i = 0, seen = 0; i < hits.length; i++) {
+    if (hits[i].key === key) return seen + Math.min(nth, hits[i].count - 1);
+    seen += hits[i].count;
+  }
+  return -1;
+}
+// "3 of 41": `more` when the server had more step hits than it answered.
+function findCountText(n, total, more) {
+  const count = `${total.toLocaleString()}${more ? '+' : ''}`;
+  return n >= 0 ? `${(n + 1).toLocaleString()} of ${count}` : `0 of ${count}`;
+}
+// A step find's hit as the list holds it, or null when it is not this conversation's (another
+// agent's, or what the agent said that the conversation has as a message).
+function findStepHit(hit, t, replies) {
+  // Setting up the computer is drawn as its own group, not as steps: not among them.
+  if (hit.role === 'setup') return null;
+  const own = t.shared ? (hit.participant ? true : hit.role === 'do') : hit.role === t.role;
+  if (!own) return null;
+  const cut = hit.turn.lastIndexOf('/');
+  const ref = `${hit.turn.slice(0, cut)}/${hit.step}/${hit.turn.slice(cut + 1)}`;
+  if (hit.kind === 'message' && replies.has(ref)) return null;
+  return { type: 'step', key: `activity:${ref}`, seq: hit.seq, turn: hit.turn, ts: Number(hit.ts) || 0, count: hit.count,
+    words: FIND_STEP_WORDS.includes(hit.kind) };
+}
+
+function findScope(key) {
+  const scope = FIND_SCOPES.find((s) => s.key === key);
+  return (S.findScopes ||= {})[key] ?? !!S.preferences?.dismissed?.includes(scope.pref);
+}
+function findScoped() { return FIND_SCOPES.filter((s) => findScope(s.key)).map((s) => s.key); }
+async function setFindScope(key, on) {
+  const scope = FIND_SCOPES.find((s) => s.key === key);
+  (S.findScopes ||= {})[key] = on;
+  try {
+    S.preferences = await api('/api/user/preferences', { method: 'PATCH', body: JSON.stringify(on ? { dismiss: [scope.pref] } : { undismiss: [scope.pref] }) });
+    delete S.findScopes[key];
+  } catch { /* kept for this page: a preference is never worth an error */ }
+}
+
 function conversationSearchKey(v, t) { return `${v.taskId}/${t.role}`; }
 function conversationSearchOpen(v, t) { return S.conversationSearch?.key === conversationSearchKey(v, t); }
 function conversationSearchBar(v, t) {
   if (!conversationSearchOpen(v, t)) return '';
+  const boxes = FIND_SCOPES.map((s) => `<label class="ck-find-scope"><input type="checkbox" data-find-scope="${s.key}"${findScope(s.key) ? ' checked' : ''}><span>${s.label}</span></label>`).join('');
   return `<div class="ck-find" id="ck-find" role="search" data-live-key="find:${esc(conversationSearchKey(v, t))}">
-    <input id="ck-find-input" type="text" placeholder="Find in conversation" aria-label="Find in conversation" autocomplete="off" spellcheck="false" value="${esc(S.conversationSearch.query || '')}">
-    <span class="ck-find-count" aria-live="polite"></span>
-    <button type="button" class="btn tool icon ck-find-prev" data-find-step="-1" title="Previous (Shift+Enter)" aria-label="Previous match">${ICON.chevron}</button>
-    <button type="button" class="btn tool icon ck-find-next" data-find-step="1" title="Next (Enter)" aria-label="Next match">${ICON.chevron}</button>
-    <button type="button" class="btn tool icon" data-find-close title="Close (Esc)" aria-label="Close find">${ICON.close}</button>
+    <div class="ck-find-row">
+      <input id="ck-find-input" type="text" enterkeyhint="search" placeholder="Find in conversation" aria-label="Find in conversation" autocomplete="off" spellcheck="false" value="${esc(S.conversationSearch.query || '')}">
+      <span class="ck-find-count" aria-live="polite"></span>
+      <button type="button" class="btn tool icon ck-find-prev" data-find-step="-1" title="Previous (Shift+Enter)" aria-label="Previous match">${ICON.chevron}</button>
+      <button type="button" class="btn tool icon ck-find-next" data-find-step="1" title="Next (Enter)" aria-label="Next match">${ICON.chevron}</button>
+      <button type="button" class="btn tool icon ck-find-close" data-find-close title="Close (Esc)" aria-label="Close find">${ICON.close}</button>
+    </div>
+    <div class="ck-find-scopes">${boxes}</div>
   </div>`;
 }
 function openConversationSearch() {
@@ -18857,29 +19200,221 @@ function openConversationSearch() {
   // Text selected in the conversation is what to find, as in a browser.
   const selected = String(window.getSelection?.() || '').trim();
   const fromSelection = selected && !selected.includes('\n') && thread.contains(window.getSelection().anchorNode) ? selected : '';
-  if (S.conversationSearch?.key !== key) S.conversationSearch = { key, query: '', index: -1 };
-  if (fromSelection) Object.assign(S.conversationSearch, { query: fromSelection, index: -1 });
+  if (S.conversationSearch?.key !== key) S.conversationSearch = { key, query: '', hits: [], at: null };
+  if (fromSelection) Object.assign(S.conversationSearch, { query: fromSelection, at: null });
   renderTaskPage();
-  // Find looks through the whole conversation: read what the page has not.
-  loadAllMessages(thread.dataset.role);
   const input = document.getElementById('ck-find-input');
   input?.focus();
   input?.select();
+  // Find looks through the whole conversation: read what the page has not, without drawing it.
+  readFindCorpus(thread.dataset.role);
+  if (S.conversationSearch.query) runConversationSearch({ jump: true });
 }
 function closeConversationSearch() {
+  S.conversationSearch?.steps?.abort?.abort();
+  clearTimeout(S.conversationSearch?.typing);
+  clearTimeout(S.conversationSearch?.drawing);
   S.conversationSearch = null;
+  S.findCorpus = null;
   CSS.highlights?.delete('conversation-search');
   CSS.highlights?.delete('conversation-search-current');
   renderTaskPage();
   document.getElementById('find-in-conversation')?.focus({ preventScroll: true });
 }
-// Every match of `query` in the thread's text, case-insensitive, as ranges in
+
+// ── What find reads: the conversation's messages, by index ──
+// The page's own (its runs, freshest) always win; what is missing is read once
+// per opening, a page at a time, from the newest it lacks back.
+function findCorpusOf(v, role) {
+  const key = `${v?.taskId}/${role}`;
+  let corpus = S.findCorpus;
+  if (corpus?.key !== key) corpus = S.findCorpus = { key, role, taskId: v?.taskId, messages: [], total: 0, version: 0, ids: new Map() };
+  const total = v?.conversationWindow?.roles?.[role]?.total ?? transcriptMessagesOf(v, role).length;
+  let changed = total !== corpus.total;
+  corpus.total = total;
+  if (corpus.messages.length > total) corpus.messages.length = total;
+  for (const run of heldRuns(v, role)) run.messages.forEach((message, i) => {
+    if (!message || corpus.messages[run.from + i] === message) return;
+    corpus.messages[run.from + i] = message;
+    changed = true;
+  });
+  if (changed) { corpus.version++; corpus.ids = findIds(corpus.messages); }
+  return corpus;
+}
+// Each message's index by its id (the store is sparse while it is read).
+function findIds(messages) {
+  const ids = new Map();
+  for (let i = 0; i < messages.length; i++) if (messages[i]) ids.set(messages[i].id, i);
+  return ids;
+}
+function findCorpusMissing(corpus) {
+  for (let i = corpus.total - 1; i >= 0; i--) if (!corpus.messages[i]) {
+    let from = i;
+    while (from > 0 && !corpus.messages[from - 1] && i - from + 1 < FIND_PAGE) from--;
+    return { from, limit: i - from + 1 };
+  }
+  return null;
+}
+async function readFindCorpus(role) {
+  const v = S.view;
+  const corpus = findCorpusOf(v, role);
+  if (corpus.reading) return corpus.reading;
+  corpus.reading = (async () => {
+    for (let gap = findCorpusMissing(corpus); gap && S.findCorpus === corpus; gap = findCorpusMissing(corpus)) {
+      const page = await api(`/api/tasks/${encodeURIComponent(corpus.taskId)}/transcript?role=${encodeURIComponent(role)}&after=${gap.from}&limit=${gap.limit}`);
+      if (S.findCorpus !== corpus) return;
+      if (!page?.messages?.length) break;
+      page.messages.forEach((message, i) => { if (!corpus.messages[page.from + i]) corpus.messages[page.from + i] = message; });
+      corpus.version++;
+      corpus.ids = findIds(corpus.messages);
+      if (S.conversationSearch?.query) runConversationSearch();
+    }
+  })().catch((error) => { if (S.findCorpus === corpus) toast(error.message, true); })
+    .finally(() => { if (S.findCorpus === corpus) { corpus.reading = null; corpus.read = true; paintFindCount(); } });
+  return corpus.reading;
+}
+// What find looks through, in order: what a fork inherited, the conversation's
+// messages, and those said since that the transcript does not hold yet.
+function findMessages(v, t) {
+  const corpus = findCorpusOf(v, t.role);
+  const out = [];
+  let carried = 0;
+  const add = (message, prefix = '') => {
+    if (!message) return;
+    if (Number(message.ts) > 100000000000) carried = Number(message.ts);
+    out.push({ message, prefix, sortTs: carried });
+  };
+  for (const segment of S.forkHistory?.[`${v.taskId}/${t.role}`]?.segments || [])
+    for (const message of segment.messages || []) add(message, `fork:${segment.taskId}:`);
+  for (const message of corpus.messages) add(message);
+  for (const event of S.taskEvents || []) {
+    const message = event.type === 'conversation.message' && event.payload?.role === t.role ? event.payload.message : null;
+    if (message?.id && !corpus.ids.has(message.id)) add(message);
+  }
+  return out;
+}
+
+// ── Searching ──
+// What find reads has changed when this has: the store, messages said since, what a fork inherited.
+function findSignature(v, role) {
+  let said = 0;
+  for (const event of S.taskEvents || []) if (event.type === 'conversation.message' && event.payload?.role === role) said++;
+  const inherited = (S.forkHistory?.[`${v.taskId}/${role}`]?.segments || []).reduce((n, segment) => n + (segment.messages?.length || 0), 0);
+  return `${findCorpusOf(v, role).version}|${said}|${inherited}`;
+}
+function findTranscript(v, role) {
+  return taskTranscripts(v).find((t) => t.role === role) || { role, shared: sharedConversation(v) };
+}
+// Find again (the query, the boxes or the conversation changed): `jump` goes to
+// the first hit from where the reader is; else the current hit stays current.
+function runConversationSearch({ jump = false, typing = false } = {}) {
+  const state = S.conversationSearch, v = S.view;
+  if (!state || !v) return;
+  const role = state.key.slice(state.key.indexOf('/') + 1);
+  const t = findTranscript(v, role);
+  const pattern = findPattern(state.query);
+  state.signature = findSignature(v, role);
+  const messages = findMessages(v, t);
+  const scopes = findScoped();
+  const steps = pattern && scopes.length ? findStepsFor(v, t, state, scopes) : [];
+  if (!pattern || !scopes.length) { state.steps?.abort?.abort(); state.steps = null; }
+  state.hits = pattern ? findMergeHits(findMessageHits(messages, pattern), steps) : [];
+  state.total = state.hits.reduce((sum, hit) => sum + hit.count, 0);
+  if (jump || !state.at || findOrdinal(state.hits, state.at.key, state.at.nth) < 0) {
+    const from = jump || !state.at ? findReaderHit(state.hits, messages) : -1;
+    const hit = state.hits[from >= 0 ? from : 0];
+    state.at = hit ? { key: hit.key, nth: 0 } : null;
+    if (hit && jump) return void showConversationHit({ typing });
+  }
+  paintConversationSearch();
+}
+// The first hit at or after the first message the reader sees (else the last).
+function findReaderHit(hits, messages) {
+  const thread = document.getElementById('ck-thread');
+  if (!thread || !hits.length) return -1;
+  const when = new Map(messages.map(({ message, prefix, sortTs }) => [`${prefix}message:${message.id}`, sortTs]));
+  const top = thread.getBoundingClientRect().top;
+  let ts = -Infinity;
+  for (const row of thread.querySelectorAll('[data-message-id], [data-conversation-key*="message:"]')) {
+    const key = row.dataset.messageId ? `message:${row.dataset.messageId}` : row.dataset.conversationKey;
+    if (!when.has(key) || row.closest('details:not([open])') || row.getBoundingClientRect().bottom <= top) continue;
+    ts = when.get(key);
+    break;
+  }
+  const at = hits.findIndex((hit) => hit.ts >= ts);
+  return at < 0 ? hits.length - 1 : at;
+}
+function findMessageById(id) {
+  const corpus = S.findCorpus;
+  const index = corpus?.ids.get(id);
+  return index === undefined ? null : corpus.messages[index];
+}
+// The step hits for the query and boxes: the answer held for them, else none
+// yet, read after the typing stops (one request at a time: a newer one cancels it).
+function findStepsFor(v, t, state, scopes) {
+  const want = `${state.query.trim()}\n${scopes.join(',')}`;
+  const steps = state.steps;
+  if (steps?.want === want) return steps.hits || [];
+  steps?.abort?.abort();
+  clearTimeout(steps?.timer);
+  const next = state.steps = { want, hits: null, pending: true, abort: new AbortController() };
+  next.timer = setTimeout(async () => {
+    if (S.conversationSearch !== state || state.steps !== next) return;
+    try {
+      const answer = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/history/find?q=${encodeURIComponent(state.query.trim())}&in=${scopes.join(',')}`,
+        { signal: next.abort.signal });
+      if (S.conversationSearch !== state || state.steps !== next) return;
+      const replies = new Set();
+      for (const { message } of findMessages(v, t)) {
+        const source = message.sourceActivity;
+        if (!source) continue;
+        replies.add(`${source.turnId}/${source.id}/${source.attempt}`);
+        for (const part of source.parts || []) replies.add(`${source.turnId}/${part}/${source.attempt}`);
+      }
+      next.hits = (answer?.hits || []).map((hit) => findStepHit(hit, t, replies)).filter(Boolean);
+      next.more = !!answer?.more;
+    } catch (error) {
+      if (error?.name === 'AbortError' || state.steps !== next) return;
+      next.hits = [];
+      toast(error.message, true);
+    }
+    next.pending = false;
+    // Step hits only: the first from where the reader is shows, as a message hit would have.
+    runConversationSearch({ jump: !state.at });
+  }, FIND_STEPS_MS);
+  return [];
+}
+
+// ── Showing the hits ──
+// The rows the thread draws, by key and by message id: built once per paint.
+function findRowIndex(thread) {
+  const byKey = new Map(), byMessage = new Map();
+  for (const row of thread.querySelectorAll('[data-conversation-key], [data-message-id]')) {
+    const key = row.dataset.conversationKey;
+    if (key) { if (byKey.has(key)) byKey.get(key).push(row); else byKey.set(key, [row]); }
+    const id = row.dataset.messageId;
+    if (id && !byMessage.has(id)) byMessage.set(id, row);
+  }
+  return { byKey, byMessage };
+}
+// The rows a hit is drawn as, in reading order: a message's own (or its reply's
+// parts, one row each), a step's; none while the page has not drawn it.
+function findHitRows(rows, hit) {
+  if (hit.type === 'step') return rows.byKey.get(hit.key) || [];
+  const keys = [`${hit.prefix}message:${hit.id}`];
+  const source = hit.prefix ? null : findMessageById(hit.id)?.sourceActivity;
+  if (source) keys.push(...[source.id, ...(source.parts || [])].map((id) => `activity:${source.turnId}/${id}/${source.attempt}`));
+  const found = new Set(keys.flatMap((key) => rows.byKey.get(key) || []));
+  if (!hit.prefix && rows.byMessage.has(hit.id)) found.add(rows.byMessage.get(hit.id));
+  return found.size < 2 ? [...found]
+    : [...found].sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+}
+// Every match of `query` in a row's text, case-insensitive, as ranges in
 // reading order. Text is read per block, so a match may cross inline marks
-// (bold, a link, code) but never runs from one message into the next.
+// (bold, a link, code) but never runs from one block into the next.
 function conversationSearchRanges(root, query) {
-  const needle = query.trim();
-  if (!root || !needle) return [];
-  const pattern = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'), 'giu');
+  const pattern = findPattern(query);
+  if (!root || !pattern) return [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: (node) => node.parentElement?.closest(CONVERSATION_SEARCH_SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
   });
@@ -18896,6 +19431,7 @@ function conversationSearchRanges(root, query) {
       while (i > 0 && (end ? starts[i] >= offset : starts[i] > offset)) i--;
       return [nodes[i], offset - starts[i]];
     };
+    pattern.lastIndex = 0;
     for (const match of text.matchAll(pattern)) {
       if (!match[0]) continue;
       const range = document.createRange();
@@ -18913,52 +19449,122 @@ function conversationSearchRanges(root, query) {
   scan(run);
   return ranges;
 }
-// Where a match is on screen: its own box, or — hidden in a closed fold — the
-// fold's line that holds it.
-function conversationSearchTop(range) {
-  let closed = null;
-  for (let d = range.startContainer.parentElement?.closest('details'); d; d = d.parentElement?.closest('details')) if (!d.open) closed = d;
-  return (closed || range).getBoundingClientRect().top;
-}
-// Redraw the marks after a render; `step` moves to the next (1) or previous
-// (-1) match, `jump` (a new query) to the first one from where the reader is.
-function paintConversationSearch(thread, options) {
-  thread ||= document.getElementById('ck-thread');
-  const step = options?.step || 0, jump = !!options?.jump;
-  const state = S.conversationSearch;
-  const bar = document.getElementById('ck-find');
-  if (!thread || !state || !bar || state.key !== `${thread.dataset.taskId}/${thread.dataset.role}`) return;
-  const ranges = conversationSearchRanges(thread.querySelector('.thread'), state.query || '');
+function paintFindCount() {
+  const state = S.conversationSearch, bar = document.getElementById('ck-find');
+  if (!state || !bar) return;
   const count = bar.querySelector('.ck-find-count');
-  bar.classList.toggle('empty', !!state.query?.trim() && !ranges.length);
-  bar.querySelectorAll('[data-find-step]').forEach((button) => { button.disabled = !ranges.length; });
-  if (!ranges.length) {
-    state.index = -1;
-    count.textContent = state.query?.trim() ? '0/0' : '';
-    CSS.highlights?.delete('conversation-search');
-    CSS.highlights?.delete('conversation-search-current');
-    return;
+  const asked = !!findPattern(state.query);
+  const busy = asked && (!!S.findCorpus?.reading || !!state.steps?.pending);
+  const n = state.at ? findOrdinal(state.hits || [], state.at.key, state.at.nth) : -1;
+  count.textContent = asked ? `${findCountText(n, state.total || 0, !!state.steps?.more)}${busy ? '…' : ''}` : '';
+  count.title = busy ? 'Still looking' : '';
+  bar.classList.toggle('empty', asked && !busy && !state.total);
+  bar.querySelectorAll('[data-find-step]').forEach((button) => { button.disabled = !state.total; });
+}
+// Redraw the count and the marks: after a render, a search, or a step through the hits.
+function paintConversationSearch(thread) {
+  thread ||= document.getElementById('ck-thread');
+  const state = S.conversationSearch, v = S.view;
+  if (!thread || !state || !v || state.key !== `${thread.dataset.taskId}/${thread.dataset.role}`) return;
+  // The conversation moved on (a message said, a page read): find again, keeping the current hit.
+  if (state.query && state.signature !== findSignature(v, thread.dataset.role)) return void runConversationSearch();
+  paintFindCount();
+  const ranges = [];
+  let current = null;
+  const index = findRowIndex(thread);
+  for (const hit of state.hits || []) {
+    const rows = findHitRows(index, hit);
+    if (!rows.length) continue;
+    const found = rows.flatMap((row) => conversationSearchRanges(row, state.query));
+    ranges.push(...found);
+    if (state.at?.key === hit.key) current = found[Math.min(state.at.nth, found.length - 1)] || null;
   }
-  if (jump || state.index < 0) {
-    const top = thread.getBoundingClientRect().top;
-    const next = ranges.findIndex((range) => conversationSearchTop(range) >= top - 1);
-    state.index = next < 0 ? ranges.length - 1 : next;
-  } else {
-    state.index = (Math.min(state.index, ranges.length - 1) + step + ranges.length) % ranges.length;
+  if (!window.Highlight || !CSS.highlights) return;
+  if (!ranges.length) { CSS.highlights.delete('conversation-search'); CSS.highlights.delete('conversation-search-current'); return; }
+  CSS.highlights.set('conversation-search', new Highlight(...ranges));
+  if (current) CSS.highlights.set('conversation-search-current', new Highlight(current));
+  else CSS.highlights.delete('conversation-search-current');
+}
+// The next (1) or previous (-1) match, round at the ends.
+function stepConversationSearch(delta) {
+  const state = S.conversationSearch;
+  if (!state?.total) return;
+  const n = state.at ? findOrdinal(state.hits, state.at.key, state.at.nth) : -1;
+  const at = findNth(state.hits, ((n < 0 ? (delta > 0 ? -1 : 0) : n) + delta + state.total) % state.total);
+  state.at = { key: state.hits[at.index].key, nth: at.nth };
+  paintFindCount(); // at once, while a hit far back is drawn
+  showConversationHit();
+}
+// Bring the current hit into view: draw it if the page has not (its message
+// with those around it; a step's one turn), open what hides it, mark it.
+async function showConversationHit({ typing = false } = {}) {
+  const state = S.conversationSearch, v = S.view;
+  const hit = state?.hits?.find((h) => h.key === state.at?.key);
+  clearTimeout(state?.drawing);
+  if (!hit || !v) return paintConversationSearch();
+  const shown = (state.showing = {});
+  const role = state.key.slice(state.key.indexOf('/') + 1);
+  let thread = document.getElementById('ck-thread');
+  if (thread && !findHitRows(findRowIndex(thread), hit).length) {
+    if (typing) { state.drawing = setTimeout(() => showConversationHit(), FIND_DRAW_MS - FIND_TYPING_MS); return paintConversationSearch(thread); }
+    const corpus = findCorpusOf(v, role);
+    const index = hit.type === 'step' ? findIndexAt(corpus, hit.ts) : hit.prefix ? 0 : corpus.ids.get(hit.id);
+    if (index !== undefined && index >= 0) drawFromCorpus(role, index);
+    if (hit.type === 'step') await readTurnSteps(hit);
+    if (state.showing !== shown || S.conversationSearch !== state) return;
+    thread = document.getElementById('ck-thread');
   }
-  const current = ranges[state.index];
-  count.textContent = `${state.index + 1}/${ranges.length}`;
-  if (window.Highlight && CSS.highlights) {
-    CSS.highlights.set('conversation-search', new Highlight(...ranges));
-    CSS.highlights.set('conversation-search-current', new Highlight(current));
-  }
-  if (!step && !jump) return;
-  // Open what hides it (a fold, a step's details), then bring it to the upper third.
-  for (let d = current.startContainer.parentElement?.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true;
-  const box = current.getBoundingClientRect();
-  const view = thread.getBoundingClientRect();
-  if (box.top < view.top + 8 || box.bottom > view.bottom - 8)
+  paintConversationSearch(thread);
+  const rows = thread ? findHitRows(findRowIndex(thread), hit) : [];
+  const ranges = rows.flatMap((row) => conversationSearchRanges(row, state.query));
+  const range = ranges[Math.min(state.at.nth, ranges.length - 1)];
+  const target = range || rows[0];
+  if (!target) return;
+  // Open what hides it (its fold, a step's details), then bring it to the upper third.
+  const node = range ? range.startContainer.parentElement : rows[0];
+  for (let d = node?.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true;
+  const box = target.getBoundingClientRect(), view = thread.getBoundingClientRect();
+  if (box.top < view.top + 8 || box.bottom > view.bottom - 8) {
+    thread.placedAt = Date.now();
     thread.scrollTop += box.top - view.top - thread.clientHeight / 3;
+  }
+  paintConversationSearch(thread);
+}
+// The last message said at or before `ts` (where a step of that moment is drawn).
+function findIndexAt(corpus, ts) {
+  let at = -1;
+  corpus.messages.forEach((message, i) => { if (message && Number(message.ts) <= ts) at = i; });
+  return at < 0 ? 0 : at;
+}
+// Draw message `index` with those around it, from find's store: no request (a
+// run the page draws far back reads its turns' headers, as any run does).
+function drawFromCorpus(role, index) {
+  const v = S.view, corpus = S.findCorpus;
+  if (!v?.conversationWindow || !corpus || corpus.messages[index] === undefined) return;
+  if (heldRuns(v, role).some((run) => index >= run.from && index < run.from + run.messages.length)) return;
+  let from = index, to = index + 1;
+  while (from > 0 && index - from < FIND_AROUND && corpus.messages[from - 1]) from--;
+  while (to < corpus.total && to - index <= FIND_AROUND && corpus.messages[to]) to++;
+  S.view = withRuns(v, role, mergeRuns(heldRuns(v, role), { from, messages: corpus.messages.slice(from, to) }), corpus.total);
+  renderTaskPage();
+}
+// The steps of one turn, read back from its end until they hold the step `hit`
+// names: that turn's group only, never another's.
+async function readTurnSteps(hit) {
+  const taskId = S.selected, steps = S.taskSteps;
+  const held = () => (S.taskEvents || []).some((event) => event.seq === hit.seq);
+  if (!steps || held()) return;
+  for (let pages = 0; pages < 50 && !held(); pages++) {
+    const cursor = steps.read?.[hit.turn] ?? steps.from;
+    if (!cursor) break;
+    const page = await api(`/api/tasks/${encodeURIComponent(taskId)}/events?steps=${STEP_WINDOW}&turn=${encodeURIComponent(hit.turn)}&before=${cursor}`);
+    if (S.selected !== taskId || S.taskSteps !== steps) return;
+    steps.asked = true;
+    mergeTaskHistory(page.events || []);
+    (steps.read ||= {})[hit.turn] = page.from;
+    if (!page.from) { steps.turns = (steps.turns || []).filter((t) => t.turn !== hit.turn); break; }
+  }
+  renderTaskPage();
 }
 function wireConversationSearch() {
   const bar = document.getElementById('ck-find');
@@ -18971,17 +19577,28 @@ function wireConversationSearch() {
   bar.dataset.wired = '1';
   const input = bar.querySelector('#ck-find-input');
   input.addEventListener('input', () => {
-    if (!S.conversationSearch) return;
-    S.conversationSearch.query = input.value;
-    paintConversationSearch(undefined, { jump: true });
+    const state = S.conversationSearch;
+    if (!state) return;
+    state.query = input.value;
+    clearTimeout(state.typing);
+    clearTimeout(state.drawing);
+    state.typing = setTimeout(() => { state.typing = null; runConversationSearch({ jump: true, typing: true }); }, FIND_TYPING_MS);
   });
   input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') { event.preventDefault(); paintConversationSearch(undefined, { step: event.shiftKey ? -1 : 1 }); }
-    else if (event.key === 'Escape') { event.preventDefault(); closeConversationSearch(); }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const state = S.conversationSearch;
+      // What was typed is found first, if the pause before it has not come yet: its first hit from here.
+      if (state?.typing) { clearTimeout(state.typing); state.typing = null; return void runConversationSearch({ jump: true }); }
+      stepConversationSearch(event.shiftKey ? -1 : 1);
+    } else if (event.key === 'Escape') { event.preventDefault(); closeConversationSearch(); }
   });
-  bar.querySelectorAll('[data-find-step]').forEach((button) => button.addEventListener('click', () =>
-    paintConversationSearch(undefined, { step: Number(button.dataset.findStep) })));
+  bar.querySelectorAll('[data-find-step]').forEach((button) => button.addEventListener('click', () => stepConversationSearch(Number(button.dataset.findStep))));
   bar.querySelector('[data-find-close]').addEventListener('click', closeConversationSearch);
+  bar.querySelectorAll('[data-find-scope]').forEach((box) => box.addEventListener('change', () => {
+    setFindScope(box.dataset.findScope, box.checked);
+    runConversationSearch();
+  }));
 }
 
 // ── Setup steps (wiki features/setup-steps) ─────────────────────────────────
@@ -19283,7 +19900,8 @@ function wireEarlierMessages(thread) {
   thread.earlierWired = true;
   thread.addEventListener('click', (event) => {
     // Opening work of which nothing was read yet reads it.
-    const opening = event.target.closest('.fold-head')?.parentElement;
+    // A click that ends a text selection opens nothing (web/selection-share.js), so reads nothing either.
+    const opening = event.defaultPrevented ? null : event.target.closest('.fold-head')?.parentElement;
     const unread = opening && !opening.open && opening.querySelectorAll('.fold-body > *').length === 1
       ? opening.querySelector('.fold-body > * [data-earlier-steps]') : null;
     const gap = event.target.closest('button[data-gap-way]');
@@ -19300,7 +19918,8 @@ function wireEarlierMessages(thread) {
   for (const type of ['touchstart', 'touchmove', 'wheel']) thread.addEventListener(type, touched, { passive: true });
   thread.addEventListener('keydown', touched);
   thread.addEventListener('scroll', () => {
-    if (thread.scrollTop > 600 || Date.now() - intent > 1000) return;
+    // Find bringing a hit into view is the page placing the thread, not the reader scrolling.
+    if (thread.scrollTop > 600 || Date.now() - intent > 1000 || Date.now() - (thread.placedAt || 0) < 500) return;
     const role = thread.querySelector('[data-earlier-messages]:not([disabled])')?.dataset.earlierMessages;
     if (role) loadEarlierMessages(role);
   }, { passive: true });
@@ -20863,6 +21482,8 @@ function conversationPresence(v, t) {
   // Its computer being made or restored: the phase under way, not "Starting agent".
   const setup = t.role === 'do' || t.shared ? liveSetup(v) : null;
   if (setup) return { label: liveSetupText(setup), tone: setup.phase?.waiting ? 'waiting' : 'working' };
+  // Waiting only on requests its Authorizer is deciding (Authorizer first): nobody is asked yet.
+  if (heldOnly(v) && v.agentTurn?.state !== 'running') return { label: 'Authorizer deciding', tone: 'idle' };
   if (t.shared) {
     const working = workingAgents(v), running = working[0];
     // Several at once: "Agent, Agent 1 working".
@@ -21915,11 +22536,12 @@ async function renderCredentialEditor(el, scope, opts = {}) {
         : label !== c.label ? `From the environment of the machine running ${siteName()}` : '';
       const named = label !== c.label;
       const icon = c.kind === 'key' ? '🔑 ' : '';
-      // A login the provider signed out cannot run until someone signs in again;
-      // a Claude sign-in lapses about four weeks after it was made, so flag it in
-      // its last three days rather than let tasks stall on it. Either way the `!`
+      // A login the provider signed out (or past its sign-in's end) cannot run until
+      // someone signs in again; a Claude sign-in ends about four weeks after it was
+      // made, and the server says when to warn (`signInWarningAt`: the same moment as
+      // the inbox notice and the model_login.expiring event). Either way the `!`
       // starts the sign-in.
-      const renewInDays = !c.signedOut && c.signInExpiresAt && c.signInExpiresAt - Date.now() < 3 * 86_400_000
+      const renewInDays = !c.signedOut && c.signInWarningAt && Date.now() >= c.signInWarningAt
         ? Math.max(0, Math.ceil((c.signInExpiresAt - Date.now()) / 86_400_000)) : undefined;
       const signInAlert = c.signedOut
         ? 'Signed out — click to sign in again'
@@ -21938,7 +22560,7 @@ async function renderCredentialEditor(el, scope, opts = {}) {
         return `<div class="cred-row acct ${esc(c.signedOut ? 'signed-out' : mode)}${open ? ' open' : ''}" data-key="${esc(key)}">
           <span class="cred-drag" draggable="true" title="Drag to reorder" aria-hidden="true">⠿</span>
           ${toggle}
-          <span class="cred-label${named ? '' : ' mono'}">${icon}${esc(label)}${source ? policyTip(source) : ''}${c.signedOut ? '' : alertButton}</span>
+          <span class="cred-label${named ? '' : ' mono'}">${icon}${esc(label)}${c.signedInAs?.email ? `<span class="cred-as" title="${esc(signedInAsText(c))}">${esc(c.signedInAs.email)}</span>` : ''}${source ? policyTip(source) : ''}${c.signedOut ? '' : alertButton}</span>
           ${c.signedOut ? `<span class="acct-state bad"><button type="button" class="btn sm cred-signin" title="${esc(signInAlert)}">Sign in</button></span>` : state}
           ${accountMeterHtml(usage[key])}
           <button type="button" class="icon-btn acct-expand" aria-expanded="${open}" aria-label="Details of ${esc(label)}" title="Details">›</button>
@@ -22394,9 +23016,12 @@ const TODO_KINDS = {
   review: ['✓', 'Review'],
   'review-named': ['✓', 'Review'],
 };
-const STATUS_SECTIONS = [['you', 'Needs you'], ['answers', 'Answers'], ['info', 'Info'], ['work', "Agent's work"]];
+// `deciding` is no section of its own: the Needs-you requests its Authorizer is
+// deciding (Authorizer first), under a neutral heading until they need you.
+const STATUS_SECTIONS = [['you', 'Needs you'], ['deciding', 'Authorizer deciding'], ['answers', 'Answers'], ['info', 'Info'], ['work', "Agent's work"]];
 const STATUS_SECTION_TIPS = {
   you: 'What the task needs from you: questions, approvals, sign-ins, and steps to take outside tavya',
+  deciding: 'Requests its Authorizer is deciding. You’re told only if one needs you.',
   answers: 'Answers to your questions, kept current',
   info: 'What the agent wants you to know: plans, designs, trade-offs',
   work: 'What the agent is doing for you',
@@ -22421,6 +23046,10 @@ const statusSeeable = (item) => ['answers', 'info', 'artifacts'].includes(itemSe
 const todoAgentAsks = (item) => !todoIsDerived(item) && itemSection(item) === 'you' && item.createdBy === 'agent';
 // Crossed out: a step done or put aside, anything else once the reader has seen it
 // (finished work stays plain until then: it is news).
+// A request its Authorizer is deciding (the server's `hold`): listed apart, never counted as needing you.
+function statusHeldItem(item) {
+  return itemSection(item) === 'you' && holdUntil(item) > Date.now() && !todoClosed(item);
+}
 const statusStruck = (item) => (itemSection(item) === 'you' ? todoClosed(item) : statusSeen(item));
 // Why a closed Needs-you item is closed, when it was not simply done.
 function statusClosedTag(item) {
@@ -22465,7 +23094,8 @@ function todoView(v) {
 // answer a question, and folding it then took the confirmation out from
 // under them before they saw it.
 function statusParts(items, section, held = null) {
-  const mine = items.filter((item) => itemSection(item) === section);
+  if (section === 'deciding') return { live: items.filter(statusHeldItem), seen: [], archived: [] };
+  const mine = items.filter((item) => itemSection(item) === section && !statusHeldItem(item));
   const isHeld = (item) => held != null && item.id === held;
   if (section === 'you') return { live: mine.filter((item) => isHeld(item) || !todoClosed(item)), seen: mine.filter((item) => !isHeld(item) && todoClosed(item)), archived: [] };
   return {
@@ -22482,13 +23112,14 @@ function statusNow(v) {
   const own = v.todos?.now;
   const running = v.agentTurn?.state === 'running';
   const tone = ['done'].includes(v.status) ? 'done' : ['failed', 'blocked'].includes(v.status) ? 'blocked'
-    : running ? 'working' : v.status === 'waiting' && ['human', 'parent', 'confirm', 'responder'].includes(v.waitingFor?.kind) ? 'you' : 'idle';
+    : running ? 'working' : heldOnly(v) ? 'idle' : v.status === 'waiting' && ['human', 'parent', 'confirm', 'responder'].includes(v.waitingFor?.kind) ? 'you' : 'idle';
   if (own?.text && own.state === state) return { text: own.text, tone, own: true, at: own.at };
   let text;
   if (v.status === 'done') text = 'Done';
   else if (v.status === 'cancelled') text = stageLabel(v);
   else if (v.status === 'failed') text = 'Stopped on an error';
   else if (v.stage === 'review' && v.status === 'waiting') text = (v.todos?.reviewsForYou || []).length ? 'Waiting for your review' : 'In review';
+  else if (heldOnly(v)) text = 'Authorizer deciding';
   else if (v.waitingFor && v.status !== 'active') text = v.waitingFor.summary || stageLabel(v);
   else if (running) text = 'Working';
   else text = stageLabel(v);
@@ -22636,8 +23267,19 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
 // question or a failure opens in the Status tab instead.
 function statusCardActionsHtml(item) {
   if (S.publicView || !askDecidable(item) || item.form || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
-  return `<span class="todo-ask-actions">${item.actions.map((action, index) =>
-    askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}</span>`;
+  return `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${item.actions.map((action, index) =>
+    askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}${statusAskAlways(item)}</span>`;
+}
+// A browser ask decide() raised is the one ask card wherever it is answered: its
+// Always ▾ (the person's shortcuts) beside Allow once · Deny, and the link to
+// choose an Authorizer when there was none (wiki features/autonomy § Cards).
+function statusAskCardAttrs(item) {
+  if (!item.shortcuts?.length && !item.noAuthorizer) return '';
+  const body = item.shortcuts?.[0]?.route?.body || {};
+  return ` data-ask-card="${esc(body.card || item.requestId || '')}" data-ask-task="${esc(body.task || S.view?.taskId || '')}"`;
+}
+function statusAskAlways(item) {
+  return askAlwaysHtml(item.shortcuts) + (item.noAuthorizer ? `<span class="ask-note">${askNoAuthorizerHtml()}</span>` : '');
 }
 
 // A section's fold key, per task: which "N seen" lists and the Archive are open.
@@ -22746,7 +23388,7 @@ function statusSection(v) {
 function statusPeekHtml(v) {
   const { items, allDone } = todoView(v);
   if (!items.length && !allDone) return '';
-  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && item.mayDecide !== false).length;
+  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item) && item.mayDecide !== false).length;
   const unseen = items.filter((item) => item.unseen).length;
   const now = statusNow(v);
   return `<button type="button" class="status-peek" id="status-peek" data-tone="${now.tone}" aria-label="Open the Status tab">
@@ -23377,6 +24019,8 @@ function wireTodos() {
   }
   wireStatusReplyField(card);
   if (card && S.view) wireStatusAttachments(S.view, card);
+  // Always ▾ on a browser ask: its own listeners (the menu's buttons are wired once each).
+  wireAskShortcuts(card, () => refreshTask('todos'));
   if (!card || card.todoWired) return;
   card.todoWired = true;
   card.addEventListener('change', (event) => {
@@ -23580,7 +24224,8 @@ function statusTabItemHtml(v, item, state) {
         ? `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" disabled title="${esc(action.tip || '')}">${esc(action.label)}</button>${action.tip ? policyTip(action.tip) : ''}`
         : askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
-    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
+    const askAct = act && item.actions?.length && statusAskCardAttrs(item) ? `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${act}${statusAskAlways(item)}</span>` : act;
+    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}` : '';
     // The question (or failure) the task waits on now can be passed to someone who can answer it (it was the Input requested card's).
     const escalate = statusEscalatable(v, item) && !readOnly
       ? `<button type="button" class="btn sm ghost" data-status-escalate title="${esc(`Pass this to someone who can answer. ${conceptText('escalation')}`)}">Escalate…</button>` : '';
@@ -23599,11 +24244,11 @@ function statusTabItemHtml(v, item, state) {
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? statusItemBodyHtml(v, item) : ''}${statusAttachmentsHtml(v, item)}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
-      <div class="todo-detail-foot">${picker}${act}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
+      <div class="todo-detail-foot">${picker}${askAct}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
   const key = JSON.stringify([item.id, item.title, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
+    item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
     statusFailure(v.taskId, item.id)?.message]);
@@ -23749,6 +24394,7 @@ function paintStatusTab() {
   next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
   while (list.children.length > next.length) list.lastElementChild.remove();
   carryReply();
+  wireAskShortcuts(list, () => refreshTask('todos'));
   // The foot is drawn again only when what it shows changed (its resource rows load on their own).
   const foot = host.querySelector('#status-foot');
   const footHtml = statusFootHtml(v);
@@ -24145,6 +24791,13 @@ function paramSourcePlace(source, rec) {
 // tap, on a phone) says it with a link there.
 function paramSourceHtml(f, v, rec, editable) {
   const e = paramEffective(v, f.name);
+  // A Responder copied from the task whose agent created this one, when it named none (wiki features/collaboration-model § Questions).
+  const from = f.name === 'responder' && rec?.params?._responderFrom;
+  if (from && (!e || e.source === 'task' || e.source === 'start') && !(editable && S.paramEditDrafts?.[v.taskId]?.dirtyNames?.includes(f.name))) {
+    const source = v.creator?.task?.id === from ? v.creator.task : null;
+    const tip = `Copied from ${source ? numberedTaskTitle(source) : 'the task'}, whose agent created this one`;
+    return `<button type="button" class="pf-src" data-source="inherited" data-link-label="Open" data-href="${esc(taskUrl(from, source || undefined))}" title="${esc(tip)}">${esc(source?.num != null ? `from #${source.num}` : 'inherited')}</button>`;
+  }
   if (!e || e.source === 'task' || !PARAM_SOURCE_LABEL[e.source]) return '';
   // An edit made here is the task's own at once, before the next read says so.
   if (editable && S.paramEditDrafts?.[v.taskId]?.dirtyNames?.includes(f.name)) return '';
@@ -24158,7 +24811,7 @@ globalThis.document?.addEventListener('click', (event) => {
   const mark = event.target?.closest?.('.pf-src');
   if (!mark) return;
   event.preventDefault();
-  toast(mark.title, false, { label: 'Task defaults', href: mark.dataset.href });
+  toast(mark.title, false, { label: mark.dataset.linkLabel || 'Task defaults', href: mark.dataset.href });
 });
 // The value a field has in the task's run: its recorded value, the view's
 // for the branches it names, else (before the run's values load) its own or
@@ -24267,7 +24920,7 @@ function paramsSection(v) {
   };
   // The task form's order: the prompt, its agents, then where it runs.
   const rank = (f) => (f.bind === 'prompt' ? -1 : f.type === 'agent' && !f.calledAgent ? 0 : f.type === 'responder' ? 1
-    : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
+    : f.type === 'authorizer' ? 1.5 : f.name === 'autonomy' ? 1.6 : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
   const agentFields = fields.filter((f) => rank(f) < 4 && f.type !== 'coordinator').sort((a, b) => rank(a) - rank(b));
   // A run started without repositories ignores "Allow several branches" (worksInRepositories).
   const startedRepos = paramEffective(v, 'repos');
@@ -26533,6 +27186,7 @@ function accountDetailHtml({ credential, account, snap, pollable, manage }) {
   const row = (label, value, actions = '') => `<div class="setting-row"><span class="setting-label">${label}</span>
     <div class="setting-value">${value}</div>${actions ? `<span class="setting-actions">${actions}</span>` : ''}</div>`;
   const rows = [];
+  if (credential.signedInAs || credential.signedInBy) rows.push(row('Signed in as', esc(signedInAsText(credential))));
   if (snap || pollable) rows.push(row('Usage', usageBlock(snap, pollable),
     pollable ? `<button type="button" class="icon-btn usage-recheck" title="Check usage now" aria-label="Check usage now">↻</button>` : ''));
   if (account) {
@@ -26561,6 +27215,15 @@ function accountDetailHtml({ credential, account, snap, pollable, manage }) {
          <button type="button" class="btn sm ghost danger cred-key-del" title="Delete API key">Delete</button>` : '');
   return `<div class="acct-detail setting-rows ruled">${rows.join('')}${actions ? `<div class="acct-actions">${actions}</div>` : ''}
     <div class="cred-login-flow" hidden></div></div>`;
+}
+
+/** Which provider account a login is signed in to, and who signed it in: `x@y (Org) · by Ada, 3 Dec`. */
+function signedInAsText(c) {
+  const as = c.signedInAs || {};
+  const who = as.email ? `${as.email}${as.organization ? ` (${as.organization})` : ''}` : as.organization || 'Unknown account';
+  const when = c.signedInAt ? new Date(c.signedInAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '';
+  const by = c.signedInBy ? `by ${c.signedInBy}${when ? `, ${when}` : ''}` : when;
+  return by ? `${who} · ${by}` : who;
 }
 
 // `datetime-local` wants local wall-clock time without a zone.
@@ -27587,7 +28250,7 @@ function operationsHtml(m) {
 
 // ── Your attention (wiki features/attention) ─────────────────────────────────
 // Every time a person had to act for work to go on: the headline (touches per
-// shipped task, and how long work waited on people), its weekly trend, every
+// landed task, and how long work waited on people), its weekly trend, every
 // touch of the period as one tick on a strip, the kinds, and the avoidable
 // causes ranked with example tasks. Data: GET /api/organizations/:id/attention,
 // filtered by project and person here.
@@ -27632,8 +28295,8 @@ function attentionHtml(att) {
   const head = `<div class="att-h"><h2 class="att-title">Your attention ${policyTip(attentionTipText(att))}</h2>${filters}</div>`;
   if (!t.touches) return `<section class="card att att-calm" aria-label="Your attention">${head}
     <div class="att-none"><b>No one had to step in</b><span>in the last ${att.days} days${S.attentionProject || S.attentionPerson ? ' (filtered)' : ''}</span></div></section>`;
-  const perTask = t.perTask != null ? (t.perTask >= 10 ? Math.round(t.perTask) : t.perTask.toFixed(1)) : String(t.touches);
-  const unit = t.perTask != null ? 'touches per shipped task' : `touch${t.touches === 1 ? '' : 'es'}, nothing shipped`;
+  const perTask = t.perTask != null ? attPerTask(t.perTask) : String(t.touches);
+  const unit = t.perTask != null ? 'touches per landed task' : `touch${t.touches === 1 ? '' : 'es'}, nothing landed`;
   const avoidablePct = attPct(t.avoidable, t.touches);
   const legend = ATT_VERDICTS.filter((v) => t[v.key]).map((v) =>
     `<span class="att-key" title="${esc(v.tip)}"><i style="background:${v.color}"></i>${esc(v.label)} <b>${t[v.key]}</b></span>`).join('');
@@ -27662,16 +28325,23 @@ function attentionHtml(att) {
   const necessaryLine = necessary.length ? `<div class="att-necessary"><i style="background:${attVerdict('necessary').color}"></i>${
     necessary.map((cause) => `<button type="button" class="info-dot att-label" title="${esc(cause.tip)}">${esc(cause.label)} <b>${cause.touches}</b></button>`).join('')}</div>` : '';
   const judged = att.judgedBy, all = judged.rule + judged.model + judged.none;
-  const foot = `<div class="att-foot"><span>Judged by rules ${attPct(judged.rule, all)}%${judged.model ? ` · by a model ${attPct(judged.model, all)}%` : ''}${judged.none ? ` · not yet ${attPct(judged.none, all)}%` : ''}</span>${
+  // The model judge failing is said, never left to look like a calm "not yet" (#1627).
+  const stalled = judged.none && att.judge?.failedAt && (!att.judge.okAt || att.judge.failedAt > att.judge.okAt) ? att.judge : null;
+  const notYet = !judged.none ? '' : stalled?.noKey
+    ? ` · <span class="att-nokey" title="Add an OpenRouter API key in Settings → Agents to judge them">not judged: no Explain key</span>`
+    : stalled
+      ? ` · <span class="att-stalled" title="${esc(`The model could not judge them: ${stalled.error || 'it failed'} (${new Date(stalled.failedAt).toLocaleString()})`)}">not judged ${attPct(judged.none, all)}% ⚠</span>`
+      : ` · not yet ${attPct(judged.none, all)}%`;
+  const foot = `<div class="att-foot"><span>Judged by rules ${attPct(judged.rule, all)}%${judged.model ? ` · by a model ${attPct(judged.model, all)}%` : ''}${notYet}</span>${
     policyTip('Rules read what tavya recorded: a crash, a question asked twice, a request approved before, a reviewer that did not decide. A small model, on your Explain settings and key, judges the rest; its word never counts as sure.')}</div>`;
   return `<section class="card att" aria-label="Your attention">${head}
     <div class="att-hero">
       <div class="att-lead">
         <div class="att-n"><span class="att-big">${esc(perTask)}</span>${t.perTask != null ? insDelta(t.perTask, p.perTask, att.days, 'down') : ''}</div>
         <div class="att-unit">${esc(unit)}</div>
-        <div class="att-facts"><span title="Every time someone stepped in"><b>${t.touches}</b> touch${t.touches === 1 ? '' : 'es'}</span><span title="From when people were asked to when they answered; median ${esc(insDuration(t.medianWaitMs))}"><b>${esc(insDuration(t.waitedMs))}</b> waited on people</span><span title="Could have been spared"><b>${avoidablePct}%</b> avoidable</span></div>
+        <div class="att-facts"><span title="${esc(t.inChats ? `Every time someone stepped in; ${t.inChats} in Ask and co-ordinator chats, not counted per task` : 'Every time someone stepped in')}"><b>${t.touches}</b> touch${t.touches === 1 ? '' : 'es'}</span><span title="From when people were asked to when they answered; median ${esc(insDuration(t.medianWaitMs))}"><b>${esc(insDuration(t.waitedMs))}</b> waited on people</span><span title="Could have been spared"><b>${avoidablePct}%</b> avoidable</span></div>
       </div>
-      <div class="att-weeks" role="img" aria-label="${esc(`Touches per shipped task, the last ${att.weeks.length} weeks`)}"></div>
+      <div class="att-weeks" role="img" aria-label="${esc(`Touches per landed task, the last ${att.weeks.length} weeks`)}"></div>
     </div>
     <div class="att-strip" role="img" aria-label="${esc(`Each of the ${t.touches} touches of the last ${att.days} days, taller when work waited longer`)}"></div>
     <div class="att-legend">${legend}</div>
@@ -27700,23 +28370,27 @@ function attTip(box, html, x) {
   tip.style.left = `${x + 14 + tip.offsetWidth > width ? Math.max(0, x - 14 - tip.offsetWidth) : x + 14}px`;
 }
 
+function attPerTask(value) { return value >= 10 ? String(Math.round(value)) : value.toFixed(1); }
+
 function drawAttentionWeeks(box, att) {
   if (!box) return;
   const width = Math.max(160, Math.floor(box.clientWidth)), height = 74, padB = 14, top = 6;
   // Weeks before the record began say nothing: show from the first counted one (at least four).
   const first = att.weeks.findIndex((week) => week.covered);
   const weeks = att.weeks.slice(Math.max(0, Math.min(first < 0 ? 0 : first, att.weeks.length - 4)));
-  const values = weeks.map((week) => week.covered && week.completed ? week.touches / week.completed : 0);
+  // Touches on work per landed task, as the headline counts them: Ask and co-ordinator chats land nothing.
+  const work = (week) => week.work || week;
+  const values = weeks.map((week) => week.covered && week.landed ? work(week).touches / week.landed : 0);
   const max = Math.max(1, ...values);
   const band = width / weeks.length, bar = Math.min(18, band - 4);
   const y = (v) => height - padB - (v / max) * (height - padB - top);
   const bars = weeks.map((week, i) => {
     const x = i * band + (band - bar) / 2;
     if (!week.covered) return `<line class="att-uncovered" x1="${x}" x2="${x + bar}" y1="${height - padB - 0.5}" y2="${height - padB - 0.5}"/>`;
-    if (!week.completed) return week.touches ? `<rect class="att-noship" x="${x + 0.5}" y="${top + 0.5}" width="${bar - 1}" height="${height - padB - top - 1}" rx="3"/>` : '';
+    if (!week.landed) return work(week).touches ? `<rect class="att-noship" x="${x + 0.5}" y="${top + 0.5}" width="${bar - 1}" height="${height - padB - top - 1}" rx="3"/>` : '';
     let base = height - padB;
     return ATT_VERDICTS.map((v) => {
-      const h = (week[v.key] / week.completed / max) * (height - padB - top);
+      const h = (work(week)[v.key] / week.landed / max) * (height - padB - top);
       if (h <= 0) return '';
       const gap = base < height - padB ? 2 : 0;
       const rect = `<rect x="${x}" y="${(base - h).toFixed(1)}" width="${bar}" height="${Math.max(0, h - gap).toFixed(1)}" fill="${v.color}"${base - h <= y(values[i]) + 0.5 ? ' rx="2"' : ''}/>`;
@@ -27737,9 +28411,10 @@ function drawAttentionWeeks(box, att) {
     const week = weeks[i];
     if (!week) return attTip(box, '');
     const rows = !week.covered ? ['<div class="ins-tip-note">Before the record starts</div>']
-      : [`<div><span>Per shipped task</span><b>${week.completed ? esc((week.touches / week.completed).toFixed(1)) : '—'}</b></div>`,
-        ...ATT_VERDICTS.filter((v) => week[v.key]).map((v) => `<div><i style="background:${v.color}"></i><span>${esc(v.label)}</span><b>${week[v.key]}</b></div>`),
-        `<div class="ins-tip-total"><i></i><span>Shipped</span><b>${week.completed}</b></div>`,
+      : [`<div><span>Per landed task</span><b>${week.landed ? esc(attPerTask(week.perTask ?? work(week).touches / week.landed)) : '—'}</b></div>`,
+        ...ATT_VERDICTS.filter((v) => work(week)[v.key]).map((v) => `<div><i style="background:${v.color}"></i><span>${esc(v.label)}</span><b>${work(week)[v.key]}</b></div>`),
+        ...(week.inChats ? [`<div class="ins-tip-extra"><i></i><span>In chats</span><b>${week.inChats}</b></div>`] : []),
+        `<div class="ins-tip-total"><i></i><span>Landed</span><b>${week.landed}</b></div>`,
         `<div class="ins-tip-extra"><i></i><span>Waited</span><b>${esc(insDuration(week.waitedMs))}</b></div>`];
     attTip(box, `<div class="ins-tip-h">${esc(`${fmt(week.from)} – ${fmt(week.to - 1)}`)}</div>${rows.join('')}`, i * band + band / 2);
   };
@@ -29306,8 +29981,9 @@ function filesTray(title, { cancel, background = false } = {}) {
         `<ul class="files-tray-list">${items.map((item) => typeof item === 'string' ? `<li title="${esc(item)}">${esc(item)}</li>`
           : `<li><span title="${esc(item.name)}">${esc(item.name)}</span>${item.tip ? policyTip(item.tip) : ''}</li>`).join('')}</ul>`);
       const close = $t('.files-tray-close');
-      close.setAttribute('aria-label', 'Dismiss'); close.title = 'Dismiss';
-      if (!failed) setTimeout(() => box.remove(), 3500);
+      close.setAttribute('aria-label', 'Dismiss'); close.title = 'Dismiss'; close.hidden = false;
+      // Twice the 3.5 s it once had, like every toast; held while read (dwell).
+      if (!failed) dwell(box, 7000);
     },
     remove() { ended = true; filesTrays.delete(tray); box.remove(); },
     // Nothing moving: no bar.
@@ -32554,8 +33230,7 @@ function filesAgentItems(pid, targets = filesAgentTargets()) {
 // from a project you are not in, one of yours.
 function startTaskWithFiles(pid, refs) {
   const open = (projectId) => openTaskForm(NEW_TASK_WORKFLOW, undefined, '', { projectFiles: refs }, { projectId });
-  if (projectById(pid) && !S.filesShareId) return open(pid);
-  return withNewTaskProject(open);
+  return withNewTaskProject(open, projectById(pid) && !S.filesShareId ? pid : undefined);
 }
 const FILE_REFS_TIP = 'The agent reads these as you can: no more than you may see';
 // Files attached to an Ask or a task, as chips: the name, its path on hover, ✕ removes it.
@@ -34344,8 +35019,8 @@ function settingsView(proj) {
     <div class="card" data-settings-advanced hidden><div class="setting-rows">
       ${proj.coordinator ? `<div class="setting-row"><span class="setting-label">CEO project ${policyTip(COORDINATOR_PROJECT_TIP)}</span>
         <span class="setting-value setting-muted">Permanent</span></div>` : `
-      <div class="setting-row" data-settings-access="project" data-unsaved hidden><span class="setting-label">Name ${policyTip('Use / to put the project in folders, e.g. Clients/Website.')}</span>
-        <span class="setting-value"><input id="project-name" class="setting-input" value="${esc(projectPath(proj))}" placeholder="Folder/Project" aria-label="Project name, including folders"></span>
+      <div class="setting-row" data-settings-access="project" data-unsaved hidden><span class="setting-label">Name ${policyTip(PROJECT_PATH_HINT)}</span>
+        <span class="setting-value"><input id="project-name" class="setting-input" value="${esc(projectPath(proj))}" placeholder="${esc(PROJECT_PATH_HINT)}" aria-label="Project name, including folders"></span>
         <span class="setting-actions"><button class="btn sm primary" id="rename-project" data-unsaved-save>Save</button></span></div>
       <div class="setting-row" data-settings-access="projectTransfer" hidden><span class="setting-label">Organization</span>
         <span class="setting-value">${esc(organizationById(proj.organizationId)?.name || '')}</span>
@@ -37141,7 +37816,7 @@ function spendRequestRow(r) {
   return `<div class="queue-item"><div style="flex:1"><b>${esc(money(r.amount, r.currency))}</b> ${r.merchant ? `at ${esc(r.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(r.status))}</span><div class="task-sub">${esc(r.why || r.reason || '')}</div>${r.status === 'pending_approval' ? deciderLineHtml(r, SPEND_DECIDER_WHY) : ''}</div>
           ${['pending_approval', 'needs_funding'].includes(r.status) ? (mayApproveRequest(r)
     ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Retry' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
-    : r.status === 'pending_approval' ? '' : waitingOnHtml(r)) : ''}</div>`;
+    : r.status === 'pending_approval' ? (requestHeld(r) ? decideYourselfHtml(r) : '') : waitingOnHtml(r)) : ''}</div>`;
 }
 // Why a spend is theirs (src/platform/authz/rules/requests.ts `spend`).
 const SPEND_DECIDER_WHY = 'Above the task’s budget, whoever manages payments here decides; a personal card, only its owner or their Authorizer.';
@@ -37531,7 +38206,11 @@ function avatarDecisionHtml(decision, options) {
   // The project's or organization's judge is the Approver (CC-18); any other is an Authorizer.
   const who = decision.approver ? 'Approver' : 'Authorizer';
   let [label, tip] = ({
-    deciding: [`${who} deciding…`, `${where} is deciding. You can still answer.`],
+    // Held (Authorizer first): nobody is told unless it needs them; released after 5 minutes, it is everyone's too.
+    deciding: [`${who} deciding…`, decision.hold?.until > Date.now() ? `${where} is deciding. You’re told only if it needs you.`
+      : decision.released ? `${where} is still deciding. You can answer too.` : `${where} is deciding. You can still answer.`],
+    // It left the request to people (`defer`), its reason the ⓘ.
+    escalated: [`${who} asked you`, `${where} left it to you.`],
     approved: [compact ? `${who} approved` : `Approved by the ${who}`, `Decided in ${where}.`],
     denied: [compact ? `${who} denied` : `Denied by the ${who}`, `Decided in ${where}.`],
     stopped: decision.stopped === 'failed'
@@ -37680,16 +38359,51 @@ function authorizationApproveTip(request) { return request.target?.queueAfterApp
 // anyone whose authority covers it, routed or not. A reader who may not sees
 // whom it waits on instead of buttons that would be refused.
 // The server decides who may (the permission engine): a request it sent no answer for shows no button.
-function mayApproveRequest(request) { return request.mayApprove === true; }
-function mayDenyRequest(request) { return request.mayDeny === true; }
+function mayApproveRequest(request) {
+  return request.mayApprove === true && !requestHeld(request);
+}
+function mayDenyRequest(request) {
+  return request.mayDeny === true && !requestHeld(request);
+}
+// ── Authorizer first (wiki features/authorizer-first) ──
+// While an Authorizer decides a request (the server's `hold`, up to 5 minutes),
+// nobody is notified and its answers sit behind one quiet "Decide yourself":
+// a click shows them, as anyone who may decide still can (#1093).
+/** When the hold on a request (or its Status item) ends: its Authorizer state's `hold`. */
+function holdUntil(request) {
+  return request?.avatarDecision?.hold?.until;
+}
+/** Held requests whose answers this page was asked to show ("Decide yourself"): requestHeld.opened. */
+function requestHeld(request) {
+  return holdUntil(request) > Date.now() && !requestHeld.opened?.has(request.id) && (request.mayApprove === true || request.mayDecide === true);
+}
+function decideYourselfHtml(request) {
+  return `<button type="button" class="btn sm ghost decide-yourself" data-decide-yourself="${esc(request.id)}" title="Decide now, instead of the Authorizer">Decide yourself</button>`;
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const button = event.target?.closest?.('[data-decide-yourself]');
+  if (!button) return;
+  (requestHeld.opened ||= new Set()).add(button.dataset.decideYourself);
+  scheduleTaskPageRender();
+});
 function waitingOnHtml(request) {
   return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
+}
+// The reader's own other account that decides an ask (#1596's linked accounts): this page, marked `?as=`,
+// says it is that account's and gives its link to open there, as a linked account's alert does.
+function linkedDeciderHtml(linked) {
+  if (!linked?.userId) return '';
+  const url = new URL(location.href);
+  url.searchParams.set('as', linked.userId);
+  return ` <a class="linked-decider" href="${esc(`${url.pathname}${url.search}${url.hash}`)}" title="You decide this there">Open in your ${esc(linked.name || 'other account')} window</a>`;
 }
 // Who decides a request, as one muted line at the foot of its card, and why in
 // its ⓘ (wiki reviews/concept-consolidation CC-2): the server's `decider`
 // (src/platform/request-decider.ts), else what its buttons were judged by —
 // the reader (`mayApprove`/`mayDecide`) or whom it waits on — with `why`.
 function deciderLineHtml(request, why = '') {
+  // Held, the Authorizer's chip says who decides.
+  if (requestHeld(request)) return '';
   const decider = request?.decider
     || (request?.mayApprove === true || request?.mayDecide === true ? { who: 'you', why }
       : request?.waitingOn ? { who: request.waitingOn, why } : null);
@@ -37701,6 +38415,7 @@ function deciderLineHtml(request, why = '') {
 }
 // Whom a card waits on, beside where its buttons would be, when its foot doesn't already say so.
 function waitingUnlessDecider(request, why) {
+  if (requestHeld(request)) return decideYourselfHtml(request);
   return deciderLineHtml(request, why) ? '' : waitingOnHtml(request);
 }
 
@@ -37749,7 +38464,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
       </div>
       ${requestReasonLine(request, request.reason, inTask)}
       ${subTaskAskLine(request)}
-      ${deciderLineHtml(request) || `<div class="approval-request-help">${requestedFromHtml(request)}</div>`}
+      ${requestHeld(request) ? '' : deciderLineHtml(request) || `<div class="approval-request-help">${requestedFromHtml(request)}</div>`}
     </div>
     <div class="approval-request-actions">
       ${mayApproveRequest(request) ? '<button class="btn sm primary" data-preq-act="approve" title="Only this task’s agent gets it">Allow</button>' : waitingUnlessDecider(request)}
@@ -37817,7 +38532,7 @@ function authorizationRequestRows(requests, { historyLimit = 20, heading = true 
         ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
       </div>
       <div class="task-sub">${esc(request.reason)}</div>
-      ${deciderLineHtml(request) || `<div class="approval-request-help">${requestedFromHtml(request)}</div>`}
+      ${requestHeld(request) ? '' : deciderLineHtml(request) || `<div class="approval-request-help">${requestedFromHtml(request)}</div>`}
     </div>
     <div class="approval-request-actions">
       ${canResolve ? `<button class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button>` : waitingUnlessDecider(request)}
@@ -38013,7 +38728,10 @@ function connectionRows(connections, inTask = false) {
     // A project's account is its maintainers' to manage (the server says who).
     const mine = c.ownerProjectId ? c.canManage === true : own;
     // An open request: the server says whether the reader may connect it (the permission engine).
-    const canConnect = typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? mine : !c.ownerId || own;
+    const mayConnect = typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? mine : !c.ownerId || own;
+    // While its Authorizer decides, the answers wait behind "Decide yourself".
+    const held = ['requested', 'connecting'].includes(c.status) && requestHeld({ ...c, mayDecide: mayConnect });
+    const canConnect = mayConnect && !held;
     // The person's own connected accounts, newest first; Allow uses the one picked.
     const reusable = canConnect && c.status === 'requested' ? c.reusable || [] : [];
     const accountNames = connectionAccountNames(reusable);
@@ -38044,7 +38762,7 @@ function connectionRows(connections, inTask = false) {
         ${open ? connectionAddsHtml(c) : ''}
         ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
-        ${open && c.taskId ? deciderLineHtml({ ...c, mayDecide: canConnect }, CONNECTION_DECIDER_WHY) : ''}
+        ${open && c.taskId && !held ? deciderLineHtml({ ...c, mayDecide: canConnect }, CONNECTION_DECIDER_WHY) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
         ${own && !inTask && !c.reconnects ? `<details data-unsaved data-shared-elsewhere="${esc(JSON.stringify(c.projectIds.filter((id) => !projects.some((p) => p.id === id))))}"><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
           ${projects.map(p => `<label class="connection-project"><input type="checkbox" value="${esc(p.id)}" ${c.projectIds.includes(p.id) ? 'checked' : ''}> ${esc(p.name)}</label>`).join('')}
@@ -38053,6 +38771,7 @@ function connectionRows(connections, inTask = false) {
       </div><div class="approval-request-actions">
         ${reusable.length > 1 ? `<select class="connection-account" data-connection-account aria-label="Account" title="Your connected accounts, newest first">${reusable.map((account, i) => `<option value="${esc(account.id)}">${esc(accountNames[i])}</option>`).join('')}</select>` : ''}
         ${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected account — no new sign-in">Allow</button>` : ''}
+        ${held ? decideYourselfHtml(c) : ''}
         ${!canConnect && open && c.waitingOn && !c.taskId ? waitingOnHtml(c) : ''}
         ${canConnect && ['requested', 'connecting', 'expired', 'disconnected'].includes(c.status) ? `<button type="button" class="btn sm${c.status === 'requested' && c.reusable?.length ? '' : ' primary'}" data-connection-action="connect">${c.status === 'expired' || c.reconnects ? 'Reconnect' : c.status === 'requested' && c.reusable?.length ? 'Other account' : `Connect${inTask ? ' for this task' : ''}`}</button>` : ''}
         ${mine && c.status === 'connecting' ? '<button type="button" class="btn sm" data-connection-action="restart">Start again</button>' : ''}
@@ -38081,13 +38800,13 @@ function elicitationRows(cards, { history = false } = {}) {
   S.elicitDrafts ||= {};
   const row = (card) => {
     if (card.source?.kind === 'browser') return browserAskRow(card);
-    const may = card.mayDecide === true;
+    const may = card.mayDecide === true && !requestHeld(card);
     const app = card.source?.label || 'this app';
     // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
     const always = may && card.mayAlwaysAllow ? `<button type="button" class="btn sm" data-elicit-act="always" aria-label="Always allow from ${esc(app)}" title="${esc(`Accept, and approve ${app}'s confirmations automatically from now on. Change it in Settings → Vault & payments → Connected apps.`)}">Always allow from ${esc(app)}</button>` : '';
     const no = may ? `${always}<button type="button" class="btn sm" data-elicit-act="decline">Decline</button>
       <button type="button" class="btn sm ghost" data-elicit-act="cancel" title="Close without choosing">Cancel</button>`
-      : `<span class="request-decider">Decided by: ${esc(card.waitingOn || 'its owner')} ${policyTip('An app’s question goes to its account’s owner (a project’s account: its maintainers), or to the Approver when the account lets it.')}</span>`;
+      : requestHeld(card) ? decideYourselfHtml(card) : `<span class="request-decider">Decided by: ${esc(card.waitingOn || 'its owner')} ${policyTip('An app’s question goes to its account’s owner (a project’s account: its maintainers), or to the Approver when the account lets it.')}</span>`;
     const title = `<div class="approval-request-title">${esc(card.source?.label || 'An app')} asks ${policyTip(`Its server (${card.source?.server || ''}) asks during the agent's ${card.tool || 'call'}. The agent never sees your answer's secrets.${card.policy ? ` Who answers ${app}: ${ELICITATION_POLICY_CHOICES.find(([value]) => value === card.policy)?.[1] || card.policy} (Settings → Vault & payments → Connected apps).` : ''}`)}${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}</div>
       <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div>`;
     if (card.mode === 'url') return `<div class="approval-request elicitation" data-elicitation="${esc(card.id)}">
@@ -38107,23 +38826,119 @@ function elicitationRows(cards, { history = false } = {}) {
   return open.map(row).join('') + historyHtml;
 }
 
-// A person's own browser asks them (wiki features/browser-extension): a site to allow, a task of
-// someone else's to let in, or an action that sends, buys, deletes, changes an account, posts or uploads.
-// Allow answers it: a site stays allowed, another person's task may use the browser until it ends, an action happens once.
-const BROWSER_ASK_ALLOW = { site: ['Allow site', 'Agents may use this site in your browser from now on. Change it in the extension or Profile → Personal.'],
-  share: ['Allow for this task', 'This task may use your browser until it ends.'], action: ['Allow once', 'Only this action, this once.'] };
-function browserAskRow(card) {
-  const [, kind = 'action', owner] = String(card.source?.connectionId || '').match(/^browser-(\w+):(.*)$/) || [];
-  const mine = owner && owner === (typeof S.user === 'string' ? S.user : S.user?.id);
-  const [allow, tip] = BROWSER_ASK_ALLOW[kind] || BROWSER_ASK_ALLOW.action;
-  const may = card.mayDecide === true;
-  const actions = may ? `<button type="button" class="btn sm primary" data-elicit-act="accept" title="${esc(tip)}">${esc(allow)}</button>
-      <button type="button" class="btn sm" data-elicit-act="decline">Deny</button>`
-    : `<span class="task-sub">Waiting on ${esc(card.waitingOn || 'its owner')}</span>`;
-  return `<div class="approval-request elicitation browser-ask" data-elicitation="${esc(card.id)}">
-    <div class="approval-request-main"><div class="approval-request-title">${mine ? 'Your browser' : esc(card.source?.label || 'Browser')} ${policyTip('An agent working in your own browser asks before this. It works only in its own tabs, on sites you allow.')}${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}</div>
-      <div class="elicit-message md">${KarmaxMarkdown.renderMarkdown(card.message)}</div></div>
+// ── Ask card (wiki features/autonomy § Cards) ──────────────────────────────
+// One component for every browser ask, on the task page and in a For you row
+// (`compact`): what · where · how much, the agent's reason as theirs, and
+// Allow once · Deny · Always ▾. Always ▾ is the card's own person's, never on
+// a card their Authorizer decides: each choice changes their Autonomy, answers
+// the card, and offers Undo.
+const ASK_ALLOW = { site: 'Allow once', share: 'Allow once', action: 'Allow once', stale: 'Allow once', resume: 'Resume', signin: 'Allow' };
+const ASK_ALLOW_TIP = { site: 'This task may use this site until it ends.', share: 'This task may use your browser until it ends.',
+  action: 'Only this action, this once.', resume: 'This task’s agents work in your browser again.',
+  signin: 'Opens Claude’s sign-in in your browser. tavya keeps it only if it is this same account; nothing else changes.' };
+const ASK_SHORTCUT_TIP = { here: 'From now on agents do this here without asking. Undo right after, or change it in Profile → Autonomy.',
+  kind: 'Changes this row of your Autonomy for every task.', preset: 'Switches your Autonomy preset for every task.' };
+/** Always ▾ and its menu: a person's shortcuts on an ask card (empty without any). */
+function askAlwaysHtml(shortcuts) {
+  // A preset switch is confirmed in place (its first click shows what changes); Delegated without an Authorizer leads to choosing one.
+  const item = (s) => s.needsAuthorizer
+    ? `<a role="menuitem" class="ask-always-item" href="${esc(profileRoute())}#autonomy" data-spa title="${esc(conceptText('avatar'))}">${esc(s.label)}</a>`
+    : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
+      s.preview && s.kind !== 'preset' ? `<span class="ask-always-preview">${esc(s.preview)}</span>` : ''}</button>`;
+  return shortcuts?.length ? `<details class="ask-always"><summary class="btn sm" title="Allow this from now on">Always ▾</summary><div class="ask-always-menu" role="menu">${
+    shortcuts.map(item).join('')}</div></details>` : '';
+}
+/** A card no Authorizer decides because the person has none: the link to choose one. */
+function askNoAuthorizerHtml() { return `No Authorizer here · <a href="${esc(profileRoute())}#autonomy" data-spa>Choose one</a>`; }
+/** model: { attrs, compact, title (html), why, note, noAuthorizer, buttons: [{label, primary, tip, attr}], shortcuts, waitingOn, chips,
+ *  held: the request while its Authorizer decides (its answers behind "Decide yourself") } */
+function askCard(m) {
+  const always = askAlwaysHtml(m.shortcuts);
+  const buttons = (m.buttons || []).map((b) => `<button type="button" class="btn sm${b.primary ? ' primary' : ''}" ${b.attr}${b.tip ? ` title="${esc(b.tip)}"` : ''}>${esc(b.label)}</button>`).join('');
+  const actions = buttons ? `${buttons}${always}` : m.held ? decideYourselfHtml(m.held)
+    : `<span class="task-sub">Waiting on ${esc(m.waitingOn || 'its owner')}</span>`;
+  const note = m.note ? `<div class="ask-note">${m.noAuthorizer ? askNoAuthorizerHtml() : esc(m.note)}</div>` : '';
+  const why = m.why ? `<div class="ask-why" title="The agent’s own words">“${esc(m.why)}”</div>` : '';
+  if (m.compact) return `<div class="row-decision ask-card" ${m.attrs}><span class="row-ask-q">${m.title}${m.chips || ''}${why}${note}</span><span class="row-ask-actions">${actions}</span></div>`;
+  return `<div class="approval-request elicitation browser-ask ask-card" ${m.attrs}>
+    <div class="approval-request-main"><div class="approval-request-title">${m.head || ''}${m.chips || ''}</div>
+      <div class="elicit-message md">${m.title}</div>${why}${note}</div>
     <div class="approval-request-actions">${actions}</div></div>`;
+}
+/** A browser card's kind (site, share, action, resume) and whose browser it is. */
+function browserAskKind(card) {
+  const [, kind = 'action', owner] = String(card.source?.connectionId || '').match(/^browser-(\w+):(.*)$/) || [];
+  return { kind: card.args?.kind === 'stale' ? 'action' : kind, owner };
+}
+function browserAskRow(card) {
+  const { kind, owner } = browserAskKind(card);
+  const mine = owner && owner === (typeof S.user === 'string' ? S.user : S.user?.id);
+  const may = card.mayDecide === true && !requestHeld(card);
+  return askCard({
+    attrs: `data-elicitation="${esc(card.id)}" data-ask-card="${esc(card.id)}" data-ask-task="${esc(card.taskId || '')}"`,
+    head: `${mine ? 'Your browser' : esc(card.source?.label || 'Browser')} ${policyTip('An agent working in your own browser asks before this. What asks is your Autonomy (Profile → Autonomy).')}`,
+    chips: `${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}`,
+    title: KarmaxMarkdown.renderMarkdown(card.message), why: card.autonomy?.why, note: card.autonomy?.note, noAuthorizer: card.autonomy?.noAuthorizer,
+    buttons: may ? [{ label: ASK_ALLOW[kind] || 'Allow once', primary: true, tip: ASK_ALLOW_TIP[kind], attr: 'data-elicit-act="accept"' }, { label: 'Deny', attr: 'data-elicit-act="decline"' }] : [],
+    shortcuts: may ? card.autonomy?.shortcuts : [], waitingOn: card.waitingOn, held: requestHeld(card) ? card : undefined,
+  });
+}
+/** Always ▾'s menu, under its button and inside the window (fixed: the lists it sits in clip what overflows them). */
+function placeAskMenu(details) {
+  const menu = details.querySelector('.ask-always-menu');
+  if (!menu || !details.open) return;
+  const at = details.querySelector('summary').getBoundingClientRect();
+  const width = menu.offsetWidth;
+  menu.style.left = `${Math.max(8, Math.min(at.right - width, innerWidth - width - 8))}px`;
+  const below = at.bottom + 4;
+  menu.style.top = `${below + menu.offsetHeight > innerHeight - 8 ? Math.max(8, at.top - 4 - menu.offsetHeight) : below}px`;
+}
+// One open menu at a time; it closes when the page scrolls under it, or on a click elsewhere.
+globalThis.document?.addEventListener('scroll', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }), true);
+// A resize (a phone turned, a window narrowed) too: the menu was placed for the old size.
+globalThis.addEventListener?.('resize', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }));
+globalThis.document?.addEventListener('click', (event) => document.querySelectorAll('details.ask-always[open]').forEach((d) => { if (!d.contains(event.target)) d.open = false; }));
+/** How long after arming “Switch to <preset>” its confirming click is ignored. */
+const ASK_CONFIRM_MS = 400;
+/** Always ▾ on any ask card under `root`: changes the person's table, answers the card, then Done · Undo. */
+function wireAskShortcuts(root, onDone) {
+  // Wired once each, marked by a property, not an attribute: a redraw compares and patches attributes.
+  root?.querySelectorAll('[data-ask-card] details.ask-always').forEach((details) => {
+    if (details.askWired) return;
+    details.askWired = true;
+    details.addEventListener('toggle', () => placeAskMenu(details));
+  });
+  root?.querySelectorAll('[data-ask-card] [data-ask-shortcut]').forEach((button) => {
+    if (button.askWired) return;
+    button.askWired = true;
+    button.addEventListener('click', async (event) => {
+      const card = button.closest('[data-ask-card]');
+      // Switch to <preset>: the first click asks to confirm, saying what changes; a second one applies it,
+      // but not within ASK_CONFIRM_MS of the first (a double-click only arms it: the preview must be readable first).
+      if (button.dataset.askConfirm !== undefined && (!button.dataset.armed || Date.now() - Number(button.dataset.armed) < ASK_CONFIRM_MS)) {
+        event.preventDefault();
+        if (button.dataset.armed) return;
+        button.dataset.armed = String(Date.now());
+        button.classList.add('armed');
+        // “Switch to Delegated? · Confirm”, with what changes on the line below.
+        button.innerHTML = `<span>${esc(button.textContent.trim())}? · Confirm</span>${button.dataset.askConfirm ? `<span class="ask-always-preview">${esc(button.dataset.askConfirm)}</span>` : ''}`;
+        placeAskMenu(button.closest('details'));
+        return;
+      }
+      card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      try {
+        const done = await api('/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify({ card: card.dataset.askCard, task: card.dataset.askTask, kind: button.dataset.askShortcut }) });
+        toast('Done', false, { label: 'Undo', fn: async () => {
+          try { await api('/api/user/autonomy/undo', { method: 'POST', body: JSON.stringify({ version: done.undo }) }); toast('Undone'); }
+          catch (error) { toast(plainError(error), true); }
+        } });
+        await onDone?.(card);
+      } catch (error) {
+        card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+        toast(plainError(error), true);
+      }
+    });
+  });
 }
 
 // Who answers an app account's questions: its answer policy (wiki features/mcp-elicitation § Answer policy).
@@ -38145,6 +38960,7 @@ function elicitationRouteChip(card) {
 
 function wireElicitationActions(root, taskId, onDone) {
   if (!root) return;
+  wireAskShortcuts(root, onDone);
   root.querySelectorAll('[data-elicitation]').forEach((row) => {
     if (row.dataset.wired) return;
     row.dataset.wired = '1';
@@ -38407,9 +39223,24 @@ const BROWSER_ACTION_WORDS = { new_page: 'opened', navigate_page: 'went to', clo
   type_text: 'typed', take_screenshot: 'took a screenshot', list_console_messages: 'read the console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages' };
 // "opened papercorner.example", but "clicked on papercorner.example": the others act on a page of the site, not on the site.
 const BROWSER_SITE_OBJECT = new Set(['new_page', 'navigate_page', 'take_snapshot']);
-const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'] };
-// “Browser requests answered by” (wiki features/browser-extension § Who answers): the person's own choice.
-const BROWSER_ANSWERED_BY = [['me', 'You'], ['authorizer-except-sensitive', 'Your Authorizer, except sensitive sites'], ['authorizer', 'Your Authorizer, every site']];
+const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'],
+  breach: ['without asking', 'failed'] };
+// A browser's connects and drops (wiki features/browser-extension § Connection), in plain words; the details in the tip.
+function browserHistoryWhat(e) {
+  if (e.event === 'online') return 'Connected';
+  if (e.closer === 'network' || e.reason === 'heartbeat') return 'Dropped (network, VPN or sleep)';
+  if (e.closer === 'tavya') return { replaced: 'Reconnected', restarting: 'tavya restarted', 'signed out': 'Signed out' }[e.reason] || 'Closed by tavya';
+  if (e.reason === 'no heartbeat' || e.reason === 'network changed') return 'Reconnected (network changed)';
+  return e.reason === 'going away' ? 'Browser closed' : 'Closed';
+}
+function browserHistoryRows(history) {
+  const when = (at) => new Date(at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return history.map((e) => {
+    const detail = [e.count > 1 && e.first ? `${e.count} times since ${when(e.first)}` : '', e.version, e.code ? `code ${e.code}` : '',
+      e.up != null ? `up ${insDuration(e.up * 1000)}` : '', e.heard && e.at - e.heard > 5000 ? `last heard ${when(e.heard)}` : ''].filter(Boolean).join(' · ');
+    return `<tr><td class="setting-muted">${esc(when(e.at))}</td><td title="${esc(e.browser || '')}">${esc(e.browser || 'Browser')}</td><td title="${esc(detail)}">${esc(browserHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
+  }).join('');
+}
 async function hydratePersonalBrowser(card) {
   const box = card.querySelector('.personal-browser');
   if (!box) return;
@@ -38421,24 +39252,14 @@ async function hydratePersonalBrowser(card) {
     try { await api(path, init); if (done) toast(done); } catch (error) { toast(plainError(error.message), true); }
     await refresh();
   };
-  view = { browsers: [], sites: {}, log: [], sharing: {}, otherSites: 'allow', ordinaryActions: 'allow', answeredBy: 'me', authorizerDecisions: [], ...view };
+  // Which sites agents use and what asks is Autonomy's (Profile → Autonomy); this is the browser itself.
+  view = { browsers: [], log: [], sharing: {}, ...view };
   const browsers = view.browsers.map((b) => `<div class="setting-row personal-row">
       <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.browser)}</span><span class="personal-sites setting-muted">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
       <span class="setting-value"></span>
       <span class="setting-actions"><button type="button" class="icon-btn" data-browser-signout="${esc(b.id)}" aria-label="Sign ${esc(b.browser)} out" title="Sign this browser out of tavya">${trashIcon()}</button></span>
     </div>`).join('');
   const attr = 'data-pb';
-  const sites = Object.entries(view.sites || {}).sort(([a], [b]) => a.localeCompare(b));
-  const toggle = (site, key, on, glyph, tip) => `<button type="button" class="btn sm icon-btn browser-toggle" data-site="${esc(site)}" data-site-toggle="${key}" aria-pressed="${on}" title="${esc(tip)}" aria-label="${esc(tip)}">${glyph}</button>`;
-  const siteRows = sites.map(([site, rule]) => `<div class="setting-row personal-row browser-site" data-site-row="${esc(site)}">
-      <span class="setting-label mono" title="${esc(site)}">${esc(site)}</span>
-      <span class="setting-value"><select class="personal-select" data-site="${esc(site)}" data-site-access aria-label="${esc(`Agents on ${site}`)}">
-        <option value="allowed"${rule.access === 'allowed' ? ' selected' : ''}>Allowed</option><option value="blocked"${rule.access === 'blocked' ? ' selected' : ''}>Blocked</option></select>
-        ${view.answeredBy === 'authorizer' ? '' : toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'Your Authorizer approves actions here (never payments)')}
-        ${toggle(site, 'downloads', !!rule.downloads, '↓', 'Allow downloads from this site')}
-        ${toggle(site, 'uploads', !!rule.uploads, '↑', 'Let agents upload files here without asking')}</span>
-      <span class="setting-actions"><button type="button" class="icon-btn" data-site-forget="${esc(site)}" aria-label="${esc(`Forget ${site}`)}" title="Forget: agents ask again">×</button></span>
-    </div>`).join('');
   const log = (view.log || []).slice(0, 30).map((entry) => {
     const project = projectById(entry.projectId);
     const task = entry.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: entry.taskId, num: entry.taskNum }))}" data-spa>#${esc(entry.taskNum)}</a>` : `#${esc(entry.taskNum ?? '?')}`;
@@ -38447,19 +39268,6 @@ async function hydratePersonalBrowser(card) {
       <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.target ? ` “${esc(entry.target)}”` : ''}${entry.site ? `${entry.target || !BROWSER_SITE_OBJECT.has(entry.action) ? ' on' : ''} <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
       ${chip ? `<span class="chip ${tone}">${esc(chip)}</span>` : '<span></span>'}</div>`;
   }).join('');
-  // What their Authorizer decided for them: who, when, what, in which task.
-  const decisions = (view.authorizerDecisions || []).map((d) => {
-    const project = projectById(d.projectId);
-    const task = d.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: d.taskId, num: d.taskNum }))}" data-spa>#${esc(d.taskNum)}</a>` : `#${esc(d.taskNum ?? '?')}`;
-    const by = `${d.avatarName || 'Your Authorizer'}${d.decisionTaskNum != null ? ` in #${d.decisionTaskNum}` : ''}${d.reason ? `: ${d.reason}` : ''}`;
-    return `<div class="browser-log-row" data-authorizer-decision="${esc(d.cardId)}"><time class="setting-muted" title="${esc(new Date(d.ts).toLocaleString())}">${esc(fmtAgo(d.ts))}</time>${task}
-      <span>${esc(d.question)}</span><span class="chip ${d.answer === 'allowed' ? 'done' : 'failed'}" title="${esc(by)}">${d.answer === 'allowed' ? 'Allowed' : 'Declined'}</span></div>`;
-  }).join('');
-  const answeredBy = `<div class="setting-row"><span class="setting-label">Browser requests answered by ${policyTip('Who answers agents’ requests to use your browser, a site, or an action there. Payments always come to you.')}</span>
-      <span class="setting-value"><select class="personal-select" data-answered-by aria-label="Browser requests answered by">${BROWSER_ANSWERED_BY.map(([value, label]) =>
-        `<option value="${value}"${view.answeredBy === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>${view.answeredBy !== 'me' && !view.authorizerChosen
-        ? ' <button type="button" class="chip chip-link" data-choose-authorizer title="Requests come to you until you choose one. Choose one under My Authorizer.">No Authorizer chosen</button>' : ''}</span><span class="setting-actions"></span></div>
-      ${decisions || view.answeredBy !== 'me' ? `<details class="browser-log browser-authorizer-decisions"><summary>Decided by your Authorizer</summary>${decisions || '<div class="queue-empty">Nothing yet.</div>'}</details>` : ''}`;
   // Sign-ins the person gave tasks from the extension (wiki features/browser-extension § Sign-in handover).
   const signIns = (view.signIns || []).map((g) => {
     const project = g.task?.projectId ? projectById(g.task.projectId) : undefined;
@@ -38482,14 +39290,10 @@ async function hydratePersonalBrowser(card) {
         <span class="setting-value">${personalSharingSelects(view.sharing, attr, { decides: false })}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
         <span class="setting-actions">${view.stopped ? '<button type="button" class="btn sm" data-browser-stop="resume">Let agents back in</button>'
           : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="Stop every agent in all your browsers now">Stop agents</button>`}</span></div>
-      ${answeredBy}
-      <div class="setting-row"><span class="setting-label">Other sites ${policyTip('Email, banking, payment, password and government sites always ask first.')}</span>
-        <span class="setting-value"><select class="personal-select" data-other-sites aria-label="Other sites"><option value="allow"${view.otherSites === 'allow' ? ' selected' : ''}>Allow</option><option value="ask"${view.otherSites === 'ask' ? ' selected' : ''}>Ask me first</option></select></span><span class="setting-actions"></span></div>
-      <div class="setting-row"><span class="setting-label">Actions on ordinary sites ${policyTip('Sending, posting, deleting and uploading. Payments and security changes always ask first, and so does everything on email, banking and other sensitive sites.')}</span>
-        <span class="setting-value"><select class="personal-select" data-ordinary-actions aria-label="Actions on ordinary sites"><option value="allow"${view.ordinaryActions !== 'ask' ? ' selected' : ''}>Don’t ask</option><option value="ask"${view.ordinaryActions === 'ask' ? ' selected' : ''}>Ask first</option></select></span><span class="setting-actions"></span></div>
-      ${siteRows}
       ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
-      <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>`;
+      <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>
+      ${view.history?.length ? `<details class="relay-history browser-history"><summary>Connection</summary>
+        <table class="relay-history-table"><thead><tr><th>When</th><th>Browser</th><th>What</th></tr></thead><tbody>${browserHistoryRows(view.history)}</tbody></table></details>` : ''}`;
   box.querySelectorAll('[data-browser-signout]').forEach((button) => button.addEventListener('click', () =>
     send(`/api/user/browser/devices/${encodeURIComponent(button.dataset.browserSignout)}`, { method: 'DELETE' }, 'Signed out')));
   box.querySelector('[data-browser-stop]')?.addEventListener('click', (event) => {
@@ -38503,33 +39307,8 @@ async function hydratePersonalBrowser(card) {
     delete people[button.dataset.unshare];
     void send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ sharing: { people } }) }, 'Saved');
   }));
-  box.querySelector('[data-answered-by]')?.addEventListener('change', (event) =>
-    send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ answeredBy: event.currentTarget.value }) }, 'Saved'));
-  box.querySelector('[data-other-sites]')?.addEventListener('change', (event) =>
-    send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ otherSites: event.currentTarget.value }) }, 'Saved'));
-  box.querySelector('[data-ordinary-actions]')?.addEventListener('change', (event) =>
-    send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ ordinaryActions: event.currentTarget.value }) }, 'Saved'));
-  // “No Authorizer chosen”: one click to choosing one, under My Authorizer on this page.
-  box.querySelector('[data-choose-authorizer]')?.addEventListener('click', () => {
-    const section = document.querySelector('#profile-personal [data-personal="avatars"]');
-    if (!section) return;
-    section.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    section.classList.add('flash');
-    setTimeout(() => section.classList.remove('flash'), 1600);
-    section.querySelector('select')?.focus({ preventScroll: true });
-  });
-  const putSite = (site, rule) => send(`/api/user/browser/sites/${encodeURIComponent(site)}`, { method: 'PUT', body: JSON.stringify(rule) }, 'Saved');
-  box.querySelectorAll('[data-site-access]').forEach((select) => select.addEventListener('change', () =>
-    putSite(select.dataset.site, { ...view.sites[select.dataset.site], access: select.value })));
-  box.querySelectorAll('[data-site-toggle]').forEach((button) => button.addEventListener('click', () => {
-    const rule = view.sites[button.dataset.site] || {};
-    const key = button.dataset.siteToggle;
-    void putSite(button.dataset.site, { ...rule, [key]: key === 'approvals' ? (rule.approvals === 'avatar' ? 'me' : 'avatar') : !rule[key] });
-  }));
   box.querySelectorAll('[data-sign-in-back]').forEach((button) => button.addEventListener('click', () =>
     send(`/api/user/browser/sign-ins/${encodeURIComponent(button.dataset.signInBack)}`, { method: 'DELETE' }, 'Taken back')));
-  box.querySelectorAll('[data-site-forget]').forEach((button) => button.addEventListener('click', () =>
-    send(`/api/user/browser/sites/${encodeURIComponent(button.dataset.siteForget)}`, { method: 'DELETE' }, 'Forgotten')));
 }
 
 // A project's Connected apps: the accounts it owns, and those people shared with it.
@@ -39932,6 +40711,11 @@ function inboxRowLabel(item) {
     if (item.subject.hibernateAt) return `Out of credits — ${computers} hibernate ${new Date(item.subject.hibernateAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
     return item.subject.trial ? 'Free trial over — choose a plan' : `Out of credits — renew ${new Date(item.subject.renewsAt).toLocaleDateString()}`;
   }
+  // A person's one step for their browser or computer (wiki features/person-devices § The ask): how many tasks wait on it.
+  if (item.subject?.kind === 'device') {
+    const n = (item.subject.tasks || []).length || 1;
+    return `${n} task${n === 1 ? '' : 's'} waiting`;
+  }
   if (item.subject?.kind === 'billing') return `Payment failed — pay by ${new Date(item.subject.graceEndsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
   if (item.subject?.kind === 'storage') return item.subject.stage === 'deleted'
     ? 'Stored data deleted to fit the limit'
@@ -39949,6 +40733,7 @@ function inboxRowLabel(item) {
 function inboxTitle(item, fallback = item.kind) {
   if (item.linked || item.subject?.kind === 'test') return item.alert?.title || fallback;
   if (item.subject?.kind === 'credential') return `${item.subject.provider}:${item.subject.account}`;
+  if (item.subject?.kind === 'device') return item.subject.title || 'Turn on your device';
   if (item.subject?.kind === 'storage') return `Storage · ${formatBytes(item.subject.retainedBytes)} of ${formatBytes(item.subject.quotaBytes)}`;
   if (item.subject?.kind === 'compute') return `${siteName()} credits · $${(item.subject.usedMicros / 1e6).toFixed(2)} of $${(item.subject.creditMicros / 1e6).toFixed(2)}`;
   if (item.subject?.kind === 'billing') return `Plan & billing · ${item.subject.stops} stop${/ and |s$/.test(item.subject.stops) ? '' : 's'} unless paid`;
@@ -39982,6 +40767,22 @@ function inboxNoticeRows() {
   if (S.tab !== 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW) return [];
   return inboxNotices().map((item) => ({ urgency: urgencyRank(item.urgency), at: item.createdAt || 0, html: inboxNoticeHtml(item) }));
 }
+// What a device step asks, in its row: the exact command to copy (when there is one), then I did it · Not now.
+// Its how is the title's tooltip; the tasks waiting on it are the row's second line.
+function deviceStepHtml(item) {
+  const step = item.subject || {};
+  const kind = step.device === 'browser' ? 'browser' : 'computer';
+  const install = kind === 'browser' && step.cause === 'never'
+    ? '<a class="btn sm primary" href="/download#in-your-browser" target="_blank" rel="noopener" data-device-install>Install ↗</a>' : '';
+  return `<div class="row-ask row-steps device-step" data-device-step="${kind}">
+    <div class="row-decision">
+      ${step.command ? `<span class="row-ask-q device-cmd"><code>${esc(step.command)}</code><button type="button" class="btn sm copy-cmd" data-cmd="${esc(step.command)}" data-copy-icon="1" title="Copy" aria-label="Copy command">${ICON.copy}</button></span>` : ''}
+      <span class="row-ask-actions">${install}<button type="button" class="btn sm" data-device-check title="${esc(kind === 'browser' ? 'Checks that your browser is connected now' : 'Checks that your computer is online now')}">I did it</button><button type="button" class="btn sm" data-device-dismiss title="Put it aside: the waiting tasks carry on without it">Not now</button></span>
+    </div></div>`;
+}
+function deviceStepTasks(item) {
+  return (item.subject?.tasks || []).map((t) => `${t.num ? `#${t.num}` : ''}${t.num && t.title ? ' ' : ''}${t.title || ''}`.trim()).filter(Boolean).join(' · ');
+}
 function inboxNoticeHtml(item) {
   const projectId = item.subject?.projectId;
   const organization = organizationById(item.organizationId);
@@ -39990,11 +40791,12 @@ function inboxNoticeHtml(item) {
   return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
     ${statusHtml('', 'human', { className: 'task-lead' })}
     <div class="task-main">
-      <div class="task-title">${esc(inboxTitle(item))}</div>
-      <div class="task-sub">${where}</div>
+      <div class="task-title"${item.subject?.kind === 'device' && item.subject.how ? ` title="${esc(plainStepHow(item.subject.how))}"` : ''}>${esc(inboxTitle(item))}</div>
+      <div class="task-sub">${item.subject?.kind === 'device' ? esc(deviceStepTasks(item)) || where : where}</div>
     </div>
     <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>
     <div class="task-right">${urgencyChip(item.urgency)}</div>
+    ${item.subject?.kind === 'device' ? deviceStepHtml(item) : ''}
   </div>`;
 }
 // One list, most urgent first, then newest (the server's `for:` order): the
@@ -40023,13 +40825,40 @@ function wireInboxNotices() {
       row.classList.remove('unread');
     };
     row.addEventListener('click', (event) => {
+      if (event.target.closest('.device-step')) return;
       if (isNewTabClick(event)) return openedElsewhere(event);
       event.preventDefault();
       openInboxItem(item());
     });
     row.addEventListener('auxclick', (event) => { if (event.button === 1) openedElsewhere(event); });
+    wireDeviceStep(row, item);
     row.addEventListener('keydown', (event) => { if (event.key === 'Enter' && event.target === row) { event.preventDefault(); openInboxItem(item()); } });
   });
+}
+
+// A device step's buttons: copy the command, "I did it" (tavya checks, never takes it on trust) and "Not now".
+// Ticked or put aside, its row leaves at once (the server took it out of the inbox).
+function wireDeviceStep(row, item) {
+  const step = row.querySelector('.device-step');
+  if (!step) return;
+  const kind = step.dataset.deviceStep;
+  step.querySelectorAll('.copy-cmd').forEach((btn) => btn.addEventListener('click', (event) => {
+    event.preventDefault(); event.stopPropagation();
+    copyToClipboard(btn.dataset.cmd || '').then(() => { const prev = btn.innerHTML; btn.textContent = '✓'; setTimeout(() => { btn.innerHTML = prev; }, 1200); })
+      .catch(() => toast('Couldn’t copy the command. Select it and copy it manually.', true));
+  }));
+  const leave = () => { S.inbox = (S.inbox || []).filter((candidate) => candidate.id !== row.dataset.inbox); row.remove(); updateBell(); };
+  const act = (selector, path, done) => step.querySelector(selector)?.addEventListener('click', async (event) => {
+    event.preventDefault(); event.stopPropagation();
+    const button = event.currentTarget;
+    button.disabled = true;
+    try { await api(path, { method: 'POST', body: '{}' }); done(); }
+    catch (error) { toast(error?.message || 'Couldn’t reach tavya. Try again.', true); }
+    finally { button.disabled = false; }
+  });
+  act('[data-device-check]', `/api/user/devices/${kind}/check`, () => { toast('Connected — the waiting tasks go on.'); leave(); });
+  act('[data-device-dismiss]', `/api/user/devices/${kind}/dismiss`, leave);
+  void item;
 }
 
 // ── the phone apps (wiki features/phone-apps) ────────────────────────────────
@@ -40763,6 +41592,195 @@ function wireOtherAccountView() {
     catch { input.select(); toast('Select the link and copy it', true); }
   });
 }
+
+// ── Several accounts in the apps (wiki features/apps-multi-account) ──────────
+// The desktop and phone shells hold several tavya accounts at once, each in its
+// own browser storage (cookies, drafts, caches: separate partitions), so this
+// page only ever is one account. The shell's TavyaAccounts plugin says which
+// accounts it holds and switches between them; this page draws the switcher
+// in the profile menu, asks the shell which account a link opens in (the shell
+// reads with each account's own sign-in: read first, never a write), and says
+// so when none of them can see it.
+//   list() → {here, active, adding, accounts: [{id, name, email, image?, forMe?, signedOut?}], canAdd, addHint?}
+//   use({id, path?}) · add() · cancelAdd() · remove({id}) · here({id, name, email, image?}) → {use?} (signed in here)
+//   · here({}) (this page is signed out: the account it held, if any, is marked signed out)
+//   route({path, as?}) → {id} | {choose: [ids]} | {none: true}   · event 'accounts'
+function appAccounts() { return nativePlugin('TavyaAccounts'); }
+function appAccountList() { return S.appAccounts?.accounts || []; }
+function appAccountName(account) { return account?.name || account?.email || 'Account'; }
+function appAccountAvatar(account) {
+  return account?.image ? `<img src="${esc(account.image)}" alt="">` : esc((appAccountName(account).trim().charAt(0) || '?').toUpperCase());
+}
+async function loadAppAccounts() {
+  const plugin = appAccounts();
+  if (!plugin) return null;
+  S.appAccounts = await plugin.list().catch(() => null);
+  paintAccountMenu();
+  return S.appAccounts;
+}
+let appAccountsWired = false;
+async function wireAppAccounts() {
+  const plugin = appAccounts();
+  if (!plugin || appAccountsWired) return;
+  appAccountsWired = true;
+  await plugin.addListener('accounts', (state) => { S.appAccounts = state; paintAccountMenu(); }).catch(() => {});
+}
+// Signed in: tell the shell who this page is (the first start after an update learns the
+// account it already had; a second sign-in to the same account goes back to that one).
+async function announceAppAccount() {
+  const plugin = appAccounts();
+  if (!plugin || !S.user?.id) return;
+  const answer = await plugin.here({ id: S.user.id, name: S.user.name || '', email: S.user.email || '', ...(S.user.image ? { image: S.user.image } : {}) }).catch(() => null);
+  if (answer?.use) toast(`Already signed in as ${S.user.name || S.user.email}`);
+  await loadAppAccounts();
+}
+
+/** The profile entry at the rail's foot: in the apps, a menu of accounts, Add account and Profile. */
+function railProfileHtml() {
+  const inner = `<span class="avatar">${userAvatarHtml()}</span><span class="rail-person-name">${esc(userDisplayName())}</span>`;
+  if (!appAccounts()) return `<a class="rail-profile" id="rail-profile" data-spa data-shortcut="nav.profile" href="${profileRoute()}" title="${esc(commandHint('Your profile', 'nav.profile'))}">${inner}</a>`;
+  const others = appAccountList().filter((account) => account.id !== S.user?.id && !account.signedOut).reduce((sum, account) => sum + (Number(account.forMe) || 0), 0);
+  return `<div class="account-switch">
+    <button class="rail-profile" id="rail-profile" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" title="Accounts and profile">${inner}<span class="account-caret" aria-hidden="true">${others ? `<span class="account-others" title="For you in your other accounts">${others > 99 ? '99+' : others}</span>` : ''}<svg viewBox="0 0 16 16" width="14" height="14"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="m4.5 6.5 3.5-3 3.5 3M4.5 9.5l3.5 3 3.5-3"/></svg></span></button>
+    <div class="account-menu" id="account-menu" role="menu" aria-label="Accounts" hidden></div>
+  </div>`;
+}
+function accountMenuHtml() {
+  const state = S.appAccounts || {};
+  const rows = appAccountList().map((account) => {
+    const current = account.id === S.user?.id;
+    const count = !current && !account.signedOut && Number(account.forMe) > 0 ? `<span class="account-count" title="For you">${account.forMe > 99 ? '99+' : account.forMe}</span>` : '';
+    return `<button type="button" class="account-row${account.signedOut ? ' signed-out' : ''}" role="menuitemradio" aria-checked="${current}" data-account="${esc(account.id)}"
+      ${account.signedOut ? `title="${esc(account.email || '')} was signed out"` : ''}>
+      <span class="avatar">${appAccountAvatar(account)}</span>
+      <span class="account-names"><span class="account-name">${esc(appAccountName(account))}</span><span class="account-email">${account.signedOut ? 'Sign in again' : esc(account.email || '')}</span></span>
+      ${count}${current ? '<span class="account-check" aria-hidden="true">✓</span>' : ''}</button>`;
+  }).join('');
+  const add = state.canAdd === false
+    ? `<button type="button" class="account-action" role="menuitem" aria-disabled="true" title="${esc(state.addHint || 'This device can’t hold another account.')}">${ICON.plus}<span>Add account</span></button>`
+    : `<button type="button" class="account-action" role="menuitem" data-add-account title="Stay signed in to this one too">${ICON.plus}<span>Add account</span></button>`;
+  return `${rows}<div class="account-sep" role="separator"></div>${add}
+    <a class="account-action" role="menuitem" data-spa href="${profileRoute()}"><span class="account-action-icon" aria-hidden="true">${userAvatarHtml()}</span><span>Profile</span></a>`;
+}
+function paintAccountMenu() {
+  const menu = $('#account-menu');
+  const person = $('.rail-person');
+  if (!person || !appAccounts()) return;
+  const open = menu && !menu.hidden;
+  const slot = person.querySelector('.account-switch, .rail-profile');
+  if (slot) slot.outerHTML = railProfileHtml();
+  wireAccountMenu();
+  if (open) openAccountMenu();
+}
+function openAccountMenu() {
+  const menu = $('#account-menu'), button = $('#rail-profile');
+  if (!menu || !button) return;
+  menu.innerHTML = accountMenuHtml();
+  menu.hidden = false;
+  button.setAttribute('aria-expanded', 'true');
+  (menu.querySelector('[aria-checked="true"]') || menu.querySelector('[role^="menuitem"]'))?.focus({ preventScroll: true });
+  const close = (event) => {
+    if (event.type === 'keydown' && event.key !== 'Escape') return;
+    if (event.type === 'pointerdown' && event.target.closest?.('.account-switch')) return;
+    closeAccountMenu();
+    if (event.type === 'keydown') button.focus();
+  };
+  closeAccountMenu.listener = close;
+  document.addEventListener('pointerdown', close, true);
+  document.addEventListener('keydown', close, true);
+}
+function closeAccountMenu() {
+  const menu = $('#account-menu');
+  if (menu) menu.hidden = true;
+  $('#rail-profile')?.setAttribute('aria-expanded', 'false');
+  if (closeAccountMenu.listener) {
+    document.removeEventListener('pointerdown', closeAccountMenu.listener, true);
+    document.removeEventListener('keydown', closeAccountMenu.listener, true);
+    closeAccountMenu.listener = null;
+  }
+}
+function wireAccountMenu() {
+  const button = $('#rail-profile'), menu = $('#account-menu');
+  if (!button || !menu || button.tagName !== 'BUTTON') return;
+  button.addEventListener('click', () => (menu.hidden ? openAccountMenu() : closeAccountMenu()));
+  menu.addEventListener('keydown', (event) => {
+    if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    const items = [...menu.querySelectorAll('[role^="menuitem"]:not([aria-disabled="true"])')];
+    const at = items.indexOf(document.activeElement);
+    items[(at + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus();
+  });
+  menu.addEventListener('click', (event) => {
+    const row = event.target.closest('[data-account]');
+    const plugin = appAccounts();
+    if (row) {
+      closeAccountMenu();
+      if (row.dataset.account !== S.user?.id) plugin?.use({ id: row.dataset.account }).catch((error) => toast(plainError(error), true));
+      return;
+    }
+    if (event.target.closest('[data-add-account]')) {
+      closeAccountMenu();
+      plugin?.add().catch((error) => toast(plainError(error), true));
+      return;
+    }
+    if (event.target.closest('a[href]')) closeAccountMenu();
+  });
+}
+
+// A link from outside (a notification, io.tavya.app://open, a shared link): the shell
+// says which signed-in account can see it, reading as each one; this page opens it,
+// moves it to that account, asks which one, or says none can.
+async function openLinkInAccount(target, as) {
+  const plugin = appAccounts();
+  if (!plugin) return openPushedUrl(target);
+  const where = await plugin.route({ path: target, ...(as ? { as } : {}) }).catch(() => ({}));
+  if (where.id && where.id !== S.user?.id) return plugin.use({ id: where.id, path: target }).catch((error) => toast(plainError(error), true));
+  if (where.choose?.length) return chooseAccountFor(target, where.choose);
+  if (where.none) return showNoAccountFor(target);
+  openPushedUrl(target);
+}
+function chooseAccountFor(target, ids) {
+  const accounts = ids.map((id) => appAccountList().find((account) => account.id === id)).filter(Boolean);
+  document.querySelector('.account-choose-dialog')?.remove();
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card account-choose-dialog';
+  dialog.setAttribute('aria-labelledby', 'account-choose-title');
+  dialog.innerHTML = `<h2 id="account-choose-title">${target ? 'Open as' : 'Use account'}</h2>
+    <div class="account-choose">${accounts.map((account) => `<button type="button" class="account-row" data-account="${esc(account.id)}">
+      <span class="avatar">${appAccountAvatar(account)}</span><span class="account-names"><span class="account-name">${esc(appAccountName(account))}</span><span class="account-email">${esc(account.email || '')}</span></span>
+      ${account.id === S.user?.id ? '<span class="account-check" aria-hidden="true">✓</span>' : ''}</button>`).join('')}</div>`;
+  document.body.appendChild(dialog);
+  const done = () => { dialog.close(); dialog.remove(); };
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); done(); });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) return done();
+    const row = event.target.closest('[data-account]');
+    if (!row) return;
+    done();
+    if (row.dataset.account === S.user?.id) { if (target) openPushedUrl(target); }
+    else appAccounts()?.use({ id: row.dataset.account, ...(target ? { path: target } : {}) }).catch((error) => toast(plainError(error), true));
+  });
+  dialog.showModal();
+  dialog.querySelector('.account-row')?.focus();
+}
+function showNoAccountFor(target) {
+  closeTaskDom();
+  S.noAccount = { path: target };
+  S.tab = 'no-account';
+  renderRail();
+  renderMain();
+}
+function noAccountView() {
+  const names = appAccountList().filter((account) => !account.signedOut).map(appAccountName);
+  return `<div class="card other-account no-account">
+    <div class="section-h">None of your accounts can see this</div>
+    <p class="setting-muted">Signed in here: ${esc(names.join(', ') || 'none')}.</p>
+    <div class="no-account-actions"><button class="btn sm primary" id="no-account-add" type="button" title="Sign in to the account it was shared with">${ICON.plus}<span>Add account</span></button></div>
+  </div>`;
+}
+function wireNoAccountView() {
+  $('#no-account-add')?.addEventListener('click', () => appAccounts()?.add().catch((error) => toast(plainError(error), true)));
+}
 // A tapped push opens its page in this console, in place (web/service-worker.js; the app's own listener below).
 function openPushedUrl(path) {
   try {
@@ -40813,7 +41831,9 @@ async function enableNativePush() {
 async function saveNativePushToken(token) {
   const previous = nativePushDeviceId();
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'fcm', token,
-    platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}) }) });
+    platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}),
+    // An app that can hold several accounts: this account's row sits beside the others' for the phone's one token.
+    ...(appAccounts() ? { alongside: true } : {}) }) });
   try { localStorage.setItem(NATIVE_PUSH_DEVICE, device.id); } catch {}
   return device;
 }
@@ -40821,7 +41841,8 @@ async function disableNativePush({ signOut = false } = {}) {
   const id = nativePushDeviceId();
   try { localStorage.removeItem(NATIVE_PUSH_DEVICE); if (signOut) localStorage.removeItem(NATIVE_PUSH_ASKED); } catch {}
   if (id) await api(`/api/user/push-subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch((error) => { if (error.status !== 404) throw error; });
-  await nativePlugin('PushNotifications')?.unregister().catch(() => {});
+  // The phone's one token serves every account an app holds: only this account's row goes.
+  if (!appAccounts()) await nativePlugin('PushNotifications')?.unregister().catch(() => {});
 }
 
 // Push in the desktop app (src/collaboration/desktop-push.ts): Electron runs
@@ -40968,7 +41989,7 @@ function openAppLink({ url, path, ask } = {}) {
     } else if (link && link.origin === location.origin) target = `${link.pathname}${link.search}${link.hash}`;
   } catch { return; }
   if (!target.startsWith('/') || target.startsWith('//') || target.startsWith('/\\')) return;
-  openPushedUrl(target);
+  openLinkInAccount(target);
 }
 
 // Share to tavya (Android's share sheet, the iOS Share Extension): the shell
@@ -41078,7 +42099,16 @@ async function wireNativeApp() {
   if (desktopShell()) return;
   const push = nativePlugin('PushNotifications');
   if (!push) return;
-  await push.addListener('pushNotificationActionPerformed', ({ notification }) => openPushedUrl(notification?.data?.url));
+  // A push names the account it is for (`user`): with several here, it opens in that one.
+  await push.addListener('pushNotificationActionPerformed', ({ notification }) => {
+    const { url, user } = notification?.data || {};
+    if (typeof url !== 'string') return;
+    if (!appAccounts()) return openPushedUrl(url);
+    try {
+      const link = new URL(url, location.origin);
+      if (link.origin === location.origin) openLinkInAccount(`${link.pathname}${link.search}${link.hash}`, user);
+    } catch {}
+  });
   // FCM hands a new token whenever it rotates one (and at every register): the server gets it, replacing the old.
   await push.addListener('registration', ({ value }) => {
     if (value && nativePushDeviceId() && !nativePushEnabling) saveNativePushToken(value).catch(() => {});
@@ -41146,26 +42176,38 @@ const APP_CLIENTS = { [APP_CLIENT_ID]: { label: 'Phone', where: 'on your phone' 
   'tavya-browser': { label: 'Browser', where: 'in this browser', who: 'Agents work here only on sites you allow' } };
 function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
-  document.title = `Sign in · ${siteName()}`;
+  // Several accounts in the app: this page may be adding one, or be one whose sign-in ended.
+  const state = S.appAccounts || {};
+  const ended = state.here ? (state.accounts || []).find((account) => account.id === state.here && account.signedOut) : null;
+  const others = (state.accounts || []).some((account) => account.id !== state.here && !account.signedOut);
+  document.title = `${state.adding ? 'Add account' : 'Sign in'} · ${siteName()}`;
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card app-sign-in">
     <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
-    <button class="btn primary" id="app-sign-in" type="button" title="Opens your browser. New here? Create your account there.">Sign in</button>
+    ${ended ? `<p class="app-sign-in-ended"><span class="avatar">${appAccountAvatar(ended)}</span><span><b>${esc(appAccountName(ended))}</b> was signed out.</span></p>` : ''}
+    <button class="btn primary" id="app-sign-in" type="button" title="${state.adding ? 'Opens your browser. Pick the account to add there.' : 'Opens your browser. New here? Create your account there.'}">${ended ? 'Sign in again' : state.adding ? 'Add account' : 'Sign in'}</button>
+    ${state.adding && others ? '<button class="btn ghost sm" id="app-sign-in-cancel" type="button">Cancel</button>' : ''}
+    ${ended ? `<div class="app-sign-in-more">${others ? '<button class="btn ghost sm" id="app-sign-in-others" type="button">Other accounts</button>' : ''}<button class="btn ghost sm" id="app-sign-in-remove" type="button" title="Forget it on this device">Remove</button></div>` : ''}
     <p class="auth-err" id="app-sign-in-err" role="alert">${esc(error)}</p>
   </div></div>`;
   $('#app-sign-in').addEventListener('click', async (event) => {
     event.currentTarget.disabled = true;
-    try { await appSignIn(); }
+    try { await appSignIn({ hint: ended?.id, choose: !!state.adding || others }); }
     catch (error) { renderAppSignIn(plainError(error)); }
   });
+  $('#app-sign-in-cancel')?.addEventListener('click', () => appAccounts()?.cancelAdd().catch(() => {}));
+  $('#app-sign-in-others')?.addEventListener('click', () => chooseAccountFor(null, (state.accounts || []).filter((account) => account.id !== state.here && !account.signedOut).map((account) => account.id)));
+  $('#app-sign-in-remove')?.addEventListener('click', () => appAccounts()?.remove({ id: ended.id }).catch((error) => toast(plainError(error), true)));
 }
-async function appSignIn() {
+// `hint`: the account to sign in again (the consent page refuses another); `choose`: show whose sign-in it is first.
+async function appSignIn({ hint, choose } = {}) {
   const random = (bytes) => base64url(crypto.getRandomValues(new Uint8Array(bytes)));
   const verifier = random(32), state = random(16);
   const challenge = base64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
   const desktop = !!desktopShell();
   const clientId = desktop ? DESKTOP_CLIENT_ID : APP_CLIENT_ID;
   const authorize = `${location.origin}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: clientId,
-    redirect_uri: desktop ? DESKTOP_REDIRECT_URI : APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state })}`;
+    redirect_uri: desktop ? DESKTOP_REDIRECT_URI : APP_REDIRECT_URI, code_challenge: challenge, code_challenge_method: 'S256', state,
+    ...(hint ? { login_hint: hint } : choose ? { prompt: 'select_account' } : {}) })}`;
   const signIn = nativePlugin('TavyaSignIn');
   let back;
   try { back = new URL((await signIn.open({ url: authorize, callbackScheme: 'io.tavya.app' })).url); }
@@ -41349,16 +42391,33 @@ function setNotifyPref(level, behaviour, on) {
 // app must never replay the backlog as a burst of notifications.
 // A row seen before arrives again when it got louder, or was asked anew (a newer
 // createdAt: #1494's second SMS code, as critical as the first, showed nothing).
+// A row not seen before is new only if it was listed after the newest row this
+// page had already read of the same inbox (#1673): the page reads the newest 200
+// rows, so when one leaves (its task resumed, its ask answered) an older one slides
+// in, and it was announced as if just asked — a notice from 17 Nov popped 13 times
+// on 20 Dec. The slack lets in a row committed a moment after a newer one.
 function inboxArrivals(previous, items) {
-  return previous ? items.filter((item) => {
+  if (!previous) return [];
+  const ARRIVAL_SLACK_MS = 2 * 60_000;
+  const horizons = new Map();
+  if (previous instanceof Map) for (const seen of previous.values())
+    if (seen && typeof seen === 'object' && seen.group) horizons.set(seen.group, Math.max(horizons.get(seen.group) ?? 0, seen.at));
+  return items.filter((item) => {
     if (!item.unread) return false;
-    if (!previous.has(item.id)) return true;
+    if (!previous.has(item.id)) {
+      const horizon = horizons.get(arrivalGroup(item));
+      return horizon === undefined || inboxListedAt(item) > horizon - ARRIVAL_SLACK_MS;
+    }
     const seen = previous instanceof Map ? previous.get(item.id) : undefined;
     if (seen === undefined) return false;
     return typeof seen === 'number' ? urgencyRank(item.urgency) > seen
-      : urgencyRank(item.urgency) > seen.rank || Number(item.createdAt || 0) > seen.at;
-  }) : [];
+      : urgencyRank(item.urgency) > seen.rank || inboxListedAt(item) > seen.at;
+  });
 }
+// When a row was put in front of the person: its ask, or the end of the hold it waited behind (listedAt).
+function inboxListedAt(item) { return Math.max(Number(item.createdAt || 0), Number(item.listedAt || 0)); }
+// Which inbox a row was read with: each organization's is read on its own, a linked account's apart.
+function arrivalGroup(item) { return item.kind === 'linked' ? 'linked' : item.organizationId || 'inbox'; }
 // `here`: asks about the task on screen (read as they arrived): no system popup
 // over the page they are on (the in-app alert shows in its place), and their
 // in-app alert stays until dismissed or answered.
@@ -41368,6 +42427,8 @@ function announceInbox(items, here = new Set()) {
   const receipts = [];
   const state = pageAlertState();
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
+    // A reply that asks nothing is news: the bell and For me list it, nothing pops up or sounds.
+    if (item.kind === 'mentioned' && !item.actionable) continue;
     const behaviour = prefs[item.urgency] || prefs.normal;
     if (behaviour.notify && !here.has(item.id)) showSystemNotification(item).then((shown) => { if (!shown) alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'failed', ...state }]); });
     // On the page itself the in-app alert stands in for the system popup (high's default is the popup alone).
@@ -41581,6 +42642,11 @@ function inboxItemRoute(item) {
   if (item?.subject?.kind === 'storage') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-storage`;
   if (item?.subject?.kind === 'compute' || item?.subject?.kind === 'billing') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-plan`;
   if (item?.subject?.kind === 'service-limit') return `${installationRoute()}#installation-limits`;
+  // A device step opens the first task waiting on it (its wait says what for).
+  if (item?.subject?.kind === 'device') {
+    const first = (item.subject.tasks || []).find((t) => t.projectId && projectById(t.projectId));
+    return first ? taskUrl(first.id, first) : null;
+  }
   const project = item?.task && projectById(item.task.projectId);
   if (!project) return null;
   return taskUrl(item.task.id, item.task);
@@ -41806,9 +42872,128 @@ function personalPeopleHtml(sharing, attr, names = {}) {
   }).join('')}</span>` : '';
 }
 
+// ── Profile → Autonomy (wiki features/autonomy § UI) ───────────────────────
+// How much agents do as you without asking: a preset, your Authorizer, the
+// burst brake, the table (Customize) and its Exceptions, what your Authorizer
+// decided, and the history with Undo. One self-contained pair: the pane's HTML
+// (anchor /profile#autonomy, section #profile-autonomy) and its hydration.
+const AUTONOMY_ROWS = [
+  ['read', 'Read and browse', 'Opening sites and reading pages, apps and files.'],
+  ['act', 'Act', 'Sending, posting, deleting and uploading on ordinary sites and apps.'],
+  ['sensitive', 'Sensitive places', 'Email, banking, payment, password, government and health sites: anything there.'],
+  ['security', 'Security', 'Changing passwords, account or sharing settings.'],
+  ['money', 'Money', 'Buying and paying. Never beyond a task’s budget; never an Authorizer’s to decide.'],
+  ['lending', 'Lending access', 'Letting someone else’s task use your browser and other things of yours.'],
+];
+const AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read freely and ask before anything else.'],
+  ['balanced', 'Balanced', 'Agents read and act on ordinary sites; sensitive places, security, money and lending ask you.'],
+  ['delegated', 'Delegated', 'Like Balanced, but your Authorizer decides sensitive places, security and lending. Money still asks you.'],
+  ['full', 'Full', 'Agents do everything without asking, money within each task’s budget.']];
+const AUTONOMY_CELLS = [['do', 'Do'], ['authorizer', 'Authorizer'], ['ask', 'Ask me']];
+const AUTONOMY_KIND_WORDS = { open: 'open', download: 'downloads', upload: 'uploads', send: 'send', post: 'post', delete: 'delete', purchase: 'pay', account: 'account changes', share: 'lend' };
+function profileAutonomyPane() {
+  return `<div class="personal-section autonomy-pane" id="profile-autonomy" data-personal="autonomy">
+      <div class="section-sub">Autonomy ${conceptTip('autonomy')}</div>
+      <div class="setting-rows autonomy-body">Loading…</div>
+      <div class="setting-rows personal-avatars" data-personal="avatars" aria-label="Authorizer">Loading…</div>
+      <div class="section-sub">As a task’s Authorizer ${conceptTip('task-authorizer')}</div>
+      <div class="setting-rows personal-auto-approve" data-personal="auto-approve">Loading…</div>
+    </div>`;
+}
+async function hydrateProfileAutonomy() {
+  const pane = $('#profile-autonomy');
+  const box = pane?.querySelector('.autonomy-body');
+  if (!box) return;
+  const organizationId = S.organizationId || S.defaultOrganizationId || '';
+  let view, history, browser;
+  try {
+    [view, { changes: history = [] } = {}, browser] = await Promise.all([
+      api(`/api/user/autonomy?organizationId=${encodeURIComponent(organizationId)}`),
+      api('/api/user/autonomy/history?limit=20').catch(() => ({})),
+      api('/api/user/browser').catch(() => ({}))]);
+  } catch (error) { view = { error }; }
+  // Who decides for them (an Authorizer) and what they approve as one: shown whatever the table's read said.
+  void hydratePersonalAvatars();
+  void hydrateAutoApprove();
+  if (!view?.table) { box.innerHTML = view?.error ? `<div class="setting-muted">${esc(plainError(view.error.message))}</div>` : ''; return; }
+  const save = async (body, done = 'Saved') => {
+    try {
+      const before = view.version;
+      const after = await api('/api/user/autonomy', { method: 'PATCH', body: JSON.stringify({ ...body, version: before }) });
+      toast(done, false, after.version > before ? { label: 'Undo', fn: async () => {
+        try { await api('/api/user/autonomy/undo', { method: 'POST', body: JSON.stringify({ version: after.version }) }); toast('Undone'); }
+        catch (error) { toast(plainError(error), true); }
+        await hydrateProfileAutonomy();
+      } } : undefined);
+    } catch (error) { toast(plainError(error), true); }
+    await hydrateProfileAutonomy();
+  };
+  const cellSelect = (row, value, attr) => `<select class="personal-select" ${attr} aria-label="${esc(AUTONOMY_ROWS.find(([r]) => r === row)?.[1] || row)}">${
+    AUTONOMY_CELLS.filter(([cell]) => !(row === 'money' && cell === 'authorizer')).map(([cell, label]) => `<option value="${cell}"${cell === value ? ' selected' : ''}>${label}</option>`).join('')}</select>`;
+  const presets = `<span class="segmented" role="group" aria-label="Autonomy preset">${AUTONOMY_PRESETS.map(([value, label, tip]) =>
+    `<button type="button" data-autonomy-preset="${value}" aria-pressed="${view.preset === value}" title="${esc(tip)}">${label}</button>`).join('')}</span>${view.customized ? '<span class="autonomy-customized">· customized</span>' : ''}`;
+  const table = `<div class="autonomy-table">${AUTONOMY_ROWS.map(([row, label, tip]) =>
+    `<span>${esc(label)} ${policyTip(tip)}</span>${cellSelect(row, view.table[row], `data-autonomy-cell="${row}"`)}`).join('')}</div>`;
+  const rowsText = (e) => e.rows === '*' ? 'Everything' : e.rows.map((row) => AUTONOMY_ROWS.find(([r]) => r === row)?.[1] || row).join(', ');
+  const exceptions = (view.exceptions || []).map((e) => `<div class="setting-row personal-row" data-autonomy-exception="${esc(e.id)}">
+      <span class="setting-label"><span class="personal-what"><span class="personal-name mono" title="${esc(e.place.key)}">${esc(e.place.key)}</span>
+        <span class="personal-sites setting-muted">${esc(rowsText(e))}${e.kinds?.length ? ` · ${esc(e.kinds.map((k) => AUTONOMY_KIND_WORDS[k] || k).join(', '))}` : ''}</span></span></span>
+      <span class="setting-value"><select class="personal-select" data-exception-cell="${esc(e.id)}" aria-label="${esc(`${e.place.key}: who decides`)}">${
+        [...AUTONOMY_CELLS, ['block', 'Blocked']].filter(([cell]) => !(cell === 'authorizer' && (e.rows === '*' || e.rows.includes('money'))))
+          .map(([cell, label]) => `<option value="${cell}"${cell === e.cell ? ' selected' : ''}>${label}</option>`).join('')}</select></span>
+      <span class="setting-actions"><button type="button" class="icon-btn" data-exception-remove="${esc(e.id)}" aria-label="${esc(`Remove ${e.place.key}`)}" title="Remove: the table decides here again">×</button></span>
+    </div>`).join('');
+  const addException = `<div class="setting-row autonomy-add"><span class="setting-label"><input class="autonomy-add-site" placeholder="Site" title="A site, e.g. shop.example" aria-label="Site" /></span>
+      <span class="setting-value"><select class="personal-select autonomy-add-row" aria-label="What"><option value="*">Everything</option>${AUTONOMY_ROWS.map(([row, label]) => `<option value="${row}">${esc(label)}</option>`).join('')}</select>
+        <select class="personal-select autonomy-add-cell" aria-label="Who decides">${[...AUTONOMY_CELLS, ['block', 'Blocked']].map(([cell, label]) => `<option value="${cell}"${cell === 'block' ? ' selected' : ''}>${label}</option>`).join('')}</select></span>
+      <span class="setting-actions"><button type="button" class="btn sm" data-exception-add>Add</button></span></div>`;
+  const decisions = (browser?.authorizerDecisions || []).map((d) => {
+    const project = projectById(d.projectId);
+    const task = d.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: d.taskId, num: d.taskNum }))}" data-spa>#${esc(d.taskNum)}</a>` : `#${esc(d.taskNum ?? '?')}`;
+    const by = `${d.avatarName || 'Your Authorizer'}${d.decisionTaskNum != null ? ` in #${d.decisionTaskNum}` : ''}${d.reason ? `: ${d.reason}` : ''}`;
+    return `<div class="browser-log-row" data-authorizer-decision="${esc(d.cardId)}"><time class="setting-muted" title="${esc(new Date(d.ts).toLocaleString())}">${esc(fmtAgo(d.ts))}</time>${task}
+      <span>${esc(d.question)}</span><span class="chip ${d.answer === 'allowed' ? 'done' : 'failed'}" title="${esc(by)}">${d.answer === 'allowed' ? 'Allowed' : 'Declined'}</span></div>`;
+  }).join('');
+  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task-agent:([^:]+)/.test(by) ? 'An agent for you' : by.startsWith('user:') ? 'Someone' : by;
+  const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
+      <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' ? `<button type="button" class="btn sm" data-autonomy-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
+  // No Burst brake switch yet: phase 3 makes the brake act, and shows it then (its stored field, burstBrake, stays).
+  box.innerHTML = `<div class="setting-row"><span class="setting-label">Preset ${policyTip('How much agents do as you without asking, in every task. A task can be set stricter, never looser.')}</span>
+      <span class="setting-value">${presets}</span><span class="setting-actions"></span></div>
+    ${view.breaches ? `<div class="setting-row"><span class="setting-label">Paused for acting without asking ${policyTip('An older tavya extension did something your settings ask about without asking. That task was paused in your browser until you let it go on. Update the extension.')}</span><span class="setting-value"><span class="chip failed">${esc(view.breaches)}</span></span><span class="setting-actions"></span></div>` : ''}
+    <div class="autonomy-more">
+      <details class="autonomy-customize"${view.customized ? ' open' : ''}><summary>Customize table</summary>${table}</details>
+      <details class="autonomy-exceptions"${(view.exceptions || []).length ? '' : ''}><summary>Exceptions (${(view.exceptions || []).length}) ${policyTip('Places where your table says something else: a site always allowed, asked about or blocked.')}</summary>${exceptions}${addException}</details>
+      ${decisions ? `<details class="browser-log browser-authorizer-decisions"><summary>Decided by your Authorizer</summary>${decisions}</details>` : ''}
+      ${changes ? `<details class="browser-log autonomy-history"><summary>History</summary>${changes}</details>` : ''}
+    </div>`;
+  box.querySelectorAll('[data-autonomy-preset]').forEach((button) => button.addEventListener('click', () => {
+    if (button.getAttribute('aria-pressed') === 'true' && !view.customized) return;
+    void save({ preset: button.dataset.autonomyPreset }, `Autonomy: ${button.textContent}`);
+  }));
+  box.querySelectorAll('[data-autonomy-cell]').forEach((select) => select.addEventListener('change', () =>
+    save({ cells: { ...Object.fromEntries(AUTONOMY_ROWS.map(([row]) => [row, view.table[row]])), [select.dataset.autonomyCell]: select.value } })));
+  box.querySelectorAll('[data-exception-remove]').forEach((button) => button.addEventListener('click', () => save({ removeExceptions: [button.dataset.exceptionRemove] }, 'Removed')));
+  box.querySelectorAll('[data-exception-cell]').forEach((select) => select.addEventListener('change', () =>
+    save({ exceptions: view.exceptions.map((e) => e.id === select.dataset.exceptionCell ? { ...e, cell: select.value } : e) })));
+  box.querySelector('[data-exception-add]')?.addEventListener('click', () => {
+    const key = box.querySelector('.autonomy-add-site').value.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    if (!key) { box.querySelector('.autonomy-add-site').focus(); return; }
+    const row = box.querySelector('.autonomy-add-row').value;
+    void save({ addExceptions: [{ rows: row === '*' ? '*' : [row], place: { kind: 'site', key }, cell: box.querySelector('.autonomy-add-cell').value }] }, 'Added');
+  });
+  box.querySelectorAll('[data-autonomy-undo]').forEach((button) => button.addEventListener('click', async () => {
+    try { await api('/api/user/autonomy/undo', { method: 'POST', body: JSON.stringify({ version: Number(button.dataset.autonomyUndo) }) }); toast('Undone'); }
+    catch (error) { toast(plainError(error), true); }
+    await hydrateProfileAutonomy();
+  }));
+  if (location.hash === '#autonomy') pane.scrollIntoView({ block: 'start' });
+}
+
 function personalCard() {
   return `<div class="card" id="profile-personal">
     <div class="section-h">Personal ${conceptTip('personal', 'Not even an organization’s admins decide for them.')}</div>
+    ${profileAutonomyPane()}
     <div class="personal-section" data-personal="logins">
       <div class="section-sub">Vault ${policyTip('Passwords, API keys, SSH keys and .env files of your own. Stored encrypted under your own key; agents use them without seeing them unless you allow it.')}</div>
       <div class="setting-rows ruled personal-items">Loading…</div>
@@ -41825,14 +43010,6 @@ function personalCard() {
     </div>
     ${personalSections().map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
       <div class="section-sub">${esc(heading)} ${policyTip(tip)}</div><div class="setting-rows ruled personal-${esc(id)}">Loading…</div></div>`).join('')}
-    <div class="personal-section" data-personal="avatars">
-      <div class="section-sub">My Authorizer ${policyTip('An agent that approves requests for you, where you switch it on: items set to “My Authorizer decides” in that organization. Only your own Authorizers that can review can be chosen.')}</div>
-      <div class="setting-rows personal-avatars">Loading…</div>
-    </div>
-    <div class="personal-section" data-personal="auto-approve">
-      <div class="section-sub">As a task’s Authorizer ${conceptTip('task-authorizer')}</div>
-      <div class="setting-rows personal-auto-approve">Loading…</div>
-    </div>
   </div>`;
 }
 
@@ -41887,13 +43064,14 @@ async function hydratePersonalItems() {
 }
 
 async function hydratePersonalAvatars() {
-  const box = $('#profile-personal .personal-avatars');
+  const box = $('#profile-autonomy .personal-avatars');
   if (!box) return;
   let organizations;
   try { ({ organizations = [] } = await api('/api/user/personal-avatars') ?? {}); }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  // Profile → Autonomy's Authorizer row: per organization (Delegated's “Authorizer” cells go to it there).
   box.innerHTML = organizations.length ? organizations.map((org) => `<div class="setting-row">
-    <span class="setting-label">${esc(org.name)}</span>
+    <span class="setting-label">Authorizer${organizations.length > 1 ? ` <span class="setting-muted">· ${esc(org.name)}</span>` : ''} ${policyTip('An agent that decides for you where your Autonomy says “Authorizer”. Without one, those come to you. Only your own Authorizers that can review can be chosen.')}</span>
     <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${org.name}`)}">
       <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
     </select>${org.avatarId ? approvalPillSlot(`avatar:${org.avatarId}`, { organizationId: org.organizationId }) : ''}` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
@@ -41913,7 +43091,7 @@ async function hydratePersonalAvatars() {
 // organization that disallows it. What it approved is listed, each with Revoke.
 const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you — including GitHub access to repositories you’re an admin of on GitHub. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
 async function hydrateAutoApprove() {
-  const box = $('#profile-personal .personal-auto-approve');
+  const box = $('#profile-autonomy .personal-auto-approve');
   if (!box) return;
   let organizations;
   try { ({ organizations = [] } = await api('/api/user/auto-approve') ?? {}); }
@@ -41972,8 +43150,7 @@ function wirePersonalCard() {
     finally { add.disabled = false; }
   });
   void hydratePersonalItems();
-  void hydratePersonalAvatars();
-  void hydrateAutoApprove();
+  void hydrateProfileAutonomy();
   for (const [, , , hydrate] of personalSections()) void hydrate(card);
 }
 
@@ -42717,6 +43894,9 @@ function wireProfileView() {
     await forgetAppIdentity();
     forgetMyDrafts();
     try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+    // An app holding several accounts signs out of this one only: it drops this account's storage and shows
+    // the next account, or Sign in when none is left (wiki features/apps-multi-account).
+    if (appAccounts() && S.user?.id) { try { await appAccounts().remove({ id: S.user.id }); return; } catch {} }
     location.reload();
   });
 }
@@ -43384,7 +44564,7 @@ function installationView() {
   return `<div class="organization-settings installation-settings"><div class="settings-header"><h1 class="page-title">Installation ${policyTip(`Settings for every organization and the machine running ${siteName()}. Only operators see them.`)}</h1></div>
   <div class="settings-layout">
     <nav class="settings-nav" aria-label="Installation settings sections">${settingsSearchHtml()}
-      <a href="#installation-appearance">Appearance</a><a href="#installation-health">Health</a><a href="#installation-traffic">Site traffic</a><a href="#installation-errors">Error reports</a><a href="#installation-early-access">Early access</a><a href="#installation-limits">Service limits</a><a href="#installation-compute">Managed compute</a><a href="#installation-capacity">Host capacity</a>
+      <a href="#installation-appearance">Appearance</a><a href="#installation-health">Health</a><a href="#installation-latency">Response times</a><a href="#installation-traffic">Site traffic</a><a href="#installation-errors">Error reports</a><a href="#installation-early-access">Early access</a><a href="#installation-limits">Service limits</a><a href="#installation-compute">Managed compute</a><a href="#installation-capacity">Host capacity</a>
       <a href="#installation-github">GitHub</a><a href="#installation-composio">Composio</a><a href="#installation-sign-in-apps">Sign-in apps</a><a href="#installation-paid-launch">Paid launch</a><a href="#installation-stripe">Agent cards</a><a href="#installation-email">Email</a><a href="#installation-phone-apps">Phone apps</a>
       <a href="#installation-access">Phone access</a>${S.meta.hosted ? '<a href="#installation-users">Users</a>' : ''}
     </nav><div class="settings-content">
@@ -43392,6 +44572,8 @@ function installationView() {
       <div class="settings-section-title" id="installation-health"><div>Health ${policyTip(`Load, agent turns and every process ${siteName()} runs. Memory and disk are under Service limits.`)}</div></div>
       <div id="host-diag"><div class="card"><span class="task-sub">Loading…</span></div></div>
       <div id="proc-panel" style="margin-top:12px"></div>
+      <div class="settings-section-title" id="installation-latency"><div>Response times ${policyTip(`How long each API route took to start answering, kept 30 days. Routes are counted by their shape, never by who asked or what for.`)}</div></div>
+      <div class="card route-latency" id="route-latency-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-traffic"><div>Site traffic ${policyTip(`Visits to the public pages and sign-in, counted by ${siteName()} itself: no cookies, no IP addresses kept. Days are UTC.`)}</div></div>
       <div class="card site-traffic" id="site-traffic-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-errors"><div>Error reports ${policyTip(`Unexpected errors of ${siteName()}’s own start a task in this project that finds the cause and fixes it. One runs at a time; it hears of further errors while it works.`)}</div></div>
@@ -44435,6 +45617,97 @@ function siteTrafficMarkup(data, days) {
         table([['Step'], ['People', '', true], ['%', 'Of visitors', true]], funnel))}
     </div>`;
 }
+// ── Response times (Installation) ────────────────────────────────────────────
+// Each route's time to first byte, from the 5-minute rollups the gateway keeps
+// 30 days (GET /api/metrics/latency; wiki ops/diagnostics § Route latency).
+const LATENCY_PERIODS = [['1d', 1], ['7d', 7], ['30d', 30]];
+const LATENCY_KINDS = [['api', 'API', 'Requests the console, the CLI and agents make'],
+  ['transfer', 'Transfers', 'Downloads, uploads, Git and model streams: timed to their first byte'],
+  ['web', 'Pages', 'The console’s pages and files, and the public site']];
+const latencyMs = (ms) => ms == null ? '—' : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+function latencySparkHtml(series) {
+  const points = series.filter((point) => point.p95Ms != null);
+  if (points.length < 2) return '';
+  const w = 280, h = 40, max = Math.max(...points.map((point) => point.p95Ms)) || 1;
+  const first = series[0].at, span = (series.at(-1).at - first) || 1;
+  const x = (point) => ((point.at - first) / span) * (w - 4) + 2;
+  const y = (point) => h - 3 - (point.p95Ms / max) * (h - 6);
+  const path = points.map((point, i) => `${i ? 'L' : 'M'}${x(point).toFixed(1)},${y(point).toFixed(1)}`).join('');
+  return `<div class="latency-spark" title="p95 over the period"><svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="p95 per step, at most ${esc(latencyMs(max))}">
+    <line class="base" x1="0" x2="${w}" y1="${h - 0.5}" y2="${h - 0.5}"/><path d="${path}"/><line class="cursor" y1="0" y2="${h}" visibility="hidden"/><circle r="3" visibility="hidden"/></svg>
+    <div class="ins-tip" hidden></div></div>`;
+}
+function routeLatencyMarkup(data, state) {
+  const seg = (label, options, current, attr) => `<div class="ins-seg${attr === 'latency-kind' ? ' sm' : ''}" role="radiogroup" aria-label="${label}">${options.map(([key, text, tip]) =>
+    `<button type="button" role="radio" aria-checked="${key === current}" class="${key === current ? 'on' : ''}" data-${attr}="${key}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(text)}</button>`).join('')}</div>`;
+  const head = `<div class="traffic-head">${seg('Routes', LATENCY_KINDS, state.kind, 'latency-kind')}${seg('Period', LATENCY_PERIODS.map(([key]) => [key, key]), state.period, 'latency-period')}</div>`;
+  const routes = data.routes || [];
+  if (!routes.length) return `${head}<div class="queue-empty">Nothing counted yet</div>`;
+  const total = data.total || { count: 0, errors: 0 };
+  const stat = (label, value, tip) => `<div class="traffic-stat" title="${esc(tip)}"><span>${esc(label)}</span><b>${esc(value)}</b></div>`;
+  const stats = `<div class="traffic-stats">${stat('Requests', trafficInt(total.count), 'Answered or given up in the period')}
+    ${stat('p50', latencyMs(total.p50Ms), 'Half took at most this long')}
+    ${stat('p95', latencyMs(total.p95Ms), '95 in 100 took at most this long')}
+    ${stat('Errors', total.count ? `${Math.round((total.errors / total.count) * 1000) / 10}%` : '—', 'Answered with a server error (5xx)')}</div>`;
+  const sorted = [...routes].sort((a, b) => state.sort === 'p95' ? (b.p95Ms ?? 0) - (a.p95Ms ?? 0) : b.count - a.count);
+  const shown = sorted.slice(0, 12);
+  const sortHead = (key, label, tip) => `<th scope="col" class="num"><button type="button" class="latency-sort${state.sort === key ? ' on' : ''}" data-latency-sort="${key}" title="${esc(tip)}">${esc(label)}</button></th>`;
+  const rows = shown.map((route) => `<tr><td class="ins-name"><span class="traffic-label latency-route" title="${esc(route.route)}">${esc(route.route)}</span></td>
+    <td class="num">${trafficInt(route.count)}</td><td class="num">${esc(latencyMs(route.p50Ms))}</td><td class="num">${esc(latencyMs(route.p95Ms))}</td>
+    <td class="num">${esc(latencyMs(route.p99Ms))}</td><td class="num"${route.aborted || route.rejected ? ` title="${esc(`${route.rejected} refused (4xx), ${route.aborted} closed before an answer`)}"` : ''}>${route.errors ? trafficInt(route.errors) : ''}</td></tr>`).join('');
+  const rest = sorted.slice(12);
+  const more = rest.length ? `<tr class="traffic-more"><td colspan="6" title="${esc(rest.map((route) => `${route.route}: ${route.count}, p95 ${latencyMs(route.p95Ms)}`).join('\n'))}">+${rest.length} more</td></tr>` : '';
+  return `${head}<div class="latency-summary">${stats}${latencySparkHtml(data.series)}</div>
+    <table class="ins-table traffic-table latency-table"><thead><tr><th scope="col"><span class="sr-only">Route</span></th>
+      ${sortHead('count', 'Requests', 'Sort by requests')}<th scope="col" class="num">p50</th>${sortHead('p95', 'p95', 'Sort by p95: the slowest first')}
+      <th scope="col" class="num">p99</th><th scope="col" class="num" title="Answered with a server error (5xx)">Errors</th></tr></thead><tbody>${rows}${more}</tbody></table>`;
+}
+function wireLatencySpark(card, series) {
+  const box = card.querySelector('.latency-spark');
+  if (!box) return;
+  const svg = box.querySelector('svg'), tip = box.querySelector('.ins-tip'), cursor = svg.querySelector('.cursor'), dot = svg.querySelector('circle');
+  const points = series.filter((point) => point.p95Ms != null);
+  const first = series[0].at, span = (series.at(-1).at - first) || 1, w = 280, h = 40;
+  const max = Math.max(...points.map((point) => point.p95Ms)) || 1;
+  const hide = () => { tip.hidden = true; cursor.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); };
+  const show = (event) => {
+    const rect = svg.getBoundingClientRect();
+    const at = first + ((event.clientX - rect.left - 2) / (w - 4)) * span;
+    const point = points.reduce((best, p) => Math.abs(p.at - at) < Math.abs(best.at - at) ? p : best, points[0]);
+    const cx = ((point.at - first) / span) * (w - 4) + 2, cy = h - 3 - (point.p95Ms / max) * (h - 6);
+    cursor.setAttribute('x1', String(cx)); cursor.setAttribute('x2', String(cx)); cursor.setAttribute('visibility', 'visible');
+    dot.setAttribute('cx', String(cx)); dot.setAttribute('cy', String(cy)); dot.setAttribute('visibility', 'visible');
+    tip.innerHTML = `<div class="ins-tip-h">${esc(new Date(point.at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))}</div>
+      <div><span>p95</span><b>${esc(latencyMs(point.p95Ms))}</b></div><div><span>p50</span><b>${esc(latencyMs(point.p50Ms))}</b></div>
+      <div><span>Requests</span><b>${trafficInt(point.count)}</b></div>`;
+    tip.hidden = false;
+    tip.style.left = `${cx + 12 + tip.offsetWidth > w ? Math.max(0, cx - 12 - tip.offsetWidth) : cx + 12}px`;
+  };
+  svg.addEventListener('pointermove', show);
+  svg.addEventListener('pointerdown', show);
+  svg.addEventListener('pointerleave', hide);
+}
+async function wireRouteLatencyCard(next = {}) {
+  const card = $('#route-latency-card');
+  if (!card) return;
+  const state = S.routeLatency = { kind: 'api', period: '1d', sort: 'count', ...S.routeLatency, ...next };
+  const days = LATENCY_PERIODS.find(([key]) => key === state.period)?.[1] || 1;
+  let data;
+  try { data = await api(`/api/metrics/latency?kind=${state.kind}&from=${Date.now() - days * 86_400_000}`); }
+  catch (error) { if (card.isConnected) paneError(card, error, () => wireRouteLatencyCard()); return; }
+  if (!card.isConnected || S.routeLatency !== state) return;
+  if (!Array.isArray(data?.routes)) data = { routes: [], series: [] };
+  renderRouteLatency(card, data, state);
+}
+function renderRouteLatency(card, data, state) {
+  card.innerHTML = routeLatencyMarkup(data, state);
+  card.querySelectorAll('[data-latency-kind]').forEach((button) => button.addEventListener('click', () => wireRouteLatencyCard({ kind: button.dataset.latencyKind })));
+  card.querySelectorAll('[data-latency-period]').forEach((button) => button.addEventListener('click', () => wireRouteLatencyCard({ period: button.dataset.latencyPeriod })));
+  // Sorting reorders what was read: nothing to fetch.
+  card.querySelectorAll('[data-latency-sort]').forEach((button) => button.addEventListener('click', () =>
+    renderRouteLatency(card, data, S.routeLatency = { ...state, sort: button.dataset.latencySort })));
+  wireLatencySpark(card, data.series || []);
+}
 async function wireSiteTrafficCard(days = S.siteTrafficDays || 30) {
   const card = $('#site-traffic-card');
   if (!card) return;
@@ -44530,6 +45803,7 @@ async function wireEarlyAccessCard() {
 
 function wireInstallationSettings() {
   wireInstallationUsers();
+  wireRouteLatencyCard();
   wireSiteTrafficCard();
   wireErrorReportsCard();
   wireEarlyAccessCard();
@@ -45314,7 +46588,7 @@ function newProject(options) {
   const host = document.createElement('div');
   host.innerHTML = `<div class="modal-overlay"><form class="modal-card new-project-dialog" role="dialog" aria-modal="true" aria-labelledby="new-project-title">
     <div class="new-project-head"><b id="new-project-title">New project</b><button class="icon-btn new-project-close" type="button" aria-label="Close">×</button></div>
-    <label class="form-row"><span>Project name ${policyTip('Use / to put it in folders, e.g. Clients/Website.')}</span><input id="new-project-name" aria-label="Project name" placeholder="e.g. Work/Clients/Website" required autocomplete="off" spellcheck="false" value="${esc(folder ? `${folder}/` : '')}"></label>
+    <label class="form-row"><span>Project name</span><input id="new-project-name" aria-label="Project name" placeholder="${esc(PROJECT_PATH_HINT)}" required autocomplete="off" spellcheck="false" value="${esc(folder ? `${folder}/` : '')}"></label>
     <div class="np-default" hidden></div>
     <div class="np-no-github" role="note" hidden></div>
     <div class="np-section np-repos"><div class="np-h">Git &amp; GitHub</div><div class="np-git"><div class="np-loading">Loading…</div></div></div>
@@ -46818,9 +48092,15 @@ function downloadTarget(agent = navigator.userAgent, platform = navigator.platfo
   return /Ubuntu|Debian/i.test(agent) ? { file: `tavya-linux-${arch}.deb`, label: 'Download for Linux', detail: '.deb' }
     : { file: `tavya-linux-${arch}.AppImage`, label: 'Download for Linux', detail: 'AppImage' };
 }
+// The Windows installer is unsigned until the Microsoft Store listing signs tavya (desktop/README.md § Windows signing):
+// SmartScreen stops a new unsigned file once. Said in an ⓘ beside each Windows download, not on the page.
+const WINDOWS_UNSIGNED_TIP = 'Windows SmartScreen may stop the installer at first, as it does for apps it doesn’t know yet: choose More info → Run anyway.';
 async function enhanceDownloadPage() {
   const article = $('.docs-page');
   if (!article) return;
+  for (const link of article.querySelectorAll('a[href="/download/desktop/tavya-windows-x64.exe"]')) {
+    if (!link.nextElementSibling?.classList.contains('info-dot')) link.insertAdjacentHTML('afterend', ` ${policyTip(WINDOWS_UNSIGNED_TIP)}`);
+  }
   const stores = S.launch?.appStores || {};
   const badges = [stores.ios && `<a href="${esc(stores.ios)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/app-store.svg" alt="Download on the App Store" height="40"></a>`,
     stores.android && `<a href="${esc(stores.android)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/google-play.png" alt="Get it on Google Play" height="58"></a>`].filter(Boolean);
@@ -46845,7 +48125,11 @@ async function enhanceDownloadPage() {
   if (latest && (!latest.version || (target.file === 'tavya-windows-x64.exe' && !latest.files?.[target.file]))) {
     $('#download-this')?.replaceWith(Object.assign(document.createElement('span'), { className: 'landing-sign-in lp-large', textContent: 'Coming soon' }));
     version.textContent = '';
-  } else if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
+    return;
+  }
+  if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
+  // Inside the version's line, so the ⓘ never wraps alone onto a line of its own.
+  if (target.file === 'tavya-windows-x64.exe') version.insertAdjacentHTML('beforeend', ` ${policyTip(WINDOWS_UNSIGNED_TIP)}`);
 }
 
 async function renderLegalPage(slug) {
@@ -48219,20 +49503,16 @@ async function renderDeviceApproval() {
       history.replaceState({ kx: 1 }, '', `/device?code=${encodeURIComponent(request.userCode)}`);
       // Who approves, and a way to approve as another account (the CLI adds one account per approval).
       const approver = request.approver || {};
-      const who = [approver.name, approver.email && approver.email !== approver.name ? approver.email : ''].filter(Boolean).join(' · ');
       $('#device-detail').innerHTML = `<p class="grant-who"><b>${esc(request.deviceName || request.client?.name || 'A device')}</b>
         <span class="task-sub">${esc(request.client?.name || '')}</span> ${grantClientChip(request.client)}</p>
-        <p class="grant-as task-sub">${who ? `As <b>${esc(who)}</b> · ` : ''}<a href="#" id="device-other">Use another account</a></p>
+        ${grantAsMarkup(approver)}
         ${request.forAnotherAccount ? '' : grantLimitMarkup(levels, projects, request.requested || {})}`;
-      $('#device-other').addEventListener('click', async (event) => {
-        event.preventDefault();
-        try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
-        location.reload();
-      });
+      wireGrantAs();
       $('#device-continue').hidden = true;
       $('.grant-actions').hidden = false;
       if (request.forAnotherAccount) {
-        message.textContent = 'This sign-in is for another account. Use another account to approve it.';
+        message.textContent = request.signInAs ? `This sign-in is for ${request.signInAs}. Use another account to approve it.`
+          : 'This sign-in is for another account. Use another account to approve it.';
         $('#device-approve').hidden = true;
         $('#device-deny').focus();
         return;
@@ -48256,6 +49536,22 @@ async function renderDeviceApproval() {
   if (initial) await lookup(); else input.focus();
 }
 
+// Who allows a sign-in, and a way to allow it as another account (the CLI and the apps add one account per sign-in).
+function grantAsMarkup(approver) {
+  const who = [approver?.name, approver?.email && approver.email !== approver.name ? approver.email : ''].filter(Boolean).join(' · ');
+  return `<p class="grant-as task-sub">${who ? `As <b>${esc(who)}</b> · ` : ''}<a href="#" id="grant-other">Use another account</a></p>`;
+}
+function wireGrantAs() {
+  $('#grant-other')?.addEventListener('click', async (event) => {
+    event.preventDefault();
+    try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+    // An app holding several accounts signs out of this one only: it drops this account's storage and shows
+    // the next account, or Sign in when none is left (wiki features/apps-multi-account).
+    if (appAccounts() && S.user?.id) { try { await appAccounts().remove({ id: S.user.id }); return; } catch {} }
+    location.reload();
+  });
+}
+
 async function renderOAuthConsent() {
   document.title = `Allow access · ${siteName()}`;
   const id = new URLSearchParams(location.search).get('request') || '';
@@ -48268,10 +49564,12 @@ async function renderOAuthConsent() {
   const app = APP_CLIENTS[client.id];
   const phone = !!app;
   grantFrame(`<h1 class="grant-title">${phone ? `${siteNameMarkup()} ${app.where}` : esc(client.name || 'An app')}</h1>
-    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? app.who || 'Sign the app in as you' : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
-    <div id="consent-limit">${phone ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
-    <div class="grant-actions"><button class="btn primary" id="consent-allow">Allow</button><button class="btn" id="consent-deny">Deny</button></div>
-    <p class="grant-msg" id="grant-msg" role="alert"></p>`);
+    <p class="grant-who">${grantClientChip(client)} <span class="task-sub" title="${esc(`Returns to ${request.redirectHost || ''}`)}">${phone ? app.who || (request.approver ? '' : 'Sign the app in as you') : `will act as you${client.kind === 'metadata' ? '' : ` · ${esc(request.redirectHost || '')}`}`}</span></p>
+    ${grantAsMarkup(request.approver)}
+    <div id="consent-limit">${phone || request.forAnotherAccount ? '' : grantLimitMarkup(request.levels || [], projects, request.requested || {})}</div>
+    <div class="grant-actions"><button class="btn primary" id="consent-allow"${request.forAnotherAccount ? ' hidden' : ''}>Allow</button><button class="btn" id="consent-deny">Deny</button></div>
+    <p class="grant-msg" id="grant-msg" role="alert">${request.forAnotherAccount ? 'This sign-in is for another account. Use another account to allow it.' : ''}</p>`);
+  wireGrantAs();
   wireGrantLimit($('#consent-limit'), request.levels || [], projects);
   const decide = async (decision) => {
     $('#consent-allow').disabled = $('#consent-deny').disabled = true;

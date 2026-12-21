@@ -6,6 +6,7 @@ import { isTransportError } from '../src/agent/limits.js';
 import { runTurn, OUTPUT_PUBLISH_INTERVAL_MS } from '../src/agent/runtime.js';
 import { serverSentEvents } from '../src/agent/api-streams.js';
 import type { AgentAdapter, PlatformToolContext, TurnInput } from '../src/agent/types.js';
+import { claudeCodeExecutable } from '../src/agent/provider-cli.js';
 
 /**
  * LT-5: agent text streams as it is produced. Adapters re-emit the growing text
@@ -199,6 +200,8 @@ describe('Claude Agent SDK text deltas (LT-5)', () => {
       ...input(), world: { handle: { id: 'task_stream', root: process.cwd() } } as any, resolvedAuth: { configHome: process.cwd() },
     }, toolContext(emitted, activities));
     expect(sdk.options.includePartialMessages).toBe(true);
+    // Named, so the SDK never asks process.report for the C library (tavya-error e009eba06ae68e7e).
+    expect(sdk.options.pathToClaudeCodeExecutable).toBe(claudeCodeExecutable());
     expect(emitted).toEqual(['Look', 'Looking at', 'Looking at the diff', 'Done']);
     expect(activities.filter((a) => a.kind === 'message').map((a) => a.title)).toEqual(['Looking at the diff', 'Done']);
     expect(turn.output).toBe('Done');

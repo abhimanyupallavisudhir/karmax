@@ -1,6 +1,7 @@
 #!/bin/sh
 # Applies karmax-role.sql as the superuser (PGHOST/PGUSER/PGPASSWORD) on every
-# turnkey start, after Temporal's schema job has created the karmax database.
+# turnkey start, after Temporal's schema job has created the karmax database,
+# and creates the superuser's own extensions (below).
 #
 # The app's URL lives in the karmax_database volume, which only this job and
 # the app mount. It is generated here the first time rather than by
@@ -28,3 +29,10 @@ password=$(printf '%s\n' "$url" | sed -n 's|^postgres://karmax:\([0-9a-f]\{64\}\
 PGOPTIONS="-c karmax.app_role=karmax -c karmax.app_password=$password -c karmax.private_databases=temporal,temporal_visibility" \
   psql -v ON_ERROR_STOP=1 -d karmax -f "$(dirname "$0")/karmax-role.sql"
 echo 'The karmax database belongs to the karmax role.'
+
+# Statement statistics (pg_stat_statements, preloaded by compose.turnkey.yml):
+# only a superuser may create the extension. Its view in the postgres database
+# shows every database's statements, so the karmax database, its dumps and its
+# owner never carry it. Created without the library loaded, the view only
+# says so when read.
+psql -v ON_ERROR_STOP=1 -d postgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'

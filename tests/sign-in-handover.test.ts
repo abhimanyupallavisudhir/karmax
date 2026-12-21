@@ -172,6 +172,55 @@ describe('who gives, uses, sees and takes back a sign-in', () => {
     expect((await handovers.list('ada')).length).toBe(1);
   });
 
+  it('the same give sent again after a dropped answer (same giveId) is answered as the first, never made twice', async () => {
+    const { store, task, handovers, key } = await setup();
+    const { onceGiven } = await import('../src/platform/browser-connections.js');
+    const mine = await task('ada');
+    const sealed = await seal(key.publicJwk, { session: { version: 1, capturedAt: 1, cookies: [{ name: 'sid', value: 'v', domain: 'shop.example', path: '/' }], storage: [] },
+      site: 'shop.example', taskId: mine.id }, { taskId: mine.id, site: 'shop.example', kid: key.kid });
+    await handovers.key('ada', mine.id);
+    let gives = 0;
+    const give = () => { gives++; return handovers.give('ada', { taskId: mine.id, site: 'shop.example', scope: 'task', sealed, from: 'Chrome' }, 'user:ada'); };
+    const first = await onceGiven(store, 'ada', 'give-0001-abc', give);
+    const again = await onceGiven(store, 'ada', 'give-0001-abc', give);
+    expect(again).toEqual(first);
+    expect(gives).toBe(1);
+    // Another person's same id is theirs; an old answer (past 10 min) is gone; no id: given each time.
+    await onceGiven(store, 'bob', 'give-0001-abc', async () => { gives++; return { given: 'x' } as any; });
+    expect(gives).toBe(2);
+    await onceGiven(store, 'ada', 'give-0002-abc', give, Date.now() + 11 * 60_000);
+    expect(await store.kvGet('handover:give:ada:give-0001-abc')).toBeUndefined();
+    await onceGiven(store, 'ada', undefined, give);
+    expect(gives).toBe(4);
+    // Erased with the account.
+    await (await import('../src/platform/browser-connections.js')).deleteBrowserConnectionData(store, 'ada');
+    expect(await store.kvEntries('handover:give:ada:')).toEqual([]);
+  });
+
+  it('a resend arriving while the first give is still running awaits it: one sign-in, one answer', async () => {
+    const { store } = await setup();
+    const { onceGiven } = await import('../src/platform/browser-connections.js');
+    let gives = 0;
+    let finish!: (value: { given: string }) => void;
+    const give = () => { gives++; return new Promise<{ given: string }>((resolve) => { finish = resolve; }); };
+    const first = onceGiven(store, 'ada', 'give-0003-abc', give);
+    const resend = onceGiven(store, 'ada', 'give-0003-abc', give);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(gives).toBe(1);
+    finish({ given: 'item_1' });
+    expect(await first).toEqual({ given: 'item_1' });
+    expect(await resend).toEqual({ given: 'item_1' });
+    // Once settled, a later resend is answered from the kept answer, still without a second give.
+    expect(await onceGiven(store, 'ada', 'give-0003-abc', give)).toEqual({ given: 'item_1' });
+    expect(gives).toBe(1);
+    // A first give that fails fails its resend too, and is not kept: the next one gives again.
+    const failing = () => { gives++; return Promise.reject(new Error('sealed for another key')); };
+    await expect(Promise.all([onceGiven(store, 'ada', 'give-0004-abc', failing), onceGiven(store, 'ada', 'give-0004-abc', failing)])).rejects.toThrow('another key');
+    expect(gives).toBe(2);
+    expect(await onceGiven(store, 'ada', 'give-0004-abc', async () => { gives++; return { given: 'item_2' }; })).toEqual({ given: 'item_2' });
+    expect(gives).toBe(3);
+  });
+
   it('“All my tasks” keeps the session itself, only the site’s, for every task of its owner', async () => {
     const { store, broker, org, task, handovers } = await setup();
     const mine = await task('ada'), other = await task('ada'), bobs = await task('bob');

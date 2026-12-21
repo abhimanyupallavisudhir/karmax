@@ -316,6 +316,19 @@ app offline for under a minute. `./deploy/karmax doctor` prints each container's
 use against its cap, what the caps leave the host, and PostgreSQL's settings
 with its connections in use.
 
+**Statement statistics.** PostgreSQL preloads `pg_stat_statements`
+(`pg_stat_statements.track=top`, in `compose.turnkey.yml`), and the
+`karmax-database` job creates its view, as the superuser, in the `postgres`
+database: it counts every database's statements, normalised, by time, rows and
+blocks. `doctor` says whether it is on and since when. A preloaded library, like
+any setting in PostgreSQL's `command`, takes effect only when the server
+starts: Compose restarts it when its configuration changed, so the first
+`update` (or `up`) that brings such a change restarts PostgreSQL once, with the
+app's own restart, and `doctor` names that restart before it happens. Read
+the top statements with the superuser, e.g. `docker exec karmax-postgresql-1
+psql -U temporal -d postgres -c 'SELECT calls, total_exec_time, rows, query
+FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 20'`.
+
 **A 16 GB server** (8 vCPU; tavya.io since 2026-10-10):
 
 ```bash
@@ -381,7 +394,7 @@ release their execution lease when finished.
 ## Operations
 
 ```bash
-./deploy/karmax doctor              # Compose, secrets, containers, memory caps, database role, DNS/HTTPS
+./deploy/karmax doctor              # Compose, secrets, containers, memory caps, statement statistics, database role, DNS/HTTPS
 ./deploy/karmax status
 ./deploy/karmax restart             # a new app container (re-reads .turnkey.env), draining its turns; refuses a stopped app
 ./deploy/karmax logs                # or: logs temporal
@@ -515,7 +528,10 @@ kept for 14 days. A successful update also prunes dangling images, removes
 release images (`--image`, named by digest, so never dangling) other than the
 one it runs and the rollback (`karmax-app:previous`), and caps the Docker build
 cache at 8 GB. The app keeps its restic cache (`$KARMAX_HOME/cache/restic`)
-under `KARMAX_RESTIC_CACHE_MAX_GB` (default 4). Snapshots with any other name (`manual-*` from
+under `KARMAX_RESTIC_CACHE_MAX_GB` (default 4; set it in `.turnkey.env`, and the
+next `up` passes it to the app). A prune of a large repository reads its whole
+index and every tree into this cache, so a cap below that refetches them from
+the store on every prune. Snapshots with any other name (`manual-*` from
 `backup`, or a directory you choose) are never deleted automatically.
 
 These snapshots live on the disk they protect: they undo a bad deploy, not a

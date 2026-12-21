@@ -254,10 +254,6 @@ export function relayOnlineTitle(owner: { name?: string; yours?: boolean } = {})
   return `Turn on browsing through your computer${owner.name ? ` (as ${owner.name})` : ''}`;
 }
 
-/** The person's step for a relay that is offline (the "Needs you" item's body). */
-export const RELAY_TURN_ON_HOW = 'Turn on **Route agents’ browsing through this computer** in the tavya app, or run `tavya relay`. '
-  + 'Laptops sleep with the lid shut: to keep one on, run `tavya relay --install` on an always-on machine.';
-
 /** One row of a relay's log: which task reached which host (never paths or contents). */
 export interface RelayLogEntry {
   taskId: string;

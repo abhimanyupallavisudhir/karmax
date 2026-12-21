@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitOrThrow } from '../src/world/git.js';
 import { planImport, githubRepository } from '../src/cli/commands/import.js';
+import { resolveNewTaskProject } from '../src/cli/commands/tasks.js';
+import type { Api } from '../src/cli/api.js';
+import type { Workspace } from '../src/cli/workspace.js';
 import { capsOf, cliFixture, files } from './helpers/cli-fixture.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -256,4 +259,28 @@ it('task new takes --title (else the task is named by its prompt), and task rena
   const viewer = await run(['task', 'rename', ref, 'Mine'], { token: f.viewer });
   expect(viewer.code).not.toBe(0);
   expect(viewer.stderr).toContain('task:edit');
+});
+
+// wiki features/coordinator § Not the default project: the organization's CEO project is never assumed.
+it('task new never assumes the workspace is in the CEO project, and makes one there when it is named', async () => {
+  const projects: Record<string, { id: string; name: string; organizationId: string; coordinator?: true }> = {
+    c: { id: 'c', name: 'CEO', organizationId: 'o', coordinator: true },
+    p: { id: 'p', name: 'Website', organizationId: 'o' },
+  };
+  const organization = { id: 'o', name: 'Acme', slug: 'acme' };
+  const api = { get: async (route: string) => {
+    const id = route.match(/^\/api\/projects\/([^/?]+)$/)?.[1];
+    if (id) return projects[decodeURIComponent(id)] ?? null;
+    if (route.startsWith('/api/organizations')) return [organization];
+    if (route.startsWith('/api/projects')) return Object.values(projects);
+    throw new Error(`unexpected ${route}`);
+  } } as unknown as Api;
+  const inside = (id: string) => ({ manifest: { project: { id, name: projects[id]!.name }, organization } }) as unknown as Workspace;
+  // An ordinary project's workspace is that project, its own CEO's included.
+  expect((await resolveNewTaskProject(api, undefined, inside('p'))).project.id).toBe('p');
+  // The CEO project's (its CEO task's, say) asks for one, as the organization home does.
+  await expect(resolveNewTaskProject(api, undefined, inside('c'))).rejects.toThrow(/CEO project: name the project with --project/);
+  // Named, it is where the task goes.
+  expect((await resolveNewTaskProject(api, 'c', inside('c'))).project.id).toBe('c');
+  expect((await resolveNewTaskProject(api, 'p', inside('c'))).project.id).toBe('p');
 });

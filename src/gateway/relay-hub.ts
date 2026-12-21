@@ -22,6 +22,8 @@
  * with (its app grant or console session) still holds, never the one-hour
  * access token it presented, and a re-check that fails keeps it (§ Sign-in).
  */
+import type { PersonDevices } from '../platform/person-devices.js';
+import { parseRelayVersion, type DeviceSeen } from '../domain/person-devices.js';
 import type { WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 import { decodeFrame, encodeFrame, frameJson, FRAME, normalizeCaps } from '../relay/tunnel.mjs';
@@ -32,7 +34,7 @@ import { chooseRelay, pickComputer, relayBackText, relayCannotReconnect, relayCl
   type RelayDropCause, type RelayEvent, type RelaySignInState, type RelayState } from '../domain/browsing-relay.js';
 import { withTimeout } from '../util/timeout.js';
 import { appendRelayEvents, flushRelayLog, latestRelayEvents, organizationAllowsRelays, relayBinding, relayBindings, relayDrop, relayGrant, relayRequests,
-  relaySettings, saveRelayBinding, saveRelayDrop, accountClosed, settleOnlineAsks, type RelayLogDelta, type RelayRequest } from '../platform/relays.js';
+  relaySettings, saveRelayBinding, saveRelayDrop, accountClosed, type RelayLogDelta } from '../platform/relays.js';
 
 interface RelayConn {
   /** The relay process's own id (from its hello; stable across its reconnects). */
@@ -92,16 +94,27 @@ interface TaskConn {
 
 interface Pair { task: TaskConn; taskSid: number; relay: RelayConn; relaySid: number; host: string; port: number; bytes: number; opened: boolean }
 
-/** What the hub tells tasks' agents, and the asks it settles (the gateway's KarmaxApi). */
+/**
+ * A relay as a device tasks wait on: its program (CLI or desktop app) kept
+ * apart and its version alone (`cli 1.5.0 service` → cli, 1.5.0), so it compares.
+ */
+export function relayDevice(conn: Pick<RelayConn, 'userId' | 'version' | 'label'>): DeviceSeen {
+  const { app, version } = parseRelayVersion(conn.version);
+  return { user: conn.userId, kind: 'computer', version, ...(app ? { app } : {}), ...(conn.label ? { label: conn.label } : {}) };
+}
+
+/** What the hub tells tasks' agents (the gateway's KarmaxApi): notes, never wakes — waking is the one mechanism's (PersonDevices). */
 export interface RelayPresence {
-  /** Tell a task's agent: mid-turn at once; otherwise on its next turn, or now when `wake` (it waits on this). */
+  /** Tell a task's agent: mid-turn at once; otherwise on its next turn. */
   tell(taskId: string, text: string, opts: { wake: boolean }): Promise<void>;
-  /** A turn-on ask ticked itself (its event, for the inbox and open pages). */
-  settled(request: RelayRequest): Promise<void>;
 }
 
 /** Streams one relay may carry at once through the hub, whatever it says. */
 const HUB_STREAM_CAP = 512;
+/** How often tavya pings each relay: one that answers nothing for two of these is dropped (≤30 s). */
+export const RELAY_SERVER_PING_MS = 15_000;
+/** A relay that dropped (unreachable) this recently is a blip to its tasks' proxies: they hold new opens for it (≤30 s). */
+export const RELAY_BLIP_MS = 60_000;
 /** How long a relay may be gone before the agents using it are told: a reconnect (backoff ≤ 30 s) fits inside. */
 export const RELAY_DROP_GRACE_MS = 90_000;
 /** A person's relay history is written at most once this often (events in between wait and go in one write)… */
@@ -147,6 +160,8 @@ export class RelayHub {
   private timers: NodeJS.Timeout[] = [];
   /** A person's relays all dropped: the agents are told when this fires (cancelled by a return). */
   private dropTimers = new Map<string, NodeJS.Timeout>();
+  /** When each person's last relay dropped without being turned off (unreachable): a task's proxy holds new opens for it a moment. */
+  private blips = new Map<string, number>();
   /** Presence work, in order (tests await it: `settle`). */
   private pending: Promise<unknown> = Promise.resolve();
   private closing = false;
@@ -161,10 +176,16 @@ export class RelayHub {
   private readonly startedAt: number;
 
   constructor(private deps: { store: HubStore; tokens: Pick<TokenAuthority, 'verify'>; presence?: RelayPresence; now?: () => number;
+    /** Work waiting on a person's computer (wiki features/person-devices): told when one of theirs connects or the last one goes. */
+    devices?: Pick<PersonDevices, 'online' | 'offline' | 'waitingTasks' | 'openAsk'> & Partial<Pick<PersonDevices, 'wait'>>;
     pingMs?: number; recheckMs?: number; dropGraceMs?: number; signInCheckMs?: number;
     /** At most one write of a person's relay history this often (default RELAY_HISTORY_WRITE_MS). */
-    historyWriteMs?: number }) {
-    const ping = setInterval(() => this.heartbeat(), deps.pingMs ?? 25_000);
+    historyWriteMs?: number;
+    /** Another app serves beside this one (a deploy drain): a relay a restart left behind may still be connected there. */
+    besideAnotherApp?: () => boolean }) {
+    // Every 15 s, and anything a relay sends counts as an answer (its own pings too): a dead one is dropped within 30 s
+    // (wiki features/person-devices § 5).
+    const ping = setInterval(() => this.heartbeat(), deps.pingMs ?? RELAY_SERVER_PING_MS);
     const recheck = setInterval(() => { void this.recheckRelays(); void this.recheckAll(); }, deps.recheckMs ?? 30_000);
     const flush = setInterval(() => { void this.flush(); }, 10_000);
     for (const timer of [ping, recheck, flush]) { timer.unref(); this.timers.push(timer); }
@@ -177,13 +198,15 @@ export class RelayHub {
     this.pending = this.pending.then(work).catch((error) => console.warn('[relay] presence:', error?.message ?? error));
     return this.pending;
   }
-  /** Presence work done so far (drop/return notices, settled asks). */
+  /** Presence work done so far (drop/return notices). */
   async settle(): Promise<void> { await this.pending; }
 
   private online(userId: string): RelayConn[] { return [...this.relays.get(userId)?.values() ?? []]; }
   private computers(userId: string): RelayComputer[] {
     return this.online(userId).map((c) => ({ id: c.id, service: c.service, ip: c.ip, since: c.since, label: c.label }));
   }
+  /** A person's relays online now, as the devices tasks wait on (wiki features/person-devices). */
+  devices(userId: string): DeviceSeen[] { return this.online(userId).map(relayDevice); }
   private relay(userId: string, id: string | undefined) { return id ? this.relays.get(userId)?.get(id) : undefined; }
 
   // ── the person's relay ──
@@ -198,6 +221,8 @@ export class RelayHub {
     let hello = false;
     ws.on('pong', () => { conn.alive = true; conn.lastPong = this.now(); });
     ws.on('message', (data, isBinary) => {
+      // Its traffic proves it is there: a relay busy streaming (or a desktop app answering its own pings) is never taken for dead.
+      conn.alive = true; conn.lastPong = this.now();
       if (!isBinary) return;
       let frame;
       try { frame = decodeFrame(data as Buffer); } catch { return; }
@@ -248,6 +273,7 @@ export class RelayHub {
       const cause: RelayDropCause | undefined = conn.retired || this.closing || (code === 1000 && words === 'reconnect') ? undefined
         : conn.terminated ? 'unreachable' : code === 1000 && words === 'stopped' ? 'stopped'
         : code === 4401 ? 'signed-out' : code === 4403 ? 'turned-off' : 'unreachable';
+      if (cause === 'unreachable' && !mine?.size) this.blips.set(userId, this.now()); else if (cause) this.blips.delete(userId);
       void this.queue(() => this.departed(conn, cause));
       void this.recheckAll();
     });
@@ -270,6 +296,7 @@ export class RelayHub {
       if (old.id === conn.id) { try { old.ws.terminate(); } catch { /* gone */ } } else this.retire(old, conn.label);
     }
     mine.set(conn.id, conn);
+    this.blips.delete(conn.userId);
     void this.deps.store.userDisplayName(conn.userId).then((owner) => {
       // `heartbeat`: it answers the relay's pings (so the relay may treat silence as a dead connection).
       // `took`: it replaced this machine's older relay of the same account (another process): it says so, once.
@@ -281,6 +308,7 @@ export class RelayHub {
       for (const old of previous.filter((o) => o.id !== conn.id)) await this.rebindAll(old, conn);
       const told = await this.returned(conn, wasOnline);
       await this.moved(conn, told);
+      await this.deps.devices?.online(relayDevice(conn));
     });
     void this.recheckAll();
   }
@@ -399,6 +427,7 @@ export class RelayHub {
     }
     if (remaining.length) return;
     const at = this.now();
+    void this.deps.devices?.offline(relayDevice(conn), conn.lastPong || at).catch(() => undefined);
     clearTimeout(this.dropTimers.get(conn.userId));
     const timer = setTimeout(() => {
       this.dropTimers.delete(conn.userId);
@@ -415,7 +444,8 @@ export class RelayHub {
     if (await accountClosed(store, owner)) return;
     const since = this.now() - RELAY_IN_USE_MS;
     const requests = await relayRequests(store, { owner });
-    const askingOn = new Set(requests.filter((r) => r.want === 'online' && r.status === 'pending').map((r) => r.taskId));
+    // One that asked for it to be turned on (the person's one step for their computer) already knows it is off.
+    const askingOn = new Set((await this.deps.devices?.openAsk(owner, 'computer'))?.tasks.map((t) => t.taskId) ?? []);
     const tasks = new Set<string>([
       ...(await relayBindings(store, owner)).filter(({ binding }) => binding.used >= since).map(({ taskId }) => taskId),
       ...requests.filter((r) => !r.want && r.status === 'pending' && !r.dismissed).map((r) => r.taskId),
@@ -423,7 +453,6 @@ export class RelayHub {
     const told: string[] = [];
     const ownerName = (await store.userDisplayName(owner)) ?? undefined;
     for (const taskId of tasks) {
-      // One that asked for it to be turned on already knows it is off.
       if (askingOn.has(taskId) || await this.ended(taskId)) continue;
       await this.tell(taskId, relayDropText({ ...(ownerName ? { ownerName } : {}), label: drop.label, cause: drop.cause, at: drop.at,
         ...(drop.version ? { version: drop.version } : {}) }), false);
@@ -453,52 +482,30 @@ export class RelayHub {
   }
 
   /**
-   * Someone pressed "I did it" on a step to turn this person's relay on (its
-   * tick, pramana#292): whether one of their computers is online now. If one
-   * is, their turn-on asks are settled as its arrival settles them, in the same
-   * queue: a press racing that arrival, or another press, finds nothing left to
-   * settle, so a task is woken once. Never settled on anyone's word.
+   * A relay came online: the agents told of its drop hear it is back (the tasks
+   * told). Tasks *waiting* on it are not told here: the one mechanism wakes them
+   * (PersonDevices.online, right after this; wiki features/person-devices), so each
+   * hears one "back", never two; they count as told for `moved`.
    */
-  async confirmOnline(owner: string): Promise<boolean> {
-    const conn = this.relay(owner, pickComputer(this.computers(owner))?.id);
-    if (!conn) return false;
-    // The queue logs and swallows its work's failures (presence work must not stop the
-    // hub); the press is told of its own, so a step left open never answers 200.
-    let failure: unknown;
-    await this.queue(() => this.returned(conn, true).catch((error) => { failure = error ?? new Error('settling failed'); throw error; }));
-    if (failure) throw failure;
-    return true;
-  }
-
-  /** A relay came online: asks to turn it on tick themselves and wake their tasks; agents told of its drop hear it is back (the tasks told). */
   private async returned(conn: RelayConn, wasOnline: boolean): Promise<Set<string>> {
     const store = this.deps.store;
     clearTimeout(this.dropTimers.get(conn.userId));
     this.dropTimers.delete(conn.userId);
-    const settled = await settleOnlineAsks(store, conn.userId, this.now());
     const drop = wasOnline ? undefined : await relayDrop(store, conn.userId);
     if (drop) await saveRelayDrop(store, conn.userId, undefined);
-    const told = new Set<string>();
-    if (!settled.length && !drop) return told;
+    const told = new Set<string>(await this.deps.devices?.waitingTasks(conn.userId, 'computer') ?? []);
+    if (!drop) return told;
     const ownerName = (await store.userDisplayName(conn.userId)) ?? undefined;
     const computers = this.computers(conn.userId);
-    const back = async (taskId: string, waited: boolean) => {
+    for (const taskId of drop.tasks) {
+      if (told.has(taskId) || await this.ended(taskId)) continue;
       const binding = await relayBinding(store, taskId);
       const bound = binding?.owner === conn.userId ? binding : undefined;
       const next = pickComputer(computers, bound);
-      const text = relayBackText({ ...(ownerName ? { ownerName } : {}), ...(next?.label ? { label: next.label } : {}),
-        ipChanged: !!bound && !!next && !sameNetwork(next.ip, bound.ip), waited });
-      await this.tell(taskId, text, waited);
+      await this.tell(taskId, relayBackText({ ...(ownerName ? { ownerName } : {}), ...(next?.label ? { label: next.label } : {}),
+        ipChanged: !!bound && !!next && !sameNetwork(next.ip, bound.ip), waited: false }), false);
       told.add(taskId);
-    };
-    const waiting = new Set<string>();
-    for (const request of settled) {
-      await this.deps.presence?.settled(request).catch(() => undefined);
-      if (request.dismissed || waiting.has(request.taskId) || await this.ended(request.taskId)) continue;
-      waiting.add(request.taskId);
-      await back(request.taskId, true);
     }
-    for (const taskId of drop?.tasks ?? []) if (!waiting.has(taskId) && !await this.ended(taskId)) await back(taskId, false);
     return told;
   }
 
@@ -513,10 +520,17 @@ export class RelayHub {
     this.tasks.add(conn);
     ws.on('pong', () => { conn.alive = true; });
     ws.on('message', (data, isBinary) => {
+      conn.alive = true;
       if (!isBinary) return;
       let frame;
       try { frame = decodeFrame(data as Buffer); } catch { return; }
-      if (frame.type === FRAME.CONTROL) return;
+      if (frame.type === FRAME.CONTROL) {
+        const message = frameJson(frame.payload);
+        // The proxy's heartbeat (it cannot see WebSocket pings), and its word that the task waits for the person's computer.
+        if (message.type === 'ping') this.sendControl(ws, { type: 'pong' });
+        else if (message.type === 'waiting') void this.queue(() => this.taskWaits(conn));
+        return;
+      }
       if (frame.type === FRAME.OPEN) { this.open(conn, frame.id, frameJson(frame.payload)); return; }
       const pair = conn.streams.get(frame.id);
       if (!pair) {
@@ -536,6 +550,16 @@ export class RelayHub {
     });
     ws.on('error', () => {});
     await this.recheck(conn);
+  }
+
+  /**
+   * The task's proxy fell back (or a site turned it away) while its relay is offline: the task waits for that person's
+   * computer, a 'computer' waiter, and is woken once by PersonDevices when it is back (wiki features/person-devices).
+   */
+  private async taskWaits(conn: TaskConn): Promise<void> {
+    const owner = conn.status?.state === 'offline' ? conn.status.owner : undefined;
+    if (!owner || !this.deps.devices?.wait) return;
+    await this.deps.devices.wait({ user: owner, kind: 'computer' }, conn.taskId);
   }
 
   /** The computer a task's stream goes through: the one it is bound to while online, else the choice (and the binding moves). */
@@ -637,7 +661,9 @@ export class RelayHub {
           ...(organization ? { organization } : {}) }) };
     }
     conn.status = status;
-    const wire = { type: 'status', relay: status.state, message: status.message, ...(status.label ? { label: status.label } : {}),
+    const blip = status.state === 'offline' && status.owner ? this.blips.get(status.owner) : undefined;
+    const wire = { type: 'status', heartbeat: true, relay: status.state, message: status.message,
+      ...(blip && this.now() - blip < RELAY_BLIP_MS ? { blip: true } : {}), ...(status.label ? { label: status.label } : {}),
       ...(status.ownerName && status.owner !== conn.person ? { owner: status.ownerName } : {}),
       ...(status.others.length ? { others: status.others } : {}) };
     const text = JSON.stringify(wire);
@@ -823,6 +849,14 @@ export class RelayHub {
 
   private async lost(owner: string, last: RelayEvent) {
     if (this.closing || this.online(owner).length) return;
+    // Mid-drain it may still be on the other app (its hand-off closes it, 1012, and it reconnects here): looked at again
+    // after the next grace, never a false "offline" (wiki features/person-devices § 5, G7).
+    if (this.deps.besideAnotherApp?.()) {
+      const timer = setTimeout(() => { this.dropTimers.delete(owner); void this.queue(() => this.lost(owner, last)); }, this.deps.dropGraceMs ?? RELAY_DROP_GRACE_MS);
+      timer.unref();
+      this.dropTimers.set(owner, timer);
+      return;
+    }
     // When it went: when tavya closed it, or (a killed process left it "online") when this one started.
     const at = last.event === 'closed' ? last.at : this.startedAt;
     this.record(owner, { at: this.now(), event: 'lost', relay: last.relay, label: last.label, version: last.version, kind: last.kind });

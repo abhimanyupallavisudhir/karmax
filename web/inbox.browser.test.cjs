@@ -72,7 +72,7 @@ function constant(name) {
       constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'const alertsHere = new Set();', 'function closeWorkerPopups() {}', 'function syncDocumentTitle() {}', 'function syncAppBadge() {}', 'function syncRailNav() {}', 'function resyncPushNotifications() {}',
       ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'forMeCount', 'taskHasUnreadAsk', 'unreadRow', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
         'isInboxNotice', 'inboxNotices', 'inboxNoticesHtml', 'inboxNoticeRows', 'inboxNoticeHtml', 'withInboxNotices', 'rowUrgencyHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
-        'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowLoadsAsks', 'rowAskHtml', 'rowAskDecisionsHtml', 'rowQuickHtml', 'rowRequestsHtml', 'rowStatusSteps', 'plainStepHow', 'statusUnseenChip', 'accountWaitReason', 'stoppedHold', 'taskStatus', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'taskLabel', 'viewStatusHtml', 'archiveTitle', 'archiveButtonHtml', 'taskRow'].map(fn),
+        'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowLoadsAsks', 'rowAskHtml', 'rowAskDecisionsHtml', 'rowQuickHtml', 'rowRequestsHtml', 'rowStatusSteps', 'plainStepHow', 'statusUnseenChip', 'accountWaitReason', 'stoppedHold', 'taskStatus', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'archiveTitle', 'archiveButtonHtml', 'taskRow'].map(fn),
       ...['ARCHIVE_ICON', 'UNARCHIVE_ICON'].map((name) => src.match(new RegExp(`const ${name} = [^\\n]*`))[0]),
       src.match(/const PARKED_WAITS = [^\n]*/)[0],
       'renderMain();',
@@ -153,7 +153,7 @@ function constant(name) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no overflow on small phones');
     // The real loader: one badge over every organization, whichever page is open:
     // For me's tasks everywhere (the server's count) and every notice.
-    await page.addScriptTag({ content: ['loadInbox', 'linkedInboxItem', 'inboxState', 'inboxArrivals', 'spaceOut', 'scheduleHomeRefresh'].map(fn).join('\n') + '\nconst automatic = (_name, run) => run(); let homeRefreshTimer = null; const HOME_REFRESH_MS = 10; function refreshForMeCounts() {} function readAsksOnScreen() {} async function checkMissedAlert() {} function refreshListQuietly() {}' });
+    await page.addScriptTag({ content: ['loadInbox', 'linkedInboxItem', 'inboxState', 'inboxArrivals', 'inboxListedAt', 'arrivalGroup', 'spaceOut', 'scheduleHomeRefresh'].map(fn).join('\n') + '\nconst automatic = (_name, run) => run(); let homeRefreshTimer = null; const HOME_REFRESH_MS = 10; function refreshForMeCounts() {} function readAsksOnScreen() {} async function checkMissedAlert() {} function refreshListQuietly() {}' });
     await page.evaluate(() => {
       document.body.insertAdjacentHTML('afterbegin', '<a id="bell"><span id="bell-badge"></span></a>');
       S.organizations = [{ id: 'personal' }, { id: 'team' }];

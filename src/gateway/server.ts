@@ -1,4 +1,5 @@
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
+import { routeLabel, withAccessCaller } from '../world/access-holders.js';
 import type { HistoryArchive } from '../agent/history-archive.js';
 import { choosableResource } from '../domain/task-data.js';
 import { historyTime } from '../platform/task-history.js';
@@ -18,6 +19,8 @@ import { REPOSITORY_ROUTE } from '../world/resource-repository.js';
 import { clientAddress, ClientRequestLimits } from './client-address.js';
 import { parseDay, SiteAnalytics, siteAnalyticsReport } from '../platform/site-analytics.js';
 import { beaconSource, crawlerOf } from '../domain/site-analytics.js';
+import { routeTemplate } from '../domain/route-template.js';
+import { RouteLatency, routeLatencyReport, ROUTE_LATENCY_MAX_RANGE_MS, timeFirstByte, type RequestTiming } from '../platform/route-latency.js';
 import { checkForm, fillFormTemplate, formValues, messageFormPolicy } from '../domain/message-forms.js';
 import { pageOfResult } from '../domain/search.js';
 import { keepAuthorized, socketLifetime } from './socket-lifetime.js';
@@ -25,8 +28,9 @@ import type { PasskeyCredential } from '../autonomy/passkey.js';
 import { ExecutionOutput } from './execution-output.js';
 import { TaskSecrets, handleRef, paymentCardDetails, recordSecretRefs, secretScope } from '../autonomy/task-secrets.js';
 import { AsyncInterval } from '../util/async-interval.js';
+import { LiveWaits } from '../util/live-waits.js';
 import * as __asyncCollections from '../util/async-collections.js';
-import { consoleBuildOf, consoleBuildState, GatewayMetrics, type MemorySource } from './metrics.js';
+import { consoleBuildOf, consoleBuildState, eventSocketEndOf, GatewayMetrics, type EventSocketEnd, type MemorySource, type UpgradeRefusal } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
 import { savedMediaBytes } from '../store/mp4-faststart.js';
 import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
@@ -53,9 +57,14 @@ import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
+import type { ProjectEventInput } from '../domain/project-events.js';
+import { modelLoginHandle } from '../autonomy/model-logins.js';
+import { AutonomyRoutes, autonomyRouteCapability } from './autonomy-routes.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
+import { PersonDevices } from '../platform/person-devices.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import { PUBLIC_HEADERS, PublicReads } from './public-read.js';
@@ -84,7 +93,7 @@ import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference } from '../platform/task-ref.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { AgentRole, ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store, TEST_ASK_MS } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -95,7 +104,7 @@ import { importConversationShare, importConversationUpload } from '../agent/conv
 import { KarmaxBus } from '../contrib/bus.js';
 import { TokenAuthority, type ScopedToken } from '../platform/tokens.js';
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
-import { participantAuthorization } from '../platform/agent-authority.js';
+import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
 import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
 import { ContributionRegistry } from '../contrib/registry.js';
@@ -183,10 +192,12 @@ import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type Mod
 import type { IdentityService } from '../auth/identity.js';
 import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
+import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
+import { slug } from '../cli/ref-syntax.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
 import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
@@ -233,7 +244,7 @@ import { paths } from '../config/paths.js';
 import { ensureProjectWikiRepositoryAsync } from '../wiki/repository.js';
 import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/project-wiki-remote.js';
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type World, type WorldHandle } from '../world/types.js';
-import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
+import { enumerateCredentials, normalizePolicy, providerKey, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
 import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
 import { avatarDecision, recordAvatarDecision } from '../platform/avatar-decisions.js';
@@ -247,7 +258,7 @@ import { includedAgentModel, includedModel, includedModelName, includedModelView
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
-import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../platform/credential-sources.js';
+import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy, type PolicyScope } from '../platform/credential-sources.js';
 import { ITEM_FIELDS, VaultItems, credentialUseText, itemHandle, onceView, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
 import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
@@ -286,6 +297,8 @@ export interface GatewayDeps {
   besideAnotherApp?: () => boolean;
   /** The separate activity process's Store transaction timings, if any. */
   workerStoreMetrics?: () => import('../store/transaction-metrics.js').StoreMetricsSnapshot | undefined;
+  /** The worker child's derivation jobs and readers (process mode: it runs the derive queue). */
+  workerDeriveMetrics?: () => import('../platform/derive-metrics.js').DeriveProcessSnapshot | undefined;
   /** The worker's memory for /api/metrics (RT-35): its child's last report,
    * or the in-process worker's workflow heap and cache. */
   memory?: MemorySource;
@@ -374,6 +387,8 @@ export interface GatewayDeps {
   artificialAnalysis?: ArtificialAnalysis;
   /** Web analytics of the public site (default: counted into `store`). */
   siteAnalytics?: SiteAnalytics;
+  /** Per-route latency rollups (default: counted into `store`, written once a minute). */
+  routeLatency?: RouteLatency;
 }
 
 /** Coarse HTTP operation → capability binding. KarmaxApi performs the same check
@@ -409,6 +424,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/meta' || p === '/api/session' || p === '/api/cli/latest' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
+  if (autonomyRouteCapability(p)) return 'none';
+  if (/^\/api\/tasks\/[^/]+\/autonomy$/.test(p)) return 'task:read';
   const personBrowserRoute = personBrowserRouteCapability(p, read);
   if (personBrowserRoute) return personBrowserRoute as KnownCapability | 'none';
   if (p === '/api/settings/access') return url?.searchParams.get('projectId') ? 'project:read' : 'organization:read';
@@ -418,7 +435,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/logout') return 'none';
   if (p === '/api/remote-access') return read ? 'settings:read' : 'settings:write';
   if (p.startsWith('/api/diagnostics')) return 'diagnostic:read';
-  if (p === '/api/metrics') return 'diagnostic:read';
+  if (p === '/api/metrics' || p === '/api/metrics/latency') return 'diagnostic:read';
   if (p.startsWith('/api/processes')) return read ? 'process:read' : 'process:kill';
   if (p === '/api/users/erasure-cases' || /^\/api\/users\/[^/]+\/erasure(?:\/export)?$/.test(p)) return 'user:write';
   // What it would stop lists someone's tasks everywhere: as much as doing it.
@@ -451,6 +468,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // owner (or their Authorizer) decides a request for it — the handlers check.
   if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
   if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
+  // A person's one step for a device of theirs (wiki features/person-devices § The ask): theirs alone; the handler takes the person.
+  if (/^\/api\/user\/devices\/(?:browser|computer)\/(?:check|dismiss)$/.test(p)) return 'none';
   if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   // A task's Authorizer and "Approve all I hold" (wiki features/task-authorizer): a person's
   // own opt-in and list are theirs (the handler takes the human subject); Revoke and the
@@ -477,6 +496,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // their linked accounts' asks and links. The handlers take the human subject; nothing names an organization's data.
   if (p === '/api/inbox/unalerted' || p === '/api/inbox/receipts' || p === '/api/inbox/linked' || p === '/api/user/alert-test'
     || p === '/api/user/alert-receipts' || /^\/api\/user\/account-links(?:\/[^/]+(?:\/accept)?)?$/.test(p)) return 'none';
+  // Whether this account can see a console address (the apps holding several accounts ask each one, wiki
+  // features/apps-multi-account): the handler answers only for the caller and reads only what they could.
+  if (p === '/api/user/link-access' && read) return 'none';
   if (p === '/api/invitations/accept') return 'none';
   if (p.startsWith('/api/inbox')) return read ? 'inbox:read' : 'inbox:write';
   if (p === '/api/organization-directory' && read) return 'none';
@@ -681,6 +703,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/tasks\/[^/]+\/agent-notes$/.test(p) && (method === 'GET' || method === 'PUT')) return 'none';
   // A task's history: the same, for the task, each attempt and each fork source (wiki features/history-search).
   if (/^\/api\/(?:tasks\/[^/]+|agent)\/history(?:\/search)?$/.test(p) && read) return 'none';
+  // Find in a task's steps (wiki features/conversation-find): whoever may read its conversation, decided in the service.
+  if (/^\/api\/tasks\/[^/]+\/history\/find$/.test(p) && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
   // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
   // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
@@ -732,7 +756,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // The computer quote (wiki features/compute-routing § Quote): a read; raising a task's ceiling edits it.
   if (/^\/api\/(?:projects|tasks)\/[^/]+\/computer-route$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/computer-price$/.test(p)) return 'task:edit';
-  // Making a project run itself rewrites its Task defaults (wiki features/autonomy).
+  // Making a project run itself rewrites its Task defaults (wiki features/autonomous-projects).
   if (/^\/api\/projects\/[^/]+\/autonomy$/.test(p)) return read ? 'project:read' : 'project:settings:write';
   // A co-ordinator's default role text, for the task form (wiki features/coordinator § Role prompt).
   if (/^\/api\/projects\/[^/]+\/coordinator-role$/.test(p)) return 'project:read';
@@ -1109,6 +1133,11 @@ const CONSOLE_BUILD_HEADER = 'x-tavya-build';
 /** Messages a /ws client may send before the gateway has authorized it; more are dropped. */
 const EARLY_SOCKET_MESSAGES = 16;
 const EVENT_SOCKET_PING_MS = 30_000;
+/** Running time a socket's upgrade may take to decide who asks before it is refused. */
+const UPGRADE_DECIDE_MS = 5_000;
+class UpgradeUndecided extends Error {
+  constructor() { super('operation timed out'); this.name = 'UpgradeUndecided'; }
+}
 /** Past this much unsent data a socket gets only the latest streamed text. */
 const LIVE_OUTPUT_BUFFER_BYTES = 64 * 1024;
 /** A watching socket gets these only for the task it shows (RQ-16)… */
@@ -1216,6 +1245,9 @@ export class Gateway {
   private requestLimits = new ClientRequestLimits();
   /** Visits to the public site, and what crawlers fetch of it (wiki features/site-analytics). */
   private siteAnalytics!: SiteAnalytics;
+  /** Each route's latency, kept 30 days (wiki ops/diagnostics § Route latency), and each request's timing. */
+  private routeLatency!: RouteLatency;
+  private readonly requestTimings = new WeakMap<http.IncomingMessage, RequestTiming>();
   /** Which beacon paths are public pages, by the gateway's own routing: path → canonical path or null, briefly cached. */
   private sitePaths = new Map<string, { page: string | null; until: number }>();
   private artifactUrlSigner?: ArtifactUrls;
@@ -1290,7 +1322,14 @@ export class Gateway {
   /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
+  /** Work waiting on a person's devices (wiki features/person-devices). */
+  personDevices!: PersonDevices;
+  /** decide() and the Autonomy tables (wiki features/autonomy). */
+  autonomy!: Autonomy;
   private personBrowserRoutes!: PersonBrowserRoutes;
+  /** Renewals of model logins' sign-ins under way (swept when abandoned). */
+  modelLoginRenewals?: ModelLoginRenewals;
+  private autonomyRoutes!: AutonomyRoutes;
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers!: SignInHandovers;
   private desktopReleases!: DesktopReleases;
@@ -1427,6 +1466,7 @@ export class Gateway {
 
   private async initialize(deps: GatewayDeps) {
     this.siteAnalytics = deps.siteAnalytics ?? new SiteAnalytics(deps.store);
+    this.routeLatency = deps.routeLatency ?? new RouteLatency(deps.store);
     // The API reads other tasks' files through the same reader as Files (wiki features/task-files).
     // Lazily, so a reader is built only when one is read; a partial API (tests) has no such hook.
     if (deps.api && 'setProjectFiles' in deps.api) deps.api.setProjectFiles(() => this.projectFiles());
@@ -1449,8 +1489,32 @@ export class Gateway {
     let routes: PersonBrowserRoutes | undefined;
     this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
       message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
-      request: (c, m) => routes!.hubEvents().request(c, m) });
-    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts,
+      request: (c, m) => routes!.hubEvents().request(c, m), closed: (c, close) => routes!.hubEvents().closed(c, close) });
+    this.autonomy = createAutonomy(deps.store, {
+      defaultFor: async (taskId) => {
+        const task = await deps.store.getTask(taskId);
+        return task && deps.api && 'taskAutonomyDefault' in deps.api ? deps.api.taskAutonomyDefault(task) : undefined;
+      },
+      budget: async (taskId, participant) => {
+      const task = await deps.store.taskMetadata(taskId);
+      const rails = this.deps.paymentRegistry ?? this.deps.payments;
+      if (!task || !rails) return undefined;
+      const { BudgetService } = await import('../autonomy/payments.js');
+      return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
+    } });
+    const noticeApi = deps.api && 'relayNotice' in deps.api ? deps.api : undefined;
+    // Work waiting on a person's browser or computer is woken when it is back (wiki features/person-devices): one mechanism, durable.
+    this.personDevices = new PersonDevices({ store: deps.store,
+      wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve(),
+      // A step a task is parked on closed: it looks again (core.pendingRelayAsk) and goes on.
+      nudge: async (taskId) => { if (deps.api && 'connectionsChanged' in deps.api) await deps.api.connectionsChanged(taskId); } });
+    if (deps.api && 'setPersonDevices' in deps.api) deps.api.setPersonDevices(this.personDevices);
+    this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined)
+      .map((c) => ({ user, kind: 'browser' as const, version: c.device.version, ...(c.device.browser ? { label: c.device.browser } : {}) })));
+    this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
+      devices: this.personDevices,
+      // A person's browser came back: the agents refused while it was away are woken, as for a relay (api.relayNotice).
+      ...(noticeApi ? { tell: (taskId: string, text: string, opts: { wake: boolean }) => noticeApi.relayNotice(taskId, text, opts) } : {}),
       ...(deps.api && 'elicitationAvatar' in deps.api ? { avatar: (token, taskId, account) => deps.api.elicitationAvatar(token, taskId, account) } : {}) });
     this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,
       taskComputer: (taskId, opts) => this.taskComputer(taskId, opts),
@@ -1458,8 +1522,15 @@ export class Gateway {
       tell: async (taskId, text) => deps.api && 'resumeAfterCredentialDecision' in deps.api ? deps.api.resumeAfterCredentialDecision(taskId, text) : undefined,
       relayOnline: (userId) => this.relayHub?.relayStatus(userId).online ?? false,
       organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId), consoleHosts: hosts });
+    // Renewing a model login's sign-in in its signer's browser (task #1624).
+    const renewals = deps.login ? new ModelLoginRenewals({ store: deps.store, login: deps.login, browser: this.personBrowser,
+      elicitations: () => this.elicitations(), online: (userId) => this.browserHub.online(userId).length > 0, consoleHosts: hosts }) : undefined;
+    this.personBrowser.setRenewals(renewals);
+    this.modelLoginRenewals = renewals;
+    this.autonomyRoutes = new AutonomyRoutes({ store: deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations(),
+      breaches: (userId) => this.personBrowser.personBreaches(userId) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
-      handovers: this.handovers });
+      handovers: this.handovers, ...(renewals ? { renewals } : {}) });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')
@@ -1495,8 +1566,10 @@ export class Gateway {
       await this.refreshLoginPool();
       // A renewed sign-in withdraws its "sign in again" notice at once.
       const { notifyCredentialAttention } = await import('../agent/credential-health.js');
-      await notifyCredentialAttention({ store: this.deps.store, configHomes: this.deps.configHomes }, Date.now(), [state.organizationId])
-        .catch(() => undefined);
+      const api = this.deps.api;
+      await notifyCredentialAttention({ store: this.deps.store, configHomes: this.deps.configHomes,
+        ...(api && 'recordModelLoginEvents' in api ? { events: { emit: (organizationId: string, events: ProjectEventInput[]) => api.recordModelLoginEvents(organizationId, events) } } : {}) },
+      Date.now(), [state.organizationId]).catch(() => undefined);
       if (!state.loggedIn) return;
       const credential = enumerateCredentials(await gatherCredentialSources({
         configHomes: this.deps.configHomes,
@@ -1566,6 +1639,11 @@ export class Gateway {
     });
 
     const url = new URL(req.url ?? '/', 'http://localhost');
+    // Reconnects, and why sockets end, counted (#1666): a page back after a drop names its cursor (`after`).
+    const metrics = this.operationalMetrics;
+    let endedBy: EventSocketEnd | undefined;
+    metrics?.eventSocketOpened(url.searchParams.has('after'));
+    ws.once('close', (code: number) => metrics?.eventSocketEnded(endedBy ?? eventSocketEndOf(code)));
     const auth = await this.socketAuth(req, url);
     if (!auth) { ws.close(4401, 'unauthorized'); return; }
     if (ws.readyState !== WebSocketClient.OPEN) return;
@@ -1606,7 +1684,7 @@ export class Gateway {
     ws.on('pong', () => { answered = true; });
     const pinger = setInterval(() => {
       try {
-        if (!answered) { ws.terminate(); return; }
+        if (!answered) { endedBy = 'heartbeat'; ws.terminate(); return; }
         answered = false;
         ws.ping();
       } catch { /* closing */ }
@@ -1959,6 +2037,35 @@ export class Gateway {
     return view ? this.deps.api.withLiveWait(taskId, view, waits) : view;
   }
 
+  /**
+   * What a console address names, if this person can see it (wiki features/apps-multi-account): an organization
+   * they belong to, a project they may read, a task of one (with whom it acts for), or a page every account has
+   * (`/inbox`, `/profile`, an invitation: opened where the person is). Undefined for anything else, existing or not.
+   */
+  private async linkAccess(session: Session, userId: string, path: string): Promise<{ kind: 'page' | 'organization' | 'project' | 'task'; actsFor?: string } | undefined> {
+    let url: URL;
+    try { url = new URL(path, 'http://link.invalid'); } catch { return undefined; }
+    if (!path.startsWith('/') || url.origin !== 'http://link.invalid') return undefined;
+    let parts: string[];
+    try { parts = url.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part)); } catch { return undefined; }
+    if (!parts.length || LINK_PAGES.has(parts[0]!)) return { kind: 'page' };
+    const organization = await this.deps.store.organizationBySlug(parts[0]!);
+    if (!organization) return undefined;
+    const grantOrganization = session.appGrant?.ceiling?.organizationId;
+    if (grantOrganization && grantOrganization !== organization.id) return undefined;
+    const member = (await this.deps.store.listOrganizations(userId)).some((candidate) => candidate.id === organization.id);
+    if (parts.length === 1) return member ? { kind: 'organization' } : undefined;
+    // A project named like one of the organization's pages (made before the word was reserved) keeps its address.
+    const project = (await this.deps.store.listOrganizationProjects(organization.id)).find((candidate) => slug(candidate.name) === parts[1]);
+    if (!project) return member && ORGANIZATION_PAGES.has(parts[1]!) ? { kind: 'organization' } : undefined;
+    if (!allows(await this.personCaps(session, project.id, organization.id), 'project:read')) return undefined;
+    const number = parts[2] === 'tasks' && /^\d{1,9}$/.test(parts[3] ?? '') ? Number(parts[3]) : undefined;
+    if (number === undefined) return { kind: 'project' };
+    const attempt = url.searchParams.get('attempt');
+    const task = await this.deps.store.taskPointerByNumAsync(project.id, number, attempt && /^[1-9]\d{0,8}$/.test(attempt) ? Number(attempt) : undefined);
+    return task ? { kind: 'task', ...(await this.actsFor(task.id)) } : undefined;
+  }
+
   /** The person a task acts for, as `{actsFor}` (nothing for a task acting for nobody). */
   private async actsFor(taskId: string): Promise<{ actsFor?: string }> {
     const person = await this.deps.store.taskPersonUserId(taskId).catch(() => undefined);
@@ -2069,30 +2176,29 @@ export class Gateway {
 
   /** People's attention (wiki features/attention): the organization's Explain
    * model, with the organization's own key, judges touches no rule could.
+   * Both are the organization's, never one project's or task's: those
+   * switches are about agent sessions, and reading them from whichever touch
+   * led a batch turned the key off for every batch a tavya touch led (#1627).
    * Without a key nothing is sent, and the touches stay "not judged". */
-  async judgeAttention(organizationId: string, touch: { projectId: string; taskId: string }, prompt: string, input: string): Promise<string | undefined> {
-    const settings = { ...(await this.explanationSettings(touch.projectId, organizationId)).effective, prompt };
+  async judgeAttention(organizationId: string, prompt: string, input: string): Promise<string | undefined> {
+    const settings = { ...(await this.explanationSettings(undefined, organizationId)).effective, prompt };
     const provider = explanationProvider(settings.endpoint);
-    const apiKey = await this.explanationApiKey(provider, organizationId, touch.projectId, touch.taskId);
+    const apiKey = await this.explanationApiKey(provider, { organizationId });
     if (!apiKey) return undefined;
     return requestModelText({ settings, apiKey, input, ...(this.deps.hosted ? { fetchImpl: publicModelFetch } : {}) });
   }
 
-  private async explanationApiKey(provider: string, organizationId: string, projectId: string, taskId: string): Promise<string | undefined> {
-    const aliases = credentialAliases(provider);
+  private async explanationApiKey(provider: string, scope: PolicyScope & { organizationId: string }): Promise<string | undefined> {
     const credentials = enumerateCredentials(await gatherCredentialSources({
       configHomes: this.deps.configHomes,
       broker: this.deps.broker,
-      organizationId,
+      organizationId: scope.organizationId,
     }));
-    const ordered = resolveCredentials(credentials, (await readPolicyLayers(
-      async (key) => (await this.deps.store.kvGet(key)), { organizationId, projectId, taskId },
-    ))).filter((credential) => credential.kind === 'key');
-    const credential = ordered.find((candidate) => aliases.includes(candidate.provider));
+    const credential = providerKey(credentials, await readPolicyLayers(async (key) => (await this.deps.store.kvGet(key)), scope), credentialAliases(provider));
     if (!credential) return undefined;
     if (credential.apiKeyHandle) {
       if (!this.deps.broker) return undefined;
-      return await this.deps.broker.resolve(credential.apiKeyHandle, { taskId, caps: ['use-credential:*'] });
+      return await this.deps.broker.resolve(credential.apiKeyHandle, { ...(scope.taskId ? { taskId: scope.taskId } : {}), caps: ['use-credential:*'] });
     }
     return process.env[apiKeyEnv(credential.provider)];
   }
@@ -2261,7 +2367,8 @@ export class Gateway {
     const token = header?.startsWith('Bearer ') ? header.slice(7) : '';
     if (!token || isAppBearer(token)) return undefined;
     const record = await this.deps.tokens.verify(token);
-    if (!record?.taskId || record.kind !== 'agent') return undefined;
+    // A turn's token, held by the task's agent (whoever granted its authority: TokenAuthority.mint).
+    if (!record?.taskId || record.taskId === '*' || record.kind !== 'agent') return undefined;
     return { kind: 'task', taskId: record.taskId, token };
   }
 
@@ -2351,7 +2458,12 @@ export class Gateway {
     // gateway's: a push of several GB takes longer, and it times out a stalled
     // transfer itself. Headers still have to arrive within headersTimeout.
     const server = serverWithRequestDeadline((req, res) => {
-      const finish = this.operationalMetrics!.begin(req.url ?? '/');
+      const metered = this.operationalMetrics!.begin(req.url ?? '/');
+      // Its route's latency, to the answer's first byte: counted in memory, written once a minute, never here.
+      const timing = this.routeLatency.begin(req.method, routedUrl(req.url)?.pathname ?? '/');
+      timeFirstByte(res, timing);
+      this.requestTimings.set(req, timing);
+      const finish = (status: number) => { metered(status); timing.end(status); };
       if (req.headers[CONSOLE_BUILD_HEADER] !== undefined) this.operationalMetrics!.consoleRequest(consoleBuildOf(req.headers[CONSOLE_BUILD_HEADER]));
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
@@ -2366,7 +2478,8 @@ export class Gateway {
         req.once('end', () => { req.setTimeout(0); if (whole) clearTimeout(whole); });
         req.once('close', () => { if (whole) clearTimeout(whole); });
       }
-      void this.handle(req, res).catch((e) => this.fail(res, e, req));
+      // A world access this request takes is named by its route (a park that waits for it says so; tavya#1599).
+      void withAccessCaller(routeLabel(req.method, (req.url ?? '/').split('?')[0]!), () => this.handle(req, res)).catch((e) => this.fail(res, e, req));
     }, { exempt: (path) => path.startsWith(GITHUB_GIT_ROUTE) });
     // Node's whole-request limit is the server's, for every route; it is ours instead (above), per route: off where a large body
     // may take long (bodyDeadlineMs), 5 minutes elsewhere. Headers keep their 60 s.
@@ -2386,16 +2499,31 @@ export class Gateway {
     // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
     const relayApi = this.deps.api && 'relayNotice' in this.deps.api ? this.deps.api : undefined;
-    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens,
-      ...(relayApi ? { presence: { tell: (taskId, text, opts) => relayApi.relayNotice(taskId, text, opts),
-        settled: (request) => relayApi.relayAskSettled(request) } } : {}) });
+    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens, devices: this.personDevices,
+      besideAnotherApp: () => !this.handedOff && (this.deps.besideAnotherApp?.() ?? false),
+      // Notes only (a drop, a move, back for a task told of the drop): a task waiting on the relay is woken by personDevices.
+      ...(relayApi ? { presence: { tell: (taskId, text, opts) => relayApi.relayNotice(taskId, text, opts) } } : {}) });
+    const relayHub = this.relayHub;
+    this.personDevices.setPresence('computer', (user) => relayHub.devices(user));
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     this.socketServers = [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser];
+    // Who asks for a socket is decided within UPGRADE_DECIDE_MS of running time:
+    // a gateway that stood still (a long synchronous step, a major GC) must not
+    // refuse every socket it was admitting as it wakes (#1666; as LiveWaits'
+    // database admission).
+    const upgradeWaits = new LiveWaits<() => void>(UPGRADE_DECIDE_MS, (expire) => expire());
+    const decideWithin = <T>(decision: Promise<T>): Promise<T> => new Promise<T>((resolve, reject) => {
+      const expire = () => reject(new UpgradeUndecided());
+      upgradeWaits.add(expire);
+      decision.then(resolve, reject).finally(() => upgradeWaits.delete(expire));
+    });
     server.on('upgrade', (req, socket, head) => {
+      const eventSocket = (req.url ?? '').split('?')[0] === '/ws';
+      const refused = (reason: UpgradeRefusal) => { if (eventSocket) this.operationalMetrics?.upgradeRefused(reason); socket.destroy(); };
       const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size + wssBrowser.clients.size;
       if (this.closing || this.handedOff || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
-        socket.destroy(); return;
+        refused('busy'); return;
       }
       pendingUpgrades++;
       void (async () => {
@@ -2421,15 +2549,19 @@ export class Gateway {
           });
           wssRelay.handleUpgrade(req, socket, head, (ws) => {
             ws.on('error', () => {});
-            if (!admitted) { ws.close(undecided ? 1013 : 4401, undecided ? 'try again later' : 'sign in to tavya'); return; }
+            // A task's computer is no person to sign in: it is told its turn's token was refused.
+            if (!admitted) { ws.close(undecided ? 1013 : 4401, undecided ? 'try again later'
+              : url.pathname === '/ws/relay/task' ? 'tavya refused this turn’s token' : 'sign in to tavya'); return; }
             if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
               () => this.relaySignIn(admitted.userId, admitted.signIn), clientAddress(req));
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
           });
           return;
         }
-        const principal = await withTimeout(this.upgradePrincipal(req, url), 5000);
-        if (!principal || socket.destroyed || this.closing || (socketCounts.get(principal) ?? 0) >= 32) { socket.destroy(); return; }
+        const principal = await decideWithin(this.upgradePrincipal(req, url));
+        if (!principal) { refused('unauthorized'); return; }
+        if ((socketCounts.get(principal) ?? 0) >= 32) { refused('limit'); return; }
+        if (socket.destroyed || this.closing) { socket.destroy(); return; }
         const onPreviewOrigin = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
         const wss = onPreviewOrigin || (url.pathname.startsWith('/preview/') && !configuredPreviewOrigin()) ? wssPreview
           : url.pathname === '/ws' ? wssEvents
@@ -2442,7 +2574,7 @@ export class Gateway {
           if (count) socketCounts.set(principal, count); else socketCounts.delete(principal);
         });
         wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
-      })().catch(() => socket.destroy()).finally(() => { pendingUpgrades--; });
+      })().catch((error) => { if (error instanceof UpgradeUndecided) refused('timeout'); else socket.destroy(); }).finally(() => { pendingUpgrades--; });
     });
     wssEvents.on('connection', (ws, req) => {
       ws.on('error', () => {});
@@ -2475,6 +2607,10 @@ export class Gateway {
         await this.ensureProjectWiki(project).catch(error => console.warn('[wiki] startup repair failed:', error));
       }
     })().catch(error => console.warn('[wiki] startup scan failed:', error)));
+    // Per-task relay steps from before the one mechanism are carried into it before any relay can say hello.
+    if (this.deps.api && 'adoptRelayOnlineAsks' in this.deps.api)
+      await this.deps.api.adoptRelayOnlineAsks(this.personDevices).then((carried) => { if (carried) console.log(`[devices] carried ${carried} relay step(s) into the one step per person`); },
+        (error) => console.warn('[devices] could not carry the old relay steps:', error?.message ?? error));
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => reject(error);
       server.once('error', onError);
@@ -2487,6 +2623,7 @@ export class Gateway {
       });
     });
     const internalUrl = `http://127.0.0.1:${port}`;
+    const stopDeviceSweeps = this.personDevices.start();
     const directHost = bindHost === '0.0.0.0' || bindHost === '::' ? '127.0.0.1' : bindHost;
     this.loopbackUrl = `http://${directHost.includes(':') ? `[${directHost}]` : directHost}:${port}`;
     const publicUrl = process.env.KARMAX_PUBLIC_URL?.trim().replace(/\/$/, '') || `http://${directHost}:${port}`;
@@ -2504,6 +2641,7 @@ export class Gateway {
     this.connectionTimer = setInterval(() => this.sweepConnections(), 5000);
     this.connectionTimer.unref();
     this.siteAnalytics.start();
+    this.routeLatency.start();
     // Search's indexer: places to walk, versions to catch up, texts; every project noted after a while (wiki planned/files-drive D10).
     this.filesSearch().indexer.start();
     // Imports from Google Drive and Dropbox go on with nobody watching, and after a restart (wiki features/project-files § Imports).
@@ -2541,7 +2679,8 @@ export class Gateway {
           // browser/test connection therefore used to wedge shutdown and leave
           // the Temporal worker/runtime installed. Close clients explicitly,
           // then force any remaining HTTP keep-alive sockets to drain.
-          this.browserHub.close();
+          stopDeviceSweeps();
+          await this.browserHub.close();
           await this.relayHub?.close().catch(() => undefined);
           for (const wss of [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser]) {
             for (const ws of wss.clients) ws.terminate();
@@ -2562,6 +2701,8 @@ export class Gateway {
               await Promise.allSettled([...this.terminalStops].map(stop => stop()));
             })(),
           ]);
+          // Last: what the requests answered while closing counted too.
+          await this.routeLatency.stop();
           }
         },
     };
@@ -2821,6 +2962,7 @@ export class Gateway {
     // Repository applications are untrusted. In hosted mode they get an origin
     // that exposes only opaque preview leases, never Karmax API/static routes or
     // the reviewer's authenticated application cookies.
+    if (onPreviewOrigin) this.requestTimings.get(req)?.preview();
     if (onPreviewOrigin && this.requestIsShareHost(req)) return this.serveSharePage(req, res, url);
     if (onPreviewOrigin) return this.serveLeasedPreview(req, res, url);
     if (p.startsWith('/api/') && p !== '/api/health/live' && p !== '/api/health/serving' && this.deps.runtimeReady?.() === false)
@@ -3609,7 +3751,10 @@ export class Gateway {
       (await this.deps.authorization?.audit('anonymous', 'http.denied.scope-conflict', auditScope, { path: p, method, reason: requestedScope.conflict }));
       return this.json(res, 403, { error: requestedScope.conflict });
     }
-    const session = await this.auth(req, requestedScope.projectId, requestedScope.organizationId);
+    // A scope found from a decision's record that this sign-in may not enter (an organization requiring its
+    // single sign-on, entered by the owner of a person's card who is not its member) leaves it as the address had it.
+    const session = await this.auth(req, requestedScope.projectId, requestedScope.organizationId)
+      ?? (requestedScope.fromRecord ? await this.auth(req, undefined, p.match(/^\/api\/organizations\/([^/]+)/)?.[1] ?? url.searchParams.get('organizationId') ?? undefined) : undefined);
     if (!session) {
       // Denials are audited too: cross-tenant probing must be visible to an
       // administrator, not only successful requests.
@@ -3694,6 +3839,7 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
+      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
@@ -6015,13 +6161,21 @@ export class Gateway {
         if (!sent.length) return this.json(res, 409, { error: 'No device of yours has push on: turn on Push to this device first.' });
         return this.json(res, 200, { sent });
       }
+      // Can this account see a console address? (wiki features/apps-multi-account § Deep/share links). An app holding
+      // several accounts asks each one, reads only, before opening a link: 200 {kind, actsFor?} for one it can see,
+      // 404 otherwise, the same 404 whether the thing exists or not.
+      if (p === '/api/user/link-access' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        const access = await this.linkAccess(session, subject.userId, url.searchParams.get('path') ?? '');
+        return this.json(res, access ? 200 : 404, access ?? { error: 'not visible to this account' });
+      }
       const pushSubscription = p.match(/^\/api\/user\/push-subscriptions(?:\/([^/]+))?$/);
       if (pushSubscription) {
         const subject = requireHumanSubject(callerIdentity);
         // Neither a browser's keys, a phone's FCM token nor a desktop's key is read back: each is how the server reaches that device.
         const shown = (device: PushSubscriptionRecord) => {
           const { userId: _userId, ...rest } = device;
-          if (rest.kind === 'fcm') { const { token: _token, ...phone } = rest; return phone; }
+          if (rest.kind === 'fcm') { const { token: _token, signIn: _signIn, ...phone } = rest; return phone; }
           if (rest.kind === 'desktop') { const { key: _key, ...desktop } = rest; return desktop; }
           const { keys: _keys, ...browser } = rest;
           return browser;
@@ -6039,8 +6193,21 @@ export class Gateway {
             if (!/^[A-Za-z0-9_:.-]{20,4096}$/.test(token)) return this.json(res, 400, { error: 'token must be an FCM registration token' });
             if (b.platform !== 'android' && b.platform !== 'ios') return this.json(res, 400, { error: 'platform must be android or ios' });
             if (b.replaces !== undefined && typeof b.replaces !== 'string') return this.json(res, 400, { error: 'replaces must be a device id' });
+            if (b.alongside !== undefined && typeof b.alongside !== 'boolean') return this.json(res, 400, { error: 'alongside must be true or false' });
+            if (b.rotated !== undefined && typeof b.rotated !== 'boolean') return this.json(res, 400, { error: 'rotated must be true or false' });
+            // An app holding several accounts (wiki features/apps-multi-account): this account's row beside the phone's
+            // others, lasting as long as this sign-in. Its page (a cookie) and the app (the grant's device token) name the
+            // same one: the console session the app grant stands for.
+            const signIn = b.alongside || b.rotated ? session.appGrant?.sessionId ?? session.appGrant?.id ?? session.identitySessionId : undefined;
+            // The phone's token rotated while this account was not on screen: the app moves this sign-in's row, if it has one.
+            if (b.rotated) {
+              if (!signIn) return this.json(res, 400, { error: 'rotated needs an app sign-in' });
+              const moved = await store.rotatePushDevice(subject.userId, { token, platform: b.platform, signIn, ...(typeof b.label === 'string' ? { label: b.label } : {}) });
+              return moved ? this.json(res, 200, shown(moved)) : this.json(res, 404, { error: 'Push is not on for this account on this phone.' });
+            }
             return this.json(res, 200, shown(await store.savePushSubscription(subject.userId,
-              { kind: 'fcm', token, platform: b.platform, label: b.label, ...(b.replaces ? { replaces: b.replaces } : {}) })));
+              { kind: 'fcm', token, platform: b.platform, label: b.label, ...(b.replaces ? { replaces: b.replaces } : {}),
+                ...(b.alongside ? { alongside: true, ...(signIn ? { signIn } : {}) } : {}) })));
           }
           // A desktop app (wiki features/desktop-apps): reached over its own /ws connection while it runs.
           if (b.kind === 'desktop') {
@@ -6198,9 +6365,30 @@ export class Gateway {
           ts: Date.now(),
         });
       }
+      // Each route's latency over up to 30 days (wiki ops/diagnostics § Route latency), as /api/metrics is read: diagnostic:read.
+      if (p === '/api/metrics/latency' && method === 'GET') {
+        const q = url.searchParams;
+        const to = q.has('to') ? latencyTime(q.get('to')!) : Date.now();
+        const from = q.has('from') ? latencyTime(q.get('from')!) : to === undefined ? undefined : to - 86_400_000;
+        const step = q.has('step') ? latencyDuration(q.get('step')!) : undefined;
+        const limit = q.has('limit') ? Number(q.get('limit')) : undefined;
+        const kind = q.get('kind') || undefined;
+        if (from === undefined || to === undefined) return this.json(res, 400, { error: 'from and to are epoch milliseconds or ISO times' });
+        if (step === null) return this.json(res, 400, { error: 'step is a duration: 5m, 1h, 1d or milliseconds' });
+        if (limit !== undefined && !(Number.isInteger(limit) && limit > 0)) return this.json(res, 400, { error: 'limit is a whole number above 0' });
+        if (kind && !['api', 'transfer', 'web', 'preview'].includes(kind)) return this.json(res, 400, { error: 'kind is api, transfer, web or preview' });
+        if (to - from > ROUTE_LATENCY_MAX_RANGE_MS) return this.json(res, 400, { error: 'at most 30 days are kept: ask for a shorter range' });
+        try {
+          return this.json(res, 200, await routeLatencyReport(store, { from, to, ...(q.get('route') ? { route: q.get('route')! } : {}),
+            ...(kind ? { kind } : {}), ...(step ? { step } : {}), ...(limit ? { limit } : {}) }));
+        } catch (error) {
+          if (error instanceof RangeError) return this.json(res, 400, { error: error.message });
+          throw error;
+        }
+      }
       if (p === '/api/metrics' && method === 'GET') {
         const pool = store.asyncReadStats;
-        const value = prometheusMetrics((await store.operationalSnapshot())) + (this.operationalMetrics?.prometheus(this.deps.workerStoreMetrics?.()) ?? '')
+        const value = prometheusMetrics((await store.operationalSnapshot())) + (this.operationalMetrics?.prometheus(this.deps.workerStoreMetrics?.(), this.deps.workerDeriveMetrics?.()) ?? '')
           + `# TYPE karmax_database_pending gauge\nkarmax_database_pending ${pool.pending}\n`
           + `# TYPE karmax_database_connections gauge\nkarmax_database_connections ${pool.connections}\n`
           + `# TYPE karmax_database_waiting gauge\nkarmax_database_waiting ${pool.waiting}\n`;
@@ -8433,9 +8621,7 @@ export class Gateway {
           const added = await api.addTodo(token, taskId, await this.body(req));
           return this.json(res, added.created ? 201 : 200, added.item);
         }
-        // A turn-on step's tick ("I did it") asks the relay hub whether that computer is online now (pramana#292).
-        if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req),
-          { confirmOnline: async (owner) => (await this.relayHub?.confirmOnline(owner)) ?? false }));
+        if (itemId && method === 'PATCH') return this.json(res, 200, await api.updateTodo(token, taskId, itemId, await this.body(req)));
         if (itemId && method === 'DELETE') return this.json(res, 200, { ok: true, ...(await api.deleteTodo(token, taskId, itemId)) });
       }
       const bookmarksMatch = p.match(/^\/api\/tasks\/([^/]+)\/bookmarks(?:\/([^/]+))?$/);
@@ -9124,6 +9310,19 @@ export class Gateway {
         if (!Object.hasOwn(b, 'authorizer')) return this.json(res, 400, { error: 'authorizer required: a list of selectors, or null' });
         return this.json(res, 200, await api.setTaskAuthorizer(token, authorizerMatch[1]!, b.authorizer));
       }
+      // How much its agents do without asking (wiki features/autonomy): fixed at first start, then only stricter.
+      const autonomyMatch = p.match(/^\/api\/tasks\/([^/]+)\/autonomy$/);
+      if (autonomyMatch && method === 'PUT') {
+        const b = await this.body(req);
+        const changed = await api.setTaskAutonomy(token, autonomyMatch[1]!, b?.autonomy);
+        await this.personBrowser.taskChanged(autonomyMatch[1]!);
+        return this.json(res, 200, changed);
+      }
+      if (autonomyMatch && method === 'GET') {
+        const task = await store.getTask(autonomyMatch[1]!);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        return this.json(res, 200, { autonomy: await api.taskAutonomy(task) });
+      }
       if (authorizerMatch && method === 'GET') {
         const task = await store.getTask(authorizerMatch[1]!);
         if (!task) return this.json(res, 404, { error: 'task not found' });
@@ -9414,6 +9613,23 @@ export class Gateway {
           return this.json(res, errorStatus(error, 502), { error: error instanceof Error ? error.message : String(error) });
         }
       }
+      // Find in a task's steps (wiki features/conversation-find): `in` names the steps, tools and/or reasoning.
+      const findSteps = p.match(/^\/api\/tasks\/([^/]+)\/history\/find$/);
+      if (findSteps && method === 'GET') {
+        try {
+          const kinds = String(url.searchParams.get('in') ?? '').split(',').filter(Boolean);
+          if (!kinds.length || kinds.some((kind) => kind !== 'tools' && kind !== 'reasoning'))
+            return this.json(res, 400, { error: 'in must name tools, reasoning or both (in=tools,reasoning)' });
+          const query = url.searchParams.get('q') ?? '';
+          if (query.length > 500) return this.json(res, 400, { error: 'q is at most 500 characters' });
+          const projectId = url.searchParams.get('projectId') ?? undefined;
+          res.setHeader('cache-control', 'private, no-store');
+          return this.json(res, 200, await api.findTaskSteps(token, decodeURIComponent(findSteps[1]!), { query,
+            words: kinds.includes('reasoning'), tools: kinds.includes('tools'), ...(projectId ? { projectId } : {}) }));
+        } catch (error) {
+          return this.json(res, errorStatus(error, 500), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       // A task's whole history, searched or read (wiki features/history-search);
       // /api/agent/history is the caller's own task.
       const taskHistory = p.match(/^\/api\/(?:tasks\/([^/]+)|agent)\/history(\/search)?$/);
@@ -9628,6 +9844,17 @@ export class Gateway {
             { organizationId, requestId: repositoryAccessResolution[1]!, action }));
         } catch (error) { return this.badRequest(res, error); }
       }
+      // An Authorizer asks people to decide a request it was called in for (Authorizer first, KarmaxApi.deferAvatarDecision).
+      const avatarDefer = p.match(/^\/api\/tasks\/([^/]+)\/requests\/([^/]+)\/defer$/);
+      if (avatarDefer && method === 'POST') {
+        const b = await this.body(req);
+        try {
+          return this.json(res, 200, await api.deferAvatarDecision(token, { taskId: decodeURIComponent(avatarDefer[1]!),
+            requestId: decodeURIComponent(avatarDefer[2]!), reason: b.reason }));
+        } catch (error) {
+          return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       const permissionResolution = p.match(/^\/api\/permission-requests\/([^/]+)\/resolve$/);
       if (permissionResolution && method === 'POST') {
         const organizationId = String(url.searchParams.get('organizationId') ?? '');
@@ -9722,7 +9949,9 @@ export class Gateway {
         // workflow must replay. Anything else is resolved from the AUTHORITATIVE
         // live view (the stored lastView can lag the workflow), by index — the
         // client never supplies the command, so only agent-authored actions are runnable.
-        const record = await store.getTask(taskId);
+        // Its metadata only: the stored view without the conversation, which a long task
+        // holds megabytes of (#1666: 5.4 MB parsed per arrow key on the CEO task).
+        const record = await store.taskMetadataAsync(taskId);
         const stored = record?.lastView;
         const shown = stored && (await store.withPendingReviewInfoAsync(taskId, stored));
         const target = typeof b.target === 'string' ? b.target : undefined;
@@ -9750,7 +9979,6 @@ export class Gateway {
             action.operation === 'deny' ? 'deny' : 'approve', { always: action.operation === 'always' });
           return this.json(res, decided.status, decided.status === 200 ? { kind: 'payment', ...decided.body } : decided.body);
         }
-        const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (action.kind === 'open') {
           const target = String(action.target ?? '');
           if (!target) return this.json(res, 400, { error: 'open action has no target' });
@@ -9759,6 +9987,7 @@ export class Gateway {
         }
         // kind: 'run'
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
+        const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
         const rec = await this.reviewActions.start({
           taskId,
@@ -10091,7 +10320,7 @@ export class Gateway {
           && !(await this.authz.check(token, 'project:settings:write',
             { projectId: project.id, organizationId: project.organizationId, taskId })).ok)
           return this.json(res, 403, { error: 'Only someone who can change this project\'s explanation settings can use another endpoint' });
-        const apiKey = (await this.explanationApiKey(provider, project.organizationId ?? 'org_personal', project.id, taskId));
+        const apiKey = (await this.explanationApiKey(provider, { organizationId: project.organizationId ?? 'org_personal', projectId: project.id, taskId }));
         if (!apiKey) return this.json(res, 400, {
           error: `API key for ${provider} not found`,
           code: 'explanation_api_key_missing',
@@ -10696,16 +10925,12 @@ export class Gateway {
       }
       const paymentRequests = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests$/);
       if (paymentRequests && method === 'GET') {
-        // Each open one says whether the reader may decide it, by the rule decideSpend keeps (the permission engine).
-        const reader = await this.authz.principalOf(authRecord, token);
+        // Each open one says whether the reader may decide it, by the one answer decideSpend judges a click by (spendDecision).
         const requests = await store.listPaymentSpendRequests({ organizationId: paymentRequests[1]! });
         return this.json(res, 200, await __asyncCollections.map(requests, async (request: any) => {
           if (!['pending_approval', 'needs_funding'].includes(request.status)) return request;
-          const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
-          const decision = await this.authz.authorize(reader, { kind: 'decide-request', type: 'spend', verb: 'approve',
-            organizationId: paymentRequests[1]!, request, ...(card ? { card } : {}) } as never);
-          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow,
-            ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}) };
+          const { decision, waitingOn } = await api.spendDecision(token, authRecord, request);
+          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow, ...(waitingOn ? { waitingOn } : {}) };
         }));
       }
       const paymentTransactions = p.match(/^\/api\/organizations\/([^/]+)\/payments\/transactions$/);
@@ -10798,7 +11023,7 @@ export class Gateway {
         const routeRequest = async (asking: string, c: ServiceConnection) => {
           // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
           if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
-          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomy).
+          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomous-projects).
           // Best effort: people are told of the request either way.
           if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
             await api.routeConnectionRequest(token, c).catch((error: unknown) =>
@@ -11077,7 +11302,7 @@ export class Gateway {
             } else if (callerTaskId && ['disconnect', 'dismiss'].includes(action) && method === 'POST' && !c.ownerId && c.taskId
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
-              // an autonomous project's Authorizer among them (wiki features/autonomy).
+              // an autonomous project's Authorizer among them (wiki features/autonomous-projects).
               if (action === 'disconnect') {
                 const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
                 if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
@@ -11582,6 +11807,42 @@ export class Gateway {
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
           // A "once" that covers one turn covers this one (the turn the token is for).
           const turn = authRecord?.executionId;
+          // A person's own browser (a uid from person_browser): the value goes to their tavya extension only,
+          // which checks the field's own frame against the item's domains as it writes (wiki features/browser-extension § Vault logins).
+          const uid = b.uid === undefined || b.uid === null ? '' : String(b.uid).trim();
+          if (uid && String(b.selector ?? '').trim())
+            return this.json(res, 400, { error: 'give a uid (a field in a person’s browser, from person_browser take_snapshot) or a selector (your own browser), not both' });
+          if (!uid && !String(b.selector ?? '').trim())
+            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
+          if (uid) {
+            if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential with a uid is a task agent’s: call it with a task’s token' });
+            const browserUse = await this.authz.check(token, 'connection:use', requestedScope);
+            if (!browserUse.ok) return this.json(res, 403, { error: browserUse.reason ?? 'missing capability connection:use' });
+            if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
+            const role = callerIdentity.actor.kind === 'task-agent' ? String(callerIdentity.actor.role ?? 'do') : 'do';
+            const abort = new AbortController();
+            res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+            const answer = await this.personBrowser.fillCredential({ taskId: callerTaskId, role,
+              participant: authRecord?.participant ?? defaultParticipant(role as AgentRole), token, signal: abort.signal,
+              args: { uid, ...(b.page_id !== undefined ? { page_id: b.page_id } : {}), ...(b.person ? { person: b.person } : {}) } }, {
+              domains: item.domains, secret: field !== 'username',
+              mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
+              access: async () => {
+                const decision = await vault.access(caps, callerTaskId, item, 'use', { turn });
+                if (decision.status === 'granted') return undefined;
+                return await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why }) as Record<string, unknown>;
+              },
+              resolve: async () => {
+                if (field === 'username') return item.username!;
+                const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn });
+                if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
+                return field === 'totp'
+                  ? await vault.totp(item, { taskId: callerTaskId, principal })
+                  : await vault.resolveField(item, field as VaultFieldName, { taskId: callerTaskId, principal, mode: 'use' });
+              },
+            });
+            return this.json(res, 200, { ...answer, itemId: item.id });
+          }
           const decision = (await vault.access(caps, callerTaskId, item, 'use', { turn }));
           if (decision.status !== 'granted')
             return this.json(res, 200, (await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why })));
@@ -12420,6 +12681,8 @@ export class Gateway {
           String(b.account),
           String(b.code),
           resourceOrganizationId,
+          // Whoever completes the sign-in is its signer (a renewal runs in their browser, task #1624).
+          callerIdentity.actor.kind === 'interactive-human' ? `user:${callerIdentity.actor.userId}` : undefined,
         );
         await this.refreshLoginPool();
         const { configHome, ...safe } = result;
@@ -12453,6 +12716,7 @@ export class Gateway {
           modelProvider,
           authMethod: provider === 'opencode' ? openCodeSubscription(modelProvider)!.method : authMethod,
           force: b.force === true,
+          ...(callerIdentity.actor.kind === 'interactive-human' ? { by: `user:${callerIdentity.actor.userId}` } : {}),
         }, resourceOrganizationId);
         // Seed the config home's MCP baseline (SPEC §7.5/§3.4): the karmax platform
         // MCP (always) + an optional browser MCP. The scoped token is injected at
@@ -12488,10 +12752,14 @@ export class Gateway {
         const account = decodeURIComponent(loginMatch[2]!);
         if (method === 'DELETE') {
           await this.deps.configHomes.remove(provider, account, resourceOrganizationId);
+          await store.moveModelLoginAccount(modelLoginHandle(resourceOrganizationId, provider, account));
         } else {
           const b = await this.body(req);
           if (!b.account) return this.json(res, 400, { error: 'new account name required' });
           await this.deps.configHomes.rename(provider, account, String(b.account), resourceOrganizationId);
+          // The login's claude.ai account and signer follow it to its new name.
+          await store.moveModelLoginAccount(modelLoginHandle(resourceOrganizationId, provider, account),
+            { handle: modelLoginHandle(resourceOrganizationId, provider, String(b.account)), account: String(b.account) });
         }
         await this.refreshLoginPool();
         return this.json(res, 200, { ok: true });
@@ -12572,6 +12840,8 @@ export class Gateway {
       if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p) || /^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)
         || /^\/api\/organizations\/[^/]+\/relay-settings$/.test(p))
         return this.relayRoute(req, res, method, p, callerIdentity, token, authRecord);
+      const deviceStep = p.match(/^\/api\/user\/devices\/(browser|computer)\/(check|dismiss)$/);
+      if (deviceStep) return this.deviceStepRoute(res, method, callerIdentity, deviceStep[1] as 'browser' | 'computer', deviceStep[2] as 'check' | 'dismiss');
 
       // Git profiles: a person's development identity lives at /api/user/…;
       // organization profiles remain a distinct service/automation credential.
@@ -12756,7 +13026,12 @@ export class Gateway {
       if (resourcePath === '/api/credentials' && method === 'GET') {
         const projectId = url.searchParams.get('projectId') ?? undefined;
         const taskId = url.searchParams.get('taskId') ?? undefined;
-        const scopedProjectId = projectId ?? (taskId ? (await store.getTask(taskId))?.projectId : undefined);
+        // A task's credentials resolve under its own project's policy, as its turns do, asked by `taskId`
+        // alone too (#1633: the project's switches were left out). A `projectId` naming another project
+        // never reaches here (requestScope's conflict).
+        const scopedTask = taskId ? await store.getTask(taskId) : undefined;
+        if (taskId && !scopedTask) return this.json(res, 404, { error: 'task not found' });
+        const scopedProjectId = scopedTask?.projectId ?? projectId;
         const scopedOrganizationId = scopedProjectId
           ? (await store.getProject(scopedProjectId))?.organizationId ?? resourceOrganizationId
           : resourceOrganizationId;
@@ -12767,15 +13042,13 @@ export class Gateway {
           broker: this.deps.broker,
           organizationId: scopedOrganizationId,
         }));
-        const g = parsePolicy((await store.kvGet(credPolicyKey.organization(scopedOrganizationId))))
-          ?? (scopedOrganizationId === 'org_personal' ? parsePolicy((await store.kvGet(credPolicyKey.global()))) : undefined);
-        const pr = projectId ? parsePolicy((await store.kvGet(credPolicyKey.project(projectId)))) : undefined;
-        const tk = taskId ? parsePolicy((await store.kvGet(credPolicyKey.task(taskId)))) : undefined;
+        const { global: g, project: pr, task: tk } = await readPolicyLayers(async (key) => (await store.kvGet(key)),
+          scopedProjectId ? { organizationId: scopedOrganizationId, projectId: scopedProjectId, taskId } : { organizationId: scopedOrganizationId });
         const resolved = (layers: Parameters<typeof resolveCredentials>[1]) => ({
           enabled: resolveCredentials(creds, layers).map((c) => c.key),
         });
         const global = resolved({ global: g });
-        const project = projectId ? resolved({ global: g, project: pr }) : undefined;
+        const project = scopedProjectId ? resolved({ global: g, project: pr }) : undefined;
         const task = taskId ? resolved({ global: g, project: pr, task: tk }) : undefined;
         const { claudeSignInExpiresAt } = await import('../autonomy/config-homes.js');
         // Logins the provider signed out cannot run, but must stay visible so a
@@ -12795,18 +13068,37 @@ export class Gateway {
               ? `${accountsPath}/keys/${encodeURIComponent(c.provider)}/${encodeURIComponent(c.account)}` : undefined;
           return !!target && await may('PATCH', target) && await may('DELETE', target);
         };
+        // Which claude.ai account each login is signed in to, and who signed it in (task #1624).
+        const { signInPhase, signInWarningAt } = await import('../domain/model-login-sign-in.js');
+        const accounts = new Map((await store.modelLoginAccounts(scopedOrganizationId)).map((record) => [record.handle, record]));
+        const signerNames = new Map<string, string | undefined>();
+        const whose = async (c: { kind: string; provider: string; account?: string }) => {
+          const record = c.kind === 'login' && c.account ? accounts.get(modelLoginHandle(scopedOrganizationId, c.provider, c.account)) : undefined;
+          if (!record) return {};
+          const signer = record.signedInBy;
+          if (signer && !signerNames.has(signer)) signerNames.set(signer, (await store.userDisplayName(signer).catch(() => undefined)) ?? undefined);
+          return { signedInAs: { ...(record.accountEmail ? { email: record.accountEmail } : {}),
+            ...(record.accountOrganizationName ? { organization: record.accountOrganizationName } : {}) },
+            ...(signer && signerNames.get(signer) ? { signedInBy: signerNames.get(signer) } : {}),
+            ...(record.signedInAt ? { signedInAt: record.signedInAt } : {}) };
+        };
+        const now = Date.now();
         return this.json(res, 200, {
           credentials: await __asyncCollections.map([
             ...creds.map((c) => {
               const signInExpiresAt = c.kind === 'login' && c.provider === 'claude' && c.configHome
                 ? claudeSignInExpiresAt(c.configHome) : undefined;
+              // One rule (src/domain/model-login-sign-in.ts) for the `!`, the inbox notice and the event:
+              // past its deadline a sign-in is signed out, whatever its tokens still say.
+              const phase = signInExpiresAt ? signInPhase({ expiresAt: signInExpiresAt }, now) : 'ok';
               return { key: c.key, label: c.label, provider: c.provider, kind: c.kind, account: c.account,
-                ...(signInExpiresAt ? { signInExpiresAt } : {}) };
+                ...(signInExpiresAt ? { signInExpiresAt, signInWarningAt: signInWarningAt(signInExpiresAt) } : {}),
+                ...(phase === 'signed-out' ? { signedOut: true } : {}) };
             }),
             ...signedOut,
-          ], async (c) => ({ ...c, canManage: await canManage(c) })),
+          ], async (c) => ({ ...c, ...(await whose(c)), canManage: await canManage(c) })),
           global: { own: g ?? {}, ...global },
-          ...(projectId && project ? { project: { own: pr ?? {}, ...project } } : {}),
+          ...(project ? { project: { own: pr ?? {}, ...project } } : {}),
           ...(taskId && task ? { task: { own: tk ?? {}, ...task } } : {}),
         });
       }
@@ -13236,7 +13528,7 @@ export class Gateway {
     catch (error) { console.warn(`[karmax] could not give ${projectId} its CEO:`, error instanceof Error ? error.message : error); }
   }
 
-  /** Set a just-created project up to run itself (wiki features/autonomy). The
+  /** Set a just-created project up to run itself (wiki features/autonomous-projects). The
    * project stays when that fails; the answer says why, for its creator to retry
    * from the project (POST /api/projects/:id/autonomy). */
   private async autonomous(token: string, projectId: string, scope: AutonomyScope): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
@@ -14557,6 +14849,20 @@ export class Gateway {
    * Cards); the asking task's parent may still decline it. `always` (a
    * person's card) lets the asking task's person pay with it from now on.
    */
+  /**
+   * A refused decision on a request, in the audit log beside the other refusals (`http.denied.<capability>`,
+   * `http.denied.unauthenticated`, `http.denied.scope-conflict`): `http.denied.decide-request`, with what the
+   * person was refused and why in the engine's words, capabilities included (what they read names none: wiki
+   * features/permission-engine § Refusals). pramana#292's refusal left no trace.
+   */
+  private async auditDecisionRefusal(identity: CallerIdentity, subject: { type: string; verb: string; requestId: string; taskId?: string;
+    projectId?: string; organizationId?: string }, decision: Decision): Promise<void> {
+    const scope = subject.projectId ? `project:${subject.projectId}` : subject.organizationId ? `organization:${subject.organizationId}` : 'global';
+    await this.deps.authorization?.audit(actorPrincipal(identity.actor), 'http.denied.decide-request', scope, { ...subject,
+      reason: decision.reasons.filter((reason) => !reason.ok).map((reason) => reason.text).join('; ') || decision.missing?.text || 'refused',
+      ...(decision.missing?.capability ? { missing: decision.missing.capability } : {}), ...identityAuditDetail(identity) }).catch(() => undefined);
+  }
+
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
     decision: 'approve' | 'deny', opts: { always?: boolean;
       /** An Authorizer's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
@@ -14580,11 +14886,18 @@ export class Gateway {
     const gone = card ? await budget.retireUnreachable(request, card) : undefined;
     if (gone) return { status: 200, body: { result: gone, resumed: false } };
     let principal = actorPrincipal(identity.actor);
-    // Who decides is the engine's (src/platform/authz/rules/requests.ts), as the request's buttons show it.
-    const decider = await this.authz.principalOf(caller, token);
-    const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: decision,
-      organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
-    if (!judged.allow) return { status: 403, body: { error: await this.authz.refusal(decider, judged) } };
+    // Who decides is the engine's (src/platform/authz/rules/requests.ts), by the one answer every Approve is drawn by.
+    const { asker: decider, decision: judged, linked } = await this.deps.api!.spendDecision(token, caller, request,
+      { verb: decision, ...(card ? { card } : {}) });
+    if (!judged.allow) {
+      await this.auditDecisionRefusal(identity, { type: 'spend', verb: decision, requestId: request.id, taskId: request.taskId,
+        projectId: request.projectId, organizationId: request.organizationId }, judged);
+      // Someone who may not read its task learns nothing of it (wiki features/public-projects § Zero leakage).
+      if (!(await this.authz.check(token, 'task:read', { taskId: request.taskId })).ok) return { status: 404, body: { error: 'Not found' } };
+      const refusal = await this.authz.refusal(decider, judged);
+      return { status: 403, body: { error: linked ? `${refusal} Open it in your ${linked.name} window.` : refusal,
+        ...(linked ? { linkedDecider: linked } : {}) } };
+    }
     // A task never widens its own reach: neither it nor a task above it lets its request use a card it
     // asked for, or answers "always"; the asking task never approves its own payment at all.
     if (decision === 'approve') {
@@ -15027,6 +15340,22 @@ export class Gateway {
     return this.json(res, 200, await this.relayView(userId));
   }
 
+  /**
+   * A person's one step for their browser or computer (wiki features/person-devices § The ask):
+   * - `POST /api/user/devices/:kind/check` ("I did it"): tavya looks again; 200 once a device of
+   *   theirs of that kind is online (the step ticks and its tasks wake), else 409 saying what is missing;
+   * - `POST /api/user/devices/:kind/dismiss` ("Not now"): put aside, every waiting task carries on without it.
+   * Only the person themself, never an agent: they say what happened on their own computer.
+   */
+  private async deviceStepRoute(res: http.ServerResponse, method: string, identity: CallerIdentity, kind: 'browser' | 'computer', action: 'check' | 'dismiss') {
+    if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
+    if (identity.actor.kind !== 'interactive-human') return this.json(res, 403, { error: 'Only the person whose device it is can say what they did on it.' });
+    const userId = requireHumanSubject(identity).userId;
+    if (action === 'dismiss') return this.json(res, 200, { ok: true, told: await this.personDevices.putAside(userId, kind) });
+    const checked = await this.personDevices.check(userId, kind);
+    return checked.done ? this.json(res, 200, { ok: true }) : this.json(res, 409, { error: checked.text });
+  }
+
   /** What a person's profile shows of their relay. */
   private async relayView(userId: string) {
     const store = this.deps.store;
@@ -15451,7 +15780,7 @@ export class Gateway {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
     }
-    // An autonomous project's Authorizer decides it when it may (wiki features/autonomy).
+    // An autonomous project's Authorizer decides it when it may (wiki features/autonomous-projects).
     // Best effort: people are told of the request either way, so a failure to call
     // the Authorizer in never refuses the agent's request.
     if (raised && typeof this.deps.api?.routeCredentialRequest === 'function')
@@ -15470,6 +15799,23 @@ export class Gateway {
    * The browser is always the calling task's own, never one the agent names
    * (AU-14): its world's, or on the host the one its agent launched.
    */
+  /**
+   * Whether a vault item may be typed into `owner`'s own browser: the value lands in their page, where they can read it
+   * (devtools), so only an item they may see themselves — their own, or one their reveal right covers (credential:reveal,
+   * or a project's own item for its maintainers). The refusal's words otherwise, pointing to the task's own browser.
+   */
+  private async personMayFill(item: VaultItem, owner: string, ownerName: string, organizationId: string): Promise<string | undefined> {
+    const no = `${ownerName} can’t see “${item.label}” themselves, and typing it into their browser would show it to them. `
+      + 'Fill it in your own browser instead: fill_credential with a selector (your browser goes through their computer’s connection when a site turns it away).';
+    if (item.ownerUserId) return item.ownerUserId === owner ? undefined : no;
+    const authorization = this.deps.authorization;
+    if (!authorization) return no;
+    const held = await authorization.capabilities(`user:${owner}`, item.ownerProjectId, organizationId);
+    if (!ownerAuthority(held, 'reveal', item.ownerProjectId, item.ownerProjectId)) return no;
+    if (await operatorOutside(this.deps.store, `user:${owner}`, organizationId)) return no;
+    return undefined;
+  }
+
   private async fillCredential(callerTaskId: string | undefined, args: {
     selector: string; expectDomains?: string[]; resolveText: () => string | Promise<string>;
   }): Promise<string> {
@@ -15517,7 +15863,11 @@ export class Gateway {
     const { vault, item, taskId } = args;
     const h = item.handover!;
     const owner = (item.ownerUserId && (await this.deps.store.userDisplayName(item.ownerUserId))) || 'its owner';
-    const again = `ask ${owner} to give it again from their browser (the tavya extension: Give this sign-in)`;
+    // Their browser away (or never set up): they cannot give it again until it is back, so the one step asks for that.
+    const browserHere = !!item.ownerUserId && this.browserHub.online(item.ownerUserId).some((c) => c.helloAt !== undefined);
+    const again = browserHere || !item.ownerUserId ? `ask ${owner} to give it again from their browser (the tavya extension: Give this sign-in)`
+      : `${owner}’s browser is not connected to tavya, so they cannot give it again yet: call person_browser {"action": "ask_person", "person": "${item.ownerUserId}", `
+        + `"why": "Give this task your ${h.site} sign-in again"}: they get one step to install or open the extension, and this task is woken when it is back`;
     const task = await this.deps.store.getTask(taskId);
     const route = !!task && browseViaOf(await this.deps.store.effectiveTaskConfig(task.projectId, taskId).catch(() => undefined)) !== 'off';
     const computer = await this.taskComputer(taskId);
@@ -17460,7 +17810,7 @@ export class Gateway {
     }
   }
 
-  private async requestScope(pathname: string, url: URL): Promise<{ projectId?: string; taskId?: string; organizationId?: string; conflict?: string }> {
+  private async requestScope(pathname: string, url: URL): Promise<{ projectId?: string; taskId?: string; organizationId?: string; conflict?: string; fromRecord?: boolean }> {
     // Routes whose only identifier is a bare record id still belong to exactly
     // one project. Resolving that project here is what arms the tenant guard in
     // `TokenAuthority.check` — without it a `task:edit` token from any project
@@ -17476,8 +17826,13 @@ export class Gateway {
     const artifactRecord = artifact ? (await this.deps.store.getPromotedArtifact(artifact)) : undefined;
     const previewId = pathname.match(/^\/api\/preview-leases\/([^/]+)/)?.[1];
     const previewRecord = previewId ? (await this.deps.store.previewLease(previewId)) : undefined;
+    // A request decided by its id alone is scoped by its own record (decisionRecordScope).
+    const decided = await this.decisionRecordScope(pathname,
+      pathname.match(/^\/api\/organizations\/([^/]+)/)?.[1] ?? url.searchParams.get('organizationId') ?? undefined);
+    const queryTask = url.searchParams.get('taskId') ?? undefined;
+    if (decided?.taskId && queryTask && queryTask !== decided.taskId) return { conflict: 'taskId does not match the addressed record' };
     const taskId = pathname.match(/^\/api\/tasks\/([^/]+)/)?.[1] ?? artifactRecord?.taskId ?? previewRecord?.taskId
-      ?? url.searchParams.get('taskId') ?? undefined;
+      ?? decided?.taskId ?? queryTask;
     // A record the request addresses decides its own tenant. `?projectId=` and
     // `?organizationId=` only name a scope for routes that address none: letting
     // them outrank a task's own project handed any caller the right to read and
@@ -17488,16 +17843,61 @@ export class Gateway {
     const recordProject = (tagId ? (await this.deps.store.getTag(tagId))?.projectId : undefined)
       ?? (viewRecord?.projectId || undefined)
       ?? (templateRecord?.projectId || undefined)
-      ?? (taskId ? await this.deps.store.taskProjectIdAsync(taskId) : undefined);
+      ?? (taskId ? await this.deps.store.taskProjectIdAsync(taskId) : undefined)
+      ?? decided?.projectId;
     const queryProject = url.searchParams.get('projectId') ?? undefined;
     const projects = [recordProject, pathProject, queryProject].filter((value): value is string => Boolean(value));
     if (new Set(projects).size > 1) return { conflict: 'projectId does not match the addressed record' };
     const resolvedProjectId = projects[0];
     const projectOrganization = resolvedProjectId ? await this.deps.store.projectOrganizationAsync(resolvedProjectId) : undefined;
     const organizations = [pathname.match(/^\/api\/organizations\/([^/]+)/)?.[1], url.searchParams.get('organizationId') ?? undefined,
-      projectOrganization, viewRecord?.organizationId, templateRecord?.organizationId].filter((value): value is string => Boolean(value));
+      projectOrganization, viewRecord?.organizationId, templateRecord?.organizationId, decided?.organizationId].filter((value): value is string => Boolean(value));
     if (new Set(organizations).size > 1) return { conflict: 'organizationId does not match the addressed record' };
-    return { projectId: resolvedProjectId, organizationId: organizations[0], ...(taskId ? { taskId } : {}) };
+    return { projectId: resolvedProjectId, organizationId: organizations[0], ...(taskId ? { taskId } : {}), ...(decided ? { fromRecord: true } : {}) };
+  }
+
+  /**
+   * The scope of a request decided by its id alone, from its own record (wiki
+   * features/permission-engine § A decision's scope): a spend's, a vault
+   * credential's, an app account's, a computer's (browsing relay), a
+   * permission's, an authorization's or a repository's. A browser session is
+   * scoped by what its address names, and with nothing named holds only the
+   * person's site-wide grants: an organization's owner, a superadmin there and
+   * nowhere else, was refused their own Approve (pramana#292, 2026-12-20), and a
+   * project's maintainer is refused whatever it holds only in its project.
+   * The routes that read an organization's requests say which (`?organizationId=`);
+   * a spend and a relay request are found by id.
+   */
+  private async decisionRecordScope(pathname: string, organizationId: string | undefined)
+    : Promise<{ taskId?: string; projectId?: string; organizationId?: string } | undefined> {
+    const store = this.deps.store;
+    const id = (pattern: RegExp) => { const raw = pathname.match(pattern)?.[1]; return raw ? decodeURIComponent(raw) : undefined; };
+    const scoped = (record: { taskId?: string; projectId?: string; organizationId?: string } | undefined) => record
+      ? { ...(record.taskId ? { taskId: record.taskId } : {}), ...(record.projectId ? { projectId: record.projectId } : {}),
+        ...(record.organizationId ? { organizationId: record.organizationId } : {}) }
+      : undefined;
+    const spend = id(/^\/api\/(?:organizations\/[^/]+\/)?payments\/requests\/([^/]+)\/(?:approve|deny|route|failed|release)$/);
+    if (spend) return scoped(await store.getPaymentSpendRequest(spend).catch(() => undefined));
+    const relay = id(/^\/api\/relay\/requests\/([^/]+)\/(?:allow|deny)$/);
+    if (relay) return scoped(await (await import('../platform/relays.js')).relayRequest(store, relay).catch(() => undefined));
+    if (!organizationId) return undefined;
+    const vault = id(/^\/api\/vault\/requests\/([^/]+)\/resolve$/);
+    if (vault) return scoped((await new VaultItems(store, undefined, undefined, organizationId).requests().catch(() => [])).find((request) => request.id === vault));
+    const connection = id(/^\/api\/connections\/([^/]+)\/(?:allow|dismiss)$/);
+    if (connection) {
+      const record = await this.connections()?.get(organizationId, connection).catch(() => undefined);
+      return record?.taskId ? { taskId: record.taskId } : undefined;
+    }
+    const permission = id(/^\/api\/permission-requests\/([^/]+)\/resolve$/);
+    if (permission) return scoped((await new PermissionRequests(store, organizationId).requests().catch(() => [])).find((request) => request.id === permission));
+    const authorization = id(/^\/api\/authorization-requests\/([^/]+)\/resolve$/);
+    if (authorization) {
+      const record = (await new AuthorizationRequests(store, organizationId).requests().catch(() => [])).find((request) => request.id === authorization);
+      return record ? { projectId: record.projectId } : undefined;
+    }
+    const repository = id(/^\/api\/repository-access-requests\/([^/]+)\/resolve$/);
+    if (repository) return scoped(await (await import('../integrations/repository-access.js')).repositoryAccessRequest(store, organizationId, repository));
+    return undefined;
   }
   private async sendWebResponse(res: http.ServerResponse, response: Response) {
     const body = Buffer.from(await response.arrayBuffer());
@@ -18099,7 +18499,7 @@ export class Gateway {
     // features/error-reports). Other 5xx name a cause of their own (busy, a
     // provider down) and are answered as such.
     if (status === 500) reportError({ kind: 'request', error: e,
-      where: `${req?.method ?? 'request'} ${routeTemplate((req?.url ?? '').split('?')[0] ?? '')}` });
+      where: req ? routeTemplate(req.method, routedUrl(req.url)?.pathname ?? '/').route : 'request' });
     // Too late for an answer of its own: end the response, so the client is
     // not left waiting for the socket to time out.
     if (res.headersSent) { res.destroy(); return; }
@@ -18614,10 +19014,18 @@ async function cleanupExpiredResourceUploads(store: Store,
   }
 }
 
-/** A request's path with its ids taken out, so one route's failures group as one. */
-function routeTemplate(path: string): string {
-  return path.split('/').map((segment) => /^[a-z]{2,12}_[a-z0-9]{8,}$/i.test(segment) || /^\d+$/.test(segment)
-    || /^[0-9a-f-]{16,}$/i.test(segment) ? ':id' : segment).join('/').slice(0, 200);
+/** A `from`/`to` of /api/metrics/latency: epoch ms or an ISO time. */
+function latencyTime(value: string): number | undefined {
+  const at = /^\d+$/.test(value) ? Number(value) : Date.parse(value);
+  return Number.isSafeInteger(at) && at >= 0 ? at : undefined;
+}
+
+/** A `step` of /api/metrics/latency: `5m`, `1h`, `1d` or milliseconds; null when it is none. */
+function latencyDuration(value: string): number | null {
+  const match = /^(\d+)(m|h|d)?$/.exec(value.trim());
+  if (!match) return null;
+  const ms = Number(match[1]) * (match[2] === 'd' ? 86_400_000 : match[2] === 'h' ? 3_600_000 : match[2] === 'm' ? 60_000 : 1);
+  return ms > 0 && Number.isSafeInteger(ms) ? ms : null;
 }
 
 /** `?attempt=`: which attempt of the task `?task=` names, counted from 1. */
@@ -18658,3 +19066,8 @@ async function firstBytes(read: { stream: Readable; done: Promise<void> }): Prom
   await read.done;
   return Buffer.concat(chunks);
 }
+
+/** Console addresses every account has (wiki features/apps-multi-account): a link to one opens in the account in front. */
+const LINK_PAGES = new Set(['inbox', 'profile', 'installation', 'invite', 'device', 'oauth', 'dashboard', 'settings', 'organization', 'projects']);
+/** An organization's own pages beside its projects (`/<org>/settings`): seeing them is belonging to it. */
+const ORGANIZATION_PAGES = new Set(['settings', 'insights', 'dashboard', 'files', 'memory', 'wiki', 'inbox', 'profile']);

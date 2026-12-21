@@ -18,6 +18,7 @@ import { SUB_TASK_ACTIONS, type SubTaskAction } from '../domain/types.js';
 import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
+import { claudeCodeExecutableOption } from './provider-cli.js';
 
 /**
  * Deterministic mock agent for hermetic tests. It executes simple directives
@@ -182,7 +183,7 @@ async function inputLost(): Promise<Error> {
     await new Promise<void>((resolve) => stop.signal.addEventListener('abort', () => resolve(), { once: true }));
   }
   try {
-    for await (const message of query({ prompt: prompt(), options: { abortController: stop,
+    for await (const message of query({ prompt: prompt(), options: { abortController: stop, ...claudeCodeExecutableOption(),
       spawnClaudeCodeProcess: (spawned) => (child = new RemoteSpawnedProcess(world, 'agent', '/workspace', {}, spawned.signal)) as unknown as SpawnedProcess } }))
       if (message.type === 'assistant') followUp();
     return new Error('the agent ended although its input failed');

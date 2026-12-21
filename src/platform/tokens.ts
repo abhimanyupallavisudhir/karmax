@@ -232,6 +232,9 @@ export interface MintArgs {
   approvals?: Array<Approval & { by: string }>;
   /** Projects of the grant others approved for it (`personBound.beyondProjects`). */
   beyondPersonProjects?: string[];
+  /** Who holds the token: the task's agent (the default), or tavya itself acting about the task (an
+   * Authorizer call). Never read from `principal`, which says whose authority it carries. */
+  bearer?: 'agent' | 'system';
 }
 
 export class TokenAuthority {
@@ -639,6 +642,8 @@ export class TokenAuthority {
       || parent.delegationId && !(await this.delegationDescendsFrom(delegation, parent.delegationId))))
       throw new Error('child token human delegation does not descend from its parent token');
     const grantorCaps = parent ? attenuate(args.grantorCaps, parent.caps) : args.grantorCaps;
+    const system = args.bearer === 'system';
+    if (system && !args.principal.startsWith('system:')) throw new Error('only a system principal mints a token tavya itself holds');
     const expiresAt = Math.min(Date.now() + (args.ttlMs ?? 24 * 60 * 60 * 1000), parent?.expiresAt ?? Number.MAX_SAFE_INTEGER);
     const record: ScopedToken = {
       id,
@@ -659,8 +664,12 @@ export class TokenAuthority {
       executionAttempt: args.executionAttempt,
       executionRunId: args.executionRunId,
       worldGeneration: args.worldGeneration,
-      kind: args.principal.startsWith('system:') ? 'system' : 'agent',
-      actor: args.principal.startsWith('system:')
+      // Its kind and actor say who holds it, not who granted it: a task a trigger started carries
+      // `system:triggers` as its principal, and so does every task its agents create, yet each turn's
+      // token is held by that task's agent (tavya-error 8575fa6d74aa8edf: read as tavya's own, it was
+      // refused the person's relay, and escaped every rule for agents).
+      kind: system ? 'system' : 'agent',
+      actor: system
         ? { kind: 'system', principal: args.principal }
         : { kind: 'task-agent', taskId: args.taskId, profileId: args.profileId, role: args.role },
       ...(args.externalIdentities ? { externalIdentities: args.externalIdentities } : {}),

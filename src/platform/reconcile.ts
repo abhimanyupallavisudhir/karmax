@@ -4,6 +4,7 @@ import { TerminatedFailure } from '@temporalio/common';
 import { Store } from '../store/db.js';
 import { TaskView, TaskRecord } from '../domain/types.js';
 import { withTimeout } from '../util/timeout.js';
+import { queryLiveView, withoutConversation } from './live-view.js';
 import { innermostMessage } from '../domain/failure-text.js';
 import { notifyChildSettlement } from './child-settlement.js';
 import { lifecycleReplacementInFlight, lifecycleReplacementKey } from './lifecycle-replacement.js';
@@ -114,7 +115,7 @@ export async function reconcileTasks(store: Store, client: Client): Promise<{ ch
               // A failed probe/signal is transient; it must not fall into the
               // outer workflow-not-found handler and falsely fail this task.
               try {
-                const live = await withTimeout(handle.query('view') as Promise<TaskView>, DESCRIBE_TIMEOUT_MS);
+                const live = await withTimeout(queryLiveView(handle), DESCRIBE_TIMEOUT_MS);
                 if (live.stage === 'escalated' && live.error?.includes(TURN_COLLISION)
                   && !live.state.cancelled && !live.pointOfNoReturnPassed) {
                   await withTimeout(handle.signal('retry'), DESCRIBE_TIMEOUT_MS);
@@ -130,13 +131,14 @@ export async function reconcileTasks(store: Store, client: Client): Promise<{ ch
           // own acknowledged provider cleanup inside the workflow itself.
           const minor = Number(String(t.workflowVersion ?? '').split('.')[1] ?? 0);
           if (base.stage === 'setup' && ['software-dev', 'goal'].includes(t.workflow) && minor < 26) {
-            const live = await withTimeout(handle.query('view') as Promise<TaskView>, DESCRIBE_TIMEOUT_MS)
+            const live = await withTimeout(queryLiveView(handle), DESCRIBE_TIMEOUT_MS)
               .catch(() => undefined);
             if (live?.state?.cancelled) {
               await handle.terminate('cancelled Setup did not settle').catch(() => undefined);
               for (const lease of (await store.worldLeasesForTask(t.id))) (await store.releaseWorldLease(String(lease.id)));
+              // Status only: the stored conversation is the task's (live-view.ts).
               (await settle(t.id, {
-                ...live,
+                ...withoutConversation(live),
                 stage: 'cancelled',
                 status: 'cancelled',
                 waitingFor: undefined,

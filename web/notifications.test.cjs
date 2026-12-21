@@ -51,7 +51,7 @@ global.nativeApp = () => false;
 global.storeApp = () => false;
 // Not an iPhone Safari tab (push-and-voice.browser.test.ts covers that line).
 global.homeScreenForPush = () => false;
-for (const name of ['urgencyRank', 'notifyPrefs', 'setNotifyPref', 'inboxArrivals', 'announceInbox',
+for (const name of ['urgencyRank', 'notifyPrefs', 'setNotifyPref', 'inboxArrivals', 'inboxListedAt', 'arrivalGroup', 'announceInbox',
   'notificationSoundPrefs', 'siteName', 'showSystemNotification', 'unlockNotificationAudio', 'inboxEventChanges', 'playNotificationSound', 'inboxRowLabel', 'inboxTitle', 'policyTip', 'notificationsCard']) eval(extractFn(name));
 Object.assign(global, require('../tests/helpers/console-glossary.cjs')(policyTip));
 
@@ -95,6 +95,16 @@ const seenAt = new Map([['a', { rank: urgencyRank('critical'), at: 1 }]]);
 ok(inboxArrivals(seenAt, [item('a', 'critical')]).length === 0, 'the same ask, unchanged, stays quiet');
 ok(inboxArrivals(seenAt, [{ ...item('a', 'critical'), createdAt: 2 }]).length === 1, 'a new ask on the same row announces again');
 ok(inboxArrivals(seenAt, [{ ...item('a', 'critical', false), createdAt: 2 }]).length === 0, 'unless it is already read');
+// #1673: a row the page had not seen is new only if listed after the newest row it had read of that inbox:
+// an old row the newest-200 window lets back in (another left it) is old news.
+const HOUR = 3_600_000, NOW = 1_800_000_000_000;
+const row = (id, createdAt, extra = {}) => ({ ...item(id, 'low'), organizationId: 'org', createdAt, ...extra });
+const read = new Map([['n', { rank: 0, at: NOW, group: 'org' }], ['m', { rank: 0, at: NOW - HOUR, group: 'org' }]]);
+ok(inboxArrivals(read, [row('old', NOW - 30 * 24 * HOUR)]).length === 0, 'an old row sliding into the window is not announced');
+ok(inboxArrivals(read, [row('new', NOW + 1)]).length === 1, 'a row listed after what the page read is announced');
+ok(inboxArrivals(read, [row('late', NOW - 60_000)]).length === 1, 'a row committed a moment after a newer one still arrives');
+ok(inboxArrivals(read, [row('held', NOW - 6 * 60_000, { listedAt: NOW + 1 })]).length === 1, 'a row held for an Authorizer arrives when it is listed');
+ok(inboxArrivals(read, [row('other', NOW - 30 * 24 * HOUR, { organizationId: 'other' })]).length === 1, 'each organization is measured against its own inbox');
 for (const type of ['task.escalated', 'credential.approval-resolved', 'review.requested', 'task.assigned'])
   ok(inboxEventChanges({ type }), `${type} refreshes delivery`);
 ok(!inboxEventChanges({ type: 'agent.output' }), 'streaming tokens do not reload the inbox');
@@ -148,6 +158,15 @@ await showSystemNotification({ id: 'z', urgency: 'critical', kind: 'escalated' }
 ok(shown[0].title === 'tavya', 'an ask with no task title falls back to the product name, spelled right');
 ok(blips.length === 2 && blips.every((tone) => tone === 880),
   `one sound per batch, at the loudest level that arrived (got ${blips.join(',')})`);
+shown.length = 0;
+blips.length = 0;
+// pramana#231: a reply that asked nothing is news, listed in the bell and For me, never announced.
+announceInbox([{ ...item('n', 'critical'), kind: 'mentioned', actionable: false }]);
+await settle();
+ok(shown.length === 0 && blips.length === 0, 'news neither pops up nor sounds, whatever its urgency');
+announceInbox([{ ...item('m', 'critical'), kind: 'mentioned', actionable: true }]);
+await settle();
+ok(shown.map((n) => n.title).join(',') === 'Task m', 'a mention that asks still pops up');
 
 // A quieter batch is a quieter sound, and only if that level asked for one.
 blips.length = 0;

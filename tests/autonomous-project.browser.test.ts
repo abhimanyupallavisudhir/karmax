@@ -5,7 +5,7 @@ import { closeConsoleBrowser, consolePage, signedIn, type ApiCall } from './help
 
 afterAll(closeConsoleBrowser);
 
-// "Fully autonomous" on New project and New organization (wiki features/autonomy):
+// "Fully autonomous" on New project and New organization (wiki features/autonomous-projects):
 // Create sends the flag and opens the co-ordinator, whose draft says what it is,
 // where to set things up first, and that running it starts everything.
 

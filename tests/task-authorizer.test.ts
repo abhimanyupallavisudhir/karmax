@@ -254,6 +254,73 @@ describe.each(storeBackends)('task Authorizer ($name)', ({ open }) => {
     expect(result.audience).toEqual([`task:${ceo.id}`]);
   });
 
+  it('@creator walks the creator chain: every working agent above it, nearest first, the person only once none works (#1610)', async () => {
+    const f = await fixture();
+    const ceo = await f.started('owner');
+    const b = await f.store.createTask({ projectId: f.project.id, title: 'B', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'task-agent', taskId: ceo.id, role: 'do' }, params: { prompt: 'x' } });
+    const c = await f.store.createTask({ projectId: f.project.id, title: 'C', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'task-agent', taskId: b.id, role: 'do' }, params: { prompt: 'x' } });
+    // B ended, the CEO works: the CEO, not the person.
+    await f.view(b.id, 'done', 'done');
+    let nominees = await authorizerNominees(f.store, c, ['@creator']);
+    expect(nominees).toMatchObject({ tasks: [ceo.id], chain: [ceo.id] });
+    expect([...nominees.users.keys()]).toEqual([]);
+    // Both work: nearest first.
+    await f.view(b.id);
+    expect((await authorizerNominees(f.store, c, ['@creator'])).chain).toEqual([b.id, ceo.id]);
+    // A task also named by `task:` is asked whenever it can grant, not only as the nearest.
+    expect((await authorizerNominees(f.store, c, ['@creator', `task:${ceo.id}`])).chain).toEqual([b.id]);
+    // None works: the person they acted for.
+    await f.view(b.id, 'done', 'done');
+    await f.view(ceo.id, 'done', 'done');
+    nominees = await authorizerNominees(f.store, c, ['@creator']);
+    expect(nominees.tasks).toEqual([]);
+    expect(nominees.chain).toBeUndefined();
+    expect([...nominees.users.keys()]).toEqual(['owner']);
+  });
+
+  it('asks only the nearest working agent above that can grant it; none can, everyone who can, as before', async () => {
+    const f = await fixture();
+    const ownerAuthority = async () => ({ _authorization: { level: 'owner', scope: 'organization', organizationId: f.organization.id,
+      principal: 'user:owner', capabilities: await f.authorization.capabilities('user:owner', f.project.id, f.organization.id) } });
+    const developerAuthority = async () => ({ _authorization: { level: 'developer', scope: 'organization', organizationId: f.organization.id,
+      principal: 'user:owner', capabilities: await developerCaps(f) } });
+    const ceo = await f.started('owner');
+    const b = await f.store.createTask({ projectId: f.project.id, title: 'B', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'task-agent', taskId: ceo.id, role: 'do' }, params: { prompt: 'x' } });
+    await f.view(b.id);
+    const child = async () => {
+      const c = await f.store.createTask({ projectId: f.project.id, title: 'C', workflow: 'software-dev', workflowVersion: '1.30.0',
+        createdBy: { kind: 'task-agent', taskId: b.id, role: 'do' }, params: { prompt: 'x' } });
+      await f.view(c.id);
+      await f.store.claimTaskStart(c.id, { authorizer: ['@creator'] }, 'start');
+      return c;
+    };
+    const ask = async () => {
+      const c = await child();
+      const result = await f.api.requestPermission(await f.agent(c.id, 'owner', await developerCaps(f)), { capabilities: ['review:approve'], reason: 'Approve' });
+      const [request] = await f.permissions().requests({ taskId: c.id });
+      return { result, request: request! };
+    };
+    // B can't grant it, the CEO above can: the CEO alone.
+    await f.store.patchTaskParams(b.id, await developerAuthority());
+    await f.store.patchTaskParams(ceo.id, await ownerAuthority());
+    let { result } = await ask();
+    expect(result.audience).toEqual([`task:${ceo.id}`]);
+    // Both can: B, the nearest, alone.
+    await f.store.patchTaskParams(b.id, await ownerAuthority());
+    ({ result } = await ask());
+    expect(result.audience).toEqual([`task:${b.id}`]);
+    // Neither can: everyone who can, as before the chain.
+    await f.store.patchTaskParams(b.id, await developerAuthority());
+    await f.store.patchTaskParams(ceo.id, await developerAuthority());
+    const none = await ask();
+    expect(none.result.audience).toEqual(['@maintainers']);
+    expect(none.request.authorizerRoute).toMatchObject({ field: ['@creator'], asked: [], fallback: true });
+    expect(none.request.authorizerRoute!.unable).toEqual(expect.arrayContaining([`task:${b.id}`, `task:${ceo.id}`]));
+  });
+
   it('(b) a task’s own agents cannot change its Authorizer; (c) nor name a task they may not edit; nor someone without task:edit', async () => {
     const f = await fixture();
     const task = await f.started('dev');
@@ -271,6 +338,23 @@ describe.each(storeBackends)('task Authorizer ($name)', ({ open }) => {
     expect((await f.api.setTaskAuthorizer(await f.human('owner'), task.id, [`task:${owners.id}`])).authorizer).toEqual([`task:${owners.id}`]);
     // null: back to what it started with.
     expect(await f.api.setTaskAuthorizer(await f.human('dev'), task.id, null)).toMatchObject({ authorizer: null, effective: ['@creator'] });
+  });
+
+  it('a task a trigger started: its own agents are agents too, whoever granted their authority (tavya-error 8575fa6d74aa8edf)', async () => {
+    const f = await fixture();
+    const task = await f.started('dev');
+    const held = await f.authorization.capabilities('user:dev', f.project.id, f.organization.id);
+    // `system:triggers` passes from a trigger's task to every task its agents create.
+    const { token, record } = await f.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: 'system:triggers',
+      projectId: f.project.id, organizationId: f.organization.id, ceiling: held, grantorCaps: held });
+    expect(record).toMatchObject({ kind: 'agent', actor: { kind: 'task-agent', taskId: task.id, role: 'do' } });
+    await expect(f.api.setTaskAuthorizer(token, task.id, ['user:owner'])).rejects.toThrow(/own agents/);
+    // Only tavya's own calls about a task say so.
+    const call = await f.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: 'system:avatar-call', bearer: 'system',
+      projectId: f.project.id, organizationId: f.organization.id, ceiling: [], grantorCaps: [] });
+    expect(call.record).toMatchObject({ kind: 'system', actor: { kind: 'system', principal: 'system:avatar-call' } });
+    await expect(f.tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:dev', bearer: 'system',
+      ceiling: [], grantorCaps: [] })).rejects.toThrow(/system principal/);
   });
 
   it('a held task’s authorization goes to its Authorizer, and an opted-in person acting for it approves at once', async () => {

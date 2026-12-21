@@ -209,6 +209,49 @@ describe('task history API', () => {
   });
 });
 
+describe('find in a task\'s steps (the console\'s find bar)', () => {
+  it('finds tool calls or reasoning as text, for a reader of the conversation only, never a secret', async () => {
+    const f = await fixture();
+    const t = await f.task(f.work.id, 'Find');
+    await f.store.kvSet(`secretref:${t.intentId ?? t.id}:handle:h-secret`, '1');
+    const step = (ts: number, id: string, kind: string, title: string, detail?: string) => f.store.appendEvent({ type: 'agent.activity', taskId: t.id, ts,
+      payload: { role: 'do', turnId: 'turn-a', attempt: 1, id, kind, phase: 'completed', title, ...(detail ? { detail } : {}) } });
+    await step(f.T, 'cmd-1', 'command', 'npm test', 'Narwhal passed; narwhal again');
+    await step(f.T + 1, 'think-1', 'reasoning', 'The narwhal tusk is a tooth');
+    await step(f.T + 2, 'note-1', 'message', 'Checking the narwhal next.');
+    await step(f.T + 3, 'leak-1', 'command', 'echo', `token ${SECRET}`);
+    const h = await stubGateway({ store: f.store, tokens: f.tokens, api: f.api, client: f.client });
+    try {
+      const get = async (url: string, token: string) => {
+        const res = await fetch(`${h.base}${url}`, { headers: { authorization: `Bearer ${token}` } });
+        return { status: res.status, body: await res.json() as any };
+      };
+      const owner = await f.person('owner', f.work.id);
+      const tools = await get(`/api/tasks/${t.id}/history/find?q=NARWHAL&in=tools`, owner);
+      expect(tools).toMatchObject({ status: 200, body: { more: false, hits: [{ kind: 'command', count: 2, turn: 'turn-a/1', step: 'cmd-1', role: 'do' }] } });
+      const words = await get(`/api/tasks/${t.num}/history/find?q=narwhal&in=reasoning`, owner);
+      expect(words.body.hits.map((hit: any) => [hit.kind, hit.step])).toEqual([['reasoning', 'think-1'], ['message', 'note-1']]);
+      expect((await get(`/api/tasks/${t.id}/history/find?q=narwhal&in=tools,reasoning`, owner)).body.hits).toHaveLength(3);
+      // Text, not words: a part of one is found.
+      expect((await get(`/api/tasks/${t.id}/history/find?q=arwh&in=tools`, owner)).body.hits).toHaveLength(1);
+      // Secrets are redacted in the index, so a secret is never found (no oracle for it).
+      expect((await get(`/api/tasks/${t.id}/history/find?q=${encodeURIComponent(SECRET)}&in=tools`, owner)).body.hits).toEqual([]);
+      expect((await get(`/api/tasks/${t.id}/history/find?q=narwhal`, owner)).status).toBe(400);
+      expect((await get(`/api/tasks/${t.id}/history/find?q=narwhal&in=files`, owner)).status).toBe(400);
+      expect((await get(`/api/tasks/${t.id}/history/find?q=&in=tools`, owner)).status).toBe(400);
+      // A reader who may not read the conversation is refused; one who cannot see the task finds it does not exist.
+      const reader = await f.task(f.work.id, 'Reader');
+      expect((await get(`/api/tasks/${t.id}/history/find?q=narwhal&in=tools`, await f.agent(reader.id, f.work.id, ['task:read']))).status).toBe(403);
+      const hidden = await f.task(f.origin.id, 'Private');
+      expect((await get(`/api/tasks/${hidden.id}/history/find?q=narwhal&in=tools`, await f.person('dev', f.work.id))).status).toBe(404);
+      // search_history keeps to the conversation and the work: the agent's words as steps are find's.
+      expect((await f.api.searchTaskHistory(owner, t.id, { query: 'checking' })).hits).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
 describe('history tool answers', () => {
   it('routes to the named task, or the caller\'s own', () => {
     expect(historyRoute('#5', '/search', { q: 'a b', kind: undefined })).toBe('/api/tasks/%235/history/search?q=a+b');

@@ -14,10 +14,13 @@
 import type http from 'node:http';
 import type { WebSocket } from 'ws';
 import type { Store } from '../store/db.js';
+import { onceGiven } from '../platform/browser-connections.js';
 import type { AppGrants } from '../auth/app-grants.js';
 import { BROWSER_CLIENT_ID } from '../auth/oauth-server.js';
 import { requireHumanSubject, actorPrincipal, type CallerIdentity } from '../platform/identity.js';
 import type { ScopedToken } from '../platform/tokens.js';
+import { defaultParticipant } from '../platform/agent-authority.js';
+import type { AgentRole } from '../domain/types.js';
 import { normalizeSharing, widensSharing } from '../domain/personal-items.js';
 import { ValidationError } from '../platform/errors.js';
 import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
@@ -25,6 +28,7 @@ import { personalAvatar } from '../platform/personal-owner.js';
 import type { BrowserConnection, BrowserHub } from './browser-hub.js';
 import { hostOf } from '../../browser-extension/lib/policy.js';
 import type { SignInHandovers } from '../platform/sign-in-handover.js';
+import type { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 
 export const BROWSER_SOCKET_PATH = '/ws/browser';
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
@@ -33,6 +37,8 @@ export const BROWSER_PROTOCOL = 'tavya-browser.v1';
 export function personBrowserRouteCapability(p: string, read: boolean): string | undefined {
   // An agent using a person's browser uses one of their accounts, as an app connection does.
   if (p === '/api/person-browser') return 'connection:use';
+  // Renewing a model login's sign-in in its signer's browser (task #1624): narrower than credential:write.
+  if (p === '/api/model-logins/renew') return 'model-login:renew';
   // The person's own settings: the handler checks the subject.
   if (p === '/api/user/browser' || p.startsWith('/api/user/browser/')) return 'none';
   if (/^\/api\/organizations\/[^/]+\/browser-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
@@ -48,6 +54,8 @@ export interface PersonBrowserRouteDeps {
   consoleHosts(): string[];
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers?: SignInHandovers;
+  /** `renew_model_login` (src/platform/model-login-renewal.ts). */
+  renewals?: ModelLoginRenewals;
 }
 
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
@@ -84,14 +92,25 @@ export class PersonBrowserRoutes {
   hubEvents() {
     const { service, store, grants } = this.deps;
     return {
-      hello: async (connection: BrowserConnection, stopped: boolean) => {
+      hello: async (connection: BrowserConnection, stopped: boolean, said: { resumed?: { of?: number } } = {}) => {
         await service.rememberDevice(connection.grantId, connection.device);
         // Stopped there while offline: everywhere now (the safe side).
         let settings = await service.settings(connection.userId);
         if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`);
+        // Resumed there while offline (wiki features/person-devices § 5): that very stop is lifted, never a newer one made
+        // elsewhere since (the extension names the stop it saw, by tavya's own clock, not the computer's).
+        else if (!stopped && settings.stopped && said.resumed?.of === settings.stopped.at) {
+          settings = await service.setStopped(connection.userId, false, `user:${connection.userId}`);
+          await store.appendAudit({ principalId: `user:${connection.userId}`, action: 'person-browser.resume',
+            detail: { via: { kind: 'browser', grantId: connection.grantId }, offline: true } });
+        }
         const name = (await store.userDisplayName(connection.userId)) ?? '';
-        this.deps.hub.send(connection, { type: 'welcome', user: { id: connection.userId, name }, policy: service.policyFor(settings), consoleHosts: this.deps.consoleHosts() });
+        void settings;
+        await service.welcome(connection, { id: connection.userId, name });
+        // Kept in its history, and the tasks refused while it was away woken (not awaited: commands waiting for it go on now).
+        void service.connected(connection).catch((error) => console.warn('[browser] connect not recorded:', error?.message ?? error));
       },
+      closed: (connection: BrowserConnection, close: { code: number; reason: string; endedBy?: string }) => service.disconnected(connection, close),
       message: async (connection: BrowserConnection, message: Record<string, unknown>) => {
         const by = `user:${connection.userId}`;
         const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: by, action: `person-browser.${action}`,
@@ -127,10 +146,10 @@ export class PersonBrowserRoutes {
       case 'handover-options': return handovers.options(userId, String(message.url ?? ''));
       case 'handover-key': return handovers.key(userId, taskId);
       case 'handover-give': {
-        const given = await handovers.give(userId, { taskId, site: String(message.site ?? ''), scope: message.scope === 'mine' ? 'mine' : 'task',
-          ...(message.sealed ? { sealed: message.sealed as never } : {}), ...(message.session ? { session: message.session } : {}),
-          from: connection.device.browser }, by);
-        return given;
+        // Sent again after a drop (same giveId): the first answer, not a second sign-in (wiki features/person-devices § 5).
+        return onceGiven(this.deps.store, userId, message.giveId, () => handovers.give(userId, { taskId, site: String(message.site ?? ''),
+          scope: message.scope === 'mine' ? 'mine' : 'task', ...(message.sealed ? { sealed: message.sealed as never } : {}),
+          ...(message.session ? { session: message.session } : {}), from: connection.device.browser }, by));
       }
       case 'handover-list': return { given: await handovers.list(userId) };
       case 'handover-revoke': return handovers.revoke(userId, String(message.itemId ?? ''), by);
@@ -158,7 +177,21 @@ export class PersonBrowserRoutes {
         const abort = new AbortController();
         res.once('close', () => { if (!res.writableEnded) abort.abort(); });
         const { action, ...args } = (b ?? {}) as Record<string, unknown>;
-        return json(res, 200, await service.run({ taskId, role, token: ctx.token, action: String(action ?? ''), args, signal: abort.signal })), true;
+        // Which agent acts: its own budget (Money's Do) may be smaller than the task's.
+        const participant = ctx.record.participant ?? defaultParticipant(role as AgentRole);
+        return json(res, 200, await service.run({ taskId, role, participant, token: ctx.token, action: String(action ?? ''), args, signal: abort.signal })), true;
+      }
+
+      if (p === '/api/model-logins/renew') {
+        if (method !== 'POST') return json(res, 405, { error: 'POST /api/model-logins/renew {login}' }), true;
+        const taskId = ctx.record.taskId && ctx.record.taskId !== '*' ? ctx.record.taskId : undefined;
+        if (!taskId) return json(res, 400, { error: 'renew_model_login is a task agent’s tool: call it with a task’s token' }), true;
+        if (!this.deps.renewals) return json(res, 400, { error: 'Renewing sign-ins is not available here' }), true;
+        const b = await ctx.body(req);
+        const role = ctx.identity.actor.kind === 'task-agent' ? String(ctx.identity.actor.role ?? 'do') : 'do';
+        const abort = new AbortController();
+        res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+        return json(res, 200, await this.deps.renewals.renew({ taskId, role, token: ctx.token, login: String(b?.login ?? ''), signal: abort.signal })), true;
       }
 
       const organizationSettings = p.match(/^\/api\/organizations\/([^/]+)\/browser-settings$/);
@@ -271,7 +304,9 @@ export class PersonBrowserRoutes {
       authorizerDecisions: await this.decisionsView(userId, 100),
       ...(people.length ? { peopleNames: Object.fromEntries(await Promise.all(people.map(async (id) => [id, (await store.userDisplayName(id)) ?? 'a former member'] as const))) } : {}),
       ...(this.deps.handovers ? { signIns: await this.deps.handovers.list(userId) } : {}),
-      log: await this.logView(userId, 50) };
+      log: await this.logView(userId, 50),
+      // Connects and drops, newest first (wiki features/browser-extension § Connection).
+      history: (await service.connectionHistory(userId)).slice(0, 50) };
   }
 
   /** Whether the person chose an Authorizer for their own items in any organization of theirs (else every card comes to them). */

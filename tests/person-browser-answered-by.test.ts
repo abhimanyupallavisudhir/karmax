@@ -47,7 +47,8 @@ describe('Browser requests answered by: the person’s own choice', () => {
       const widened = await f.call('PATCH', '/api/user/browser', { bearer: agent }, { answeredBy: 'authorizer' });
       expect(widened.status).toBe(400);
       expect(widened.body.error).toMatch(/Only the person/);
-      // … Bea can, from her session …
+      // … Bea can, from her session (it maps onto her table: Act asks, and her Authorizer decides it) …
+      expect((await f.call('PATCH', '/api/user/browser', asBea, { ordinaryActions: 'ask' })).status).toBe(200);
       expect((await f.call('PATCH', '/api/user/browser', asBea, { answeredBy: 'authorizer-except-sensitive' })).body.answeredBy).toBe('authorizer-except-sensitive');
       // … and the agent may take it back to her.
       expect((await f.call('PATCH', '/api/user/browser', { bearer: agent }, { answeredBy: 'me' })).body.answeredBy).toBe('me');

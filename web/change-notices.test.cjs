@@ -153,7 +153,7 @@ test('the inbox changing re-reads the list on screen, and reads what arrived abo
   const calls = [];
   let response = [{ id: 'a', kind: 'mentioned', unread: true, urgency: 'normal', taskId: 't' }];
   const ctx = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { organizations: [{ id: 'o' }], tab: 'home', selected: null, inbox: [] }, Map, document: { hidden: false },
-    api: async () => response, urgencyRank: (urgency) => ['low', 'normal', 'high', 'critical'].indexOf(urgency), inboxArrivals: (seen, items) => (seen ? items.filter((item) => item.unread && !seen.has(item.id)) : []),
+    api: async () => response, urgencyRank: (urgency) => ['low', 'normal', 'high', 'critical'].indexOf(urgency), inboxArrivals: (seen, items) => (seen ? items.filter((item) => item.unread && !seen.has(item.id)) : []), inboxListedAt: (item) => item.createdAt || 0, arrivalGroup: () => 'o',
     announceInbox: (items) => calls.push(`announce ${items.map((item) => item.id).join(',')}`), updateBell: () => {}, refreshForMeCounts: () => {},
     scheduleHomeRefresh: () => calls.push('bell page'), refreshListQuietly: () => calls.push('list'),
     checkMissedAlert: async () => {},

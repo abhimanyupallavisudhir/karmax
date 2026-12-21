@@ -10,6 +10,7 @@ import {
   nextCronFire,
   validateTriggers,
   normalizeTriggers,
+  normalizeFollowUpTriggers,
   eventMatchesEventTrigger,
   statusSatisfiesDependency,
   dependencyMet,
@@ -154,6 +155,31 @@ describe('trigger helpers', () => {
     expect((await validateTriggers([{ kind: 'event', type: 'x.y' }]))).toHaveLength(0);
   });
 
+  /**
+   * #1591: an agent wrote `at: "2027-11-18T10:00:00Z"` (as did #1291 and another
+   * project's #30). `at` was only checked for presence, so the string was armed
+   * and `armAt` computed `"2027-…" - now` = NaN — a timer that fires at once.
+   */
+  it('reads an ISO 8601 `at` as the instant it names, in start and follow-up triggers', () => {
+    const iso = '2027-11-18T10:00:00Z';
+    expect(normalizeTriggers({ triggers: [{ kind: 'schedule', at: iso }] }))
+      .toEqual([{ kind: 'schedule', at: Date.parse(iso) }]);
+    expect(normalizeTriggers({ triggers: [{ kind: 'schedule', at: '2027-11-18T11:00:00+01:00' }] }))
+      .toEqual([{ kind: 'schedule', at: Date.parse(iso) }]);
+    expect(normalizeFollowUpTriggers({ followUpTriggers: [{ id: 'f1', kind: 'schedule', at: iso }] }))
+      .toEqual([{ id: 'f1', kind: 'schedule', at: Date.parse(iso) }]);
+    // Milliseconds stay as they are.
+    expect(normalizeTriggers({ triggers: [{ kind: 'schedule', at: 5000 }] })).toEqual([{ kind: 'schedule', at: 5000 }]);
+  });
+
+  it('rejects an `at` that names no instant', async () => {
+    for (const at of ['next November', '2027-11-18 10:00', '2027-11-18T10:00', '2027-11-18', '', NaN, Infinity, true, {}, null])
+      expect(await validateTriggers(normalizeTriggers({ triggers: [{ kind: 'schedule', at }] })), String(at))
+        .toEqual([expect.stringContaining('`at`')]);
+    expect(await validateTriggers(normalizeTriggers({ triggers: [{ kind: 'schedule', at: '2027-11-18T10:00:00Z' }] }))).toEqual([]);
+    expect(await validateTriggers(normalizeTriggers({ triggers: [{ kind: 'schedule', at: '2027-11-18T10:00:00.000-05:00' }] }))).toEqual([]);
+  });
+
   it('rejects the two zombie schedule shapes', async () => {
     // `at` + recurring: armSchedule sets one timer and fireFor never disarms a
     // repeatable entry, so it fires once and then sits armed forever with no timer.
@@ -276,7 +302,8 @@ class FakeClock {
   now = () => this.time;
   set = (fn: () => void, ms: number) => {
     const id = ++this.seq;
-    this.timers.push({ id, at: this.time + ms, fn });
+    // As Node's setTimeout: a delay that is not a number fires at once.
+    this.timers.push({ id, at: this.time + (Number.isFinite(ms) ? ms : 0), fn });
     return id;
   };
   clear = (h: unknown) => {
@@ -613,6 +640,31 @@ describe('TriggerScheduler (dispatcher)', () => {
     expect(s.size).toBe(0);
   });
 
+  it('fires an ISO `at` schedule when the clock reaches it, not at once', async () => {
+    clock.time = Date.parse('2027-11-18T09:00:00Z');
+    const t = (await armedTask([{ kind: 'schedule', at: '2027-11-18T10:00:00Z' as unknown as number }]));
+    const s = makeScheduler();
+    (await s.start());
+    (await clock.advance(0));
+    expect(fired).toHaveLength(0);
+    (await clock.advance(3_599_000));
+    expect(fired).toHaveLength(0);
+    (await clock.advance(1000));
+    expect(fired).toEqual([[t.id, 'self']]);
+    s.stop();
+  });
+
+  it('never fires a follow-up `at` that names no instant', async () => {
+    const t = (await store.createTask({ projectId, title: 't', workflow: 'just-do', workflowVersion: '1.0.0',
+      params: { prompt: 'p', followUpTriggers: [{ id: 'f1', kind: 'schedule', at: 'someday' as unknown as number }] } }));
+    const s = makeScheduler();
+    (await s.start());
+    (await s.armFollowUps((await store.getTask(t.id))!));
+    (await clock.advance(60_000));
+    expect(fired).toHaveLength(0);
+    s.stop();
+  });
+
   it('waits for dependencies when a one-shot schedule becomes due first', async () => {
     const dep = (await store.createTask({ projectId, title: 'dep', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'd' } }));
     const t = (await armedTask([
@@ -687,6 +739,30 @@ describe('TriggerScheduler (dispatcher)', () => {
     // The fire is asynchronous (it resolves and validates the start first).
     await vi.waitFor(() => expect(started).toContain(b.id));
     expect(scheduler.size).toBe(0);
+  });
+
+  /** #1591 end to end: create_task with an ISO `at` a year away, real timers. */
+  it('creating a task with an ISO `at` arms it until then instead of starting it now', async () => {
+    (await store.updateProjectConfig(projectId, { repos: ['/tmp/karmax-test-repo'] }));
+    const started: string[] = [];
+    const client = { workflow: { start: async (_t: string, opts: { workflowId: string }) => void started.push(opts.workflowId), getHandle: () => ({}) } } as any;
+    const tokens = new TokenAuthority();
+    const token = (await tokens.mintPrincipal('u', ['*'])).token;
+    const api = new KarmaxApi({ store, client, taskQueue: 'q', tokens });
+    const scheduler = new TriggerScheduler({ store, bus, fire: (id, mode) => api.fireTriggeredTask(token, id, mode) });
+    api.setTriggerArmer(scheduler);
+    (await scheduler.start());
+    const at = new Date(Date.now() + 330 * 86_400_000).toISOString();
+    const t = await api.createTask(token, { projectId, workflow: 'just-do', params: { prompt: 'p', triggers: [{ kind: 'schedule', at }] } });
+    expect(t.params.triggerState).toBe('armed');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(started).not.toContain(t.id);
+    expect((await store.getTask(t.id))!.params.triggerState).toBe('armed');
+    expect(scheduler.size).toBe(1);
+    // An `at` that names no instant is refused, not armed to fire at once.
+    await expect(api.createTask(token, { projectId, workflow: 'just-do', params: { prompt: 'p', triggers: [{ kind: 'schedule', at: 'next November' }] } }))
+      .rejects.toThrow(/`at`/);
+    scheduler.stop();
   });
 
   it('queuing a triggered draft arms it instead of starting now', async () => {

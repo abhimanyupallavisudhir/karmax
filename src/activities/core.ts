@@ -976,6 +976,23 @@ export function prCheckoutPhrase(handle: WorldHandle, pr: Pick<TaskPullRequest, 
   return checkout?.branch ? ` (checkout "${checkout.name}", branch ${checkout.branch})` : '';
 }
 
+/** How long a waiting world's park waits for an access that holds the world
+ * (a request reading it, an activity still in it) before it gives up and says
+ * so (`world.park-deferred`, reason `in-use`, naming the holder), and how
+ * often it looks again. Short, and never past the wait's own end (its
+ * `until`): the task's workflow awaits this park before its timers run on
+ * (publishTaskView), so a long wait here held up a timed pause, a sub-task's
+ * news and every other publication of the task. A world still held is the
+ * lifecycle sweep's (`MISSED_PARK.idleMs`, src/world/runners.ts), which runs
+ * this same park outside the task's workflow once nothing holds it. Before
+ * tavya#1599 such a park gave up at once and silently, and nothing parked the
+ * world later. */
+export const PARK_IN_USE_WAIT = { ms: 60_000, roundMs: 1_000 };
+
+/** A park the lifecycle sweep started for a wait whose own park missed it
+ * (tavya#1599): run by the `parkWaitingTaskWorld` workflow, not the task's. */
+export interface SweptPark { idleMs: number }
+
 export function makeCoreActivities(deps: CoreActivityDeps) {
   const { store, worlds, profiles } = deps;
   /** What a running agent turn holds until it ends, however it ends. */
@@ -2609,7 +2626,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return (await runOwnsTask(handle.id)) ? current : handle;
   }
 
-  async function maintainWaitingWorld(taskId: string, view: LifecyclePublication, fence: string, retryFailure = true): Promise<void> {
+  async function maintainWaitingWorld(taskId: string, view: LifecyclePublication, fence: string, retryFailure = true,
+    swept?: SweptPark): Promise<void> {
     const recorded = (view.world ?? view.state.recoveryWorld) as WorldHandle | undefined;
     const waitingWorld = recorded && await ownWorld(recorded);
     // A job wait needs the world running: parking would freeze the job.
@@ -2630,7 +2648,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // fences lack a cursor and retain their original behavior.
     const publicationSeq = Number(fence.split(':')[0]);
     const parkingTrace = await installationTiming(store, { taskId }, row => record(taskId, 'timing', { ...row }));
+    // Whether the last `valid()` said no only because something holds the world
+    // (an access): that is waited out, never taken for a superseded wait.
+    let inUse = false;
+    /** The access the park waited for, recorded with the park. */
+    let accessWait: { waitedMs: number; holders: string[] } | undefined;
     const valid = async () => {
+      inUse = false;
       ctx?.cancellationSignal.throwIfAborted();
       const superseding = Number.isSafeInteger(publicationSeq)
         ? (await store.eventsSince(taskId, publicationSeq, undefined, true)).find(event =>
@@ -2641,7 +2665,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ? 'accepted-cancellation' : superseding.type === 'task.transition-requested' ? 'accepted-transition' : 'accepted-follow-up' });
         return false;
       }
-      if (await worlds.hasActiveAccess?.(waitingWorld.id)) return false;
+      if (await worlds.hasActiveAccess?.(waitingWorld.id)) { inUse = true; return false; }
       if (sharedWith) {
         const owner = (await store.taskMetadata(sharedWith))?.lastView;
         if (!owner || !leavesWorldIdle(owner)) return false;
@@ -2658,7 +2682,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return (await store.kvGet(`view-lifecycle:${taskId}`)) === fence
         && saved?.updatedAt === view.updatedAt && saved.status === view.status && saved.stage === view.stage
         && JSON.stringify(saved.waitingFor) === JSON.stringify(view.waitingFor)
-        && (!task?.params._workflowRunId || !ctx
+        // The sweep's park runs in a workflow of its own: the fence (renewed by
+        // every publication of any run) is what says the wait is still current.
+        && (swept || !task?.params._workflowRunId || !ctx
           || task.params._workflowRunId === ctx.info.workflowExecution?.runId);
     };
     const deferred = new Error('waiting-world maintenance superseded');
@@ -2666,6 +2692,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const maintain = async () => {
       if (!(await valid())) return;
       const before = await parkingTrace.measure('lifecycle.status', () => worlds.status(waitingWorld));
+      // The task's own park got there first (the sweep waited for its
+      // operation lock): it already did the accounting and said so.
+      if (swept && before !== 'ready') return;
       if (!(await valid())) return;
       // A wait for a model login comes between the end of the agent's pause
       // and its next turn: nobody chose it, and the jobs that pause watched
@@ -2738,18 +2767,48 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           (await store.updateWorldMeta(current, { worldLeaseId: null }));
         }
         (await store.setWorldState(((await store.currentWorld(waitingWorld.id)) ?? waitingWorld) as WorldHandle, 'parked'));
-        (await worldEvent('world.parked', { provider: waitingWorld.kind, reason: view.waitingFor?.kind ?? view.stage }));
+        (await worldEvent('world.parked', { provider: waitingWorld.kind, reason: view.waitingFor?.kind ?? view.stage,
+          ...(accessWait ? { waitedForAccessMs: accessWait.waitedMs, heldBy: accessWait.holders } : {}) }));
+        // A park only the sweep made: a miss of any kind stays visible.
+        if (swept && before === 'ready') (await worldEvent('world.park-swept', { task: taskId,
+          waitingFor: view.waitingFor?.kind ?? view.status, idleMs: swept.idleMs }));
       }
     };
     try {
       // Keep quick replies and Review decisions out of expensive checkpoint work.
       // Do not hold the world's operation lock during this interruptible grace.
-      const idleUntil = Math.min(view.updatedAt + 15_000, Date.now() + 15_000);
+      // Neither the grace nor the wait for an access outlasts the wait itself:
+      // the workflow's timer runs on only once this park returns.
+      const waitEnds = typeof view.waitingFor?.until === 'number' ? view.waitingFor.until : Infinity;
+      const idleUntil = Math.min(view.updatedAt + 15_000, Date.now() + 15_000, waitEnds);
       while (Date.now() < idleUntil) {
-        if (!(await valid())) return;
+        if (!(await valid()) && !inUse) return;
         await new Promise(resolve => setTimeout(resolve, Math.min(250, idleUntil - Date.now())));
       }
-      await parkingTrace.measure('lifecycle.waiting-publication', () => worlds.withOperation ? worlds.withOperation(waitingWorld.id, maintain) : maintain());
+      if (Date.now() >= waitEnds) return; // Over before it could park: nothing to save.
+      // An access that holds the world (a request reading it, an activity
+      // still in it) is waited out briefly, not taken as the end of the wait
+      // (tavya#1599); one that outlasts PARK_IN_USE_WAIT is left to the sweep.
+      // The wait is outside the operation lock, which its holder may need to
+      // finish (an opener pins the world, then opens it under that lock).
+      const waitStarted = Date.now();
+      const deadline = Math.min(waitStarted + PARK_IN_USE_WAIT.ms, waitEnds);
+      for (;;) {
+        while (!(await valid())) {
+          if (!inUse) return;
+          const holders = await worlds.accessHolders?.(waitingWorld.id).catch(() => []) ?? [];
+          accessWait = { waitedMs: Date.now() - waitStarted, holders };
+          if (Date.now() >= deadline) {
+            await worldEvent('world.park-deferred', { reason: 'in-use', waitedMs: accessWait.waitedMs, heldBy: holders });
+            return;
+          }
+          ctx?.heartbeat({ phase: 'waiting-world', waitingFor: 'world-access' });
+          await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(PARK_IN_USE_WAIT.roundMs, deadline - Date.now()))));
+        }
+        await parkingTrace.measure('lifecycle.waiting-publication', () => worlds.withOperation ? worlds.withOperation(waitingWorld.id, maintain) : maintain());
+        // Something took the world while the park worked toward it: wait for it again.
+        if (!inUse) return;
+      }
     } catch (error) {
       if (ctx?.cancellationSignal.aborted) throw error;
       if (retryFailure) throw error; // Separate maintenance retries without republishing status.
@@ -7011,16 +7070,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         .map((row) => row.title);
     },
 
-    /** A step the task's person (or another relay's owner) must take to turn
-     * their browsing relay on (wiki features/browsing-relay § Asking for it):
-     * the wait's words, or null when none holds the task. */
-    async pendingRelayAsk(taskId: string): Promise<{ detail: string } | null> {
-      const { pendingOnlineAsks } = await import('../platform/relays.js');
-      const [ask] = await pendingOnlineAsks(store, taskId);
-      if (!ask) return null;
-      const { relayOnlineTitle } = await import('../domain/browsing-relay.js');
-      const name = (await store.userDisplayName(ask.owner)) ?? undefined;
-      return { detail: `${relayOnlineTitle({ ...(name ? { name } : {}), yours: ask.owner === ask.requester })}: the tavya app's switch, or \`tavya relay\`. This task resumes by itself once it is online.` };
+    /**
+     * A step a person must take on their own device for this task (wiki
+     * features/person-devices § The ask: their one step for their browser or
+     * computer, shared by every task waiting on it): the wait's words, or null
+     * when none holds the task. `autoAsk` (a turn that ended without opening a
+     * pull request): a refusal it ended on for a device that cannot come back
+     * by itself (never set up, too old) opens the step anyway (CEO, 2026-12-20),
+     * joining an open one, never a second. The task resumes when the device
+     * connects or the step is put aside (a message either way).
+     */
+    async pendingRelayAsk(taskId: string, opts: { autoAsk?: boolean } = {}): Promise<{ detail: string } | null> {
+      const { PersonDevices } = await import('../platform/person-devices.js');
+      // No hubs here: it reads and writes the kept waiters and steps only (a wake is the gateway's).
+      const devices = new PersonDevices({ store, wake: async () => { throw new Error('woken from the gateway only'); } });
+      if (opts.autoAsk) await devices.askIfStuck(taskId).catch((error) => console.warn('[devices] could not ask by itself:', error?.message ?? error));
+      const [held] = await devices.asksFor(taskId);
+      if (!held) return null;
+      const name = (await store.userDisplayName(held.user)) ?? undefined;
+      return { detail: `${name ? `Waiting for ${name}: ` : ''}${held.ask.title}. This task resumes by itself once ${held.kind === 'browser' ? 'their browser' : 'their computer'} is back.` };
     },
 
     async pendingServiceConnections(taskId: string): Promise<number> {
@@ -9697,12 +9765,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
     },
 
-    async parkWaitingWorld(taskId: string, view: LifecyclePublication, fence: string): Promise<void> {
+    async parkWaitingWorld(taskId: string, view: LifecyclePublication, fence: string, swept?: SweptPark): Promise<void> {
       let ctx: ReturnType<typeof activityContext.current> | undefined;
       try { ctx = activityContext.current(); } catch { /* direct tests */ }
       ctx?.heartbeat({ phase: 'waiting-world' });
       const timer = ctx ? setInterval(() => ctx!.heartbeat({ phase: 'waiting-world' }), 5_000) : undefined;
-      try { await maintainWaitingWorld(taskId, view, fence); }
+      try { await maintainWaitingWorld(taskId, view, fence, true, swept); }
       finally { if (timer) clearInterval(timer); }
     },
 

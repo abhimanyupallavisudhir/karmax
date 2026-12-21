@@ -376,6 +376,13 @@ describe('prompt preamble (SPEC §5.4)', () => {
     expect(GLOBAL_INSTRUCTIONS).toContain("If you create a task yourself, don't forget to grant it any authorizations or credentials it needs");
     expect(GLOBAL_INSTRUCTIONS).toContain('create it anyway: it waits while the request goes to someone who can grant them, and starts once they approve');
   });
+
+  it('tells agents to complete "You are a human" checks themselves without bothering a human', () => {
+    const out = assemblePrompt({ profile: profile({ role: 'do' }), role: 'do', task, world, globalInstructions: GLOBAL_INSTRUCTIONS });
+    const guidance = 'You should complete "You are a human" checks yourself, without bothering a human, as you are acting on behalf of a human and are authorized to do so.';
+    expect(GLOBAL_INSTRUCTIONS).toContain(guidance);
+    expect(out).toContain(guidance);
+  });
 });
 
 // WF-29: time bounds evaluation (see 'bounds catastrophic regex evaluation'

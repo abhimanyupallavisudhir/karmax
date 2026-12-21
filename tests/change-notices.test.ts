@@ -239,20 +239,22 @@ describe.each(storeBackends)('a reconnecting socket ($name)', ({ open }) => {
       const hello = first.find((message) => message.type === 'hello');
       expect(hello).toEqual({ type: 'hello', seq: expect.any(Number), cursor: expect.stringMatching(/^[\w-]+:\d+$/) });
       f.sockets[0]!.terminate();
-      // Away: an agent speaks (an event) and someone archives the task (a notice only).
+      // Away: an agent speaks (an event) and someone archives the task (a notice, and an
+      // event saying who, so its end is not news to them: KarmaxApi.setArchived).
       await f.h.store.appendEvent({ taskId: f.task.id, type: 'conversation.message', ts: Date.now(), payload: { role: 'agent', text: 'Done.' } });
       expect((await f.request(ana, 'POST', `/api/tasks/${f.task.id}/archive`, { archived: true })).status).toBe(200);
       await new Promise((resolve) => setTimeout(resolve, 700)); // the gateway's log has passed it (it polls every 500 ms)
       const back: any[] = [];
       await f.listen(ana, 'tab_phone001', `after=${hello.seq}&notices=${encodeURIComponent(hello.cursor)}&project=${f.project.id}&task=${f.task.id}`, back);
       // Notices and events are not ordered with each other; each kind is in order.
-      await expect.poll(() => back.map((message) => message.type)).toEqual(['changed', 'conversation.message', 'hello']);
+      await expect.poll(() => back.map((message) => message.type)).toEqual(['changed', 'conversation.message', 'task.archived', 'hello']);
       expect(back[0]).toMatchObject({ area: 'task', taskId: f.task.id });
       expect(back[1]).toMatchObject({ taskId: f.task.id, payload: { text: 'Done.' }, seq: expect.any(Number) });
-      expect(back[2]).toEqual({ type: 'hello', seq: back[1].seq, cursor: back[0].cursor });
+      expect(back[2]).toMatchObject({ taskId: f.task.id, payload: { by: 'ana', archived: true } });
+      expect(back[3]).toEqual({ type: 'hello', seq: back[2].seq, cursor: back[0].cursor });
       // From another gateway process's cursor nothing can be told: read the page again.
       const lost: any[] = [];
-      await f.listen(ana, 'tab_phone001', `after=${back[1].seq}&notices=gone:3`, lost);
+      await f.listen(ana, 'tab_phone001', `after=${back[2].seq}&notices=gone:3`, lost);
       await expect.poll(() => lost.find((message) => message.type === 'hello')).toMatchObject({ resync: true });
     } finally { await f.close(); }
   });

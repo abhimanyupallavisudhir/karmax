@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -10,7 +10,7 @@ import zlib from 'node:zlib';
 import { hostResticBinary } from '../src/world/restic.js';
 import { fastKeyFile, openKeyFile, type ResticKeyFile } from '../src/world/restic-keys.js';
 import { newRepositoryFiles } from '../src/world/restic-native/init.js';
-import { BlobIndex, DirectoryBackend, NativeRepository, RepositoryIntegrityError, RepositoryKeyError, RepositoryPool, contentIdentity, openUnpacked, type IndexFile,
+import { BlobIndex, DirectoryBackend, NativeRepository, RepositoryIntegrityError, RepositoryKeyError, RepositoryPool, repositoryPoolMetrics, contentIdentity, openUnpacked, type IndexFile,
   decrypt, diffTrees, encrypt, masterKeyOf, readPack, readBudget, treeCache, type RepositoryBackend, type TreeNode } from '../src/world/restic-native/index.js';
 
 // The native restic reader (wiki features/resource-storage § Native reader)
@@ -238,7 +238,7 @@ describe('opening', () => {
     const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
     for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
     let budget = 1024 * 1024 * 1024;
-    const pool = new RepositoryPool(() => budget);
+    const pool = new RepositoryPool(() => budget, { idleMs: 0 });
     const first = await pool.get('one', () => NativeRepository.open(one.backend, PASSWORD));
     await pool.get('two', () => NativeRepository.open(two.backend, PASSWORD));
     expect(pool.size).toBe(2);
@@ -254,7 +254,7 @@ describe('opening', () => {
   it('serves a repository already open while another one is still opening', async () => {
     const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
     for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
-    const pool = new RepositoryPool(() => 1);
+    const pool = new RepositoryPool(() => 1, { idleMs: 0 });
     const first = await pool.get('one', () => NativeRepository.open(one.backend, PASSWORD));
     let release!: () => void;
     const slow = new Promise<void>((resolve) => { release = resolve; });
@@ -267,6 +267,142 @@ describe('opening', () => {
     await opening;
     // Once it is open its index counts: over the budget, the other closes.
     expect(pool.size).toBe(1);
+  });
+
+  it('never closes a repository in use to make room: two read in turn each open once (#1666)', async () => {
+    // tavya.io, 2026-12-20: the deriver read a 163 GB resource and another
+    // organization's in turn; each read closed the other repository (together
+    // over the budget), so the big one's whole index was read again every ~18 s.
+    const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
+    for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
+    let now = 1_000_000;
+    const pool = new RepositoryPool(() => 1, { idleMs: 60_000, now: () => now, ceiling: () => Number.MAX_SAFE_INTEGER });
+    const opens = { one: 0, two: 0 };
+    const read = (name: 'one' | 'two') => pool.get(name, () => { opens[name]++; return NativeRepository.open((name === 'one' ? one : two).backend, PASSWORD); });
+    for (let turn = 0; turn < 10; turn++) {
+      await read('one'); now += 5_000;
+      await read('two'); now += 5_000;
+    }
+    expect(opens).toEqual({ one: 1, two: 1 });
+    expect(pool.size).toBe(2);
+    // Once one falls idle, the budget applies again: the next read closes it.
+    now += 61_000;
+    await read('two');
+    expect(pool.size).toBe(1);
+    await read('one');
+    expect(opens).toEqual({ one: 2, two: 1 });
+  });
+
+  it('closes repositories over the budget once they fall idle, without another read', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
+      for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
+      const pool = new RepositoryPool(() => 1, { idleMs: 60_000, ceiling: () => Number.MAX_SAFE_INTEGER });
+      await pool.get('one', () => NativeRepository.open(one.backend, PASSWORD));
+      await pool.get('two', () => NativeRepository.open(two.backend, PASSWORD));
+      expect(pool.size).toBe(2);
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(pool.size).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe('index pool ceiling (#1666)', () => {
+  // Many large repositories read within minutes of each other (a backfill going
+  // round organizations) would all stay open as "in use": a ceiling bounds them.
+  function fixtures(count: number) {
+    return Array.from({ length: count }, () => {
+      const fixture = makeRepository({ version: 2 });
+      fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot();
+      return fixture;
+    });
+  }
+
+  it('past the ceiling closes the repository used longest ago even while in use, never the one being read', async () => {
+    const [one, two, three] = fixtures(3);
+    let now = 1_000_000;
+    let ceiling = Number.MAX_SAFE_INTEGER;
+    const pool = new RepositoryPool(() => 1, { idleMs: 60_000, now: () => now, ceiling: () => ceiling });
+    const opens: Record<string, number> = { one: 0, two: 0, three: 0 };
+    const backends: Record<string, typeof one> = { one: one!, two: two!, three: three! };
+    const read = (name: string) => pool.get(name, () => { opens[name]!++; return NativeRepository.open(backends[name]!.backend, PASSWORD); });
+    await read('one');
+    const unit = pool.bytes();
+    expect(unit).toBeGreaterThan(0);
+    ceiling = Math.floor(2.5 * unit);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const before = repositoryPoolMetrics().forcedEvictions;
+      now += 1_000; await read('two');
+      expect(pool.size).toBe(2); // under the ceiling: both in use stay, over the budget
+      now += 1_000; await read('three');
+      // Three in use are over the ceiling: 'one', used longest ago, is closed; 'three' (being read) and 'two' stay.
+      expect(pool.size).toBe(2);
+      expect(pool.bytes()).toBeLessThanOrEqual(ceiling);
+      expect(repositoryPoolMetrics().forcedEvictions).toBe(before + 1);
+      now += 1_000; await read('two');
+      expect(opens).toEqual({ one: 1, two: 1, three: 1 });
+      now += 1_000; await read('one'); // opened again, and 'three' (now used longest ago) closed for it
+      expect(opens).toEqual({ one: 2, two: 1, three: 1 });
+      expect(repositoryPoolMetrics().forcedEvictions).toBe(before + 2);
+      // Logged once a minute at most.
+      expect(warn.mock.calls.filter(([line]) => String(line).includes('past its ceiling'))).toHaveLength(1);
+      // A minute on, the others are idle: the budget closes them, nothing is forced.
+      now += 61_000; await read('three');
+      expect(pool.size).toBe(1);
+      expect(repositoryPoolMetrics().forcedEvictions).toBe(before + 2);
+      // Three in use again, past the ceiling: forced, and logged again (a minute has passed).
+      now += 1_000; await read('one');
+      now += 1_000; await read('two');
+      expect(pool.size).toBe(2);
+      expect(repositoryPoolMetrics().forcedEvictions).toBe(before + 3);
+      expect(warn.mock.calls.filter(([line]) => String(line).includes('past its ceiling'))).toHaveLength(2);
+    } finally { warn.mockRestore(); }
+  });
+
+  it('keeps the repository being read even when it alone is over the ceiling', async () => {
+    const [one, two] = fixtures(2);
+    const pool = new RepositoryPool(() => 1, { idleMs: 60_000, ceiling: () => 1 });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const first = await pool.get('one', () => NativeRepository.open(one!.backend, PASSWORD));
+      expect(pool.size).toBe(1);
+      const second = await pool.get('two', () => NativeRepository.open(two!.backend, PASSWORD));
+      expect(pool.size).toBe(1);
+      expect(second.indexBytes()).toBeGreaterThan(1);
+      expect(first).not.toBe(second);
+      expect(await pool.get('two', () => { throw new Error('must not open again'); })).toBe(second);
+    } finally { warn.mockRestore(); }
+  });
+
+  it('defaults to four times the budget, and KARMAX_RESTIC_NATIVE_INDEX_MAX_MB sets it', async () => {
+    const [one, two] = fixtures(2);
+    const saved = process.env.KARMAX_RESTIC_NATIVE_INDEX_MAX_MB;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      delete process.env.KARMAX_RESTIC_NATIVE_INDEX_MAX_MB;
+      const probe = new RepositoryPool(() => Number.MAX_SAFE_INTEGER);
+      await probe.get('one', () => NativeRepository.open(one!.backend, PASSWORD));
+      const unit = probe.bytes();
+      // Budget a third of one index: the default ceiling (4/3 of one) holds one in use, not two.
+      const byDefault = new RepositoryPool(() => unit / 3, { idleMs: 60_000 });
+      await byDefault.get('one', () => NativeRepository.open(one!.backend, PASSWORD));
+      await byDefault.get('two', () => NativeRepository.open(two!.backend, PASSWORD));
+      expect(byDefault.size).toBe(1);
+      // A ceiling set in MiB well above both: both stay.
+      process.env.KARMAX_RESTIC_NATIVE_INDEX_MAX_MB = '64';
+      const set = new RepositoryPool(() => unit / 3, { idleMs: 60_000 });
+      await set.get('one', () => NativeRepository.open(one!.backend, PASSWORD));
+      await set.get('two', () => NativeRepository.open(two!.backend, PASSWORD));
+      expect(set.size).toBe(2);
+      const gauges = repositoryPoolMetrics();
+      expect(gauges.repositories).toBeGreaterThanOrEqual(3);
+      expect(gauges.indexBytes).toBeGreaterThanOrEqual(set.bytes());
+    } finally {
+      warn.mockRestore();
+      if (saved === undefined) delete process.env.KARMAX_RESTIC_NATIVE_INDEX_MAX_MB; else process.env.KARMAX_RESTIC_NATIVE_INDEX_MAX_MB = saved;
+    }
   });
 });
 

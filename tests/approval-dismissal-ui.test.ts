@@ -18,6 +18,7 @@ slice('const APPROVAL_PRINCIPAL =', 'function approvalOrg(');
 slice('function decidedByHtml(', 'function wireAuthorizationRequestActions(');
 slice('const CONNECTION_DECIDER_WHY', '/** Distinct names for a person');
 slice('function approvalHistoryLink(', '// The shell, last in the rail');
+slice('function heldOnly(', 'const AUTHORIZER_DECIDING_TIP');
 slice('function inboxEventChanges(', 'let inboxRefreshTimer');
 
 const IGNORE = 'aria-label="Ignore request"';

@@ -8,6 +8,7 @@ import { newId } from '../src/util/id.js';
 import { httpOps } from '../src/platform/mcp.js';
 import { mergeQueueId } from '../src/coordinators/names.js';
 import { mergeQueueDomains } from '../src/domain/types.js';
+import { queryCoordinator } from '../src/activities/coordinator-query.js';
 import { bootPipelineHarness, pipelineGates, stopPipelineHarness, input, view } from './helpers/pipeline-harness.js';
 
 describe('software-dev pipeline: landing, review and the merge queue (real Temporal + git, mock agent)', () => {
@@ -828,11 +829,23 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
     await expect.poll(async () => (await view(handle)).stage, { timeout: 15_000 }).toBe('do');
     await expect.poll(async () => (await h.store.kvGet(`session:${taskId}:do`)), { timeout: 15_000 }).toBe('restart-regression-session');
 
+    // The retried turn waits until the test has looked, so what it sees is the
+    // replayed stage however long the new worker takes to answer.
+    gates.restartResumeGate = new Promise<void>((resolve) => { gates.releaseRestartResume = resolve; });
     await h.restartWorker();
 
     // The swallowed provider abort is an interrupted activity, not a turn boundary.
     // Durable replay therefore restores the originating stage until the retry runs.
-    expect((await view(handle)).stage).toBe('do');
+    // Right after a worker restart Temporal holds a query until the workflow's
+    // pending task leaves the old worker's sticky queue (or a task it took times
+    // out), which on a busy CI runner outlasted the query's deadline (CI #4943):
+    // wait that out as production's queries do.
+    try {
+      expect((await queryCoordinator(() => view(handle), { budgetMs: 75_000 })).stage).toBe('do');
+    } finally {
+      gates.releaseRestartResume!();
+      gates.restartResumeGate = undefined;
+    }
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
     const resumed = await view(handle);
     expect(resumed.reviewInfo?.completion).toBe('signalled');
@@ -840,7 +853,9 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
 
     await handle.signal('cancel');
     expect((await handle.result()).stage).toBe('cancelled');
-  });
+    // Its own waits (15 s + 15 s + a worker restart + up to 75 s + 30 s) exceed the
+    // 30 s default: on a loaded CI runner the retried turn alone took longer than that.
+  }, 180_000);
 
   it('marks a Review reached without signal_completion as a stall, so the reviewer is warned', async () => {
     const repo = await h.makeRepo('app');

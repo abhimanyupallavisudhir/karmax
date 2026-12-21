@@ -9,6 +9,7 @@ import {
 } from '../coordinators/names.js';
 import type { Store } from '../store/db.js';
 import { withTimeout } from '../util/timeout.js';
+import { queryLiveView } from './live-view.js';
 import { admissionTurnId } from '../domain/turn-admission.js';
 
 interface AgentQueueItem {
@@ -143,7 +144,7 @@ export class EntitlementQueueReconciler {
       if (!result) {
         result = (async () => {
           try {
-            const taskView = await withTimeout(this.options.client.workflow.getHandle(taskId).query('view'), this.queryTimeoutMs) as {
+            const taskView = await withTimeout(queryLiveView(this.options.client.workflow.getHandle(taskId)), this.queryTimeoutMs) as {
               status?: string;
               agentTurn?: { turnId?: string; state?: string };
             };

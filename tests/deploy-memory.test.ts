@@ -42,6 +42,10 @@ describe('container memory caps', () => {
     const postgresql = services('compose.turnkey.yml').postgresql!;
     expect(postgresql.entrypoint).toEqual(['/usr/local/bin/karmax-postgres']);
     expect(postgresql.command?.[0]).toBe('postgres');
+    // Statement statistics (wiki ops/diagnostics § Top queries): top-level
+    // statements, loaded at the server's start.
+    const settings = postgresql.command!.filter((_, i, all) => all[i - 1] === '-c');
+    expect(settings).toEqual(expect.arrayContaining(['shared_preload_libraries=pg_stat_statements', 'pg_stat_statements.track=top']));
     expect(postgresql.environment?.KARMAX_POSTGRES_MAX_CONNECTIONS).toBe('${KARMAX_POSTGRES_MAX_CONNECTIONS:-100}');
     expect(read('Postgres.Dockerfile')).toContain('COPY --chmod=755 postgres/postgres-memory.sh /usr/local/bin/karmax-postgres');
   });

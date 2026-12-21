@@ -15,7 +15,11 @@ const BINARY = { '/brand/icon-192.png': ['brand/diamond/icon-192.png', 'image/pn
   '/fonts/inter/InterVariable-Italic.woff2': ['fonts/inter/InterVariable-Italic.woff2', 'font/woff2'] };
 const REPLY = Symbol('reply');
 
-const launch = () => chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined, args: ['--no-sandbox'] });
+// `{ newTabs: true }` runs Chromium's new headless mode instead of the headless shell, for a test whose
+// Ctrl/middle-click or Shift+Enter opens a tab: under load the shell creates such a tab and attaches it,
+// yet Playwright never reports it (no context 'page' event; 9 of 75 under load on 1.63, 0 of 75 in new headless).
+const launch = ({ newTabs = false } = {}) => chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
+  ...(newTabs && !process.env.CHROMIUM_PATH ? { channel: 'chromium' } : {}), args: ['--no-sandbox'] });
 
 /** Where a message form may save: the server's own list (src/domain/message-forms.ts), as /api/meta serves it. */
 let formPolicy;
@@ -112,7 +116,7 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
  * Answers `GET /api/tasks/<taskId>` and `/transcript` as the gateway does for
  * a page that reads a window of a conversation (src/platform/conversation-window.ts):
  * the newest ?messages=N, nothing of them while &known names the current
- * revision, earlier ones by index. `current()` returns the task's full view.
+ * revision, earlier ones by index (?before=, ?after=). `current()` returns the task's full view.
  * Undefined for any other request.
  */
 function conversationWindowApi(taskId, current) {
@@ -131,8 +135,14 @@ function conversationWindowApi(taskId, current) {
       return { ...status, messages: window, ...(transcripts ? { transcripts: transcripts.map(({ role, label }) => ({ role, label, sameAsMessages: true })) } : {}), conversationWindow };
     }
     if (p === `/api/tasks/${taskId}/transcript`) {
+      const limit = Number(url.searchParams.get('limit'));
+      // ?after=N reads on from message N, ?before=N back from it.
+      if (url.searchParams.has('after')) {
+        const from = Math.min(Number(url.searchParams.get('after')), messages.length);
+        return { role: 'do', from, total: messages.length, messages: messages.slice(from, from + limit) };
+      }
       const before = Math.min(Number(url.searchParams.get('before')), messages.length);
-      const from = Math.max(0, before - Number(url.searchParams.get('limit')));
+      const from = Math.max(0, before - limit);
       return { role: 'do', from, total: messages.length, messages: messages.slice(from, before) };
     }
     return undefined;

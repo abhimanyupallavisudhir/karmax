@@ -111,6 +111,16 @@ describe('task stage transitions', () => {
     } finally { await f.store.close(); }
   });
 
+  it('journals who archived or unarchived a task, so its end is not news to them', async () => {
+    const f = await fixture();
+    try {
+      await f.api.setArchived(f.token, f.task.id, true);
+      await f.api.setArchived(f.token, f.task.id, false);
+      expect((await f.store.eventsOfType(f.task.id, 'task.archived')).map((event) => event.payload))
+        .toEqual([{ by: 'test', archived: true }, { by: 'test', archived: false }]);
+    } finally { await f.store.close(); }
+  });
+
   // One Review, one approval: Confirm PR approves every branch of the task's
   // own proposal, so a per-branch mark is not something a task takes.
   it('refuses approveCheckout', async () => {
@@ -640,7 +650,12 @@ describe('task stage transitions', () => {
     const restored = await f.api.moveTaskStage(f.token, f.task.id, 'do');
     expect(f.starts).toHaveLength(1);
     expect(f.starts[0]!.type).toBe(`softwareDev@${bundledVersion('software-dev')}`);
-    expect(f.starts[0]!.options.args[0].recovery).toMatchObject({ resumeStage: 'do', messages: f.view.messages });
+    // The conversation travels by reference: stored for the run, never inline in its start.
+    const recovery = f.starts[0]!.options.args[0].recovery;
+    expect(recovery).toMatchObject({ resumeStage: 'do', messages: [], conversation: expect.stringMatching(/^lifecycle-/) });
+    expect((await f.store.conversationSnapshot(f.task.id, recovery.conversation))?.messages).toEqual(f.view.messages);
+    // Done kept its checkpoint without a copy of the conversation.
+    expect((done.state as any).transitionCheckpoint.messages).toEqual([]);
     expect(restored).toMatchObject({ stage: 'do', status: 'active' });
   });
 
@@ -946,13 +961,17 @@ describe('task stage transitions', () => {
       principal: `task-agent:${f.task.id}:do`, projectId: f.project.id, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
     const ask = 'Paste the client below.\n\n```form\n{"title": "Google OAuth client for tavya", "fields": [{"name": "clientId", "label": "Client ID", "type": "text", "placeholder": "….apps.googleusercontent.com"}, {"name": "clientSecret", "label": "Client secret", "type": "secret"}], "submit": "Save", "save": {"method": "PUT", "path": "/api/settings/oauth-apps/accounts.google.com", "body": {"clientId": "{{clientId}}", "clientSecret": "{{clientSecret}}"}}}\n```';
     (await f.api.escalateToHuman(agentToken, { audience: ['@creator'], message: ask, urgency: 'high' }));
+    // The replacement's conversation, stored for it and carried by reference.
+    const carried = async (taskId: string) =>
+      (await f.store.conversationSnapshot(taskId, f.starts.at(-1)!.options.args[0].recovery.conversation))!.messages;
     const recovery = f.starts.at(-1)!.options.args[0].recovery;
-    const said = recovery.messages.at(-1);
+    const messages = await carried(f.task.id);
+    const said = messages.at(-1)!;
     expect(said).toMatchObject({ role: 'agent', text: ask });
     expect(said.id).toMatch(/^ask-/);
     expect(said.author).toBeUndefined(); // a conversation from before several agents
     // The agent wrote it, so it has read it: the replacement does not wake it.
-    expect(recovery.seen).toBe(recovery.messages.length);
+    expect(recovery.seen).toBe(messages.length);
     expect(recovery.humanWait).toEqual({ audience: ['@creator'], detail: ask });
     // Open pages show it at once.
     expect((await f.store.eventsSince(f.task.id, 0))).toEqual(expect.arrayContaining([
@@ -968,7 +987,7 @@ describe('task stage transitions', () => {
     const sharedAgent = (await f.tokens.mint({ taskId: shared.id, profileId: 'do', role: 'do',
       principal: `task-agent:${shared.id}:do`, projectId: f.project.id, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
     (await f.api.escalateToHuman(sharedAgent, { audience: ['@creator'], message: ask }));
-    expect(f.starts.at(-1)!.options.args[0].recovery.messages.at(-1)).toMatchObject({ role: 'agent', author: 'do', to: ['@creator'], text: ask });
+    expect((await carried(shared.id)).at(-1)).toMatchObject({ role: 'agent', author: 'do', to: ['@creator'], text: ask });
 
     // A question the agent's last message already says is not said twice; an
     // agent behind on its messages still reads the ones it has not.
@@ -982,12 +1001,12 @@ describe('task stage transitions', () => {
       principal: `task-agent:${again.id}:do`, projectId: f.project.id, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
     (await f.api.escalateToHuman(againAgent, { audience: ['@creator'], message: 'Which colour?' }));
     expect(f.starts.at(-1)!.options.args[0].recovery).toMatchObject({ seen: 2 });
-    expect(f.starts.at(-1)!.options.args[0].recovery.messages.map((m: { id: string }) => m.id)).toEqual(['m0', 'a1', 'u2', expect.stringMatching(/^ask-/)]);
+    expect((await carried(again.id)).map((m) => m.id)).toEqual(['m0', 'a1', 'u2', expect.stringMatching(/^ask-/)]);
     const startsBefore = f.starts.length;
     f.setLiveView({ ...behind, messages: behind.messages.slice(0, 2), state: { turnsSeen: 2 } });
     (await f.api.escalateToHuman(againAgent, { audience: ['@creator'], message: 'Which region?' }));
     expect(f.starts.length).toBe(startsBefore + 1);
-    expect(f.starts.at(-1)!.options.args[0].recovery.messages.map((m: { id: string }) => m.id)).toEqual(['m0', 'a1']);
+    expect((await carried(again.id)).map((m) => m.id)).toEqual(['m0', 'a1']);
     f.setLiveView(undefined);
   });
 
@@ -1528,7 +1547,8 @@ describe('task stage transitions', () => {
     const message = await follow.api.signalTask(follow.token, follow.task.id, 'followUp', 'Please revise this.', 'do');
     expect(message?.text).toBe('Please revise this.');
     expect(follow.starts.at(-1)!.options.args[0].recovery).toMatchObject({ resumeStage: 'do' });
-    expect(follow.starts.at(-1)!.options.args[0].recovery.messages.at(-1)).toMatchObject({ text: 'Please revise this.' });
+    const carried = await follow.store.conversationSnapshot(follow.task.id, follow.starts.at(-1)!.options.args[0].recovery.conversation);
+    expect(carried?.messages.at(-1)).toMatchObject({ text: 'Please revise this.' });
     expect(follow.signalled).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: expect.stringContaining('agent-queue'), signal: 'cancelAgentSlot', args: [{ taskId: follow.task.id, turnId: 'hidden-agent-turn' }] }),
       expect.objectContaining({ id: expect.stringContaining('account-coordinator'), signal: 'cancelAccountLease', args: [{ taskId: follow.task.id, turnId: 'hidden-account-turn' }] }),

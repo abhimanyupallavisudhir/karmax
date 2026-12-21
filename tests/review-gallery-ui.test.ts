@@ -66,8 +66,9 @@ describe('Review gallery', () => {
     await ui.page.keyboard.press('ArrowLeft');
     await expect.poll(() => viewer.locator('h2').innerText()).toBe('footer.png');
     expect(await ui.page.locator('dialog.artifact-reader').count()).toBe(1);
-    // Two thumbnails, then each file shown (0, 2, 3, 0, 3): what it shows is asked, never assumed.
-    expect(resolves()).toEqual([0, 3, 0, 2, 3, 0, 3]);
+    // Two thumbnails, the first file, the two either side of it loaded ahead (2, 3),
+    // then each file shown (2, 3, 0, 3): what it shows is asked as it opens, never assumed.
+    expect(resolves()).toEqual([0, 3, 0, 2, 3, 2, 3, 0, 3]);
     await ui.page.keyboard.press('Escape');
     await expect.poll(() => viewer.count()).toBe(0);
     expect(ui.errors).toEqual([]);

@@ -27,11 +27,19 @@ import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Mux } from './tunnel.mjs';
+import { BUSY_RETRY, Mux, retryDelay } from './tunnel.mjs';
 
 export const DEFAULT_PROXY_PORT = 18233;
 /** How long a relayed connection may take to open before it goes straight out. */
 const OPEN_TIMEOUT_MS = Number(process.env.KARMAX_RELAY_OPEN_TIMEOUT_MS) || 15_000;
+/** A routed site's new connection waits up to this long for a relay that dropped moments ago to come back, before it goes
+ * straight out (from the address the site turned away): a 10 s blip (a Wi-Fi switch, a deploy) keeps its route. */
+export const HOLD_MS = 30_000;
+/** …only for a relay gone at most this long: past it, it is away, and waiting would only slow every page. */
+export const HOLD_RECENT_MS = 60_000;
+/** The tunnel to tavya pings this often (a tavya that answers: `heartbeat` in its status) and is given up after DEAD_MS of silence. */
+export const TUNNEL_PING_MS = 10_000;
+export const TUNNEL_DEAD_MS = 25_000;
 
 const log = (message) => process.stderr.write(`[relay-proxy] ${message}\n`);
 
@@ -65,7 +73,8 @@ function local(host) {
 
 export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DEFAULT_PROXY_PORT,
   sessionFile = process.env.KARMAX_RELAY_SESSION ? path.resolve(process.env.KARMAX_RELAY_SESSION) : '', stateFile = process.env.KARMAX_RELAY_STATE || '',
-  WebSocket: WS = globalThis.WebSocket, connect = (host, p) => net.connect({ host, port: p }) } = {}) {
+  WebSocket: WS = globalThis.WebSocket, connect = (host, p) => net.connect({ host, port: p }), random = Math.random,
+  holdMs = Number(process.env.KARMAX_RELAY_HOLD_MS) || HOLD_MS, pingMs = TUNNEL_PING_MS, deadMs = TUNNEL_DEAD_MS } = {}) {
   const statePath = stateFile || (sessionFile ? path.join(path.dirname(sessionFile), 'sites.json') : '');
   /** Sites routed through the relay: site → {why, at}. */
   const sites = new Map();
@@ -107,6 +116,18 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
   let retry = 0;
   let retryTimer;
   let wanted = false;
+  /** When the relay dropped without being turned off (tavya says `blip`, or the tunnel to tavya itself was lost while it was
+   * online); 0 while online or after a deliberate stop. A routed open waits for it shortly after. */
+  let lostAt = 0;
+  /** When the person's relay was last asked to wake this task when it is back (once a minute at most). */
+  let waitingSent = 0;
+  /** Tell tavya this task waits for its person's computer: it is woken when it is back (wiki features/person-devices). */
+  const waiting = () => {
+    if (!mux || Date.now() - waitingSent < 60_000) return false;
+    waitingSent = Date.now();
+    mux.control({ type: 'waiting' });
+    return true;
+  };
   function reconnectTunnel() {
     clearTimeout(retryTimer);
     retry = 0;
@@ -133,27 +154,44 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
       send: (frame) => { if (socket.readyState === 1) socket.send(frame); },
       onControl: (message) => {
         if (message.type !== 'status') return;
+        if (message.heartbeat === true) heartbeat = true;
         const before = relay.state;
         relay = { state: String(message.relay ?? 'offline'), message: String(message.message ?? ''), ...(message.label ? { label: String(message.label) } : {}),
           ...(message.owner ? { owner: String(message.owner) } : {}), ...(Array.isArray(message.others) ? { others: message.others.slice(0, 10) } : {}) };
+        lostAt = relay.state === 'online' ? 0 : message.blip === true ? (lostAt || Date.now()) : 0;
         if (before === 'online' && relay.state !== 'online' && counts.relayed) note(`${relay.message || 'The relay went offline.'} Pages now load through the task’s own connection.`, 'went-offline');
         retry = 0;
       },
     });
     mux = channel;
-    socket.onopen = () => channel.control({ type: 'hello', mode: current.mode });
-    socket.onmessage = (event) => { if (typeof event.data !== 'string') channel.receive(event.data); };
-    socket.onerror = () => {};
-    socket.onclose = (event) => {
+    // Silence detection: a tunnel whose network vanished (the computer slept, a NAT forgot it) says nothing; with a tavya
+    // that answers pings it is given up after deadMs, not TCP's minutes.
+    let heartbeat = false;
+    let heard = Date.now();
+    const pinger = setInterval(() => {
+      if (!heartbeat || socket.readyState !== 1) return;
+      if (Date.now() - heard > deadMs) { ended(4000, 'silent'); try { socket.close(4000, 'silent'); } catch { /* closing */ } return; }
+      channel.control({ type: 'ping' });
+    }, pingMs);
+    pinger.unref?.();
+    const ended = (code, reason) => {
+      clearInterval(pinger);
       channel.destroy('relay-offline', 'the tunnel to tavya closed');
       if (ws !== socket) return;
       ws = undefined;
       mux = undefined;
-      if (event.code === 4401 || event.code === 4403) { relay = { state: 'unavailable', message: event.reason || 'tavya did not accept this turn’s session.' }; return; }
+      if (relay.state === 'online' || lostAt) lostAt = lostAt || Date.now();
+      if (code === 4401 || code === 4403) { relay = { state: 'unavailable', message: reason || 'tavya did not accept this turn’s session.' }; return; }
       relay = { state: 'offline', message: 'Lost the connection to tavya.' };
-      retryTimer = setTimeout(() => { wanted = true; ensureTunnel(); }, Math.min(30_000, 500 * 2 ** Math.min(retry++, 6)));
+      // Full jitter, started higher when tavya restarts or is updated (every task's tunnel hears it at once).
+      if (code === 1001 || code === 1012 || code === 1013) retry = Math.max(retry, BUSY_RETRY);
+      retryTimer = setTimeout(() => { wanted = true; ensureTunnel(); }, retryDelay(retry++, random));
       retryTimer.unref?.();
     };
+    socket.onopen = () => { heard = Date.now(); channel.control({ type: 'hello', mode: current.mode }); };
+    socket.onmessage = (event) => { heard = Date.now(); if (typeof event.data !== 'string') channel.receive(event.data); };
+    socket.onerror = () => {};
+    socket.onclose = (event) => ended(event.code, event.reason);
   }
 
   // ── routing ──
@@ -181,8 +219,16 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
     for (const end = Date.now() + ms; relay.state === 'connecting' && Date.now() < end;) await new Promise((r) => setTimeout(r, 50));
   }
 
+  /** A relay that dropped moments ago (a blip): wait up to holdMs for it before giving up the route. */
+  async function held() {
+    ensureTunnel();
+    if (relay.state === 'online' || !lostAt || Date.now() - lostAt > HOLD_RECENT_MS) return;
+    for (const end = Date.now() + holdMs; relay.state !== 'online' && Date.now() < end;) { ensureTunnel(); await new Promise((r) => setTimeout(r, 100)); }
+  }
+
   async function relayed(host, port) {
     await settled();
+    await held();
     return new Promise((resolve, reject) => {
       if (!mux || relay.state !== 'online') { reject(Object.assign(new Error(relay.message || 'the relay is offline'), { code: relay.state === 'online' ? 'relay-offline' : relay.state })); return; }
       const stream = mux.open({ host, port });
@@ -214,6 +260,8 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
         // A refusal of this one connection (its port, a private address) is about it, not the whole site: name it, or the
         // agent reads "google.com went direct" when only Chrome's push channel (mtalk.google.com:5228) did (personal-website#9).
         const one = error.code === 'refused-port' ? `${host}:${port}` : error.code === 'refused-private' ? host : undefined;
+        // A fall-back is not a wait: the page loaded (through the task's own connection), so nothing is blocked and no
+        // 'computer' waiter is written here. Only a site that then turns the task away does (`/blocked` below).
         note(one ? `${one} went through the task’s own connection, not the person’s computer${one === site ? '' : ` (the rest of ${site} still goes through it)`}: ${clause(why)}.`
           : `${site} loaded through the task’s own connection, not the person’s computer: ${clause(why)}.`, `fallback:${one ?? site}:${error.code}`);
       }
@@ -318,9 +366,12 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
     saveSites();
     rerouted(site);
     const where = relay.state === 'online' ? `${relay.label ? `“${relay.label}”` : 'the person’s computer'}${relay.owner ? ` (${relay.owner})` : ''}` : undefined;
+    // Only a relay not online yet comes by itself; a refusal (the tunnel, the organization, the person's setting) does not.
+    const comes = ['none', 'connecting', 'offline'].includes(relay.state);
     return { ok: true, site, relay: relay.state, message: where
       ? `${site} now loads through ${where}: the site sees their home connection. Reload the page to use it.`
-      : `${site} will load through the person’s computer once their relay is online; until then it loads through the task’s own connection. ${relay.message || ''}`.trim() };
+      : comes ? `${site} will load through the person’s computer once their relay is online; until then it loads through the task’s own connection. ${relay.message || ''}`.trim()
+      : `${site} cannot load through the person’s computer: ${relay.message || 'tavya did not accept this turn’s tunnel.'} Until that changes it loads through the task’s own connection.` };
   }
 
   const control = http.createServer(async (req, res) => {
@@ -345,7 +396,9 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
         if (mode() !== 'blocked' || routed || local(host)) return send(200, { retry: false, routed, site, relay: relay.state });
         ensureTunnel();
         if (relay.state !== 'online') {
-          note(`${site} turned the task’s computer away (${input.status ?? 'blocked'}). Loading it through the person’s computer could help, but their relay is not online: ${clause(relay.message) || 'they can turn on “Route agents’ browsing” in the tavya app, or run `tavya relay`'}.`, `blocked-offline:${site}`);
+          // Their computer may come back by itself: this task is woken when it does (and then reloads the site through it).
+          const told = relay.state === 'offline' && waiting();
+          note(`${site} turned the task’s computer away (${input.status ?? 'blocked'}). Loading it through the person’s computer could help, but their relay is not online: ${clause(relay.message) || 'use_person_computer with ask: "person" gives them a step to turn it on'}.${told || relay.state === 'offline' ? ' This task is woken when it is back.' : ''}`, `blocked-offline:${site}`);
           return send(200, { retry: false, site, relay: relay.state });
         }
         sites.set(site, { why: `blocked (${input.status ?? 'challenge'})`, at: Date.now() });

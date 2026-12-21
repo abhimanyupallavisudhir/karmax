@@ -21,6 +21,7 @@
 import type { Store } from '../store/db.js';
 import type { ScopedToken } from './tokens.js';
 import type { AvatarDecision } from '../domain/avatar-decision.js';
+import { activeHold, readRequestHold, requestHoldKey } from '../domain/authorizer-hold.js';
 
 export interface AvatarCall {
   requestId: string;
@@ -43,6 +44,12 @@ export type { AvatarDecision } from '../domain/avatar-decision.js';
 /** Appended to every decision prompt: the reason the asking task's cards and agent show. */
 export const AVATAR_REASON_ASK = 'In the body of your decision, add "reason": one plain sentence saying why (for example "reason": "It needs this login to deploy the site it was asked to deploy."). '
   + 'The asking task\'s people and agent see it beside your decision, so keep it short and never quote a secret.';
+
+/** How an Authorizer leaves a request to people, said in every decide call but an app's question (which has its own defer). */
+export function avatarDeferAsk(taskId: string, requestId: string): string {
+  return `If a person should decide it instead, ask them: platform_request with POST /api/tasks/${taskId}/requests/${requestId}/defer and body {"reason": "<one plain sentence saying why>"}. `
+    + 'They are told at once, and see your reason on the request.';
+}
 
 /**
  * Which task a call to an Authorizer is about, said so it cannot be mistaken: its
@@ -157,8 +164,9 @@ export async function avatarDecision(store: Pick<Store, 'kvGet' | 'getTask'> & P
     ...(call.taskId ? { taskId: call.taskId } : {}), ...(task?.num != null ? { num: task.num } : {}),
     ...(task?.projectId ? { projectId: task.projectId } : {}) };
   const decided = call.decided;
+  // It asked people to decide (its defer): their decision now, told at once.
   if (decided && LEAVES.has(decided.action))
-    return { ...base, state: 'stopped', stopped: 'undecided', ...(decided.reason ? { reason: decided.reason } : {}) };
+    return request.open ? { ...base, state: 'escalated', ...(decided.reason ? { reason: decided.reason } : {}) } : undefined;
   // Decided by it: by its own record (final, even while what it allowed is still
   // being set up, such as an app's sign-in), or by the request's.
   const byIt = !!decided || (!request.open && request.by === `avatar:${call.avatarId}`);
@@ -176,7 +184,10 @@ export async function avatarDecision(store: Pick<Store, 'kvGet' | 'getTask'> & P
   const status = task?.lastView?.status;
   if (call.ended || !call.taskId || !task || status === 'done' || status === 'cancelled')
     return { ...base, state: 'stopped', stopped: 'undecided' };
-  return base;
+  // Authorizer first: while it decides, people are not told (the inbox projector's hold, src/domain/authorizer-hold.ts).
+  const hold = readRequestHold(await store.kvGet(requestHoldKey(ref.taskId, ref.requestId)));
+  const active = activeHold(hold);
+  return active ? { ...base, hold: { until: active.until } } : hold ? { ...base, released: true } : base;
 }
 
 /** A decision task's title names what it decides (task #1205), so the
