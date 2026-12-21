@@ -12,6 +12,8 @@ import { BudgetService, MockPaymentProvider, PaymentRegistry } from '../src/auto
 import { autonomyFor } from '../src/platform/autonomy/index.js';
 import { OWNER_DO_WARNING, tableOf } from '../src/domain/autonomy.js';
 import type { TaskView } from '../src/domain/types.js';
+// page.evaluate bodies run in the page; the tests are type-checked without the DOM library.
+declare const document: any;
 
 const SHOTS = process.env.KARMAX_SHOTS;
 const PASSWORD = 'correct horse battery staple 42';
@@ -32,7 +34,7 @@ const shoot = async (page: Page, name: string, target?: string) => {
   if (!SHOTS) return;
   fs.mkdirSync(SHOTS, { recursive: true });
   // The toasts of the steps before (each change's Undo) would cover the page shown: gone from the shot.
-  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t: any) => t.remove()));
   if (target) await page.locator(target).first().screenshot({ path: path.join(SHOTS, `${name}.png`) });
   else await page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
 };
