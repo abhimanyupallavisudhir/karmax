@@ -4,6 +4,7 @@ import { authHosts } from './auth/origins.js';
 import { temporalConnectionFromEnv } from './temporal/connection-env.js';
 import { createExecutionServices } from './runtime/execution-services.js';
 import { watchProcessStalls } from './runtime/stall-watch.js';
+import { quietProcessReport } from './runtime/process-report.js';
 import { AsyncInterval } from './util/async-interval.js';
 import * as __asyncCollections from './util/async-collections.js';
 import path from 'node:path';
@@ -88,6 +89,8 @@ const DRAINING_GATEWAY_POOL_SIZE = 4;
  * rejection case, where the failure is confined to one awaited chain, is caught.
  */
 function installProcessGuards(): void {
+  // No diagnostic report a dependency asks for may resolve socket names on this loop (tavya-error e009eba06ae68e7e).
+  quietProcessReport();
   process.on('unhandledRejection', (reason) => {
     console.error('  ⚠ unhandled rejection (app kept running):', reason instanceof Error ? reason.stack ?? reason.message : reason);
     reportError({ kind: 'rejection', error: reason, where: 'gateway process' });

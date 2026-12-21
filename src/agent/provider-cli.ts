@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { karmaxHome } from '../config/paths.js';
 import { ANTIGRAVITY_BUILDS, ANTIGRAVITY_VERSION } from './acp-packages.js';
+import { hostUsesMusl } from '../runtime/process-report.js';
 
 const require = createRequire(import.meta.url);
 
@@ -17,7 +18,7 @@ export function localProviderCli(provider: 'claude' | 'codex' | 'opencode' | 'ki
   if (provider === 'opencode') return openCodeExecutable() ?? 'opencode';
   if (provider === 'kimi') return packageBin('@moonshot-ai/kimi-code', 'kimi') ?? 'kimi';
   if (provider === 'antigravity') return antigravityExecutable();
-  return provider === 'claude' ? claudeSdkExecutable() ?? 'claude' : packageBin('@openai/codex', 'codex') ?? 'codex';
+  return provider === 'claude' ? claudeCodeExecutable() ?? 'claude' : packageBin('@openai/codex', 'codex') ?? 'codex';
 }
 
 /** OpenCode's native binary for this platform, the release remote worlds run
@@ -51,11 +52,24 @@ function packageBin(packageName: string, binName: string): string | undefined {
   }
 }
 
-/** The Agent SDK already ships the exact Claude Code binary it is paired with. */
+/** The Claude Code binary the Agent SDK is paired with (it ships it), resolved
+ * once. Every SDK `query()` names it (`pathToClaudeCodeExecutable`): left to
+ * itself the SDK finds it again on each call, asking `process.report` for the C
+ * library on the caller's event loop (tavya-error e009eba06ae68e7e). */
+export function claudeCodeExecutable(): string | undefined {
+  if (!claudeExecutableResolved) {
+    claudeExecutable = claudeSdkExecutable();
+    claudeExecutableResolved = true;
+  }
+  return claudeExecutable;
+}
+let claudeExecutable: string | undefined;
+let claudeExecutableResolved = false;
+
 function claudeSdkExecutable(): string | undefined {
   const platform = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : process.platform;
   const base = `@anthropic-ai/claude-agent-sdk-${platform}-${process.arch}`;
-  const preferred = process.platform === 'linux' && usesMusl() ? `${base}-musl` : base;
+  const preferred = process.platform === 'linux' && hostUsesMusl() ? `${base}-musl` : base;
   const candidates = process.platform === 'linux' ? [preferred, preferred === base ? `${base}-musl` : base] : [preferred];
   for (const packageName of candidates) {
     try {
@@ -69,18 +83,9 @@ function claudeSdkExecutable(): string | undefined {
   return undefined;
 }
 
-function usesMusl(): boolean {
-  try {
-    const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
-    return !report?.header?.glibcVersionRuntime;
-  } catch {
-    return false;
-  }
-}
-
 /** Google's build of the pinned Antigravity CLI for a platform, by the names
  * of its release manifests (`linux-x64`, `linux-arm64-musl`, `darwin-arm64`). */
-export function antigravityBuild(platform = process.platform, arch = process.arch, musl = platform === 'linux' && usesMusl()) {
+export function antigravityBuild(platform = process.platform, arch = process.arch, musl = platform === 'linux' && hostUsesMusl()) {
   const name = `${platform}-${arch}${musl ? '-musl' : ''}`;
   return Object.hasOwn(ANTIGRAVITY_BUILDS, name) ? { name, ...ANTIGRAVITY_BUILDS[name]! } : undefined;
 }
@@ -118,4 +123,10 @@ export async function ensureAntigravityCli(opts: { home?: string; fetch?: typeof
     }
   } finally { fs.rmSync(staging, { recursive: true, force: true }); }
   return executable;
+}
+
+/** The `query()` option naming the Claude Code binary, when this host has it. */
+export function claudeCodeExecutableOption(): { pathToClaudeCodeExecutable?: string } {
+  const executable = claudeCodeExecutable();
+  return executable ? { pathToClaudeCodeExecutable: executable } : {};
 }
