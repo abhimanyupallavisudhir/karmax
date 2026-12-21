@@ -6044,12 +6044,17 @@ function ensureMathJax() {
 // ── Select text → Copy (Markdown) / Screenshot (card) ──────────────────────
 // web/selection-share.js draws the menu; the console says what each rendered
 // surface is (a message: who said it and when, its exact text; a file: its
-// path, language and text) and what a card's footer names. Design:
-// design/selection-share/DESIGN.md.
+// path, language and text), what else sits in the conversation (an item: a
+// tool group, a step, a card, a note), what of it is a control, and what a
+// card's footer names. Design: design/selection-share/DESIGN.md.
 function installSelectionMenu() {
   globalThis.TavyaSelection?.install({
     areas: '#ck-thread, #files-body',
     roots: '.msg-text, .files-source-view',
+    items: '.thread > *',
+    // Of a message, all but its text (describe says who and when); a disclosure's own
+    // "Details"/"Output" toggle; the controls that read more of the conversation; text for screen readers.
+    chrome: '.msg:has(> .msg-meta) > :not(.msg-text), details:not(.conv-fold) > summary, .btn, .info-dot, .conv-earlier, .conv-gap, .fold-earlier, .sr-only',
     describe: selectionSurface,
     card: selectionCard,
     brand: selectionBrand,
@@ -6089,7 +6094,7 @@ function selectionCard(parts) {
   const title = v?.title || record?.title || '';
   const stamps = parts.map((part) => part.ts).filter(Boolean);
   return {
-    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], parts.length === 1),
+    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], stamps.length === 1),
       where: [project?.name, [num != null ? `#${num}` : '', title].filter(Boolean).join(' ')].filter(Boolean).join(' · ') },
     name: `${siteName().toLowerCase()}${num != null ? `-${num}` : ""}`,
   };
@@ -19858,7 +19863,8 @@ function wireEarlierMessages(thread) {
   thread.earlierWired = true;
   thread.addEventListener('click', (event) => {
     // Opening work of which nothing was read yet reads it.
-    const opening = event.target.closest('.fold-head')?.parentElement;
+    // A click that ends a text selection opens nothing (web/selection-share.js), so reads nothing either.
+    const opening = event.defaultPrevented ? null : event.target.closest('.fold-head')?.parentElement;
     const unread = opening && !opening.open && opening.querySelectorAll('.fold-body > *').length === 1
       ? opening.querySelector('.fold-body > * [data-earlier-steps]') : null;
     const gap = event.target.closest('button[data-gap-way]');
