@@ -942,6 +942,7 @@
   "tests/restic-native-files.test.ts": 28.6,
   "tests/restic-native-writer.test.ts": 143,
   "tests/restic-native.test.ts": 300.9,
+  "tests/restic-prunes.test.ts": 46.8,
   "tests/restore-journey.browser.test.ts": 26.5,
   "tests/restore-recovery.test.ts": 4.6,
   "tests/restore-review.test.ts": 13,
