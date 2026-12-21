@@ -29,7 +29,7 @@ function statement(prefix) {
 }
 const code = [
   statement('const URGENCY_LEVELS = '), statement('const NOTIFY_DEFAULTS = '), statement('const systemNotifications = '), statement('const alertsHere = '), statement('const liveInboxItem = '), statement('let pushTagsUnread = '),
-  ...['urgencyRank', 'isInboxNotice', 'forMeCount', 'inboxRowLabel', 'notifyPrefs', 'inboxArrivals',
+  ...['urgencyRank', 'isInboxNotice', 'forMeCount', 'inboxRowLabel', 'notifyPrefs', 'inboxArrivals', 'inboxListedAt', 'arrivalGroup',
     'announceInbox', 'inboxTitle', 'showVisualNotification', 'showSystemNotification', 'syncNotificationAlerts', 'updateBell',
     'markInboxItemReadLocally', 'markInboxItemRead', 'isNewTabClick', 'loadInbox', 'linkedInboxItem', 'inboxState', 'resyncPushNotifications',
     'pageAlertState', 'closeWorkerPopups'].map(fn), statement('const workerPopups = '),

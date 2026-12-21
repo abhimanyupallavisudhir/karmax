@@ -296,6 +296,10 @@ export interface InboxItem {
   unread: boolean;
   actionable: boolean;
   createdAt: number;
+  /** When it was put in front of the person, if later than `createdAt`: a row held for an Authorizer
+   * (Authorizer first) is listed once its hold ends, with the createdAt of its raise. A page announces a
+   * row as new only if it was listed after what it had already read (web/app.js inboxArrivals, #1673). */
+  listedAt?: number;
   readAt?: number;
   /** Resource-backed asks use the inbox without manufacturing a task merely to
    * carry a notification. */
