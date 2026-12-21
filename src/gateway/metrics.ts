@@ -29,6 +29,23 @@ export function consoleBuildState(build: string | undefined, current: string | u
 }
 type Sample = { count: number; sum: number; errors: number; buckets: number[] };
 
+/** Why a live event socket (`/ws`) ended: its page closed it (`client`), the
+ * gateway's ping went unanswered (`heartbeat`), it fell behind or could not be
+ * routed (`behind`, 1013), its access ended or was refused (`refused`), or the
+ * connection was lost with no close at all (`lost`). */
+export type EventSocketEnd = 'client' | 'heartbeat' | 'behind' | 'refused' | 'lost';
+/** Why an event socket's upgrade was refused before it opened: the gateway was
+ * starting, stopping or holding too many upgrades (`busy`), deciding who asks
+ * took too long (`timeout`), nobody it may admit (`unauthorized`), or that
+ * person already has too many sockets open (`limit`). */
+export type UpgradeRefusal = 'busy' | 'timeout' | 'unauthorized' | 'limit';
+/** An event socket's end, by its close code: what its close frame said (sent by either side and echoed), or 1006, none. */
+export function eventSocketEndOf(code: number): EventSocketEnd {
+  return code === 1006 ? 'lost' : code === 1013 ? 'behind' : code === 4401 || code === 4403 ? 'refused' : 'client';
+}
+const EVENT_SOCKET_ENDS: readonly EventSocketEnd[] = ['client', 'heartbeat', 'behind', 'refused', 'lost'];
+const UPGRADE_REFUSALS: readonly UpgradeRefusal[] = ['busy', 'timeout', 'unauthorized', 'limit'];
+
 /** Fixed-cardinality, content-free operational measurements. Route IDs, query
  * strings, credentials, and message content never enter metric labels. */
 export class GatewayMetrics {
@@ -38,6 +55,10 @@ export class GatewayMetrics {
   /** Console requests and open console sockets, by the build their tab runs; judged against the current build when read. */
   private readonly consoleRequests = new Map<string, number>();
   private readonly consoleTabs = new Map<string, number>();
+  /** Event sockets opened, fresh or resuming after a drop (a reconnect), how they ended, and upgrades refused (#1666). */
+  private readonly eventSocketOpens = { fresh: 0, resumed: 0 };
+  private readonly eventSocketEnds = new Map<EventSocketEnd, number>(EVENT_SOCKET_ENDS.map((by) => [by, 0]));
+  private readonly upgradeRefusals = new Map<UpgradeRefusal, number>(UPGRADE_REFUSALS.map((reason) => [reason, 0]));
   constructor(private readonly memory: MemorySource = () => ({ separate: false }),
     private readonly currentConsoleBuild: () => string | undefined = () => undefined) { this.delay.enable(); }
 
@@ -58,6 +79,28 @@ export class GatewayMetrics {
       const left = (this.consoleTabs.get(key) ?? 1) - 1;
       if (left > 0) this.consoleTabs.set(key, left); else this.consoleTabs.delete(key);
     };
+  }
+
+  /** An event socket opened: `resumed` when its page came back after a drop with a cursor (a reconnect). */
+  eventSocketOpened(resumed: boolean): void {
+    this.eventSocketOpens[resumed ? 'resumed' : 'fresh']++;
+  }
+  eventSocketEnded(by: EventSocketEnd): void {
+    this.eventSocketEnds.set(by, (this.eventSocketEnds.get(by) ?? 0) + 1);
+  }
+  upgradeRefused(reason: UpgradeRefusal): void {
+    this.upgradeRefusals.set(reason, (this.upgradeRefusals.get(reason) ?? 0) + 1);
+  }
+  private eventSocketLines(): string[] {
+    return [
+      '# TYPE karmax_event_sockets_opened_total counter',
+      `karmax_event_sockets_opened_total{resumed="false"} ${this.eventSocketOpens.fresh}`,
+      `karmax_event_sockets_opened_total{resumed="true"} ${this.eventSocketOpens.resumed}`,
+      '# TYPE karmax_event_sockets_ended_total counter',
+      ...[...this.eventSocketEnds].map(([by, n]) => `karmax_event_sockets_ended_total{by="${by}"} ${n}`),
+      '# TYPE karmax_event_socket_upgrades_refused_total counter',
+      ...[...this.upgradeRefusals].map(([reason, n]) => `karmax_event_socket_upgrades_refused_total{reason="${reason}"} ${n}`),
+    ];
   }
 
   /** Open console tabs and their requests: current, outdated (a build this server no longer serves) or unknown. */
@@ -106,6 +149,7 @@ export class GatewayMetrics {
       '# TYPE karmax_http_inflight gauge', `karmax_http_inflight ${this.active}`,
       ...this.memoryLines(),
       ...this.consoleLines(),
+      ...this.eventSocketLines(),
       '# TYPE karmax_event_loop_delay_seconds gauge',
       `karmax_event_loop_delay_seconds{quantile="0.95"} ${seconds(this.delay.percentile(95))}`,
       `karmax_event_loop_delay_seconds{quantile="0.99"} ${seconds(this.delay.percentile(99))}`,

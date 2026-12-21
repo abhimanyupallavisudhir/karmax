@@ -131,6 +131,44 @@ it('says live updates are paused only while the gateway stays away', async () =>
 });
 
 /**
+ * #1666: while the gateway was saturated (4–5 s freezes, task reads of 2–8 s),
+ * every reconnect that met a freeze took over 4 s to open, and the page said
+ * "Reconnecting — live updates paused" each time although nothing was lost:
+ * the connection opened, sent what the page had missed, and the page was live
+ * again. A connection still opening is now given 15 s before the notice; a
+ * gateway that refuses connections (above) is still announced at 4 s.
+ */
+it('a busy gateway, slow to open the next connection, is retried quietly before saying live updates paused', async () => {
+  const { ui, sockets } = await openList({ answerFirstSocket: true });
+  const paused = () => ui.page.locator('#ws-offline').isVisible();
+  try {
+    // The gateway is still opening the next connection: it stays connecting.
+    await ui.run(`window.slowGateway = true; window.opening = []; const Native = WebSocket;
+      window.WebSocket = class extends Native {
+        constructor(url) {
+          if (!window.slowGateway) { super(url); return; }
+          const pending = { url, readyState: Native.CONNECTING, send() { throw new Error('not open'); }, close() { this.readyState = Native.CLOSED; } };
+          window.opening.push(pending);
+          return pending;
+        }
+      }`);
+    await sockets[0]!.route.close({ code: 1001 });
+    await expect.poll(() => ui.run('window.opening.length')).toBe(1);
+    for (let second = 1; second <= 13; second++) {
+      await ui.page.clock.runFor(1_000);
+      expect(await paused()).toBe(false);
+    }
+    // Still not open after 15 s: now it says so.
+    await expect.poll(async () => { await ui.page.clock.runFor(1_000); return paused(); }).toBe(true);
+    // That attempt fails; the gateway answers the next, which opens, and the notice goes.
+    await ui.run(`window.slowGateway = false; for (const pending of window.opening) { pending.readyState = 3; pending.onclose?.({ code: 1006 }); }`);
+    await expect.poll(async () => { await ui.page.clock.runFor(1_000); return sockets.length; }).toBe(2);
+    await expect.poll(paused).toBe(false);
+    expect(ui.errors).toEqual([]);
+  } finally { await ui.close(); }
+});
+
+/**
  * A hidden tab used to drop every event, the ones that ask for its person
  * included: the count in the tab's title, the notification and its sound came
  * only once they looked at the tab again — when none of them was needed.
