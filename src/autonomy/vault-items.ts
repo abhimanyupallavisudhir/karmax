@@ -1476,8 +1476,11 @@ export class VaultItems {
         : { verdict: 'ask', row: action.row, decider: { kind: 'organization', organizationId: this.organizationId }, card: { what: action.what }, shortcuts: [], cause: 'cell' }, action };
     const { autonomyFor } = await import('../platform/autonomy/index.js');
     const autonomy = autonomyFor(this.store as unknown as Store);
-    const person = await this.taskPerson(taskId);
-    const projectId = this.projectId ?? (await (this.store as { getTask?(id: string): Promise<{ projectId?: string } | undefined> }).getTask?.(taskId))?.projectId ?? '';
+    // Its person and project never change: looked up once per task (an ambient use runs every turn, for every item).
+    const origin = await autonomy.taskOrigin(taskId, async () => ({ personUserId: await this.taskPerson(taskId),
+      projectId: (await (this.store as { getTask?(id: string): Promise<{ projectId?: string } | undefined> }).getTask?.(taskId))?.projectId }));
+    const person = origin.personUserId;
+    const projectId = this.projectId ?? origin.projectId ?? '';
     const actor = { taskId, ...(person ? { personUserId: person } : {}), organizationId: this.organizationId, projectId, principal: `task:${taskId}`,
       ...(this.participant ? { participant: this.participant } : {}) };
     return { verdict: using ? await autonomy.decide(actor, action) : await autonomy.evaluate(actor, action), action };

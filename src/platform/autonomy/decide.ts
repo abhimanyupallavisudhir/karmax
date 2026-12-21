@@ -329,10 +329,22 @@ export class Autonomy {
   private roots = new Map<string, string>();
   private authorizers = new Map<string, { at: number; id?: string }>();
   private judges = new Map<string, { at: number; id?: string }>();
+  /** Each task's person and project (an organization's thing's per-access lookups): they never change, so kept (bounded). */
+  private origins = new Map<string, Promise<{ personUserId?: string; projectId?: string }>>();
   constructor(readonly deps: AutonomyDeps) {}
 
   /** Drop a task's cached chain (its field changed). */
-  forgetTask(taskId?: string) { if (taskId) this.chains.delete(taskId); else { this.chains.clear(); this.roots.clear(); } }
+  forgetTask(taskId?: string) { if (taskId) this.chains.delete(taskId); else { this.chains.clear(); this.roots.clear(); this.origins.clear(); } }
+
+  /** The person a task acts for and its project, loaded once by `load` (a failed load is not kept). */
+  taskOrigin(taskId: string, load: () => Promise<{ personUserId?: string; projectId?: string }>): Promise<{ personUserId?: string; projectId?: string }> {
+    const kept = this.origins.get(taskId);
+    if (kept) return kept;
+    if (this.origins.size >= ROOTS_KEPT) this.origins.clear();
+    const loading = load().catch((error) => { this.origins.delete(taskId); throw error; });
+    this.origins.set(taskId, loading);
+    return loading;
+  }
   forgetAuthorizer(userId?: string) { if (userId) for (const key of this.authorizers.keys()) { if (key.startsWith(`${userId}:`)) this.authorizers.delete(key); } else this.authorizers.clear(); }
 
   /** The task's field and every creating task's, row-wise strictest (undefined: none sets one). */

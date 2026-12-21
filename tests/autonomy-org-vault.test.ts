@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,6 +43,20 @@ describe.each(storeBackends)('organization and project vault items on decide() (
     const item = policy ? { ...f.item, policy: { ...f.item.policy, ...policy } } : f.item;
     return (await f.vault(taskId).access(f.caps, taskId, item, mode)).status;
   };
+
+  it('a task’s person and project are looked up once, not on every access (review #1460)', async () => {
+    const f = await fixture();
+    const t = await f.task();
+    await f.set('organization', f.org, 'balanced');
+    const person = vi.spyOn(f.store, 'taskPersonUserId'), tasks = vi.spyOn(f.store, 'getTask');
+    const orgWide = new VaultItems(f.store, (f.vault() as any).broker, (f.vault() as any).home, f.org, undefined, undefined, { taskId: t.id });
+    for (let i = 0; i < 5; i++) expect((await orgWide.access(f.caps, t.id, f.item, 'use')).status).toBe('granted');
+    const judged = (spy: typeof person | typeof tasks) => spy.mock.calls.filter(([id]) => id === t.id).length;
+    expect(judged(person)).toBe(1);
+    // The item's own policy reads the task each access (as before phase 4); the organization's side adds one read, not one each.
+    expect(judged(tasks)).toBe(5 + 1);
+    person.mockRestore(); tasks.mockRestore();
+  });
 
   it('no table set: exactly as before phase 4 — use auto, reveal by the item’s policy', async () => {
     const f = await fixture();
