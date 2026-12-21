@@ -15,6 +15,7 @@ import { startDevServer, watchDevServer } from './temporal/dev-server.js';
 import { makeClient } from './temporal/client.js';
 import { WorkerManager, terminateOnWorkerFailure } from './temporal/worker-pool.js';
 import { WorkerProcessManager } from './temporal/worker-process.js';
+import { deriveProcessSnapshotFrom } from './platform/derive-metrics.js';
 import { workflowCacheSize, workflowTaskConcurrency } from './temporal/worker.js';
 import { noteFollowUpEvent, wireFollowUpWakes } from './activities/follow-up-wakes.js';
 import { memoryBudget } from './runtime/memory-budget.js';
@@ -448,18 +449,15 @@ async function main() {
       .catch((error: unknown) => console.warn(`[file activity] indexing moves' old paths: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
   }
   // Thumbnails and previews, made at write time (wiki features/project-files § Thumbnails and previews; ops/deriver):
-  // the queue's worker here, the converters in the deriver container (KARMAX_DERIVE_SOCKET) or, off hosted, KARMAX_DERIVE=local.
-  const { Derivations } = await import('./platform/derivations.js');
-  const { Converters } = await import('./world/derive/converters.js');
-  const { FilesActivity } = await import('./platform/files-activity.js');
-  const deriveLog = (line: string) => console.warn(`[derive] ${line}`);
-  const converters = Converters.fromEnv(process.env, { hosted: deployment.hosted, log: deriveLog });
-  const filesActivity = new FilesActivity({ store, files: projectFiles, git: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }) });
-  const derivations = new Derivations({ store, objects: objectStore, files: projectFiles, converters, log: deriveLog,
-    activity: filesActivity,
-    concurrency: Math.max(1, Number(process.env.KARMAX_DERIVE_CONCURRENCY) || 2) });
+  // the converters in the deriver container (KARMAX_DERIVE_SOCKET) or, off hosted, KARMAX_DERIVE=local. This process serves
+  // listings and derived objects and queues jobs; the queue's worker runs where the activity worker runs (src/runtime/derive-worker.ts):
+  // the worker child in process mode, which serves no HTTP, so a job's index loads and parsing never hold a request (#1666).
+  const { processDerivations } = await import('./runtime/derive-worker.js');
+  const derive = await processDerivations({ store, objects: objectStore, files: projectFiles, hosted: deployment.hosted,
+    gitCredential: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }) });
+  const { derivations, converters, activity: filesActivity } = derive;
   resources.derivedFiles = derivations;
-  derivations.start();
+  if (!separateWorker) derivations.start();
   if (!converters) console.log('  • Thumbnails: no converters here (set KARMAX_DERIVE_SOCKET for a deriver); files show their icons');
   // Web Push needs nothing configured: the VAPID key is made on first use and kept in the vault.
   const pushKeys = vaultVapidKeys(broker);
@@ -594,6 +592,7 @@ async function main() {
     runtimeReady: () => startupReady && !workerManager.failure,
     besideAnotherApp: () => api.isDraining() || foreignProcessesLive(),
     workerStoreMetrics: () => workerManager instanceof WorkerProcessManager ? workerManager.storeMetrics : undefined,
+    workerDeriveMetrics: () => workerManager instanceof WorkerProcessManager ? deriveProcessSnapshotFrom(workerManager.deriveMetrics) : undefined,
     memory: () => ({ heap: workerManager.heap, separate: workerManager instanceof WorkerProcessManager }),
     api,
     store,
@@ -1277,7 +1276,7 @@ async function main() {
       managedStorageTimer.stop(), historyTimer?.stop(), computeNoticeTimer.stop(), billingNoticeTimer.stop(),
       computeTopUpTimer.stop(), coordinatorRevival.stop(),
       triggerScheduler.stop(), fileEvents.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
-      derivations.stop().finally(() => converters?.close()),
+      derive.stop(),
     ]);
     await withTimeout(Promise.resolve(entitlementQueues.stop()), 3500).catch(() => {});
     projectGithubAccess.stop();

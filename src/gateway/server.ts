@@ -295,6 +295,8 @@ export interface GatewayDeps {
   besideAnotherApp?: () => boolean;
   /** The separate activity process's Store transaction timings, if any. */
   workerStoreMetrics?: () => import('../store/transaction-metrics.js').StoreMetricsSnapshot | undefined;
+  /** The worker child's derivation jobs and readers (process mode: it runs the derive queue). */
+  workerDeriveMetrics?: () => import('../platform/derive-metrics.js').DeriveProcessSnapshot | undefined;
   /** The worker's memory for /api/metrics (RT-35): its child's last report,
    * or the in-process worker's workflow heap and cache. */
   memory?: MemorySource;
@@ -6348,7 +6350,7 @@ export class Gateway {
       }
       if (p === '/api/metrics' && method === 'GET') {
         const pool = store.asyncReadStats;
-        const value = prometheusMetrics((await store.operationalSnapshot())) + (this.operationalMetrics?.prometheus(this.deps.workerStoreMetrics?.()) ?? '')
+        const value = prometheusMetrics((await store.operationalSnapshot())) + (this.operationalMetrics?.prometheus(this.deps.workerStoreMetrics?.(), this.deps.workerDeriveMetrics?.()) ?? '')
           + `# TYPE karmax_database_pending gauge\nkarmax_database_pending ${pool.pending}\n`
           + `# TYPE karmax_database_connections gauge\nkarmax_database_connections ${pool.connections}\n`
           + `# TYPE karmax_database_waiting gauge\nkarmax_database_waiting ${pool.waiting}\n`;

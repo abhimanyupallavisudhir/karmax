@@ -408,6 +408,32 @@ Unix socket (sockets only: inputs read through the app's per-job range socket, o
   on PostgreSQL 16 (37 ms SQLite), 20,000 242 ms, 100,000 1.06 s — why a listing looks up at most 5,000
   (`LISTING_LOOKUP_MAX`). Wiki `features/project-files` § Thumbnails and previews, `planned/files-drive` § C4 measured.
 
+## Derive queue off the gateway's thread (derive-worker-event-loop-*)
+
+`benchmarks/derive-worker-event-loop.ts` (task #1670, follow-up of #1666): the real app (`src/main.ts`, PostgreSQL 15,
+Temporal dev server) on an 8-CPU, 8 GB E2B host, twice: `combined` (one process: the queue on the gateway's thread, where it
+ran before #1670) and `process` (the queue in the activity-worker child, as tavya.io runs). Two restic data resources, each
+1,000 text files of 16 KB and 100,000 small files no deriver wants (a large index), written through Files' API; then the same
+2,001 text jobs queued again at once. The restic pool's budget and ceiling are 0.1 MB, below one index, so most opens reload
+one (522 forced evictions per run: the eviction pattern of 2026-12-20). Each process's own event-loop delay is sampled every
+second (`monitorEventLoopDelay`, 1 ms resolution; medians and worst of the per-second p99s), and a client asks the gateway for
+`/api/health/live` back to back and for a Files listing every 250 ms ([derive-worker-event-loop-2026-12-21.json](derive-worker-event-loop-2026-12-21.json)).
+
+| | combined idle | combined busy | process idle | process busy |
+| --- | --- | --- | --- | --- |
+| Gateway event-loop delay p99, median second (worst second) | 1.79 ms (1.93) | **6.75 ms (8.59)** | 1.84 ms (2.00) | **1.87 ms (2.20)** |
+| Gateway event-loop delay, max | 9.4 ms | 14.7 ms | 7.2 ms | 19.2 ms |
+| Worker child event-loop delay p99, median second | — | — | 1.40 ms | 7.31 ms |
+| `/api/health/live` p50 / p99 | 0.29 / 1.71 ms | 0.55 / 6.57 ms | 0.36 / 1.99 ms | 0.38 / 1.97 ms |
+| Files listing p50 / p99 | 17 / 28 ms | **85 / 127 ms** | 19 / 36 ms | **19 / 28 ms** |
+
+- The busy derivation leaves the gateway's delay unchanged in process mode; the same load lands in the child, at the same
+  throughput (2,001 jobs in 54.7 s combined, 56.2 s process: 36.6 and 35.6 jobs/s).
+- The one 19 ms max in process mode is a single second; no second in any run had a delay over 100 ms. These indexes hold
+  ~100,000 blobs each; tavya.io's largest (231 MB of compressed index files on 2026-12-20) is far larger, so in combined mode
+  each reload costs the gateway more there, while in process mode it costs the gateway nothing. Not measured at that scale.
+  Wiki `ops/deriver` § Where the queue runs.
+
 ## Files: agents reading without a computer (benchmarks/files-ask-read.ts)
 
 Task #1451 (D1 of planned/files-drive: Ask about this… / Start a task with it…), [files-ask-read-2026-12-14.json](files-ask-read-2026-12-14.json):
