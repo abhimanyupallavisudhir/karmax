@@ -1,47 +1,109 @@
+// tavya-error e009eba06ae68e7e: the gateway's event loop stood still 5.1 s in
+// `process.report.getReport()`, called by the Claude Agent SDK on every query()
+// (model discovery) to learn the C library. A report's network section names
+// both ends of every socket with a blocking reverse-DNS lookup, and the gateway
+// holds ~100 sockets behind Docker's resolver.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import net from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
-import { keepProcessReportsLocal, processReport } from '../src/runtime/process-report.js';
+import path from 'node:path';
+import { claudeModels } from '../src/agent/models.js';
+import { claudeCodeExecutable, localProviderCli } from '../src/agent/provider-cli.js';
+import { hostUsesMusl, quietProcessReport } from '../src/runtime/process-report.js';
 
-// process.report.getReport() looked up every socket's host name on the main
-// thread; the Claude Agent SDK calls it at every query(), and it held tavya.io's
-// gateway 3.9–5.1 s each time (#1666). The gateway and the worker turn the
-// network part of the report off at start (src/main.ts, src/runtime/activity-worker.ts).
+const report = process.report as unknown as { excludeNetwork: boolean; getReport: () => any };
 
-describe('keepProcessReportsLocal', () => {
-  const report = processReport()!;
-  const before = report.excludeNetwork;
-  afterEach(() => { report.excludeNetwork = before; });
-
-  it('turns the network part of diagnostic reports off', () => {
-    const options = { excludeNetwork: false };
-    keepProcessReportsLocal(options);
-    expect(options.excludeNetwork).toBe(true);
-    expect(() => keepProcessReportsLocal(undefined)).not.toThrow();
+describe('process reports on a server loop', () => {
+  const excluded = report.excludeNetwork;
+  afterEach(() => {
+    report.excludeNetwork = excluded;
+    vi.restoreAllMocks();
   });
 
-  it('leaves no network interfaces or endpoint names in a report with sockets open', async () => {
-    const server = net.createServer((socket) => socket.on('error', () => undefined));
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const { port } = server.address() as net.AddressInfo;
-    const clients = await Promise.all(Array.from({ length: 20 }, () => new Promise<net.Socket>((resolve) => {
-      const client = net.connect(port, '127.0.0.1', () => resolve(client));
-    })));
+  it('the real Agent SDK never asks process.report which binary to run', async () => {
+    claudeCodeExecutable(); // our own one read of the C library, before watching
+    const getReport = vi.spyOn(report, 'getReport');
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-test-not-a-key';
     try {
-      report.excludeNetwork = false;
-      expect((process.report.getReport() as { header: Record<string, unknown> }).header.networkInterfaces).toBeDefined();
-      keepProcessReportsLocal();
-      const after = process.report.getReport() as { header: Record<string, unknown>; libuv: Array<Record<string, unknown>> };
-      expect(after.header.networkInterfaces).toBeUndefined();
-      const tcp = after.libuv.filter((handle) => handle.type === 'tcp');
-      expect(tcp.length).toBeGreaterThanOrEqual(20);
-      // No name was looked up: each endpoint's host is its address as it is.
-      const endpoints = tcp.flatMap((handle) => [handle.localEndpoint, handle.remoteEndpoint])
-        .filter((endpoint): endpoint is { host: string; ip4?: string; ip6?: string } => !!endpoint);
-      expect(endpoints.length).toBeGreaterThanOrEqual(20);
-      for (const endpoint of endpoints) expect(endpoint.host).toBe(endpoint.ip4 ?? endpoint.ip6);
+      // The real SDK, the real Claude Code binary; the probe gives up quickly.
+      await claudeModels(undefined, 300, { apiModels: async () => [{ id: 'claude-test' }] });
     } finally {
-      for (const client of clients) client.destroy();
-      await new Promise((resolve) => server.close(resolve));
+      if (apiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = apiKey;
     }
+    expect(getReport.mock.calls.length, 'the SDK looked up the C library on the event loop').toBe(0);
+  });
+
+  it('names the resolved Claude Code binary in every model-discovery query', async () => {
+    let options: any;
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-test-not-a-key';
+    try {
+      await claudeModels(undefined, 1_000, {
+        query: (input: any) => {
+          options = input.options;
+          return { supportedModels: async () => [{ value: 'sonnet' }], close() {} };
+        },
+        apiModels: async () => [],
+      });
+    } finally {
+      if (apiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = apiKey;
+    }
+    expect(claudeCodeExecutable()).toBe(localProviderCli('claude'));
+    expect(fs.existsSync(claudeCodeExecutable()!)).toBe(true);
+    expect(options.pathToClaudeCodeExecutable).toBe(claudeCodeExecutable());
+  });
+
+  it('a quieted process resolves no socket name for its report', async () => {
+    const server = net.createServer(() => undefined).listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+    const port = (server.address() as net.AddressInfo).port;
+    const client = net.connect(port, '127.0.0.1');
+    await new Promise<void>((resolve) => client.once('connect', () => resolve()));
+    try {
+      // Each endpoint's `host` is a reverse-DNS answer (127.0.0.1 → localhost),
+      // looked up synchronously; excluded, it is the address itself.
+      const hosts = () => (report.getReport().libuv as any[])
+        .filter((handle) => handle.type === 'tcp')
+        .flatMap((handle) => [handle.localEndpoint, handle.remoteEndpoint])
+        .filter((endpoint) => endpoint && (endpoint.ip4 ?? endpoint.ip6) === '127.0.0.1')
+        .map((endpoint) => endpoint.host);
+      report.excludeNetwork = false;
+      expect(hosts(), 'a report resolves socket names by default (the slow part)').toContain('localhost');
+      quietProcessReport();
+      expect(report.excludeNetwork).toBe(true);
+      const quiet = hosts();
+      expect(quiet.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(quiet)).toEqual(new Set(['127.0.0.1']));
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  });
+
+  it('reads the C library once per process, quietly', () => {
+    report.excludeNetwork = false;
+    const first = hostUsesMusl();
+    const getReport = vi.spyOn(report, 'getReport');
+    expect(hostUsesMusl()).toBe(first);
+    expect(getReport).not.toHaveBeenCalled();
+    expect(first).toBe(false); // this test machine is glibc
+  });
+
+  it('a process that resolves the Claude binary, as every SDK call does first, makes no report resolve names', () => {
+    // A fresh process: this one's report setting is already changed by the tests above.
+    const script = [
+      "const { claudeCodeExecutableOption } = await import('./src/agent/provider-cli.ts');",
+      'const before = process.report.excludeNetwork;',
+      'const option = claudeCodeExecutableOption();',
+      'console.log(JSON.stringify({ before, after: process.report.excludeNetwork, named: !!option.pathToClaudeCodeExecutable }));',
+    ].join('\n');
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script],
+      { cwd: path.resolve(import.meta.dirname, '..'), encoding: 'utf8', timeout: 60_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim().split('\n').pop()!)).toEqual({ before: false, after: true, named: true });
   });
 });

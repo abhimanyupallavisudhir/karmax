@@ -2269,8 +2269,20 @@ export interface InheritedConversation {
   bookmarks?: string[];
 }
 
+/** Arguments of a task workflow's `view` query. */
+export interface ViewQueryOptions {
+  /** false: answer without `messages` and `transcripts`, naming instead the
+   * stored publication that holds them (`TaskView.conversationRef`). A long
+   * conversation is larger than a query's answer may be (gRPC's 4 MB). */
+  conversation?: boolean;
+}
+
 export interface TaskView {
   taskId: string;
+  /** Only on a `view` query asked without its conversation: the stored
+   * conversation publication (`view-conversation:<task>:<ref>`) that holds
+   * exactly this run's conversation. Absent while a newer one is still saving. */
+  conversationRef?: string;
   /**
    * Human-facing sequential id (SPEC §10.6), mirrored onto the view from the task
    * record by the gateway so the UI can show `#num` and build permalinks. Not
@@ -2654,6 +2666,10 @@ export interface TaskRecoveryCheckpoint {
   pointOfNoReturnPassed?: boolean;
   /** Set when the run continued as new to bound its history. */
   continued?: TaskContinuation;
+  /** The conversation by reference: a stored publication the run loads page by
+   * page before it publishes, with `messages` and `transcripts` left empty. A
+   * replacement's conversation may exceed Temporal's 2 MB payload limit. */
+  conversation?: string;
 }
 
 /** What a software-dev run that continued as new at the top of Do carries

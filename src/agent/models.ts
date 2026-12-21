@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, type SessionConfigOption } from '@agentclientprotocol/sdk';
 import { CodexAppServerClient } from './codex-app-server-client.js';
-import { ensureAntigravityCli, localProviderCli } from './provider-cli.js';
+import { claudeCodeExecutableOption, ensureAntigravityCli, localProviderCli } from './provider-cli.js';
 import { capturedToken, claudeAccessToken, scrubbedEnv } from '../autonomy/config-homes.js';
 import { withTimeout } from '../util/timeout.js';
 import type { Provider } from '../domain/types.js';
@@ -157,7 +157,7 @@ export async function claudeModels(
     });
     let session: ReturnType<NonNullable<ClaudeModelDiscoveryDeps['query']>> | undefined;
     try {
-      session = query({ prompt: idleInput(), options: { cwd: process.cwd(), env } });
+      session = query({ prompt: idleInput(), options: { cwd: process.cwd(), env, ...claudeCodeExecutableOption() } });
       const models = await withTimeout(session.supportedModels(), timeoutMs);
       sdkModels = models.map((m) => ({
         id: m.value,

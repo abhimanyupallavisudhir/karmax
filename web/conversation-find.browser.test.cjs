@@ -133,6 +133,7 @@ const askedFor = async (reads, want) => {
 
     // ── Opening find reads what the page lacks, and draws none of it ──
     reads.length = 0;
+    const lastTranscriptPage = page.waitForResponse((res) => res.url().includes('/transcript?role=do&after=0&limit=100'));
     await page.locator('#ck-thread').click({ position: { x: 5, y: 5 } });
     await page.keyboard.press('Control+f');
     const input = page.locator('#ck-find-input');
@@ -140,7 +141,8 @@ const askedFor = async (reads, want) => {
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'ck-find-input');
     assert.deepEqual(await page.locator('[data-find-scope]').evaluateAll((boxes) => boxes.map((box) => [box.dataset.findScope, box.checked, box.parentElement.textContent.trim()])),
       [['tools', false, 'Tool calls'], ['reasoning', false, 'Reasoning']], 'Tool calls and Reasoning start unticked');
-    await page.waitForLoadState('networkidle');
+    await lastTranscriptPage;
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.deepEqual(reads.filter((read) => read.includes('/transcript')), ['GET /api/tasks/t/transcript?role=do&after=100&limit=1000', 'GET /api/tasks/t/transcript?role=do&after=0&limit=100'],
       'the messages the page lacked, read once, a page at a time');
     assert.equal(await rows(), 100, 'none of them drawn');
