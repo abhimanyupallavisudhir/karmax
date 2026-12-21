@@ -101,7 +101,7 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
   });
   // What an agent changed in the person's settings is something it did as them (a tightening; agents never loosen): logged, with its Undo.
   tables.onChange((scope, before, after) => {
-    if (scope.kind !== 'user' || !after.updatedBy || after.updatedBy === `user:${scope.id}` || after.updatedBy === 'migration' || after.updatedBy.startsWith('organization:')) return;
+    if (scope.kind !== 'user' || !after.updatedBy || after.updatedBy === `user:${scope.id}` || after.updatedBy === 'migration') return;
     const taskId = taskOfPrincipal(after.updatedBy);
     actions.record({ personId: scope.id, ...(taskId ? { taskId } : {}), surface: 'settings', what: changeSummary(before, after),
       via: 'settings', by: after.updatedBy, undo: { kind: 'settings', version: after.version }, at: after.updatedAt || undefined });
@@ -126,7 +126,8 @@ export async function applyNewMemberPreset(store: Pick<Store, 'kvGet'>, tables: 
   const person = { kind: 'user' as const, id: userId };
   // Settings of their own already (a table, or a browser's from before Autonomy, which is their table until migrated).
   if (await tables.stored(person) || await store.kvGet(browserKey(userId)) !== undefined) return false;
-  await tables.change(person, (settings) => ({ ...settings, preset, cells: {} }), { by: `organization:${organizationId}`, via: 'new-member', mayLoosen: true });
+  // Only ever stricter than their default (Careful): written as a tightening, and logged in their own “What agents did as you”.
+  await tables.change(person, (settings) => ({ ...settings, preset, cells: {} }), { by: `organization:${organizationId}`, via: 'new-member', mayLoosen: false });
   return true;
 }
 const joinsWatched = new WeakSet<object>();

@@ -110,6 +110,8 @@ export interface AutonomySettings {
 export const EXCEPTIONS_MAX = 1000;
 export const isRow = (value: unknown): value is Row => typeof value === 'string' && (ROWS as readonly string[]).includes(value);
 export const isCell = (value: unknown): value is Cell => typeof value === 'string' && (CELLS as readonly string[]).includes(value);
+/** What an organization may start its new members on: Balanced (the default) or stricter. */
+export const NEW_MEMBER_PRESETS = ['careful', 'balanced'] as const;
 export const isPreset = (value: unknown): value is Preset => typeof value === 'string' && (PRESETS_ORDER as readonly string[]).includes(value);
 
 /** 0 = do, 1 = authorizer, 2 = ask, 3 = block: a higher number is stricter. */
@@ -484,7 +486,9 @@ export class AutonomyValidationError extends Error {}
 /** A settings record as stored or sent, made safe: unknown values refused, Money never `authorizer`. */
 export function normalizeSettings(raw: unknown, scope: AutonomySettings['scope']): AutonomySettings {
   const value = (raw && typeof raw === 'object' ? raw : {}) as Partial<AutonomySettings>;
-  const out = defaultSettings(scope, isPreset(value.preset) ? value.preset : isOrgScope(scope.kind) ? ORG_DEFAULT_PRESET : DEFAULT_PRESET);
+  // A preset named is one of the four: an unknown one (a typo, “Careful”) is refused, never read as the default (which may be looser).
+  if (value.preset !== undefined && !isPreset(value.preset)) throw new AutonomyValidationError('preset must be careful, balanced, delegated or full');
+  const out = defaultSettings(scope, value.preset ?? (isOrgScope(scope.kind) ? ORG_DEFAULT_PRESET : DEFAULT_PRESET));
   for (const row of ROWS) {
     const cell = value.cells?.[row];
     if (cell === undefined) continue;
@@ -497,7 +501,8 @@ export function normalizeSettings(raw: unknown, scope: AutonomySettings['scope']
   out.exceptions = exceptions.map(normalizeException);
   out.burstBrake = value.burstBrake !== false;
   if (scope.kind === 'organization' && value.newMembers !== undefined) {
-    if (!isPreset(value.newMembers)) throw new AutonomyValidationError('newMembers must be careful, balanced, delegated or full');
+    // It may make a newcomer stricter, never looser: their table is theirs, for every organization they belong to.
+    if (!(NEW_MEMBER_PRESETS as readonly unknown[]).includes(value.newMembers)) throw new AutonomyValidationError('newMembers must be careful or balanced');
     if (value.newMembers !== DEFAULT_PRESET) out.newMembers = value.newMembers;
   }
   if (isOrgScope(scope.kind) && typeof value.backedBy === 'string' && value.backedBy) out.backedBy = value.backedBy;

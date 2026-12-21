@@ -77,6 +77,11 @@ describe('organization presets', () => {
     expect(ownerDoAdded(projectTable('full'), projectTable('full', { cells: { lending: 'do' } }))).toEqual(['lending']);
   });
 
+  it('an unknown preset is refused on every scope, never read as the default (review #1460)', () => {
+    for (const scope of [org, ada, project]) for (const preset of ['Careful', 'wild', '', 7]) expect(() => normalizeSettings({ preset }, scope)).toThrow(/preset/);
+    expect(normalizeSettings({}, org).preset).toBe('full');
+  });
+
   it('the preset for new members: looser is loosening, stricter is not; Balanced by default; an organization’s only', () => {
     const full = orgTable('full');
     expect(loosening(full, { ...full, newMembers: 'full' })).toBe('start new members on Full');
@@ -86,6 +91,8 @@ describe('organization presets', () => {
     expect(normalizeSettings({ newMembers: 'balanced' }, org).newMembers).toBeUndefined();
     expect(normalizeSettings({ newMembers: 'careful' }, ada).newMembers).toBeUndefined();
     expect(() => normalizeSettings({ newMembers: 'wild' }, org)).toThrow(/newMembers/);
+    // It may make a newcomer stricter, never looser: their table is theirs for every organization (review #1460).
+    for (const looser of ['delegated', 'full']) expect(() => normalizeSettings({ newMembers: looser }, org)).toThrow(/careful or balanced/);
     expect(changeSummary(full, { ...full, newMembers: 'careful' })).toBe('New members: Balanced → Careful');
   });
 });
@@ -253,6 +260,9 @@ describe.each(storeBackends)('organization and project tables on $name', ({ open
     await store.setOrganizationMembership(organization.id, 'late', 'member');
     await expect.poll(async () => { tables.forget(); return (await tables.get({ kind: 'user', id: 'late' })).preset; }).toBe('careful');
     expect(await tables.stored({ kind: 'user', id: 'early' })).toBe(false);
+    // In their own log, as the organization's doing (review #1460).
+    await expect.poll(async () => (await autonomy.deps.actions.list('late')).actions?.map((a: { by?: string; surface?: string }) => [a.by, a.surface]))
+      .toEqual([[`organization:${organization.id}`, 'settings']]);
     // A role change is no join: nothing is written again.
     await tables.change({ kind: 'user', id: 'late' }, (s) => ({ ...s, preset: 'balanced' }), { by: 'user:late', via: 'profile', mayLoosen: true });
     await store.setOrganizationMembership(organization.id, 'late', 'admin');

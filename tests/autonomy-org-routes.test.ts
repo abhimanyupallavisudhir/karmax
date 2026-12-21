@@ -55,13 +55,14 @@ describe('the organization’s table', () => {
     const { bearer, task } = await agent(['organization:read', 'organization:edit', 'task:read']);
     const me = { cookie: f.cookie }, it_ = { bearer };
     expect((await f.call('PATCH', route(), me, { preset: 'balanced' })).body).toMatchObject({ preset: 'balanced', table: { sensitive: 'ask' } });
-    for (const body of [{ preset: 'full' }, { cells: { sensitive: 'do' } }, { newMembers: 'full' },
+    for (const body of [{ preset: 'full' }, { cells: { sensitive: 'do' } },
       { addExceptions: [{ rows: ['money'], place: { kind: 'merchant', key: 'shop.example' }, cell: 'do' }] }]) {
       const refused = await f.call('PATCH', route(), it_, body);
       expect([JSON.stringify(body), refused.status]).toEqual([JSON.stringify(body), 403]);
     }
     const tightened = await f.call('PATCH', route(), it_, { cells: { act: 'ask' }, newMembers: 'careful' });
     expect(tightened.body).toMatchObject({ table: { act: 'ask' }, newMembers: 'careful' });
+    expect((await f.call('PATCH', route(), it_, { newMembers: 'balanced' })).status).toBe(403);
     const history = (await f.call('GET', `${route()}/history`)).body.changes;
     expect(history[0]).toMatchObject({ by: `task-agent:${task.id}:do`, what: expect.stringContaining('New members: Balanced → Careful') });
     // The agent cannot undo its own tightening (that loosens); the person can.
@@ -105,6 +106,20 @@ describe('the organization’s table', () => {
     forget();
     expect((await f.call('GET', route())).body.table.lending).toBe('authorizer');
     expect(await f.g.store.kvGet(autoApproveOrganizationKey(f.organization.id))).toBeUndefined();
+  });
+
+  it('an unknown preset is refused on every write route (never read as Full or Balanced) (review #1460)', async () => {
+    const me = { cookie: f.cookie };
+    const routes: Array<[string, string]> = [['PATCH', route()], ['PATCH', `/api/projects/${f.site.id}/autonomy`], ['POST', `/api/projects/${f.site.id}/autonomy`], ['PATCH', '/api/user/autonomy']];
+    for (const [method, path] of routes) for (const preset of ['Careful', 'wild', ''])
+      expect([method, path, preset, (await f.call(method, path, me, { preset })).status]).toEqual([method, path, preset, 400]);
+    forget();
+    expect((await f.call('GET', route())).body.preset).toBe('full');
+  });
+
+  it('the preset for new members is Careful or Balanced only: an organization never makes anyone looser (review #1460)', async () => {
+    for (const newMembers of ['delegated', 'full', 'Careful'])
+      expect([newMembers, (await f.call('PATCH', route(), { cookie: f.cookie }, { newMembers })).status]).toEqual([newMembers, 400]);
   });
 
   it('new members start on its preset for them; people who join before, or already have a table, keep theirs', async () => {

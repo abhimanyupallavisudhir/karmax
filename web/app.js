@@ -35283,7 +35283,7 @@ const SCOPE_AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read with the org
   ['delegated', 'Delegated', 'Like Balanced, but the Approver decides sensitive places, security and lending. Money still asks.'],
   ['full', 'Full', 'Agents do everything, money within each task’s budget; the Approver decides security and lending.']];
 const SCOPE_STRICTNESS = { do: 0, authorizer: 1, ask: 2, block: 3 };
-const NEW_MEMBER_TIP = 'The Autonomy new members start with. It is theirs to change, and never changes anyone already here.';
+const NEW_MEMBER_TIP = 'The Autonomy new members start with: Balanced or stricter. It is theirs to change, and never changes anyone already here.';
 async function hydrateScopeAutonomy(kind, id) {
   const box = $(kind === 'organization' ? '#organization-autonomy' : '#project-autonomy');
   if (!box) return;
@@ -35335,7 +35335,7 @@ async function hydrateScopeAutonomy(kind, id) {
   const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
       <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' && view.canEdit ? `<button type="button" class="btn sm" data-scope-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
   const newMembers = project ? '' : `<div class="setting-row"><label class="setting-label" for="scope-new-members">Preset for new members ${policyTip(NEW_MEMBER_TIP)}</label>
-      <span class="setting-value"><select class="personal-select" id="scope-new-members" data-scope-new-members${off}>${AUTONOMY_PRESETS.map(([value, label]) =>
+      <span class="setting-value"><select class="personal-select" id="scope-new-members" data-scope-new-members${off}>${AUTONOMY_PRESETS.filter(([value]) => value === 'careful' || value === 'balanced').map(([value, label]) =>
         `<option value="${value}"${value === view.newMembers ? ' selected' : ''}>${label}</option>`).join('')}</select></span><span class="setting-actions"></span></div>`;
   box.innerHTML = `<div class="setting-rows autonomy-pane scope-autonomy" data-scope-autonomy="${kind}">
     <div class="setting-row"><span class="setting-label">Autonomy ${policyTip(project
@@ -42920,7 +42920,8 @@ async function hydrateProfileAutonomy() {
     return `<div class="browser-log-row" data-authorizer-decision="${esc(d.cardId)}"><time class="setting-muted" title="${esc(new Date(d.ts).toLocaleString())}">${esc(fmtAgo(d.ts))}</time>${task}
       <span>${esc(d.question)}</span><span class="chip ${d.answer === 'allowed' ? 'done' : 'failed'}" title="${esc(by)}">${d.answer === 'allowed' ? 'Allowed' : 'Declined'}</span></div>`;
   }).join('');
-  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task(?:-agent)?:([^:]+)/.test(by) ? 'An agent for you' : by.startsWith('user:') ? 'Someone' : by;
+  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task(?:-agent)?:([^:]+)/.test(by) ? 'An agent for you'
+    : by.startsWith('user:') ? 'Someone' : by.startsWith('organization:') ? ((S.organizations || []).find((o) => o.id === by.slice(13))?.name || 'An organization') : by;
   const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
       <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' ? `<button type="button" class="btn sm" data-autonomy-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
   // Stop all: one button at the top; stopped, one line saying so with Resume (yours alone).
