@@ -10,7 +10,7 @@ export { blobSize, openBlob, openUnpacked, parsePackHeader, readPack, Repository
 export { BlobIndex, indexColumns, type IndexColumns, type IndexEntry, type IndexFile } from './blob-index.js';
 export { DirectoryBackend, RepositoryFileMissing, RepositoryQuotaExceeded, StoreBackend, type FileKind, type RepositoryBackend, type WritableKind } from './backend.js';
 export { NativeRepository, RepositoryKeyError, unlock, treeCache, type ReaderStats, type RepositoryConfig, type Snapshot, type TreeNode } from './repository.js';
-export { RepositoryPool } from './pool.js';
+export { RepositoryPool, repositoryPoolMetrics } from './pool.js';
 export { ReadBudget, readBudget } from './read-budget.js';
 export { WriteBudget, writeBudget } from './write-budget.js';
 export { diffTrees, factsOf, type DiffRoot, type NodeFacts, type TreeChange } from './tree-diff.js';

@@ -3,6 +3,7 @@ import { authorityChangeCounts } from '../store/authorization-epoch.js';
 import { STORE_BOUNDS, storeMetricsSnapshot, type StoreMetricsSnapshot } from '../store/transaction-metrics.js';
 import { heapNow, type WorkerHeap } from '../temporal/worker-process.js';
 import { deriveMetrics } from '../platform/derive-metrics.js';
+import { repositoryPoolMetrics } from '../world/restic-native/pool.js';
 
 /** The worker's heaps (`WorkerProcessManager.heap` / `WorkerManager.heap`),
  * and whether it is a separate child process rather than this one. */
@@ -172,6 +173,11 @@ export class GatewayMetrics {
       `karmax_authority_changes_total{scope="all"} ${authority.all}`, `karmax_authority_changes_total{scope="scoped"} ${authority.scoped}`);
     // Derivation jobs' step times and the Git mirror cache: both live in this process (wiki ops/deriver).
     lines.push(...deriveMetrics.prometheus());
+    // The native restic reader's open repositories in this process (src/world/restic-native/pool.ts, #1666).
+    const pools = repositoryPoolMetrics();
+    lines.push('# TYPE karmax_restic_pool_index_bytes gauge', `karmax_restic_pool_index_bytes ${pools.indexBytes}`,
+      '# TYPE karmax_restic_pool_repositories gauge', `karmax_restic_pool_repositories ${pools.repositories}`,
+      '# TYPE karmax_restic_pool_forced_evictions_total counter', `karmax_restic_pool_forced_evictions_total ${pools.forcedEvictions}`);
     return lines.join('\n') + '\n';
   }
 
