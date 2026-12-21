@@ -356,6 +356,16 @@ async function main() {
     const phase2 = await (await import('./platform/autonomy/migration-phase2.js')).migrateAutonomyPhase2(store, createAutonomy(store).deps.tables);
     if (phase2) console.log(`  • Autonomy phase 2: ${phase2.people} person(s) ${JSON.stringify(phase2.byPreset)}, exceptions ${JSON.stringify(phase2.exceptions)}, Lending Do ${phase2.lendingDo} (+${phase2.lendingFull} Full), ${phase2.lendingPinned} kept asking, ${phase2.autoApprovePartial} with Approve all in some organizations only, ${phase2.rowLevel} by their rows (too many exceptions), ${phase2.failed.length} retried at the next boot; per organization ${JSON.stringify(phase2.byOrganization)}`);
   } catch (error) { console.error(`  • Autonomy phase 2 migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Autonomy phase 4 (wiki features/autonomy § Migration): every organization gets its table (Full; Lending Ask where
+  // its old switch was off) and every autonomous project its table's Full — exactly what they did, never wider. Once
+  // per organization; the marker holds the counts per organization and per preset.
+  try {
+    const { createAutonomy } = await import('./platform/autonomy/index.js');
+    const { approvingJudges } = await import('./platform/judge.js');
+    const phase4 = await (await import('./platform/autonomy/migration-phase4.js')).migrateAutonomyPhase4(store, createAutonomy(store).deps.tables, {
+      judge: async (organizationId) => { for (const project of await store.listOrganizationProjects(organizationId)) if ((await approvingJudges(store, project.id)).length) return true; return false; } });
+    if (phase4) console.log(`  • Autonomy phase 4: ${phase4.organizations} organization(s) ${JSON.stringify(phase4.byPreset)}, ${phase4.lendingAsk} with Lending Ask (switch off; ${phase4.switchOffWithJudge} of them with a live judge, stricter now), ${phase4.projectsFull} autonomous project(s) Full, ${phase4.failed.length} retried at the next boot`);
+  } catch (error) { console.error(`  • Autonomy phase 4 migration failed (retried at the next boot): ${(error as Error).message}`); }
   // Stop all lives in the table only: a Stop the browser's record still holds (before Autonomy, or written by a release
   // draining beside this one) moves there, never widening (wiki features/autonomy § Stop all). Every boot.
   try {
