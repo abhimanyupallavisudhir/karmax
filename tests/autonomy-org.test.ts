@@ -276,7 +276,7 @@ describe.each(storeBackends)('organization and project tables on $name', ({ open
     await expect.poll(async () => { tables.forget(); return (await tables.get({ kind: 'user', id: 'late' })).preset; }).toBe('careful');
     expect(await tables.stored({ kind: 'user', id: 'early' })).toBe(false);
     // In their own log, as the organization's doing (review #1460).
-    await expect.poll(async () => (await autonomy.deps.actions.list('late')).actions?.map((a: { by?: string; surface?: string }) => [a.by, a.surface]))
+    await expect.poll(async () => (await autonomy.deps.actions!.list('late')).actions?.map((a: { by?: string; surface?: string }) => [a.by, a.surface]))
       .toEqual([[`organization:${organization.id}`, 'settings']]);
     // A role change is no join: nothing is written again.
     await tables.change({ kind: 'user', id: 'late' }, (s) => ({ ...s, preset: 'balanced' }), { by: 'user:late', via: 'profile', mayLoosen: true });

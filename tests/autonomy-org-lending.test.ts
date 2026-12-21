@@ -144,7 +144,7 @@ describe('the organization’s Lending row', () => {
     // Neither an admin nor an agent may set it; the owner, interactively, may.
     await expect(f.lending(f.org, 'do', 'user:admin')).rejects.toThrow();
     await f.lending(f.org, 'do', 'user:owner', { ownerDo: true });
-    expect(await f.tables().get(f.org)).toMatchObject({ backedBy: 'owner', cells: { lending: 'do' } });
+    expect(await f.tables().get(f.org)).toMatchObject({ backedBy: { lending: 'owner' }, cells: { lending: 'do' } });
     const granted = await f.ask();
     expect(granted).toMatchObject({ status: 'granted', approvedAutomatically: true });
     // Never beyond what the owner holds: what nobody holds still asks.
@@ -156,6 +156,24 @@ describe('the organization’s Lending row', () => {
     await f.store.setOrganizationMembership('org_personal', 'owner', 'admin');
     f.forget();
     expect((await f.ask()).audience).toEqual([`avatar:${judge.id}`]);
+  });
+
+  it('each Do keeps its own backer: a second owner’s Security Do leaves Lending backed by the first (review #1460)', async () => {
+    const f = await fixture();
+    await installJudge(f);
+    await f.store.setOrganizationMembership('org_personal', 'admin', 'owner');
+    await f.lending(f.org, 'do', 'user:owner', { ownerDo: true });
+    await f.tables().change(f.org, (s: AutonomySettings) => ({ ...s, cells: { ...s.cells, security: 'do' } }), { by: 'user:admin', via: 'settings', mayLoosen: true, ownerDo: true });
+    f.forget();
+    expect(await f.tables().get(f.org)).toMatchObject({ backedBy: { lending: 'owner', security: 'admin' } });
+    expect(await f.ask()).toMatchObject({ status: 'granted', approvedAutomatically: true });
+    // The second owner is no owner now: Lending still stands on the first.
+    await f.store.setOrganizationMembership('org_personal', 'admin', 'member');
+    f.forget();
+    expect(await f.ask()).toMatchObject({ status: 'granted', approvedAutomatically: true });
+    // Lending's Do gone: its backer with it; Security's stays.
+    await f.lending(f.org, 'authorizer');
+    expect((await f.tables().get(f.org)).backedBy).toEqual({ security: 'admin' });
   });
 
   it('the old switch is the row: off = Ask (an agent may), on = the preset’s, never Do; on again only by a person; the kv follows', async () => {

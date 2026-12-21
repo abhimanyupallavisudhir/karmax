@@ -82,7 +82,7 @@ it('the organization’s and a project’s Autonomy, the owner’s Do warning an
       if (!(await pane.locator('[data-scope-cell="lending"]').isVisible())) await pane.locator('summary', { hasText: 'Customize table' }).click();
       await pane.locator('[data-scope-cell="lending"]').selectOption('do');
       await expect.poll(async () => (await tables.get({ kind: 'organization', id: org })).cells.lending).toBe('do');
-      await expect.poll(async () => (await tables.get({ kind: 'organization', id: org })).backedBy).toBe(ada.id);
+      await expect.poll(async () => (await tables.get({ kind: 'organization', id: org })).backedBy?.lending).toBe(ada.id);
       const warning = page.locator('[data-scope-autonomy="organization"] .scope-autonomy-warning');
       await warning.waitFor();
       expect(await warning.innerText()).toContain(OWNER_DO_WARNING);

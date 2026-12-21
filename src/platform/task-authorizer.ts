@@ -12,7 +12,7 @@ import {
 } from '../domain/task-authorizer.js';
 import type { Store } from '../store/db.js';
 import type { Action, Verdict } from './autonomy/decide.js';
-import { PRESETS, presetTable, tableOf } from '../domain/autonomy.js';
+import { cellAt, ownerDoBacker, PRESETS, presetTable, tableOf } from '../domain/autonomy.js';
 import { creatorChain } from '../domain/creator-chain.js';
 
 type AuthorizerStore = Pick<Store, 'getTask' | 'taskStart' | 'taskPersonUserId' | 'humanAudience' | 'kvGet' | 'kvSet' | 'kvEntries'>;
@@ -135,11 +135,13 @@ export async function orgLendingVerdict(store: Store, task: TaskRecord, organiza
   const actor = { taskId: task.id, ...(person ? { personUserId: person } : {}), organizationId, projectId: task.projectId, principal: `task:${task.id}` };
   const verdict = approving ? await autonomy.decide(actor, action) : await autonomy.evaluate(actor, action);
   if (verdict.verdict !== 'allow') return { verdict };
-  // Who backs it: the owner who set the Do (the organization's, else the project's), while they are still an owner.
+  // Who backs it: each table's Do on Lending is its own owner's (the cell's, or the exception's that decides), and every
+  // one of them must still be an owner; it approves as the organization's (else the project's).
   const tables = await autonomy.orgTables(organizationId, task.projectId);
-  const backer = tables.map((table) => table.backedBy).find((id): id is string => !!id);
-  const owner = backer ? (await store.organizationMembership(organizationId, backer))?.role === 'owner' : false;
-  if (owner) return { verdict, backer };
+  const backers = tables.filter((table) => cellAt(table, 'lending') === 'do').map((table) => ownerDoBacker(table, 'lending'));
+  const owners = await Promise.all(backers.map(async (id) => !!id && (await store.organizationMembership(organizationId, id))?.role === 'owner'));
+  const backer = backers[0];
+  if (backer && owners.every(Boolean)) return { verdict, backer };
   // Nobody backs the Do any more (its owner left or is no owner now): it is the judge's, as Authorizer is, else people's.
   const judge = await autonomy.judgeOf(task.projectId);
   return { verdict: { verdict: 'ask', row: 'lending', decider: { kind: 'organization', organizationId, projectId: task.projectId, ...(judge ? { avatarId: judge } : {}) },

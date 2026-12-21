@@ -132,7 +132,10 @@ export class AutonomyRoutes {
     const table = tableOf(settings);
     const presets = presetsFor(scope.kind);
     const ownerDo = OWNER_DO_ROWS.filter((row) => table[row] === 'do' || settings.exceptions.some((e) => e.cell === 'do' && (e.rows === '*' || e.rows.includes(row))));
-    const backer = settings.backedBy ? (await this.deps.store.userDisplayName(settings.backedBy).catch(() => undefined)) ?? settings.backedBy : undefined;
+    // The owners who back its Do on Security or Lending (each cell its own; an exception's its own `by`).
+    const backerIds = [...new Set([...Object.values(settings.backedBy ?? {}), ...settings.exceptions
+      .filter((e) => e.cell === 'do' && e.by?.startsWith('user:') && (e.rows === '*' || e.rows.some((row) => OWNER_DO_ROWS.includes(row)))).map((e) => e.by!.slice(5))])];
+    const backer = backerIds.length ? (await Promise.all(backerIds.map(async (id) => (await this.deps.store.userDisplayName(id).catch(() => undefined)) ?? id))).join(', ') : undefined;
     const base = {
       ...settings, table, customized: !settings.inherit && ROWS.some((row) => table[row] !== presets[settings.preset][row]),
       stored: await this.tables.stored(scope), presets: ORG_PRESETS,

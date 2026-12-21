@@ -96,10 +96,11 @@ export interface AutonomySettings {
   /** An organization's: the preset a person who joins it afterwards starts with, when they have no table yet (absent: Balanced). */
   newMembers?: Preset;
   /**
-   * An organization's or project's table with a Do on Security or Lending: the owner who set it (a user id). Lending's
-   * Do approves at once as them, within what they hold while they are still an owner; gone with the last such Do.
+   * An organization's or project's table with a Do on Security or Lending: per row, the owner who set that cell (a user
+   * id; an exception's Do is backed by its own `by`). Lending's Do approves at once as them, within what they hold while
+   * they are still an owner; each goes with its Do.
    */
-  backedBy?: string;
+  backedBy?: Partial<Record<'security' | 'lending', string>>;
   /** A project's: “Same as organization” — it adds nothing to its organization's table (as a project with none). */
   inherit?: true;
   version: number;
@@ -245,6 +246,16 @@ export function cellAtThing(settings: Pick<AutonomySettings, 'preset' | 'cells' 
   const parts = cellParts(coveringOf(settings.exceptions, place), row, kind);
   if (own !== undefined && !parts.block && !parts.best) { const row_ = tableOf(settings)[row]; return row_ === 'ask' ? 'ask' : own; }
   return cellOfParts(parts, tableOf(settings), row, place?.specific?.length ?? 0);
+}
+
+/**
+ * Who backs a table's Do on an owner-only row for this action: the exception's owner when an exception decides it, else
+ * the cell's (`backedBy`). Undefined: no Do there, or nobody recorded.
+ */
+export function ownerDoBacker(settings: AutonomySettings, row: 'security' | 'lending', place?: Place & { specific?: string }, kind?: ActionKind): string | undefined {
+  const best = cellParts(coveringOf(settings.exceptions, place), row, kind).best;
+  if (best) return best.cell === 'do' && best.by ? best.by.replace(/^user:/, '') : undefined;
+  return tableOf(settings)[row] === 'do' ? settings.backedBy?.[row] : undefined;
 }
 
 /** Whether an organization's or project's table lets anything go on Security or Lending without a check (a cell or an exception Do). */
@@ -511,7 +522,13 @@ export function normalizeSettings(raw: unknown, scope: AutonomySettings['scope']
     if (!(NEW_MEMBER_PRESETS as readonly unknown[]).includes(value.newMembers)) throw new AutonomyValidationError('newMembers must be careful or balanced');
     if (value.newMembers !== DEFAULT_PRESET) out.newMembers = value.newMembers;
   }
-  if (isOrgScope(scope.kind) && typeof value.backedBy === 'string' && value.backedBy) out.backedBy = value.backedBy;
+  if (isOrgScope(scope.kind) && value.backedBy) {
+    // One owner for the table (before each row kept its own): theirs for each row.
+    const raw = typeof value.backedBy === 'string' ? { security: value.backedBy, lending: value.backedBy } : value.backedBy as Record<string, unknown>;
+    const backed: NonNullable<AutonomySettings['backedBy']> = {};
+    for (const row of OWNER_DO_ROWS as Array<'security' | 'lending'>) if (typeof raw[row] === 'string' && raw[row]) backed[row] = raw[row] as string;
+    if (Object.keys(backed).length) out.backedBy = backed;
+  }
   // “Same as organization”: nothing of its own is kept (a project only).
   if (scope.kind === 'project' && value.inherit === true) {
     Object.assign(out, { preset: ORG_DEFAULT_PRESET, cells: {}, exceptions: [], inherit: true });

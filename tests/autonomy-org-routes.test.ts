@@ -86,7 +86,7 @@ describe('the organization’s table', () => {
     // The admin may cap members' use of organization things.
     expect((await f.call('PATCH', route(), { cookie: admin.cookie }, { cells: { money: 'ask' } })).body).toMatchObject({ table: { money: 'ask' }, owner: false });
     const owned = (await f.call('PATCH', route(), { cookie: f.cookie }, { cells: { money: 'ask', lending: 'do' } })).body;
-    expect(owned).toMatchObject({ table: { lending: 'do' }, ownerDo: ['lending'], warning: OWNER_DO_WARNING, backedBy: f.user.id });
+    expect(owned).toMatchObject({ table: { lending: 'do' }, ownerDo: ['lending'], warning: OWNER_DO_WARNING, backedBy: { lending: f.user.id } });
     expect((await f.call('GET', `${route()}/history`)).body.changes[0]).toMatchObject({ by: `user:${f.user.id}`, what: expect.stringMatching(/Lending/) });
     // Undoing an owner's Do back is a tightening; redoing it by Undo is the owner's again.
     const [last] = (await f.call('GET', `${route()}/history`)).body.changes;

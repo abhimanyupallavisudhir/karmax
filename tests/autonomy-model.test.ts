@@ -223,7 +223,8 @@ describe('presets and tables', () => {
   it('Money is never an Authorizer’s, and nonsense is refused', () => {
     expect(() => normalizeSettings({ preset: 'balanced', cells: { money: 'authorizer' } }, ada)).toThrow(/Money/);
     expect(() => normalizeSettings({ preset: 'balanced', cells: { act: 'maybe' } }, ada)).toThrow();
-    expect(normalizeSettings({ preset: 'nonsense' }, ada).preset).toBe('balanced');
+    // Never read as the default (review #1460): a stricter person's typo would loosen them.
+    expect(() => normalizeSettings({ preset: 'nonsense' }, ada)).toThrow(/preset/);
   });
 
   it('nearest preset rounded stricter keeps every row at least as strict', () => {
