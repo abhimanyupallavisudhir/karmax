@@ -3,7 +3,7 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
-## 1.7.0
+## 1.8.0
 
 **`tavya pull` brings your commits along.** When you have commits GitHub doesn't
 and GitHub has commits you don't, `pull` now puts yours on top of GitHub's
