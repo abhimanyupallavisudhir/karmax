@@ -743,3 +743,68 @@ describe.each(storeBackends)('own cancellation ($name)', ({ open }) => {
     } finally { await f.store.close(); }
   });
 });
+
+/**
+ * Archiving a task is how a person says they are done with it, so its end is
+ * not news to them: the hourly smoke check archives each of its tasks with its
+ * person's token, and each one that ended Done by itself landed in their bell.
+ * This holds for every archive, not only the smoke check's. Others subscribed
+ * still hear of it, and only the "finished" row goes: an ask stays an ask.
+ * Archive and end come in either order; unarchiving makes the end news again.
+ */
+describe.each(storeBackends)('own archiving ($name)', ({ open }) => {
+  const archived = (f: Awaited<ReturnType<typeof fixture>>, payload: Record<string, unknown>) =>
+    f.store.appendEvent({ taskId: f.task.id, type: 'task.archived', ts: Date.now(), payload });
+
+  it('tells subscribers, not the person who archived it', async () => {
+    const f = await fixture(open);
+    try {
+      await f.store.subscribeTask(f.task.id, { kind: 'user', userId: 'reviewer' });
+      await archived(f, { by: 'owner', archived: true });
+      await f.view({ stage: 'done', status: 'done' });
+      expect(await f.inbox('owner')).toEqual([]);
+      expect((await f.inbox('reviewer')).map((item) => item.kind)).toEqual(['update']);
+    } finally { await f.store.close(); }
+  });
+
+  it('withdraws the news when it is archived after it ended', async () => {
+    const f = await fixture(open);
+    try {
+      await f.store.subscribeTask(f.task.id, { kind: 'user', userId: 'reviewer' });
+      await f.view({ stage: 'done', status: 'done' });
+      expect((await f.inbox('owner')).map((item) => item.kind)).toEqual(['update']);
+      await archived(f, { by: 'owner', archived: true });
+      expect(await f.inbox('owner')).toEqual([]);
+      expect((await f.inbox('reviewer')).map((item) => item.kind)).toEqual(['update']);
+    } finally { await f.store.close(); }
+  });
+
+  it('is news again to whoever unarchived it before it ended', async () => {
+    const f = await fixture(open);
+    try {
+      await archived(f, { by: 'owner', archived: true });
+      await archived(f, { by: 'owner', archived: false });
+      await f.view({ stage: 'done', status: 'done' });
+      expect((await f.inbox('owner')).map((item) => item.kind)).toEqual(['update']);
+    } finally { await f.store.close(); }
+  });
+
+  it('still tells everyone when nobody in particular archived it', async () => {
+    const f = await fixture(open);
+    try {
+      await archived(f, { archived: true });
+      await f.view({ stage: 'done', status: 'done' });
+      expect((await f.inbox('owner')).map((item) => item.kind)).toEqual(['update']);
+    } finally { await f.store.close(); }
+  });
+
+  it('leaves an ask standing', async () => {
+    const f = await fixture(open);
+    try {
+      await f.view(humanWait('review'));
+      expect((await f.inbox('reviewer')).map((item) => item.kind)).toEqual(['review-requested']);
+      await f.store.appendEvent({ taskId: f.task.id, type: 'task.archived', ts: Date.now(), payload: { by: 'reviewer', archived: true } });
+      expect((await f.inbox('reviewer')).map((item) => item.kind)).toEqual(['review-requested']);
+    } finally { await f.store.close(); }
+  });
+});
