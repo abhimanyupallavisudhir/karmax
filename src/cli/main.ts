@@ -12,7 +12,7 @@ import { parseRef, type Target } from './refs.js';
 import { CliError, EXIT, interactive, output, readStdin, type Output } from './util.js';
 import { Workspace } from './workspace.js';
 import { accounts, login, logout, logoutEverywhere, pickAccount, token, use, whoami } from './commands/auth.js';
-import { clone, diff, pull, push, status } from './commands/sync.js';
+import { clone, diff, pull, push, status, workspaceManifest } from './commands/sync.js';
 import { env, run, secrets, setup } from './commands/env.js';
 import { personal, PERSONAL_HELP } from './commands/personal.js';
 import { attach, bookmark, fork, openUrl, projects, projectUrl, resolveTask, resume, task, taskUrl, todo } from './commands/tasks.js';
@@ -265,6 +265,13 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
   workspace: Workspace | undefined; plainApi: () => Api; api: () => Promise<Api>; passthrough: string[]; credentials: Credentials;
   selector?: string; selectors: string[]; bearer?: string }): Promise<number> {
   const { server, workspace, plainApi, api, passthrough, credentials } = context;
+  /** The API for a command acting in this workspace: one that recorded no account (cloned by tavya ≤ 1.4) settles on the one that can see it, once. */
+  const workspaceApi = async () => {
+    const client = await api();
+    const local = Workspace.require();
+    if (!local.account && client.switchable && client.account) await workspaceManifest(client, local, command).catch(() => undefined);
+    return client;
+  };
   switch (command) {
     case 'login': await login(server, out, { ...(flags.name ? { name: flags.name } : {}), browser: flags.browser !== false, credentials,
       ...(context.selector ? { account: context.selector } : {}) }); return 0;
@@ -288,7 +295,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
         gitViaTavya: Boolean(flags['git-via-tavya']) });
       return 0;
     case 'pull': await pull(await api(), Workspace.require(), out, { force: Boolean(flags.force), resources: flags.resources !== false, secrets: flags.secrets !== false }); return 0;
-    case 'push': await push(await api(), Workspace.require(), out, { overwrite: Boolean(flags.overwrite), git: flags.git !== false, resources: flags.resources !== false }); return 0;
+    case 'push': await push(await workspaceApi(), Workspace.require(), out, { overwrite: Boolean(flags.overwrite), git: flags.git !== false, resources: flags.resources !== false }); return 0;
     case 'status': case 'st': {
       const local = Workspace.require();
       const client = plainApi();
@@ -298,21 +305,21 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
     case 'diff': await diff(Workspace.require(), out, args[0]); return 0;
     case 'run': {
       const local = Workspace.require();
-      return run(await api(), local, passthrough.length ? passthrough : args, out);
+      return run(await workspaceApi(), local, passthrough.length ? passthrough : args, out);
     }
-    case 'env': await env(await api(), Workspace.require(), out, flags.format ?? 'dotenv'); return 0;
+    case 'env': await env(await workspaceApi(), Workspace.require(), out, flags.format ?? 'dotenv'); return 0;
     case 'setup': return setup(Workspace.require(), out);
     case 'secrets': case 'secret': {
-      const client = await api();
+      const client = flags.project?.[0] ? await api() : await workspaceApi();
       const projectId = flags.project?.[0] ? (await resolveTarget(client, flags.project[0])).project.id : Workspace.require().manifest.project.id;
       await secrets(client, projectId, args, out, flags, workspace);
       return 0;
     }
     case 'import': await importProject(await api(), args[0] ?? '.', out, flags); return 0;
-    case 'add': await add(await api(), Workspace.require(), [...args.map((value) => ({ value })),
+    case 'add': await add(await workspaceApi(), Workspace.require(), [...args.map((value) => ({ value })),
       ...[flags.data ?? []].flat().map((value: string) => ({ value, as: 'data' as const })),
       ...[flags.secret ?? []].flat().map((value: string) => ({ value, as: 'secret' as const }))], out); return 0;
-    case 'untrack': await untrack(await api(), Workspace.require(), args, out, { yes: Boolean(flags.yes) }); return 0;
+    case 'untrack': await untrack(await workspaceApi(), Workspace.require(), args, out, { yes: Boolean(flags.yes) }); return 0;
     case 'projects': case 'project': return projects(await api(), args, out, flags);
     case 'open': {
       const client = await api();
