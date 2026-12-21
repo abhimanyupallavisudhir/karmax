@@ -12,34 +12,117 @@
  * Pure: no Node imports (workflows, activities, the gateway and tests share it).
  */
 
-export type FormFieldType = 'text' | 'paragraph' | 'number' | 'date' | 'email' | 'url' | 'choice' | 'toggle' | 'secret';
-export interface FormOption { value: string; label: string; hint?: string }
+export type FormFieldType = 'text' | 'paragraph' | 'number' | 'date' | 'email' | 'url' | 'choice' | 'toggle' | 'secret'
+  | 'file' | 'voice' | 'spot' | 'draft';
+/**
+ * `media`: a file of the asking task's world (saved when the question is
+ * asked, as an ask's attachments are) or an https URL (copied then too), shown
+ * as the option itself. `recommended`: the option the agent suggests.
+ */
+export interface FormOption { value: string; label: string; hint?: string; media?: string; recommended?: true }
+/** What a file answer takes (`accept`): a kind of media, or any file. */
+export type FormAccept = 'image' | 'video' | 'audio' | 'pdf' | 'any';
 export interface FormField {
   name: string; type: FormFieldType; label: string; hint?: string; placeholder?: string; default?: unknown;
   options?: FormOption[]; multiple?: boolean; min?: number; max?: number; optional: boolean;
+  /** file: what it takes. */
+  accept?: FormAccept;
+  /** spot: the image a person marks. */
+  media?: string;
 }
+/** Shown between fields, answering nothing: Markdown, its images (`![caption](path or https URL)`) drawn as media. `at`: how many fields come before it. */
+export interface FormBlock { at: number; markdown: string }
 export interface FormSave { method: string; path: string; body: Record<string, unknown> }
-export interface MessageForm { title?: string; fields: FormField[]; submit: string; save?: FormSave; quick: boolean }
+export interface MessageForm { title?: string; fields: FormField[]; blocks?: FormBlock[]; submit: string; save?: FormSave; quick: boolean }
 
-const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret'];
-const FORM_LIMITS = { fields: 20, options: 50, text: 200 };
-const clip = (value: unknown, max = FORM_LIMITS.text) => String(value ?? '').slice(0, max);
+const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'file', 'voice', 'spot', 'draft'];
+/**
+ * What one form may hold (wiki features/message-forms § Limits): fields,
+ * options per field, characters of a label, display blocks and their text, a
+ * draft's text, media named (each a file of at most FORM_MEDIA_BYTES, all
+ * together at most FORM_MEDIA_TOTAL_BYTES once saved), files per file field
+ * and marks per spot field.
+ */
+export const FORM_LIMITS = { fields: 20, options: 50, text: 200, blocks: 10, blockText: 4000, draft: 20_000, media: 12, files: 5, marks: 5 } as const;
+/** One media file a form shows (options, blocks, a spot's image), saved when asked. */
+export const FORM_MEDIA_BYTES = 25 * 1024 * 1024;
+/** All the media of one form together. */
+export const FORM_MEDIA_TOTAL_BYTES = 60 * 1024 * 1024;
+const ACCEPTS: readonly FormAccept[] = ['image', 'video', 'audio', 'pdf', 'any'];
+const clip = (value: unknown, max: number = FORM_LIMITS.text) => String(value ?? '').slice(0, max);
 function humanize(name: string): string {
   const words = String(name).replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, (_, a: string, b: string) => `${a} ${b.toLowerCase()}`).trim();
   return words ? words[0]!.toUpperCase() + words.slice(1) : '';
 }
+/** "(Recommended)" as agents write it at a label's end: the label without it. */
+const RECOMMENDED_SUFFIX = /\s*[([]\s*recommended\s*[)\]]\s*$/i;
+/** A media reference's file name, as a label when the agent gave none ("logo-a.png" → "Logo a"). */
+const mediaName = (ref: string) => humanize(ref.split(/[?#]/)[0]!.split('/').pop()!.replace(/\.[a-z0-9]+$/i, ''));
 function formOption(option: unknown): FormOption | null {
   if (option && typeof option === 'object') {
     const o = option as Record<string, unknown>;
-    const value = clip(o.value ?? o.label);
-    return value ? { value, label: clip(o.label ?? value), ...(o.hint ? { hint: clip(o.hint) } : {}) } : null;
+    const media = typeof o.media === 'string' && o.media.trim() ? o.media.trim() : undefined;
+    const said = clip(o.label ?? o.value ?? (media ? mediaName(media) : ''));
+    const label = said.replace(RECOMMENDED_SUFFIX, '') || said;
+    const value = clip(o.value ?? label);
+    return value ? { value, label, ...(o.hint ? { hint: clip(o.hint) } : {}), ...(media ? { media } : {}),
+      ...(o.recommended === true || label !== said ? { recommended: true as const } : {}) } : null;
   }
-  const value = clip(option);
-  return value ? { value, label: value } : null;
+  const said = clip(option);
+  const label = said.replace(RECOMMENDED_SUFFIX, '') || said;
+  return label ? { value: label, label, ...(label !== said ? { recommended: true as const } : {}) } : null;
 }
+const accepted = (raw: unknown, type: string): FormAccept => {
+  if (type === 'photo' || type === 'image') return 'image';
+  const said = String(raw ?? '').toLowerCase().replace(/\/\*$/, '').replace(/^application\//, '');
+  return ACCEPTS.includes(said as FormAccept) ? said as FormAccept : 'any';
+};
+const TYPE_ALIASES: Record<string, FormFieldType> = { boolean: 'toggle', checkbox: 'toggle', textarea: 'paragraph', password: 'secret',
+  photo: 'file', image: 'file', upload: 'file', audio: 'voice', recording: 'voice', mark: 'spot', point: 'spot' };
 
-/** A form fence's source → `{form}` (normalized) or `{error}` (said where the form would be). */
-export function parseForm(source: string): { form: MessageForm; error?: undefined } | { error: string; form?: undefined } {
+/** A path in the asking task's world or an https URL; anything else is why not. */
+export function mediaRefProblem(ref: string): string | undefined {
+  if (/^https:\/\/[^\s/]+\S*$/i.test(ref)) return ref.length > 2000 ? 'is a URL over 2000 characters' : undefined;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(ref) || ref.startsWith('//')) return 'is neither a path in your world nor an https:// URL';
+  if (/[\0\n\r]/.test(ref) || ref.split(/[\\/]/).includes('..') || ref.startsWith('~')) return 'is not a plain path inside your world';
+  return undefined;
+}
+/** The kind of media a reference names, by its name (a saved copy's own type wins where it is known). */
+export type FormMediaKind = 'image' | 'video' | 'audio' | 'pdf' | 'markdown' | 'html' | 'text' | 'file';
+export function formMediaKind(ref: string): FormMediaKind {
+  const ext = /\.([a-z0-9]+)$/i.exec(String(ref).split(/[?#]/)[0]!)?.[1]?.toLowerCase() ?? '';
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg'].includes(ext)) return 'image';
+  if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) return 'video';
+  if (['mp3', 'wav', 'ogg', 'oga', 'm4a', 'flac', 'opus', 'weba', 'aac'].includes(ext)) return 'audio';
+  if (ext === 'pdf') return 'pdf';
+  if (['md', 'markdown'].includes(ext)) return 'markdown';
+  if (['html', 'htm'].includes(ext)) return 'html';
+  if (['txt', 'csv', 'json', 'log'].includes(ext)) return 'text';
+  return /^https:/i.test(ref) && !ext ? 'image' : 'file';
+}
+/** The images a display block's Markdown shows (`![caption](ref)`), as written. */
+const blockMedia = (markdown: string) => [...markdown.matchAll(/!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g)].map((match) => match[1]!);
+/** Every media reference a form shows, once each, in the order it shows them. */
+export function formMediaRefs(form: Pick<MessageForm, 'fields' | 'blocks'>): string[] {
+  const refs: string[] = [];
+  const blocks = form.blocks ?? [];
+  form.fields.forEach((field, index) => {
+    for (const block of blocks) if (block.at === index) refs.push(...blockMedia(block.markdown));
+    if (field.media) refs.push(field.media);
+    for (const option of field.options ?? []) if (option.media) refs.push(option.media);
+  });
+  for (const block of blocks) if (block.at >= form.fields.length) refs.push(...blockMedia(block.markdown));
+  return [...new Set(refs)];
+}
+/** Whether a form's answer carries files (a photo, a file, a recording): answered only through tavya, never saved by a form. */
+export const formTakesFiles = (form: Pick<MessageForm, 'fields'>) => form.fields.some((field) => field.type === 'file' || field.type === 'voice');
+
+type Parsed = { form: MessageForm; error?: undefined; problem?: undefined } | { error: string; problem?: string; form?: undefined };
+/** A form the person cannot be shown: `error` where it would be, `problem` (the rule) for its agent. */
+const refuse = (problem: string): Parsed => ({ error: 'This form could not be shown.', problem });
+
+/** A form fence's source → `{form}` (normalized) or `{error}` (said where the form would be; `problem`: the rule its agent broke). */
+export function parseForm(source: string): Parsed {
   let raw: any;
   try { raw = JSON.parse(String(source)); } catch { return { error: 'This form could not be read.' }; }
   if (Array.isArray(raw)) raw = { fields: raw };
@@ -48,29 +131,56 @@ export function parseForm(source: string): { form: MessageForm; error?: undefine
     : Array.isArray(raw.fields) ? raw.fields : [];
   const seen = new Set<string>();
   const fields: FormField[] = [];
-  for (const [index, entry] of listed.slice(0, FORM_LIMITS.fields).entries()) {
-    if (!entry || typeof entry !== 'object') continue;
+  const blocks: FormBlock[] = [];
+  for (const [index, entry] of listed.slice(0, FORM_LIMITS.fields + FORM_LIMITS.blocks).entries()) {
+    // A string between fields is shown, not asked: Markdown (older consoles skip it).
+    if (typeof entry === 'string') {
+      if (!entry.trim()) continue;
+      if (blocks.length >= FORM_LIMITS.blocks) return refuse(`it has more than ${FORM_LIMITS.blocks} text or media blocks`);
+      if (entry.length > FORM_LIMITS.blockText) return refuse(`a block between fields is over ${FORM_LIMITS.blockText} characters`);
+      blocks.push({ at: fields.length, markdown: entry.trim() });
+      continue;
+    }
+    if (!entry || typeof entry !== 'object' || fields.length >= FORM_LIMITS.fields) continue;
     const field = entry as Record<string, any>;
     let name = clip(field.name || `field${index + 1}`, 60).replace(/[^\w.-]/g, '_');
     while (seen.has(name)) name += '_';
     seen.add(name);
     const options = Array.isArray(field.options) ? field.options.slice(0, FORM_LIMITS.options).map(formOption).filter((o): o is FormOption => !!o) : [];
     let type: FormFieldType = FORM_TYPES.includes(field.type) ? field.type : options.length ? 'choice'
-      : field.type === 'boolean' || field.type === 'checkbox' ? 'toggle' : field.type === 'textarea' ? 'paragraph' : field.type === 'password' ? 'secret' : 'text';
+      : TYPE_ALIASES[String(field.type)] ?? 'text';
     if (type === 'choice' && !options.length) type = 'text';
     const bound = (value: unknown) => type === 'number' && Number.isFinite(Number(value)) && value !== null && value !== '';
+    const media = typeof field.media === 'string' && field.media.trim() ? field.media.trim() : undefined;
+    const label = clip(field.label ?? (raw.options ? '' : humanize(name)));
+    if (type === 'spot' && (!media || formMediaKind(media) !== 'image'))
+      return refuse(`field "${label || name}" (spot) needs "media": the image to mark`);
+    if (type === 'draft' && (typeof field.default !== 'string' || !field.default.trim()))
+      return refuse(`field "${label || name}" (draft) needs the draft's text in "default"`);
+    if (type === 'draft' && field.default.length > FORM_LIMITS.draft) return refuse(`field "${label || name}" (draft) is over ${FORM_LIMITS.draft} characters`);
     fields.push({
-      name, type, label: clip(field.label ?? (raw.options ? '' : humanize(name))),
+      name, type, label,
       ...(field.hint ? { hint: clip(field.hint) } : {}),
       ...(field.placeholder ? { placeholder: clip(field.placeholder) } : {}),
-      ...(field.default !== undefined && type !== 'secret' ? { default: field.default } : {}),
+      ...(field.default !== undefined && type !== 'secret' && type !== 'file' && type !== 'voice' && type !== 'spot'
+        ? { default: type === 'draft' ? String(field.default) : field.default } : {}),
       ...(type === 'choice' ? { options, multiple: field.multiple === true } : {}),
+      ...(type === 'file' || type === 'spot' ? { multiple: field.multiple === true } : {}),
+      ...(type === 'file' ? { accept: accepted(field.accept, String(field.type)) } : {}),
+      ...(type === 'spot' ? { media } : {}),
       ...(bound(field.min) ? { min: Number(field.min) } : {}),
       ...(bound(field.max) ? { max: Number(field.max) } : {}),
       optional: field.optional === true || field.required === false || type === 'toggle',
     });
   }
   if (!fields.length) return { error: 'This form asks for nothing.' };
+  const shown = { fields, blocks };
+  for (const ref of formMediaRefs(shown)) {
+    const problem = mediaRefProblem(ref);
+    if (problem) return refuse(`its media "${ref.slice(0, 80)}" ${problem}`);
+  }
+  const refs = formMediaRefs(shown).length;
+  if (refs > FORM_LIMITS.media) return refuse(`it shows ${refs} media files; at most ${FORM_LIMITS.media} per form`);
   let save: FormSave | undefined;
   if (raw.save != null) {
     const method = String(raw.save.method || 'POST').toUpperCase();
@@ -81,8 +191,11 @@ export function parseForm(source: string): { form: MessageForm; error?: undefine
   }
   if (fields.some((field) => field.type === 'secret') && !save)
     return { error: 'This form asks for a secret without saying where it is kept, so it was not shown.' };
+  if (save && fields.some((field) => field.type === 'file' || field.type === 'voice' || field.type === 'spot'))
+    return refuse('it saves to settings but asks for a file, a recording or a mark: those come back in the answer only, so ask for them in a form without "save"');
   const quick = !save && fields.length === 1 && fields[0]!.type === 'choice' && !fields[0]!.multiple && fields[0]!.options!.length <= 6;
-  return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick } };
+  return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, ...(blocks.length ? { blocks } : {}),
+    submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick } };
 }
 
 // ── where a form may save ────────────────────────────────────────────────────
@@ -179,7 +292,7 @@ export type FormVerdict =
 /** Check a form fence's source: readable, a settings target, and secrets only into write-only keys of a secret store. */
 export function checkForm(source: string): FormVerdict {
   const parsed = parseForm(source);
-  if (parsed.error !== undefined) return { ok: false, problem: parseProblem(parsed.error, source) };
+  if (parsed.error !== undefined) return { ok: false, problem: parsed.problem ?? parseProblem(parsed.error, source) };
   const form = parsed.form;
   if (!form.save) return { ok: true, form };
   const target = formSaveTarget(form.save);

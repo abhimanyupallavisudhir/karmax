@@ -10802,10 +10802,13 @@ function rowAskView(t) { return { taskId: t.id, num: t.num, projectId: t.project
 function rowQuickHtml(t) {
   const quick = rowQuickQuestion(t);
   if (!quick) return '';
-  return `<div class="row-ask" data-row-quick="${esc(t.id)}">
+  // Options shown as media carry a thumbnail of their saved copy (read through the task's Status ask).
+  const ask = quick.field.options.some((option) => option.media)
+    && (rowDecisions.get(t.id)?.asks || []).find((item) => item.form && item.open && (item.attachments || []).some((a) => a.form));
+  return `<div class="row-ask" data-row-quick="${esc(t.id)}"${ask ? ` data-media-src="${esc(ask.id)}"` : ''}>
       ${quick.question ? `<span class="row-ask-q">${esc(quick.question)}</span>` : ''}
       <span class="row-ask-actions">${quick.field.options.map((option) =>
-        `<button type="button" class="btn sm" data-row-answer="${esc(option.value)}"${option.hint ? ` title="${esc(option.hint)}"` : ''}>${esc(option.label)}</button>`).join('')}</span>
+        `<button type="button" class="btn sm${option.media ? ' row-media-answer' : ''}${option.recommended ? ' rec' : ''}" data-row-answer="${esc(option.value)}" title="${esc([option.recommended ? 'Recommended' : '', option.hint || ''].filter(Boolean).join(' · '))}">${option.media && ask ? `<span class="ask-media" data-media-ref="${esc(option.media)}" data-kind="${KarmaxMarkdown.formMediaKind(option.media)}" aria-hidden="true"></span>` : ''}${esc(option.label)}</button>`).join('')}</span>
     </div>`;
 }
 function rowRequestsHtml(t) {
@@ -10849,9 +10852,9 @@ function rowRequestsHtml(t) {
     // Answered with its Status item's own answers; an app's form or page is answered on the task page.
     // A question or Review with evidence shows it, under the quick question that asks it if the row has one.
     ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
-      && (item.actions?.length || item.kind === 'elicitation' || item.attachments?.length || rowReviewArtifacts(loaded, item).length)).map((item) => {
+      && (item.actions?.length || item.kind === 'elicitation' || statusItemAttachments(null, item).length || rowReviewArtifacts(loaded, item).length)).map((item) => {
       const artifacts = rowReviewArtifacts(loaded, item);
-      const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
+      const evidence = statusItemAttachments(null, item).length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
         : artifacts.length ? artifactStripHtml(rowAskView(t), artifacts, 'all', 'ask-evidence row-evidence') : '';
       if (evidence && item.form && rowQuickQuestion(t) && KarmaxMarkdown.parseForm(item.form).form?.quick)
         return `<div class="row-decision row-evidence-only" data-ask="${esc(item.id)}">${evidence}</div>`;
@@ -11003,6 +11006,10 @@ function wireRowAsks(root = $('#main')) {
         toast(plainError(error), true);
       } finally { finishActionFeedback(feedback, ok); }
     }));
+  });
+  root.querySelectorAll('[data-row-quick][data-media-src]').forEach((box) => {
+    const t = taskOf(box.dataset.rowQuick);
+    if (t) loadFormMedia(box.parentElement, rowAskView(t));
   });
   root.querySelectorAll('[data-row-quick]:not([data-wired])').forEach((box) => {
     box.dataset.wired = '1';
@@ -17780,8 +17787,10 @@ async function publicArtifact(v, action) {
   return { url: `/api/public/tasks/${encodeURIComponent(v.taskId)}/artifacts/${encodeURIComponent(action.artifact)}/${encodeURIComponent(name)}`,
     name, mediaType: ARTIFACT_TYPES[name.split('.').pop().toLowerCase()] || 'application/octet-stream', artifact: action.artifact };
 }
-function statusAttachmentSource(v, itemId) {
+// `media`: a form's own media (its message's attachments marked `form`) instead of its evidence.
+function statusAttachmentSource(v, itemId, media = false) {
   const current = () => (S.view?.taskId === v.taskId ? S.view : v);
+  const mine = (list) => (list || []).filter((a) => !!a.form === media);
   // A strip of artifacts (the card's, a For you row's): opened and run as the Review's actions.
   const strip = /^artifacts:(live|seen|all)$/.exec(itemId)?.[1];
   if (strip) {
@@ -17800,8 +17809,8 @@ function statusAttachmentSource(v, itemId) {
     .find((m) => m.id === asked && m.attachments?.length);
   // The item as the page has it now: attaching again may have changed its list.
   const item = () => (current().todos?.items || []).find((candidate) => candidate.id === itemId) || said() || undefined;
-  if (S.publicView) return { actions: () => item()?.attachments || [], call: ({ index }) => publicArtifact(v, (item()?.attachments || [])[index]) };
-  return { actions: () => item()?.attachments || [],
+  if (S.publicView) return { actions: () => mine(item()?.attachments), call: ({ index }) => publicArtifact(v, mine(item()?.attachments)[index]) };
+  return { actions: () => mine(item()?.attachments),
     call: (body) => api(`/api/tasks/${v.taskId}/status/${encodeURIComponent(itemId)}/attachment`, { method: 'POST', body: JSON.stringify(body) }) };
 }
 async function resolveReviewArtifact(v, index, fresh = false, src = reviewActionSource(v)) {
@@ -21046,7 +21055,151 @@ function withMessageForms(html, ctx, v = S.view) {
     // A live form is drawn without its draft (wireMessageForms puts it back), so
     // typing never changes its message's markup: a repaint keeps the row, and the
     // fields in it as they are (text, caret, a phone's word being composed, height).
-    return KarmaxMarkdown.renderForm(form, { key, live, values: live ? {} : S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '' });
+    const html = KarmaxMarkdown.renderForm(form, { key, live, values: live ? {} : S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '', keys: live,
+      headless: live && !!ctx?.headless && at === 0 });
+    // Where its media are read from: the asking message's saved copies (wiki features/message-forms § Media).
+    const mediaSrc = ctx?.messageId ? `question:${ctx.messageId}` : askId;
+    return mediaSrc && KarmaxMarkdown.formMediaRefs(form).length ? html.replace('<form ', `<form data-media-src="${esc(mediaSrc)}" `) : html;
+  });
+}
+
+// ── A question as a decision (wiki features/message-forms § Decisions) ─────────
+// An agent's message whose one form is still open reads as a decision card: the
+// ask's chips (how urgent, which project, what kind of ask: what tavya already
+// knows of it), the form's question as its heading, what the agent says (its
+// recommendation and why), then the form — its media large, the options
+// themselves — and a hold-to-talk bar: speaking is an answer.
+const ASK_KIND_LABEL = { question: 'Question', attention: 'Needs attention', review: 'Review', approval: 'Approval', spend: 'Payment', elicitation: 'App question' };
+function askDecision(entry, v) {
+  const m = entry.message;
+  if (!m || m.role !== 'agent' || !entry.formLive || S.publicView || !hasMessageForm(m.text)) return null;
+  const forms = messageFormsIn(m.text);
+  if (forms.length !== 1 || !forms[0] || entry.forms?.answered?.has(0)) return null;
+  const form = forms[0];
+  const askId = `form:${m.id}:0`;
+  const item = (v?.todos?.items || []).find((candidate) => candidate.id === askId);
+  if (item && todoAskClosed(item)) return null;
+  const key = `${v?.taskId || 'task'}/${formEntryKey(entry)}/0`;
+  if (S.answeredForms?.has(key)) return null;
+  const urgency = item?.wait || v?.waitingFor?.kind === 'human' ? v?.waitingFor?.urgency : undefined;
+  const project = projectById(taskRecord(v?.taskId)?.projectId || v?.projectId);
+  return { form, key, askId, heading: form.title || (form.quick ? form.fields[0].label : ''), urgency,
+    project: project?.name || '', kind: ASK_KIND_LABEL[item?.kind || 'question'] || 'Question' };
+}
+function askHeadHtml(decision) {
+  const chips = [
+    decision.urgency === 'critical' || decision.urgency === 'high'
+      ? `<span class="ask-chip urgent" title="${decision.urgency === 'critical' ? 'Critical' : 'Urgent'}"><span class="ask-chip-bars" aria-hidden="true"><i></i><i></i><i></i></span>${decision.urgency === 'critical' ? 'Critical' : 'Urgent'}</span>` : '',
+    decision.project ? `<span class="ask-chip" title="Project">${ICON.project || ''}<span>${esc(decision.project)}</span></span>` : '',
+    `<span class="ask-chip kind">${esc(decision.kind)}</span>`,
+  ].join('');
+  return `<div class="ask-head"><div class="ask-chips">${chips}</div>${decision.heading ? `<div class="ask-q">${esc(decision.heading)}</div>` : ''}</div>`;
+}
+// Hold to talk (Space, or the button; a tap toggles): what is said is the answer, its words read live through tavya's dictation.
+function askTalkHtml(decision) {
+  const bars = '<i></i>'.repeat(18);
+  return `<div class="ask-talk" data-talk-form="${esc(decision.key)}" data-state="idle">
+    <button type="button" class="ask-talk-side" data-talk="cancel">Cancel<kbd>esc</kbd></button>
+    <button type="button" class="ask-talk-hold" data-talk="hold" aria-label="Hold to talk">
+      <span class="ask-talk-mic" aria-hidden="true">${ICON.mic}</span><span class="ask-talk-wave" aria-hidden="true">${bars}</span>
+      <span class="ask-talk-say idle">Hold to talk</span><span class="ask-talk-say live">Release to send</span>
+      <span class="ask-talk-time">0:00</span><kbd class="ask-talk-key">Space</kbd></button>
+    <button type="button" class="ask-talk-side" data-talk="edit">Edit<kbd>R</kbd></button>
+    <div class="ask-talk-caption" aria-live="polite"></div></div>`;
+}
+
+// ── Media in forms (wiki features/message-forms § Media) ──────────────────────
+// A form names its media by the path or URL its agent wrote; the server saved
+// each when it was asked (the asking message's attachments marked `form`), and
+// the page shows the saved copy through its signed URL — from the artifact
+// origin, never this one. A tap enlarges it in the viewer (← → through the
+// form's media); a clip plays in place.
+function loadFormMedia(root, v) {
+  root?.querySelectorAll('form.ask-form[data-media-src], .row-ask[data-media-src]').forEach((formEl) => {
+    const src = statusAttachmentSource(v, formEl.dataset.mediaSrc, true);
+    const list = src.actions();
+    const at = (ref) => list.findIndex((a) => a.target === ref);
+    formEl.querySelectorAll('.ask-media[data-media-ref]').forEach(async (slot) => {
+      const index = at(slot.dataset.mediaRef);
+      if (index < 0) { slot.dataset.ext = (slot.dataset.mediaRef.split('.').pop() || '').slice(0, 4).toUpperCase(); return; }
+      const copy = list[index].artifact || list[index].target;
+      if (slot.dataset.shows === copy) return;
+      slot.dataset.shows = copy;
+      try { fillFormMedia(slot, await resolveReviewThumbnail(v, index, src)); }
+      catch { delete slot.dataset.shows; }
+    });
+    if (formEl.dataset.mediaWired) return;
+    formEl.dataset.mediaWired = '1';
+    formEl.addEventListener('click', async (event) => {
+      const open = event.target.closest('[data-media-open]');
+      const play = event.target.closest('[data-media-play]');
+      if (!open && !play) return;
+      event.preventDefault();
+      const ref = (open || play).dataset.mediaOpen || play.dataset.mediaPlay;
+      const index = src.actions().findIndex((a) => a.target === ref);
+      if (index < 0) { toast('Not available', true); return; }
+      try {
+        if (open) await openReviewGallery(v, index, src);
+        else playFormAudio(play, await resolveReviewArtifact(v, index, false, src));
+      } catch (error) { toast(error.message || 'Could not open it', true); }
+    });
+  });
+}
+// A saved copy drawn where its media sits: a picture, a clip's first frame, a page or document in miniature.
+async function fillFormMedia(slot, resolved) {
+  const kind = artifactView(resolved?.mediaType, resolved?.name);
+  const label = slot.getAttribute('aria-label') || '';
+  if (kind === 'image') slot.innerHTML = `<img src="${esc(resolved.url)}" alt="${esc(label)}" loading="lazy" decoding="async">`;
+  else if (kind === 'video') slot.innerHTML = `<video src="${esc(resolved.url)}#t=0.1" muted playsinline preload="metadata" aria-hidden="true"></video>`;
+  // A page in miniature, scripts off: from the artifact origin, sandboxed, never clickable here.
+  else if (kind === 'page') slot.innerHTML = `<iframe src="${esc(resolved.url)}" sandbox="" loading="lazy" tabindex="-1" aria-hidden="true"></iframe>`;
+  else if (kind === 'markdown' || kind === 'text') {
+    const res = await feedbackFetch(resolved.url);
+    const text = res.ok ? (await res.text()).slice(0, 4000) : '';
+    slot.innerHTML = `<div class="ask-media-doc md">${kind === 'markdown' ? KarmaxMarkdown.renderMarkdown(text) : `<pre>${esc(text)}</pre>`}</div>`;
+  } else if (kind === 'pdf') await mountPdfThumbnail(slot, resolved.url).catch(() => { slot.dataset.ext = 'PDF'; });
+  else slot.dataset.ext = (resolved?.name || '').split('.').pop().slice(0, 4).toUpperCase();
+}
+// A PDF's first page as its thumbnail (web/pdf-view.js), when pdf.js is at hand.
+async function mountPdfThumbnail(slot, url) {
+  if (typeof globalThis.renderPdfFirstPage !== 'function') throw new Error('no pdf.js');
+  slot.replaceChildren(await globalThis.renderPdfFirstPage(url, slot.clientWidth || 320));
+}
+// One clip plays at a time; its bar follows it.
+let formAudio = null;
+function playFormAudio(button, resolved) {
+  const box = button.closest('.ask-audio, .ask-voice');
+  if (formAudio?.button === button && !formAudio.el.paused) { formAudio.el.pause(); return; }
+  formAudio?.el.pause();
+  const el = new Audio(resolved.url);
+  formAudio = { el, button };
+  const bar = box?.querySelector('.ask-audio-bar > span');
+  const time = box?.querySelector('.ask-audio-time');
+  const show = () => {
+    if (bar && el.duration) bar.style.width = `${(el.currentTime / el.duration) * 100}%`;
+    if (time && Number.isFinite(el.duration)) time.textContent = formatClock(el.duration - el.currentTime);
+  };
+  el.addEventListener('timeupdate', show);
+  el.addEventListener('loadedmetadata', show);
+  el.addEventListener('play', () => button.setAttribute('aria-pressed', 'true'));
+  el.addEventListener('pause', () => button.setAttribute('aria-pressed', 'false'));
+  el.addEventListener('ended', () => { button.setAttribute('aria-pressed', 'false'); if (bar) bar.style.width = '0'; });
+  el.play().catch(() => toast('Could not play it', true));
+}
+function formatClock(seconds) { const s = Math.max(0, Math.round(seconds)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }
+// A draft's Edit: its text in place of its preview (the form says it is being edited).
+function wireFormDrafts(root) {
+  root?.querySelectorAll('form.ask-form.live [data-draft="edit"]:not([data-wired])').forEach((button) => {
+    button.dataset.wired = '1';
+    button.addEventListener('click', () => {
+      const formEl = button.closest('form');
+      const draft = button.closest('.ask-draft') || formEl.querySelector('.ask-draft');
+      draft.dataset.state = 'edit';
+      formEl.classList.add('editing');
+      const text = draft.querySelector('.ask-draft-text');
+      text.focus();
+      KarmaxMarkdown.fitTextBoxes(formEl);
+    });
   });
 }
 
@@ -21153,7 +21306,7 @@ function formEntryKey(entry) {
 /** How an entry's forms are drawn (withMessageForms' `ctx`). */
 function formContext(entry) {
   return { key: formEntryKey(entry), live: !!entry.formLive, answered: entry.forms?.answered,
-    messageId: entry.message?.id || entry.messageId || '' };
+    messageId: entry.message?.id || entry.messageId || '', headless: !!entry.message && !!askDecision(entry, S.view)?.heading };
 }
 
 /** Puts `values` (messageFormValues' draft) back into a form drawn without them. */
@@ -21231,6 +21384,8 @@ async function checkFormStillAsked(v, form, text) {
 }
 
 function wireMessageForms(root, v) {
+  loadFormMedia(root, v);
+  wireFormDrafts(root);
   S.formDrafts ||= {};
   S.formErrors ||= {};
   S.answeredForms ||= new Set();
@@ -21362,7 +21517,9 @@ function renderConversationEntry(entry, v = S.view) {
     const replied = m.role === 'user' ? parseStatusQuote(m.text) : null;
     const answered = m.role === 'user' && !replied ? formAnswerRef(m.text) : null;
     const text = replied ? replied.rest : answered ? answered.rest : m.text;
-    const said = m.role === 'agent' ? renderAgentMessageBody(m.text, v, math, formContext(entry))
+    // An open question asked with one form is drawn as a decision: its chips and its question first, then what the agent says, then the form.
+    const decision = m.role === 'agent' ? askDecision(entry, v) : null;
+    const said = m.role === 'agent' ? (decision ? askHeadHtml(decision) : '') + renderAgentMessageBody(m.text, v, math, formContext(entry))
       : (replied ? statusQuoteHtml(replied.quote, v, !entry.inherited) : answered ? formAnswerRefHtml(answered, !entry.inherited) : '')
         + (sender && markdownEnabled() ? withTaskLinks(renderMessageBody(text, math), sender) : renderMessageBody(text, math));
     // A person's [[wiki]] references open their pages, as in the box they were written in.
@@ -21378,7 +21535,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // A system note (who stopped an agent, who took over a wait) is one quiet line; its time is on hover.
     if (m.role === 'system') return `<div class="msg system note-line${mark.cls}"${mark.attrs}${m.ts ? ` title="${esc(new Date(m.ts).toLocaleString())}"` : ''}><div class="msg-text${md}">${body}</div></div>`;
-    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}${decision ? ' ask-msg' : ''}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${decision ? askTalkHtml(decision) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
@@ -23190,14 +23347,15 @@ function statusTagsHtml(item, where) {
 // and for this task's Review its review info (each naming its `index` there,
 // opened as the Review opens it). Drawn wherever the ask is: the card's
 // Needs-you row, the Status tab, the asking message, a For you row.
-function statusItemAttachments(_v, item) { return item.attachments || []; }
+// A form's own media (`form`: saved when asked, drawn inside the form) are not evidence beside it.
+function statusItemAttachments(_v, item) { return (item.attachments || []).filter((a) => !a.form); }
 // An open ask shows its evidence itself, not behind a paperclip: it is what the person decides on.
 function askShowsEvidence(v, item) {
   return todoIsDerived(item) && !todoClosed(item) && item.mayDecide !== false && statusItemAttachments(v, item).length > 0;
 }
 // The asking message's evidence in the conversation (answered or not: it stays with what was asked).
 function messageEvidenceHtml(v, m) {
-  if (m.role !== 'agent' || !m.attachments?.length) return '';
+  if (m.role !== 'agent' || !m.attachments?.some((a) => !a.form)) return '';
   return statusAttachmentsHtml(v, { id: `question:${m.id}`, attachments: m.attachments }, 'ask-evidence msg-evidence');
 }
 

@@ -452,27 +452,79 @@
   // it as a form, and what a person submits is sent as their ordinary reply.
   //   {"options": ["Postgres", "SQLite"]}                      one click answers
   //   {"title"?, "fields": [{name, label?, type?, options?, multiple?, optional?,
-  //     placeholder?, default?, hint?, min?, max?}], "submit"?, "save"?}
-  // Types: text, paragraph, number, date, email, url, choice, toggle, secret.
-  // `save` ({method, path, body}) is an API request the person's own browser
+  //     placeholder?, default?, hint?, min?, max?, accept?, media?} | "Markdown"], "submit"?, "save"?}
+  // Types: text, paragraph, number, date, email, url, choice, toggle, secret,
+  // file (photo: accept image), voice, spot (a mark on `media`), draft (its
+  // text in `default`, approved or edited). An option may show `media` (a path
+  // in the task's world or an https URL, saved when asked) and be
+  // `recommended`; a string between fields is shown as Markdown, its images as
+  // media. `save` ({method, path, body}) is an API request the person's own browser
   // makes on submit, with {{name}} in the body replaced by that field's value:
   // how a secret field reaches settings without ever entering the conversation.
-  const FORM_TYPES = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret'];
-  const FORM_LIMITS = { fields: 20, options: 50, text: 200 };
+  // Mirrors src/domain/message-forms.ts parseForm (tests hold them equal).
+  const FORM_TYPES = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'file', 'voice', 'spot', 'draft'];
+  const FORM_LIMITS = { fields: 20, options: 50, text: 200, blocks: 10, blockText: 4000, draft: 20000, media: 12, files: 5, marks: 5 };
+  const ACCEPTS = ['image', 'video', 'audio', 'pdf', 'any'];
+  const TYPE_ALIASES = { boolean: 'toggle', checkbox: 'toggle', textarea: 'paragraph', password: 'secret',
+    photo: 'file', image: 'file', upload: 'file', audio: 'voice', recording: 'voice', mark: 'spot', point: 'spot' };
   const clip = (value, max = FORM_LIMITS.text) => String(value ?? '').slice(0, max);
   function humanize(name) {
     const words = String(name).replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, (_, a, b) => `${a} ${b.toLowerCase()}`).trim();
     return words ? words[0].toUpperCase() + words.slice(1) : '';
   }
+  const RECOMMENDED_SUFFIX = /\s*[([]\s*recommended\s*[)\]]\s*$/i;
+  const mediaName = (ref) => humanize(ref.split(/[?#]/)[0].split('/').pop().replace(/\.[a-z0-9]+$/i, ''));
   function formOption(option) {
     if (option && typeof option === 'object') {
-      const value = clip(option.value ?? option.label);
-      return value ? { value, label: clip(option.label ?? value), ...(option.hint ? { hint: clip(option.hint) } : {}) } : null;
+      const media = typeof option.media === 'string' && option.media.trim() ? option.media.trim() : undefined;
+      const said = clip(option.label ?? option.value ?? (media ? mediaName(media) : ''));
+      const label = said.replace(RECOMMENDED_SUFFIX, '') || said;
+      const value = clip(option.value ?? label);
+      return value ? { value, label, ...(option.hint ? { hint: clip(option.hint) } : {}), ...(media ? { media } : {}),
+        ...(option.recommended === true || label !== said ? { recommended: true } : {}) } : null;
     }
-    const value = clip(option);
-    return value ? { value, label: value } : null;
+    const said = clip(option);
+    const label = said.replace(RECOMMENDED_SUFFIX, '') || said;
+    return label ? { value: label, label, ...(label !== said ? { recommended: true } : {}) } : null;
   }
-  /** A form fence's source → `{form}` (normalized) or `{error}` (said where the form would be). */
+  const accepted = (raw, type) => {
+    if (type === 'photo' || type === 'image') return 'image';
+    const said = String(raw ?? '').toLowerCase().replace(/\/\*$/, '').replace(/^application\//, '');
+    return ACCEPTS.includes(said) ? said : 'any';
+  };
+  function mediaRefProblem(ref) {
+    if (/^https:\/\/[^\s/]+\S*$/i.test(ref)) return ref.length > 2000 ? 'is a URL over 2000 characters' : undefined;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(ref) || ref.startsWith('//')) return 'is neither a path in your world nor an https:// URL';
+    if (/[\0\n\r]/.test(ref) || ref.split(/[\\/]/).includes('..') || ref.startsWith('~')) return 'is not a plain path inside your world';
+    return undefined;
+  }
+  /** The kind of media a reference names, by its name (a saved copy's own type wins where known). */
+  function formMediaKind(ref) {
+    const ext = /\.([a-z0-9]+)$/i.exec(String(ref).split(/[?#]/)[0])?.[1]?.toLowerCase() ?? '';
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg'].includes(ext)) return 'image';
+    if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) return 'video';
+    if (['mp3', 'wav', 'ogg', 'oga', 'm4a', 'flac', 'opus', 'weba', 'aac'].includes(ext)) return 'audio';
+    if (ext === 'pdf') return 'pdf';
+    if (['md', 'markdown'].includes(ext)) return 'markdown';
+    if (['html', 'htm'].includes(ext)) return 'html';
+    if (['txt', 'csv', 'json', 'log'].includes(ext)) return 'text';
+    return /^https:/i.test(ref) && !ext ? 'image' : 'file';
+  }
+  const blockMedia = (markdown) => [...markdown.matchAll(/!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g)].map((match) => match[1]);
+  /** Every media reference a form shows, once each, in the order it shows them. */
+  function formMediaRefs(form) {
+    const refs = [];
+    const blocks = form.blocks || [];
+    form.fields.forEach((field, index) => {
+      for (const block of blocks) if (block.at === index) refs.push(...blockMedia(block.markdown));
+      if (field.media) refs.push(field.media);
+      for (const option of field.options || []) if (option.media) refs.push(option.media);
+    });
+    for (const block of blocks) if (block.at >= form.fields.length) refs.push(...blockMedia(block.markdown));
+    return [...new Set(refs)];
+  }
+  const refuse = (problem) => ({ error: 'This form could not be shown.', problem });
+  /** A form fence's source → `{form}` (normalized) or `{error}` (said where the form would be; `problem`: the rule its agent broke). */
   function parseForm(source) {
     let raw;
     try { raw = JSON.parse(String(source)); } catch { return { error: 'This form could not be read.' }; }
@@ -482,26 +534,49 @@
       : Array.isArray(raw.fields) ? raw.fields : [];
     const seen = new Set();
     const fields = [];
-    for (const [index, field] of listed.slice(0, FORM_LIMITS.fields).entries()) {
-      if (!field || typeof field !== 'object') continue;
+    const blocks = [];
+    for (const [index, field] of listed.slice(0, FORM_LIMITS.fields + FORM_LIMITS.blocks).entries()) {
+      if (typeof field === 'string') {
+        if (!field.trim()) continue;
+        if (blocks.length >= FORM_LIMITS.blocks) return refuse(`it has more than ${FORM_LIMITS.blocks} text or media blocks`);
+        if (field.length > FORM_LIMITS.blockText) return refuse(`a block between fields is over ${FORM_LIMITS.blockText} characters`);
+        blocks.push({ at: fields.length, markdown: field.trim() });
+        continue;
+      }
+      if (!field || typeof field !== 'object' || fields.length >= FORM_LIMITS.fields) continue;
       let name = clip(field.name || `field${index + 1}`, 60).replace(/[^\w.-]/g, '_');
       while (seen.has(name)) name += '_';
       seen.add(name);
       const options = Array.isArray(field.options) ? field.options.slice(0, FORM_LIMITS.options).map(formOption).filter(Boolean) : [];
-      let type = FORM_TYPES.includes(field.type) ? field.type : options.length ? 'choice' : field.type === 'boolean' || field.type === 'checkbox' ? 'toggle' : field.type === 'textarea' ? 'paragraph' : field.type === 'password' ? 'secret' : 'text';
+      let type = FORM_TYPES.includes(field.type) ? field.type : options.length ? 'choice' : TYPE_ALIASES[String(field.type)] ?? 'text';
       if (type === 'choice' && !options.length) type = 'text';
+      const media = typeof field.media === 'string' && field.media.trim() ? field.media.trim() : undefined;
+      const label = clip(field.label ?? (raw.options ? '' : humanize(name)));
+      if (type === 'spot' && (!media || formMediaKind(media) !== 'image')) return refuse(`field "${label || name}" (spot) needs "media": the image to mark`);
+      if (type === 'draft' && (typeof field.default !== 'string' || !field.default.trim())) return refuse(`field "${label || name}" (draft) needs the draft's text in "default"`);
+      if (type === 'draft' && field.default.length > FORM_LIMITS.draft) return refuse(`field "${label || name}" (draft) is over ${FORM_LIMITS.draft} characters`);
       fields.push({
-        name, type, label: clip(field.label ?? (raw.options ? '' : humanize(name))),
+        name, type, label,
         ...(field.hint ? { hint: clip(field.hint) } : {}),
         ...(field.placeholder ? { placeholder: clip(field.placeholder) } : {}),
-        ...(field.default !== undefined && type !== 'secret' ? { default: field.default } : {}),
+        ...(field.default !== undefined && !['secret', 'file', 'voice', 'spot'].includes(type) ? { default: type === 'draft' ? String(field.default) : field.default } : {}),
         ...(type === 'choice' ? { options, multiple: field.multiple === true } : {}),
+        ...(type === 'file' || type === 'spot' ? { multiple: field.multiple === true } : {}),
+        ...(type === 'file' ? { accept: accepted(field.accept, String(field.type)) } : {}),
+        ...(type === 'spot' ? { media } : {}),
         ...(type === 'number' && Number.isFinite(Number(field.min)) && field.min !== null && field.min !== '' ? { min: Number(field.min) } : {}),
         ...(type === 'number' && Number.isFinite(Number(field.max)) && field.max !== null && field.max !== '' ? { max: Number(field.max) } : {}),
         optional: field.optional === true || field.required === false || type === 'toggle',
       });
     }
     if (!fields.length) return { error: 'This form asks for nothing.' };
+    const shown = { fields, blocks };
+    for (const ref of formMediaRefs(shown)) {
+      const problem = mediaRefProblem(ref);
+      if (problem) return refuse(`its media "${ref.slice(0, 80)}" ${problem}`);
+    }
+    const refs = formMediaRefs(shown).length;
+    if (refs > FORM_LIMITS.media) return refuse(`it shows ${refs} media files; at most ${FORM_LIMITS.media} per form`);
     let save;
     if (raw.save != null) {
       const method = String(raw.save.method || 'POST').toUpperCase();
@@ -512,15 +587,62 @@
     }
     if (fields.some((field) => field.type === 'secret') && !save)
       return { error: 'This form asks for a secret without saying where it is kept, so it was not shown.' };
+    if (save && fields.some((field) => field.type === 'file' || field.type === 'voice' || field.type === 'spot'))
+      return refuse('it saves to settings but asks for a file, a recording or a mark: those come back in the answer only, so ask for them in a form without "save"');
     const quick = !save && fields.length === 1 && fields[0].type === 'choice' && !fields[0].multiple && fields[0].options.length <= 6;
-    return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick } };
+    return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, ...(blocks.length ? { blocks } : {}),
+      submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick } };
   }
+
+  // ── Drawing a form ──
+  const SVG = (d, size = 16) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+  const FORM_ICON = {
+    expand: SVG('<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>', 14),
+    play: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg>',
+    camera: SVG('<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>', 18),
+    file: SVG('<path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/>', 18),
+    mic: SVG('<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5"/>', 16),
+    pen: SVG('<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>', 14),
+    check: SVG('<path d="m5 12 5 5L20 7"/>', 14),
+  };
+  // A media placeholder the page fills from the saved copy (app.js loadFormMedia): never a URL from the form itself.
+  const mediaSlot = (ref, label) => `<span class="ask-media" data-media-ref="${esc(ref)}" data-kind="${formMediaKind(ref)}" role="img" aria-label="${esc(label || mediaName(ref))}"></span>`;
+  // Media as something to look at: a tap enlarges it in the viewer; a clip plays where it is.
+  function mediaView(ref, label) {
+    const kind = formMediaKind(ref);
+    if (kind === 'audio')
+      return `<div class="ask-audio" data-media-ref="${esc(ref)}"><button type="button" class="ask-play" data-media-play="${esc(ref)}" aria-label="${esc(`Play ${label || mediaName(ref)}`)}">${FORM_ICON.play}</button><span class="ask-audio-bar"><span></span></span><span class="ask-audio-time">–:––</span></div>`;
+    return `<button type="button" class="ask-view" data-media-open="${esc(ref)}" aria-label="${esc(`Enlarge ${label || mediaName(ref)}`)}" title="Enlarge">${mediaSlot(ref, label)}<span class="ask-view-zoom" aria-hidden="true">${FORM_ICON.expand}</span>${kind === 'video' ? `<span class="ask-view-play" aria-hidden="true">${FORM_ICON.play}</span>` : ''}</button>`;
+  }
+  // A block between fields: its Markdown, each image of it drawn as media with its alt text as caption.
+  function blockHtml(block) {
+    const html = renderMarkdown(block.markdown).replace(/<img (?:data-md-src|src)="([^"]+)" alt="([^"]*)"[^>]*>/g, (_, ref, alt) => {
+      const raw = ref.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+      return `<span class="ask-figure">${mediaView(raw, alt)}${alt ? `<span class="ask-caption">${alt}</span>` : ''}</span>`;
+    });
+    return `<div class="ask-block md">${html}</div>`;
+  }
+  // An option card: the whole card picks it (its picture and its label strip); the corner button enlarges it.
+  // A clip plays from its own row above the strip, so listening never answers.
+  function optionCard(option, n, pickOpen, pickClose, keys, recTagFn) {
+    const kind = option.media ? formMediaKind(option.media) : '';
+    const face = !option.media ? '' : kind === 'audio' ? '' : `<span class="ask-card-media">${mediaSlot(option.media, option.label)}${kind === 'video' ? `<span class="ask-view-play" aria-hidden="true">${FORM_ICON.play}</span>` : ''}</span>`;
+    const zoom = option.media && kind !== 'audio' ? `<button type="button" class="ask-zoom" data-media-open="${esc(option.media)}" aria-label="${esc(`Enlarge ${option.label}`)}" title="Enlarge">${FORM_ICON.expand}</button>` : '';
+    return `<div class="ask-card${option.recommended ? ' rec' : ''}${kind ? ` media-${kind}` : ''}">${kind === 'audio' ? mediaView(option.media, option.label) : ''}${pickOpen}${face}<span class="ask-pick-strip">${keyCap(n, keys)}<span class="ask-pick-label">${esc(option.label)}</span>${recTagFn(option)}</span>${pickClose}${zoom}</div>`;
+  }
+  const keyCap = (n, keys) => keys && n < 9 ? `<kbd class="ask-key" aria-hidden="true">${n + 1}</kbd>` : '';
+  const recTag = (option) => option.recommended ? '<span class="ask-rec">Recommended</span>' : '';
+  const ACCEPT_ATTR = { image: 'image/*', video: 'video/*', audio: 'audio/*', pdf: 'application/pdf', any: '' };
+  const DROP_WORDS = { image: ['camera', 'Add a photo'], video: ['file', 'Add a video'], audio: ['file', 'Add audio'], pdf: ['file', 'Add a PDF'], any: ['file', 'Add a file'] };
+  const fmtSeconds = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
+
   /**
    * A form's markup. `key` names it (unique on the page); a form that is not
    * `live` (answered, or shown read-only) is drawn with its controls disabled.
-   * `values` are a draft to put back; `note` sits beside the submit button.
+   * `values` are a draft to put back; `note` sits beside the submit button;
+   * `keys` shows the digit that picks each option of its first choice.
    */
-  function renderForm(form, { key = 'form', live = false, values = {}, note = '', error = '' } = {}) {
+  function renderForm(form, { key = 'form', live = false, values = {}, note = '', error = '', keys = false, headless = false } = {}) {
     const id = `ask-${String(key).replace(/[^\w-]/g, '-')}`;
     const off = live ? '' : ' disabled';
     const value = (field) => values[field.name] ?? field.default;
@@ -528,14 +650,23 @@
     const described = (field) => field.hint ? ` aria-describedby="${id}-${field.name}-hint"` : '';
     const label = (field, own) => field.label
       ? `<${own ? `label for="${id}-${esc(field.name)}"` : `span id="${id}-${esc(field.name)}-label"`} class="ask-label">${esc(field.label)}${field.optional && field.type !== 'toggle' ? ' <span class="ask-optional">optional</span>' : ''}</${own ? 'label' : 'span'}>` : '';
+    const blocks = (at) => (form.blocks || []).filter((block) => at === Infinity ? block.at >= form.fields.length : block.at === at).map(blockHtml).join('');
+    const keyed = form.fields.findIndex((field) => field.type === 'choice');
+    const cards = (field) => field.options.some((option) => option.media);
     if (form.quick) {
       const field = form.fields[0];
-      return `<form class="ask-form quick${live ? ' live' : ''}" data-form="${esc(key)}" novalidate>${form.title ? `<div class="ask-title">${esc(form.title)}</div>` : ''}${label(field, false)}${hint(field)}
-        <div class="ask-quick" role="group"${field.label ? ` aria-labelledby="${id}-${esc(field.name)}-label"` : ''}>${field.options.map((option) =>
-          `<button type="submit" class="btn ask-choice" name="${esc(field.name)}" value="${esc(option.value)}"${option.hint ? ` title="${esc(option.hint)}"` : ''}${off}>${esc(option.label)}</button>`).join('')}</div>
+      const choices = cards(field)
+        ? `<div class="ask-cards" role="group"${field.label ? ` aria-labelledby="${id}-${esc(field.name)}-label"` : ''}>${field.options.map((option, n) =>
+          optionCard(option, n, `<button type="submit" class="ask-pick" name="${esc(field.name)}" value="${esc(option.value)}"${option.hint ? ` title="${esc(option.hint)}"` : ''}${off}>`, '</button>', keys, recTag)).join('')}</div>`
+        : `<div class="ask-quick" role="group"${field.label ? ` aria-labelledby="${id}-${esc(field.name)}-label"` : ''}>${field.options.map((option, n) =>
+          `<button type="submit" class="btn ask-choice${option.recommended ? ' rec' : ''}" name="${esc(field.name)}" value="${esc(option.value)}"${option.hint ? ` title="${esc(option.hint)}"` : ''}${off}>${keyCap(n, keys)}${esc(option.label)}${recTag(option)}</button>`).join('')}</div>`;
+      // `headless`: its question is drawn above it, as the card's heading (app.js decision card).
+      return `<form class="ask-form quick${cards(field) ? ' has-cards' : ''}${live ? ' live' : ''}" data-form="${esc(key)}" novalidate>${form.title && !headless ? `<div class="ask-title">${esc(form.title)}</div>` : ''}${blocks(0)}${headless ? '' : label(field, false)}${hint(field)}
+        ${choices}${blocks(Infinity)}
         ${error ? `<div class="ask-error" role="alert">${esc(error)}</div>` : ''}</form>`;
     }
-    const control = (field) => {
+    const lone = form.fields.length === 1 ? form.fields[0] : null;
+    const control = (field, index) => {
       const name = esc(field.name);
       const fid = `${id}-${name}`;
       const current = value(field);
@@ -546,19 +677,57 @@
         return `<label class="ask-toggle" for="${fid}"><input class="toggle" type="checkbox" id="${fid}" name="${name}"${current === true || current === 'true' ? ' checked' : ''}${described(field)}${off}><span>${esc(field.label || humanize(field.name))}</span></label>${hint(field)}`;
       if (field.type === 'choice') {
         const chosen = new Set((Array.isArray(current) ? current : current == null ? [] : [current]).map(String));
-        if (field.options.length > 8 && !field.multiple)
+        const digits = keys && index === keyed;
+        if (field.options.length > 8 && !field.multiple && !cards(field))
           return `${label(field, true)}${hint(field)}<select class="ask-input" id="${fid}" name="${name}"${described(field)}${required}${off}><option value="">Choose…</option>${field.options.map((option) =>
-            `<option value="${esc(option.value)}"${chosen.has(option.value) ? ' selected' : ''}>${esc(option.label)}</option>`).join('')}</select>`;
+            `<option value="${esc(option.value)}"${chosen.has(option.value) ? ' selected' : ''}>${esc(option.label)}${option.recommended ? ' (recommended)' : ''}</option>`).join('')}</select>`;
+        const input = (option, n) => `<input type="${field.multiple ? 'checkbox' : 'radio'}" name="${name}" value="${esc(option.value)}"${chosen.has(option.value) ? ' checked' : ''}${!field.multiple && !field.optional && n === 0 ? required : ''}${off}>`;
+        if (cards(field))
+          return `${label(field, false)}${hint(field)}<div class="ask-cards" role="${field.multiple ? 'group' : 'radiogroup'}"${field.label ? ` aria-labelledby="${fid}-label"` : ''}>${field.options.map((option, n) =>
+            optionCard(option, n, `<label class="ask-pick">${input(option, n)}`, '</label>', digits, recTag)).join('')}</div>`;
         return `${label(field, false)}${hint(field)}<div class="ask-options" role="${field.multiple ? 'group' : 'radiogroup'}"${field.label ? ` aria-labelledby="${fid}-label"` : ''}>${field.options.map((option, n) =>
-          `<label class="ask-option"><input type="${field.multiple ? 'checkbox' : 'radio'}" name="${name}" value="${esc(option.value)}"${chosen.has(option.value) ? ' checked' : ''}${!field.multiple && !field.optional && n === 0 ? required : ''}${off}><span>${esc(option.label)}${option.hint ? `<small>${esc(option.hint)}</small>` : ''}</span></label>`).join('')}</div>`;
+          `<label class="ask-option${option.recommended ? ' rec' : ''}">${input(option, n)}<span>${digits || option.recommended ? `<span class="ask-option-line">${keyCap(n, digits)}${esc(option.label)}${recTag(option)}</span>` : esc(option.label)}${option.hint ? `<small>${esc(option.hint)}</small>` : ''}</span></label>`).join('')}</div>`;
+      }
+      if (field.type === 'file') {
+        const [icon, words] = DROP_WORDS[field.accept] || DROP_WORDS.any;
+        return `${label(field, true)}${hint(field)}<div class="ask-drop" data-accept="${field.accept}"><input class="ask-file" type="file" id="${fid}" name="${name}"${ACCEPT_ATTR[field.accept] ? ` accept="${ACCEPT_ATTR[field.accept]}"` : ''}${field.multiple ? ' multiple' : ''}${described(field)}${required}${off}><span class="ask-drop-face" aria-hidden="true">${FORM_ICON[icon]}<span>${words}</span></span><span class="ask-files"></span></div>`;
+      }
+      if (field.type === 'voice') {
+        const said = current && typeof current === 'object' ? current : {};
+        const state = said.seconds ? 'recorded' : 'idle';
+        return `${label(field, false)}${hint(field)}<div class="ask-voice" data-state="${state}" data-name="${name}" role="group"${field.label ? ` aria-labelledby="${fid}-label"` : ''}>
+          <button type="button" class="ask-rec-btn" data-voice="record"${off}><span class="ask-rec-dot" aria-hidden="true"></span><span>Record</span></button>
+          <button type="button" class="ask-rec-btn stop" data-voice="stop"${off}><span class="ask-stop-sq" aria-hidden="true"></span><span>Stop</span></button>
+          <button type="button" class="ask-play" data-voice="play" aria-label="Play recording"${off}>${FORM_ICON.play}</button>
+          <span class="ask-voice-meter" aria-hidden="true">${'<i></i>'.repeat(24)}</span>
+          <span class="ask-voice-time">${fmtSeconds(said.seconds || 0)}</span>
+          <button type="button" class="ask-redo" data-voice="redo" title="Record again" aria-label="Record again"${off}>↺</button>
+          <textarea class="ask-input ask-transcript" name="${name}.transcript" rows="2" placeholder="Transcript" aria-label="Transcript"${off}>${esc(said.transcript || '')}</textarea></div>`;
+      }
+      if (field.type === 'spot') {
+        const marks = Array.isArray(current) ? current : [];
+        return `${label(field, false)}${hint(field)}<div class="ask-spot" data-media-ref="${esc(field.media)}" data-name="${name}"${field.multiple ? ' data-multiple' : ''} role="group"${field.label ? ` aria-labelledby="${fid}-label"` : ''}>${mediaSlot(field.media, field.label)}${marks.map((mark, n) =>
+          `<button type="button" class="ask-pin" style="left:${Number(mark.x) * 100}%;top:${Number(mark.y) * 100}%" data-pin="${n}" aria-label="Remove mark ${n + 1}"${off}>${n + 1}</button>`).join('')}</div>`;
+      }
+      if (field.type === 'draft') {
+        const text = String(current ?? '');
+        const edited = values[field.name] !== undefined && values[field.name] !== field.default;
+        return `${label(field, false)}${hint(field)}<div class="ask-draft" data-state="${edited ? 'edit' : 'preview'}" data-name="${name}">
+          <div class="ask-draft-paper md">${renderMarkdown(text)}</div>
+          <textarea class="ask-input ask-draft-text" id="${fid}" name="${name}" rows="8"${described(field)}${required}${off}>${esc(text)}</textarea>
+          ${lone ? '' : `<button type="button" class="btn sm ask-draft-edit" data-draft="edit"${off}>${FORM_ICON.pen}<span>Edit</span></button>`}</div>`;
       }
       const type = { number: 'number', date: 'date', email: 'email', url: 'url', secret: 'password' }[field.type] || 'text';
       return `${label(field, true)}${hint(field)}<input class="ask-input${field.type === 'secret' ? ' ask-secret' : ''}" id="${fid}" name="${name}" type="${type}"${field.type === 'secret' ? ' autocomplete="off" spellcheck="false" data-secret' : ''}${type === 'text' ? ' autocomplete="off"' : ''}${field.min !== undefined ? ` min="${field.min}"` : ''}${field.max !== undefined ? ` max="${field.max}"` : ''}${field.type === 'number' ? ' step="any"' : ''}${field.placeholder ? ` placeholder="${esc(field.placeholder)}"` : ''}${current != null && field.type !== 'secret' ? ` value="${esc(current)}"` : ''}${described(field)}${required}${off}>`;
     };
-    return `<form class="ask-form${live ? ' live' : ''}${form.save ? ' saves' : ''}" data-form="${esc(key)}" novalidate>${form.title ? `<div class="ask-title">${esc(form.title)}</div>` : ''}
-      ${form.fields.map((field) => `<div class="ask-field" data-name="${esc(field.name)}" data-type="${field.type}">${control(field)}</div>`).join('')}
+    // A form that is only a draft: approved in one click, or edited and sent.
+    const actions = lone?.type === 'draft'
+      ? `<button type="button" class="btn ask-draft-edit" data-draft="edit"${off}>${FORM_ICON.pen}<span>Edit</span></button><button type="submit" class="btn primary ask-submit ask-approve" name="${esc(lone.name)}.approved" value="1"${off}>${FORM_ICON.check}<span>Looks good</span></button><button type="submit" class="btn primary ask-submit ask-send-edit"${off}>${esc(form.submit)}</button>`
+      : `<button type="submit" class="btn primary ask-submit"${off}>${esc(form.submit)}</button>`;
+    return `<form class="ask-form${live ? ' live' : ''}${form.save ? ' saves' : ''}${lone?.type === 'draft' ? ' draft-only' : ''}" data-form="${esc(key)}" novalidate>${form.title && !headless ? `<div class="ask-title">${esc(form.title)}</div>` : ''}
+      ${form.fields.map((field, index) => `${blocks(index)}<div class="ask-field" data-name="${esc(field.name)}" data-type="${field.type}">${control(field, index)}</div>`).join('')}${blocks(Infinity)}
       ${error ? `<div class="ask-error" role="alert">${esc(error)}</div>` : ''}
-      <div class="ask-actions">${note ? `<span class="ask-note">${note}</span>` : ''}<button type="submit" class="btn primary ask-submit"${off}>${esc(form.submit)}</button></div></form>`;
+      <div class="ask-actions">${note ? `<span class="ask-note">${note}</span>` : ''}${actions}</div></form>`;
   }
 
   // ── Text boxes that fit their text ─────────────────────────────────────────
@@ -660,5 +829,5 @@
     for (const kept of gripHeights.keys()) if (kept === key || kept.startsWith(`${key}/`)) gripHeights.delete(kept);
   }
 
-  globalThis.KarmaxMarkdown = { renderMarkdown, ensureMathJax, parseForm, renderForm, watchTextBoxes, fitTextBoxes, noteTextBoxes, forgetTextBoxes };
+  globalThis.KarmaxMarkdown = { renderMarkdown, ensureMathJax, parseForm, renderForm, formMediaKind, formMediaRefs, watchTextBoxes, fitTextBoxes, noteTextBoxes, forgetTextBoxes };
 })();

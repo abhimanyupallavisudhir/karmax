@@ -2265,6 +2265,217 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .ask-error { color: var(--danger); font-size: var(--fs-12); }
 .ask-form:not(.live) .ask-actions .btn { display: none; }
 .ask-form:not(.live) .ask-actions:not(:has(.ask-note)) { display: none; }
+/* Multimedia forms (wiki features/message-forms § Media): the media is the
+   option. A card is the picture (a tap enlarges it in the viewer; a clip plays
+   in place) over its label strip, which picks it — one click. Side by side on
+   a desktop, stacked on a phone. The suggested option wears the accent. */
+.ask-key { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; margin-right: 6px; border: 1px solid var(--line-strong);
+  border-bottom-width: 2px; border-radius: 5px; background: var(--surface); color: var(--ink-3); font: 600 11px/1 var(--font-mono); vertical-align: 1px; }
+@media not ((hover: hover) and (pointer: fine)) { .ask-key { display: none; } }
+.ask-rec { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: var(--accent-weak); color: var(--accent);
+  font-size: var(--fs-11); font-weight: 600; letter-spacing: .01em; vertical-align: 1px; white-space: nowrap; }
+.ask-quick .btn.rec:not(:disabled) { border-color: var(--accent); }
+.ask-option.rec > span { border-color: var(--accent); }
+.ask-option-line { display: inline-flex; align-items: center; }
+.ask-option-line .ask-key { margin-right: 6px; }
+.ask-option-line .ask-rec { margin-left: 8px; }
+.ask-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 14px; }
+.ask-card { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; min-width: 0; overflow: hidden;
+  border: 1px solid var(--line-strong); border-radius: var(--r); background: var(--surface); transition: border-color .12s, box-shadow .12s; }
+.ask-card.rec { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.ask-card:has(input:checked) { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary); }
+.ask-card:hover { border-color: var(--ink-3); }
+.ask-card.rec:hover { border-color: var(--accent); }
+/* The card picks: its picture and its strip are one button (a radio's label in a longer form). */
+.ask-pick { position: relative; display: grid; grid-template-rows: 1fr auto; width: 100%; padding: 0; border: 0; background: none; color: var(--ink);
+  font: inherit; text-align: left; cursor: pointer; }
+.ask-pick input { position: absolute; opacity: 0; width: 0; height: 0; }
+.ask-card-media { position: relative; display: grid; place-items: center; min-height: 160px; background: var(--surface-2); border-bottom: 1px solid var(--line); overflow: hidden; }
+/* The picture at its own shape, as large as the card allows. */
+.ask-card-media .ask-media { display: block; width: 100%; }
+.ask-card-media .ask-media:empty { aspect-ratio: 4 / 3; }
+.ask-card-media .ask-media > :is(img, video) { width: 100%; height: auto; max-height: 520px; object-fit: contain; border-radius: 0; transition: transform .25s ease; }
+.ask-card-media .ask-media > iframe { position: relative; display: block; width: 400%; height: auto; aspect-ratio: 4 / 3; }
+.ask-card-media .ask-media:has(> iframe), .ask-card-media .ask-media:has(> .ask-media-doc) { position: relative; aspect-ratio: 4 / 3; overflow: hidden; }
+.ask-card-media .ask-media > .ask-media-doc { position: absolute; }
+.ask-pick:not(:disabled):hover .ask-card-media .ask-media > :is(img, video) { transform: scale(1.015); }
+.ask-pick-strip { display: flex; align-items: center; min-height: 42px; padding: 8px 12px; font-weight: 600; }
+.ask-card.rec .ask-pick-strip .ask-rec { margin-left: auto; }
+button.ask-pick:not(:disabled):hover .ask-pick-strip { background: var(--primary); color: var(--primary-ink); }
+button.ask-pick:not(:disabled):hover .ask-key { background: transparent; color: inherit; border-color: currentColor; }
+button.ask-pick:not(:disabled):hover .ask-rec { background: var(--primary-ink); }
+label.ask-pick:hover .ask-pick-strip, .ask-card:has(input:checked) .ask-pick-strip { background: var(--surface-2); }
+.ask-pick:disabled { cursor: default; color: var(--ink-3); }
+.ask-pick:focus-visible, .ask-pick:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ask-zoom { position: absolute; right: 8px; top: 8px; z-index: 1; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 8px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent); color: var(--ink-2); cursor: zoom-in; box-shadow: 0 1px 4px rgba(0,0,0,.12); opacity: 0; transition: opacity .12s; }
+.ask-card:hover .ask-zoom, .ask-zoom:focus-visible { opacity: 1; }
+@media not (hover: hover) { .ask-zoom { opacity: 1; } }
+.ask-view { position: relative; display: block; width: 100%; aspect-ratio: 4 / 3; padding: 0; border: 0; background: var(--surface-2); cursor: zoom-in; overflow: hidden; }
+.ask-view .ask-media { position: absolute; inset: 0; display: grid; place-items: center; }
+.ask-media img, .ask-media video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.ask-media iframe { position: absolute; left: 0; top: 0; width: 400%; height: 400%; border: 0; transform: scale(.25); transform-origin: 0 0; pointer-events: none; background: #fff; }
+.ask-media .ask-media-doc { position: absolute; inset: 10px 12px; overflow: hidden; font-size: 9px; line-height: 1.35; color: var(--ink-2); text-align: left;
+  -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+.ask-media[data-kind="pdf"]:empty::after, .ask-media[data-kind="file"]:empty::after { content: attr(data-ext); font: 600 12px var(--font-mono); color: var(--ink-3); }
+.ask-view-zoom { position: absolute; right: 6px; top: 6px; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 6px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent); color: var(--ink-2); opacity: 0; transition: opacity .12s; }
+.ask-view:hover .ask-view-zoom, .ask-view:focus-visible .ask-view-zoom { opacity: 1; }
+.ask-view-play { position: absolute; left: 50%; top: 50%; translate: -50% -50%; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%;
+  background: color-mix(in srgb, #000 55%, transparent); color: #fff; padding-left: 3px; }
+.ask-view:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ask-pick-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ask-form:not(.live) .ask-card { border-style: dashed; box-shadow: none; }
+.ask-card.media-audio .ask-pick { grid-template-rows: auto; }
+.ask-card.rec.media-audio > .ask-audio { padding-top: 14px; }
+/* A clip: play in place. */
+.ask-audio { display: flex; align-items: center; gap: 10px; padding: 14px 12px; border-bottom: 1px solid var(--line); background: var(--surface-2); }
+.ask-play { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0 0 0 2px; border: 0; border-radius: 50%;
+  background: var(--ink); color: var(--surface); cursor: pointer; }
+.ask-play[aria-pressed="true"] { background: var(--accent); }
+.ask-audio-bar { flex: 1; height: 4px; border-radius: 2px; background: var(--line-strong); overflow: hidden; }
+.ask-audio-bar > span { display: block; width: 0; height: 100%; background: var(--accent); }
+.ask-audio-time { font: 500 var(--fs-12) var(--font-mono); color: var(--ink-3); }
+/* A block between fields: what the person decides on. */
+.ask-block { display: grid; gap: 8px; color: var(--ink-2); }
+.ask-block > p { margin: 0; }
+.ask-figure { display: grid; gap: 4px; max-width: 560px; }
+.ask-figure .ask-view { border: 1px solid var(--line); border-radius: var(--r-field); aspect-ratio: auto; min-height: 120px; }
+.ask-figure .ask-view .ask-media { position: static; }
+.ask-figure .ask-media img { height: auto; max-height: 420px; }
+.ask-figure .ask-audio { border: 1px solid var(--line); border-radius: var(--r-field); }
+.ask-caption { color: var(--ink-3); font-size: var(--fs-12); }
+/* A photo or file answer. */
+.ask-drop { position: relative; display: grid; gap: 8px; }
+.ask-file { position: absolute; inset: 0; width: 100%; height: 48px; opacity: 0; cursor: pointer; }
+.ask-drop-face { display: flex; align-items: center; justify-content: center; gap: 8px; height: 48px; border: 1px dashed var(--line-strong);
+  border-radius: var(--r-field); background: var(--surface-2); color: var(--ink-2); font-weight: 600; pointer-events: none; }
+.ask-drop:hover .ask-drop-face, .ask-drop.over .ask-drop-face { border-color: var(--accent); color: var(--accent); }
+.ask-file:focus-visible + .ask-drop-face { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ask-files { display: flex; flex-wrap: wrap; gap: 8px; }
+.ask-files:empty { display: none; }
+.ask-file-chip { position: relative; display: flex; align-items: center; gap: 8px; max-width: 260px; padding: 4px 30px 4px 4px; border: 1px solid var(--line-strong);
+  border-radius: 10px; background: var(--surface); font-size: var(--fs-12); }
+.ask-file-chip img { width: 44px; height: 44px; border-radius: 7px; object-fit: cover; background: var(--surface-2); }
+.ask-file-chip .ask-file-ico { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 7px; background: var(--surface-2); color: var(--ink-3); font: 600 10px var(--font-mono); }
+.ask-file-chip b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ask-file-chip small { color: var(--ink-3); }
+.ask-file-chip .ask-file-x { position: absolute; right: 4px; top: 50%; translate: 0 -50%; width: 22px; height: 22px; border: 0; border-radius: 6px; background: none; color: var(--ink-3); cursor: pointer; }
+.ask-file-chip .ask-file-x:hover { background: var(--surface-2); color: var(--ink); }
+.ask-file-progress { position: absolute; left: 52px; right: 30px; bottom: 5px; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.ask-file-progress > span { display: block; height: 100%; background: var(--accent); }
+/* A voice answer: record, stop, listen, again; its transcript beneath, editable. */
+.ask-voice { display: grid; grid-template-columns: auto auto 1fr auto auto; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--line-strong);
+  border-radius: var(--r-field); background: var(--surface-2); }
+.ask-voice > .ask-transcript { grid-column: 1 / -1; min-height: 3em; background: var(--surface); }
+.ask-voice[data-state="idle"] > .ask-transcript { display: none; }
+.ask-rec-btn { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 14px 0 10px; border: 1px solid var(--line-strong); border-radius: 999px;
+  background: var(--surface); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; }
+.ask-rec-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--danger); }
+.ask-stop-sq { width: 11px; height: 11px; border-radius: 2px; background: currentColor; }
+.ask-rec-btn.stop { background: var(--danger); border-color: var(--danger); color: var(--danger-ink); }
+.ask-voice-meter { display: flex; align-items: center; gap: 2px; height: 24px; min-width: 0; overflow: hidden; }
+.ask-voice-meter i { flex: none; width: 3px; height: 4px; border-radius: 2px; background: var(--line-strong); }
+.ask-voice[data-state="recording"] .ask-voice-meter i { background: var(--danger); }
+.ask-voice[data-state="recorded"] .ask-voice-meter i { background: var(--ink-3); }
+.ask-voice-time { font: 500 var(--fs-12) var(--font-mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.ask-redo { width: 28px; height: 28px; border: 0; border-radius: 6px; background: none; color: var(--ink-2); font-size: 16px; cursor: pointer; }
+.ask-redo:hover { background: var(--surface); }
+.ask-voice[data-state="idle"] :is(.stop, .ask-play, .ask-redo), .ask-voice[data-state="recording"] :is([data-voice="record"], .ask-play, .ask-redo),
+.ask-voice[data-state="recorded"] :is(.ask-rec-btn) { display: none; }
+.ask-voice[data-state="idle"] { grid-template-columns: auto 1fr auto; }
+.ask-voice[data-state="idle"] .ask-voice-meter { visibility: hidden; }
+.ask-voice[data-state="recording"] { grid-template-columns: auto 1fr auto; }
+.ask-voice[data-state="recorded"] { grid-template-columns: auto 1fr auto auto; }
+/* Mark a spot: click the picture; a numbered pin per mark, a click on it takes it away. */
+.ask-spot { position: relative; max-width: 560px; border: 1px solid var(--line-strong); border-radius: var(--r-field); overflow: hidden; cursor: crosshair; background: var(--surface-2); line-height: 0; }
+.ask-spot .ask-media img { height: auto; object-fit: initial; }
+.ask-pin { position: absolute; translate: -50% -50%; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 2px solid #fff; border-radius: 50%;
+  background: var(--danger); color: #fff; font: 700 11px/1 var(--font-mono); cursor: pointer; box-shadow: 0 0 0 4px color-mix(in srgb, var(--danger) 30%, transparent), 0 2px 6px rgba(0,0,0,.3); }
+/* A draft to approve: the work as it will go out; Edit turns it into its text. */
+.ask-draft { display: grid; gap: 8px; position: relative; }
+.ask-draft-paper { max-height: 360px; overflow: auto; padding: 16px 20px; border: 1px solid var(--line); border-radius: var(--r-field); background: var(--surface);
+  box-shadow: 0 1px 0 var(--line), 0 6px 18px -10px rgba(0,0,0,.18); color: var(--ink); font-size: var(--fs-14); }
+.ask-draft-paper > :first-child { margin-top: 0; } .ask-draft-paper > :last-child { margin-bottom: 0; }
+.ask-draft-text { line-height: 1.55; }
+.ask-draft[data-state="preview"] > .ask-draft-text, .ask-draft[data-state="edit"] > .ask-draft-paper, .ask-draft[data-state="edit"] > .ask-draft-edit { display: none; }
+.ask-draft > .ask-draft-edit { position: absolute; top: 8px; right: 8px; }
+.ask-draft-edit { display: inline-flex; align-items: center; gap: 6px; }
+.ask-approve { display: inline-flex; align-items: center; gap: 6px; }
+.ask-form.draft-only:not(.editing) .ask-send-edit, .ask-form.draft-only.editing :is(.ask-approve, .ask-actions > .ask-draft-edit) { display: none; }
+@media (max-width: 640px) {
+  .ask-cards { grid-template-columns: 1fr; }
+  .ask-card-media .ask-media > :is(img, video) { max-height: 56vh; }
+  .ask-pick-strip { min-height: 46px; }
+  .ask-drop-face { height: 56px; }
+  .ask-file { height: 56px; }
+  .ask-form.draft-only:not(.editing) .ask-actions { display: grid; grid-template-columns: 1fr 1fr; }
+  .ask-form.draft-only.editing .ask-send-edit { width: 100%; }
+}
+/* A For you row's one-click answers that are media: a thumbnail of each. */
+.row-media-answer { display: inline-flex; align-items: center; gap: 8px; height: auto; padding: 3px 12px 3px 3px; }
+.row-media-answer .ask-media { position: relative; display: grid; place-items: center; width: 52px; height: 36px; border-radius: 6px; overflow: hidden; background: var(--surface-2); }
+.row-media-answer .ask-media img { object-fit: cover; }
+.row-media-answer .ask-media iframe { width: 1000%; height: 1000%; transform: scale(.1); }
+.row-media-answer .ask-media .ask-media-doc { inset: 3px 4px; font-size: 2.5px; }
+.row-media-answer .ask-media[data-kind="audio"]::after { content: "♪"; color: var(--ink-3); }
+.row-ask-actions .btn.rec { border-color: var(--accent); }
+/* A question as a decision: one card — chips, the question, the agent's line,
+   the options (media large), and hold-to-talk beneath. */
+#ck-thread .msg.agent.ask-msg { align-self: stretch; padding: 16px 20px 14px; border: 1px solid var(--line-strong); border-radius: calc(var(--r) + 4px); background: var(--surface);
+  box-shadow: 0 1px 0 var(--line), 0 10px 30px -18px rgba(0,0,0,.25); }
+.ask-msg > .msg-text > .ask-head { display: grid; gap: 10px; margin-bottom: 6px; }
+.ask-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.ask-chip { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: 999px;
+  color: var(--ink-2); font-size: var(--fs-12); font-weight: 500; white-space: nowrap; }
+.ask-chip svg { width: 13px; height: 13px; color: var(--accent); }
+.ask-chip.urgent { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line-strong)); }
+.ask-chip-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 11px; }
+.ask-chip-bars i { width: 3px; border-radius: 1px; background: currentColor; }
+.ask-chip-bars i:nth-child(1) { height: 5px; } .ask-chip-bars i:nth-child(2) { height: 8px; } .ask-chip-bars i:nth-child(3) { height: 11px; }
+.ask-q { font-size: var(--fs-15); font-weight: 650; letter-spacing: -.005em; color: var(--ink); line-height: 1.35; }
+.ask-msg .ask-form.quick { margin-top: 12px; }
+/* Hold to talk: one pill at rest; held, a red bar that says what letting go does, with Cancel and Edit beside it. */
+.ask-talk { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 10px; margin-top: 14px; }
+.ask-talk-side { display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border: 1px solid var(--line-strong); border-radius: 999px;
+  background: var(--surface); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; }
+.ask-talk-side[data-talk="cancel"] { justify-self: end; } .ask-talk-side[data-talk="edit"] { justify-self: start; }
+.ask-talk kbd { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 5px; font: 600 11px/1 var(--font-mono);
+  color: var(--ink-3); background: var(--surface-2); }
+.ask-talk-hold { grid-column: 2; display: inline-flex; white-space: nowrap; align-items: center; gap: 10px; height: 42px; padding: 0 12px 0 16px; border: 1px solid var(--line-strong); border-radius: 999px;
+  background: var(--surface); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
+.ask-talk-hold:hover { border-color: var(--ink-3); }
+.ask-talk-mic { display: grid; color: var(--danger); }
+.ask-talk-wave { display: none; align-items: center; gap: 2px; height: 22px; }
+.ask-talk-wave i { width: 3px; height: 4px; border-radius: 2px; background: currentColor; opacity: .9; }
+.ask-talk-time { display: none; font: 600 var(--fs-12) var(--font-mono); font-variant-numeric: tabular-nums; }
+.ask-talk-say.live { display: none; }
+.ask-talk-caption { grid-column: 1 / -1; justify-self: center; max-width: 80%; min-height: 0; text-align: center; color: var(--ink); font-size: var(--fs-15); font-weight: 500; }
+.ask-talk-caption:empty { display: none; }
+.ask-talk[data-state="idle"] .ask-talk-side { visibility: hidden; }
+.ask-talk[data-state="recording"] .ask-talk-hold { background: var(--danger); border-color: var(--danger); color: var(--danger-ink); padding: 0 18px; min-width: 260px; justify-content: center;
+  box-shadow: 0 6px 20px -6px color-mix(in srgb, var(--danger) 70%, transparent); }
+.ask-talk[data-state="recording"] :is(.ask-talk-mic, .ask-talk-say.idle, .ask-talk-key) { display: none; }
+.ask-talk[data-state="recording"] :is(.ask-talk-wave, .ask-talk-time) { display: inline-flex; }
+.ask-talk[data-state="recording"] .ask-talk-say.live { display: inline; }
+@media (max-width: 640px) {
+  #ck-thread .msg.agent.ask-msg { padding: 12px 12px 8px; margin-inline: -6px; }
+  /* Swiped, one card and the edge of the next in view. */
+  .ask-msg .ask-cards { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 86%; overflow-x: auto; scroll-snap-type: x mandatory;
+    overscroll-behavior-x: contain; padding-bottom: 4px; scrollbar-width: none; }
+  .ask-msg .ask-cards > .ask-card { scroll-snap-align: start; }
+  .ask-talk { position: sticky; bottom: 8px; z-index: 2; grid-template-columns: 1fr; padding: 8px; margin-inline: -8px; border-radius: 16px; }
+  .ask-talk[data-state="idle"] .ask-talk-side { display: none; }
+  .ask-talk-hold { grid-column: 1; width: 100%; height: 52px; justify-content: center; background: var(--surface); box-shadow: 0 4px 14px rgb(0 0 0 / .10); }
+  .ask-talk-key, .ask-talk kbd { display: none; }
+  .ask-talk[data-state="recording"] { grid-template-columns: auto 1fr auto; background: var(--surface); box-shadow: 0 -6px 18px rgb(0 0 0 / .08); }
+  .ask-talk[data-state="recording"] .ask-talk-hold { grid-column: 2; min-width: 0; gap: 8px; padding: 0 12px; }
+  .ask-talk[data-state="recording"] .ask-talk-wave { display: none; }
+  .ask-talk-side { padding: 0 12px; }
+  /* The bar is the answer here: the jump buttons step aside. */
+  #ck-thread:has(.ask-talk) .ck-latest-dock { display: none; }
+  .ask-talk[data-state="recording"] .ask-talk-caption { grid-row: 1; }
+}
 /* A form the agent got wrong: what is wrong, its source one click away. */
 .ask-form-problem { margin: .5em 0 1em; color: var(--ink-2); font-size: var(--fs-13); }
 .ask-form-problem > summary { cursor: pointer; }
