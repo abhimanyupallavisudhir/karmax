@@ -1718,7 +1718,8 @@ export function platformToolHandlers(
         // Only this task's own children, and tasks waiting for it to review them, receive it
         // (ownSubTaskResponses drops the rest after the turn): say so now.
         if (child?.stage && child.parentTaskId !== self && !reviewedBy(child, self))
-          return `${named} is not one of this task's sub-tasks and is not waiting for this task's review, so nothing was sent. To tell another task something, use message_agent.`;
+          // Also a task whose Review it held but a person (or its fork) decided first.
+          return `${named} is not waiting for this task's review now${child.stage === 'review' ? '' : ` (${['done', 'cancelled', 'failed'].includes(child.status ?? '') ? `it is ${child.status}` : `it has moved on to ${child.stage === 'do' ? 'Do' : child.stage === 'merge' || child.stage === 'pr' ? 'Landing' : child.stage}`})`} and is not one of this task's sub-tasks, so nothing was sent. To tell another task something, use message_agent.`;
         const applicable = child?.stage ? applicableSubTaskActions(child) : undefined;
         if (applicable && !applicable.includes(action as SubTaskAction))
           return `"${action}" does not apply now: that sub-task is at ${child!.stage === 'escalated' || child!.status === 'blocked' ? 'a failed step' : child!.stage === 'review' ? 'Review' : 'the end of a turn'}. Answer with ${applicable.join(' | ')}.`;

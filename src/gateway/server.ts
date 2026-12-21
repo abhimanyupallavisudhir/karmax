@@ -1881,7 +1881,10 @@ export class Gateway {
         await noticesSent;
         if (ws.readyState !== WebSocketClient.OPEN) return;
         const resync = resuming && (!replayed || !missedNotices);
-        try { ws.send(JSON.stringify({ type: 'hello', seq: head, cursor: `${this.changes.epoch}:${noticeHead}`, ...(resync ? { resync } : {}) })); } catch { /* closing */ }
+        // Which console this server serves (as /api/meta's): a page reconnecting after a deploy hears it at
+        // once, even out of sight, and may reload itself (web/app.js noteConsoleRevision, #1691).
+        const consoleRevision = staticAssetRevision(path.join(this.deps.staticDir, 'app.js'));
+        try { ws.send(JSON.stringify({ type: 'hello', seq: head, cursor: `${this.changes.epoch}:${noticeHead}`, ...(resync ? { resync } : {}), ...(consoleRevision ? { consoleRevision } : {}) })); } catch { /* closing */ }
       },
     });
     lifetime.add(subscription);

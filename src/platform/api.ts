@@ -13516,6 +13516,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         // through a browser or a delegated agent. task:signal was checked above;
         // Review revalidates the selected reviewer before accepting this intent.
         await handle.signal(signal, { userId: caller.humanSubject.userId });
+      } else if (signal === SIG.confirm) {
+        // Who confirmed, named in the conversation when it passes another
+        // task's agent holding the Review (ConfirmLayer.live, #1629).
+        const by = (await this.speaker(caller, scopedTask?.projectId)).authorLabel;
+        await handle.signal(signal, ...(by ? [{ by }] : []));
       } else {
         await handle.signal(signal);
         // Interrupt expensive waiting-world maintenance after Temporal accepts

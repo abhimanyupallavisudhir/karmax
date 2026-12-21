@@ -68,6 +68,26 @@ describe('an answer to a task that is not one of the caller\'s sub-tasks', () =>
   });
 });
 
+describe('a late answer to a Review someone else decided', () => {
+  // #1629: a person confirmed a task while the agent that created it held its
+  // Review. That agent's answer, coming after, must neither fail nor act again.
+  it('sends nothing and says the task has moved on', async () => {
+    const { platformToolHandlers } = await import('../src/agent/tools.js');
+    const responses: unknown[] = [];
+    let child: Record<string, unknown> = { taskId: 'created', stage: 'merge', status: 'active' };
+    const handlers = platformToolHandlers({ handle: { id: 'task', root: '/w', branch: 'b', base: 'main' } } as any,
+      { respondToSubTask: (r: unknown) => { responses.push(r); }, platformRequest: async () => child } as any);
+    expect(await handlers.respond_to_sub_task!({ action: 'confirm', child_task_id: 'created' }))
+      .toBe("created is not waiting for this task's review now (it has moved on to Landing) and is not one of this task's sub-tasks, so nothing was sent. To tell another task something, use message_agent.");
+    child = { taskId: 'created', stage: 'done', status: 'done' };
+    expect(await handlers.respond_to_sub_task!({ action: 'confirm', child_task_id: 'created' })).toMatch(/now \(it is done\)/);
+    expect(responses).toEqual([]);
+    // While its Review still names this task, the answer is its decision.
+    child = { taskId: 'created', stage: 'review', status: 'waiting', waitingFor: { kind: 'confirm', reviewerTask: 'task' } };
+    expect(await handlers.respond_to_sub_task!({ action: 'confirm', child_task_id: 'created' })).toMatch(/confirm queued/);
+  });
+});
+
 describe('an answer the waiting sub-task cannot act on', () => {
   // Answering, the parent stops waiting for the child; an answer whose flag its
   // wait never reads left both tasks standing still for good.
