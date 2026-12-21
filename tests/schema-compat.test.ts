@@ -158,10 +158,19 @@ export function incompatibilities(before: Tables, after: Tables, where = ''): st
     const checksBefore = listed(was.checks);
     for (const check of now.checks ?? []) if (!checksBefore.has(check)) problems.push(`table ${at(table)} gained ${check}: an older release's writes may break it`);
     const triggersBefore = listed(was.triggers);
-    for (const trigger of now.triggers ?? []) if (!triggersBefore.has(trigger)) problems.push(`table ${at(table)} gained a trigger: ${trigger}`);
+    for (const trigger of now.triggers ?? []) if (!triggersBefore.has(trigger) && !summarises(trigger))
+      problems.push(`table ${at(table)} gained a trigger: ${trigger}`);
   }
   return problems;
 }
+
+/** Triggers that exist to count an older release's writes into a derived
+ * table, AFTER the write, refusing none of them (every column they read is
+ * NOT NULL): the reason they are triggers rather than application code.
+ * Named one by one; each has a test that rows written by other code count
+ * (tests/managed-usage-days.test.ts, "written and deleted by hand"). */
+const SUMMARY_TRIGGERS = ['managed_usage_days_written'];
+const summarises = (trigger: string) => SUMMARY_TRIGGERS.some((name) => new RegExp(`^CREATE TRIGGER ${name} AFTER `).test(trigger));
 
 /** One line per column, so a release's diff shows exactly what it added. */
 function render(snapshot: Snapshot): string {
@@ -227,6 +236,10 @@ it('names what an older release could not run on', () => {
     .toEqual(['table tasks gained CHECK (ord > 0): an older release\'s writes may break it']);
   expect(incompatibilities(before, with_({ triggers: ['CREATE TRIGGER t BEFORE INSERT ON tasks …'] })))
     .toEqual(['table tasks gained a trigger: CREATE TRIGGER t BEFORE INSERT ON tasks …']);
+  // A named summary trigger, AFTER the write, is no refusal; the same name BEFORE it would be.
+  expect(incompatibilities(before, with_({ triggers: ['CREATE TRIGGER managed_usage_days_written AFTER INSERT ON tasks …'] }))).toEqual([]);
+  expect(incompatibilities(before, with_({ triggers: ['CREATE TRIGGER managed_usage_days_written BEFORE INSERT ON tasks …'] })))
+    .toEqual(['table tasks gained a trigger: CREATE TRIGGER managed_usage_days_written BEFORE INSERT ON tasks …']);
   // Allowed: a nullable or defaulted new column, a new table with anything on it, a dropped CHECK.
   expect(incompatibilities({ tasks: { ...tasks, checks: ['CHECK (ord > 0)'] } }, with_({
     columns: { state: column(true, true), note: column(false) } }))).toEqual([]);

@@ -1145,6 +1145,20 @@
    "unique": ["(k)"],
    "checks": []
   },
+  "managed_usage_days": {
+   "columns": {
+    "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
+    "day": {"notnull":true,"default":false,"type":"INTEGER"},
+    "provider": {"notnull":true,"default":false,"type":"TEXT"},
+    "kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "costMicros": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "chargeMicros": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "seconds": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "firstStartedAt": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": ["(organizationId, day, provider, kind)"],
+   "checks": []
+  },
   "metric_days": {
    "columns": {
     "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
@@ -3789,6 +3803,21 @@
    "checks": [],
    "triggers": []
   },
+  "managed_usage_days": {
+   "columns": {
+    "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
+    "day": {"notnull":true,"default":false,"type":"BIGINT"},
+    "provider": {"notnull":true,"default":false,"type":"TEXT"},
+    "kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "costMicros": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "chargeMicros": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "seconds": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "firstStartedAt": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(\"organizationId\", day, provider, kind)"],
+   "checks": [],
+   "triggers": []
+  },
   "metric_days": {
    "columns": {
     "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
@@ -5146,7 +5175,7 @@
    },
    "unique": ["(id)"],
    "checks": [],
-   "triggers": []
+   "triggers": ["CREATE TRIGGER managed_usage_days_written AFTER INSERT OR DELETE OR UPDATE OF \"organizationId\", provider, kind, quantity, \"costMicros\", \"startedAt\", \"endedAt\", \"fundingSource\" ON public.usage_events FOR EACH ROW EXECUTE FUNCTION karmax_managed_usage_days()"]
   },
   "user": {
    "columns": {
