@@ -230,6 +230,9 @@ function judgeOrgCell(input: JudgeInput): Verdict {
     if (row === 'money') {
       const fits = action.amount && input.budget && input.budget.currency.toLowerCase() === action.amount.currency.toLowerCase()
         && action.amount.minor <= input.budget.remaining;
+      // An amount the call doesn't name (an app's refund or payout): as the Authorizer cell decides — the judge, else people.
+      if (!action.amount && input.org?.judge)
+        return { verdict: 'ask', row, decider: { ...people, avatarId: input.org.judge }, card: card(action, 'The amount isn’t known'), shortcuts: [], cause: 'budget' };
       if (!fits) return { verdict: 'ask', row, decider: people, card: card(action, action.amount ? 'Beyond this task’s budget' : 'The amount isn’t known'), shortcuts: [], cause: 'budget' };
     }
     return { verdict: 'allow', row, via: binding && cell !== tableOf(binding)[row] ? 'exception' : 'table' };

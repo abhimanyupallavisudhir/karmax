@@ -73,6 +73,17 @@ describe('a project’s account’s tool calls', () => {
     }
   }
 
+  it('a payment tool with no amount (Stripe refund) under Money Do: the judge decides, else people — never straight to people when there is one (review #1460)', async () => {
+    await store.kvSet('service-connection:conn_stripe', JSON.stringify({ id: 'conn_stripe', organizationId: org, ownerProjectId: project, toolkit: 'stripe', label: 'Shop Stripe',
+      projectIds: [project], status: 'active', accountId: 'ca_1', sessionId: 'session', revision: 'r1', createdAt: 1, updatedAt: 1 }));
+    const refund = (n: string) => service.execute(org, 'conn_stripe', taskId, project, 'STRIPE_CREATE_REFUND', { charge: n }) as Promise<any>;
+    const card = async (out: any) => elicitations.get(taskId, out._meta[WAITING_META].id);
+    expect(await card(await refund('ch_1'))).toMatchObject({ status: 'open', policy: 'ask', autonomy: { row: 'money', note: 'The amount isn’t known' } });
+    autonomy = createAutonomy(store, { judgeOf: async () => 'task_judge' });
+    service.autonomy = new AppAutonomy({ store, autonomy, elicitations: () => elicitations });
+    expect(await card(await refund('ch_2'))).toMatchObject({ status: 'open', policy: 'avatar', autonomy: { row: 'money' } });
+  });
+
   it('no table: as before (every call goes); a person’s own Careful changes nothing; the task’s own field does', async () => {
     await expect(run(tools.sensitive, args.sensitive)).resolves.toMatchObject({ successful: true });
     await set({ kind: 'user', id: 'alice' }, 'careful');
