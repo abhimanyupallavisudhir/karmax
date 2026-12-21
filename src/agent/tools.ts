@@ -1218,9 +1218,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'escalate',
     description:
       'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as a ' +
-      'Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app requests ' +
-      'that came through you go to them with your note, the context they lack. The request waits for them instead; your own ' +
-      'work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
+      'Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s open credential, permission and app ' +
+      'requests that came through you go to them as themselves (their Allow/Deny), with your note as the context they lack; ' +
+      'their answer resolves the request. The sub-task keeps working or waiting as it was, and your own work is not interrupted. ' +
+      'A request already decided is answered "already approved by …; nothing to do", and nothing is sent. ' +
+      'Audience selectors as for notify (people, teams, Authorizers).',
     parameters: {
       type: 'object',
       properties: {
