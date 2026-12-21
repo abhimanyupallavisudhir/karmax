@@ -57,6 +57,34 @@ describe('process reports on a server loop', () => {
     expect(options.pathToClaudeCodeExecutable).toBe(claudeCodeExecutable());
   });
 
+  // CI #5018: Claude Code still wrote into the probe's home as it was removed
+  // (ENOTEMPTY), and the model list failed with it.
+  it('lists the models even when the probe\'s scratch home cannot be removed at once', async () => {
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-test-not-a-key';
+    const rm = fs.rmSync;
+    const removals = vi.spyOn(fs, 'rmSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('ENOTEMPTY: directory not empty, rmdir'), { code: 'ENOTEMPTY' });
+    });
+    let home: string | undefined;
+    try {
+      const models = await claudeModels(undefined, 1_000, {
+        query: (input: any) => {
+          home = Object.values(input.options.env as Record<string, string>).find((value) => value.includes('karmax-claude-models-'));
+          return { supportedModels: async () => [{ value: 'sonnet' }], close() {} };
+        },
+        apiModels: async () => [],
+      });
+      expect(models.map((model) => model.id)).toContain('sonnet');
+      expect(removals).toHaveBeenCalled();
+    } finally {
+      if (apiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = apiKey;
+      removals.mockRestore();
+      if (home) rm(home, { recursive: true, force: true });
+    }
+  });
+
   it('a quieted process resolves no socket name for its report', async () => {
     const server = net.createServer(() => undefined).listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => server.once('listening', () => resolve()));
