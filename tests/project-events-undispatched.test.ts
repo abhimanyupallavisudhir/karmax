@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Store } from '../src/store/db.js';
+import { ensureUndispatchedEventsIndex, UNDISPATCHED_EVENTS_INDEX } from '../src/store/project-events-index.js';
 import { storeBackends } from './helpers/store-backends.js';
 
 // The trigger scheduler polls `undispatchedProjectEvents` (events not yet
@@ -10,6 +11,11 @@ import { storeBackends } from './helpers/store-backends.js';
 // rows, growing with the table. A partial index holds only the pending ones.
 
 const SQL = 'SELECT * FROM project_events WHERE dispatchedAt IS NULL OR count > dispatchedCount ORDER BY receivedAt, id LIMIT 100';
+
+async function indexState(store: Store): Promise<{ valid: boolean } | undefined> {
+  return await store.db.prepare(`SELECT i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE c.relname = ? AND c.relnamespace = current_schema()::regnamespace`).get(UNDISPATCHED_EVENTS_INDEX) as { valid: boolean } | undefined;
+}
 
 describe.each(storeBackends)('undispatched project events ($name)', ({ name, open }) => {
   const record = (store: Store, projectId: string, key: string, receivedAt: number) => store.recordProjectEvent({
@@ -36,6 +42,11 @@ describe.each(storeBackends)('undispatched project events ($name)', ({ name, ope
     expect(await store.undispatchedProjectEvents()).toEqual([]);
 
     if (name === 'PostgreSQL') {
+      // Built beside the boot, CONCURRENTLY (never holding back inserts), not by Store.create.
+      expect(await indexState(store)).toBeUndefined();
+      expect(await ensureUndispatchedEventsIndex(store.db)).toBe('built');
+      expect(await indexState(store)).toEqual({ valid: true });
+      expect(await ensureUndispatchedEventsIndex(store.db)).toBe('present');
       // A few hundred rows are one page a sequential scan reads cheaper than any index;
       // without it, the planner must take the partial index (its predicate is the query's),
       // not walk another index filtering every event as before.
@@ -47,9 +58,27 @@ describe.each(storeBackends)('undispatched project events ($name)', ({ name, ope
       expect(plan).toContain('idx_project_events_undispatched');
       expect(plan).not.toContain('Seq Scan');
     } else {
+      expect(await ensureUndispatchedEventsIndex(store.db)).toBe('present');
       const plan = JSON.stringify(await store.db.prepare(`EXPLAIN QUERY PLAN ${SQL}`).all());
       expect(plan).toContain('idx_project_events_undispatched');
     }
+    await store.close();
+  });
+
+  // A concurrent build that failed (a crash, a cancel) leaves an INVALID index of that name: dropped and built again.
+  it.runIf(name === 'PostgreSQL')('drops an index a failed concurrent build left INVALID and builds it again', async () => {
+    const store = await open();
+    const projectId = (await store.createProject('P')).id;
+    await record(store, projectId, 'one', 1_000);
+    await record(store, projectId, 'two', 1_000);
+    // A unique build over two equal values fails, leaving its index INVALID.
+    await expect(store.db.exec(`CREATE UNIQUE INDEX CONCURRENTLY ${UNDISPATCHED_EVENTS_INDEX} ON project_events(type)`)).rejects.toThrow();
+    expect(await indexState(store)).toEqual({ valid: false });
+    expect(await ensureUndispatchedEventsIndex(store.db)).toBe('built');
+    expect(await indexState(store)).toEqual({ valid: true });
+    const definition = await store.db.prepare('SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?')
+      .get(UNDISPATCHED_EVENTS_INDEX) as { indexdef: string };
+    expect(definition.indexdef).toMatch(/\("receivedAt", id\) WHERE/i);
     await store.close();
   });
 });
