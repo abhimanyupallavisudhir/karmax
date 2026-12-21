@@ -356,7 +356,7 @@ function describeComputer(world: WorldHandle, taskId: string, requested?: Machin
 function describeDesktop(world: WorldHandle): string {
   if (world.meta?.environmentFlavor !== 'desktop') return '';
   return ' It has a screen: your browser is visible on it, and people watch and take over through the Desktop button on '
-    + 'this task\'s page (shortcut d). When you need a person there (a human check, a sign-in step), say so in those words.';
+    + 'this task\'s page (shortcut d). When you need a person there (e.g. a sign-in step you cannot complete yourself), say so in those words.';
 }
 
 /** How a move to another provider works, said wherever one is offered or pending. */
