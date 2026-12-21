@@ -4,8 +4,8 @@
 // reaches it. Copy puts the selection's Markdown and HTML on the clipboard,
 // while Ctrl/Cmd+C stays the browser's own. Screenshot puts a PNG on the
 // clipboard through a ClipboardItem made in the click and holding a promise
-// (what Safari needs), then offers Download; the card shows only the
-// selection and its source line, never an address, e-mail or token.
+// (what Safari needs), then shows it large with Download (web/selection-overlay.browser.test.cjs);
+// the card shows only the selection and its source line, never an address, e-mail or token.
 // Run: node web/selection-menu.browser.test.cjs (light, phone) and selection-menu-dark.browser.test.cjs
 // (SHOTS=dir also saves screenshots)
 const assert = require('node:assert/strict');
@@ -236,19 +236,19 @@ const settle = (page) => page.waitForTimeout(450);
       await drag(page, 'Update every', 'map(() => 1);');
       await menu(page).waitFor({ state: 'visible' });
       await page.locator('.sel-menu [data-sel="shot"]').click();
-      await page.locator('.sel-menu.sel-result .sel-thumb img').waitFor({ timeout: 20000 });
+      await page.locator('.shot-overlay .shot-view img').waitFor({ timeout: 20000 });
       const items = await page.evaluate(() => window.__items);
       assert.deepEqual(items.at(-1), { inClick: true, types: ['image/png'], promises: [true] }, `${scheme}: the image's ClipboardItem is made in the click, holding a promise`);
       const png = await page.evaluate(async () => {
         const [item] = await navigator.clipboard.read();
         const blob = await item.getType('image/png');
         const bitmap = await createImageBitmap(blob);
-        return { type: blob.type, width: bitmap.width, height: bitmap.height, ok: !!document.querySelector('.sel-menu .sel-ok') };
+        return { type: blob.type, width: bitmap.width, height: bitmap.height, ok: document.querySelector('.shot-overlay .shot-status')?.textContent };
       });
       assert.equal(png.type, 'image/png', `${scheme}: a PNG is on the clipboard`);
       assert.ok(png.width >= 2 * 380 + 2 * 56 && png.height > 200, `${scheme}: drawn at 2× (${png.width}×${png.height})`);
-      assert.ok(png.ok, `${scheme}: ✓ says it was copied`);
-      const download = await page.locator('.sel-menu a.sel-btn[download]').evaluate((a) => ({ name: a.download, href: a.href, title: a.title }));
+      assert.equal(png.ok, 'Copied', `${scheme}: it says it was copied`);
+      const download = await page.locator('.shot-overlay a[download]').evaluate((a) => ({ name: a.download, href: a.href, title: a.title }));
       assert.equal(download.name, 'tavya-1501.png', `${scheme}: Download beside it (the site's name and the task's number)`);
       assert.match(download.href, /^blob:/);
       assert.equal(download.title, 'Download');
@@ -262,13 +262,14 @@ const settle = (page) => page.waitForTimeout(450);
       assert.doesNotMatch(card.html, /reports\.example\.com|s3cr3t|token=/, `${scheme}: the link's address appears nowhere in the card`);
       assert.match(card.html, /the report/, `${scheme}: its text does`);
       if (SHOTS) {
-        await page.screenshot({ path: path.join(SHOTS, `copied-${scheme}.png`), clip: await page.locator('.sel-menu').evaluate((m) => { const r = m.getBoundingClientRect(); return { x: r.left - 420, y: r.top - 230, width: 700, height: r.height + 260 }; }) });
+        await page.screenshot({ path: path.join(SHOTS, `copied-${scheme}.png`) });
         fs.writeFileSync(path.join(SHOTS, `card-${scheme}.png`), Buffer.from(await page.evaluate(async () => {
           const blob = await (await navigator.clipboard.read())[0].getType('image/png');
           return [...new Uint8Array(await blob.arrayBuffer())];
         })));
       }
       await page.keyboard.press('Escape');
+      assert.equal(await page.locator('.shot-overlay').count(), 0, `${scheme}: Esc closes it`);
 
       // A file in Files: the selected lines, fenced in its language.
       await page.goto('https://tavya.io/org/research/files/src/hedge.ts');
@@ -281,14 +282,14 @@ const settle = (page) => page.waitForTimeout(450);
       await drag(page, 'export function', 'return w;', '#files-body');
       await menu(page).waitFor({ state: 'visible' });
       await page.locator('.sel-menu [data-sel="shot"]').click();
-      await page.locator('.sel-menu.sel-result .sel-thumb img').waitFor({ timeout: 20000 });
+      await page.locator('.shot-overlay .shot-view img').waitFor({ timeout: 20000 });
       const fileCard = (await page.evaluate(() => window.__cards ?? [])).at(-1);
       if (SHOTS) fs.writeFileSync(path.join(SHOTS, `card-file-${scheme}.png`), Buffer.from(await page.evaluate(async () => {
         const blob = await (await navigator.clipboard.read())[0].getType('image/png');
         return [...new Uint8Array(await blob.arrayBuffer())];
       })));
       assert.equal(fileCard, undefined, 'the page was reloaded: no spy');
-      assert.equal(await page.locator('.sel-menu a[download]').getAttribute('download'), 'hedge.png', `${scheme}: a file's image is named after it`);
+      assert.equal(await page.locator('.shot-overlay a[download]').getAttribute('download'), 'hedge.png', `${scheme}: a file's image is named after it`);
 
       assert.deepEqual(errors, [], `${scheme}: no page errors`);
       await context.close();
