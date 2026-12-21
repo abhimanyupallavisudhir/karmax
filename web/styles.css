@@ -1441,7 +1441,15 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 .todo-ov-gh:first-child { margin-top: 4px; }
 .todo-ov-empty { padding: 14px 8px; }
 .todo-ov-item { border-radius: 8px; outline: none; }
-.todo-ov-item:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+/* The keyboard's place (wiki features/task-status § Keyboard): the item whose title has the focus is ringed whole,
+   and the controls on its line show as on hover. */
+.todo-ov-item:has(> .todo-ov-row > .todo-ov-title:focus-visible) { box-shadow: inset 0 0 0 2px var(--accent); }
+.todo-ov-title:focus-visible, .todo-text:focus-visible { outline: none; }
+.todo-item { border-radius: 6px; }
+.todo-item:has(> .todo-text:focus-visible) { box-shadow: 0 0 0 2px var(--accent); }
+.todo-done-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.todo-ov-item:has(.todo-ov-title:focus-visible) :is(.todo-delete, .status-seen-btn),
+.todo-item:has(> .todo-text:focus-visible) :is(.status-seen-btn, .status-reply:not(:disabled)) { opacity: 1; }
 .todo-ov-item.open { background: var(--surface-2); }
 .todo-ov-item.dragging { opacity: .45; }
 .todo-ov-item.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
