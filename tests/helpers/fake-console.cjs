@@ -116,7 +116,7 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
  * Answers `GET /api/tasks/<taskId>` and `/transcript` as the gateway does for
  * a page that reads a window of a conversation (src/platform/conversation-window.ts):
  * the newest ?messages=N, nothing of them while &known names the current
- * revision, earlier ones by index. `current()` returns the task's full view.
+ * revision, earlier ones by index (?before=, ?after=). `current()` returns the task's full view.
  * Undefined for any other request.
  */
 function conversationWindowApi(taskId, current) {
@@ -135,8 +135,14 @@ function conversationWindowApi(taskId, current) {
       return { ...status, messages: window, ...(transcripts ? { transcripts: transcripts.map(({ role, label }) => ({ role, label, sameAsMessages: true })) } : {}), conversationWindow };
     }
     if (p === `/api/tasks/${taskId}/transcript`) {
+      const limit = Number(url.searchParams.get('limit'));
+      // ?after=N reads on from message N, ?before=N back from it.
+      if (url.searchParams.has('after')) {
+        const from = Math.min(Number(url.searchParams.get('after')), messages.length);
+        return { role: 'do', from, total: messages.length, messages: messages.slice(from, from + limit) };
+      }
       const before = Math.min(Number(url.searchParams.get('before')), messages.length);
-      const from = Math.max(0, before - Number(url.searchParams.get('limit')));
+      const from = Math.max(0, before - limit);
       return { role: 'do', from, total: messages.length, messages: messages.slice(from, before) };
     }
     return undefined;

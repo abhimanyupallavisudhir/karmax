@@ -376,6 +376,18 @@ describe('signed review artifact URLs', () => {
     expect(f.query).not.toHaveBeenCalled();
   });
 
+  it('opens a file without reading the task\'s conversation (#1666: megabytes parsed per arrow key)', async () => {
+    const f = await fixture();
+    await f.save();
+    const full = vi.spyOn(f.store, 'getTask');
+    const fullAsync = vi.spyOn(f.store, 'getTaskAsync');
+    const snapshot = vi.spyOn(f.store, 'taskSnapshotAsync');
+    expect((await f.resolve(1)).name).toBe('notes.md');
+    expect(full).not.toHaveBeenCalled();
+    expect(fullAsync).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+  });
+
   it('expires', async () => {
     const urls = new ArtifactUrls();
     const now = Date.now();

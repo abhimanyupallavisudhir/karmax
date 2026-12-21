@@ -47,6 +47,24 @@ describe.each(storeBackends)('Authorizer first: the hold ($name)', ({ open }) =>
     expect(await hold('preq_1')).toEqual({ at, until: at + AUTHORIZER_HOLD_MS });
   });
 
+  // #1673: a page announces a row only if it was listed after what it last read, so a row says when it was listed.
+  it('a row whose hold ran out says it was listed when the hold ended; one released says nothing more', async () => {
+    const { store, organization, raise } = await setup();
+    const raisedAt = Date.now() - AUTHORIZER_HOLD_MS - 1_000;
+    await raise('preq_1', {}, raisedAt);
+    const [ranOut] = await store.listInbox('owner', organization.id);
+    expect(ranOut).toMatchObject({ kind: 'approval-requested', createdAt: raisedAt, listedAt: raisedAt + AUTHORIZER_HOLD_MS });
+
+    const other = await setup();
+    const at = Date.now() - 10_000;
+    await other.raise('preq_2', {}, at);
+    const now = Date.now();
+    await other.store.appendEvent({ taskId: other.task.id, ts: now, type: 'avatar.decision-called', payload: { requestId: 'preq_2', avatarId: 'task_judge', error: 'no account' } });
+    const [released] = await other.store.listInbox('owner', other.organization.id);
+    expect(released).toMatchObject({ kind: 'approval-requested', createdAt: now });
+    expect(released).not.toHaveProperty('listedAt');
+  });
+
   it('the Authorizer deciding tells nobody', async () => {
     const { store, task, asked, deliveries, raise, hold } = await setup();
     await raise('preq_1');

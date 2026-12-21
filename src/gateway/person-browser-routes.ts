@@ -92,11 +92,18 @@ export class PersonBrowserRoutes {
   hubEvents() {
     const { service, store, grants } = this.deps;
     return {
-      hello: async (connection: BrowserConnection, stopped: boolean) => {
+      hello: async (connection: BrowserConnection, stopped: boolean, said: { resumed?: { of?: number } } = {}) => {
         await service.rememberDevice(connection.grantId, connection.device);
         // Stopped there while offline: everywhere now (the safe side).
         let settings = await service.settings(connection.userId);
         if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`, { mayLoosen: true });
+        // Resumed there while offline (wiki features/person-devices § 5): that very stop is lifted, never a newer one made
+        // elsewhere since (the extension names the stop it saw, by tavya's own clock, not the computer's).
+        else if (!stopped && settings.stopped && said.resumed?.of === settings.stopped.at) {
+          settings = await service.setStopped(connection.userId, false, `user:${connection.userId}`, { mayLoosen: true });
+          await store.appendAudit({ principalId: `user:${connection.userId}`, action: 'person-browser.resume',
+            detail: { via: { kind: 'browser', grantId: connection.grantId }, offline: true } });
+        }
         const name = (await store.userDisplayName(connection.userId)) ?? '';
         void settings;
         await service.welcome(connection, { id: connection.userId, name });

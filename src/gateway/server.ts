@@ -26,8 +26,9 @@ import type { PasskeyCredential } from '../autonomy/passkey.js';
 import { ExecutionOutput } from './execution-output.js';
 import { TaskSecrets, handleRef, paymentCardDetails, recordSecretRefs, secretScope } from '../autonomy/task-secrets.js';
 import { AsyncInterval } from '../util/async-interval.js';
+import { LiveWaits } from '../util/live-waits.js';
 import * as __asyncCollections from '../util/async-collections.js';
-import { consoleBuildOf, consoleBuildState, GatewayMetrics, type MemorySource } from './metrics.js';
+import { consoleBuildOf, consoleBuildState, eventSocketEndOf, GatewayMetrics, type EventSocketEnd, type MemorySource, type UpgradeRefusal } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
 import { savedMediaBytes } from '../store/mp4-faststart.js';
 import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
@@ -703,6 +704,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/tasks\/[^/]+\/agent-notes$/.test(p) && (method === 'GET' || method === 'PUT')) return 'none';
   // A task's history: the same, for the task, each attempt and each fork source (wiki features/history-search).
   if (/^\/api\/(?:tasks\/[^/]+|agent)\/history(?:\/search)?$/.test(p) && read) return 'none';
+  // Find in a task's steps (wiki features/conversation-find): whoever may read its conversation, decided in the service.
+  if (/^\/api\/tasks\/[^/]+\/history\/find$/.test(p) && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
   // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
   // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
@@ -1131,6 +1134,11 @@ const CONSOLE_BUILD_HEADER = 'x-tavya-build';
 /** Messages a /ws client may send before the gateway has authorized it; more are dropped. */
 const EARLY_SOCKET_MESSAGES = 16;
 const EVENT_SOCKET_PING_MS = 30_000;
+/** Running time a socket's upgrade may take to decide who asks before it is refused. */
+const UPGRADE_DECIDE_MS = 5_000;
+class UpgradeUndecided extends Error {
+  constructor() { super('operation timed out'); this.name = 'UpgradeUndecided'; }
+}
 /** Past this much unsent data a socket gets only the latest streamed text. */
 const LIVE_OUTPUT_BUFFER_BYTES = 64 * 1024;
 /** A watching socket gets these only for the task it shows (RQ-16)… */
@@ -1652,6 +1660,11 @@ export class Gateway {
     });
 
     const url = new URL(req.url ?? '/', 'http://localhost');
+    // Reconnects, and why sockets end, counted (#1666): a page back after a drop names its cursor (`after`).
+    const metrics = this.operationalMetrics;
+    let endedBy: EventSocketEnd | undefined;
+    metrics?.eventSocketOpened(url.searchParams.has('after'));
+    ws.once('close', (code: number) => metrics?.eventSocketEnded(endedBy ?? eventSocketEndOf(code)));
     const auth = await this.socketAuth(req, url);
     if (!auth) { ws.close(4401, 'unauthorized'); return; }
     if (ws.readyState !== WebSocketClient.OPEN) return;
@@ -1692,7 +1705,7 @@ export class Gateway {
     ws.on('pong', () => { answered = true; });
     const pinger = setInterval(() => {
       try {
-        if (!answered) { ws.terminate(); return; }
+        if (!answered) { endedBy = 'heartbeat'; ws.terminate(); return; }
         answered = false;
         ws.ping();
       } catch { /* closing */ }
@@ -2519,10 +2532,22 @@ export class Gateway {
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     this.socketServers = [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser];
+    // Who asks for a socket is decided within UPGRADE_DECIDE_MS of running time:
+    // a gateway that stood still (a long synchronous step, a major GC) must not
+    // refuse every socket it was admitting as it wakes (#1666; as LiveWaits'
+    // database admission).
+    const upgradeWaits = new LiveWaits<() => void>(UPGRADE_DECIDE_MS, (expire) => expire());
+    const decideWithin = <T>(decision: Promise<T>): Promise<T> => new Promise<T>((resolve, reject) => {
+      const expire = () => reject(new UpgradeUndecided());
+      upgradeWaits.add(expire);
+      decision.then(resolve, reject).finally(() => upgradeWaits.delete(expire));
+    });
     server.on('upgrade', (req, socket, head) => {
+      const eventSocket = (req.url ?? '').split('?')[0] === '/ws';
+      const refused = (reason: UpgradeRefusal) => { if (eventSocket) this.operationalMetrics?.upgradeRefused(reason); socket.destroy(); };
       const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size + wssBrowser.clients.size;
       if (this.closing || this.handedOff || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
-        socket.destroy(); return;
+        refused('busy'); return;
       }
       pendingUpgrades++;
       void (async () => {
@@ -2557,8 +2582,10 @@ export class Gateway {
           });
           return;
         }
-        const principal = await withTimeout(this.upgradePrincipal(req, url), 5000);
-        if (!principal || socket.destroyed || this.closing || (socketCounts.get(principal) ?? 0) >= 32) { socket.destroy(); return; }
+        const principal = await decideWithin(this.upgradePrincipal(req, url));
+        if (!principal) { refused('unauthorized'); return; }
+        if ((socketCounts.get(principal) ?? 0) >= 32) { refused('limit'); return; }
+        if (socket.destroyed || this.closing) { socket.destroy(); return; }
         const onPreviewOrigin = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
         const wss = onPreviewOrigin || (url.pathname.startsWith('/preview/') && !configuredPreviewOrigin()) ? wssPreview
           : url.pathname === '/ws' ? wssEvents
@@ -2571,7 +2598,7 @@ export class Gateway {
           if (count) socketCounts.set(principal, count); else socketCounts.delete(principal);
         });
         wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
-      })().catch(() => socket.destroy()).finally(() => { pendingUpgrades--; });
+      })().catch((error) => { if (error instanceof UpgradeUndecided) refused('timeout'); else socket.destroy(); }).finally(() => { pendingUpgrades--; });
     });
     wssEvents.on('connection', (ws, req) => {
       ws.on('error', () => {});
@@ -9613,6 +9640,23 @@ export class Gateway {
           return this.json(res, errorStatus(error, 502), { error: error instanceof Error ? error.message : String(error) });
         }
       }
+      // Find in a task's steps (wiki features/conversation-find): `in` names the steps, tools and/or reasoning.
+      const findSteps = p.match(/^\/api\/tasks\/([^/]+)\/history\/find$/);
+      if (findSteps && method === 'GET') {
+        try {
+          const kinds = String(url.searchParams.get('in') ?? '').split(',').filter(Boolean);
+          if (!kinds.length || kinds.some((kind) => kind !== 'tools' && kind !== 'reasoning'))
+            return this.json(res, 400, { error: 'in must name tools, reasoning or both (in=tools,reasoning)' });
+          const query = url.searchParams.get('q') ?? '';
+          if (query.length > 500) return this.json(res, 400, { error: 'q is at most 500 characters' });
+          const projectId = url.searchParams.get('projectId') ?? undefined;
+          res.setHeader('cache-control', 'private, no-store');
+          return this.json(res, 200, await api.findTaskSteps(token, decodeURIComponent(findSteps[1]!), { query,
+            words: kinds.includes('reasoning'), tools: kinds.includes('tools'), ...(projectId ? { projectId } : {}) }));
+        } catch (error) {
+          return this.json(res, errorStatus(error, 500), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       // A task's whole history, searched or read (wiki features/history-search);
       // /api/agent/history is the caller's own task.
       const taskHistory = p.match(/^\/api\/(?:tasks\/([^/]+)|agent)\/history(\/search)?$/);
@@ -9927,7 +9971,9 @@ export class Gateway {
         // workflow must replay. Anything else is resolved from the AUTHORITATIVE
         // live view (the stored lastView can lag the workflow), by index — the
         // client never supplies the command, so only agent-authored actions are runnable.
-        const record = await store.getTask(taskId);
+        // Its metadata only: the stored view without the conversation, which a long task
+        // holds megabytes of (#1666: 5.4 MB parsed per arrow key on the CEO task).
+        const record = await store.taskMetadataAsync(taskId);
         const stored = record?.lastView;
         const shown = stored && (await store.withPendingReviewInfoAsync(taskId, stored));
         const target = typeof b.target === 'string' ? b.target : undefined;
@@ -9955,7 +10001,6 @@ export class Gateway {
             action.operation === 'deny' ? 'deny' : 'approve', { always: action.operation === 'always' });
           return this.json(res, decided.status, decided.status === 200 ? { kind: 'payment', ...decided.body } : decided.body);
         }
-        const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (action.kind === 'open') {
           const target = String(action.target ?? '');
           if (!target) return this.json(res, 400, { error: 'open action has no target' });
@@ -9964,6 +10009,7 @@ export class Gateway {
         }
         // kind: 'run'
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
+        const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
         const rec = await this.reviewActions.start({
           taskId,

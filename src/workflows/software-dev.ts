@@ -69,6 +69,7 @@ import {
   TaskLandingState,
   TaskContinuation,
   TaskRecoveryCheckpoint,
+  ViewQueryOptions,
   TaskParticipant,
   AgentCheckout,
   AgentSettle,
@@ -325,7 +326,7 @@ export const updateAuthorizationUpdate = defineUpdate<
 /** Switch between the two compatible policies sharing this execution. This is a
  * mode update, not a Temporal workflow-type hot swap; the execution stays pinned. */
 export const changeWorkflowUpdate = defineUpdate<{ workflow: 'software-dev' | 'goal' }, ['software-dev' | 'goal']>('changeWorkflow');
-export const viewQuery = defineQuery<TaskView>('view');
+export const viewQuery = defineQuery<TaskView, [ViewQueryOptions?]>('view');
 /**
  * Live follow-up feed for in-flight injection (SPEC §5.6). A running agent turn
  * (the activity) polls this to pull messages queued in the addressed role's
@@ -2094,7 +2095,9 @@ async function softwareDevImpl(
   // Until a continued run has loaded its conversation, the view would show an
   // empty one: the view query refuses, publications wait, and messages that
   // arrive meanwhile are appended after the loaded conversation.
-  let loadingConversation = !!continued;
+  // A replacement run (a stage move, an escalation, a recovery) carries its
+  // conversation by reference too, when the platform stored it for it.
+  let loadingConversation = !!continued || !!recovery?.conversation;
   const afterLoad: (() => void)[] = [];
   const whenLoaded = (append: () => void) => { if (loadingConversation) afterLoad.push(append); else append(); };
   /** Concurrent agents publish from several coroutines: one write at a time,
@@ -2642,7 +2645,16 @@ async function softwareDevImpl(
   const conversationFor = (role?: string): Message[] =>
     role === 'merge' ? mergeMsgs : role === 'resolve' ? resolveMsgs : role === 'confirm' ? confirmMsgs
       : role === 'responder' ? responderMsgs : msgs;
-  setHandler(viewQuery, () => {
+  setHandler(viewQuery, (options?: ViewQueryOptions) => {
+    // Without its conversation (the platform's lifecycle reads): a long
+    // conversation is larger than any query answer may be (gRPC's 4 MB), and
+    // the store holds it already. `conversationRef` names the publication
+    // that holds exactly this conversation; none while one is still saving.
+    if (options?.conversation === false) {
+      const { messages, transcripts, ...lifecycle } = buildView();
+      const reference = loadingConversation ? undefined : publishConversation.acknowledges({ messages, transcripts });
+      return { ...lifecycle, ...(reference ? { conversationRef: reference } : {}) } as TaskView;
+    }
     if (loadingConversation) throw new Error('The task is loading its conversation after continuing as new; try again.');
     return buildView();
   });
@@ -6800,25 +6812,32 @@ Inspect the complete current diff and specifically compare its delta from the re
    * reference. Everything carried by value is restored where it is declared. */
   async function resumeContinuedRun(c: TaskContinuation): Promise<void> {
     if (c.runPinned) await core.adoptTaskRun(taskId);
+    await loadConversation(c.conversation);
+    // The predecessor learned of a child that failed or was terminated from
+    // its handle, which this run lacks; the child's durable view still says.
+    if (outstanding.size) for (const child of await coreChild.settledChildTasks(taskId, [...outstanding]))
+      if (outstanding.has(child.taskId)) settled.push({ childTaskId: child.taskId, stage: child.stage });
+    runStart = { events: workflowInfo().historyLength, bytes: workflowInfo().historySize };
+  }
+
+  /** Load a conversation carried by reference (a continued run's, or a
+   * replacement's: `recovery.conversation`), page by page: it may be larger
+   * than any one payload Temporal carries. */
+  async function loadConversation(reference: string): Promise<void> {
     const loaded = new Map<string, Message[]>();
     let offset: number | undefined = 0;
     while (offset !== undefined) {
       const page: { roles: { role: string; messages: Message[] }[]; next?: number } =
-        await core.readConversationPage(taskId, c.conversation, offset);
+        await core.readConversationPage(taskId, reference, offset);
       for (const { role, messages } of page.roles) loaded.set(role, [...(loaded.get(role) ?? []), ...messages]);
       offset = page.next;
     }
     for (const role of ['do', 'merge', 'resolve', 'confirm', 'responder'])
       conversationFor(role).push(...(loaded.get(role) ?? []));
     // The publisher adopts exactly the snapshot, so later writes stay deltas.
-    publishConversation.seed(c.conversation, { messages: msgs, transcripts: buildTranscripts() });
+    publishConversation.seed(reference, { messages: msgs, transcripts: buildTranscripts() });
     loadingConversation = false;
     for (const append of afterLoad.splice(0)) append();
-    // The predecessor learned of a child that failed or was terminated from
-    // its handle, which this run lacks; the child's durable view still says.
-    if (outstanding.size) for (const child of await coreChild.settledChildTasks(taskId, [...outstanding]))
-      if (outstanding.has(child.taskId)) settled.push({ childTaskId: child.taskId, stage: child.stage });
-    runStart = { events: workflowInfo().historyLength, bytes: workflowInfo().historySize };
   }
 
   /** A question ending the agent's turn asks the task's usual people and,
@@ -6891,6 +6910,7 @@ Inspect the complete current diff and specifically compare its delta from the re
 
   try {
   // ── Setup ──
+  if (!continued && recovery?.conversation) await loadConversation(recovery.conversation);
   if (continued) {
     await resumeContinuedRun(continued);
     // Agents that were waiting on their own pause go on waiting, to the same deadline.

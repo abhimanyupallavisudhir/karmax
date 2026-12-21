@@ -19,6 +19,7 @@
  *
  * Settings and the log live in kv per person; the sockets in `BrowserHub`.
  */
+import { randomUUID } from 'node:crypto';
 import { getDomain } from 'tldts';
 import type { Store } from '../store/db.js';
 import type { BrowserConnection, BrowserHub, BrowserResult } from '../gateway/browser-hub.js';
@@ -553,7 +554,7 @@ export class PersonBrowser {
     const otherSites = !readTighter && (await strictestFor({ row: 'read', place: UNNAMED_SITE, kind: 'open' })) === 'allow' ? 'allow' : 'ask';
     const downloadTighter = exceptions.some((e) => e.place.key !== '*' && (e.rows === '*' || e.rows.includes('act')) && e.cell !== 'do');
     const downloads = !downloadTighter && (await strictestFor({ row: 'act', place: UNNAMED_SITE, kind: 'download' })) === 'allow';
-    return { sites: out, otherSites, ordinaryActions: 'ask', stopped: !!stored.stopped, decide: 1, ...(downloads ? { downloads: 'allow' } : {}) };
+    return { sites: out, otherSites, ordinaryActions: 'ask', stopped: !!stored.stopped, ...(stored.stopped ? { stoppedAt: stored.stopped.at } : {}), decide: 1, ...(downloads ? { downloads: 'allow' } : {}) };
   }
 
   /** Bring one browser's policy up to date (pushed when it changed); its version. */
@@ -714,7 +715,10 @@ export class PersonBrowser {
       // The person is asked for their browser itself (wiki features/person-devices § The ask): their one step, shared by every waiting task.
       if (action === 'ask_person') {
         const why = typeof input.args.why === 'string' ? input.args.why.trim().slice(0, 500) : '';
-        const answer = await this.deps.devices.ask({ user: owner, kind: 'browser', feature: 'person_browser', ...(why ? { why } : {}) }, task.id, { explicit: true });
+        // A version this task already waits for (a refusal said too old) is what the step asks for: "Update", not "Open Chrome".
+        const minVersion = (await this.deps.devices.waitingFor(task.id)).find((row) => row.user === owner && row.kind === 'browser')?.minVersion;
+        const answer = await this.deps.devices.ask({ user: owner, kind: 'browser', feature: 'person_browser', ...(why ? { why } : {}),
+          ...(minVersion ? { minVersion } : {}) }, task.id, { explicit: true });
         return answer.status === 'online' ? { status: 'done', online: true, note: answer.text }
           : { status: 'done', asked: answer.status === 'asked', online: false, note: answer.text };
       }
@@ -729,9 +733,14 @@ export class PersonBrowser {
       attach(connection);
       if (credential) {
         // An extension that cannot type a vault value would refuse the command as unknown: said truthfully, nothing resolved or sent.
-        if (!connection.credentials) throw new Refused('update_extension', `${possessive(ownerName)} tavya extension${connection.device.version ? ` (${connection.device.version})` : ''} `
-          + `is too old to fill a saved login: it needs version ${CREDENTIALS_EXTENSION_VERSION} or later. Ask ${ownerName} to update it (chrome://extensions → Update), `
-          + 'or fill it in your own browser instead (fill_credential with a selector).');
+        if (!connection.credentials) {
+          // The one mechanism (wiki features/person-devices): this task waits for an extension new enough, and its hello wakes it.
+          await this.deps.devices.wait({ user: owner, kind: 'browser', minVersion: CREDENTIALS_EXTENSION_VERSION, feature: 'fill_credential' }, task.id);
+          throw new Refused('update_extension', `${possessive(ownerName)} tavya extension${connection.device.version ? ` (${connection.device.version})` : ''} `
+            + `is too old to fill a saved login: it needs version ${CREDENTIALS_EXTENSION_VERSION} or later. Call person_browser {action: "ask_person", why: "Update the tavya extension to fill a saved login"}: `
+            + `${ownerName} gets one step to update it, and this task resumes by itself once it is updated. Or fill it in your own browser instead (fill_credential with a selector). `
+            + 'Do not ask them in a message.');
+        }
         // The vault's own policy, as for every fill (approvals, Autonomy, audit): its answer when not granted now.
         const vault = await credential.access();
         if (vault) throw new Answered(vault);
@@ -751,18 +760,28 @@ export class PersonBrowser {
       for (let round = 0; round < (credential ? 6 : 4); round++) {
         // The browser holds this task's policy before it acts: a stricter one it has not confirmed makes this ask (a stale policy is never looser).
         await this.syncPolicy(connection);
-        if (!approved && judgedStale(command.name) && !(await this.deps.hub.policyHeld(connection, this.deps.ackWaitMs ?? ACK_WAIT_MS)))
+        // (A socket that closed meanwhile is not asked about: the command finds it closed and goes to the browser that is back.)
+        if (!approved && judgedStale(command.name) && !(await this.deps.hub.policyHeld(connection, this.deps.ackWaitMs ?? ACK_WAIT_MS))
+          && !(connection.ws?.readyState >= 2))
           letGoOn = await this.askStale(context, command.name) || letGoOn;
-        const result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
-          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
-        // Its browser dropped while it ran (a silent drop the heartbeat ended, or the same browser reconnecting):
-        // a read goes again once it is back; anything else may have happened, so the agent checks first.
+        const sent = randomUUID();
+        let result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
+          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS, sent);
+        // Its browser dropped while it ran (a silent drop the heartbeat ended, or the same browser reconnecting),
+        // waited for up to RECONNECT_WAIT_MS (wiki features/person-devices § 3). A read, or a command that was never
+        // sent, goes (again) once it is back. Anything else is never sent twice blind: the browser's receipt says what
+        // it did (its own answer, taken as if it had come); without one the agent checks the page first.
         if (!result.ok && result.code === 'offline') {
+          const unsent = result.unsent === true;
           connection = await this.browserFor(context, pageId, { dropped: true });
           attach(connection);
-          if (READS.has(command.name)) continue;
-          await this.record(context, '', 'failed');
-          throw new Refused('reconnected', browserReconnectedText(ownerName));
+          if (READS.has(command.name) || unsent) continue;
+          const receipt = connection.receipts ? await this.deps.hub.receipt(connection, sent, COMMAND_MS) : undefined;
+          if (!receipt || (!receipt.ok && receipt.code === 'offline')) {
+            await this.record(context, '', 'failed');
+            throw new Refused('reconnected', browserReconnectedText(ownerName));
+          }
+          result = receipt;
         }
         // Claude's code page (or the redirect to it, stopped): its code is tavya's, its page nobody's to see.
         const reached = result.ok ? result.data.url : result.url;

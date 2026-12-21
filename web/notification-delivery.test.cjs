@@ -39,13 +39,13 @@ function browser() {
     updateBell() {}, refreshForMeCounts() {}, bgRenderMain() {}, scheduleHomeRefresh() {}, async checkMissedAlert() {},
     // The task on screen, in front of the person: its asks are read as they arrive.
     readAsksOnScreen() { for (const item of state.inbox) if (state.selected && item.taskId === state.selected) item.unread = false; }, refreshListQuietly() {}, homeEventChangesList: () => false, patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false,
-    LIST_RELOAD_EVENTS: new Set(), setWsOnline() {}, checkConsoleRevision() {}, syncLiveWatch() {}, announceDesktopPush() {}, reportPresence() {},
+    LIST_RELOAD_EVENTS: new Set(), setWsOnline() {}, wsConnectFailed() {}, checkConsoleRevision() {}, syncLiveWatch() {}, announceDesktopPush() {}, reportPresence() {},
     refreshTasks: async () => {}, releaseHeldReads() {}, reloadShown: () => { reloads.push('page'); },
     setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {},
   });
   // Module-level state connectWs reads: reconnect backoff and the vault-approvals repaint hook.
   vm.runInContext('let inboxRefreshTimer; let wsHadDropped = false; let wsRetryMs = 1500; let refreshVaultRequests = null; let wsReplaying = false; const wsCursor = { seq: 0, notices: \'\' };\n' +
-    ['urgencyRank', 'inboxArrivals', 'loadInbox', 'linkedInboxItem', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'noteNoticeCursor', 'addTaskEvent', 'stepKey', 'stepTurn', 'isCrossProjectList']
+    ['urgencyRank', 'inboxArrivals', 'inboxListedAt', 'arrivalGroup', 'loadInbox', 'linkedInboxItem', 'inboxState', 'inboxEventChanges', 'spaceOut', 'scheduleInboxReload', 'refreshTaskSoon', 'connectWs', 'noteNoticeCursor', 'addTaskEvent', 'stepKey', 'stepTurn', 'isCrossProjectList']
       .map(extractFn).join('\n'), ctx);
   return { ctx, state, alerts, timers, reloads, respond: (value) => { response = value; } };
 }

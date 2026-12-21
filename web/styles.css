@@ -861,7 +861,7 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 
 /* Undo action inside a toast — so an accidental archive is one click to reverse. */
 .toast-action {
-  margin-left: 14px; background: transparent; border: 1px solid var(--paper); color: var(--paper);
+  flex: none; background: transparent; border: 1px solid var(--paper); color: var(--paper);
   padding: 2px 10px; border-radius: 6px; font-size: var(--fs-12); font-weight: 600; cursor: pointer;
 }
 .toast-action:hover { background: var(--paper); color: var(--ink); }
@@ -1856,17 +1856,23 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-terminal-copy svg { display: block; }
 .ck-live { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); flex: none; animation: pulse 1.4s ease-in-out infinite; }
 .ck-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; position: relative; }
-/* Find in conversation: a floating bar over the thread's top right, like a browser's. */
-.ck-find { position: absolute; top: 10px; right: 18px; z-index: 6; display: flex; align-items: center; gap: 2px; padding: 4px 4px 4px 10px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow); }
-.ck-find input { width: min(240px, 46vw); border: 0; outline: 0; background: transparent; color: var(--ink); font: inherit; font-size: var(--fs-14); }
-.ck-find-count { min-width: 3.2em; padding: 0 6px; text-align: right; color: var(--ink-3); font: var(--fs-11)/1 var(--font-ui); font-variant-numeric: tabular-nums; }
+/* Find in conversation: a floating bar over the thread's top right, like a browser's;
+   under the box, what else to look in (Tool calls, Reasoning). Two rows everywhere. */
+.ck-find { position: absolute; top: 10px; right: 18px; z-index: 6; display: flex; flex-direction: column; gap: 2px; width: min(340px, calc(100% - 36px)); padding: 4px 4px 6px 10px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow); }
+.ck-find-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.ck-find input[type="text"] { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--ink); font: inherit; font-size: var(--fs-14); }
+.ck-find-count { flex: none; padding: 0 6px; text-align: right; color: var(--ink-3); font: var(--fs-11)/1 var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ck-find.empty .ck-find-count { color: var(--danger); }
-.ck-find .btn.tool.icon { width: 28px; height: 28px; padding: 0; justify-content: center; }
+.ck-find .btn.tool.icon { flex: none; width: 28px; height: 28px; padding: 0; justify-content: center; }
 .ck-find-prev svg { transform: rotate(-90deg); }
 .ck-find-next svg { transform: rotate(90deg); }
+.ck-find-scopes { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--ink-2); font-size: var(--fs-12); }
+.ck-find-scope { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+.ck-find-scope input { margin: 0; accent-color: var(--accent); }
 ::highlight(conversation-search) { background-color: color-mix(in srgb, var(--attention) 30%, transparent); color: inherit; }
 ::highlight(conversation-search-current) { background-color: var(--attention); color: var(--attention-ink); }
-@media (max-width: 700px) { .ck-find { left: 12px; right: 12px; } .ck-find input { flex: 1; width: auto; } }
+/* A phone: the bar spans the thread; each box is a finger's height. */
+@media (max-width: 700px) { .ck-find { left: 12px; right: 12px; width: auto; } .ck-find-scope { min-height: 32px; } }
 /* Conversation focus view stays below dialogs, menus and notifications. */
 /* Full screen keeps the conversation, its toolbar and its composer. */
 .task-page:has(.ck-pane.ck-fullscreen) { position: fixed; inset: 0; z-index: 40; height: var(--visible-height, 100%); background: var(--paper); }
@@ -2964,21 +2970,28 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .empty { text-align: center; padding: 56px 20px; color: var(--ink-3); }
 .empty .big { font-size: 17px; color: var(--ink-2); margin-bottom: 6px; font-weight: 550; }
 
-/* toast */
+/* toast: one component for every passing message (toast() and dwell() in web/app.js). */
 /* Above every scrim (.palette-scrim 70, .rail 80, .wiki-mention-menu 90): modals
    use toasts as their only validation feedback, so a toast behind one is a
-   silent failure. */
-.toasts { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 100; }
-.toast { background: var(--ink); color: var(--paper); padding: 10px 16px; border-radius: 9px; box-shadow: var(--shadow); font-size: var(--fs-13); animation: rise .2s ease; display: flex; align-items: center; max-width: min(520px, calc(100vw - 32px)); }
+   silent failure. The stack may span the width (a phone's whole width), but
+   only its toasts take clicks. */
+.toasts { position: fixed; left: 16px; right: 16px; bottom: 18px; display: grid; grid-template-columns: fit-content(100%); justify-content: center; gap: 8px; z-index: 100; pointer-events: none; } /* one column, as wide as the widest */
+.toasts > * { pointer-events: auto; }
+.toast { position: relative; overflow: hidden; display: flex; align-items: center; gap: 12px; max-width: 520px; padding: 10px 8px 12px 16px; border-radius: 9px; background: var(--ink); color: var(--paper); box-shadow: var(--shadow); font-size: var(--fs-13); animation: rise .2s ease; }
 .toast.err { background: var(--danger); color: var(--danger-ink); }
+.toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+/* × top-right, a 24 px target. */
+.toast-dismiss { flex: none; align-self: flex-start; display: inline-grid; place-items: center; width: 24px; height: 24px; margin: -3px 0 -5px -4px; padding: 0; border: 0; border-radius: 5px; background: none; color: inherit; opacity: .7; font-size: 18px; line-height: 1; cursor: pointer; }
+.toast-dismiss:hover { opacity: 1; }
+.toast-dismiss:focus-visible { opacity: 1; outline: 2px solid currentColor; outline-offset: -2px; }
+/* The time left, along the bottom edge in the message's own colour: dwell() runs it down. */
+.dwell-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: currentColor; opacity: .5; transform-origin: left; pointer-events: none; }
+/* No rise for people who asked for less motion; the bar still shrinks: it is the time left, not decoration. */
+@media (prefers-reduced-motion: reduce) { .toast, .auto-tip-float { animation: none; } }
 /* A task error's exact text, folded under its plain summary. */
 .error-details { margin-top:6px; font-size:var(--fs-12); color:var(--ink-3); }
 .error-details > summary { cursor:pointer; width:max-content; }
 .error-details pre { margin:6px 0 0; padding:8px 10px; border-radius:7px; background:var(--surface-2); color:var(--ink-2); white-space:pre-wrap; word-break:break-word; font:var(--fs-11)/1.5 var(--font-mono); max-height:240px; overflow:auto; }
-/* Errors linger, so they need a way out that isn't waiting. */
-.toast-dismiss { flex: none; margin: -4px -8px -4px 12px; padding: 0 6px; border: 0; background: none; color: inherit; opacity: .7; font-size: 16px; line-height: 1.4; cursor: pointer; border-radius: 5px; }
-.toast-dismiss:hover { opacity: 1; }
-.toast-dismiss:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 
 /* command palette */
@@ -4856,6 +4869,10 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .artifact-tool.icon-only .artifact-tool-label, .artifact-reader-tools .tex-toggle .artifact-tool-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .artifact-reader-tools .tex-toggle { min-height: 34px; margin: 0 2px; }
 .artifact-reader-content { padding: 20px; max-height: calc(100dvh - 150px); overflow: auto; }
+/* The file holds the focus while it is read: a ring around all of it would say nothing. */
+.artifact-reader-content:focus { outline: none; }
+/* Stepped to a file still loading: the one before fades, unless the next comes at once. */
+.artifact-reader.stepping .artifact-reader-content { opacity: .45; transition: opacity .15s .2s; }
 .artifact-reader-content > pre { margin: 0; font-family: var(--font-mono); font-size: var(--fs-13); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Media fills the viewer without scrolling: a video or image is shown whole. */
 .artifact-image, .artifact-video { width: fit-content; min-width: min(480px, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
@@ -5927,10 +5944,11 @@ a.store-need:hover { color: var(--accent); text-decoration: underline; }
 /* The Files tray: an upload (or a slow change) from its first moment to what landed. */
 .files-trays { position: fixed; right: 18px; bottom: 18px; z-index: 98; display: flex; flex-direction: column; gap: 8px;
   width: min(340px, calc(100vw - 36px)); pointer-events: none; }
-.files-tray { pointer-events: auto; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
+.files-tray { position: relative; overflow: hidden; pointer-events: auto; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
   box-shadow: var(--shadow); font-size: var(--fs-13); animation: rise .2s ease; }
 .files-tray-head { display: flex; align-items: center; gap: 8px; }
 .files-tray-title { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-tray.done .dwell-bar { color: var(--merged, var(--accent)); }
 .files-tray.done .files-tray-title::before { content: "✓"; margin-right: 6px; color: var(--merged, var(--accent)); }
 .files-tray.failed { border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); }
 .files-tray.failed .files-tray-title { color: var(--danger); white-space: normal; }

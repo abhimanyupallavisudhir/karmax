@@ -46,6 +46,7 @@ import { isIP } from 'node:net';
 import { sameRepository } from '../world/repository-identity.js';
 import { hostedRepositoryUrl, landsByPushOnTavya, parseHostedUrl, type HostedRepositoryState } from '../domain/hosted-repository.js';
 import { pinTarget, workingFolder, worldCheckoutNames } from '../domain/world-location.js';
+import { ensureUndispatchedEventsIndex } from './project-events-index.js';
 import { CHECKED_JSON_COLUMNS, isPostgresTarget, jsonText, openSqlDatabase, storableJsonText, type SqlDatabase } from './sql.js';
 import { watchAuthorityWrites } from './authorization-epoch.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
@@ -277,6 +278,11 @@ function conversationSupersedes(stored: string, reference: string): boolean {
   const a = revision(stored), b = revision(reference);
   return Boolean(a && b && a.run === b.run && a.n >= b.n);
 }
+
+/** The pseudo-run of conversations the platform stores for a replacement run
+ * (`publishLifecycleConversation`): `lifecycle-<uuid>:0`. */
+const LIFECYCLE_CONVERSATION = 'lifecycle-';
+const isLifecycleConversation = (reference: string) => reference.startsWith(LIFECYCLE_CONVERSATION);
 
 /** A task's accepted publication position plus the runs it has moved past. */
 interface ViewOrderState { runId: string; seq: number; revision: number; retired: string[] }
@@ -1971,6 +1977,10 @@ export class Store {
     }
     // A task's searchable history (wiki features/history-search): derived, indexed on demand.
     for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
+    // Its steps are read once more, the agent's notes on the way with them (wiki features/conversation-find).
+    const historyStateCols = await this.db.prepare('PRAGMA table_info(task_history_state)').all() as { name: string }[];
+    if (!historyStateCols.some(column => column.name === 'narration'))
+      await this.db.exec('ALTER TABLE task_history_state ADD COLUMN narration INTEGER NOT NULL DEFAULT 0');
     if (!(await this.kvGet('migration:unset-max-prices'))) {
       await this.clearUnsetMaxPrices();
       await this.kvSet('migration:unset-max-prices', '1');
@@ -2113,6 +2123,9 @@ export class Store {
       await this.db.exec('ALTER TABLE project_events ADD COLUMN dispatchedCount INTEGER NOT NULL DEFAULT 0');
       await this.db.exec('UPDATE project_events SET dispatchedCount=1 WHERE dispatchedAt IS NOT NULL');
     }
+    // The trigger scheduler's poll reads only pending events through a partial index (#1666): made here
+    // on SQLite; on PostgreSQL CONCURRENTLY beside the boot (src/main.ts), never holding back inserts.
+    if (this.db.dialect !== 'postgres') await ensureUndispatchedEventsIndex(this.db);
     const eventClaimCols = await this.db.prepare('PRAGMA table_info(project_event_claims)').all() as { name: string }[];
     if (!eventClaimCols.some(column => column.name === 'gated')) await this.db.exec('ALTER TABLE project_event_claims ADD COLUMN gated INTEGER NOT NULL DEFAULT 0');
     // What its gate said about a run it let start (a skip says it in \`reason\`).
@@ -6186,7 +6199,10 @@ export class Store {
       const candidate = k.slice(prefix.length);
       const held = position(candidate);
       if (candidate === reference || retain.includes(candidate) || !held) continue;
-      if ((held.runId === own?.runId && held.revision < own.revision) || retired.has(held.runId))
+      // A conversation the platform handed a replacement run is read only by
+      // that run, which retains it while it builds on it.
+      if ((held.runId === own?.runId && held.revision < own.revision) || retired.has(held.runId)
+        || (isLifecycleConversation(candidate) && held.runId !== own?.runId))
         (await this.db.prepare('DELETE FROM kv WHERE k=?').run(k));
     }
   }
@@ -6196,6 +6212,34 @@ export class Store {
   private async settleRequests(projectId: string, taskId: string, status: string): Promise<void> {
     const organizationId = (await this.getProject(projectId))?.organizationId ?? 'org_personal';
     (await settleTaskRequests(this, organizationId, taskId, status));
+  }
+
+  /** A stored conversation publication (`view-conversation:<task>:<ref>`), if
+   * it is still kept: one a run named as holding its conversation. */
+  async conversationSnapshot(taskId: string, reference: string): Promise<Pick<TaskView, 'messages' | 'transcripts'> | undefined> {
+    const json = (await this.kvGetAsync(`view-conversation:${taskId}:${reference}`));
+    return json === undefined ? undefined : JSON.parse(json);
+  }
+
+  /**
+   * The conversation a replacement run starts from (a stage move, an
+   * escalation, a recovery), stored as the task's conversation under a new
+   * reference that the run loads page by page and builds on. Never inline in
+   * the run's start: a long conversation exceeds Temporal's payload limits.
+   * The runs it replaces must be retired first (`retireViewRun`): a late
+   * publication of theirs would drop it before the new run has read it.
+   */
+  async publishLifecycleConversation(taskId: string, conversation: Pick<TaskView, 'messages' | 'transcripts'>): Promise<string> {
+    const reference = `${LIFECYCLE_CONVERSATION}${crypto.randomUUID()}:0`;
+    const json = JSON.stringify({ messages: conversation.messages, transcripts: conversation.transcripts });
+    return this.db.transaction(async () => {
+      (await this.lockTask(taskId));
+      (await this.kvSet(`view-conversation:${taskId}:${reference}`, json));
+      (await this.db.prepare('UPDATE tasks SET conversation=?, conversationRef=? WHERE id=?').run(json, reference, taskId));
+      (await this.db.prepare('DELETE FROM kv WHERE k=?').run(`retention:view:${taskId}`));
+      (await this.dropSupersededSnapshots(taskId, reference, []));
+      return reference;
+    });
   }
 
   /** Does the task's stored conversation make `reference`'s snapshot unnecessary
@@ -16061,6 +16105,8 @@ function rowToInbox(r: any): InboxItem {
     taskId: r.taskId, kind: r.kind, urgency: URGENCY_LEVELS[Number(r.urgency ?? urgencyRank('normal'))] ?? 'normal',
     unread: Boolean(r.unread), actionable: Boolean(r.actionable),
     createdAt: r.createdAt, readAt: r.readAt ?? undefined,
+    // Listed only once its hold ended (NOT_HELD): that is when the person was first shown it.
+    ...(r.heldUntil != null && Number(r.heldUntil) > Number(r.createdAt) ? { listedAt: Number(r.heldUntil) } : {}),
     ...(r.subject ? { subject: JSON.parse(r.subject) } : {}) };
 }
 

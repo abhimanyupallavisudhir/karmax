@@ -153,7 +153,7 @@ function constant(name) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no overflow on small phones');
     // The real loader: one badge over every organization, whichever page is open:
     // For me's tasks everywhere (the server's count) and every notice.
-    await page.addScriptTag({ content: ['loadInbox', 'linkedInboxItem', 'inboxState', 'inboxArrivals', 'spaceOut', 'scheduleHomeRefresh'].map(fn).join('\n') + '\nconst automatic = (_name, run) => run(); let homeRefreshTimer = null; const HOME_REFRESH_MS = 10; function refreshForMeCounts() {} function readAsksOnScreen() {} async function checkMissedAlert() {} function refreshListQuietly() {}' });
+    await page.addScriptTag({ content: ['loadInbox', 'linkedInboxItem', 'inboxState', 'inboxArrivals', 'inboxListedAt', 'arrivalGroup', 'spaceOut', 'scheduleHomeRefresh'].map(fn).join('\n') + '\nconst automatic = (_name, run) => run(); let homeRefreshTimer = null; const HOME_REFRESH_MS = 10; function refreshForMeCounts() {} function readAsksOnScreen() {} async function checkMissedAlert() {} function refreshListQuietly() {}' });
     await page.evaluate(() => {
       document.body.insertAdjacentHTML('afterbegin', '<a id="bell"><span id="bell-badge"></span></a>');
       S.organizations = [{ id: 'personal' }, { id: 'team' }];

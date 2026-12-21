@@ -23,6 +23,7 @@ import { findFreePortFrom } from '../src/util/ports.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { bundledExtensionId } from '../src/auth/browser-extension-ids.js';
 import { newId } from '../src/util/id.js';
+import manifest from '../browser-extension/manifest.json' with { type: 'json' };
 
 const EXTENSION = path.resolve('browser-extension');
 const SHOTS = process.env.KARMAX_SHOTS;
@@ -640,7 +641,7 @@ it('a VPN switch silently kills its socket: it notices within a minute, says so,
     const dropAt = history.findIndex((e: any) => e.event === 'closed' && e.closer === 'tavya' && e.reason === 'heartbeat');
     expect(dropAt).toBeGreaterThan(0);
     expect(history[dropAt - 1]).toMatchObject({ event: 'online' });
-    expect(history[dropAt]).toMatchObject({ grant: expect.any(String), device: expect.any(String), browser: expect.any(String), version: '1.3.0', code: 1006 });
+    expect(history[dropAt]).toMatchObject({ grant: expect.any(String), device: expect.any(String), browser: expect.any(String), version: manifest.version, code: 1006 });
     expect(history[dropAt].heard).toBeLessThanOrEqual(switched + 1_000);
     // Profile → Browser shows it.
     const profilePage = await context.newPage();

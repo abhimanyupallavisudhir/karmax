@@ -4,6 +4,7 @@ import { authHosts } from './auth/origins.js';
 import { temporalConnectionFromEnv } from './temporal/connection-env.js';
 import { createExecutionServices } from './runtime/execution-services.js';
 import { watchProcessStalls } from './runtime/stall-watch.js';
+import { quietProcessReport } from './runtime/process-report.js';
 import { AsyncInterval } from './util/async-interval.js';
 import * as __asyncCollections from './util/async-collections.js';
 import path from 'node:path';
@@ -88,6 +89,8 @@ const DRAINING_GATEWAY_POOL_SIZE = 4;
  * rejection case, where the failure is confined to one awaited chain, is caught.
  */
 function installProcessGuards(): void {
+  // No diagnostic report a dependency asks for may resolve socket names on this loop (tavya-error e009eba06ae68e7e).
+  quietProcessReport();
   process.on('unhandledRejection', (reason) => {
     console.error('  ⚠ unhandled rejection (app kept running):', reason instanceof Error ? reason.stack ?? reason.message : reason);
     reportError({ kind: 'rejection', error: reason, where: 'gateway process' });
@@ -452,6 +455,14 @@ async function main() {
     const { convertOwnerLinksToLatest, filesPathCheck } = await import('./platform/file-links-latest.js');
     void convertOwnerLinksToLatest({ store, check: filesPathCheck(store, projectFiles), log: (line) => console.log(`  • ${line}`) })
       .catch((error: unknown) => console.warn(`[file links] the owner's links to Latest: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
+  }
+  // The trigger scheduler's index of pending events, built CONCURRENTLY on PostgreSQL beside the boot (#1666; SQLite: Store.create).
+  {
+    const { ensureUndispatchedEventsIndex } = await import('./store/project-events-index.js');
+    const started = Date.now();
+    void ensureUndispatchedEventsIndex(store.db)
+      .then((outcome) => { if (outcome === 'built') console.log(`  • project events: pending-events index built (${((Date.now() - started) / 1000).toFixed(1)} s, writes not held)`); })
+      .catch((error: unknown) => console.warn(`[project events] building the pending-events index: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
   }
   // Latest links follow their file through moves the activity log saw (src/platform/file-link-follow.ts): the log's old moves get
   // their old path hashed and indexed, in batches beside the boot (Latest links answer as unknown until it is done); once.

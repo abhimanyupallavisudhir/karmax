@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store/db.js';
 import { PersonDevices } from '../src/platform/person-devices.js';
+import { PersonBrowserRoutes } from '../src/gateway/person-browser-routes.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
@@ -560,6 +561,62 @@ describe('when the browser is away (tavya #1644: a VPN switch, an hour “connec
     expect(click).toMatchObject({ status: 'refused', code: 'reconnected' });
     expect(click.reason).toMatch(/may or may not have happened.*take_snapshot/);
     expect(f.sent.map((s) => s.name)).toEqual(['take_snapshot', 'take_snapshot', 'click']);
+  });
+
+  it('a Resume made in the extension while offline lifts that very stop when it reconnects; a newer stop made elsewhere stands (#1648)', async () => {
+    const f = await fixture();
+    const routes = new PersonBrowserRoutes({ store: f.store, service: f.service, hub: f.hub, grants: { get: async () => ({}) } as any, consoleHosts: () => ['tavya.io'] });
+    const events = routes.hubEvents();
+    await f.service.setStopped('ada', true, 'user:ada');
+    const stop = (await f.service.settings('ada')).stopped!;
+    // The stop's own time reaches the extension in its policy.
+    await f.service.welcome(f.browser, { id: 'ada', name: 'Ada' });
+    expect(f.broadcasts.at(-1)!.message.policy).toMatchObject({ stopped: true, stoppedAt: stop.at });
+    // A Resume naming another stop (one made since, elsewhere): still stopped.
+    await events.hello(f.browser, false, { resumed: { of: stop.at - 1 } });
+    expect((await f.service.settings('ada')).stopped).toBeTruthy();
+    // No Resume said: still stopped.
+    await events.hello(f.browser, false, {});
+    expect((await f.service.settings('ada')).stopped).toBeTruthy();
+    // The very stop it saw: lifted, and audited as the person's own.
+    await events.hello(f.browser, false, { resumed: { of: stop.at } });
+    expect((await f.service.settings('ada')).stopped).toBeUndefined();
+    expect(f.broadcasts.at(-1)!.message.policy).toMatchObject({ stopped: false });
+    expect((await f.store.auditRecent(10)).some((row: any) => row.action === 'person-browser.resume' && JSON.stringify(row.detail).includes('"offline":true'))).toBe(true);
+  });
+
+  it('fault injection (#1648): a click whose answer the drop lost is told from the browser’s receipt, never sent twice; no receipt → check the page; never sent → sent', async () => {
+    const f = await fixture();
+    const task = await f.task('ada');
+    f.browser.receipts = true;
+    const receipts = new Map<string, any>();
+    const asked: string[] = [];
+    f.hub.receipt = async (_connection: any, of: string) => { asked.push(of); return receipts.get(of); };
+    const ids: string[] = [];
+    const commandOn = f.hub.commandOn;
+    f.hub.commandOn = async (connection: any, command: any, ms: number, id: string) => { ids.push(id); return commandOn(connection, command, ms, id); };
+    // 1. The click ran, its answer went into the dead socket: the receipt is the answer, and nothing is sent again.
+    let drop: 'acted' | 'lost' | 'unsent' | undefined = 'acted';
+    f.respondWith((command) => {
+      const now = drop; drop = undefined;
+      if (now === 'acted') { receipts.set(ids.at(-1)!, { ok: true, data: { page_id: 1, url: 'https://shop.example.com/', site: 'example.com', clicked: 'Go' } }); }
+      if (now) return { ok: false, error: 'The browser disconnected', code: 'offline', ...(now === 'unsent' ? { unsent: true } : {}) };
+      return { ok: true, data: { page_id: 1, url: 'https://shop.example.com/', site: 'example.com', clicked: String(command.args.uid) } };
+    });
+    expect(await f.run(task.id, 'click', { page_id: 1, uid: '1' })).toMatchObject({ status: 'done', clicked: 'Go' });
+    expect(f.sent.map((s) => s.name)).toEqual(['click']);
+    expect(asked).toEqual([ids[0]]);
+    // 2. No receipt (never received, or cut off mid-run): not sent again; the agent checks the page.
+    drop = 'lost';
+    const lost = await f.run(task.id, 'click', { page_id: 1, uid: '2' }) as any;
+    expect(lost).toMatchObject({ status: 'refused', code: 'reconnected' });
+    expect(lost.reason).toMatch(/Check the page \(take_snapshot\) before repeating it/);
+    expect(f.sent.map((s) => s.name)).toEqual(['click', 'click']);
+    // 3. The socket was already closed, so nothing was sent: it goes to the browser that is back, once.
+    drop = 'unsent';
+    expect(await f.run(task.id, 'click', { page_id: 1, uid: '3' })).toMatchObject({ status: 'done', clicked: '3' });
+    expect(f.sent.map((s) => s.name)).toEqual(['click', 'click', 'click', 'click']);
+    expect(asked).toHaveLength(2);
   });
 
   it('keeps every connect and drop (account, profile, close code and reason, how long it was up), and “Last seen” is when it was last heard', async () => {

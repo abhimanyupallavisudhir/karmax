@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -35,6 +36,8 @@ let localArea: Record<string, any>;
 let sessionArea: Record<string, any>;
 let fetches: Array<{ url: string; init: RequestInit }>;
 let fetchAnswer: (url: string, init: RequestInit) => Promise<Response>;
+/** Chrome APIs a test answers itself (dotted path → value), over the stand-in's defaults. */
+let overrides: Record<string, unknown>;
 
 /** A `chrome` whose every API exists: events record their listeners; storage and the bits connect() reads are real. */
 function fakeChrome() {
@@ -58,6 +61,7 @@ function fakeChrome() {
     get(_target, key) {
       if (typeof key === 'symbol' || key === 'then') return undefined;
       const next = path ? `${path}.${key}` : key;
+      if (next in overrides) return overrides[next];
       if (next in known) return known[next];
       if (key === 'addListener') return (fn: Listener) => { (listeners[path] ??= []).push(fn); };
       return make(next);
@@ -95,7 +99,10 @@ beforeEach(() => {
   listeners = {};
   sessionArea = {};
   fetches = [];
+  overrides = {};
   fetchAnswer = async () => new Response('{}', { status: 500 });
+  // The backoff's jitter at its top (each wait = the whole backoff), unless a test says otherwise.
+  vi.spyOn(Math, 'random').mockReturnValue(1);
   for (const key of ['chrome', 'WebSocket', 'self', 'fetch']) saved[key] = (globalThis as any)[key];
   Object.assign(globalThis, {
     chrome: fakeChrome(), WebSocket: FakeSocket, self: new EventTarget(),
@@ -105,6 +112,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   for (const [key, value] of Object.entries(saved)) {
     if (value === undefined) delete (globalThis as any)[key]; else (globalThis as any)[key] = value;
   }
@@ -225,5 +233,212 @@ describe('the extension notices a dead connection (tavya #1644)', () => {
     expect(fetches).toHaveLength(2);
     expect(FakeSocket.all).toHaveLength(1);
     expect(FakeSocket.all[0]!.protocols).toEqual(['tavya-browser.v1', 'tva_new']);
+  });
+});
+
+/** A message from the popup, answered as the popup would be. */
+async function popupSays(message: Record<string, unknown>): Promise<Record<string, any>> {
+  const [onMessage] = listeners['runtime.onMessage']!;
+  return new Promise((resolve) => onMessage!(message, { id: 'ext', url: 'chrome-extension://ext/popup.html' }, resolve));
+}
+
+describe('the extension comes back by itself, and nothing is done twice (tavya #1648)', () => {
+  it('every reconnect waits a random moment within the backoff (at least 0.5 s), so browsers dropped together spread out', async () => {
+    const close = async (ws: FakeSocket, code = 1006) => { ws.readyState = 3; ws.onclose?.({ code }); await vi.advanceTimersByTimeAsync(0); };
+    vi.mocked(Math.random).mockReturnValue(0);
+    await start();
+    await close(FakeSocket.all[0]!);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(FakeSocket.all).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.all).toHaveLength(2);
+    // Half-way into a 2 s backoff: 1.25 s.
+    vi.mocked(Math.random).mockReturnValue(0.5);
+    await close(FakeSocket.all[1]!);
+    await vi.advanceTimersByTimeAsync(1_249);
+    expect(FakeSocket.all).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.all).toHaveLength(3);
+  });
+
+  it('tavya restarting (a deploy, 1012) spreads the return over the first 8 s, and a welcome resets it', async () => {
+    await start();
+    await welcomed(FakeSocket.all[0]!);
+    const ws = FakeSocket.all[0]!;
+    ws.readyState = 3;
+    ws.onclose?.({ code: 1012 });
+    await vi.advanceTimersByTimeAsync(7_999);
+    expect(FakeSocket.all).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.all).toHaveLength(2);
+    await welcomed(FakeSocket.all[1]!);
+    FakeSocket.all[1]!.readyState = 3;
+    FakeSocket.all[1]!.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(FakeSocket.all).toHaveLength(3);
+  });
+
+  it('says it keeps receipts; a command that acted, answered into a dead socket, is told from its receipt on the next one — a read keeps none', async () => {
+    await start();
+    const first = FakeSocket.all[0]!;
+    await welcomed(first);
+    expect(first.sent[0]).toMatchObject({ type: 'hello', capabilities: { credentials: 1, receipts: 1 } });
+    first.from({ type: 'command', id: 'cmd-1', name: 'close_page', args: { page_id: 7 }, task: { id: 'task_1', num: 1 } });
+    first.from({ type: 'command', id: 'cmd-2', name: 'list_pages', args: {}, task: { id: 'task_1', num: 1 } });
+    await vi.advanceTimersByTimeAsync(0);
+    const answered = first.sent.find((m) => m.type === 'result' && m.id === 'cmd-1');
+    expect(answered).toBeTruthy();
+    // The route dies (nothing more heard); the heartbeat drops it, and the next socket is asked.
+    await vi.advanceTimersByTimeAsync(61_000);
+    const second = FakeSocket.all.at(-1)!;
+    expect(second).not.toBe(first);
+    await welcomed(second);
+    for (const of of ['cmd-1', 'cmd-2', 'never-sent']) second.from({ type: 'result-of', id: `q-${of}`, of });
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = (of: string) => second.sent.find((m) => m.type === 'result' && m.id === `q-${of}`);
+    expect(asked('cmd-1')).toEqual({ type: 'result', id: 'q-cmd-1', ok: true, data: { receipt: 'done', answer: answered } });
+    expect(asked('cmd-2')!.data).toEqual({ receipt: 'unknown' });
+    expect(asked('never-sent')!.data).toEqual({ receipt: 'unknown' });
+  });
+
+  it('a receipt that cannot be written never swallows the answer: the command runs, answers, and a later result-of says unknown', async () => {
+    await start();
+    const ws = FakeSocket.all[0]!;
+    await welcomed(ws);
+    // The task's page 7 is tab 7 in its group; closing it is a command that acts.
+    sessionArea.agents = { tabs: { 7: { taskId: 'task_1', pageId: 7 } }, tasks: { task_1: { groupId: 3, selected: 7 } }, windowId: 1 };
+    const removed: number[] = [];
+    overrides['tabs.get'] = async (id: number) => ({ id, groupId: 3 });
+    overrides['tabs.remove'] = async (id: number) => { removed.push(id); };
+    overrides['debugger.sendCommand'] = async (_target: unknown, method: string) => (method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'main' } } } : {});
+    // Session storage refuses the receipts (its quota is full); everything else is written as usual.
+    const session = (globalThis as any).chrome.storage.session;
+    const set = session.set;
+    overrides['storage.session'] = { ...session, set: async (values: Record<string, unknown>) => {
+      if ('receipts' in values) throw new Error('QUOTA_BYTES quota exceeded');
+      return set(values);
+    } };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    ws.from({ type: 'command', id: 'cmd-1', name: 'close_page', args: { page_id: 7 }, task: { id: 'task_1', num: 1 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(removed).toEqual([7]);
+    expect(ws.sent.find((m) => m.type === 'result' && m.id === 'cmd-1')).toEqual({ type: 'result', id: 'cmd-1', ok: true, data: { closed: 7 } });
+    expect(sessionArea.receipts).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('receipt running of cmd-1 not kept'), expect.any(Error));
+    // No receipt: tavya is told 'unknown' (the agent checks the page), never that it can send the click again.
+    ws.from({ type: 'result-of', id: 'q-1', of: 'cmd-1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.sent.find((m) => m.type === 'result' && m.id === 'q-1')!.data).toEqual({ receipt: 'unknown' });
+    // Receipts that cannot even be read answer the same, and still answer.
+    overrides['storage.session'] = { ...session, get: async (keys?: string | string[]) => {
+      if (keys === 'receipts') throw new Error('storage unavailable');
+      return session.get(keys);
+    } };
+    ws.from({ type: 'result-of', id: 'q-2', of: 'cmd-1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.sent.find((m) => m.type === 'result' && m.id === 'q-2')).toEqual({ type: 'result', id: 'q-2', ok: true, data: { receipt: 'unknown' } });
+  });
+
+  it('keeps the last 50 receipts only', async () => {
+    await start();
+    const ws = FakeSocket.all[0]!;
+    await welcomed(ws);
+    for (let i = 0; i < 55; i++) {
+      ws.from({ type: 'command', id: `cmd-${i}`, name: 'close_page', args: { page_id: 7 }, task: { id: 'task_1', num: 1 } });
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(Object.keys(sessionArea.receipts)).toHaveLength(50);
+    expect(sessionArea.receipts['cmd-4']).toBeUndefined();
+    expect(sessionArea.receipts['cmd-54']).toMatchObject({ state: 'done' });
+  });
+
+  it('a Resume made while tavya was out of reach is said in the next hello, naming the stop it lifts; tavya’s answer settles it', async () => {
+    await start();
+    const first = FakeSocket.all[0]!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(0);
+    first.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 1234 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localArea.stopped).toBe(true);
+    // The route dies; the person clicks Resume meanwhile (nothing is sent into the dead socket).
+    await vi.advanceTimersByTimeAsync(61_000);
+    const sentBefore = first.sent.length;
+    expect(await popupSays({ type: 'resume' })).toEqual({ ok: true });
+    expect(first.sent).toHaveLength(sentBefore);
+    expect(localArea).toMatchObject({ stopped: false, resumed: { of: 1234 } });
+    const second = FakeSocket.all.at(-1)!;
+    second.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second.sent[0]).toMatchObject({ type: 'hello', stopped: false, resumed: { of: 1234 } });
+    second.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: false } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localArea.resumed).toBeUndefined();
+    expect(localArea.stopped).toBe(false);
+  });
+
+  it('a newer stop made elsewhere wins over a Resume made away: tavya still says stopped, and it stops again', async () => {
+    await start();
+    const first = FakeSocket.all[0]!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(0);
+    first.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 1234 } });
+    await vi.advanceTimersByTimeAsync(61_000);
+    await popupSays({ type: 'resume' });
+    const second = FakeSocket.all.at(-1)!;
+    second.open();
+    await vi.advanceTimersByTimeAsync(0);
+    second.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 5678 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localArea).toMatchObject({ stopped: true });
+    expect(localArea.resumed).toBeUndefined();
+  });
+
+  it('a socket closing fails what waited on it at once, not at its time limit', async () => {
+    await start();
+    const ws = FakeSocket.all[0]!;
+    await welcomed(ws);
+    const answer = popupSays({ type: 'handover-list' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.sent.find((m) => m.type === 'request' && m.op === 'handover-list')).toBeTruthy();
+    ws.readyState = 3;
+    ws.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await answer).toEqual({ error: 'Not connected to tavya' });
+  });
+
+  it('a sign-in being given is sent once more after a drop, under the same giveId, and only once', async () => {
+    const sites = readFileSync(new URL('../browser-extension/lib/sites.json', import.meta.url), 'utf8');
+    fetchAnswer = async (url) => url.endsWith('/lib/sites.json') ? new Response(sites, { status: 200 }) : new Response('{}', { status: 500 });
+    overrides['permissions.contains'] = async () => true;
+    overrides['cookies.getAll'] = async () => [{ name: 'sid', value: 'v', domain: '.shop.example', path: '/', secure: true, httpOnly: true,
+      sameSite: 'lax', hostOnly: false, session: false, expirationDate: Date.now() / 1000 + 3600, storeId: '0' }];
+    await start();
+    const first = FakeSocket.all[0]!;
+    await welcomed(first);
+    sessionArea.handover = { id: 'h1', at: Date.now(), site: 'shop.example', taskId: 'task_1', num: 1, scope: 'mine', tabId: 5 };
+    const outcome = popupSays({ type: 'handover-give' });
+    await vi.advanceTimersByTimeAsync(0);
+    const gives = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'request' && m.op === 'handover-give');
+    expect(gives(first)).toHaveLength(1);
+    const { giveId } = gives(first)[0]!;
+    expect(giveId).toEqual(expect.any(String));
+    // The answer is lost with the socket; the give waits for tavya to come back, then goes again.
+    first.readyState = 3;
+    first.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = FakeSocket.all.at(-1)!;
+    expect(second).not.toBe(first);
+    await welcomed(second);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(gives(second)).toHaveLength(1);
+    expect(gives(second)[0]).toMatchObject({ giveId, taskId: 'task_1', site: 'shop.example', scope: 'mine' });
+    second.from({ type: 'response', id: gives(second)[0]!.id, ok: true, data: { given: { id: 'vi_1' } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await outcome).toMatchObject({ given: { id: 'vi_1' }, cookies: 1 });
+    // A second drop after the answer sends nothing more.
+    second.readyState = 3;
+    second.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(FakeSocket.all.flatMap(gives)).toHaveLength(2);
   });
 });
