@@ -10,7 +10,7 @@ import type { Store } from '../src/store/db.js';
 
 /**
  * Autonomy phase 3 (wiki features/autonomy § What agents did as you, § Stop all,
- * § Burst brake; design planned/autonomy): the log of what agents did without
+ * § Burst brake; design features/autonomy): the log of what agents did without
  * asking, Stop all on every surface, and the burst brake (decide()'s step 5) —
  * on SQLite and PostgreSQL for every new query.
  */

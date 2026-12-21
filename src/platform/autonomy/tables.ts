@@ -6,7 +6,7 @@
  * cached in this process and dropped on every write here (a second app, during
  * a deploy drain, sees another's write within `CACHE_MS`).
  *
- * Agents may tighten, never loosen (planned/autonomy § Decisions 6): a write
+ * Agents may tighten, never loosen (features/autonomy § Decisions 6): a write
  * that is not `isTighter` needs `mayLoosen`, which only an interactive person
  * session (their console or CLI) has; the routes decide that.
  */
@@ -26,7 +26,7 @@ export class LooseningRefused extends Error {
 
 /**
  * A Do on Security or Lending at an organization's or project's table by anyone but an owner of the organization in
- * their own session (planned/autonomy § Decisions 2): never an agent, an admin, a card's shortcut or the migration.
+ * their own session (features/autonomy § Decisions 2): never an agent, an admin, a card's shortcut or the migration.
  */
 export class OwnerDoRefused extends Error {
   constructor(readonly rows: Row[]) {

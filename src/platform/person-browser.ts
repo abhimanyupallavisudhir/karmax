@@ -90,7 +90,7 @@ const decisionPrefix = (userId: string) => `person-browser:authorizer:${userId}:
 export const siteOkKey = (owner: string, taskId: string, site: string) => `person-browser:site-ok:${owner}:${taskId}:${site}`;
 /** A task's agents paused in a person's browser (a policy breach; phase 3's burst brake): one ask to resume. */
 export const pausedKey = (owner: string, taskId: string) => `autonomy:paused:browser:${owner}:${taskId}`;
-/** Policy breaches counted (planned/autonomy § Old extensions (b)), per organization and in all. */
+/** Policy breaches counted (features/autonomy § Browser), per organization and in all. */
 export const breachKey = (organizationId?: string) => organizationId ? `autonomy:breaches:${organizationId}` : 'autonomy:breaches';
 /** A person's own count (Profile → Autonomy shows it). */
 export const personBreachKey = (userId: string) => `autonomy:breaches:user:${userId}`;

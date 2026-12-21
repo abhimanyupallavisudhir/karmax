@@ -1,5 +1,5 @@
 /**
- * Autonomy (wiki features/autonomy; design: planned/autonomy): one table per
+ * Autonomy (wiki features/autonomy): one table per
  * person saying what agents acting for them may do without asking. Pure: no
  * I/O, so the server, tests and the console's model agree.
  *
@@ -22,7 +22,7 @@ export const PRESETS_ORDER = ['careful', 'balanced', 'delegated', 'full'] as con
 export type Preset = typeof PRESETS_ORDER[number];
 export type Table = Record<Row, Cell>;
 
-/** The four presets (planned/autonomy § Rows). Money is never `authorizer`: a payment from the person's money is theirs. */
+/** The four presets (features/autonomy § The table). Money is never `authorizer`: a payment from the person's money is theirs. */
 export const PRESETS: Readonly<Record<Preset, Readonly<Table>>> = {
   careful: { read: 'do', act: 'ask', sensitive: 'ask', security: 'ask', money: 'ask', lending: 'ask' },
   balanced: { read: 'do', act: 'do', sensitive: 'ask', security: 'ask', money: 'ask', lending: 'ask' },
@@ -36,7 +36,7 @@ export const DEFAULT_PRESET: Preset = 'balanced';
 export type ScopeKind = 'user' | 'organization' | 'project';
 /**
  * An organization's or a project's presets: a person's, except that Full keeps the Authorizer (the organization's or
- * project's judge) on Security and Lending (planned/autonomy § Decisions 2) — with Do, every member's agent would take
+ * project's judge) on Security and Lending (features/autonomy § Decisions 2) — with Do, every member's agent would take
  * maintainer-level permissions and organization secrets unchecked. Only an owner, as a person, may set those cells to Do.
  */
 export const ORG_PRESETS: Readonly<Record<Preset, Readonly<Table>>> = {
@@ -339,7 +339,7 @@ function exceptionsTighter(before: AutonomySettings, after: AutonomySettings, ta
 
 /**
  * What `after` loosens compared with `before`, in words (for a refusal), or undefined when it is no
- * looser anywhere (planned/autonomy § Decisions 6): the preset may only move stricter, the table
+ * looser anywhere (features/autonomy § Decisions 6): the preset may only move stricter, the table
  * may only tighten row by row, turning the burst brake off is loosening, and every place keeps a
  * cell at least as strict. One evaluation: callers ask this once per change.
  */

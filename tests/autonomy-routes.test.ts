@@ -7,7 +7,7 @@ import { keepCard } from '../src/platform/autonomy/cards.js';
 
 /**
  * Autonomy through the gateway with real sessions (wiki features/autonomy § API;
- * planned/autonomy § Decisions 6): the person loosens and tightens their own
+ * features/autonomy § Decisions 6): the person loosens and tightens their own
  * table from their session; an agent acting for them may tighten, never loosen,
  * on every write route (the table, exceptions, the burst brake, Undo, a task's
  * field, card shortcuts, sharing, a card's cap), and its change is logged with

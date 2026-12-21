@@ -1,6 +1,5 @@
 /**
- * Apps for decide() (wiki features/autonomy § Apps; design planned/autonomy §
- * Classifiers): which app an account is, and which row a tool call of it is.
+ * Apps for decide() (wiki features/autonomy § Surfaces): which app an account is, and which row a tool call of it is.
  * Pure: the catalogue is tavya-kept data (app-catalogue.json); sites.json
  * stays the one source of "sensitive" for the browser and apps alike.
  *

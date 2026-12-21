@@ -242,4 +242,22 @@ describe.each(storeBackends)('organization and project tables on $name', ({ open
     expect(last).toMatchObject({ verdict: 'ask', cause: 'brake', decider: { kind: 'person', userId: 'ada' } });
     expect(cards.length).toBe(1);
   });
+
+  it('the preset for new members reaches someone who joins after it was set (the store’s join hook, after its commit)', async () => {
+    const store = await open();
+    const organization = await store.createOrganization({ name: 'Joiners', ownerUserId: 'owner' });
+    const autonomy = createAutonomy(store);
+    const tables = autonomy.deps.tables;
+    await store.setOrganizationMembership(organization.id, 'early', 'member');
+    await tables.change({ kind: 'organization', id: organization.id }, (s) => ({ ...s, newMembers: 'careful' }), asAdmin);
+    await store.setOrganizationMembership(organization.id, 'late', 'member');
+    await expect.poll(async () => { tables.forget(); return (await tables.get({ kind: 'user', id: 'late' })).preset; }).toBe('careful');
+    expect(await tables.stored({ kind: 'user', id: 'early' })).toBe(false);
+    // A role change is no join: nothing is written again.
+    await tables.change({ kind: 'user', id: 'late' }, (s) => ({ ...s, preset: 'balanced' }), { by: 'user:late', via: 'profile', mayLoosen: true });
+    await store.setOrganizationMembership(organization.id, 'late', 'admin');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    tables.forget();
+    expect((await tables.get({ kind: 'user', id: 'late' })).preset).toBe('balanced');
+  });
 });

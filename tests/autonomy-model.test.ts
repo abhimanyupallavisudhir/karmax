@@ -16,7 +16,7 @@ import { Store } from '../src/store/db.js';
 
 /**
  * Autonomy's model, decide() and the migration (wiki features/autonomy; the
- * approved design planned/autonomy): pure tables and presets, isTighter, the
+ * approved design features/autonomy): pure tables and presets, isTighter, the
  * effective table (person, task, creating tasks), every preset × row on the
  * browser surface, the never-widen migration as a property test, and the
  * store (compare-and-set, history, Undo) on SQLite and PostgreSQL.
@@ -452,7 +452,7 @@ describe('decide() on the browser surface', () => {
 });
 
 /**
- * Never widen (planned/autonomy § Migration; the CEO's review): for random old
+ * Never widen (features/autonomy § Migration; the CEO's review): for random old
  * browser settings, every action decide() allows on the migrated table was
  * allowed before — opening a site, each kind of action on it, downloads and
  * uploads — with no exemption. The owner's Balanced is the one ruling that

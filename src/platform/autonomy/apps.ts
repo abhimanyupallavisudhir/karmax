@@ -1,6 +1,6 @@
 /**
  * Connected apps on decide() (wiki features/autonomy § Apps; design
- * planned/autonomy § Classifiers): every tool call of a person's app account
+ * features/autonomy § Surfaces): every tool call of a person's app account
  * (`execute_connection_tool`, ServiceConnections.execute), and every question
  * its server asks during one (MCP elicitation), is judged by the account
  * owner's table at the tool's row (app-catalogue.ts) — Gmail's send under

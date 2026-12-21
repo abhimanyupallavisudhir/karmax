@@ -3,7 +3,7 @@
  * every consequential action an agent took for a person without asking —
  * decide()'s allow of any row but Read on an outward action, whatever the
  * surface — and every change an agent made to the person's settings (a
- * tightening: agents never loosen, planned/autonomy § Decisions 6).
+ * tightening: agents never loosen, features/autonomy § Decisions 6).
  *
  * Writing never slows decide(): `record` only queues the row (and returns its
  * id at once); a timer writes the queue in one transaction (`FLUSH_MS`), and

@@ -1254,7 +1254,7 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
 
 
 /**
- * Old extensions never bypass a stricter table (planned/autonomy § Decisions;
+ * Old extensions never bypass a stricter table (features/autonomy § Decisions;
  * the CEO's conditions of 2026-12-18): the broadcast policy is the strictest
  * of every task attached to the browser, anything it cannot express asks the
  * server; (a) a stale policy is never looser — until the browser acknowledges

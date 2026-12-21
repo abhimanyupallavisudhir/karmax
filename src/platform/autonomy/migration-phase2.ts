@@ -1,6 +1,6 @@
 /**
  * Phase 2 migration of Autonomy (wiki features/autonomy § Migration; design
- * planned/autonomy § Migration, the CEO's never-widen rule): the settings
+ * features/autonomy § Migration, the CEO's never-widen rule): the settings
  * phase 2 replaces become each person's table, once, at boot.
  *
  * - A person's own things — vault items, cards, app accounts, their browsing

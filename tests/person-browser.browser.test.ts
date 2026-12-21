@@ -452,7 +452,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(declinedSite).toMatchObject({ status: 'refused', code: 'declined' });
   expect(declinedSite.reason).toMatch(/^Ada said no to mycreditunion\.example\./);
 
-  // 6. Downloads are Act (wiki planned/autonomy § Decisions 7): with Act on Ask me, a download from an agent's page is stopped.
+  // 6. Downloads are Act (wiki features/autonomy § Decisions 7): with Act on Ask me, a download from an agent's page is stopped.
   await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask', act: 'ask' } });
   const [, again] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
   const [downloaded] = await turn(tool({ action: 'click', uid: again.snapshot.match(/uid=(\d+) link "Invoice"/)?.[1] }));

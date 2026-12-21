@@ -1,7 +1,6 @@
 /**
  * decide() — the one place that answers "may this agent do this for its
- * person now?" (wiki features/autonomy § decide; design planned/autonomy §
- * decide()): allow | ask(decider) | block, in this order:
+ * person now?" (wiki features/autonomy § decide()): allow | ask(decider) | block, in this order:
  *
  * 1. Invariants no setting changes: tavya's own hosts and non-web addresses,
  *    the person's Stop all (`settings.stopped`, or a surface's own stop), a

@@ -1,6 +1,6 @@
 /**
  * A person's own things on decide() (wiki features/autonomy § Personal items;
- * design planned/autonomy mechanisms 4, 8 and 13): vault items, cards, app
+ * design features/autonomy § Surfaces): vault items, cards, app
  * accounts, their browsing relay and their browser.
  *
  * - Their own task uses one at its kind's use row (an item, the relay, the
