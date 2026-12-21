@@ -58,3 +58,32 @@ test('the MSIX carries the identity Partner Center reserved, and CI installs tha
   assert.ok(msix.includes(`Get-AppxPackage -Name '${config.appx.identityName}'`));
   assert.ok(msix.includes("'tavya.tavya_2jxewnp7h4kfp'"));
 });
+
+// Release notes (CHANGELOG.md, one "## <version>" section each): what the GitHub release says above its download line.
+const { releaseNotes } = require('../scripts/release-notes.cjs');
+const pkg = require('../package.json');
+
+test('a version\'s notes are its CHANGELOG section, and a version without one has none', () => {
+  const changelog = '# What\'s new\n\nIntro.\n\n## 2.0.0\n\n- **Two**: words.\n\n## 1.10.0\n\nTen.\n\n## 1.1.0\n\nOne.\n';
+  assert.equal(releaseNotes(changelog, '2.0.0'), '- **Two**: words.');
+  assert.equal(releaseNotes(changelog, '1.1.0'), 'One.');
+  // "1.1.0" is not a prefix match of "1.10.0", nor the reverse.
+  assert.equal(releaseNotes(changelog, '1.10.0'), 'Ten.');
+  assert.equal(releaseNotes(changelog, '1.1'), null);
+  assert.equal(releaseNotes(changelog, '3.0.0'), null);
+  assert.equal(releaseNotes('## 4.0.0\n\n\n', '4.0.0'), null, 'an empty section is no notes');
+  assert.equal(releaseNotes(changelog.replace(/\n/g, '\r\n'), '1.1.0'), 'One.', 'a Windows checkout');
+});
+
+test('this version has notes, and desktop.yml publishes them (refusing a release without, before building)', () => {
+  const changelog = fs.readFileSync(path.join(__dirname, '..', 'CHANGELOG.md'), 'utf8');
+  assert.ok(releaseNotes(changelog, pkg.version), `CHANGELOG.md has a "## ${pkg.version}" section`);
+  const linux = workflow.slice(workflow.indexOf('\n  linux:\n'), workflow.indexOf('\n  mac:\n'));
+  const notes = step('Release notes');
+  assert.ok(notes.at < workflow.indexOf('\n  mac:\n') && notes.at > workflow.indexOf('\n  linux:\n'), 'checked in the linux job');
+  assert.ok(linux.indexOf('- name: Release notes') < linux.indexOf('- name: Install the app'), 'before anything is built');
+  assert.match(notes.text, /node scripts\/release-notes\.cjs/);
+  const release = workflow.slice(workflow.indexOf('\n  release:\n'));
+  assert.match(release, /--notes-file /);
+  assert.doesNotMatch(release, /--notes "/);
+});

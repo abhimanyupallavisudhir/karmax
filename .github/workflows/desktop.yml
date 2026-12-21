@@ -56,9 +56,9 @@ on:
   push:
     # Branches are covered by their pull request run.
     branches: [master]
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
   pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
 
 permissions:
   contents: read
@@ -135,6 +135,16 @@ jobs:
             desktop/package-lock.json
       - id: version
         run: echo "version=$(node -p "require('./desktop/package.json').version")" >> "$GITHUB_OUTPUT"
+      # A release says what changed, in desktop/CHANGELOG.md's "## <version>": checked here, before anything is built.
+      - name: Release notes
+        if: github.event_name == 'workflow_dispatch' && inputs.release
+        working-directory: desktop
+        run: |
+          if ! node scripts/release-notes.cjs > "$RUNNER_TEMP/notes.md"; then
+            echo "::error title=No release notes::desktop/CHANGELOG.md has no \"## ${{ steps.version.outputs.version }}\" section. Add one (what a person sees) and run again."
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/notes.md"
       - name: Install the app
         working-directory: desktop
         run: npm ci --no-audit --no-fund
@@ -175,6 +185,10 @@ jobs:
       - name: The AppImage starts here, and a second launch hands over its link
         working-directory: desktop
         run: xvfb-run -a scripts/smoke-appimage.sh dist/*-x86_64.AppImage
+      # The built AppImage itself (fuses on, asar, AppRun), as a person uses it: two accounts signed in, each notified,
+      # switch, sign out of one, the other stays (also after a restart).
+      - name: The built app with several accounts (AppImage, end to end)
+        run: TAVYA_DESKTOP_APP="$(ls desktop/dist/*-x86_64.AppImage)" xvfb-run -a -s '-screen 0 1440x900x24' npx vitest run tests/desktop-packaged.electron.test.ts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tavya-desktop-linux
@@ -684,6 +698,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: desktop
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tavya-desktop-linux
@@ -719,8 +737,10 @@ jobs:
             exit 1
           fi
           (cd assets && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          # What's new (desktop/CHANGELOG.md's "## $VERSION", checked by the linux job), then the download line.
+          node desktop/scripts/release-notes.cjs "$VERSION" > "$RUNNER_TEMP/notes.md"
           # Never "latest": that stays the CLI's (src/cli/update.ts links releases/latest).
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SHA" --latest=false \
             --title "tavya for Mac, Windows and Linux $VERSION" \
-            --notes "Download: https://tavya.io/download — installed apps update themselves." \
+            --notes-file "$RUNNER_TEMP/notes.md" \
             assets/*
