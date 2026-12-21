@@ -69,9 +69,16 @@ it('the organization’s and a project’s Autonomy, the owner’s Do warning an
       await expect.poll(async () => tableOf(await tables.get({ kind: 'organization', id: org })).money).toBe('ask');
       await pane.locator('.autonomy-customized').waitFor();
       // The preset new members start with.
+      // Balanced or stricter only: an organization never makes a newcomer looser.
+      expect(await page.locator('[data-scope-new-members] option').evaluateAll((options: any[]) => options.map((o) => o.value))).toEqual(['careful', 'balanced']);
       await page.locator('[data-scope-new-members]').selectOption('careful');
       await expect.poll(async () => (await tables.get({ kind: 'organization', id: org })).newMembers).toBe('careful');
       await page.locator('[data-scope-autonomy="organization"] summary', { hasText: 'History' }).click();
+      // Each change reads on one line: on a phone, below when and who, at the row's full width.
+      const row = page.locator('[data-scope-autonomy="organization"] .browser-log-row').first();
+      await row.waitFor();
+      const [rowBox, whatBox] = [await row.boundingBox(), await row.locator(':scope > :nth-child(3)').boundingBox()];
+      expect(whatBox!.width / rowBox!.width).toBeGreaterThan(suffix === 'phone' ? 0.9 : 0.4);
       await centre(page, '#organization-autonomy');
       await page.waitForTimeout(200);
       await shoot(page, `org-table-${suffix}`);

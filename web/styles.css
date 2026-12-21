@@ -7210,3 +7210,11 @@ a.ask-always-item { text-decoration: none; }
 .scope-autonomy-warning { padding: 6px 10px; margin: 2px 0 4px; border-radius: 8px; background: var(--danger-weak); color: var(--danger); font-size: var(--fs-12h); }
 .scope-autonomy-warning::before { content: '⚠ '; }
 .scope-autonomy .browser-log-row { grid-template-columns: 5.5rem 4.5rem 1fr auto; }
+/* A phone: when and who on one line (with Undo), the change below at full width. */
+@media (max-width: 640px) {
+  .scope-autonomy .browser-log-row { grid-template-columns: auto 1fr auto; grid-template-areas: 'when who undo' 'what what what'; row-gap: 0; }
+  .scope-autonomy .browser-log-row > :nth-child(1) { grid-area: when; }
+  .scope-autonomy .browser-log-row > :nth-child(2) { grid-area: who; }
+  .scope-autonomy .browser-log-row > :nth-child(3) { grid-area: what; }
+  .scope-autonomy .browser-log-row > :nth-child(4) { grid-area: undo; }
+}
