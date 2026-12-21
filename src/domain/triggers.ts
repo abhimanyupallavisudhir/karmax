@@ -49,7 +49,9 @@ export interface ScheduleTrigger {
   kind: 'schedule';
   /** Standard 5-field cron (min hour dom month dow), evaluated in UTC. Recurring. */
   cron?: string;
-  /** One-shot absolute epoch-ms fire time (alternative to `cron`). */
+  /** One-shot absolute epoch-ms fire time (alternative to `cron`). Written as
+   *  epoch ms or an ISO 8601 date-time with a zone (`2027-11-18T10:00:00Z`);
+   *  `normalizeTriggers` reads the latter as the instant it names. */
   at?: number;
   /**
    * `true` (cron default): each fire spawns a fresh clone that runs immediately;
@@ -148,7 +150,30 @@ export const TERMINAL_STATUSES = ['done', 'failed', 'cancelled'] as const;
 export function normalizeTriggers(params: unknown): TaskTrigger[] {
   const raw = (params as { triggers?: unknown } | undefined)?.triggers;
   const arr = Array.isArray(raw) ? raw : raw ? [raw] : [];
-  return arr.filter(isTrigger);
+  return arr.filter(isTrigger).map(withScheduleTime);
+}
+
+/** An ISO 8601 date-time that names one instant: a date, a time and a zone. */
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+/**
+ * The instant a schedule's `at` names, in epoch ms: a finite number as it is, or
+ * an ISO 8601 date-time with a zone. Anything else (a date without a zone, whose
+ * instant depends on where it is read; prose; NaN) names none: `undefined`.
+ */
+export function scheduleTime(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value !== 'string' || !ISO_INSTANT.test(value.trim())) return undefined;
+  const ms = Date.parse(value.trim());
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/** A schedule's `at` as epoch ms when it names an instant; otherwise unchanged, for
+ *  `validateTriggers` to refuse (and `armAt` never to fire). Task #1591. */
+function withScheduleTime<T extends TaskTrigger>(trigger: T): T {
+  if (trigger.kind !== 'schedule' || trigger.at === undefined || typeof trigger.at === 'number') return trigger;
+  const at = scheduleTime(trigger.at);
+  return at === undefined ? trigger : { ...trigger, at };
 }
 
 /** The title of the runs a trigger starts, when it names them (an event trigger's `title`). */
@@ -174,7 +199,7 @@ export function isTrigger(t: unknown): t is TaskTrigger {
  *  answers to its position until the platform gives it one. */
 export function normalizeFollowUpTriggers(params: unknown): FollowUpTrigger[] {
   const raw = (params as { followUpTriggers?: unknown } | undefined)?.followUpTriggers;
-  const list = Array.isArray(raw) ? raw.filter(isTrigger) as FollowUpTrigger[] : [];
+  const list = Array.isArray(raw) ? (raw.filter(isTrigger) as FollowUpTrigger[]).map(withScheduleTime) : [];
   return list.map((trigger, index) => (trigger.id ? trigger : { ...trigger, id: `f${index}` }));
 }
 
@@ -258,6 +283,10 @@ export async function validateTriggers(triggers: TaskTrigger[], ctx: TriggerVali
       errs.push(...(await validateDependencyGraph(t.tasks ?? [], ctx)));
     } else if (t.kind === 'schedule') {
       if (!t.cron && t.at === undefined) errs.push('schedule trigger needs a cron expression or an `at` time');
+      // An `at` that names no instant was armed as `NaN`: a timer that fires at once (#1591).
+      else if (t.at !== undefined && scheduleTime(t.at) === undefined)
+        errs.push(`schedule trigger \`at\` must be a time: epoch milliseconds or an ISO 8601 date-time with a zone, `
+          + `e.g. "2027-11-18T10:00:00Z" (got ${JSON.stringify(t.at) ?? String(t.at)})`);
       // `cron` and `at` are alternatives, not a pair: `armSchedule` checks `at`
       // first and silently drops the cron, so the task fires once and then never
       // again despite showing a schedule. Reject the ambiguity instead.
