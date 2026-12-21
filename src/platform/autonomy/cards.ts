@@ -39,14 +39,17 @@ const cardKey = (kind: CardKind, id: string) => `autonomy-card:${kind}:${id}`;
  * Who decides a kept card: a person (`owner` is them), their Authorizer, or — an organization's or project's thing —
  * its people or judge (`organization`: `owner` is the organization, `scope` the table its “Always ▾” changes).
  */
-export type KeptCard = AutonomyCard & { decider: 'person' | 'authorizer' | 'organization'; owner: string; scope?: { kind: 'organization' | 'project'; id: string } };
-export async function keepCard(store: { kvSet(key: string, value: string): Promise<unknown> }, kind: CardKind, id: string, card: KeptCard): Promise<void> {
+export type KeptCard = AutonomyCard & { decider: 'person' | 'authorizer' | 'organization'; owner: string; scope?: { kind: 'organization' | 'project'; id: string };
+  /** An organization's card its judge may decide (an Authorizer cell where one approves requests); absent: its people only. */
+  byJudge?: true };
+export async function keepCard(store: { kvSet(key: string, value: string): unknown }, kind: CardKind, id: string, card: KeptCard): Promise<void> {
   await store.kvSet(cardKey(kind, id), JSON.stringify(card));
 }
 /** An organization's thing's card, as kept: its people (or judge) decide; its “Always ▾” is for those who may change its table. */
 export function orgCardModel(verdict: AskVerdict, action: Pick<Action, 'kind' | 'place' | 'resource' | 'why'>, organizationId: string): KeptCard {
   const scope = verdict.scope && verdict.scope.kind !== 'user' ? { kind: verdict.scope.kind, id: verdict.scope.id } : undefined;
-  return { ...askCardOf(verdict, action), shortcuts: scope ? verdict.shortcuts : [], decider: 'organization', owner: organizationId, ...(scope ? { scope } : {}) };
+  return { ...askCardOf(verdict, action), shortcuts: scope ? verdict.shortcuts : [], decider: 'organization', owner: organizationId, ...(scope ? { scope } : {}),
+    ...(verdict.decider.kind === 'organization' && verdict.decider.avatarId ? { byJudge: true as const } : {}) };
 }
 export async function keptCard(store: { kvGet(key: string): Promise<string | undefined | null> }, kind: CardKind, id: string): Promise<KeptCard | undefined> {
   const raw = await store.kvGet(cardKey(kind, id));

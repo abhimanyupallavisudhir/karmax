@@ -95,6 +95,11 @@ export interface AutonomySettings {
   stopped?: { by: string; at: number };
   /** An organization's: the preset a person who joins it afterwards starts with, when they have no table yet (absent: Balanced). */
   newMembers?: Preset;
+  /**
+   * An organization's or project's table with a Do on Security or Lending: the owner who set it (a user id). Lending's
+   * Do approves at once as them, within what they hold while they are still an owner; gone with the last such Do.
+   */
+  backedBy?: string;
   version: number;
   updatedAt: number;
   updatedBy: string;
@@ -228,13 +233,22 @@ export function cellAt(settings: Pick<AutonomySettings, 'preset' | 'cells' | 'ex
 /**
  * The cell at an organization's or project's thing (phase 4): as cellAt, but where no exception of the table covers
  * the place for this row and kind, the thing's own setting (`own`: a vault item's use/reveal policy) stands in for the
- * row — it is the thing's exception, kept on the thing.
+ * row — it is the thing's exception, kept on the thing — except where the row is Ask: that is an admin's cap on
+ * members' use of the organization's things, which no thing's own setting gets past.
  */
 export function cellAtThing(settings: Pick<AutonomySettings, 'preset' | 'cells' | 'exceptions'> & { scope?: { kind: ScopeKind } }, row: Row,
   place: (Place & { specific?: string }) | undefined, kind: ActionKind | undefined, own: ExceptionCell | undefined): ExceptionCell {
   const parts = cellParts(coveringOf(settings.exceptions, place), row, kind);
-  if (own !== undefined && !parts.block && !parts.best) return own;
+  if (own !== undefined && !parts.block && !parts.best) { const row_ = tableOf(settings)[row]; return row_ === 'ask' ? 'ask' : own; }
   return cellOfParts(parts, tableOf(settings), row, place?.specific?.length ?? 0);
+}
+
+/** Whether an organization's or project's table lets anything go on Security or Lending without a check (a cell or an exception Do). */
+export function hasOwnerDo(settings: AutonomySettings): boolean {
+  if (!isOrgScope(settings.scope.kind)) return false;
+  const table = tableOf(settings);
+  return OWNER_DO_ROWS.some((row) => table[row] === 'do')
+    || settings.exceptions.some((e) => e.cell === 'do' && (e.rows === '*' || e.rows.some((row) => OWNER_DO_ROWS.includes(row))));
 }
 
 /**
@@ -474,6 +488,7 @@ export function normalizeSettings(raw: unknown, scope: AutonomySettings['scope']
     if (!isPreset(value.newMembers)) throw new AutonomyValidationError('newMembers must be careful, balanced, delegated or full');
     if (value.newMembers !== DEFAULT_PRESET) out.newMembers = value.newMembers;
   }
+  if (isOrgScope(scope.kind) && typeof value.backedBy === 'string' && value.backedBy) out.backedBy = value.backedBy;
   const stopped = value.stopped as { by?: unknown; at?: unknown } | undefined;
   if (stopped && typeof stopped === 'object') out.stopped = { by: typeof stopped.by === 'string' ? stopped.by : '', at: Number(stopped.at) || 0 };
   out.version = Number.isInteger(value.version) ? value.version! : 0;

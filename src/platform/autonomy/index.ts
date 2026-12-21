@@ -5,7 +5,7 @@
  * creating task, their Authorizer, and what is left of a task's budget.
  */
 import type { Store } from '../../store/db.js';
-import { changeSummary, isTaskAutonomy, TASK_AUTONOMY_FIELD, type TaskAutonomy } from '../../domain/autonomy.js';
+import { changeSummary, defaultSettings, isTaskAutonomy, tableOf, TASK_AUTONOMY_FIELD, type TaskAutonomy } from '../../domain/autonomy.js';
 import { personalAvatar } from '../personal-owner.js';
 import { Autonomy, type MoneyLedger } from './decide.js';
 import { AutonomyTables } from './tables.js';
@@ -59,6 +59,9 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
   const tables = new AutonomyTables(store, {
     // Until the migration stores a person's table, their browser settings say what it is (never looser).
     fallback: async (scope) => {
+      // An organization's old switch off (kv auto-approve:organization:<org>) is its Lending Ask until its table is stored (phase 4).
+      if (scope.kind === 'organization')
+        return (await store.kvGet(`auto-approve:organization:${scope.id}`)) === 'disabled' ? { ...defaultSettings(scope), cells: { lending: 'ask' } } : undefined;
       if (scope.kind !== 'user') return undefined;
       const raw = await store.kvGet(`person-browser:settings:${scope.id}`);
       if (!raw) return OWNER_BALANCED.includes(scope.id) ? legacySettings(scope.id, undefined, { owner: true, at: 0 }).settings : undefined;
@@ -89,6 +92,12 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
   // The person switched the brake off: whatever it paused goes on (only they can; it is loosening).
   tables.onChange(async (scope, before, after) => {
     if (scope.kind === 'user' && before.burstBrake && !after.burstBrake) await brake.releaseAll(scope.id, `user:${scope.id}`);
+  });
+  // The organization's old switch follows its Lending row (Ask = off), for a release draining beside this one that reads it.
+  tables.onChange(async (scope, before, after) => {
+    if (scope.kind !== 'organization' || (tableOf(before).lending === 'ask') === (tableOf(after).lending === 'ask')) return;
+    if (tableOf(after).lending === 'ask') await store.kvSet(`auto-approve:organization:${scope.id}`, 'disabled');
+    else await store.kvDelete(`auto-approve:organization:${scope.id}`);
   });
   // What an agent changed in the person's settings is something it did as them (a tightening; agents never loosen): logged, with its Undo.
   tables.onChange((scope, before, after) => {

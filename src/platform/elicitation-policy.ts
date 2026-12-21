@@ -53,11 +53,21 @@ async function autonomousAccount(store: Pick<Store, 'kvGet'> & Partial<Pick<Stor
   try { projectId = (JSON.parse((await store.kvGet(CONNECTION_PREFIX + connectionId)) ?? '{}') as { ownerProjectId?: string }).ownerProjectId; }
   catch { return false; }
   if (!projectId) return false;
-  if (await store.kvGet(AUTONOMY_KEY(projectId))) return true;
+  if (await runsItself(store, projectId)) return true;
   const organizationId = (await store.getProject?.(projectId))?.organizationId;
   const ceo = organizationId ? await store.organizationCoordinatorProject?.(organizationId) : undefined;
-  const raw = ceo ? await store.kvGet(AUTONOMY_KEY(ceo.id)) : undefined;
+  const raw = ceo && await runsItself(store, ceo.id) ? await store.kvGet(AUTONOMY_KEY(ceo.id)) : undefined;
   try { return !!raw && (JSON.parse(raw) as { scope?: string }).scope === 'organization'; } catch { return false; }
+}
+
+/**
+ * Whether a project runs itself: its Autonomy table is Full (phase 4: an autonomous project is its table's Full preset,
+ * wiki features/autonomous-projects). Before the migration stores its table, its record (kv autonomy:project:<id>) says.
+ */
+export async function runsItself(store: Pick<Store, 'kvGet'>, projectId: string): Promise<boolean> {
+  const table = await store.kvGet(`autonomy-table:project:${projectId}`);
+  if (table !== undefined) { try { return (JSON.parse(table) as { preset?: string }).preset === 'full'; } catch { return false; } }
+  return !!(await store.kvGet(AUTONOMY_KEY(projectId)));
 }
 
 export async function elicitationPolicy(store: Pick<Store, 'kvGet'> & Partial<Pick<Store, 'getProject' | 'organizationCoordinatorProject'>>,

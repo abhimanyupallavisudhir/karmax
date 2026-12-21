@@ -14937,7 +14937,9 @@ export class Gateway {
       if (method === 'PUT') {
         const body = await this.body(req);
         if (typeof body.allowed !== 'boolean') return this.json(res, 400, { error: 'allowed must be true or false' });
-        await setOrganizationAutoApprove(store, organizationId, body.allowed, actorPrincipal(identity.actor));
+        // (Its table's Lending row now: an agent may only turn it off, a tightening.)
+        try { await setOrganizationAutoApprove(store, organizationId, body.allowed, actorPrincipal(identity.actor), { mayLoosen: identity.actor.kind === 'interactive-human' }); }
+        catch (error) { if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message }); throw error; }
       } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
       return this.json(res, 200, { allowed: await organizationAllowsAutoApprove(store, organizationId),
         canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok });

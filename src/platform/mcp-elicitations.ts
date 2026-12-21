@@ -547,7 +547,7 @@ export class McpElicitations {
       if (!('userId' in who) || action !== 'accept') throw new ElicitationError('Only a person accepting can choose "Always allow"', 400);
       if (!record.source.accountId || record.source.kind === 'browser' || record.source.kind === 'autonomy') throw new ElicitationError(`${record.source.label} has no answer policy to set`, 400);
       // A card decide() routed (a person's account): its Always ▾ changes their Autonomy; no answer policy of its own.
-      if (record.autonomy) throw new ElicitationError('Choose “Always ▾” on the card: it changes your Autonomy', 400);
+      if (record.autonomy && 'userId' in record.deciders) throw new ElicitationError('Choose “Always ▾” on the card: it changes your Autonomy', 400);
       if (record.personOnly || !automaticAnswer(record.request))
         throw new ElicitationError(`${record.source.label}'s request can't be answered automatically${record.personOnly ? `: ${PERSON_ONLY_TEXT[record.personOnly.reason]}` : ''}; accept it yourself`, 400);
       const current = await elicitationPolicy(this.deps.store, record.source.accountId);

@@ -116,7 +116,7 @@ import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTask
 import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type AuthorizerRoute, type AutoApproval } from '../domain/task-authorizer.js';
 import { isTaskAutonomy, PRESET_LABELS, TASK_AUTONOMY_FIELD, taskAutonomyTighter, type TaskAutonomy } from '../domain/autonomy.js';
 import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
-import { authorizerNominees, autoApprovalApplies, autoApprovalOf, lendingNotDone, lendingVerdict, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type LendingAsk, type Nominees } from './task-authorizer.js';
+import { authorizerNominees, autoApprovalApplies, autoApprovalOf, lendingNotDone, lendingVerdict, markAutoApprovalRevoked, noteAutoApproval, orgDoApprover, orgLendingJudgeMay, taskAuthorizerField, type LendingAsk, type Nominees } from './task-authorizer.js';
 import type { Action } from './autonomy/decide.js';
 import type { AskVerdict } from './autonomy/cards.js';
 import { defaultAgentProfile } from './readiness.js';
@@ -696,6 +696,9 @@ function withCoordinator(input: TaskInput, params: Record<string, unknown>): voi
   input.coordinator = setting;
   input.project = { ...input.project, multiPr: true };
 }
+
+/** Why a request may not go to the judge: the organization's or project's Autonomy says Ask on Lending (phase 4). */
+const LENDING_ASK_REFUSAL = 'This organization’s Autonomy leaves this to people (Lending: Ask), not to its Authorizer.';
 
 /** How recently a task must have stopped on a lapsed delegation for boot to
  * retry it once the delegation is restored (`repairLapsedDelegations`). */
@@ -8972,15 +8975,34 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
     return avatar ? [...own, avatar] : own;
   }
 
+  /**
+   * Which Authorizers may decide what `task` asks that no person lends (a filter): all of them, unless the organization's
+   * or project's table (or the task's own field) says Ask on Lending — then never its judges (phase 4, wiki features/autonomy
+   * § Lending). A person's own Authorizer is theirs to decide with, not the organization's.
+   */
+  private async judgesHeldBack(task: TaskRecord, organizationId: string,
+    /** Already judged (a vault item's kept card says whether its table lets the judge decide): that, not Lending. */
+    judgeMay?: boolean): Promise<(avatar: { id: string }) => boolean> {
+    const judges = new Set((await approvingJudges(this.deps.store, task.projectId)).map((judge) => judge.id));
+    if (!judges.size) return () => true;
+    // (decide() keeps the judge for seconds: a judge just installed or switched on must count now.)
+    if (judgeMay === undefined) (await import('./autonomy/index.js')).autonomyFor(this.deps.store).forgetJudge(task.projectId);
+    if (judgeMay ?? await orgLendingJudgeMay(this.deps.store, task, organizationId)) return () => true;
+    return (avatar) => !judges.has(avatar.id);
+  }
+
   /** The nearest judge that decides `task`'s request (approvingJudges: the
    * project's own, then the organization's): it approves requests, is callable
    * for the person the task acts for (anyone, when Everyone) and its live
    * authority `covers` the request. */
-  private async decidingJudge(task: TaskRecord, covers: (held: Capability[]) => boolean, named?: string[]): Promise<Avatar | undefined> {
+  private async decidingJudge(task: TaskRecord, covers: (held: Capability[]) => boolean, named?: string[],
+    /** Which of them the organization's or project's Autonomy lets decide (judgesHeldBack); the others are skipped, a named one refused. */
+    may: (avatar: { id: string }) => boolean = () => true): Promise<Avatar | undefined> {
     const person = await this.deps.store.taskPersonUserId(task.id);
     // Named (a parent passing a sub-task's request on): those, each refused
     // with its reason when it may not be called for it.
     for (const id of named ?? (await approvingJudges(this.deps.store, task.projectId)).map((judge) => judge.id)) {
+      if (!may({ id })) { if (named) throw new ValidationError(LENDING_ASK_REFUSAL); continue; }
       const avatar = named ? await this.routedAvatar(task, `avatar:${id}`, person, 'decide') : await this.deps.store.getAvatar(id);
       if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'decide')
         || !(await avatarCallableBy(this.deps.store, avatar, person))) continue;
@@ -9019,7 +9041,11 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
     // A person's item: never the project's or organization's Authorizer; the
     // Authorizer its owner chose, when they let it decide (wiki features/personal-items).
     if (item.ownerUserId) return this.routePersonalRequest(task, request, item, organizationId, named);
-    const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'reveal', item.ownerProjectId, task.projectId), named);
+    // The organization's or project's table (phase 4): an ask of its table goes to the judge only where its cell is
+    // Authorizer (the kept card says); a grant the task lacks is Lending; Ask leaves it to people.
+    const kept = await keptCard(this.deps.store, 'credential', request.id);
+    const may = kept?.decider === 'organization' ? await this.judgesHeldBack(task, organizationId, !!kept.byJudge) : await this.judgesHeldBack(task, organizationId);
+    const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'reveal', item.ownerProjectId, task.projectId), named, may);
     if (!avatar) return refuse(`${named?.map((id) => `authorizer:${id}`).join(', ')} can't let it use "${item.label}": that needs authority over the item it does not hold.`);
     const what = item ? `"${item.label}"${item.domains?.length ? ` (${item.domains.join(', ')})` : ''}` : `vault item ${request.itemId}`;
     await this.callAvatar(avatar, 'decide', avatarTitle(`${taskRef(task)} may ${request.mode === 'reveal' ? 'see' : 'use'} ${item.label}?`),
@@ -9614,7 +9640,9 @@ Read the task (get_task, get_conversation) and judge whether this payment is wor
     // A request for people's own accounts: each owner decides, or the Authorizer
     // they chose — never the project's or organization's (wiki features/personal-items).
     if (connection.offers?.length) return this.routePersonalConnection(task, connection, named);
-    const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'manage', task.projectId, task.projectId), named);
+    // The project's or organization's table says Ask (Lending): its people decide, never its judge (phase 4).
+    const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'manage', task.projectId, task.projectId), named,
+      await this.judgesHeldBack(task, connection.organizationId));
     if (!avatar) return refuse(`${named?.map((id) => `authorizer:${id}`).join(', ')} can't connect ${connection.label}: that needs a Project maintainer’s authority it does not hold.`);
     const app = connection.mcp ? `the MCP server ${JSON.stringify(connection.label)} (${connection.mcp.url})` : `the app ${JSON.stringify(connection.toolkit)} (Composio)`;
     const q = `?projectId=${task.projectId}`;
@@ -9751,7 +9779,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
         continue;
       }
       if (selector.startsWith('avatar:')) {
-        avatarRecipients.add((await this.routedAvatar(task, selector, initiatingUserId, 'decide')).id);
+        const avatar = await this.routedAvatar(task, selector, initiatingUserId, 'decide');
+        if (!(await this.judgesHeldBack(task, project.organizationId))(avatar)) throw new CapabilityError(LENDING_ASK_REFUSAL);
+        avatarRecipients.add(avatar.id);
         continue;
       }
       const resolved = (await this.deps.store.humanAudience(task.id, [selector]));
@@ -9879,6 +9909,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     // Their own task asking for what they hold: their Lending row (wiki features/autonomy § Lending; "Approve all I hold" before).
     const verdict = person && ableUsers.includes(person) && lend ? await lendingVerdict(this.deps.store, lend.task, person, organizationId, lend.ask) : undefined;
     if (person && verdict?.verdict === 'allow') return { route: { field, asked: [`user:${person}`] }, auto: person };
+    // Nobody lends it: the organization's Lending Do (an owner's, interactively) approves it as that owner, within what they hold.
+    const owner = lend ? await orgDoApprover(this.deps.store, lend.task, organizationId, lend.ask) : undefined;
+    if (owner && able.users.includes(owner)) return { route: { field, asked: [`user:${owner}`] }, auto: owner };
     const lending = verdict?.verdict === 'ask' ? { verdict, action: { kind: 'lend' as const, ...(lend?.ask.why ? { why: lend.ask.why } : {}) } } : undefined;
     if (asked.length) return { route: { field, asked }, ...(lending ? { lending } : {}) };
     const unable = [...users.map((id) => `user:${id}`), ...nominees.tasks.map((id) => `task:${id}`), ...nominees.avatars.map((id) => `avatar:${id}`)];
@@ -10342,11 +10375,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         // Its own scope reaches them all: it holds nothing where it does not (task #1307).
         && (await __asyncCollections.every(scope, (projectId) => avatarReaches(this.deps.store, avatar, projectId)))
         && (await holdsAll((projectId) => avatarAuthorizationCapabilities(this.deps.store, authorization, avatar, projectId)))))
-      .map((avatar) => ({ id: avatar.id, name: avatar.name, selector: `avatar:${avatar.id}` }));
+      .map((avatar) => ({ id: avatar.id, name: avatar.name, selector: `avatar:${avatar.id}` }))
+      // The organization's or project's table says Ask on Lending: its people decide, never its judge (phase 4).
+      .filter(await this.judgesHeldBack(task, organizationId));
     const { special, summon } = await this.summonable(task.projectId, organizationId, eligible);
     // Nobody is summoned where the project's Authorizer approves requests: it decides what it can.
-    const nearest = tasks[0]?.selector
-      ?? (await judgeRoute(this.deps.store, task.projectId, avatars.map((avatar) => avatar.id))) ?? summon;
+    const nearest = tasks[0]?.selector ?? await judgeRoute(this.deps.store, task.projectId, avatars.map((avatar) => avatar.id)) ?? summon;
     return { tasks, users, teams, special, avatars, nominatedTasks, ...(nearest ? { default: nearest } : {}) };
   }
 
@@ -10524,6 +10558,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!targets.missingCapabilities.length)
       throw new ValidationError('you already have the requested authorization');
     const eligibleUsers = new Set(targets.users.map((user) => user.id));
+    targets.avatars = targets.avatars.filter(await this.judgesHeldBack(targetTask, project.organizationId));
     const eligibleAvatars = new Set(targets.avatars.map((avatar) => avatar.id));
     let audience = [...new Set((input.audience ?? []).map(String).map((value) => value.trim()).filter(Boolean))];
     // No audience: the held task's Authorizer field (wiki features/task-authorizer) —

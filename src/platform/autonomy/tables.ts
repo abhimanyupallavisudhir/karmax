@@ -11,7 +11,7 @@
  * session (their console or CLI) has; the routes decide that.
  */
 import type { Store } from '../../store/db.js';
-import { changeProblem, defaultSettings, loosening, normalizeSettings, ownerDoAdded, ROW_LABELS, type AutonomySettings, type Preset, type Row } from '../../domain/autonomy.js';
+import { changeProblem, defaultSettings, hasOwnerDo, loosening, normalizeSettings, ownerDoAdded, ROW_LABELS, type AutonomySettings, type Preset, type Row } from '../../domain/autonomy.js';
 import { ValidationError } from '../errors.js';
 
 export type Scope = AutonomySettings['scope'];
@@ -151,6 +151,10 @@ export class AutonomyTables {
       if (looser) throw new LooseningRefused(looser);
       const ownerOnly = ownerDoAdded(before, edited);
       if (ownerOnly.length && !who.ownerDo) throw new OwnerDoRefused(ownerOnly);
+      // Who backs a Do on Security or Lending: the owner who set it (kept while one stays; gone with the last).
+      if (ownerOnly.length) edited.backedBy = who.by.replace(/^user:/, '');
+      else if (!hasOwnerDo(edited)) delete edited.backedBy;
+      else if (!edited.backedBy && before.backedBy) edited.backedBy = before.backedBy;
       const after: AutonomySettings = { ...edited, version: before.version + 1, updatedAt: this.now(), updatedBy: who.by };
       const json = JSON.stringify(after);
       if (!(await this.store.kvCompareAndSet(key, raw, json))) continue;

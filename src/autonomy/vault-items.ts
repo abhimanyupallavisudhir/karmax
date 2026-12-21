@@ -15,9 +15,9 @@ import { DEFAULT_SHARING, inResolutionOrder, normalizeSharing, resolutionTier, s
 import { personalAvatar } from '../platform/personal-owner.js';
 import type { Store } from '../store/db.js';
 import type { Action, Verdict } from '../platform/autonomy/decide.js';
-import { askCardOf, routeOf, type AskVerdict } from '../platform/autonomy/cards.js';
+import { askCardOf, keepCard, orgCardModel, routeOf, type AskVerdict } from '../platform/autonomy/cards.js';
 import { itemPlace, legacySharing, sharingInput, withLegacySharing, withPlaceCell } from '../platform/autonomy/items.js';
-import { cellAt } from '../domain/autonomy.js';
+import { cellAt, type Cell } from '../domain/autonomy.js';
 import { deleteItemConnectorWrites } from './connector-writes.js';
 import { Capability, allows } from '../platform/capabilities.js';
 import { approvalHolds } from '../platform/approvals.js';
@@ -1435,14 +1435,52 @@ export class VaultItems {
     if (taskId && !opts.ambient && (await this.turnPassUse(taskId, item.id, mode, opts))) return { status: 'granted' };
     if (!(await this.covered(caps, taskId, item))) return { status: 'needs_approval', reason: `this task was not granted "${item.label}"` };
     const policy = mode === 'reveal' ? policyForTask.reveal : policyForTask.use;
-    // "Allow for this task" answers this ask, whichever run, turn, agent or
-    // machine makes it (indike-org #36: it once left only the one-shot pass).
-    if (policy !== 'auto' && !(taskId && (await this.taskApproval(taskId, item, mode)).holds))
+    // An organization's or project's item on decide() (phase 4): its use is Read, its reveal Security, of the
+    // organization's table and the task's project's; the item's own policy is its exception (`use: ask` → the judge,
+    // else people; `reveal: auto` → Do), so a table that names nothing at it decides exactly as the policy did.
+    if (taskId) {
+      const { verdict, action } = await this.judgeOrgItem(taskId, item, mode, policy === 'auto', !!opts.consume && !opts.ambient);
+      if (verdict.verdict === 'block') return { status: 'denied', reason: `"${item.label}": ${verdict.reason}` };
+      if (verdict.verdict === 'allow') return { status: 'granted' };
+      // "Allow for this task" answers this ask, whichever run, turn, agent or
+      // machine makes it (indike-org #36: it once left only the one-shot pass).
+      if ((await this.taskApproval(taskId, item, mode)).holds) return { status: 'granted' };
+      return { status: 'needs_approval', ask: { verdict: verdict as AskVerdict, action }, reason: policy === 'auto' ? `the ${verdict.scope?.kind === 'project' ? 'project’s' : 'organization’s'} Autonomy asks before ${mode === 'reveal' ? 'revealing' : 'using'} "${item.label}"`
+        : mode === 'reveal' && policyForTask.use === 'auto'
+          // Granted, but only to use: say so, not "not granted" (#1194).
+          ? `this task may use "${item.label}" without seeing it; seeing its value needs approval (its task policy: reveal ${policy})`
+          : `"${item.label}" requires per-${mode} approval (task policy)` };
+    }
+    if (policy !== 'auto')
       return { status: 'needs_approval', reason: mode === 'reveal' && policyForTask.use === 'auto'
-        // Granted, but only to use: say so, not "not granted" (#1194).
-        ? `this task may use "${item.label}" without seeing it; seeing its value needs approval (its ${taskId ? 'task' : 'item'} policy: reveal ${policy})`
-        : `"${item.label}" requires per-${mode} approval (${taskId ? 'task' : 'item'} policy)` };
+        ? `this task may use "${item.label}" without seeing it; seeing its value needs approval (its item policy: reveal ${policy})`
+        : `"${item.label}" requires per-${mode} approval (item policy)` };
     return { status: 'granted' };
+  }
+
+  /**
+   * decide() for one access of a task to an organization's or project's item (phase 4; wiki features/autonomy §
+   * Organizations and projects): Read for its use, Security for its reveal, of the organization's table and the task's
+   * project's, and the task's field — never its person's table (lead's ruling). The item's policy where it differs
+   * from the default (use auto, reveal ask) is its own setting: use ask → Authorizer (the judge, else people), reveal
+   * auto → Do. `using`: the access happens now (decide(): a reveal logged, counted by the brake).
+   */
+  private async judgeOrgItem(taskId: string, item: VaultItem, mode: AccessMode, auto: boolean, using: boolean): Promise<{ verdict: Verdict; action: Action }> {
+    const own: Cell | undefined = mode === 'use' ? (auto ? undefined : 'authorizer') : (auto ? 'do' : undefined);
+    const action: Action = { surface: 'vault', row: mode === 'reveal' ? 'security' : 'read', kind: mode, place: itemPlace(item.id),
+      resource: { id: item.id, label: item.label }, what: `${mode === 'reveal' ? 'See' : 'Use'} “${item.label}”`, outward: mode === 'reveal', org: own ? { cell: own } : {} };
+    // A store that keeps no Autonomy tables (a bare item store) has none set: the item's policy decides, as before phase 4.
+    const store = this.store as Partial<Store>;
+    if (typeof store.taskMetadata !== 'function' || typeof store.appendAutonomyChange !== 'function')
+      return { verdict: auto ? { verdict: 'allow', row: action.row, via: 'table' }
+        : { verdict: 'ask', row: action.row, decider: { kind: 'organization', organizationId: this.organizationId }, card: { what: action.what }, shortcuts: [], cause: 'cell' }, action };
+    const { autonomyFor } = await import('../platform/autonomy/index.js');
+    const autonomy = autonomyFor(this.store as unknown as Store);
+    const person = await this.taskPerson(taskId);
+    const projectId = this.projectId ?? (await (this.store as { getTask?(id: string): Promise<{ projectId?: string } | undefined> }).getTask?.(taskId))?.projectId ?? '';
+    const actor = { taskId, ...(person ? { personUserId: person } : {}), organizationId: this.organizationId, projectId, principal: `task:${taskId}`,
+      ...(this.participant ? { participant: this.participant } : {}) };
+    return { verdict: using ? await autonomy.decide(actor, action) : await autonomy.evaluate(actor, action), action };
   }
 
   /** The tasks whose approvals answer `taskId`'s asks: itself, then the tasks
@@ -1814,6 +1852,8 @@ export class VaultItems {
       ...(judged ? { autonomy: askCardOf(judged.verdict, { ...judged.action, ...(args.why ? { why: args.why } : {}) }) } : {}),
       ...(routed?.audience?.length ? { audience: routed.audience } : {}),
       ...(routed?.authorizerRoute ? { authorizerRoute: routed.authorizerRoute } : {}), ...(routed?.quiet ? { quiet: true } : {}) }));
+    // An organization's or project's item its table asks about: its card (who decides: the judge, or its people only).
+    if (!item.ownerUserId && judged && this.raised.has(parked)) await keepCard(this.store, 'credential', parked.id, orgCardModel(judged.verdict, { ...judged.action, ...(args.why ? { why: args.why } : {}) }, this.organizationId));
     (await this.store.appendAudit({ principalId: `task:${args.taskId}`, action: 'vault.requested', detail: { itemId: item.id, mode, kind, status: 'needs_approval' } }));
     return { status: 'needs_approval', reason: kind === 'reset' ? `reported invalid: "${item.label}" — the human will update it (or send a reset code)`
       : parked.asksAgain ? `asked again: ${parked.asksAgain}` : undefined, requestId: parked.id, itemId: item.id,

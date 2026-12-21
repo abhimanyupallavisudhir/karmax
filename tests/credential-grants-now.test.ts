@@ -91,7 +91,7 @@ describe.each(storeBackends)('credentials granted at creation reach the task ($n
     };
     const useOnly = await f.api.createTask(await f.human('owner'), { projectId: f.project.id, workflow: 'just-do', prompt: 'look',
       authorization: f.maintainer, credentialGrants: grant });
-    expect(await decide(useOnly.id)).toEqual({ status: 'needs_approval',
+    expect(await decide(useOnly.id)).toMatchObject({ status: 'needs_approval',
       reason: 'this task may use "Staging SSH — agents" without seeing it; seeing its value needs approval (its task policy: reveal ask)' });
     const seeing = await f.api.createTask(await f.human('owner'), { projectId: f.project.id, workflow: 'just-do', prompt: 'look',
       authorization: f.maintainer, credentialGrants: grant, credentialPolicies: { [staging.id]: { reveal: 'auto' } } });
