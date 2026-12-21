@@ -14,7 +14,11 @@ Owner request of 16 Dec 2026, task #1501. Mockups were drawn on the real console
 
 ## Where it works
 
-It works on a task's conversation (message bodies) and on Files: the Preview of a Markdown file and the code view of any text
+It works on a task's conversation and on Files. In the conversation, **anything** can be selected: messages, and
+everything between them (#1682): tool groups ("Worked 4 min · 3 steps"), their steps, tavya's notes and automatic
+follow-ups, the computer's setup, the line where a fork began, system notes, queued messages, the wait line, the
+error, request and review cards. A selection may hold only such items, or run across several messages and what lies
+between. On Files it works on the Preview of a Markdown file and the code view of any text
 file. The mechanism keys off rendered Markdown roots (`.msg-text.md`) and the Files code view, so the wiki, Notes and
 the Status card could turn it on later with one line each. They are not part of this change.
 
@@ -29,8 +33,7 @@ the Status card could turn it on later with one line each. They are not part of 
   below the last line, centred on where the selection ends. For an upward selection it goes just above the first line. It flips to stay
   on screen and moves with the content when it scrolls.
 - **What it holds:** two icon buttons, 32 px (44 px on touch), with no words. Their tooltips are *Copy as Markdown* and *Copy as image*.
-  Copy turns into a ✓ for a moment. After Screenshot, the menu becomes a thumbnail of the card with a ✓ and a
-  **Download** button beside it. On a phone, Download is **Share** (the system share sheet: Save Image, Messages, …).
+  Copy turns into a ✓ for a moment. Screenshot opens the image large (below).
 - **Dismissing it:** Esc (the selection stays), clicking elsewhere, or changing or collapsing the selection.
 - **Keyboard:** while the menu shows, **Tab** moves focus into it (`role="toolbar"`). ←/→ move between buttons,
   Enter acts, and Esc returns focus to where it was. Screen readers hear the aria-labels.
@@ -66,8 +69,8 @@ identical HTML** (tests run it over every fixture). The trade-off: a *partial* c
 (`__bold__` comes out as `**bold**`), so it renders the same but is not byte-identical. Escaping is minimal: a
 character is backslash-escaped only if re-rendering would otherwise change the text (e.g. a literal `*a*`).
 
-**Across several messages:** each message's part, in order, under a line saying who said it and when. Steps, buttons and
-message headers in between are skipped:
+**Across several messages:** each message's part, in order, under a line saying who said it and when. A message's
+header and buttons are never copied:
 
 ```
 **You** · 16 Dec 14:02
@@ -78,6 +81,35 @@ Why does Hedge get vanishing regret?
 
 After $T$ rounds the regret is at most $\sqrt{2T\ln K}$…
 ```
+
+**Between messages (#1682):** the console names what an *item* is (`items: '.thread > *'`) and what of it is a control
+(`chrome`). One walk over the selection, in page order, yields both kinds of part: a rendered root (a message, as above)
+or an item's selected text nodes. An item copies as **the text a reader sees of it**: each line as it shows, the fields
+of a row joined by ` · ` (a flex row), preformatted output fenced, escaped only where Markdown would change it. Never
+copied: buttons, fields and button-like links, icons (`aria-hidden`, SVG), images, a disclosure's own "Details"
+toggle, text for screen readers, anything `user-select: none`, and anything not drawn (`checkVisibility`), which is
+what a **closed group holds**. So a closed tool group copies as its line; opened by the reader, its steps' lines come
+along. Nothing is opened or loaded to copy: a group whose steps were never read (they load lazily) copies as its line,
+and its "Show N earlier steps" control is not text. The trade-off: what you copy is what you see, not what the group
+contains; open it first to copy its steps.
+
+```
+**Agent** · Dec 21, 2026, 10:01 AM
+
+Looking into it.
+
+Worked 4 min · 3 steps
+npm test -- login · completed · 10:02:00 AM
+
+**Agent** · Dec 21, 2026, 10:09 AM
+
+Fixed: the `session` cookie was *missing*.
+
+Review · Check the login page
+```
+
+A group's line (`.fold-head`) is selectable now (it was `user-select: none`); a drag that ends on it selects instead
+of opening or closing it, and so loads nothing.
 
 **text/html** (for Docs, Notion, Word, Gmail): the copied Markdown rendered by the same renderer, with classes
 stripped. It is plain semantic HTML (`h2`, `ol start`, `pre`, `table`, `a`). Math is its TeX source; rich editors
@@ -99,7 +131,9 @@ followed by a `ts` fence holding the two selected lines of code (`export functio
 
 - **What it shows:** the selection itself, re-rendered from the copied Markdown inside the card. It is not a crop of the page,
   so there is no surrounding UI, no other message and no selection highlight. Partial list numbers stay, math is
-  typeset, and code is highlighted.
+  typeset, and code is highlighted. What lies between messages is drawn **as the page draws it**: the same walk's
+  text nodes, copied out of the page with their elements (icons included, controls, hidden parts, links, ids and
+  data removed) inside a bare copy of the thread, so the conversation's own styles apply. A closed group is its line.
 - **Frame:** a card (16 px radius, hairline edge, soft shadow) on a soft gradient in the brand's colours, with a 28 px margin.
   Width fits the content between 380 and 640 CSS px. Long code lines wrap, because an image cannot scroll. It is drawn at
   2× (or devicePixelRatio if higher), so it stays crisp in Slack and on Retina screens.
@@ -111,7 +145,23 @@ followed by a `ts` fence holding the two selected lines of code (`export functio
   becomes the person's display name, since "You" means nothing to whoever receives the image. Same-origin images in
   the selection are embedded. A cross-origin image that forbids it shows its alt text, because a browser cannot draw it.
 - **Light/dark:** follows the page's current theme (the Appearance choice, or the system's).
-- **Size limit:** a card taller than 4 000 CSS px is cut with a fade. Copy has no limit.
+- **Size limit:** the card is 380–640 CSS px wide (long lines wrap). Past 4 000 CSS px of selected content, the card is cut
+  there with a fade and keeps its footer. Copy has no limit.
+
+## After Screenshot: the image, large (#1682)
+
+A modal overlay shows the card at the size it was drawn for (never wider than the window; a tall one scrolls), under
+one line that says what happened:
+
+| Outcome | Says | Actions |
+|---|---|---|
+| The clipboard write resolved | **✓ Copied** (large, green) | Download, × |
+| The browser refused the write (permission, focus) | **Couldn’t copy** | **Download** (focused), Share on a phone, × |
+| The browser has no image clipboard (no `ClipboardItem`, or `ClipboardItem.supports('image/png')` is false) | **Can’t copy images here** | **Share** on a phone (focused), Download, × |
+
+"Copied" is shown only after `navigator.clipboard.write` resolved, never before. It closes on ×, Esc or a click on
+the backdrop; the focus moves into it (Tab stays inside) and returns to where it was. The page's selection and the
+toolbar stay. At 390 px it fits the screen, its actions become 44 px icons.
 
 ## How the image is made (client-side; no server round trip; works offline)
 
@@ -136,10 +186,11 @@ The time to render will be measured on the shipped feature and reported in the P
 | Chrome / Edge (current), desktop and Android | `clipboard.write([ClipboardItem({text/plain, text/html})])` | `ClipboardItem({'image/png': promise})`: the write starts in the click, and the PNG renders inside the promise |
 | Safari ≥ 13.1, macOS and iOS | same | **must** call `clipboard.write` synchronously in the gesture with a `ClipboardItem` holding a `Promise<Blob>`. The design does exactly this for every browser, so there is one code path. |
 | Firefox ≥ 127 | same | same |
-| Older Firefox / no `ClipboardItem` | `execCommand('copy')` with a one-off `copy` event setting both types (works everywhere) | No image clipboard: the card still shows, with Download, and the tooltip says the image wasn't copied |
+| Chrome on Android | same | `ClipboardItem` exists; where the write is refused the overlay says *Couldn’t copy* and offers Share and Download |
+| Older Firefox / no `ClipboardItem` | `execCommand('copy')` with a one-off `copy` event setting both types (works everywhere) | No image clipboard: the overlay says *Can’t copy images here* and offers Download (Share on a phone) |
 
-A failure (permission refused, unfocused document) is never silent: there is no ✓, and the tooltip says *Couldn't copy, so
-download it instead*.
+A failure (permission refused, unfocused document) is never silent and never says Copied. These outcomes are
+tested in Chromium by making the write fail and by taking image support away; real Safari and Firefox were not run.
 
 ## Phones
 
@@ -157,6 +208,11 @@ Touch targets are 44 px.
 - **Browser test of the menu** on the fake console: drag-select → menu; Esc and click-away dismiss it; a tiny selection, a selection
   in the composer or a select-all → no menu; Tab → menu → Enter copies; the clipboard holds Markdown and HTML; Screenshot puts
   a PNG on the clipboard and offers Download; light and dark; a phone viewport.
+- **Items between messages** (`web/selection-items.browser.test.cjs`): what Copy gives for each kind of item alone, for
+  message → group → card → message, for a group alone, closed, opened and partly selected, and that copying opens and
+  loads nothing; a long card is cut at 4 000 px.
+- **The overlay** (`web/selection-overlay.browser.test.cjs`): Copied, refused and unsupported; ×, Esc and the backdrop
+  close it, the focus returns and Tab stays inside; a phone at 390 px with Share.
 - Screenshots of the shipped feature go in the PR.
 
 ## Decisions taken (say if you want otherwise)
