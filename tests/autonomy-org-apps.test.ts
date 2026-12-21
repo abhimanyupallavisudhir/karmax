@@ -144,7 +144,10 @@ describe('a project’s account’s questions', () => {
   it('its answer policy unset, in a project that does not run itself: its people are asked, as before', async () => {
     const call = execute('archive_thread', { thread: 't1' });
     const card = await open();
-    expect(card).toMatchObject({ policy: 'ask', deciders: { projectId: project }, autonomy: { kind: 'answer', row: 'act', shortcuts: [] } });
+    // The tables are no stricter than its policy: the policy routes it, read live, as before phase 4.
+    expect(card).toMatchObject({ deciders: { projectId: project } });
+    expect(card.autonomy).toBeUndefined();
+    expect(await elicitations.policy(card)).toMatchObject({ policy: 'ask', set: false });
     await elicitations.answer(taskId, card.id, 'alice', 'decline').catch(() => undefined);
     await call.catch(() => undefined);
   });
@@ -161,19 +164,30 @@ describe('a project’s account’s questions', () => {
     expect(JSON.stringify(await call)).toMatch(/Not done yet: Mail asked a project maintainer/);
   });
 
+  it('a table stricter than its policy binds the question alone: an organization’s Ask on that app’s questions asks, its card the table’s', async () => {
+    await policy('auto');
+    await autonomy.deps.tables.change(scopes(org, project).org, (t) => ({ ...t, exceptions: [{ id: 'q', rows: '*', place: { kind: 'app', key: 'mcp:mail' }, cell: 'ask', kinds: ['answer'], at: 0, by: 'user:alice', via: 'profile' }] }),
+      { by: 'user:alice', via: 'settings', mayLoosen: true });
+    autonomy.deps.tables.forget();
+    const call = execute('archive_thread', { thread: 't6' });
+    const card = await open();
+    expect(card).toMatchObject({ policy: 'ask', deciders: { projectId: project }, autonomy: { kind: 'answer', row: 'act', shortcuts: [] } });
+    expect(JSON.stringify(await call)).toMatch(/Not done yet/);
+  });
+
   it('a project that runs itself (its table Full): an unset answer policy is the judge’s, as before; its record alone says so before the migration', async () => {
     judge = 'task_judge';
     await store.kvSet(AUTONOMY_KEY(project), JSON.stringify({ scope: 'project', avatarTaskId: 'none', coordinatorTaskId: 'none', wikiPage: 'x', budget: null }));
     const before = execute('archive_thread', { thread: 't4' }).catch(() => undefined);
     const first = await open();
-    expect(first).toMatchObject({ policy: 'avatar', autonomy: { kind: 'answer' } });
+    expect(await elicitations.policy(first)).toMatchObject({ policy: 'avatar', set: false });
     await before;
     // Its table now says Balanced: it no longer runs itself, and people are asked.
     await set(scopes(org, project).project, 'balanced');
     const after = execute('archive_thread', { thread: 't5' }).catch(() => undefined);
     let card = await open();
     for (let i = 0; i < 100 && card.id === first.id; i++) { await new Promise((r) => setTimeout(r, 20)); card = await open(); }
-    expect(card).toMatchObject({ policy: 'ask' });
+    expect(await elicitations.policy(card)).toMatchObject({ policy: 'ask' });
     await after;
   });
 });

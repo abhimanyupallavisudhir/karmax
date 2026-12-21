@@ -5,7 +5,7 @@
  * creating task, their Authorizer, and what is left of a task's budget.
  */
 import type { Store } from '../../store/db.js';
-import { changeSummary, defaultSettings, isTaskAutonomy, tableOf, TASK_AUTONOMY_FIELD, type TaskAutonomy } from '../../domain/autonomy.js';
+import { changeSummary, DEFAULT_PRESET, defaultSettings, isTaskAutonomy, tableOf, TASK_AUTONOMY_FIELD, type TaskAutonomy } from '../../domain/autonomy.js';
 import { personalAvatar } from '../personal-owner.js';
 import { Autonomy, type MoneyLedger } from './decide.js';
 import { AutonomyTables } from './tables.js';
@@ -101,11 +101,12 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
   });
   // What an agent changed in the person's settings is something it did as them (a tightening; agents never loosen): logged, with its Undo.
   tables.onChange((scope, before, after) => {
-    if (scope.kind !== 'user' || !after.updatedBy || after.updatedBy === `user:${scope.id}` || after.updatedBy === 'migration') return;
+    if (scope.kind !== 'user' || !after.updatedBy || after.updatedBy === `user:${scope.id}` || after.updatedBy === 'migration' || after.updatedBy.startsWith('organization:')) return;
     const taskId = taskOfPrincipal(after.updatedBy);
     actions.record({ personId: scope.id, ...(taskId ? { taskId } : {}), surface: 'settings', what: changeSummary(before, after),
       via: 'settings', by: after.updatedBy, undo: { kind: 'settings', version: after.version }, at: after.updatedAt || undefined });
   });
+  watchJoins(store, tables);
   return new Autonomy({
     tables, actions, brake,
     taskField: (taskId) => taskAutonomyField(store, taskId, wiring.defaultFor),
@@ -113,6 +114,26 @@ export function createAutonomy(store: Store, wiring: AutonomyWiring = {}): Auton
     judgeOf: wiring.judgeOf ?? (async (projectId) => (await (await import('../judge.js')).approvingJudges(store, projectId))[0]?.id),
     ...(wiring.budget ? { budget: wiring.budget, ledger: moneyLedger(store) } : {}),
   });
+}
+
+/**
+ * An organization's preset for new members (phase 4): a person who joins it with no table yet starts on it (Balanced,
+ * the default, is never written). Someone who already has a table — theirs, for every organization — keeps it.
+ */
+export async function applyNewMemberPreset(store: Pick<Store, 'kvGet'>, tables: AutonomyTables, organizationId: string, userId: string): Promise<boolean> {
+  const preset = (await tables.get({ kind: 'organization', id: organizationId })).newMembers;
+  if (!preset || preset === DEFAULT_PRESET) return false;
+  const person = { kind: 'user' as const, id: userId };
+  // Settings of their own already (a table, or a browser's from before Autonomy, which is their table until migrated).
+  if (await tables.stored(person) || await store.kvGet(browserKey(userId)) !== undefined) return false;
+  await tables.change(person, (settings) => ({ ...settings, preset, cells: {} }), { by: `organization:${organizationId}`, via: 'new-member', mayLoosen: true });
+  return true;
+}
+const joinsWatched = new WeakSet<object>();
+function watchJoins(store: Store, tables: AutonomyTables) {
+  if (joinsWatched.has(store) || typeof store.onOrganizationMemberJoined !== 'function') return;
+  joinsWatched.add(store);
+  store.onOrganizationMemberJoined((organizationId, userId) => applyNewMemberPreset(store, tables, organizationId, userId));
 }
 
 const byStore = new WeakMap<object, Autonomy>();

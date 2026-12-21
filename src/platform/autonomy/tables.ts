@@ -97,9 +97,9 @@ export class AutonomyTables {
   async getStored(scope: Scope): Promise<AutonomySettings | undefined> {
     const key = tableKey(scope);
     const cached = this.cache.get(key);
-    if (cached && this.now() - cached.at < CACHE_MS) return cached.raw === undefined ? undefined : cached.settings;
+    if (cached && this.now() - cached.at < CACHE_MS) return cached.raw === undefined || cached.settings.inherit ? undefined : cached.settings;
     const entry = this.remember(key, await this.store.kvGet(key), scope);
-    return entry.raw === undefined ? undefined : entry.settings;
+    return entry.raw === undefined || entry.settings.inherit ? undefined : entry.settings;
   }
 
   /** Whether the scope has a stored table (a person who never had one gets the default). */

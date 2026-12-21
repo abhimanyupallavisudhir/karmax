@@ -57,7 +57,7 @@ import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRo
 import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 import type { ProjectEventInput } from '../domain/project-events.js';
 import { modelLoginHandle } from '../autonomy/model-logins.js';
-import { AutonomyRoutes, autonomyRouteCapability } from './autonomy-routes.js';
+import { AutonomyRoutes, autonomyRouteCapability, scopeAutonomyRoute } from './autonomy-routes.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
@@ -422,6 +422,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
   if (autonomyRouteCapability(p)) return 'none';
+  // An organization's or project's Autonomy table (wiki features/autonomy § Organizations and projects): agents tighten only.
+  const scopeTable = scopeAutonomyRoute(p);
+  if (scopeTable) return scopeTable.kind === 'organization' ? (read ? 'organization:read' : 'organization:edit') : (read ? 'project:read' : 'project:settings:write');
   if (/^\/api\/tasks\/[^/]+\/autonomy$/.test(p)) return 'task:read';
   const personBrowserRoute = personBrowserRouteCapability(p, read);
   if (personBrowserRoute) return personBrowserRoute as KnownCapability | 'none';
@@ -1529,6 +1532,8 @@ export class Gateway {
     this.personBrowser.setRenewals(renewals);
     this.modelLoginRenewals = renewals;
     this.autonomyRoutes = new AutonomyRoutes({ store: deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations(),
+      mayEditScope: async (token, scope) => (await this.authz.check(token, scope.kind === 'organization' ? 'organization:edit' : 'project:settings:write',
+        scope.kind === 'organization' ? { organizationId: scope.id } : { projectId: scope.id })).ok,
       openRequest: async (organizationId, taskId, kind, id) => this.deps.api?.openTaskRequest(organizationId, taskId, kind, id),
       breaches: (userId) => this.personBrowser.personBreaches(userId),
       setStopped: (userId, stopped, by, who) => this.personBrowser.setStopped(userId, stopped, by, who),
@@ -3841,6 +3846,7 @@ export class Gateway {
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
       if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
+      if (await this.autonomyRoutes.handleScope(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
@@ -6570,12 +6576,26 @@ export class Gateway {
       const projectAutonomyRoute = p.match(/^\/api\/projects\/([^/]+)\/autonomy$/);
       if (projectAutonomyRoute) {
         const projectId = projectAutonomyRoute[1]!;
-        if (method === 'GET') return this.json(res, 200, { autonomy: await api.autonomy(token, projectId) });
+        // Its table (phase 4): an autonomous project is its Full preset; what Project settings shows and sets.
+        const table = async () => this.autonomyRoutes.scopeView({ kind: 'project', id: projectId }, {
+          canEdit: (await this.authz.check(token, 'project:settings:write', { projectId })).ok,
+          owner: callerIdentity.actor.kind === 'interactive-human' && (await store.organizationMembership((await store.getProject(projectId))?.organizationId ?? '', callerIdentity.humanSubject?.userId ?? ''))?.role === 'owner' });
+        if (method === 'GET') return this.json(res, 200, { autonomy: await api.autonomy(token, projectId), table: await table() });
         if (method === 'POST') {
           const b = await this.body(req);
           if (b.scope !== undefined && b.scope !== 'project' && b.scope !== 'organization')
             return this.json(res, 400, { error: 'scope must be "project" or "organization"' });
-          return this.json(res, 200, { autonomy: await api.makeAutonomous(token, projectId, b.scope ?? 'project') });
+          if (b.preset !== undefined && b.preset !== 'full') {
+            if (!['careful', 'balanced', 'delegated', 'inherit'].includes(b.preset)) return this.json(res, 400, { error: 'preset must be careful, balanced, delegated, full or inherit' });
+            try { await this.autonomyRoutes.setProjectPreset(projectId, b.preset, callerIdentity); }
+            catch (error) { if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message }); throw error; }
+            return this.json(res, 200, { autonomy: await api.autonomy(token, projectId), table: await table() });
+          }
+          // Full (or none named, as before): the project runs itself — its judge, its CEO, its table's Full preset.
+          let autonomy;
+          try { autonomy = await api.makeAutonomous(token, projectId, b.scope ?? 'project', { mayLoosen: callerIdentity.actor.kind === 'interactive-human' }); }
+          catch (error) { if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message }); throw error; }
+          return this.json(res, 200, { autonomy, table: await table() });
         }
         return this.json(res, 405, { error: 'Method not allowed.' });
       }

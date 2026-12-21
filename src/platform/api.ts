@@ -5460,8 +5460,8 @@ export class KarmaxApi {
    * project's — or, `organization`, the organization's — full authority that
    * approves requests, plain agent Responder and Reviewer, a `default` wiki page
    * saying there is no human, and a permanent co-ordinator draft holding the same authority. */
-  async makeAutonomous(token: string, projectId: string, scope: AutonomyScope = 'project'): Promise<ProjectAutonomy> {
-    return setUpAutonomy({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId, scope);
+  async makeAutonomous(token: string, projectId: string, scope: AutonomyScope = 'project', opts: { mayLoosen?: boolean } = {}): Promise<ProjectAutonomy> {
+    return setUpAutonomy({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId, scope, opts);
   }
 
   /** What `makeAutonomous` set up for a project, if anything. */
@@ -5999,7 +5999,7 @@ export class KarmaxApi {
     notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
     const decided = await this.decideTaskRequestOnly(token, reader, task, organizationId, raw, notNowRoute);
     if (!decided.mayDecide || decided.shortcuts) return decided;
-    const shortcuts = await this.requestShortcuts(speakingUser(reader), raw, task.id, organizationId);
+    const shortcuts = await this.requestShortcuts(speakingUser(reader), raw, task.id, organizationId, token);
     // The one ask card: Allow once · Deny · Always ▾ together, Allow once and Deny through the request's own route.
     if (!shortcuts) return decided;
     // Its answers are the card's Allow once · Deny (a payment's old Approve · Always · Deny too: Always ▾ is its Always now),
@@ -6013,11 +6013,17 @@ export class KarmaxApi {
    * for the card's own person only and never on one their Authorizer decides. Each goes through POST /api/autonomy/shortcut
    * {request, id, kind}, which changes their table; the card's Allow once then answers this request.
    */
-  private async requestShortcuts(userId: string | undefined, raw: RawRequest, taskId: string, organizationId: string): Promise<Pick<RequestRecord, 'shortcuts' | 'noAuthorizer'> | undefined> {
+  private async requestShortcuts(userId: string | undefined, raw: RawRequest, taskId: string, organizationId: string, token?: string): Promise<Pick<RequestRecord, 'shortcuts' | 'noAuthorizer'> | undefined> {
     if (!userId) return undefined;
     const card = await requestCard(this.deps.store, raw);
-    if (!card || card.owner !== userId || card.decider !== 'person' || !card.shortcuts.length) return undefined;
-    return { shortcuts: card.shortcuts.map((s) => ({ ...s, route: { method: 'POST' as const, path: '/api/autonomy/shortcut', body: { request: card.kind, id: card.id, task: taskId, organizationId, kind: s.kind } } })),
+    // An organization's or project's card (phase 4): for whoever may change the table that asked.
+    const mayChange = async (scope: { kind: string; id: string }) => !!token && (await this.authz.check(token, scope.kind === 'organization' ? 'organization:edit' : 'project:settings:write',
+      scope.kind === 'organization' ? { organizationId: scope.id } : { organizationId, projectId: scope.id })).ok;
+    if (!card || !card.shortcuts.length) return undefined;
+    if (card.decider === 'organization' ? !card.scope || !(await mayChange(card.scope)) : card.owner !== userId || card.decider !== 'person') return undefined;
+    // (An organization's card: the session must be the organization's, which the address names.)
+    const path = card.decider === 'organization' ? `/api/autonomy/shortcut?organizationId=${encodeURIComponent(organizationId)}` : '/api/autonomy/shortcut';
+    return { shortcuts: card.shortcuts.map((s) => ({ ...s, route: { method: 'POST' as const, path, body: { request: card.kind, id: card.id, task: taskId, organizationId, kind: s.kind } } })),
       ...(card.noAuthorizer ? { noAuthorizer: true } : {}) };
   }
 

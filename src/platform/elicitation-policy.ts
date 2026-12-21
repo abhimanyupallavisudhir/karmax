@@ -66,7 +66,7 @@ async function autonomousAccount(store: Pick<Store, 'kvGet'> & Partial<Pick<Stor
  */
 export async function runsItself(store: Pick<Store, 'kvGet'>, projectId: string): Promise<boolean> {
   const table = await store.kvGet(`autonomy-table:project:${projectId}`);
-  if (table !== undefined) { try { return (JSON.parse(table) as { preset?: string }).preset === 'full'; } catch { return false; } }
+  if (table !== undefined) { try { const value = JSON.parse(table) as { preset?: string; inherit?: boolean }; return value.preset === 'full' && !value.inherit; } catch { return false; } }
   return !!(await store.kvGet(AUTONOMY_KEY(projectId)));
 }
 

@@ -24,13 +24,25 @@ import type http from 'node:http';
 import type { Store } from '../store/db.js';
 import { actorPrincipal, requireInteractiveHuman, type CallerIdentity } from '../platform/identity.js';
 import {
-  applyShortcut, AutonomyValidationError, changeSummary, nextPreset, normalizeException, normalizeSettings, presetNeedsAuthorizer, presetPreview, PRESETS,
-  ROWS, SHORTCUT_KINDS, tableOf, type AutonomySettings, type CardSubject, type ShortcutKind,
+  applyShortcut, AutonomyValidationError, changeSummary, DEFAULT_PRESET, nextPreset, normalizeException, normalizeSettings, ORG_PRESETS, OWNER_DO_ROWS, OWNER_DO_WARNING,
+  presetNeedsAuthorizer, presetPreview, PRESETS, presetsFor, ROWS, SHORTCUT_KINDS, stricter, tableOf, type AutonomySettings, type CardSubject, type ShortcutKind, type Table,
 } from '../domain/autonomy.js';
-import { LooseningRefused, type ChangeRecord } from '../platform/autonomy/tables.js';
+import { LooseningRefused, OwnerDoRefused, type ChangeRecord } from '../platform/autonomy/tables.js';
 import type { Autonomy } from '../platform/autonomy/decide.js';
 import { ElicitationError, type McpElicitations } from '../platform/mcp-elicitations.js';
 import { ValidationError } from '../platform/errors.js';
+
+/**
+ * An organization's or a project's table (phase 4, wiki features/autonomy § Organizations and projects):
+ * `GET|PATCH /api/organizations/:id/autonomy` (organization:read | organization:edit), `…/history`, `POST …/undo {version}`;
+ * a project's `PATCH /api/projects/:id/autonomy`, `…/history`, `…/undo` (project:read | project:settings:write; its
+ * GET and POST {preset} are the gateway's, beside setting up an autonomous project). Agents tighten only; a Do on
+ * Security or Lending is an owner's, from their own session (Decision 2).
+ */
+export function scopeAutonomyRoute(p: string): { kind: 'organization' | 'project'; id: string; rest: '' | 'history' | 'undo' } | undefined {
+  const m = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/autonomy(?:\/(history|undo))?$/);
+  return m ? { kind: m[1] === 'organizations' ? 'organization' : 'project', id: decodeURIComponent(m[2]!), rest: (m[3] ?? '') as '' | 'history' | 'undo' } : undefined;
+}
 
 export function autonomyRouteCapability(p: string): 'none' | undefined {
   // The caller's own table: the handler checks who it is.
@@ -52,6 +64,8 @@ export interface AutonomyRouteDeps {
   mayReadTask?(token: string, taskId: string): Promise<boolean>;
   /** Tell a task's agent something (wakes it): a paused task let go on from Profile. */
   tell?(taskId: string, text: string): Promise<unknown>;
+  /** May this bearer change an organization's (organization:edit) or a project's (project:settings:write) table? */
+  mayEditScope?(token: string, scope: { kind: 'organization' | 'project'; id: string }): Promise<boolean>;
 }
 
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
@@ -67,12 +81,13 @@ export class AutonomyRoutes {
   private get tables() { return this.deps.autonomy.deps.tables; }
 
   /** “Always ▾” on a request's kept card: its own person, on an open card they decide themself; changes their table once. */
-  private async requestShortcut(res: http.ServerResponse, json: Json, b: Record<string, unknown>, kind: ShortcutKind, userId: string, by: string): Promise<void> {
+  private async requestShortcut(res: http.ServerResponse, json: Json, b: Record<string, unknown>, kind: ShortcutKind, userId: string, by: string, token?: string): Promise<void> {
     const scope = { kind: 'user' as const, id: userId };
     const { requestCard } = await import('../platform/autonomy/cards.js');
     const strings = [b.request, b.id, b.task, b.organizationId].every((v) => typeof v === 'string' && v);
     const raw = strings && this.deps.openRequest ? await this.deps.openRequest(b.organizationId as string, b.task as string, b.request as string, b.id as string) : undefined;
     const card = raw ? await requestCard(this.deps.store, raw) : undefined;
+    if (card?.decider === 'organization') return this.orgShortcut(res, json, card, kind, by, token);
     if (!card || card.owner !== userId) return json(res, 404, { error: 'No such card of yours' });
     if (card.decider !== 'person') return json(res, 403, { error: 'Your Authorizer decides this card: “Always…” is not offered on it.' });
     if (!card.open) return json(res, 409, { error: 'This card was already answered' });
@@ -94,6 +109,149 @@ export class AutonomyRoutes {
     }
     // Allow once is the card's own button (its route keeps every rule of its surface): the console sends it next.
     json(res, 200, { done: true, undo: after.version, allowOnce: true, autonomy: await this.view(userId, b.organizationId as string) });
+  }
+
+  /** The organization a scope belongs to (a project's), or undefined if it does not exist. */
+  private async organizationOf(scope: { kind: 'organization' | 'project'; id: string }): Promise<string | undefined> {
+    if (scope.kind === 'organization') return (await this.deps.store.getOrganization(scope.id)) ? scope.id : undefined;
+    return (await this.deps.store.getProject(scope.id))?.organizationId ?? undefined;
+  }
+
+  /** Whether `userId` is an owner of the organization (a Do on Security or Lending is theirs alone to set). */
+  private async ownerOf(organizationId: string, userId: string | undefined): Promise<boolean> {
+    return !!userId && (await this.deps.store.organizationMembership(organizationId, userId))?.role === 'owner';
+  }
+
+  /**
+   * What Settings shows of an organization's or project's table: its rows, which owner-only Do it has (and the line
+   * that warns of it), the organization's preset for new members; a project's also what its organization's says and
+   * what applies (the strictest of both, row by row). `canEdit` / `owner`: what this viewer may change.
+   */
+  async scopeView(scope: { kind: 'organization' | 'project'; id: string }, viewer: { canEdit: boolean; owner: boolean }) {
+    const settings = await this.tables.get(scope);
+    const table = tableOf(settings);
+    const presets = presetsFor(scope.kind);
+    const ownerDo = OWNER_DO_ROWS.filter((row) => table[row] === 'do' || settings.exceptions.some((e) => e.cell === 'do' && (e.rows === '*' || e.rows.includes(row))));
+    const backer = settings.backedBy ? (await this.deps.store.userDisplayName(settings.backedBy).catch(() => undefined)) ?? settings.backedBy : undefined;
+    const base = {
+      ...settings, table, customized: !settings.inherit && ROWS.some((row) => table[row] !== presets[settings.preset][row]),
+      stored: await this.tables.stored(scope), presets: ORG_PRESETS,
+      ...(ownerDo.length ? { ownerDo, warning: OWNER_DO_WARNING, ...(backer ? { backer } : {}) } : {}),
+      canEdit: viewer.canEdit, owner: viewer.owner,
+    };
+    if (scope.kind === 'organization') return { ...base, newMembers: settings.newMembers ?? DEFAULT_PRESET };
+    const organizationId = await this.organizationOf(scope);
+    const organization = organizationId ? await this.tables.get({ kind: 'organization', id: organizationId }) : undefined;
+    const orgTable = organization ? tableOf(organization) : undefined;
+    const own = await this.tables.getStored(scope);
+    // What applies: the strictest of the organization's and the project's, row by row (a project is never looser).
+    const effective = Object.fromEntries(ROWS.map((row) => [row, own && orgTable ? stricter(orgTable[row], table[row]) : orgTable?.[row] ?? table[row]])) as Table;
+    return { ...base, inherit: !own, ...(organization ? { organization: { id: organizationId, preset: organization.preset, table: orgTable } } : {}), effective };
+  }
+
+  /** PATCH of an organization's or project's table: preset (or `inherit`, a project's “Same as organization”), cells, exceptions, new members. */
+  private async patchScope(scope: { kind: 'organization' | 'project'; id: string }, b: Record<string, any>, who: { by: string; themself: boolean; ownerDo: boolean }) {
+    const via = who.themself ? 'profile' as const : 'api' as const;
+    return this.tables.change(scope, (draft) => {
+      const next: AutonomySettings = { ...draft };
+      if (scope.kind === 'project' && b.inherit === true) return normalizeSettings({ ...next, inherit: true }, scope);
+      if (b.preset !== undefined || b.cells !== undefined || b.exceptions !== undefined || b.addExceptions !== undefined) delete next.inherit;
+      if (b.preset !== undefined) { next.preset = b.preset; if (b.cells === undefined) next.cells = {}; }
+      if (b.cells !== undefined) next.cells = b.cells && typeof b.cells === 'object' ? { ...b.cells } : {};
+      if (Array.isArray(b.exceptions)) next.exceptions = b.exceptions.map((raw: unknown) => ({ ...normalizeException(raw), by: who.by, via }));
+      if (Array.isArray(b.removeExceptions)) next.exceptions = next.exceptions.filter((e) => !b.removeExceptions.includes(e.id));
+      if (Array.isArray(b.addExceptions))
+        next.exceptions = [...next.exceptions, ...b.addExceptions.map((raw: unknown) => ({ ...normalizeException(raw), at: Date.now(), by: who.by, via }))];
+      if (b.newMembers !== undefined) {
+        if (scope.kind !== 'organization') throw new AutonomyValidationError('newMembers is an organization’s');
+        next.newMembers = b.newMembers;
+      }
+      return normalizeSettings(next, scope);
+    }, { by: who.by, via: who.themself ? 'settings' : 'api', mayLoosen: who.themself, ownerDo: who.ownerDo, ...(Number.isInteger(b.version) ? { expectVersion: b.version } : {}) });
+  }
+
+  /**
+   * A project's preset (POST /api/projects/:id/autonomy {preset}): Full is set up by the gateway (an autonomous project);
+   * the others only change its table. An agent may only tighten.
+   */
+  async setProjectPreset(projectId: string, preset: unknown, identity: CallerIdentity) {
+    const themself = identity.actor.kind === 'interactive-human';
+    const organizationId = await this.organizationOf({ kind: 'project', id: projectId });
+    const owner = organizationId ? await this.ownerOf(organizationId, identity.humanSubject?.userId) : false;
+    if (preset === 'inherit') return this.patchScope({ kind: 'project', id: projectId }, { inherit: true }, { by: actorPrincipal(identity.actor), themself, ownerDo: themself && owner });
+    return this.patchScope({ kind: 'project', id: projectId }, { preset }, { by: actorPrincipal(identity.actor), themself, ownerDo: themself && owner });
+  }
+
+  /** The routes of {@link scopeAutonomyRoute} (their capability checked by the gateway: organization:edit / project:settings:write to write). */
+  async handleScope(req: http.IncomingMessage, res: http.ServerResponse, url: URL,
+    ctx: { identity: CallerIdentity; json: Json; body: Body; token?: string }): Promise<boolean> {
+    const route = scopeAutonomyRoute(url.pathname);
+    if (!route) return false;
+    const method = req.method ?? 'GET';
+    const { json, identity } = ctx;
+    // A project's GET and POST are the gateway's (beside its autonomous set-up).
+    if (route.kind === 'project' && route.rest === '' && method !== 'PATCH') return false;
+    const scope = { kind: route.kind, id: route.id };
+    const organizationId = await this.organizationOf(scope);
+    if (!organizationId) return json(res, 404, { error: `${route.kind} not found` }), true;
+    const themself = identity.actor.kind === 'interactive-human';
+    const by = actorPrincipal(identity.actor);
+    const owner = await this.ownerOf(organizationId, identity.humanSubject?.userId);
+    const view = async () => this.scopeView(scope, { canEdit: ctx.token && this.deps.mayEditScope ? await this.deps.mayEditScope(ctx.token, scope) : method !== 'GET', owner: owner && themself });
+    try {
+      if (route.rest === '') {
+        if (method === 'PATCH') await this.patchScope(scope, (await ctx.body(req)) ?? {}, { by, themself, ownerDo: themself && owner });
+        else if (method !== 'GET') return json(res, 405, { error: `GET or PATCH ${url.pathname}` }), true;
+        return json(res, 200, await view()), true;
+      }
+      if (route.rest === 'history') {
+        if (method !== 'GET') return json(res, 405, { error: `GET ${url.pathname}` }), true;
+        return json(res, 200, { changes: this.history(await this.tables.history(scope, Math.min(Number(url.searchParams.get('limit')) || 50, 200))) }), true;
+      }
+      if (method !== 'POST') return json(res, 405, { error: `POST ${url.pathname} {version}` }), true;
+      const b = (await ctx.body(req)) ?? {};
+      if (!Number.isInteger(b.version) || b.version < 1) return json(res, 400, { error: 'version: the change to undo' }), true;
+      await this.tables.undo(scope, b.version, { by, mayLoosen: themself, ownerDo: themself && owner });
+      return json(res, 200, await view()), true;
+    } catch (error) {
+      if (error instanceof LooseningRefused || error instanceof OwnerDoRefused) return json(res, 403, { error: error.message }), true;
+      if (error instanceof AutonomyValidationError || error instanceof ValidationError) return json(res, 400, { error: error.message }), true;
+      throw error;
+    }
+  }
+
+  /**
+   * “Always ▾” on an organization's or project's card (phase 4): someone who may change that table (organization:edit /
+   * project:settings:write), from their own session; changes the table that asked, once. Never a Do on Security or
+   * Lending (the shortcuts never offer one; the table refuses it without an owner's session in the table itself).
+   */
+  private async orgShortcut(res: http.ServerResponse, json: Json, card: Awaited<ReturnType<typeof import('../platform/autonomy/cards.js')['requestCard']>> & object,
+    kind: ShortcutKind, by: string, token?: string): Promise<void> {
+    const scope = card.scope;
+    if (!scope || (scope.kind !== 'organization' && scope.kind !== 'project')) return json(res, 400, { error: 'This card does not offer that' });
+    const target = { kind: scope.kind, id: scope.id } as { kind: 'organization' | 'project'; id: string };
+    if (!token || !this.deps.mayEditScope || !(await this.deps.mayEditScope(token, target)))
+      return json(res, 403, { error: `Only people who may change the ${target.kind}’s Autonomy can choose “Always…” on its cards.` });
+    if (!card.open) return json(res, 409, { error: 'This card was already answered' });
+    if (!card.shortcuts.some((s) => s.kind === kind)) return json(res, 400, { error: 'This card does not offer that' });
+    const task = card.taskId ? await this.deps.store.taskMetadata(card.taskId).catch(() => undefined) : undefined;
+    const judge = !!(await this.deps.autonomy.judgeOf(target.kind === 'project' ? target.id : task?.projectId ?? ''));
+    const seen = await this.tables.get(target);
+    const apply = (draft: AutonomySettings) => applyShortcut(draft, card as CardSubject, kind, { authorizerChosen: judge, by, at: Date.now() });
+    const claim = `autonomy-shortcut:${card.kind}:${card.id}`;
+    if (!(await this.deps.store.kvClaim(claim, String(Date.now())))) return json(res, 409, { error: 'This card was already answered' });
+    let after;
+    try {
+      apply(structuredClone(seen));
+      ({ after } = await this.tables.change(target, apply, { by, via: 'card', mayLoosen: true, force: true, expectVersion: seen.version }));
+    } catch (error) {
+      await this.deps.store.kvDelete(claim);
+      if (error instanceof OwnerDoRefused) return json(res, 403, { error: error.message });
+      if (error instanceof AutonomyValidationError) return json(res, 400, { error: error.message });
+      if (!(error instanceof ValidationError)) throw error;
+      return json(res, 409, { error: `The ${target.kind}’s Autonomy changed meanwhile, so “Always…” was not applied: choose it again.` });
+    }
+    json(res, 200, { done: true, undo: after.version, scope: target, allowOnce: true, autonomy: await this.scopeView(target, { canEdit: true, owner: false }) });
   }
 
   /**
@@ -261,7 +419,7 @@ export class AutonomyRoutes {
         const b = (await ctx.body(req)) ?? {};
         const kind = b.kind as ShortcutKind;
         if (!SHORTCUT_KINDS.includes(kind)) return json(res, 400, { error: 'kind must be here, kind or preset' }), true;
-        if (typeof b.request === 'string') { await this.requestShortcut(res, json, b, kind, userId, by); return true; }
+        if (typeof b.request === 'string') { await this.requestShortcut(res, json, b, kind, userId, by, ctx.token); return true; }
         const elicitations = this.deps.elicitations();
         const record = elicitations && typeof b.task === 'string' && typeof b.card === 'string' ? await elicitations.get(b.task, b.card) : undefined;
         if (!record || !('userId' in record.deciders) || record.deciders.userId !== userId) return json(res, 404, { error: 'No such card of yours' }), true;

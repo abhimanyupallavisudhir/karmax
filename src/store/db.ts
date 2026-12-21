@@ -548,6 +548,7 @@ export class Store {
   private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
   private accessListeners = new Set<(scopeKey: string) => unknown>();
+  private memberJoinedListeners = new Set<(organizationId: string, userId: string) => unknown>();
 
   constructor(private readonly dbPath = ':memory:', options: { hosted?: boolean } = {}) {
   }
@@ -3153,6 +3154,12 @@ export class Store {
    * repositories). Things kept in step with tavya's access outside it, such as
    * GitHub collaborators on a project's repositories, follow this.
    */
+  /** Observe a person joining an organization (committed; not a role change): its preset for new members applies (wiki features/autonomy). */
+  onOrganizationMemberJoined(listener: (organizationId: string, userId: string) => unknown): () => void {
+    this.memberJoinedListeners.add(listener);
+    return () => this.memberJoinedListeners.delete(listener);
+  }
+
   onAccessChanged(listener: (scopeKey: string) => unknown): () => void {
     this.accessListeners.add(listener);
     return () => this.accessListeners.delete(listener);
@@ -4366,6 +4373,8 @@ export class Store {
     if (!existing) {
       (await this.reconcileHostedUsageCapacity(organizationId));
       this.notifyOrganizationEntitlementsChanged(organizationId);
+      for (const listener of this.memberJoinedListeners)
+        this.db.afterCommit(() => Promise.resolve(listener(organizationId, userId)).catch((error) => console.warn('[store] a member-joined listener failed:', error instanceof Error ? error.message : String(error))));
     }
     return { organizationId, userId, role, joinedAt };
   

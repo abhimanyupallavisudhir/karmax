@@ -25,7 +25,7 @@
 import type { Store } from '../../store/db.js';
 import type { ServiceConnection } from '../../integrations/service-connections.js';
 import { appPlaceName, classifyAppTool, toolWords, type AppAction } from '../../domain/app-catalogue.js';
-import { cellAt, type AutonomySettings, type Cell, type Exception, type Place } from '../../domain/autonomy.js';
+import { cellAt, cellAtThing, stricter, strictness, type AutonomySettings, type Cell, type Exception, type ExceptionCell, type Place } from '../../domain/autonomy.js';
 import { automaticAnswer } from '../../mcp/elicitation.js';
 import { checkElicitation, personOnly, ElicitationRefused } from '../../mcp/elicitation.js';
 import type { AskInput, AutonomyCard, McpElicitations } from '../mcp-elicitations.js';
@@ -184,9 +184,15 @@ export class AppAutonomy {
    * (`auto` Do, `avatar` the judge, `ask` people; unset: the judge in a project that runs itself, else people).
    */
   private async projectQuestion(call: Omit<AppCall, 'signal'> & { params: unknown; approved?: boolean }, cls: AppAction, only: ReturnType<typeof personOnly>):
-  Promise<{ policy: ElicitationPolicy; autonomy: AutonomyCard } | { decline: string }> {
+  Promise<{ policy: ElicitationPolicy; autonomy: AutonomyCard } | { decline: string } | undefined> {
     const { elicitationPolicy } = await import('../elicitation-policy.js');
     const answerPolicy = this.deps.store.kvGet ? (await elicitationPolicy(this.deps.store as Parameters<typeof elicitationPolicy>[0], call.account.id)).policy : 'ask';
+    // Where the tables (and the task's own field) are no stricter than its policy, the policy routes it as before,
+    // read live (a policy changed while the card is open applies; “Always allow” sets it): only a stricter table binds.
+    const [tables, chain] = await Promise.all([this.deps.autonomy.orgTables(call.organizationId, call.projectId), this.deps.autonomy.taskChain(call.taskId)]);
+    let cap: ExceptionCell = chain?.[cls.row] ?? 'do';
+    for (const table of tables) cap = stricter(cap, cellAtThing(table, cls.row, cls.place, 'answer', undefined));
+    if (cap !== 'block' && !only && strictness(cap) <= strictness(POLICY_CELL[answerPolicy])) return undefined;
     const person = await this.deps.store.taskPersonUserId(call.taskId);
     const actor = { taskId: call.taskId, ...(person ? { personUserId: person } : {}), organizationId: call.organizationId, projectId: call.projectId, principal: `task:${call.taskId}` };
     const action = this.projectAction(call, cls, POLICY_CELL[answerPolicy], { surface: 'elicitation', kind: 'answer',

@@ -100,6 +100,8 @@ export interface AutonomySettings {
    * Do approves at once as them, within what they hold while they are still an owner; gone with the last such Do.
    */
   backedBy?: string;
+  /** A project's: “Same as organization” — it adds nothing to its organization's table (as a project with none). */
+  inherit?: true;
   version: number;
   updatedAt: number;
   updatedBy: string;
@@ -342,6 +344,9 @@ function exceptionsTighter(before: AutonomySettings, after: AutonomySettings, ta
  * cell at least as strict. One evaluation: callers ask this once per change.
  */
 export function loosening(before: AutonomySettings, after: AutonomySettings): string | undefined {
+  // A project following its organization adds nothing: any table it takes only adds limits; dropping one may loosen.
+  if (before.inherit) return undefined;
+  if (after.inherit) return 'follow the organization’s table';
   if (presetStrictness(after.preset) < presetStrictness(before.preset)) return `switch to ${PRESET_LABELS[after.preset]}`;
   if (before.stopped && !after.stopped) return 'let agents act for you again';
   if (before.burstBrake && !after.burstBrake) return 'turn the burst brake off';
@@ -446,6 +451,10 @@ export function changeSummary(before: AutonomySettings | undefined, after: Auton
     const changed = changeSummary({ ...after, cells: {}, exceptions: [] }, after);
     return changed === 'No change' ? `Preset: ${PRESET_LABELS[after.preset]}` : changed;
   }
+  if (!!before.inherit !== !!after.inherit || (after.inherit && before.inherit)) {
+    const label = (s: AutonomySettings) => s.inherit ? 'Same as organization' : PRESET_LABELS[s.preset];
+    return label(before) === label(after) ? 'No change' : `Preset: ${label(before)} → ${label(after)}`;
+  }
   if (before.preset !== after.preset) parts.push(`Preset: ${PRESET_LABELS[before.preset]} → ${PRESET_LABELS[after.preset]}`);
   const diff = tableDiff(tableOf(before), tableOf(after));
   if (diff !== 'Nothing changes' && before.preset === after.preset) parts.push(diff);
@@ -489,6 +498,11 @@ export function normalizeSettings(raw: unknown, scope: AutonomySettings['scope']
     if (value.newMembers !== DEFAULT_PRESET) out.newMembers = value.newMembers;
   }
   if (isOrgScope(scope.kind) && typeof value.backedBy === 'string' && value.backedBy) out.backedBy = value.backedBy;
+  // “Same as organization”: nothing of its own is kept (a project only).
+  if (scope.kind === 'project' && value.inherit === true) {
+    Object.assign(out, { preset: ORG_DEFAULT_PRESET, cells: {}, exceptions: [], inherit: true });
+    delete out.backedBy;
+  }
   const stopped = value.stopped as { by?: unknown; at?: unknown } | undefined;
   if (stopped && typeof stopped === 'object') out.stopped = { by: typeof stopped.by === 'string' ? stopped.by : '', at: Number(stopped.at) || 0 };
   out.version = Number.isInteger(value.version) ? value.version! : 0;
