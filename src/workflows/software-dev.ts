@@ -284,6 +284,10 @@ const SUBTASK_UNASKED_REPLY = 'software-dev-subtask-unasked-reply-v1';
 /** A top-level reply that no human wait carries mentions nobody: the agent
  * notifies whoever must act on it (krmax#752). */
 const AGENT_DECIDES_MENTIONS = 'software-dev-agent-decides-mentions-v1';
+/** …and since pramana#231 it reaches them again, as routine news (`ask: false`):
+ * agents almost never notified the person they had just answered (0 of 143
+ * such replies in a week), so answers to questions reached nobody. */
+const UNASKED_REPLY_NEWS = 'software-dev-unasked-reply-news-v1';
 export const raiseFromChildSignal = defineSignal<[ChildRaise]>('raiseFromChild');
 export const subtaskRedirectedSignal = defineSignal<[{ childTaskId: string }]>(SIG.subtaskRedirected);
 /** A draft sub-task of this task was queued (POST /api/tasks/:id/queue): the
@@ -5975,8 +5979,10 @@ async function softwareDevImpl(
   }
 
   /** A permanent co-ordinator's turn ended asking nothing: it rests until its
-   * next check-in, a message to it, or Open PR. Nobody is asked or notified. */
+   * next check-in, a message to it, or Open PR. Nobody is asked; whoever it
+   * answered hears its reply as news (UNASKED_REPLY_NEWS). */
   async function coordinatorRest(): Promise<void> {
+    if (speakersReply && patched(UNASKED_REPLY_NEWS)) await replyUnasked();
     stage = 'do';
     status = 'waiting';
     waitingFor = coordinatorRestWait(Date.now());
@@ -6851,16 +6857,21 @@ Inspect the complete current diff and specifically compare its delta from the re
     return speakers.length && !managedByParent && patched(UNASKED_REPLY_TO_SPEAKERS) ? askOf(route) : route;
   }
 
-  /** A top-level reply to people when the task then waits on something else
-   * (a pause, its sub-tasks). From pramana#22 it went to them as a mention, an
-   * ask until #613, then news. Since krmax#752 it mentions nobody: "waiting on
-   * the tests, then I'll open the PR" landed in For me as "Mentioned". It is
-   * in the conversation; the agent notifies whoever must act on it, and asks
-   * with a needs_input pause. */
+  /** A top-level reply to people when the task then goes on without asking
+   * them (a pause, its sub-tasks, a co-ordinator's rest). From pramana#22 it
+   * went to them as a mention, an ask until #613, then news. krmax#752 made it
+   * mention nobody ("waiting on the tests, then I'll open the PR" sat in For me
+   * as "Mentioned"), leaving it to the agent to notify; agents didn't, so the
+   * answer to a person's question reached nobody (pramana#231). Since
+   * UNASKED_REPLY_NEWS it is news to them again: listed until read, ringing
+   * nothing, and replaced by any later ask of theirs on the task. A question
+   * asks them instead (`asked`); Review asks its own people, so the reply
+   * before it is news to the rest (the inbox keeps an ask over news). */
   async function replyUnasked(): Promise<void> {
     const reply = speakersReply;
     speakersReply = undefined;
-    if (reply && !managedByParent && patched(UNASKED_REPLY_TO_SPEAKERS) && !patched(AGENT_DECIDES_MENTIONS))
+    if (reply && !managedByParent && patched(UNASKED_REPLY_TO_SPEAKERS)
+      && (patched(UNASKED_REPLY_NEWS) || !patched(AGENT_DECIDES_MENTIONS)))
       await deliverReply(reply, speakers, false);
   }
 
@@ -7963,6 +7974,7 @@ Inspect the complete current diff and specifically compare its delta from the re
               // Pull requests carry code only; the task's data is still its own to publish.
               if (resourceCandidateReview && patched(SEVERAL_BRANCHES_DATA_REVIEW)
                 && await withResolve('pr', () => resourceActivities.resourcesToReview(taskId))) {
+                if (speakersReply && patched(UNASKED_REPLY_NEWS)) await replyUnasked();
                 stage = 'review';
                 status = 'waiting';
                 const reviewOutcome = await playReviewGate({ turnFinished, messagesSeen: unreadFrom() });
@@ -8176,6 +8188,8 @@ Inspect the complete current diff and specifically compare its delta from the re
       }
       reviewedHeads = world && patched(UNCHANGED_PROPOSAL_RETURNS)
         ? await core.cleanCheckoutHeads(world as WorldHandle).catch(() => undefined) : undefined;
+      // Review asks its own people; whoever else the last reply answered hears it as news.
+      if (speakersReply && patched(UNASKED_REPLY_NEWS)) await replyUnasked();
       stage = 'review';
       status = 'waiting';
       // `confirmed` is a GATE token, not a latch. Clear it the instant we enter the

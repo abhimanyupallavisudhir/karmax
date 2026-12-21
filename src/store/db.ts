@@ -7248,9 +7248,16 @@ export class Store {
    * and push when they have a device subscribed.
    */
   private async queueDeliveries(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency,
-    at: number, options: { email?: boolean; delayMs?: number; ask?: string; test?: boolean; heldUntil?: number } = {}): Promise<void> {
+    at: number, options: { email?: boolean; delayMs?: number; ask?: string; test?: boolean; heldUntil?: number; news?: boolean } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
+    // News (a reply that asks nothing): listed for them, the page told, no device rung and nothing missed.
+    if (options.news) {
+      if (channels.length) (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
+        (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, 'browser', 'pending', 0, ?, ?)`)
+        .run(newId('delivery'), inboxId, at, at));
+      return;
+    }
     // Only what this installation delivers: an email channel it lacks would only fail, retried for ever.
     if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email) && this.delivers('email')) channels.push('email');
     if (preferences.slack && this.delivers('slack')) channels.push('slack');
@@ -8436,7 +8443,7 @@ export class Store {
           item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt, heldUntil ?? null));
       if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt,
         { delayMs: heldUntil !== undefined ? heldUntil - item.createdAt : alertDelayMs, ...(ringAsk ? { ask: ringAsk } : {}),
-          ...(heldUntil !== undefined ? { heldUntil } : {}) }));
+          ...(heldUntil !== undefined ? { heldUntil } : {}), ...(kind === 'mentioned' && !actionable ? { news: true } : {}) }));
     }
   
     });

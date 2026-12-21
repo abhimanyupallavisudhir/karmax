@@ -42261,6 +42261,8 @@ function announceInbox(items, here = new Set()) {
   const receipts = [];
   const state = pageAlertState();
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
+    // A reply that asks nothing is news: the bell and For me list it, nothing pops up or sounds.
+    if (item.kind === 'mentioned' && !item.actionable) continue;
     const behaviour = prefs[item.urgency] || prefs.normal;
     if (behaviour.notify && !here.has(item.id)) showSystemNotification(item).then((shown) => { if (!shown) alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'failed', ...state }]); });
     // On the page itself the in-app alert stands in for the system popup (high's default is the popup alone).

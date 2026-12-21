@@ -164,6 +164,9 @@ const focused = (page) => page.evaluate(() => {
 
       // A write the browser refuses: no "Copied" anywhere; Download first.
       await page.evaluate(() => { navigator.clipboard.write = () => Promise.reject(new DOMException('Write permission denied.', 'NotAllowedError')); });
+      // The menu was hidden by hand above: select again so it shows before it is used.
+      await selectAcross(page);
+      await menuShown(page);
       await page.locator('.sel-menu [data-sel="shot"]').click();
       await status(page).waitFor({ timeout: 20000 });
       assert.equal(await status(page).innerText(), 'Couldn’t copy', 'a refused write says so');
