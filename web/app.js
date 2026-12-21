@@ -8520,7 +8520,7 @@ function homeScreenForPush() {
   return ios && !standalone && typeof window.PushManager === 'undefined';
 }
 function homeScreenLineHtml() {
-  return `<span class="home-screen-line">Add ${esc(siteName())} to your Home Screen to get alerts ${policyTip(`In Safari: Share → Add to Home Screen, then open ${siteName()} from there and turn push on. iOS 16.4 or later.`)}</span>`;
+  return `<span class="home-screen-line">Add ${esc(siteName())} to your Home Screen to get alerts ${policyTip(`In Safari: Share → Add to Home Screen, then open ${siteName()} from there and turn on Notify this device. iOS 16.4 or later.`)}</span>`;
 }
 function alertBannerHtml({ missed, ask }) {
   const item = missed || ask;
@@ -8528,11 +8528,11 @@ function alertBannerHtml({ missed, ask }) {
   const who = item.task?.num ? `#${item.task.num}` : 'An agent';
   const what = route ? `<a data-spa href="${esc(route)}">${esc(who)}</a>` : esc(who);
   const here = pushSupported() && !homeScreenForPush();
-  const text = missed ? `${what} asked you urgently, and nothing could alert you: no device of yours has push on.`
+  const text = missed ? `${what} asked you urgently, and nothing could alert you: no device of yours has notifications on.`
     : `${what} needs you. Get alerts here when you’re away?`;
   return `<div class="verify-banner alert-banner" id="alert-banner" role="status" data-reason="${missed ? 'missed' : 'ask'}">
     <span>${text}</span>
-    ${here ? `<button class="btn sm primary" id="alert-push-here" type="button" title="${esc('Asks will ring this device, even with ' + siteName() + ' closed.')}">Turn on push here</button>`
+    ${here ? `<button class="btn sm primary" id="alert-push-here" type="button" title="${esc('Asks will ring this device, even with ' + siteName() + ' closed.')}">Notify this device</button>`
       : homeScreenForPush() ? homeScreenLineHtml() : ''}
     ${missed ? `<a class="btn sm" data-spa href="${profileRoute()}#notifications" id="alert-settings">${here ? 'Other devices' : 'Set up alerts'}</a>` : ''}
     <button class="verify-dismiss" id="alert-dismiss" type="button" title="Dismiss" aria-label="Dismiss">✕</button>
@@ -8551,7 +8551,7 @@ function showAlertBanner(reason) {
   const button = $('#alert-push-here');
   button?.addEventListener('click', async () => {
     button.disabled = true;
-    try { await enablePush(); close(); toast('Push is on for this device.'); }
+    try { await enablePush(); close(); toast('This device will notify you.'); }
     catch (error) { toast(error.message, true); button.disabled = false; }
   });
 }
@@ -41336,8 +41336,8 @@ if (typeof document !== 'undefined') document.addEventListener('keydown', (event
 }, true);
 
 // ── Web Push on this device (wiki features/push-and-voice) ───────────────────
-// The server pushes inbox items at the levels of the Push column to every
-// device a person turned push on for. Turning it on asks for the browser's
+// The server pushes inbox items at the person's Notify levels to every
+// device they turned Notify this device on for. Turning it on asks for the browser's
 // permission then, never before.
 function pushSupported() {
   // In the desktop app: over its own live connection, shown with the Notification API (Electron makes it native).
@@ -41378,7 +41378,7 @@ async function thisPushDevice(devices) {
 async function enablePush() {
   if (desktopShell()) return enableDesktopPush();
   if (nativeApp()) return enableNativePush();
-  if (await Notification.requestPermission() !== 'granted') throw new Error('Allow notifications for this site to turn push on.');
+  if (await Notification.requestPermission() !== 'granted') throw new Error('Allow notifications for this site to turn them on.');
   const { publicKey } = await api('/api/push/key');
   const registration = await pushRegistration();
   const key = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
@@ -41656,7 +41656,7 @@ async function enableNativePush() {
   const plugin = nativePlugin('PushNotifications');
   let permission = await plugin.checkPermissions();
   if (permission.receive !== 'granted' && permission.receive !== 'denied') permission = await plugin.requestPermissions();
-  if (permission.receive !== 'granted') throw new Error(`Allow notifications for ${siteName()} in your phone’s settings to turn push on.`);
+  if (permission.receive !== 'granted') throw new Error(`Allow notifications for ${siteName()} in your phone’s settings to turn them on.`);
   nativePushEnabling = true;
   try { return await saveNativePushToken(await nativePushToken(plugin)); }
   finally { nativePushEnabling = false; }
@@ -41690,7 +41690,7 @@ function desktopPushState() {
 function saveDesktopPushState(state) { try { localStorage.setItem(DESKTOP_PUSH, JSON.stringify(state)); } catch {} }
 async function enableDesktopPush() {
   if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted')
-    throw new Error(`Allow notifications for ${siteName()} in your computer’s settings to turn push on.`);
+    throw new Error(`Allow notifications for ${siteName()} in your computer’s settings to turn them on.`);
   const state = desktopPushState();
   const key = /^[A-Za-z0-9_-]{16,64}$/.test(state.key || '') ? state.key : base64url(crypto.getRandomValues(new Uint8Array(24)));
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'desktop', key, label: deviceLabel() }) });
@@ -41711,7 +41711,7 @@ function announceDesktopPush() {
   S.ws.send(JSON.stringify({ type: 'push-device', deviceId: desktopPushState().deviceId || null }));
 }
 // A push for this app: the system's notification, one per task (its tag; the
-// console's own popup has the same one), replaced by the next and alerting
+// only notification tavya shows here, #1673), replaced by the next and alerting
 // again only when the server says (`renotify`). {close: tag} takes it away once
 // it was answered anywhere. Not shown for the page already in front of the person.
 const desktopNotifications = new Map();
@@ -41986,7 +41986,7 @@ function offerNativePush() {
   dialog.addEventListener('cancel', (event) => { event.preventDefault(); done(); });
   dialog.querySelector('[data-allow]').addEventListener('click', async () => {
     done();
-    try { await enableNativePush(); toast('Push is on for this phone.'); }
+    try { await enableNativePush(); toast('This phone will notify you.'); }
     catch (error) { toast(error.message, true); }
   });
   dialog.showModal();
@@ -42092,36 +42092,42 @@ function pushLastSendHtml(device) {
     : send.detail || pushOutcomeText(send);
   return `<span class="push-last-send${send.outcome === 'accepted' ? '' : ' warn'}" title="${esc(tip)}">${send.test ? 'Test alert' : 'Last alert'} ${esc(fmtAgo(send.at))} · ${esc(pushOutcomeText(send))}</span>`;
 }
-function pushDevicesHtml(devices, current, blocked = false) {
+// "Notify this device" and the person's other devices: one grid, so every row's value starts at the same x.
+// `state`: 'on' | 'off' | 'blocked' (notifications refused here) | 'unsupported' (this browser cannot be notified).
+function pushDevicesHtml(devices, current, state) {
   const others = devices.filter((device) => device.id !== current?.id);
+  const why = state === 'blocked' ? (desktopShell() ? `Notifications are off for ${siteName()} in your computer’s settings.`
+    : nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')
+    : state === 'unsupported' ? (nativeApp() ? 'This app can’t be notified yet.' : `This browser can’t be notified while ${siteName()} is closed.`) : '';
+  const value = why ? `<span title="${esc(why)}">${state === 'blocked' ? 'Blocked' : 'Not available here'}</span> ${policyTip(why)}`
+    : current?.lastSend ? pushLastSendHtml(current) : '';
   return `<div class="setting-row" id="push-device-row">
-      <span class="setting-label nowrap"><label for="push-this-device">Push to this device</label> ${policyTip('Notifications reach this device even when the app is closed. The Push column chooses which.')}</span>
-      <span class="setting-value setting-muted">${current?.lastSend ? pushLastSendHtml(current) : ''}</span>
-      <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${blocked ? `disabled title="${esc(desktopShell() ? `Notifications are off for ${siteName()} in your computer’s settings.` : nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')}"` : ''}/></span>
+      <span class="setting-label nowrap"><label for="push-this-device">Notify this device</label> ${policyTip('Off: this device stays quiet; your other devices still notify.')}</span>
+      <span class="setting-value setting-muted">${value}</span>
+      <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${why ? `disabled title="${esc(why)}"` : ''}/></span>
     </div>${others.map((device) => `<div class="setting-row push-device">
       <span class="setting-label">${esc(device.label || 'Device')}</span>
       <span class="setting-value setting-muted">${pushLastSendHtml(device)}</span>
-      <span class="setting-actions"><button type="button" class="icon-btn" data-push-forget="${esc(device.id)}" aria-label="Stop push to ${esc(device.label || 'this device')}" title="Stop push to ${esc(device.label || 'this device')}">${trashIcon()}</button></span>
+      <span class="setting-actions"><button type="button" class="icon-btn" data-push-forget="${esc(device.id)}" aria-label="Stop notifying ${esc(device.label || 'this device')}" title="Stop notifying ${esc(device.label || 'this device')}">${trashIcon()}</button></span>
     </div>`).join('')}`;
 }
 async function wirePushDevices() {
   const slot = $('#push-devices');
-  if (!slot || !pushSupported()) return;
+  if (!slot) return;
   let devices = [];
   const paint = async () => {
     await pushRegistering;
     devices = await api('/api/user/push-subscriptions');
-    const current = await thisPushDevice(devices).catch(() => null);
-    const blocked = storeApp() ? await nativePushBlocked() : Notification.permission === 'denied';
+    const supported = pushSupported();
+    const current = supported ? await thisPushDevice(devices).catch(() => null) : null;
+    const state = !supported ? 'unsupported' : (storeApp() ? await nativePushBlocked() : Notification.permission === 'denied') ? 'blocked' : current ? 'on' : 'off';
     if (!slot.isConnected) return;
-    slot.innerHTML = pushDevicesHtml(devices, current, blocked);
+    slot.innerHTML = pushDevicesHtml(devices, current, state);
     slot.querySelector('#push-this-device')?.addEventListener('change', async (event) => {
       const box = event.target;
       box.disabled = true;
       try { if (box.checked) await enablePush(); else await disablePush(devices); }
       catch (error) { toast(error.message, true); }
-      // Granting push granted system notifications too.
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') $('#notify-permission')?.remove();
       await paint().catch((error) => toast(error.message, true));
     });
     slot.querySelectorAll('[data-push-forget]').forEach((button) => button.addEventListener('click', async () => {
@@ -42191,27 +42197,35 @@ function wireAccountLinks(slot) {
 
 // ── notification behaviour, per urgency ─────────────────────────────────────
 // Browser alerts are local to this device; email preferences are stored on the server.
+// Notify and Email are the person's, on every device (kept on the server per organization: Notify is
+// `pushUrgencies`); Sound and In app are this device's own.
 const NOTIFY_BEHAVIOURS = [
-  { key: 'notify', label: 'System' },
+  { key: 'notify', label: 'Notify', field: 'pushUrgencies' },
+  { key: 'email', label: 'Email', field: 'emailUrgencies' },
   { key: 'sound', label: 'Sound' },
   { key: 'visual', label: 'In app' },
-  { key: 'email', label: 'Email' },
-  { key: 'push', label: 'Push' },
 ];
-// Email and Push are the person's, kept on the server per organization; the rest are this browser's.
-const SERVER_BEHAVIOURS = ['email', 'push'];
+const SERVER_BEHAVIOURS = ['notify', 'email'];
 // Sensible defaults: silence is the floor, and each level up interrupts a little
 // more. Nothing below high interrupts at all — an inbox that pings for routine
 // news is one people turn off entirely.
+// Notify (the OS notification) is not here: it is the person's, on the server.
 const NOTIFY_DEFAULTS = {
-  critical: { notify: true, sound: true, visual: true },
-  high: { notify: true, sound: false, visual: false },
-  normal: { notify: false, sound: false, visual: false },
-  low: { notify: false, sound: false, visual: false },
+  critical: { sound: true, visual: true },
+  high: { sound: false, visual: false },
+  normal: { sound: false, visual: false },
+  low: { sound: false, visual: false },
 };
+// This browser's Sound and In app. Its old "System" choice (`notify`) is dropped on first read (#1673):
+// pages post no notifications any more, and Notify is the person's (pushUrgencies), so it is never
+// merged into Notify, which could only notify more than they chose.
 function notifyPrefs() {
   let stored = {};
   try { stored = JSON.parse(localStorage.getItem('karmax-notify') || '{}') || {}; } catch {}
+  if (Object.values(stored).some((pref) => pref && typeof pref === 'object' && 'notify' in pref)) {
+    for (const pref of Object.values(stored)) if (pref && typeof pref === 'object') delete pref.notify;
+    try { localStorage.setItem('karmax-notify', JSON.stringify(stored)); } catch {}
+  }
   return Object.fromEntries(URGENCY_LEVELS.map((level) =>
     [level, { ...NOTIFY_DEFAULTS[level], ...(stored[level] || {}) }]));
 }
@@ -42252,21 +42266,24 @@ function inboxArrivals(previous, items) {
 function inboxListedAt(item) { return Math.max(Number(item.createdAt || 0), Number(item.listedAt || 0)); }
 // Which inbox a row was read with: each organization's is read on its own, a linked account's apart.
 function arrivalGroup(item) { return item.kind === 'linked' ? 'linked' : item.organizationId || 'inbox'; }
-// `here`: asks about the task on screen (read as they arrived): no system popup
-// over the page they are on (the in-app alert shows in its place), and their
-// in-app alert stays until dismissed or answered.
+// What this page does when asks arrive: Sound and In app, as this device chose. It
+// posts no OS notification (#1673): the server's ring is the only one (push, the
+// phone and desktop apps), so grace, the "you're on tavya" hold, quiet hours and
+// the day's cap govern every notification, and one ask is one notification per
+// device however many tabs are open. While the page is in sight the server holds
+// non-critical rings, so an ask at a Notify level (`item.notify`, the server's
+// call) shows its in-app banner here in their place.
+// `here`: asks about the task on screen (read as they arrived): their banner stays until dismissed or answered.
 function announceInbox(items, here = new Set()) {
   const prefs = notifyPrefs();
   let sounded = false;
   const receipts = [];
   const state = pageAlertState();
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
-    // A reply that asks nothing is news: the bell and For me list it, nothing pops up or sounds.
+    // A reply that asks nothing is news: the bell and For me list it, nothing shows or sounds.
     if (item.kind === 'mentioned' && !item.actionable) continue;
     const behaviour = prefs[item.urgency] || prefs.normal;
-    if (behaviour.notify && !here.has(item.id)) showSystemNotification(item).then((shown) => { if (!shown) alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'failed', ...state }]); });
-    // On the page itself the in-app alert stands in for the system popup (high's default is the popup alone).
-    if (behaviour.visual || (behaviour.notify && here.has(item.id))) {
+    if (behaviour.visual || (notifyLevel(item) && (state.visible || here.has(item.id)))) {
       if (here.has(item.id)) alertsHere.add(item.id);
       showVisualNotification(item);
       receipts.push({ inboxId: item.id, surface: 'in-app', outcome: 'shown', ...state });
@@ -42280,6 +42297,11 @@ function announceInbox(items, here = new Set()) {
     }
   }
   alertReceipts(receipts);
+}
+// An ask at one of the person's Notify levels: the server says so on each row (GET /api/inbox);
+// a linked account's asks are its high and critical ones, which ring here by design (#1596).
+function notifyLevel(item) {
+  return item.kind === 'linked' ? urgencyRank(item.urgency) >= urgencyRank('high') : item.notify === true;
 }
 // Whether the person could see this page when an alert came (receipts, #1596).
 function pageAlertState() {
@@ -42295,17 +42317,14 @@ function alertReceipts(receipts) {
 }
 // Alerts mirror the inbox: each leaves when its ask is read or resolved, however
 // that happens. Every inbox change ends in updateBell, which calls this.
-const systemNotifications = new Map();
 // In-app alerts of urgent asks that arrived about the task on screen: read at once, shown all the same.
 const alertsHere = new Set();
 function syncNotificationAlerts() {
   const live = new Set([...S.inbox.filter((item) => item.unread || alertsHere.has(item.id)), ...(S.linkedAsks || [])].map((item) => item.id));
-  closeWorkerPopups(live);
   for (const id of alertsHere) if (!S.inbox.some((item) => item.id === id)) alertsHere.delete(id);
   document.querySelectorAll('#notification-alerts > .notification-alert').forEach((alert) => {
     if (!live.has(alert.dataset.id)) alert.remove();
   });
-  for (const [id, notification] of systemNotifications) if (!live.has(id)) { systemNotifications.delete(id); notification.close(); }
   resyncPushNotifications();
 }
 // This device's pushed notifications leave once their task has nothing unread
@@ -42358,57 +42377,6 @@ function notificationSoundPrefs() {
     duration: [0.35, 1, 3, 5].includes(stored?.duration) ? stored.duration : 0.35 };
 }
 
-// The page's own popup for an ask. Shown through the service worker's registration
-// (#1596): a page's `new Notification` is a separate notification from a push
-// whatever its tag (Chrome keeps the two apart), so every ask put up two identical
-// popups, and on Linux the desktop closed one at once. Through the worker the
-// popup and the push share the tag `tavya:<task>` and replace each other: one per
-// task. The worker reports how each ends (web/service-worker.js). The desktop and
-// phone apps, and a browser without the worker, keep the page's own Notification.
-// Resolves whether a popup was put up.
-async function showSystemNotification(item) {
-  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
-  // The same words and tag as its push (item.alert, src/domain/alert-text.ts): one per task, saying what is wanted.
-  const number = item.task?.num != null ? `#${item.task.num} · ` : '';
-  const title = item.alert?.title || inboxTitle(item, '') || siteName();
-  const options = {
-    body: item.alert ? item.alert.body : `${number}${inboxRowLabel(item)}`,
-    silent: true, // Sound is controlled separately by this browser’s per-level preference.
-    tag: item.alert?.tag || item.id,                 // a task's next ask replaces its popup
-    requireInteraction: item.urgency === 'critical', // critical waits to be dismissed
-  };
-  const registration = !desktopShell() && !nativeApp() && typeof navigator !== 'undefined'
-    ? await navigator.serviceWorker?.getRegistration?.().catch(() => null) : null;
-  if (registration?.showNotification) {
-    try {
-      const route = inboxItemRoute(item);
-      await registration.showNotification(title, { ...options, icon: '/brand/icon-192.png',
-        data: { url: route ? new URL(route, location.origin).href : `${location.origin}/inbox`, ask: item.id, surface: 'popup', shownAt: Date.now() } });
-      workerPopups.add(item.id);
-      alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'shown', ...pageAlertState() }]);
-      return true;
-    } catch { /* no worker popups here (a permission race): the page's own below */ }
-  }
-  try {
-    const notification = new Notification(title, options);
-    notification.onclick = () => { window.focus(); notification.close(); openInboxItem(liveInboxItem(item)); };
-    notification.onclose = () => { if (systemNotifications.get(item.id) === notification) systemNotifications.delete(item.id); };
-    systemNotifications.set(item.id, notification);
-    alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'shown', ...pageAlertState() }]);
-    return true;
-  } catch { return false; }
-}
-// The popups this page put up through the worker: each goes when its ask is read or answered.
-const workerPopups = new Set();
-function closeWorkerPopups(live) {
-  const gone = [...workerPopups].filter((id) => !live.has(id));
-  if (!gone.length) return;
-  for (const id of gone) workerPopups.delete(id);
-  navigator.serviceWorker?.getRegistration?.().then(async (registration) => {
-    for (const notification of await registration?.getNotifications?.() || [])
-      if (gone.includes(notification.data?.ask)) notification.close();
-  }).catch(() => {});
-}
 // Unlock audio during a real gesture, before a background arrival needs it.
 function unlockNotificationAudio() {
   if (!Object.values(notifyPrefs()).some((pref) => pref.sound)) return;
@@ -43143,32 +43111,25 @@ function notificationsCard() {
   const prefs = notifyPrefs();
   const sound = notificationSoundPrefs();
   const emailReady = S.meta?.deliveryChannels?.includes('email');
-  // Push is a column wherever this installation sends it; the device switch below only where this browser can receive it.
-  // In the phone app, push is offered only once it can reach the phone.
-  const behaviours = NOTIFY_BEHAVIOURS.filter((behaviour) => behaviour.key !== 'push'
-    || (S.meta?.deliveryChannels?.includes('push') && (!storeApp() || S.meta?.nativePush)));
-  const permission = typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
-  const permissionNote = {
-    denied: '<p class="notify-note">System notifications are blocked in this browser’s site settings.</p>',
-    default: '<button class="btn sm" id="notify-permission" type="button">Allow system notifications</button>',
-  }[permission] ?? '';
+  // Notify and Email are yours on every device; whether this device notifies is its own switch below.
+  const behaviours = NOTIFY_BEHAVIOURS;
   const headTip = {
-    notify: 'Shown by your device, even when this tab is in the background. Do Not Disturb still applies.',
-    sound: 'Plays in this browser while the app is open.',
-    visual: 'A banner inside the app.',
+    notify: `On your devices, even with ${siteName()} closed. While you’re using ${siteName()}, it shows there instead.`,
+    sound: 'Plays on this device while tavya is open.',
+    visual: 'A banner in tavya on this device.',
     email: emailReady ? 'Sent to your account email for this organization, even when the app is closed.'
       : S.installationAccess ? 'Email isn’t set up yet: Installation → Email.' : 'Your administrator hasn’t set up email.',
-    push: 'Sent to every device you turned push on for, even when the app is closed.',
   };
   const serverValue = (key, level) => {
     const prefs = S.deliveryPreferences;
-    return key === 'email' ? prefs?.emailUrgencies?.[level] ?? prefs?.email : prefs?.pushUrgencies?.[level];
+    return key === 'email' ? prefs?.emailUrgencies?.[level] ?? prefs?.email : !!prefs?.pushUrgencies?.[level];
   };
   // Loudest first, the same order the inbox itself is in.
   const levels = [...URGENCY_LEVELS].reverse();
   return `<div class="card" id="notifications">
-    <div class="section-h">Notifications ${conceptTip('urgency', 'Approvals arrive as high. Choose what each level does. Everything except email and push applies to this browser only.')}</div>
+    <div class="section-h">Notifications ${conceptTip('urgency', 'Approvals arrive as high. Choose what each level does.')}</div>
     <div class="notify-grid" style="--notify-columns:${behaviours.length}">
+      <div class="notify-row notify-scope"><span></span><span>All devices</span><span>This device</span><span></span></div>
       <div class="notify-row notify-head"><span>Urgency</span>${behaviours.map((behaviour) =>
     behaviour.key === 'email' && !emailReady ? `<span class="notify-off">${behaviour.label} ${policyTip(headTip.email)}</span>`
       : `<span title="${esc(headTip[behaviour.key])}">${behaviour.label}</span>`).join('')}<span></span></div>
@@ -43176,7 +43137,7 @@ function notificationsCard() {
         <span class="urgency-chip ${level}">${level.charAt(0).toUpperCase() + level.slice(1)}</span>
         ${behaviours.map((behaviour) => { const server = SERVER_BEHAVIOURS.includes(behaviour.key); return `<span><input type="checkbox" data-notify="${level}:${behaviour.key}"
           aria-label="${behaviour.label} for ${level} urgency" ${behaviour.key === 'email' && !emailReady ? `title="${esc(headTip.email)}"` : ''} ${(server ? serverValue(behaviour.key, level) : prefs[level][behaviour.key]) ? 'checked' : ''} ${server && (behaviour.key === 'email' && !emailReady || S.deliveryPreferences?.organizationId !== S.organizationId) ? 'disabled' : ''}/></span>`; }).join('')}
-        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} notification here, and to your devices if Push is on">Test</button></span>
+        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} ask to yourself">Test</button></span>
       </div>`).join('')}
     </div>
     <div class="setting-rows ruled">
@@ -43186,16 +43147,15 @@ function notificationsCard() {
           <select id="notify-duration" aria-label="Duration">${[0.35, 1, 3, 5].map((duration) => `<option value="${duration}" ${sound.duration === duration ? 'selected' : ''}>${duration === 0.35 ? 'Brief' : `${duration} second${duration === 1 ? '' : 's'}`}</option>`).join('')}</select></span>
         <span class="setting-actions"><button class="btn sm" id="notify-preview" type="button" title="Play the sound">▶ Preview</button></span>
       </div>
-      ${behaviours.some((behaviour) => behaviour.key === 'push') ? `<div class="setting-row">
-        <span class="setting-label nowrap"><label for="notify-quiet-hours">Quiet at night</label> ${policyTip('Push waits from 22:00 to 08:00 your time. Critical still rings.')}</span>
+      ${behaviours.some((behaviour) => behaviour.key === 'notify') ? `<div class="setting-row">
+        <span class="setting-label nowrap"><label for="notify-quiet-hours">Quiet at night</label> ${policyTip('Notifications wait from 22:00 to 08:00 your time. Critical still comes.')}</span>
         <span class="setting-value"></span>
         <span class="setting-actions"><input class="toggle" type="checkbox" id="notify-quiet-hours" aria-label="Quiet at night" ${S.deliveryPreferences?.quietHours === false ? '' : 'checked'} ${S.deliveryPreferences?.organizationId !== S.organizationId ? 'disabled' : ''}/></span>
       </div>` : ''}
-      ${pushSupported() ? '<div id="push-devices" class="setting-rows"></div>'
-        : homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>` : ''}
+      ${homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>`
+        : '<div id="push-devices" class="setting-rows"></div>'}
       <div id="account-links" class="setting-rows"></div>
     </div>
-    ${permissionNote}
   </div>`;
 }
 
@@ -43208,7 +43168,7 @@ function wireNotificationsCard() {
       box.checked = prefs.emailUrgencies?.[box.dataset.notify.split(':')[0]] ?? prefs.email;
       box.disabled = !S.meta?.deliveryChannels?.includes('email');
     });
-    document.querySelectorAll('[data-notify$=":push"]').forEach((box) => {
+    document.querySelectorAll('[data-notify$=":notify"]').forEach((box) => {
       box.checked = !!prefs.pushUrgencies?.[box.dataset.notify.split(':')[0]];
       box.disabled = false;
     });
@@ -43243,7 +43203,7 @@ function wireNotificationsCard() {
       boxes.forEach((input) => input.disabled = true);
       try {
         const prefs = S.deliveryPreferences;
-        const field = `${behaviour}Urgencies`;
+        const field = NOTIFY_BEHAVIOURS.find((entry) => entry.key === behaviour).field;
         const levels = Object.fromEntries(URGENCY_LEVELS.map((key) => [key, behaviour === 'email' ? prefs.emailUrgencies?.[key] ?? prefs.email : !!prefs.pushUrgencies?.[key]]));
         levels[level] = box.checked;
         // Only the field this switch changes: the server keeps the rest.
@@ -43254,9 +43214,6 @@ function wireNotificationsCard() {
       return;
     }
     setNotifyPref(level, behaviour, box.checked);
-    // Turning a level on is the natural moment to ask for the permission it needs.
-    if (box.checked && behaviour === 'notify' && typeof Notification !== 'undefined' && Notification.permission === 'default')
-      Notification.requestPermission?.().then(() => renderMain()).catch(() => {});
   }));
   // Test (#1596): a real ask of the person to themself, at that level. It reaches this page, their
   // other pages and their devices the way any ask does (inbox, outbox, live notice, push), and the
@@ -43266,23 +43223,21 @@ function wireNotificationsCard() {
     button.disabled = true;
     try {
       const { ask } = await api(`/api/user/alert-test?organizationId=${encodeURIComponent(S.organizationId || '')}`, { method: 'POST', body: JSON.stringify({ urgency: level }) });
-      const report = await alertTestReport(ask.id, notifyPrefs()[level], level);
+      const report = await alertTestReport(ask.id, { ...notifyPrefs()[level], notify: !!S.deliveryPreferences?.pushUrgencies?.[level] }, level);
       toast(report.text, report.bad);
       wirePushDevices().catch(() => {});
     } catch (error) { toast(error.message, true); }
     finally { button.disabled = false; }
   }));
-  $('#notify-permission')?.addEventListener('click', async () => {
-    try { await Notification.requestPermission(); } catch {}
-    renderMain();
-  });
 }
 
 // What a test ask did (Profile → Notifications → Test): waits until this page's surfaces and the
 // devices' push services have answered (a few seconds at most), then says so in one line.
+// `behaviour`: this device's Sound and In app, and the person's Notify at that level (the server rings
+// their devices; this page, in sight, shows its banner in the ring's place).
 async function alertTestReport(askId, behaviour, level, waitMs = 6000) {
-  const wanted = ['visual', 'sound', 'notify'].filter((key) => behaviour?.[key]);
-  const surface = { visual: 'in-app', sound: 'sound', notify: 'popup' };
+  const wanted = ['visual', 'sound'].filter((key) => behaviour?.[key] || key === 'visual' && behaviour?.notify);
+  const surface = { visual: 'in-app', sound: 'sound' };
   const started = Date.now();
   let answer = { receipts: [], sends: [] };
   for (;;) {
@@ -43290,18 +43245,19 @@ async function alertTestReport(askId, behaviour, level, waitMs = 6000) {
     const elapsed = Date.now() - started;
     const reported = wanted.every((key) => answer.receipts.some((receipt) => receipt.surface === surface[key]));
     // Push services answer within a second or two of the ask; a person without devices has none to wait for.
-    if (reported && (answer.sends.length || elapsed > 2500) || elapsed > waitMs) break;
+    if (reported && (answer.sends.length || !behaviour?.notify || elapsed > 2500) || elapsed > waitMs) break;
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   const did = (key) => answer.receipts.find((receipt) => receipt.surface === surface[key] && ['shown', 'opened', 'closed'].includes(receipt.outcome));
-  const shown = wanted.filter(did).map((key) => ({ visual: 'banner', sound: 'sound', notify: 'popup' })[key]);
-  const missing = wanted.filter((key) => !did(key)).map((key) => ({ visual: 'no banner', sound: 'no sound (click the page first)', notify: typeof Notification !== 'undefined' && Notification.permission !== 'granted' ? 'no popup (notifications aren’t allowed here)' : 'no popup' })[key]);
+  const shown = wanted.filter(did).map((key) => ({ visual: 'banner', sound: 'sound' })[key]);
+  const missing = wanted.filter((key) => !did(key)).map((key) => ({ visual: 'no banner', sound: 'no sound (click the page first)' })[key]);
   const taken = answer.sends.filter((send) => send.outcome === 'accepted');
   const failed = answer.sends.filter((send) => send.outcome !== 'accepted');
+  if (behaviour?.notify && !answer.sends.length) missing.push('no device of yours has notifications on');
   const parts = [];
   if (shown.length) parts.push(`here: ${shown.join(', ')}`);
   if (taken.length) parts.push(`${taken.length} device${taken.length === 1 ? '' : 's'}`);
-  const text = [parts.length ? `Shown ${parts.join('; ')}.` : wanted.length ? 'Nothing showed.' : `${level} notifications are silent here.`,
+  const text = [parts.length ? `Shown ${parts.join('; ')}.` : wanted.length || behaviour?.notify ? 'Nothing showed.' : `${level} notifications are silent here.`,
     missing.length ? `${missing.join(', ')[0].toUpperCase()}${missing.join(', ').slice(1)}.` : '',
     failed.length ? `Not sent to ${failed.map((send) => `${send.label || 'a device'} (${pushOutcomeText(send)})`).join(', ')}.` : ''].filter(Boolean).join(' ');
   return { text, bad: missing.length > 0 || failed.length > 0, answer };

@@ -7776,12 +7776,12 @@ export class Store {
       ...(row.openedAt != null ? { openedAt: Number(row.openedAt) } : {}), ...(row.dismissedAt != null ? { dismissedAt: Number(row.dismissedAt) } : {}) }));
   }
 
-  /** Each of a person's devices with its last send (the push log). */
+  /** Each of a person's devices with its last alert (the push log): a ring or a test, never a close. */
   async listPushDevices(userId: string): Promise<PushSubscriptionRecord[]> {
     const devices = (await this.listPushSubscriptions(userId));
     const sends = (await this.listPushSends(userId, { limit: 500 }));
     return devices.map((device) => {
-      const last = sends.find((send) => send.deviceId === device.id);
+      const last = sends.find((send) => send.deviceId === device.id && send.kind !== 'clear');
       return last ? { ...device, lastSend: last } : device;
     });
   }
