@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -29,6 +29,7 @@ const admin = postgresUrl ? new Pool({ connectionString: postgresUrl }) : undefi
 const BACKENDS = ['sqlite', ...(postgresUrl ? ['postgres'] : [])];
 let backend = 'sqlite';
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const store of stores.splice(0)) await store.close();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -510,6 +511,56 @@ describe.each(BACKENDS)('%s', (name) => {
       expect((await f.store.storageOverQuota(f.organizationId))).toBeUndefined();
     });
 
+    // CEO review of #1677: pruning only the repository it just deleted from,
+    // the deletion went on to delete versions while another repository's
+    // garbage (pruned 10 h ago, so inside the daily floor) still counted.
+    it('prunes the garbage of every repository first, and deletes nothing when that brings it under', async () => {
+      const f = (await overQuota());
+      (await f.store.saveStorageLocation({ ...f.managed, quotaBytes: 10 * QUOTA }));
+      const scratch = (await f.attachment('scratch'));
+      const name = repositoryName(scratch.id, f.managed.id);
+      const first = (await f.resources.importFiles(scratch.id, [{ path: 'c.bin', data: crypto.randomBytes(60_000) }]));
+      (await f.resources.importFiles(scratch.id, [{ path: 'c.bin', data: Buffer.from('small') }]));
+      // Its last prune finished 10 h ago.
+      const attempt = (await f.store.startRepositoryPrune(name, Date.now() - 10 * 3_600_000));
+      (await f.store.finishRepositoryPrune(attempt, { bytesBefore: 0, bytesAfter: 0, durationMs: 1 }, Date.now() - 10 * 3_600_000));
+      expect((await f.resources.deleteRevision(first.id))).toBeDefined();
+      const marked = (await f.store.repositoryPruneStates([name]))[0]!;
+      expect(marked.markedAt).toBeDefined();
+      // Over by less than that garbage.
+      const quota = (await f.usage()).retainedBytes - 30_000;
+      (await f.store.saveStorageLocation({ ...f.managed, quotaBytes: quota }));
+      (await f.service.enforceQuota(f.organizationId, f.now));
+      (await f.service.enforceQuota(f.organizationId, f.now + STORAGE_POLICY.overQuotaDeletionMs));
+
+      expect((await f.store.listResourceRevisions(f.older.id))).toHaveLength(2);
+      expect((await f.store.listResourceRevisions(f.current.id))).toHaveLength(1);
+      expect((await f.store.listResourceRevisions(scratch.id))).toHaveLength(1);
+      expect((await f.store.repositoryPruneStates([name]))[0]!.markedAt).toBeUndefined();
+      expect((await f.usage()).retainedBytes).toBeLessThanOrEqual(quota);
+      expect((await f.store.storageOverQuota(f.organizationId))).toBeUndefined();
+    });
+
+    it('deletes nothing while a prune of the organization\'s garbage waits for its retry, or once stopping', async () => {
+      const f = (await overQuota());
+      const name = repositoryName(f.older.id, f.managed.id);
+      (await f.store.markRepositoryGarbage(name, { bytes: 1_000 }));
+      // A prune of it failed a minute ago: it is retried within the hour, and only then is anything deleted.
+      (await f.store.startRepositoryPrune(name, Date.now() - 60_000));
+      (await f.service.enforceQuota(f.organizationId, f.now));
+      (await f.service.enforceQuota(f.organizationId, f.now + STORAGE_POLICY.overQuotaDeletionMs));
+      expect((await f.store.listResourceRevisions(f.older.id))).toHaveLength(2);
+      expect((await f.store.storageOverQuota(f.organizationId))).toBeDefined();
+      // The app stopping: no prune starts and nothing is deleted.
+      const longAgo = Date.now() - 2 * DAY;
+      (await f.store.db.prepare('UPDATE resource_repository_prunes SET startedAt=? WHERE repository=?').run(longAgo, name));
+      f.service.stop();
+      (await f.service.run(f.now + STORAGE_POLICY.overQuotaDeletionMs));
+      (await f.service.enforceQuota(f.organizationId, f.now + STORAGE_POLICY.overQuotaDeletionMs));
+      expect((await f.store.listResourceRevisions(f.older.id))).toHaveLength(2);
+      expect((await f.store.repositoryPruneStates([name]))[0]!.startedAt).toBe(longAgo);
+    });
+
     it('then deletes current data oldest first, but never data a task is using', async () => {
       const f = (await overQuota());
       (await f.store.saveStorageLocation({ ...f.managed, quotaBytes: 100 }));
@@ -623,6 +674,21 @@ describe.each(BACKENDS)('%s', (name) => {
       expect((await f.service.deleteFinishedWorkspaces(f.organizationId, f.project.id))).toEqual({ queued: 1 });
       const after = (await f.service.contents(f.organizationId));
       expect(after.projects[0]).toMatchObject({ bytes: (await f.store.resourceStoredBytes(data.id)), checkpoints: { count: 0 } });
+    });
+
+    it('Delete older versions prunes even when the forget estimated nothing', async () => {
+      const f = (await fixture());
+      const data = (await f.attachment('data'));
+      (await f.resources.importFiles(data.id, [{ path: 'a.bin', data: crypto.randomBytes(50_000) }]));
+      (await f.resources.importFiles(data.id, [{ path: 'a.bin', data: Buffer.from('small') }]));
+      // Its summary says it added nothing (its data first came with a snapshot an earlier prune kept for it).
+      vi.spyOn(f.resources.restic as any, 'storedBy').mockResolvedValue({ bytes: 0, unestimated: 0 });
+      const before = (await f.store.resourceStoredBytes(data.id));
+      const deleted = (await f.service.deleteOlderVersions(data.id));
+      expect(deleted.deleted).toBe(1);
+      expect(deleted.bytes).toBeGreaterThanOrEqual(45_000);
+      expect((await f.store.resourceStoredBytes(data.id))).toBeLessThan(before - 45_000);
+      expect((await f.store.repositoryPruneStates([repositoryName(data.id, f.managed.id)]))[0]!.outcome).toBeDefined();
     });
 
     // pramana's storage page said 1.22 TB for a project while the organization

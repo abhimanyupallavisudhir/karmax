@@ -44,7 +44,8 @@ import { screenEnvironment, type SkippedEnv } from '../util/work-env.js';
 import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRandom,
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
-import { pruneDecision } from './restic-prune-policy.js';
+import { PRUNE_POLICY, pruneDecision } from './restic-prune-policy.js';
+import type { RepositoryPruneState } from '../store/repository-prunes.js';
 import { EditRefused, nativeReads, type FileEdit, type NativeRepository } from './restic-native/index.js';
 import { trashExits } from '../store/file-trash.js';
 import { UploadError } from './resumable-uploads.js';
@@ -1739,14 +1740,42 @@ export class ProjectResourceService {
     return pruned;
   }
 
-  /** Prune now the repositories of these resources that hold garbage (their space was just freed on purpose). */
-  async pruneResources(attachmentIds: Iterable<string>): Promise<number> {
+  /** Prune now the repositories of these resources that hold garbage (the
+   * quota policy needs the space). `signal` (a shutdown): none starts; the
+   * requests stay for the next run. */
+  async pruneResources(attachmentIds: Iterable<string>, options: { signal?: AbortSignal } = {}): Promise<number> {
     await this.adoptLegacyPruneMarks();
+    const only = (await this.prunesOf(attachmentIds)).filter((state) => state.markedAt !== undefined).map((state) => state.repository);
+    return only.length ? this.pruneRepositories({ only, ...(options.signal ? { signal: options.signal } : {}) }) : 0;
+  }
+
+  /** Free now what deleting these versions left (Delete older versions, over
+   * quota): their repositories are pruned whatever the estimate says. A
+   * version can be the only holder of data an earlier snapshot added and an
+   * earlier prune kept for it: its forget estimates nothing. */
+  async pruneRevisions(revisions: Iterable<ResourceRevision>, options: { signal?: AbortSignal } = {}): Promise<number> {
+    const names = new Set<string>();
+    for (const revision of revisions) {
+      if (revision.engine !== RESTIC_ENGINE) continue;
+      const attachment = await this.store.getResourceAttachment(revision.attachmentId);
+      if (attachment) names.add(this.restic.of(attachment, revision).name);
+    }
+    for (const name of names) await this.store.markRepositoryGarbage(name, { unestimated: 1 });
+    return names.size ? this.pruneRepositories({ only: [...names], ...(options.signal ? { signal: options.signal } : {}) }) : 0;
+  }
+
+  /** Whether a prune asked for in these resources' repositories has not
+   * finished yet (a save held the repository, it failed or was stopped and
+   * waits to be retried), unless it has failed in a row as often as the
+   * policy retries: what it would free is not freed yet. */
+  async prunesPending(attachmentIds: Iterable<string>): Promise<boolean> {
+    return (await this.prunesOf(attachmentIds)).some((state) => state.markedAt !== undefined && state.requestedAt !== undefined
+      && state.interruptions + 1 < PRUNE_POLICY.retries);
+  }
+
+  private async prunesOf(attachmentIds: Iterable<string>): Promise<RepositoryPruneState[]> {
     const ids = new Set(attachmentIds);
-    const only = (await this.store.repositoryPruneStates())
-      .filter((state) => state.markedAt !== undefined && ids.has(parseRepositoryName(state.repository)?.attachmentId ?? ''))
-      .map((state) => state.repository);
-    return only.length ? this.pruneRepositories({ only }) : 0;
+    return (await this.store.repositoryPruneStates()).filter((state) => ids.has(parseRepositoryName(state.repository)?.attachmentId ?? ''));
   }
 
   /** Marks a release before task #1677 left (kv `restic-prune:<repository>`, a

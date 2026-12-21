@@ -406,7 +406,8 @@ export class ResticResources {
         return { snapshot: summary.snapshot, files: summary.files, bytes: summary.bytes, added: summary.added,
           ...(summary.unchanged ? { unchanged: true } : {}) };
       }
-      superseded.push(summary.snapshot);
+      // A round restic skipped made none: its snapshot is the parent, not this save's to discard.
+      if (!summary.unchanged) superseded.push(summary.snapshot);
       parent = summary.snapshot;
       // A writer that is finishing (a job flushing its output) gets a while,
       // longer each time; one that keeps running (a server, an open database)
@@ -1503,7 +1504,8 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       { key: 'host', ...(options.signal ? { signal: options.signal } : {}) });
     if (run.code !== 0) {
       // Never ran (a save or another instance holds the lock): as if not started, so it is tried at the next run.
-      if (run.code === RESTIC_LOCK_FAILED || /already locked|unable to create lock/i.test(run.stderr)) await this.deps.store.abandonRepositoryPrune(attempt);
+      // Only restic's own exit 11: a backend failing while the lock is written is a failure, and backs off.
+      if (run.code === RESTIC_LOCK_FAILED) await this.deps.store.abandonRepositoryPrune(attempt);
       throw resticFailure(run, 'pruning the resource');
     }
     const outcome = { bytesBefore, bytesAfter: await this.deps.store.repositoryStoredBytes(name), durationMs: Date.now() - attempt.startedAt };

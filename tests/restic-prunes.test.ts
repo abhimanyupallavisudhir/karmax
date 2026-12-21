@@ -16,6 +16,7 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { ObjectSnapshotEngine, ProjectResourceService } from '../src/world/resources.js';
 import { repositoryName, repositoryObjectKey, STALE_LOCK_MS } from '../src/world/resource-repository.js';
 import { RepositoryWriter } from '../src/world/restic-native/writer.js';
+import { runHostRestic } from '../src/world/restic.js';
 import { PRUNE_POLICY, pruneDecision, worthBytes } from '../src/world/restic-prune-policy.js';
 import type { RepositoryPruneState } from '../src/store/repository-prunes.js';
 
@@ -82,9 +83,16 @@ describe('pruneDecision', () => {
     expect(pruneDecision(state({ markedAt: now - 8 * DAY, endedAt: now - HOUR }), now, stored)).toEqual({ due: false, waiting: 'floor' });
   });
 
-  it('runs what a person or the quota asked for now, whatever the schedule', () => {
+  it('runs what a person or the quota asked for now, whatever the schedule, but not again at once after it failed or was stopped', () => {
     expect(pruneDecision(state({ markedAt: now - HOUR, requestedAt: now, endedAt: now - HOUR }), now, stored)).toEqual({ due: true, reason: 'requested' });
-    expect(pruneDecision(state({ markedAt: now - HOUR, requestedAt: now, startedAt: now - 60_000, interruptions: 5 }), now, stored))
+    // Stopped by a deploy (or failed) 1 min ago: the request waits for the retry, and is kept.
+    expect(pruneDecision(state({ markedAt: now - HOUR, requestedAt: now - 2 * 60_000, startedAt: now - 60_000, endedAt: now - 2 * DAY }), now, stored))
+      .toEqual({ due: false, waiting: 'retry' });
+    expect(pruneDecision(state({ markedAt: now - HOUR, requestedAt: now - 2 * HOUR, startedAt: now - HOUR }), now, stored)).toEqual({ due: true, reason: 'requested' });
+    // Failing in a row: daily, not hourly for ever.
+    expect(pruneDecision(state({ markedAt: now - HOUR, requestedAt: now - 3 * HOUR, startedAt: now - 2 * HOUR, interruptions: 5 }), now, stored))
+      .toEqual({ due: false, waiting: 'retry' });
+    expect(pruneDecision(state({ markedAt: now - HOUR, requestedAt: now - 3 * DAY, startedAt: now - DAY, interruptions: 5 }), now, stored))
       .toEqual({ due: true, reason: 'requested' });
   });
 
@@ -387,4 +395,86 @@ describe.each(databases)('restic prunes ($name)', ({ url }) => {
     expect(save.snapshot).toBeTruthy();
     expect(await f.store.listRepositoryFiles(f.name, 'locks')).toEqual([]);
   }, 180_000);
+
+  it('a prune that fails is retried after its backoff; only restic\'s own lock refusal (exit 11) counts as never started', async () => {
+    const f = await fixture(url);
+    await f.resources.importFiles(f.attachment.id, [{ path: 'a.bin', data: crypto.randomBytes(10_000) }]);
+    await f.store.markRepositoryGarbage(f.name, { bytes: GIB });
+    const engine = f.resources.restic as any;
+    const onHost = engine.onHost.bind(engine);
+    const refuse = (code: number, stderr: string) => vi.spyOn(engine, 'onHost').mockImplementation(async (...args: any[]) =>
+      (args[3] as string[])[0] === 'prune' ? { code, stdout: '', stderr } : onHost(...args));
+    // The backend failed while restic wrote its lock: a failure, which waits for its retry.
+    refuse(1, 'Fatal: unable to create lock in backend: Save(<lock/abc>) returned error: 500 Internal Server Error');
+    const now = Date.now();
+    expect(await f.resources.pruneResources([f.attachment.id])).toBe(0);
+    const failed = (await f.prunes())!;
+    expect(failed.startedAt).toBeGreaterThanOrEqual(now);
+    expect(failed.requestedAt).toBeDefined();
+    expect(await f.resources.pruneResources([f.attachment.id])).toBe(0);
+    expect((await f.prunes())!.startedAt).toBe(failed.startedAt);
+    expect(await f.resources.prunesPending([f.attachment.id])).toBe(true);
+    // A lock another process holds (exit 11): as if never started, tried at the next run.
+    vi.restoreAllMocks();
+    await f.store.db.prepare('UPDATE resource_repository_prunes SET startedAt=?, endedAt=NULL WHERE repository=?').run(now - 2 * HOUR, f.name);
+    refuse(11, 'unable to create lock in backend: repository is already locked exclusively by PID 7');
+    expect(await f.resources.pruneResources([f.attachment.id])).toBe(0);
+    expect((await f.prunes())!.startedAt).toBe(now - 2 * HOUR);
+    vi.restoreAllMocks();
+    expect(await f.resources.pruneResources([f.attachment.id])).toBe(1);
+    expect(await f.resources.prunesPending([f.attachment.id])).toBe(false);
+  }, 120_000);
+
+  it('starts no prune once stopping, and keeps what was asked for', async () => {
+    const f = await fixture(url);
+    await f.resources.importFiles(f.attachment.id, [{ path: 'a.bin', data: crypto.randomBytes(10_000) }]);
+    await f.store.markRepositoryGarbage(f.name, { bytes: GIB });
+    const stopped = AbortSignal.abort();
+    expect(await f.resources.pruneResources([f.attachment.id], { signal: stopped })).toBe(0);
+    expect(await f.resources.maintainRepositories(Date.now(), { signal: stopped })).toMatchObject({ pruned: 0 });
+    const kept = (await f.prunes())!;
+    expect(kept.startedAt).toBeUndefined();
+    expect(kept.requestedAt).toBeDefined();
+    // The next run after the restart does it.
+    expect(await f.service().pruneRepositories()).toBe(1);
+  }, 120_000);
+
+  it('a save whose first round restic skipped discards nothing it did not make (the parent stays)', async () => {
+    const f = await fixture(url);
+    const kept = await f.resources.importFiles(f.attachment.id, [{ path: 'a.bin', data: crypto.randomBytes(10_000) }]);
+    const engine = f.resources.restic as any;
+    const capture = { files: 1, bytes: 1, added: 0 };
+    vi.spyOn(engine, 'backupOnce')
+      .mockResolvedValueOnce({ ...capture, snapshot: kept.rootDigest, unchanged: true, changed: false })
+      // Written to while it was saved: the check sees a change, so it saves again.
+      .mockResolvedValueOnce({ changed: true })
+      .mockResolvedValueOnce({ ...capture, snapshot: 'f'.repeat(64), changed: true })
+      .mockResolvedValueOnce({ changed: false });
+    const discard = vi.spyOn(engine, 'discard');
+    const saved = await f.resources.restic.backup({ world: {} as any, path: 'corpus', entries: ['a.bin'] }, f.repository,
+      { key: 'test', quota: false, parent: kept.rootDigest, skipIfUnchanged: true });
+    expect(saved.snapshot).toBe('f'.repeat(64));
+    for (const [, snapshots] of discard.mock.calls) expect(snapshots).not.toContain(kept.rootDigest);
+  }, 120_000);
+});
+
+describe('runHostRestic', () => {
+  it('kills a stopped restic that has not exited soon after SIGTERM', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-restic-kill-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const binary = path.join(dir, 'restic');
+    fs.writeFileSync(binary, '#!/bin/sh\ntrap "" TERM\necho started\nwhile :; do sleep 0.1; done\n', { mode: 0o755 });
+    const previous = process.env.KARMAX_RESTIC;
+    process.env.KARMAX_RESTIC = binary;
+    cleanups.push(() => { if (previous === undefined) delete process.env.KARMAX_RESTIC; else process.env.KARMAX_RESTIC = previous; });
+    const stopping = new AbortController();
+    const lines: string[] = [];
+    const run = runHostRestic(['prune'], {}, { signal: stopping.signal, killAfterMs: 300, onLine: (line) => lines.push(line) });
+    for (let tries = 0; !lines.length && tries < 100; tries++) await new Promise((resolve) => setTimeout(resolve, 20));
+    const stopped = Date.now();
+    stopping.abort();
+    await run.then(() => undefined, () => undefined);
+    expect(Date.now() - stopped).toBeGreaterThanOrEqual(250);
+    expect(Date.now() - stopped).toBeLessThan(5_000);
+  });
 });

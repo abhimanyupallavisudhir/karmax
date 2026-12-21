@@ -41,10 +41,13 @@ export function refuseUnlock(args: readonly string[]): void {
   if (args.some((arg) => arg === 'unlock')) throw new Error('restic unlock is never run by the app: dead locks expire on the repository server');
 }
 
+/** How long a stopped restic gets to exit after SIGTERM before SIGKILL. */
+export const HOST_RESTIC_KILL_MS = 10_000;
+
 /** Run restic on this host. `env` carries the repository and its credentials,
  * never the command line, which other users of the host can read. */
 export function runHostRestic(args: string[], env: Record<string, string>, options: { cwd?: string; signal?: AbortSignal;
-  onLine?: (line: string) => void } = {}): Promise<ResticRun> {
+  onLine?: (line: string) => void; killAfterMs?: number } = {}): Promise<ResticRun> {
   return new Promise<ResticRun>((resolve, reject) => {
     refuseUnlock(args);
     const child = spawn(hostResticBinary(), args, { cwd: options.cwd, signal: options.signal,
@@ -62,10 +65,18 @@ export function runHostRestic(args: string[], env: Record<string, string>, optio
       stdout += text;
     });
     child.stderr.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-64 * 1024); });
-    // Stopped (its signal aborted): settled once restic has exited, so whatever
-    // it does on SIGTERM (a prune deletes its exclusive lock) is done by then.
-    child.on('error', (error) => { if (options.signal?.aborted && child.pid !== undefined) child.once('close', () => reject(error)); else reject(error); });
+    // Stopped (its signal aborted): SIGTERM, then settled once restic has
+    // exited, so whatever it does on SIGTERM (a prune deletes its exclusive
+    // lock) is done by then. One still running `killAfterMs` later is
+    // killed: a shutdown cannot wait (its lock then expires on the server).
+    let killer: NodeJS.Timeout | undefined;
+    child.on('error', (error) => {
+      if (!options.signal?.aborted || child.pid === undefined) return reject(error);
+      killer ??= setTimeout(() => child.kill('SIGKILL'), options.killAfterMs ?? HOST_RESTIC_KILL_MS);
+      child.once('close', () => reject(error));
+    });
     child.on('close', (code) => {
+      if (killer) clearTimeout(killer);
       if (options.onLine && pending.trim()) options.onLine(pending);
       resolve({ code: code ?? -1, stdout, stderr });
     });

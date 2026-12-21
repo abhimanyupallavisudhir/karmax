@@ -9,7 +9,7 @@ import type { RepositoryPruneState } from '../store/repository-prunes.js';
  * appears (src/store/repository-prunes.ts) and a prune runs when:
  *
  * - a person or the quota policy asked for the space (Delete older versions,
- *   over quota): now;
+ *   over quota): now (unless a prune of it just failed or was stopped: below);
  * - otherwise at most once a day, counted from the last prune that finished,
  *   and only when the estimate is worth it (`max(1 GiB, 2%)` of what the
  *   repository stores) or the oldest garbage has waited a week (the estimate
@@ -17,7 +17,7 @@ import type { RepositoryPruneState } from '../store/repository-prunes.js';
  *   forgotten version shared with one forgotten later);
  * - a prune that never finished (a deploy stopped it, restic failed) is tried
  *   again an hour after it started, not at the next boot; after three in a row,
- *   a day after the last.
+ *   a day after the last. A requested one too: the request waits.
  */
 export const PRUNE_POLICY = {
   /** Least time from one finished prune to the next (unless asked for). */
@@ -50,15 +50,17 @@ export function worthBytes(storedBytes: number): number {
 
 export function pruneDecision(state: RepositoryPruneState | undefined, now: number, storedBytes: number): PruneDecision {
   if (!state || state.markedAt === undefined) return { due: false, waiting: 'nothing' };
-  // Asked for: now, whatever the schedule says.
-  if (state.requestedAt !== undefined) return { due: true, reason: 'requested' };
   const unfinished = state.startedAt !== undefined && (state.endedAt === undefined || state.startedAt > state.endedAt);
   if (unfinished) {
+    // Asked for or not: one that keeps failing, or a deploy stopped, is not
+    // started again at once (the request stays until a prune finishes).
     // This one included (startRepositoryPrune counts it when the next starts).
     const inARow = state.interruptions + 1;
     const wait = inARow >= PRUNE_POLICY.retries ? PRUNE_POLICY.floorMs : PRUNE_POLICY.retryMs;
     if (now - state.startedAt! < wait) return { due: false, waiting: 'retry' };
   }
+  // Asked for: now, whatever the schedule says.
+  if (state.requestedAt !== undefined) return { due: true, reason: 'requested' };
   if (state.endedAt !== undefined && now - state.endedAt < PRUNE_POLICY.floorMs) return { due: false, waiting: 'floor' };
   if (state.estimateBytes >= worthBytes(storedBytes)) return { due: true, reason: 'garbage' };
   if (now - state.markedAt >= PRUNE_POLICY.oldestMs) return { due: true, reason: 'week' };
