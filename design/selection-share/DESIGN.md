@@ -167,8 +167,9 @@ stays inside) and returns to where it was, or, if that is gone or hidden by a re
 It is a `.modal-overlay` on `<body>`, which the console's shortcuts already treat as a modal: `u`, `j`/`k`, `i` do
 nothing behind it. The page's selection and the toolbar stay. At 390 px it fits the screen, its actions become 44 px icons.
 
-Screenshots of it (1280×800 and 390 px; toolbar on a cross-item selection, Copied, can't copy): `shots/`, made by
-`SHOTS=design/selection-share/shots node web/selection-overlay.browser.test.cjs`.
+Screenshots of it (1280×800 and 390 px; toolbar on a cross-item selection, Copied, can't copy) are made by
+`SHOTS=design/selection-share/shots node web/selection-overlay.browser.test.cjs` (design PNGs are not tracked; the PR
+shows them).
 
 ## How the image is made (client-side; no server round trip; works offline)
 
