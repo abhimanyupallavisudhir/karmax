@@ -15963,6 +15963,8 @@ function rowToInbox(r: any): InboxItem {
     taskId: r.taskId, kind: r.kind, urgency: URGENCY_LEVELS[Number(r.urgency ?? urgencyRank('normal'))] ?? 'normal',
     unread: Boolean(r.unread), actionable: Boolean(r.actionable),
     createdAt: r.createdAt, readAt: r.readAt ?? undefined,
+    // Listed only once its hold ended (NOT_HELD): that is when the person was first shown it.
+    ...(r.heldUntil != null && Number(r.heldUntil) > Number(r.createdAt) ? { listedAt: Number(r.heldUntil) } : {}),
     ...(r.subject ? { subject: JSON.parse(r.subject) } : {}) };
 }
 

@@ -7325,7 +7325,7 @@ async function loadInbox(changed) {
   const before = S.inboxState;
   S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
-  S.announcedInbox = new Map([...S.inbox, ...S.linkedAsks || []].map((item) => [item.id, { rank: urgencyRank(item.urgency), at: Number(item.createdAt || 0) }]));
+  S.announcedInbox = new Map([...S.inbox, ...S.linkedAsks || []].map((item) => [item.id, { rank: urgencyRank(item.urgency), at: inboxListedAt(item), group: arrivalGroup(item) }]));
   // What arrives about the task in front of the person is read as it arrives,
   // and is not announced to someone already looking at it…
   const arrived = inboxArrivals(seen, S.inbox);
@@ -42187,16 +42187,33 @@ function setNotifyPref(level, behaviour, on) {
 // app must never replay the backlog as a burst of notifications.
 // A row seen before arrives again when it got louder, or was asked anew (a newer
 // createdAt: #1494's second SMS code, as critical as the first, showed nothing).
+// A row not seen before is new only if it was listed after the newest row this
+// page had already read of the same inbox (#1673): the page reads the newest 200
+// rows, so when one leaves (its task resumed, its ask answered) an older one slides
+// in, and it was announced as if just asked — a notice from 17 Nov popped 13 times
+// on 20 Dec. The slack lets in a row committed a moment after a newer one.
 function inboxArrivals(previous, items) {
-  return previous ? items.filter((item) => {
+  if (!previous) return [];
+  const ARRIVAL_SLACK_MS = 2 * 60_000;
+  const horizons = new Map();
+  if (previous instanceof Map) for (const seen of previous.values())
+    if (seen && typeof seen === 'object' && seen.group) horizons.set(seen.group, Math.max(horizons.get(seen.group) ?? 0, seen.at));
+  return items.filter((item) => {
     if (!item.unread) return false;
-    if (!previous.has(item.id)) return true;
+    if (!previous.has(item.id)) {
+      const horizon = horizons.get(arrivalGroup(item));
+      return horizon === undefined || inboxListedAt(item) > horizon - ARRIVAL_SLACK_MS;
+    }
     const seen = previous instanceof Map ? previous.get(item.id) : undefined;
     if (seen === undefined) return false;
     return typeof seen === 'number' ? urgencyRank(item.urgency) > seen
-      : urgencyRank(item.urgency) > seen.rank || Number(item.createdAt || 0) > seen.at;
-  }) : [];
+      : urgencyRank(item.urgency) > seen.rank || inboxListedAt(item) > seen.at;
+  });
 }
+// When a row was put in front of the person: its ask, or the end of the hold it waited behind (listedAt).
+function inboxListedAt(item) { return Math.max(Number(item.createdAt || 0), Number(item.listedAt || 0)); }
+// Which inbox a row was read with: each organization's is read on its own, a linked account's apart.
+function arrivalGroup(item) { return item.kind === 'linked' ? 'linked' : item.organizationId || 'inbox'; }
 // `here`: asks about the task on screen (read as they arrived): no system popup
 // over the page they are on (the in-app alert shows in its place), and their
 // in-app alert stays until dismissed or answered.
