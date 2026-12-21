@@ -528,7 +528,10 @@ kept for 14 days. A successful update also prunes dangling images, removes
 release images (`--image`, named by digest, so never dangling) other than the
 one it runs and the rollback (`karmax-app:previous`), and caps the Docker build
 cache at 8 GB. The app keeps its restic cache (`$KARMAX_HOME/cache/restic`)
-under `KARMAX_RESTIC_CACHE_MAX_GB` (default 4). Snapshots with any other name (`manual-*` from
+under `KARMAX_RESTIC_CACHE_MAX_GB` (default 4; set it in `.turnkey.env`, and the
+next `up` passes it to the app). A prune of a large repository reads its whole
+index and every tree into this cache, so a cap below that refetches them from
+the store on every prune. Snapshots with any other name (`manual-*` from
 `backup`, or a directory you choose) are never deleted automatically.
 
 These snapshots live on the disk they protect: they undo a bad deploy, not a

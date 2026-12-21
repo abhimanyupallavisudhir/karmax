@@ -1265,6 +1265,8 @@ async function main() {
   let backgroundStopped: Promise<unknown> | undefined;
   const stopBackground = () => backgroundStopped ??= (async () => {
     clearInterval(orphanSweep);
+    // A prune running now ends cleanly (restic deletes its exclusive lock), not killed with the process.
+    managedStorage.stop();
     stepCountStop.abort();
     attentionStop.abort();
     metricsStop.abort();

@@ -52,13 +52,25 @@ it('forgets a day-old snapshot no version names, keeps the rest, and prunes its 
   expect(await f.resources.maintainRepositories(Date.now())).toMatchObject({ forgotten: 0 });
   expect(await f.snapshots()).toHaveLength(2);
 
-  expect(await f.resources.maintainRepositories(Date.now() + 2 * DAY)).toMatchObject({ forgotten: 1, pruned: 1 });
+  // Forgotten, it leaves ~300 kB of garbage, as its own summary says: not worth a prune yet.
+  expect(await f.resources.maintainRepositories(Date.now() + 2 * DAY)).toMatchObject({ forgotten: 1, pruned: 0 });
   expect(await f.snapshots()).toEqual([kept.rootDigest]);
   expect(await f.snapshots()).not.toContain(orphan.snapshot);
+  const repository = `${f.attachment.id}@default`;
+  const marked = (await f.store.repositoryPruneStates([repository]))[0]!;
+  expect(marked).toMatchObject({ unestimated: 0 });
+  expect(marked.estimateBytes).toBeGreaterThan(250_000);
+  expect(marked.estimateBytes).toBeLessThan(400_000);
+  // A week on, it goes whatever its size.
+  expect(await f.resources.maintainRepositories(Date.now() + 9 * DAY)).toMatchObject({ forgotten: 0, pruned: 1 });
   expect(await f.packBytes()).toBeLessThan(before - 250_000);
+  const pruned = (await f.store.repositoryPruneStates([repository]))[0]!;
+  expect(pruned).toMatchObject({ estimateBytes: 0, unestimated: 0, interruptions: 0 });
+  expect(pruned.markedAt).toBeUndefined();
+  expect(pruned.outcome!.bytesBefore - pruned.outcome!.bytesAfter).toBeGreaterThan(250_000);
   expect((await f.resources.verifyRevision(f.project.id, f.attachment.id, kept.id)).status).toBe('complete');
   // Nothing left to do.
-  expect(await f.resources.maintainRepositories(Date.now() + 2 * DAY)).toEqual({ forgotten: 0, pruned: 0, converted: 0, keyed: 0 });
+  expect(await f.resources.maintainRepositories(Date.now() + 9 * DAY)).toEqual({ forgotten: 0, pruned: 0, converted: 0, keyed: 0 });
 });
 
 it('converts versions saved before restic in place, current first, and releases their chunks', async () => {
