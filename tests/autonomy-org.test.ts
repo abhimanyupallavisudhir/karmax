@@ -3,7 +3,7 @@ import {
   applyShortcut, changeSummary, defaultSettings, isTighter, loosening, normalizeSettings, ORG_PRESETS, OWNER_DO_ROWS, ownerDoAdded, PRESETS, PRESETS_ORDER,
   ROWS, strictness, tableOf, type AutonomySettings, type Cell, type ExceptionCell, type Preset, type Row,
 } from '../src/domain/autonomy.js';
-import { judge, type Action, type JudgeInput, type Verdict } from '../src/platform/autonomy/decide.js';
+import { judge, orgShortcutsFor, type Action, type JudgeInput, type Verdict } from '../src/platform/autonomy/decide.js';
 import { AutonomyTables, LooseningRefused, OwnerDoRefused } from '../src/platform/autonomy/tables.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
 import { storeBackends } from './helpers/store-backends.js';
@@ -75,6 +75,21 @@ describe('organization presets', () => {
     expect(ownerDoAdded(defaultSettings(ada, 'balanced'), defaultSettings(ada, 'full'))).toEqual([]);
     // A project's table too.
     expect(ownerDoAdded(projectTable('full'), projectTable('full', { cells: { lending: 'do' } }))).toEqual(['lending']);
+  });
+
+  it('a project that starts running itself loosens, whatever it followed before (review #1460)', () => {
+    const inherit = normalizeSettings({ inherit: true }, project);
+    expect(loosening(inherit, projectTable('full'))).toBe('let the project run itself');
+    expect(loosening(projectTable('delegated'), projectTable('full'))).toBe('let the project run itself');
+    expect(loosening(projectTable('full'), projectTable('full', { cells: { act: 'ask' } }))).toBeUndefined();
+    expect(loosening(inherit, projectTable('careful'))).toBeUndefined();
+    // An organization's Full is no project running itself.
+    expect(loosening(orgTable('delegated'), orgTable('full'))).toBe('switch to Full');
+    // Nor does a card offer it: Project settings' own step.
+    const pay = { row: 'money', kind: 'pay', what: 'Pay', surface: 'spend' } as unknown as Action;
+    expect(orgShortcutsFor(projectTable('delegated'), pay, true).map((s) => s.kind)).not.toContain('preset');
+    expect(orgShortcutsFor(projectTable('balanced'), pay, true).map((s) => s.label)).toContain('Switch to Delegated');
+    expect(orgShortcutsFor(orgTable('delegated'), pay, true).map((s) => s.label)).toContain('Switch to Full');
   });
 
   it('an unknown preset is refused on every scope, never read as the default (review #1460)', () => {

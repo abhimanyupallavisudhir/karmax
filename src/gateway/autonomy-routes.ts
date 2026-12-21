@@ -24,7 +24,7 @@ import type http from 'node:http';
 import type { Store } from '../store/db.js';
 import { actorPrincipal, requireInteractiveHuman, type CallerIdentity } from '../platform/identity.js';
 import {
-  applyShortcut, AutonomyValidationError, changeSummary, DEFAULT_PRESET, nextPreset, normalizeException, normalizeSettings, ORG_PRESETS, OWNER_DO_ROWS, OWNER_DO_WARNING,
+  applyShortcut, AutonomyValidationError, loosening, PROJECT_RUNS_ITSELF, changeSummary, DEFAULT_PRESET, nextPreset, normalizeException, normalizeSettings, ORG_PRESETS, OWNER_DO_ROWS, OWNER_DO_WARNING,
   presetNeedsAuthorizer, presetPreview, PRESETS, presetsFor, ROWS, SHORTCUT_KINDS, stricter, tableOf, type AutonomySettings, type CardSubject, type ShortcutKind, type Table,
 } from '../domain/autonomy.js';
 import { LooseningRefused, OwnerDoRefused, type ChangeRecord } from '../platform/autonomy/tables.js';
@@ -242,7 +242,7 @@ export class AutonomyRoutes {
     if (!(await this.deps.store.kvClaim(claim, String(Date.now())))) return json(res, 409, { error: 'This card was already answered' });
     let after;
     try {
-      apply(structuredClone(seen));
+      if (loosening(seen, apply(structuredClone(seen))) === PROJECT_RUNS_ITSELF) throw new AutonomyValidationError('A project starts running itself in Project settings, not from a card');
       ({ after } = await this.tables.change(target, apply, { by, via: 'card', mayLoosen: true, force: true, expectVersion: seen.version }));
     } catch (error) {
       await this.deps.store.kvDelete(claim);

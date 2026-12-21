@@ -250,7 +250,8 @@ export function orgShortcutsFor(settings: AutonomySettings, action: Action, judg
   const looser = looserCell(action.row, tableOf(settings)[action.row], judge);
   if (looser && !(looser === 'do' && ownerOnly)) out.push({ kind: 'kind', label: `${ROW_LABELS[action.row]}: ${looser === 'do' ? 'always allow' : 'the Approver decides'}` });
   const next = nextPreset(settings.preset);
-  if (next) out.push({ kind: 'preset', label: `Switch to ${PRESET_LABELS[next]}`, preview: presetPreview(settings, next) });
+  // A project's Full makes it run itself: Project settings' own step (with its confirmation), never a card's shortcut.
+  if (next && !(settings.scope?.kind === 'project' && next === 'full')) out.push({ kind: 'preset', label: `Switch to ${PRESET_LABELS[next]}`, preview: presetPreview(settings, next) });
   return out;
 }
 

@@ -171,6 +171,23 @@ describe('a project’s table', () => {
     expect((await f.call('POST', route(), { cookie: f.cookie }, { preset: 'inherit' })).status).toBe(200);
   });
 
+  it('making a project run itself (Full) is a loosening from anything, Same as organization included: a person’s, never an agent’s (review #1460)', async () => {
+    const { bearer } = await agent(['project:read', 'project:settings:write', 'task:read']);
+    expect((await f.call('GET', route())).body.table).toMatchObject({ inherit: true });
+    expect((await f.call('PATCH', route(), { bearer }, { preset: 'full' })).status).toBe(403);
+    expect((await f.call('POST', route(), { bearer }, { preset: 'full' })).status).toBe(403);
+    expect((await f.call('POST', route(), { bearer }, {})).status).toBe(403);
+    forget();
+    expect((await f.call('GET', route())).body).toMatchObject({ autonomy: null, table: { inherit: true } });
+    // A person may; an agent's Undo of the person's step back to Same as organization would make it run itself again: refused.
+    await f.call('PATCH', route(), { cookie: f.cookie }, { preset: 'full' });
+    await f.call('PATCH', route(), { cookie: f.cookie }, { inherit: true });
+    const history = (await f.call('GET', `${route()}/history`)).body.changes;
+    expect((await f.call('POST', `${route()}/undo`, { bearer }, { version: history[0].version })).status).toBe(403);
+    expect((await f.call('POST', `${route()}/undo`, { cookie: f.cookie }, { version: history[0].version })).body).toMatchObject({ preset: 'full', inherit: false });
+    await f.call('POST', route(), { cookie: f.cookie }, { preset: 'inherit' });
+  });
+
   it('a Do on Lending in a project: the organization’s owner only', async () => {
     expect((await f.call('PATCH', route(), { cookie: admin.cookie }, { cells: { lending: 'do' } })).status).toBe(403);
     expect((await f.call('PATCH', route(), { cookie: f.cookie }, { cells: { lending: 'do' } })).body).toMatchObject({ table: { lending: 'do' }, warning: OWNER_DO_WARNING });
