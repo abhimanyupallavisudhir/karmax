@@ -1841,6 +1841,34 @@
    "unique": ["(id)"],
    "checks": []
   },
+  "route_latency": {
+   "columns": {
+    "bucket": {"notnull":true,"default":false,"type":"INTEGER"},
+    "route": {"notnull":true,"default":false,"type":"TEXT"},
+    "kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "count": {"notnull":true,"default":false,"type":"INTEGER"},
+    "errors": {"notnull":true,"default":true,"type":"INTEGER"},
+    "aborted": {"notnull":true,"default":true,"type":"INTEGER"},
+    "rejected": {"notnull":true,"default":true,"type":"INTEGER"},
+    "totalMs": {"notnull":true,"default":true,"type":"INTEGER"},
+    "maxMs": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le5ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le10ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le25ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le50ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le100ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le250ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le500ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le1000ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le2500ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le5000ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le10000ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le30000ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "gt30000ms": {"notnull":true,"default":true,"type":"INTEGER"}
+   },
+   "unique": ["(bucket, route)"],
+   "checks": []
+  },
   "runner_pools": {
    "columns": {
     "id": {"notnull":true,"default":false,"type":"TEXT"},
@@ -4483,6 +4511,35 @@
     "busyUntil": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)"],
+   "checks": [],
+   "triggers": []
+  },
+  "route_latency": {
+   "columns": {
+    "bucket": {"notnull":true,"default":false,"type":"BIGINT"},
+    "route": {"notnull":true,"default":false,"type":"TEXT"},
+    "kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "count": {"notnull":true,"default":false,"type":"BIGINT"},
+    "errors": {"notnull":true,"default":true,"type":"BIGINT"},
+    "aborted": {"notnull":true,"default":true,"type":"BIGINT"},
+    "rejected": {"notnull":true,"default":true,"type":"BIGINT"},
+    "totalMs": {"notnull":true,"default":true,"type":"BIGINT"},
+    "maxMs": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le5ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le10ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le25ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le50ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le100ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le250ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le500ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le1000ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le2500ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le5000ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le10000ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le30000ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "gt30000ms": {"notnull":true,"default":true,"type":"BIGINT"}
+   },
+   "unique": ["(bucket, route)"],
    "checks": [],
    "triggers": []
   },
