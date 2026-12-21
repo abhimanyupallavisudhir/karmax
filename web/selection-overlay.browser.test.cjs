@@ -108,6 +108,13 @@ const focused = (page) => page.evaluate(() => {
       await page.keyboard.press('Shift+Tab');
       assert.equal(await focused(page), 'download', 'Shift+Tab too');
       if (SHOTS) { await page.waitForTimeout(250); await page.screenshot({ path: path.join(SHOTS, 'overlay-copied-1280.png') }); }
+      // It is modal to the console's shortcuts too: u (back), j/k (next/previous task), i (details) do nothing behind it.
+      const behind = () => page.evaluate(() => ({ path: location.pathname, rail: document.body.className, thread: !!document.getElementById('ck-thread') }));
+      const before = await behind();
+      for (const key of ['u', 'j', 'k', 'i']) await page.keyboard.press(key);
+      await page.waitForTimeout(150);
+      assert.deepEqual(await behind(), before, 'u, j, k and i leave the page behind the overlay alone');
+      assert.equal(await overlay(page).count(), 1, 'and the overlay stays');
       await page.keyboard.press('Escape');
       assert.equal(await overlay(page).count(), 0, 'Esc closes it');
       assert.equal(await focused(page), 'shot', 'and gives the focus back to where it was');
@@ -123,11 +130,28 @@ const focused = (page) => page.evaluate(() => {
       assert.equal(await overlay(page).count(), 0, '× closes it');
       assert.equal(await focused(page), 'ck-thread', 'the focus is back on the thread');
 
-      // A click beside it closes it.
+      // A click beside it closes it; a drag that starts inside it and ends beside it does not.
       await page.locator('.sel-menu [data-sel="shot"]').click();
       await status(page).waitFor({ timeout: 20000 });
+      const bar = await overlay(page).locator('.shot-status').boundingBox();
+      await page.mouse.move(bar.x + 4, bar.y + bar.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(8, 790, { steps: 4 });
+      await page.mouse.up();
+      assert.equal(await overlay(page).count(), 1, 'a drag from inside to the backdrop leaves it open');
       await page.mouse.click(8, 790);
       assert.equal(await overlay(page).count(), 0, 'a click on the backdrop closes it');
+
+      // The Screenshot button gone meanwhile (the page drew the conversation again): the focus goes to the thread, not the page.
+      await selectAcross(page);
+      await menuShown(page);
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('Enter');
+      await status(page).waitFor({ timeout: 20000 });
+      await page.evaluate(() => { document.querySelector('.sel-menu').hidden = true; });
+      await page.keyboard.press('Escape');
+      assert.equal(await focused(page), 'ck-thread', 'the focus goes back to the thread when what had it is gone');
 
       // A write the browser refuses: no "Copied" anywhere; Download first.
       await page.evaluate(() => { navigator.clipboard.write = () => Promise.reject(new DOMException('Write permission denied.', 'NotAllowedError')); });

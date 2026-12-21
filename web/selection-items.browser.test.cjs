@@ -41,7 +41,10 @@ const events = [
 const unread = { turn: 'turn-0', role: 'do', steps: 40, last: 999, startedAt: at(0.6), endedAt: at(0.9) };
 // What a forked task's agent remembers from before the fork, closed by a line naming that task.
 const inherited = [{ taskId: 's', num: 7, title: 'Pick a codeword', role: 'do', until: at(-5),
-  messages: [{ id: 'f0', role: 'user', text: 'Pick a codeword.', ts: at(-10) }, { id: 'f1', role: 'agent', text: 'The codeword is **heron**.', ts: at(-9) }], events: [] }];
+  messages: [{ id: 'f0', role: 'user', text: 'Pick a codeword.', ts: at(-10) }, { id: 'f1', role: 'agent', text: 'The codeword is **heron**.', ts: at(-9) }],
+  // What it did after saying so: a tool group between that message and the line where the fork began.
+  events: [{ seq: 901, type: 'agent.activity', taskId: 's', ts: at(-8), payload: { role: 'do', turnId: 'turn-s', attempt: 1, id: 'w1', kind: 'command', phase: 'completed', title: 'echo heron >> notes.md' } },
+    { seq: 902, type: 'agent.activity', taskId: 's', ts: at(-7), payload: { role: 'do', turnId: 'turn-s', attempt: 1, id: 'w2', kind: 'command', phase: 'completed', title: 'git commit -am codeword' } }] }];
 // An ask from the agent's browser, still open: the card stands at the end of the conversation.
 const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayDecide: true, policy: 'ask', createdAt: at(25),
   source: { kind: 'browser', connectionId: 'browser-action:u', label: 'Your browser', server: 'mail.example' }, args: { kind: 'action' },
@@ -124,7 +127,19 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     const groupLine = (label) => page.locator('#ck-thread details.conv-fold > summary', { hasText: label });
     const foldOpen = (label) => groupLine(label).evaluate((summary) => summary.parentElement.open);
 
-    // ── 1. Message → tool group → card → message, in order, without chrome.
+    // ── 1. Message → tool group → card → message, in order, without chrome: the remembered answer, the work after it
+    // (closed), the card where the fork began, this task's first message (cut).
+    await select('codeword is', 'fix the');
+    const across = await copied('message → tool group → card → message');
+    assert.equal(across, [
+      '**Agent** · Dec 21, 2026, 09:51 AM', '', 'codeword is **heron**.', '',
+      'Worked 1 min · 2 steps', '',
+      'Forked from #7 Pick a codeword', '',
+      '**Tester** · Dec 21, 2026, 10:00 AM', '', 'Please fix the',
+    ].join('\n'), 'message → tool group → card → message: each in page order, the group as its line, the card as its text');
+    const acrossFields = across.split('\n').flatMap((line) => line.split(' · ')).map((field) => field.trim());
+    for (const chrome of ['Copy message', 'Fork from here', 'Details', 'echo heron >> notes.md', '⋯', '›_']) assert.ok(!acrossFields.includes(chrome) && !across.includes(chrome), `no chrome or folded step (${chrome})`);
+
     // The step group is closed: its line, not its steps.
     await select('into it', 'cookie was');
     assert.equal(await copied('message → closed group → message'), [
@@ -151,22 +166,26 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     for (const label of new Set([...labels, 'Allow once', 'Deny', 'Unsend', 'Retry', 'Details', 'ⓘ'])) assert.ok(!fields.includes(label), `no control in the copy (${label})`);
 
     // ── 2. Only a tool group: its line.
-    await select(['details.conv-fold:has(.agent-activity.command) > summary'], ['details.conv-fold:has(.agent-activity.command) > summary']);
+    await select(['details[data-conversation-key="fold:message:a1"] > summary'], ['details[data-conversation-key="fold:message:a1"] > summary']);
     assert.equal(await copied('only a group'), 'Worked 3 min · 4 steps', 'a closed group alone copies as its line');
 
     // Opened (by the reader), its steps come along, each as its line; a step's output stays folded, its toggle is not text.
     await groupLine('Worked 3 min').click();
     await page.locator('#ck-thread .agent-activity', { hasText: 'npm test' }).waitFor({ state: 'visible' });
-    await item('details.conv-fold:has(.agent-activity.command)', [
+    await item('details[data-conversation-key="fold:message:a1"]', [
       'Worked 3 min · 4 steps',
       'npm test -- login · completed · 10:02:00 AM',
       'Edited src/login_page.ts · completed · 10:03:00 AM',
       'Thinking about \\*cookies\\* · completed · 10:04:00 AM',
       'Session not backed up · 10:05:00 AM',
     ].join('\n'), 'an open group: its line, then each step as its fields (escaped only where Markdown would change them)');
+    // Pasted into a rich editor, its lines stay lines.
+    await copied('an open group');
+    const html = await page.evaluate(async () => (await (await navigator.clipboard.read())[0].getType('text/html')).text());
+    assert.match(html, /<p>Worked 3 min · 4 steps<br>npm test -- login · completed · 10:02:00 AM<br>Edited src\/login_page\.ts/, `the HTML copy keeps each line (${html})`);
     // A step's output opened too: fenced.
     await page.locator('#ck-thread .agent-activity', { hasText: 'npm test' }).locator('summary').click();
-    await item('.agent-activity.command', 'npm test -- login · completed · 10:02:00 AM\n```\nok 12 tests\n```', "a step with its output open: the output, fenced");
+    await item('[data-conversation-key^="activity:turn-1/c1/"]', 'npm test -- login · completed · 10:02:00 AM\n```\nok 12 tests\n```', "a step with its output open: the output, fenced");
     // Partly selected: only what is selected.
     await select('test -- login', 'Edited src');
     assert.equal(await markdown(), 'test -- login · completed · 10:02:00 AM\n```\nok 12 tests\n```\nEdited src', 'part of a group: only the selected part');
@@ -200,17 +219,26 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     assert.ok(requests.some((r) => r.startsWith('GET /api/tasks/t/events')), 'the page read its steps (sanity)');
     assert.ok(!requests.some((r) => /\/events\?.*\bturn=/.test(r)), `no earlier steps were loaded (${requests.filter((r) => r.includes('/events')).join(', ')})`);
     // A selection taller than a card holds (4 000 CSS px of content) is cut with a fade; the footer stays.
+    // On a 3× screen it is drawn less densely, so its canvas stays under Safari's 16 777 216 pixels (a blank image past it).
+    assert.equal(await page.evaluate(() => globalThis.TavyaSelection.cardScale(600, 400, 1)), 2, 'a short card: 2×');
+    assert.equal(await page.evaluate(() => globalThis.TavyaSelection.cardScale(600, 400, 3)), 3, 'on a 3× screen: 3×');
+    const clamped = await page.evaluate(() => globalThis.TavyaSelection.cardScale(696, 4200, 3));
+    assert.ok(clamped < 3 && 696 * 4200 * clamped ** 2 <= 16_000_000, `a cut card on a 3× screen is clamped (${clamped})`);
     const long = await page.evaluate(async () => {
+      Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: () => 3 });
       const S = globalThis.TavyaSelection;
       const md = Array.from({ length: 400 }, (_, i) => `Line ${i + 1} of a long answer.`).join('\n\n');
       const frame = await S.buildCard([{ md, kind: 'markdown', who: 'Agent' }], { foot: { who: 'Agent', where: 'Research' }, brand: { name: 'tavya.io' }, math: false });
       try {
         const blob = await S.drawCard(frame);
         const bitmap = await createImageBitmap(blob);
-        return { cut: frame.classList.contains('shot-cut'), height: bitmap.height / Math.max(2, Math.min(3, devicePixelRatio)), foot: !!frame.querySelector('.shot-foot') };
-      } finally { frame.remove(); }
+        return { cut: frame.classList.contains('shot-cut'), scale: blob.scale, css: [frame.offsetWidth, frame.offsetHeight], px: [bitmap.width, bitmap.height], foot: !!frame.querySelector('.shot-foot') };
+      } finally { frame.remove(); delete window.devicePixelRatio; }
     });
-    assert.ok(long.cut && long.foot && long.height > 4000 && long.height < 4300, `a long card is cut at 4 000 px with its footer (${JSON.stringify(long)})`);
+    const pixels = long.px[0] * long.px[1];
+    assert.ok(long.cut && long.foot && long.css[1] > 4000 && long.css[1] < 4300, `a long card is cut at 4 000 px with its footer (${JSON.stringify(long)})`);
+    assert.ok(long.scale < 3 && pixels <= 16_777_216 && pixels > 12_000_000, `drawn at ${long.scale.toFixed(2)}×: ${pixels} pixels, under Safari's canvas limit`);
+    assert.ok(Math.abs(long.px[1] / long.px[0] - long.css[1] / long.css[0]) < 0.01, 'and not distorted');
 
     assert.deepEqual(errors, []);
     await context.close();

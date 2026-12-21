@@ -146,7 +146,9 @@ followed by a `ts` fence holding the two selected lines of code (`export functio
   the selection are embedded. A cross-origin image that forbids it shows its alt text, because a browser cannot draw it.
 - **Light/dark:** follows the page's current theme (the Appearance choice, or the system's).
 - **Size limit:** the card is 380–640 CSS px wide (long lines wrap). Past 4 000 CSS px of selected content, the card is cut
-  there with a fade and keeps its footer. Copy has no limit.
+  there with a fade and keeps its footer. Copy has no limit. It is drawn at 2× (3× on a 3× screen), but never past
+  16 M pixels: Safari draws no canvas over 16 777 216 pixels, so a tall card on a 3× iPhone is drawn at about 2.3×
+  (`cardScale`).
 
 ## After Screenshot: the image, large (#1682)
 
@@ -160,8 +162,13 @@ one line that says what happened:
 | The browser has no image clipboard (no `ClipboardItem`, or `ClipboardItem.supports('image/png')` is false) | **Can’t copy images here** | **Share** on a phone (focused), Download, × |
 
 "Copied" is shown only after `navigator.clipboard.write` resolved, never before. It closes on ×, Esc or a click on
-the backdrop; the focus moves into it (Tab stays inside) and returns to where it was. The page's selection and the
-toolbar stay. At 390 px it fits the screen, its actions become 44 px icons.
+the backdrop (pressed and released there: a drag from inside out does not close it). The focus moves into it (Tab
+stays inside) and returns to where it was, or, if that is gone or hidden by a repaint meanwhile, to the conversation.
+It is a `.modal-overlay` on `<body>`, which the console's shortcuts already treat as a modal: `u`, `j`/`k`, `i` do
+nothing behind it. The page's selection and the toolbar stay. At 390 px it fits the screen, its actions become 44 px icons.
+
+Screenshots of it (1280×800 and 390 px; toolbar on a cross-item selection, Copied, can't copy): `shots/`, made by
+`SHOTS=design/selection-share/shots node web/selection-overlay.browser.test.cjs`.
 
 ## How the image is made (client-side; no server round trip; works offline)
 

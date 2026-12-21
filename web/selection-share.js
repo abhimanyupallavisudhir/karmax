@@ -603,15 +603,24 @@
 
   // A card holds at most this much of the selection (CSS px; styles.css .shot-cut): past it, a fade.
   const MAX_HEIGHT = 4000;
-  const cardScale = () => Math.max(2, Math.min(3, globalThis.devicePixelRatio || 1));
-  /** The card drawn as a PNG blob, at 2× or the screen's density. */
+  // Safari draws no canvas over 16 777 216 pixels (4096²): it comes out blank. A card stays under it.
+  const MAX_PIXELS = 16_000_000;
+  /** How densely to draw a card of `width`×`height` CSS px: 2×, or the screen's density up to 3×, but never past MAX_PIXELS. */
+  function cardScale(width, height, density = globalThis.devicePixelRatio || 1) {
+    const wanted = Math.max(2, Math.min(3, density));
+    return width > 0 && height > 0 ? Math.min(wanted, Math.sqrt(MAX_PIXELS / (width * height))) : wanted;
+  }
+  /** The card drawn as a PNG blob, at 2× or the screen's density (see cardScale); `blob.scale` says which. */
   async function drawCard(frame) {
     const lib = await loadScreenshot();
     if (frame.querySelector('.shot-content').scrollHeight > MAX_HEIGHT) frame.classList.add('shot-cut');
-    return lib.domToBlob(frame, {
-      scale: cardScale(), type: 'image/png', backgroundColor: null, timeout: 15000,
+    const scale = cardScale(frame.offsetWidth, frame.offsetHeight);
+    const blob = await lib.domToBlob(frame, {
+      scale, type: 'image/png', backgroundColor: null, timeout: 15000,
       fetch: { bypassingCache: false, placeholderImage: 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==' },
     });
+    blob.scale = scale;
+    return blob;
   }
 
   // ── The menu ─────────────────────────────────────────────────────────────
@@ -782,10 +791,12 @@
       const state = acting();
       if (!state) return;
       const { md } = markdownOf(state);
+      const copiedFor = shown;
       copyRich(md, richHtml(md)).then(() => {
         flash(button, true);
         config.onCopied?.('markdown');
-        setTimeout(() => { if (!menu?.contains(document.activeElement)) hide(); }, 900);
+        // Gone once copied, unless a new selection has its own menu by then.
+        setTimeout(() => { if (shown === copiedFor && !menu?.contains(document.activeElement)) hide(); }, 900);
       }, () => { flash(button, false, 'Couldn’t copy. Select the text and copy it with the keyboard.'); });
     }
 
@@ -812,20 +823,21 @@
         button.disabled = false;
         button.innerHTML = ICONS.shot;
         if (made.status !== 'fulfilled') { flash(button, false, 'Couldn’t make the image.'); return; }
-        openOverlay(made.value, can ? (clip.status === 'fulfilled' ? 'copied' : 'failed') : 'unsupported', card.name, before);
+        openOverlay(made.value, can ? (clip.status === 'fulfilled' ? 'copied' : 'failed') : 'unsupported', card.name, { before, area: state.area });
       });
     }
 
     // ── The image, large: "Copied" only once the clipboard took it ─────────
     const SAID = { copied: 'Copied', failed: 'Couldn’t copy', unsupported: 'Can’t copy images here' };
-    function openOverlay(blob, outcome, name, before) {
+    function openOverlay(blob, outcome, name, { before, area }) {
       closeOverlay(false);
       const url = URL.createObjectURL(blob);
       const file = `${(name || 'tavya').replace(/[^\w#.-]+/g, '-').replace(/^-+|-+$/g, '') || 'tavya'}.png`;
       const shareable = touch() && !!navigator.share && !!navigator.canShare?.({ files: [new File([blob], file, { type: 'image/png' })] });
       const primary = outcome === 'copied' ? '' : ' primary';
       const root = document.createElement('div');
-      root.className = 'shot-overlay';
+      // .modal-overlay: what the console's shortcuts take for a modal on <body> (they stand still behind it).
+      root.className = 'shot-overlay modal-overlay';
       root.innerHTML = `<div class="shot-dialog" role="dialog" aria-modal="true" aria-labelledby="shot-status">
         <div class="shot-bar">
           <span class="shot-status ${outcome}" id="shot-status" role="status">${outcome === 'copied' ? ICONS.check : ''}${SAID[outcome]}</span>
@@ -837,30 +849,37 @@
       </div>`;
       // Pressing anything here keeps the page's selection; a press on the backdrop closes.
       root.addEventListener('mousedown', (event) => { if (!event.target.closest('a, img')) event.preventDefault(); });
+      // A click beside it closes it: pressed and let go on the backdrop, not a drag from inside out.
+      let pressedOutside = false;
+      root.addEventListener('pointerdown', (event) => { pressedOutside = event.target === root; });
       root.addEventListener('click', (event) => {
-        if (event.target === root) return closeOverlay();
+        if (event.target === root) { if (pressedOutside) closeOverlay(); return; }
         const act = event.target.closest('[data-shot]')?.dataset.shot;
         if (act === 'close') closeOverlay();
         else if (act === 'share') navigator.share({ files: [new File([blob], file, { type: 'image/png' })] }).catch(() => {});
       });
       // Shown at the size it was drawn for (it is drawn at 2× or more), never wider than the screen.
       const img = root.querySelector('.shot-view img');
-      const fit = () => { if (img.naturalWidth) img.style.width = `${Math.round(img.naturalWidth / cardScale())}px`; };
+      const fit = () => { if (img.naturalWidth) img.style.width = `${Math.round(img.naturalWidth / (blob.scale || 2))}px`; };
       img.addEventListener('load', fit);
       fit();
       document.body.appendChild(root);
-      overlay = { root, url, before };
+      overlay = { root, url, before, area };
       (root.querySelector('.shot-act.primary') || root.querySelector('.shot-close')).focus({ preventScroll: true });
       if (outcome === 'copied') config.onCopied?.('image');
     }
     function closeOverlay(restore = true) {
       if (!overlay) return;
-      const { root, url, before } = overlay;
+      const { root, url, before, area } = overlay;
       overlay = null;
       root.remove();
       // After the image has had time to download.
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      if (restore) (before?.isConnected && before !== document.body ? before : document.body).focus?.({ preventScroll: true });
+      if (!restore) return;
+      // Back where it was; if that is gone or hidden meanwhile (a repaint), to the conversation it was taken from.
+      const places = [before !== document.body && before, area, document.querySelector(config.areas)];
+      const back = places.find((el) => el?.isConnected && isDrawn(el) && (el.focus({ preventScroll: true }), document.activeElement === el));
+      if (!back) document.body.focus?.({ preventScroll: true });
     }
     /** Can this browser put an image on the clipboard at all? */
     function canCopyImage() {
@@ -933,5 +952,5 @@
     addEventListener('resize', follow);
   }
 
-  globalThis.TavyaSelection = { ICONS, install, rootMarkdown, richHtml, cardSafe, copyRich, copyImage, buildCard, drawCard, highlightCode, loadScreenshot };
+  globalThis.TavyaSelection = { ICONS, install, rootMarkdown, richHtml, cardSafe, copyRich, copyImage, buildCard, drawCard, cardScale, highlightCode, loadScreenshot };
 })();
