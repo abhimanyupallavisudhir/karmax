@@ -118,10 +118,10 @@ describe.each(BACKENDS)('%s', (name) => {
       expect((await f.store.getResourceRevision(leaked.id))).toBeUndefined();
       for (const kept of [byCheckpoint, byBaseline, recent]) expect((await f.store.getResourceRevision(kept.id))).toBeDefined();
       expect((await f.store.listResourceRevisions(data.id))).toHaveLength(4);
-      // Its snapshot is forgotten and its data pruned.
+      // Its snapshot is forgotten, and what it stored left for a prune when worth one.
       expect(await f.snapshots(data.id)).not.toContain(leaked.rootDigest);
       expect(await f.snapshots(data.id)).toHaveLength(4);
-      expect(await f.store.kvEntries('restic-prune:')).toEqual([]);
+      expect((await f.store.repositoryPruneStates([repositoryName(data.id, f.managed.id)]))[0]?.markedAt).toBeDefined();
     });
 
     it('expires the saved workspaces of done and cancelled tasks after 30 days, and nothing else', async () => {
@@ -203,9 +203,11 @@ describe.each(BACKENDS)('%s', (name) => {
       expect((await f.service.run(now + 24 * DAY)).expiredVersions).toBe(0);
       expect((await f.service.run(now + 26 * DAY)).expiredVersions).toBe(1);
       expect((await f.store.getResourceRevision(replacedRecently.id))).toBeUndefined();
-      // Its snapshot is forgotten and its data pruned.
+      // Its snapshot is forgotten; its garbage, a week old by this clock, is pruned in the same run.
       expect(await f.snapshots(data.id)).not.toContain(replacedRecently.rootDigest);
-      expect(await f.store.kvEntries('restic-prune:')).toEqual([]);
+      const prunes = (await f.store.repositoryPruneStates([repositoryName(data.id, f.managed.id)]))[0]!;
+      expect(prunes.markedAt).toBeUndefined();
+      expect(prunes.outcome).toBeDefined();
     });
 
     describe("finished tasks' data holds", () => {
@@ -500,6 +502,10 @@ describe.each(BACKENDS)('%s', (name) => {
       const olderRevisions = (await f.store.listResourceRevisions(f.older.id));
       expect(olderRevisions.map((revision) => revision.id)).toEqual([(await f.store.getResourceAttachment(f.older.id))!.currentRevisionId]);
       expect((await f.store.listResourceRevisions(f.current.id))).toHaveLength(1);
+      // Pruned at once, whatever the schedule: the quota counts stored bytes.
+      const pruned = (await f.store.repositoryPruneStates([repositoryName(f.older.id, f.managed.id)]))[0]!;
+      expect(pruned.markedAt).toBeUndefined();
+      expect(pruned.outcome!.bytesBefore - pruned.outcome!.bytesAfter).toBeGreaterThanOrEqual(40_000);
       expect((await f.usage()).retainedBytes).toBeLessThanOrEqual(QUOTA);
       expect((await f.store.storageOverQuota(f.organizationId))).toBeUndefined();
     });
@@ -610,6 +616,10 @@ describe.each(BACKENDS)('%s', (name) => {
       expect(deleted.deleted).toBe(1);
       expect(deleted.bytes).toBe(stored - (await f.store.resourceStoredBytes(data.id)));
       expect(deleted.bytes).toBeGreaterThanOrEqual(300);
+      // Pruned at once: the space is free now, not at the week's prune.
+      const pruned = (await f.store.repositoryPruneStates([repositoryName(data.id, f.managed.id)]))[0]!;
+      expect(pruned.markedAt).toBeUndefined();
+      expect(pruned.outcome).toBeDefined();
       expect((await f.service.deleteFinishedWorkspaces(f.organizationId, f.project.id))).toEqual({ queued: 1 });
       const after = (await f.service.contents(f.organizationId));
       expect(after.projects[0]).toMatchObject({ bytes: (await f.store.resourceStoredBytes(data.id)), checkpoints: { count: 0 } });

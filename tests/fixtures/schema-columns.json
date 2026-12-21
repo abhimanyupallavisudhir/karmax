@@ -1764,6 +1764,22 @@
    "unique": ["(repository, kind, name)"],
    "checks": []
   },
+  "resource_repository_prunes": {
+   "columns": {
+    "repository": {"notnull":true,"default":false,"type":"TEXT"},
+    "markedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "lastMarkedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "estimateBytes": {"notnull":true,"default":true,"type":"INTEGER"},
+    "unestimated": {"notnull":true,"default":true,"type":"INTEGER"},
+    "requestedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "startedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "endedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "interruptions": {"notnull":true,"default":true,"type":"INTEGER"},
+    "outcome": {"notnull":false,"default":false,"type":"TEXT"}
+   },
+   "unique": ["(repository)"],
+   "checks": []
+  },
   "resource_repository_usage": {
    "columns": {
     "attachmentId": {"notnull":true,"default":false,"type":"TEXT"},
@@ -4429,6 +4445,23 @@
     "createdAt": {"notnull":true,"default":false,"type":"BIGINT"}
    },
    "unique": ["(repository, kind, name)"],
+   "checks": [],
+   "triggers": []
+  },
+  "resource_repository_prunes": {
+   "columns": {
+    "repository": {"notnull":true,"default":false,"type":"TEXT"},
+    "markedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "lastMarkedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "estimateBytes": {"notnull":true,"default":true,"type":"BIGINT"},
+    "unestimated": {"notnull":true,"default":true,"type":"BIGINT"},
+    "requestedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "startedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "endedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "interruptions": {"notnull":true,"default":true,"type":"BIGINT"},
+    "outcome": {"notnull":false,"default":false,"type":"TEXT"}
+   },
+   "unique": ["(repository)"],
    "checks": [],
    "triggers": []
   },

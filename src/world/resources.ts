@@ -44,6 +44,7 @@ import { screenEnvironment, type SkippedEnv } from '../util/work-env.js';
 import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRandom,
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
+import { pruneDecision } from './restic-prune-policy.js';
 import { EditRefused, nativeReads, type FileEdit, type NativeRepository } from './restic-native/index.js';
 import { trashExits } from '../store/file-trash.js';
 import { UploadError } from './resumable-uploads.js';
@@ -1660,9 +1661,10 @@ export class ProjectResourceService {
    * that never got a version goes with it. False when a part is arriving. */
   async discardUpload(upload: FileUploadRow, now = Date.now()): Promise<boolean> {
     if (!(await deleteFileUpload(this.store.db, upload.id, now))) return false;
-    // Its anchor goes at upkeep's next forget, and what only it held at the prune after.
+    // Its anchor goes at upkeep's next forget, and what only it held at a prune
+    // after: at most the bytes it received (an anchor adds nothing to the estimate).
     if (upload.anchor) await this.discardAnchors(upload.repository, [upload.anchor]);
-    await this.store.kvSet(`restic-prune:${upload.repository}`, String(now));
+    if (upload.anchor && upload.received > 0) await this.store.markRepositoryGarbage(upload.repository, { bytes: upload.received }, now);
     // Data made for uploads (a large file kept as data in a repository's folder) that none of them wrote into yet.
     const attachment = await this.store.getResourceAttachment(upload.attachmentId);
     if (attachment && (upload.madeAttachment || (attachment.source as { madeForUpload?: unknown }).madeForUpload === true)
@@ -1685,7 +1687,7 @@ export class ProjectResourceService {
    * names (after a day, so a save in progress is never touched), prune what
    * that freed, and move a batch of versions saved before restic into it
    * (10 GiB a run: the bytes pass through this host). */
-  async maintainRepositories(now = Date.now(), options: { convertBytes?: number } = {})
+  async maintainRepositories(now = Date.now(), options: { convertBytes?: number; signal?: AbortSignal } = {})
     : Promise<{ forgotten: number; pruned: number; converted: number; keyed: number }> {
     // Uploads given up by being left: what they stored goes with this run's prune.
     await this.expireUploads(now);
@@ -1705,24 +1707,57 @@ export class ProjectResourceService {
     // each, once), five minutes' worth per run: restic in a world then opens
     // them in a millisecond (restic-keys.ts).
     const keyed = await this.restic.addFastKeys((name) => this.repositoryNamed(name), Date.now() + FAST_KEYS_PER_RUN_MS);
-    return { forgotten, pruned: await this.pruneRepositories(), converted, keyed };
+    return { forgotten, pruned: await this.pruneRepositories({ now, ...(options.signal ? { signal: options.signal } : {}) }), converted, keyed };
   }
 
-  /** Delete the data of forgotten versions now, in every repository that has some. */
-  async pruneRepositories(): Promise<number> {
+  /**
+   * Prune the repositories whose garbage is worth it now (restic-prune-policy.ts:
+   * at most daily, when the estimate is large or the garbage a week old), or,
+   * given `only`, those a person or the quota policy just freed space in: those
+   * now, whatever the schedule (Delete older versions, over quota). A save
+   * holding a repository makes it wait for the next run. `signal` (a shutdown)
+   * stops the prune running and starts no other.
+   */
+  async pruneRepositories(options: { only?: readonly string[]; now?: number; signal?: AbortSignal } = {}): Promise<number> {
+    await this.adoptLegacyPruneMarks();
+    const now = options.now ?? Date.now();
+    if (options.only) for (const name of options.only) await this.store.requestRepositoryPrune(name, now);
     let pruned = 0;
-    for (const { key } of await this.store.kvEntries('restic-prune:')) {
-      const repository = await this.repositoryNamed(key.slice('restic-prune:'.length));
-      if (!repository) { await this.store.kvDelete(key); continue; }
-      // A save holding the repository makes this wait for the next run. An
-      // upload in progress does not: its anchor snapshot keeps its blobs.
+    for (const state of await this.store.repositoryPruneStates(options.only)) {
+      if (options.signal?.aborted) break;
+      if (state.markedAt === undefined) continue;
+      const repository = await this.repositoryNamed(state.repository);
+      if (!repository) { await this.store.deleteRepositoryPruneState(state.repository); continue; }
+      if (!pruneDecision(state, now, await this.store.repositoryStoredBytes(state.repository)).due) continue;
+      // An upload in progress does not hold it: its anchor snapshot keeps its blobs.
       if (await this.restic.saveInProgress(repository)) continue;
-      try { await this.restic.prune(repository); pruned++; }
+      try { await this.restic.prune(repository, options.signal ? { signal: options.signal } : {}); pruned++; }
       catch (error) { console.warn(`resource repository ${repository.name}: prune deferred: ${message(error)}`); continue; }
       await this.derivedFiles?.pruned(repository.name, () => this.restic.native(repository))
         .catch((error) => console.warn(`resource repository ${repository.name}: derived files not checked: ${message(error)}`));
     }
     return pruned;
+  }
+
+  /** Prune now the repositories of these resources that hold garbage (their space was just freed on purpose). */
+  async pruneResources(attachmentIds: Iterable<string>): Promise<number> {
+    await this.adoptLegacyPruneMarks();
+    const ids = new Set(attachmentIds);
+    const only = (await this.store.repositoryPruneStates())
+      .filter((state) => state.markedAt !== undefined && ids.has(parseRepositoryName(state.repository)?.attachmentId ?? ''))
+      .map((state) => state.repository);
+    return only.length ? this.pruneRepositories({ only }) : 0;
+  }
+
+  /** Marks a release before task #1677 left (kv `restic-prune:<repository>`, a
+   * time): garbage without a figure since then. A release draining beside this
+   * one may still write them, so every run looks. */
+  private async adoptLegacyPruneMarks(): Promise<void> {
+    for (const { key, value } of await this.store.kvEntries('restic-prune:')) {
+      const at = Number(value);
+      await this.store.markRepositoryGarbage(key.slice('restic-prune:'.length), { unestimated: 1 }, Number.isFinite(at) && at > 0 ? at : Date.now());
+      await this.store.kvDelete(key);
+    }
   }
 
   private async repositoryNamed(name: string): Promise<Repository | undefined> {
@@ -1738,16 +1773,18 @@ export class ProjectResourceService {
     : Promise<{ capture: ResticCapture | PartsCapture; changed: boolean }> {
     if (!onDemand(attachment) && !isParted(baseline)) return { capture, changed: true };
     const restic = this.restic;
-    const split = await restic.split(repository, capture.snapshot);
-    const parts = { ...split.parts };
     const comparable = baseline?.engine === RESTIC_ENGINE && restic.of(attachment, baseline).name === repository.name;
     const base = comparable ? await this.partsOf(attachment, baseline!) : undefined;
+    // Folders no different from their part already saved are not split out again.
+    const split = await restic.split(repository, capture.snapshot, base ? { reuse: await restic.unchangedParts(repository, capture.snapshot, base) } : {});
+    const parts = { ...split.parts };
     let changed = !base || Object.keys(base).some((name) => !parts[name]);
     let added = 0;
     for (const [name, part] of Object.entries(parts)) {
       const prior = base?.[name];
       if (prior) {
-        if (prior.snapshot === part.snapshot) continue;
+        // Reused as it was (its own totals: a rewritten snapshot's summary is the whole one's).
+        if (prior.snapshot === part.snapshot) { parts[name] = prior; continue; }
         const difference = await restic.diff(repository, prior.snapshot, part.snapshot);
         if (difference.added + difference.modified + difference.deleted === 0) { parts[name] = prior; continue; }
         added += difference.bytes;
@@ -1974,7 +2011,9 @@ export class ProjectResourceService {
     const elsewhere = await this.changesElsewhere(place, repository, baseline, options);
     if (elsewhere && noChanges(elsewhere)) return undefined;
     const parent = this.parentIn(repository, baseline);
-    const capture = await restic.backup(place, repository, { ...options, ...(parent ? { parent } : {}) });
+    // No snapshot at all when nothing changed since the baseline (task #1677: such snapshots were discarded, forgotten and pruned).
+    const capture = await restic.backup(place, repository, { ...options, ...(parent ? { parent, skipIfUnchanged: true } : {}) });
+    if (capture.unchanged) return undefined;
     if (parent) {
       const changes = await restic.diff(repository, parent, capture.snapshot);
       if (changes.added + changes.modified + changes.deleted === 0) {

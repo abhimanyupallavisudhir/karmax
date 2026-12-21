@@ -62,7 +62,9 @@ export function runHostRestic(args: string[], env: Record<string, string>, optio
       stdout += text;
     });
     child.stderr.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-64 * 1024); });
-    child.on('error', reject);
+    // Stopped (its signal aborted): settled once restic has exited, so whatever
+    // it does on SIGTERM (a prune deletes its exclusive lock) is done by then.
+    child.on('error', (error) => { if (options.signal?.aborted && child.pid !== undefined) child.once('close', () => reject(error)); else reject(error); });
     child.on('close', (code) => {
       if (options.onLine && pending.trim()) options.onLine(pending);
       resolve({ code: code ?? -1, stdout, stderr });

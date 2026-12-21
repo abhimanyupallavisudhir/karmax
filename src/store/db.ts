@@ -191,6 +191,9 @@ import { FILE_IMPORT_TABLES, deletePlaceImportRows, deleteProjectFileImports } f
 import { LINK_UPLOAD_TABLES, deleteProjectLinkUploads } from './link-uploads.js';
 import { FILE_ACTIVITY_ROWS_MAX, foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
+import { REPOSITORY_PRUNE_TABLES, abandonRepositoryPrune, deleteRepositoryPruneState, finishRepositoryPrune, markRepositoryGarbage,
+  repositoryPackBytesSince, repositoryPruneStates, repositoryStoredBytes, requestRepositoryPrune, startRepositoryPrune,
+  type PruneAttempt, type RepositoryPruneOutcome, type RepositoryPruneState } from './repository-prunes.js';
 import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
   checkRepositoryUsage, computeRepositoryUsage, countRepositoryFile, dropRepositoryUsage, locationRepositoryBytes, managedRepositoryBytesByAttachment,
   managedRepositoryBytesByProject } from './repository-usage.js';
@@ -1276,6 +1279,7 @@ export class Store {
         createdAt INTEGER NOT NULL,
         PRIMARY KEY (repository, kind, name)
       );
+      ${REPOSITORY_PRUNE_TABLES}
       CREATE TABLE IF NOT EXISTS storage_locations (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, name TEXT NOT NULL,
         kind TEXT NOT NULL, config TEXT NOT NULL, credentialHandle TEXT,
@@ -11392,6 +11396,21 @@ export class Store {
   
     }));
   }
+
+  // When each resource repository is next pruned (src/store/repository-prunes.ts, src/world/restic-prune-policy.ts).
+  markRepositoryGarbage(repository: string, garbage: { bytes?: number; unestimated?: number }, at = Date.now()): Promise<boolean> {
+    return markRepositoryGarbage(this.db, repository, garbage, at);
+  }
+  requestRepositoryPrune(repository: string, at = Date.now()): Promise<boolean> { return requestRepositoryPrune(this.db, repository, at); }
+  repositoryPruneStates(repositories?: readonly string[]): Promise<RepositoryPruneState[]> { return repositoryPruneStates(this.db, repositories); }
+  startRepositoryPrune(repository: string, at = Date.now()): Promise<PruneAttempt> { return startRepositoryPrune(this.db, repository, at); }
+  finishRepositoryPrune(attempt: PruneAttempt, outcome: RepositoryPruneOutcome, at = Date.now()): Promise<void> {
+    return finishRepositoryPrune(this.db, attempt, outcome, at);
+  }
+  abandonRepositoryPrune(attempt: PruneAttempt): Promise<void> { return abandonRepositoryPrune(this.db, attempt); }
+  deleteRepositoryPruneState(repository: string): Promise<void> { return deleteRepositoryPruneState(this.db, repository); }
+  repositoryStoredBytes(repository: string): Promise<number> { return repositoryStoredBytes(this.db, repository); }
+  repositoryPackBytesSince(repository: string, since: number): Promise<number> { return repositoryPackBytesSince(this.db, repository, since); }
 
   /** A resource repository's file, as its server recorded it (world/resource-repository.ts). */
   async repositoryFile(repository: string, kind: string, name: string): Promise<{ bytes: number; content?: string } | undefined> {

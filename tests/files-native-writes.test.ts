@@ -363,7 +363,6 @@ describe.each([{ name: 'SQLite', url: undefined as string | undefined },
     const f = await fixture(url ? { store: await freshSchema(url) } : {});
     const big = await f.upload(crypto.randomBytes(40 * 1024 * 1024));
     const [files, bytes] = [await dataFiles(f), await usage(f)];
-    await f.store.kvDelete(`restic-prune:${f.data.id}@default`);
     // The storage fails the second pack (a full disk, an outage).
     const put = f.objects.put.bind(f.objects);
     let packs = 0;
@@ -377,12 +376,15 @@ describe.each([{ name: 'SQLite', url: undefined as string | undefined },
     expect(await dataFiles(f)).toEqual(files);
     expect(await usage(f)).toBe(bytes);
     expect(await checkRepositoryUsage(f.store.db)).toEqual([]);
-    expect(await f.store.kvGet(`restic-prune:${f.data.id}@default`)).toBeTruthy();
+    // The pack it stored is garbage, counted for the upkeep's prune.
+    const marked = (await f.store.repositoryPruneStates([`${f.data.id}@default`]))[0]!;
+    expect(marked.markedAt).toBeDefined();
+    expect(marked.estimateBytes).toBeGreaterThan(0);
     expect(await f.store.listRepositoryFiles(`${f.data.id}@default`, 'locks')).toEqual([]);
     expect(writeBudget.held).toBe(0);
-    // The upkeep's prune runs, and the data is whole.
-    expect(await f.resources.pruneRepositories()).toBe(1);
-    expect(await f.store.kvGet(`restic-prune:${f.data.id}@default`)).toBeFalsy();
+    // A prune runs, and the data is whole.
+    expect(await f.resources.pruneResources([f.data.id])).toBe(1);
+    expect((await f.store.repositoryPruneStates([`${f.data.id}@default`]))[0]!.markedAt).toBeUndefined();
     expect(await f.read('site/data/raw/pages/a.txt')).toBe('alpha\n');
   }, 120_000);
 
@@ -392,7 +394,6 @@ describe.each([{ name: 'SQLite', url: undefined as string | undefined },
     process.env.KARMAX_RESTIC_NATIVE_STALL_MS = '500';
     cleanups.push(() => { if (previous === undefined) delete process.env.KARMAX_RESTIC_NATIVE_STALL_MS; else process.env.KARMAX_RESTIC_NATIVE_STALL_MS = previous; });
     const big = await f.upload(crypto.randomBytes(20 * 1024 * 1024));
-    await f.store.kvDelete(`restic-prune:${f.data.id}@default`);
     const put = f.objects.put.bind(f.objects);
     vi.spyOn(f.objects, 'put').mockImplementation(async (key, data, ...rest) => key.includes('/data/') ? new Promise(() => {}) : put(key, data, ...rest));
     const started = Date.now();
@@ -401,7 +402,6 @@ describe.each([{ name: 'SQLite', url: undefined as string | undefined },
     expect(Date.now() - started).toBeLessThan(30_000);
     expect(writeBudget.held).toBe(0);
     expect(await f.store.listRepositoryFiles(`${f.data.id}@default`, 'locks')).toEqual([]);
-    expect(await f.store.kvGet(`restic-prune:${f.data.id}@default`)).toBeTruthy();
   }, 120_000);
 });
 
