@@ -3,6 +3,7 @@ import v8 from 'node:v8';
 import type { ExternalWorkflowRef } from '../packages/bundle.js';
 import type { StoreMetricsSnapshot } from '../store/transaction-metrics.js';
 import type { WorkflowCacheStatus } from '../runtime/memory-budget.js';
+import type { DeriveProcessSnapshot } from '../platform/derive-metrics.js';
 
 export interface WorkerProcessRequest {
   type: 'worker.request'; id: number; action: 'start' | 'refresh' | 'stop' | 'ping' | 'drain' | 'drain-end';
@@ -16,6 +17,8 @@ export interface WorkerProcessReply {
   heap?: WorkerHeap;
   /** On a drain: the activities still running when polling stopped. */
   inFlight?: number;
+  /** On a ping: the child's derivation jobs (it runs the queue), Git mirror counters and restic pools, for `/api/metrics`. */
+  derive?: DeriveProcessSnapshot;
 }
 /** V8 heap in use against its limit (`--max-old-space-size`, from the memory
  * budget), and, where the worker runs, its workflow thread's separate heap and
@@ -77,6 +80,9 @@ export class WorkerProcessManager {
   storeMetrics?: StoreMetricsSnapshot;
   /** The child's heap as of its last heartbeat. */
   heap?: WorkerHeap;
+  /** The child's derivations and readers as of its last heartbeat (it runs the derive queue: wiki ops/deriver),
+   * as it sent them: read through `deriveProcessSnapshotFrom`. */
+  deriveMetrics?: unknown;
 
   constructor(private options: {
     entrypoint: string;
@@ -190,6 +196,7 @@ export class WorkerProcessManager {
         this.pending.delete(reply.id);
         clearTimeout(request.timer);
         if (reply.store && typeof reply.store === 'object') this.storeMetrics = reply.store;
+        if (reply.derive && typeof reply.derive === 'object') this.deriveMetrics = reply.derive;
         try { request.onReply?.(reply as WorkerProcessReply); } catch { /* the reply still settles */ }
         if (reply.ok) request.resolve();
         else request.reject(new Error(typeof reply.error === 'string' ? reply.error.slice(0, 2_000) : 'worker request failed'));
