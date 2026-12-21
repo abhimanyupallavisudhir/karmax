@@ -151,6 +151,29 @@ describe('on-demand resources', () => {
     expect(await f.version(await f.current())).toEqual(f.hashed({ ...CORPUS, 'ocr/page-1.txt': 'corrected' }));
   }, 180_000);
 
+  // task #1677: every park and look at Review saved its changed parts again,
+  // a snapshot each time that changed nothing, discarded, forgotten and pruned
+  // (Pramāṇa's 163 GB repository, ~14 prunes a day).
+  it('makes no snapshot when parked again with nothing changed, the loose top-level files included', async () => {
+    const f = await fixture(CORPUS);
+    const { world } = await f.task('Parker');
+    await f.tool(world, 'get', `${RESOURCE}/ocr`);
+    f.write(world, 'ocr/page-1.txt', 'corrected');
+    f.write(world, 'README.md', 'readme, revised');
+    const [parked] = await f.resources.checkpoint(world.handle);
+    const repository = `${f.data.id}@default`;
+    const snapshots = async () => (await f.store.listRepositoryFiles(repository, 'snapshots')).map((file) => file.name).sort();
+    const before = await snapshots();
+    const saves = vi.spyOn(f.resources.restic, 'backup');
+    try {
+      expect((await f.resources.checkpoint(world.handle))[0]!.revisionId).toBe(parked!.revisionId);
+      // The loose files are never stamped, so restic looks, and finds nothing to save.
+      expect(saves.mock.calls.map(([place]) => place.entries)).toContainEqual(['README.md']);
+      for (const result of saves.mock.results) expect(await result.value).toMatchObject({ unchanged: true, added: 0 });
+    } finally { saves.mockRestore(); }
+    expect(await snapshots()).toEqual(before);
+  }, 180_000);
+
   it('adds files written into a part the world never fetched to that part, deleting nothing', async () => {
     const f = await fixture(CORPUS);
     const { task, world } = await f.task('Careless');
@@ -280,6 +303,27 @@ describe('on-demand resources', () => {
     const split = (await f.store.getResourceRevision(f.first.id))!;
     expect(Object.keys(f.parts(split)).sort()).toEqual(['.', 'gretil', 'mt', 'ocr']);
     expect(await f.version(split)).toEqual(before);
+  }, 180_000);
+
+  it('splits a new whole version only into the folders that changed: the others keep their snapshot, and none is rewritten', async () => {
+    const f = await fixture(CORPUS);
+    const repository = `${f.data.id}@default`;
+    const snapshots = async () => new Set((await f.store.listRepositoryFiles(repository, 'snapshots')).map((file) => file.name));
+    const before = await snapshots();
+    const rewrites = vi.spyOn(f.resources.restic as any, 'rewrite');
+    let second: Awaited<ReturnType<typeof f.current>>;
+    try {
+      second = await f.resources.importFiles(f.data.id, Object.entries({ ...CORPUS, 'mt/x.txt': 'mt x, revised' })
+        .map(([file, text]) => ({ path: file, data: Buffer.from(text) })));
+      // Only the changed folder and the loose files are split out of the whole snapshot.
+      expect(rewrites).toHaveBeenCalledTimes(2);
+    } finally { rewrites.mockRestore(); }
+    for (const name of ['gretil', 'ocr']) expect(f.parts(second!)[name]).toEqual(f.parts(f.first)[name]);
+    expect(f.parts(second!).mt!.snapshot).not.toBe(f.parts(f.first).mt!.snapshot);
+    const made = [...await snapshots()].filter((name) => !before.has(name));
+    // The whole snapshot, the new mt and the loose files.
+    expect(made).toHaveLength(3);
+    expect(await f.version(second!)).toEqual(f.hashed({ ...CORPUS, 'mt/x.txt': 'mt x, revised' }));
   }, 180_000);
 
   it('keeps every part a version names through garbage collection, and forgets only parts no version shares', async () => {

@@ -1360,6 +1360,12 @@ export class TriggerScheduler {
 
   /** Set a (possibly very long) timer that fires `onDue` at absolute time `whenMs`. */
   private armAt(entry: ArmedEntry, whenMs: number, onDue: () => unknown): void {
+    // A time that is not a number would make a NaN delay, which a timer runs at
+    // once (#1591). Validation refuses one; whatever slips past never fires.
+    if (!Number.isFinite(whenMs)) {
+      this.log(`schedule of ${entry.task.id} names no time (${JSON.stringify(whenMs)}); not armed`);
+      return;
+    }
     const delay = Math.max(0, whenMs - this.now());
     if (delay > MAX_TIMER_MS) {
       const h = this.setTimer(() => {

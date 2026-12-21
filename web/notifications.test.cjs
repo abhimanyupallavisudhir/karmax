@@ -158,6 +158,15 @@ await showSystemNotification({ id: 'z', urgency: 'critical', kind: 'escalated' }
 ok(shown[0].title === 'tavya', 'an ask with no task title falls back to the product name, spelled right');
 ok(blips.length === 2 && blips.every((tone) => tone === 880),
   `one sound per batch, at the loudest level that arrived (got ${blips.join(',')})`);
+shown.length = 0;
+blips.length = 0;
+// pramana#231: a reply that asked nothing is news, listed in the bell and For me, never announced.
+announceInbox([{ ...item('n', 'critical'), kind: 'mentioned', actionable: false }]);
+await settle();
+ok(shown.length === 0 && blips.length === 0, 'news neither pops up nor sounds, whatever its urgency');
+announceInbox([{ ...item('m', 'critical'), kind: 'mentioned', actionable: true }]);
+await settle();
+ok(shown.map((n) => n.title).join(',') === 'Task m', 'a mention that asks still pops up');
 
 // A quieter batch is a quieter sound, and only if that level asked for one.
 blips.length = 0;

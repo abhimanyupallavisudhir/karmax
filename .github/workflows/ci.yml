@@ -462,6 +462,28 @@ jobs:
           grep -E 'karmax-postgresql-1 +[0-9.]+[KMG]i?B / 768MiB' "$RUNNER_TEMP/doctor-memory.log"
           grep -F 'PostgreSQL: shared_buffers 192MB, effective_cache_size 576MB, work_mem 4MB, maintenance_work_mem 64MB;' "$RUNNER_TEMP/doctor-memory.log"
 
+      # Statement statistics (wiki ops/diagnostics § Top queries): the server
+      # preloads pg_stat_statements, the superuser's job creates its view in
+      # the postgres database (never the app's), it counts every database's
+      # statements, and the operator's report says so.
+      - name: Count PostgreSQL statements with pg_stat_statements
+        if: steps.scope.outputs.artifacts == 'true'
+        env:
+          COMPOSE_FILE: deploy/compose.turnkey.yml
+          COMPOSE_ENV_FILES: deploy/.turnkey.env
+        run: |
+          query() { docker compose exec -T postgresql psql -U temporal -d "$1" -Atc "$2"; }
+          [ "$(query postgres 'SHOW shared_preload_libraries')" = pg_stat_statements ]
+          [ "$(query postgres 'SHOW pg_stat_statements.track')" = top ]
+          [ "$(query postgres "SELECT count(*) FROM pg_extension WHERE extname = 'pg_stat_statements'")" = 1 ]
+          [ "$(query karmax "SELECT count(*) FROM pg_extension WHERE extname = 'pg_stat_statements'")" = 0 ]
+          counted=$(query postgres "SELECT count(*) FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid WHERE d.datname = 'karmax'")
+          echo "statements of the karmax database: $counted"
+          [ "$counted" -gt 0 ]
+          ./deploy/karmax doctor | tee "$RUNNER_TEMP/doctor-statements.log"
+          grep -E '^• PostgreSQL statement statistics: on \(pg_stat_statements, track top; [0-9]+ statements since ' "$RUNNER_TEMP/doctor-statements.log"
+          grep -F '• PostgreSQL runs the configuration of this checkout.' "$RUNNER_TEMP/doctor-statements.log"
+
       # PostgreSQL reads its password only to initialise (a secret drawn from
       # POSTGRES_PASSWORD), so rotating it must restart Temporal, which signs
       # in with it, and leave PostgreSQL, and the app's database, running.

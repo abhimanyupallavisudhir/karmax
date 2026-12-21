@@ -284,6 +284,147 @@
     return template.innerHTML;
   }
 
+  // ── Between the rendered roots: what the page shows ──────────────────────
+  // A content area holds more than messages: a tool group's line, its steps,
+  // a card, a note. The console names those items (install's `items`); each
+  // copies as the text a reader sees there and draws as it looks. A control
+  // (a button, a field), hidden or unselectable text and what a closed group
+  // holds are never part of it; icons are drawn but not copied. Nothing is
+  // opened or loaded to copy it: only what shows counts.
+  const CONTROLS = 'button, input, select, textarea, option, [role="button"], img, script, style, template, iframe, canvas, video, audio, .sel-menu, .shot-overlay';
+  const ICONISH = '[aria-hidden="true"], svg';
+
+  /** Is an element drawn? (Not inside a closed group, `display: none`, invisible or transparent; a box-less wrapper is.) */
+  function isDrawn(el) {
+    if (!el.checkVisibility) return getComputedStyle(el).display !== 'none';
+    return getComputedStyle(el).display === 'contents' || el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+  }
+  /** For one selection: is an element hidden or a control (`hidden`), is it an icon (`icon`)? Memoized per walk. */
+  function looks(config) {
+    const out = new Map();
+    const hidden = (el) => {
+      if (out.has(el)) return out.get(el);
+      let gone = !!(el.matches(CONTROLS) || (config.chrome && el.matches(config.chrome)));
+      if (!gone) {
+        const style = getComputedStyle(el);
+        gone = (style.userSelect || style.webkitUserSelect) === 'none' || !isDrawn(el);
+      }
+      if (!gone && el.parentElement && !el.parentElement.matches(config.areas)) gone = hidden(el.parentElement);
+      out.set(el, gone);
+      return gone;
+    };
+    const icon = (el) => !!el.closest(ICONISH);
+    return { hidden, icon };
+  }
+
+  const LINE_BOX = /^(?:block|flex|grid|list-item|table|table-row|table-caption|flow-root)$/;
+  /** What stands between two text nodes of an item as it reads: a new line, a field separator, a space or nothing. */
+  function between(a, b, pendingSpace) {
+    const range = document.createRange();
+    range.setStartBefore(a);
+    range.setEndAfter(b);
+    let common = range.commonAncestorContainer;
+    if (common.nodeType !== 1) common = common.parentElement;
+    const style = getComputedStyle(common);
+    if (style.display.endsWith('flex') && !style.flexDirection.startsWith('column')) return ' · ';
+    for (const node of [a, b]) {
+      for (let el = node.parentElement; el && el !== common; el = el.parentElement) if (LINE_BOX.test(getComputedStyle(el).display)) return '\n';
+    }
+    return pendingSpace ? ' ' : '';
+  }
+
+  /** A run of plain text as Markdown that reads as that text again (escapes only where needed). */
+  function literal(text) {
+    const p = document.createElement('p');
+    p.textContent = text;
+    return paragraph(p.childNodes, { range: fullRange(p), math: true }).md;
+  }
+
+  /**
+   * An item's selected text as Markdown: its lines as they show (fields of a
+   * row joined by " · "), preformatted text fenced. `nodes`: its text nodes
+   * the walk kept, in order.
+   */
+  function itemMarkdown(nodes, range) {
+    const blocks = [];
+    let line = '', prev = null, space = false, fence = null;
+    const endLine = () => { const text = line.replace(/\s+/g, ' ').trim(); if (text) blocks.push(literal(text)); line = ''; };
+    const endFence = () => {
+      if (!fence) return;
+      const text = fence.text.replace(/^\n+|\n+$/g, '');
+      const ticks = '`'.repeat(Math.max(2, ...(text.match(/`+/g) || []).map((run) => run.length)) + 1);
+      if (text.trim()) blocks.push(`${ticks}\n${text}\n${ticks}`);
+      fence = null;
+    };
+    for (const node of nodes) {
+      const text = clip(node, range);
+      const pre = node.parentElement.closest('pre');
+      if (pre) {
+        if (fence?.pre !== pre) { endLine(); endFence(); fence = { pre, text: '' }; }
+        fence.text += text;
+        prev = node; space = false;
+        continue;
+      }
+      if (!text.trim()) { space ||= text.length > 0; continue; }
+      if (fence) { endFence(); prev = null; }
+      const sep = prev ? between(prev, node, space || /^\s/.test(text)) : '';
+      if (sep === '\n') endLine();
+      else if (sep === ' · ' && line.trim()) line = `${line.trimEnd()} · `;
+      else line += sep;
+      line += text;
+      prev = node; space = /\s$/.test(text);
+    }
+    endLine();
+    endFence();
+    return blocks.join('\n');
+  }
+
+  /**
+   * An item drawn for the card: a copy of the element holding only what the
+   * selection shows of it (`nodes`), without controls or hidden parts; its
+   * icons come along. Nothing in it links, names an id or carries data.
+   */
+  function itemClone(unit, nodes, range, look) {
+    const keep = new Set(nodes);
+    const copy = (node) => {
+      if (node.nodeType === 3) return keep.has(node) ? [document.createTextNode(clip(node, range)), !!clip(node, range).trim()] : null;
+      if (node.nodeType !== 1 || !meets(range, node) || look.hidden(node)) return null;
+      const el = node.cloneNode(false);
+      for (const name of el.getAttributeNames()) if (!['class', 'open', 'datetime', 'aria-hidden', 'style'].includes(name)) el.removeAttribute(name);
+      let text = false;
+      const icons = [];
+      for (const child of node.childNodes) {
+        if (child.nodeType === 1 && look.icon(child) && !child.matches(CONTROLS) && isDrawn(child)) {
+          const icon = child.cloneNode(true);
+          icon.removeAttribute?.('id');
+          icons.push(icon);
+          el.append(icon);
+          continue;
+        }
+        const made = copy(child);
+        if (!made) continue;
+        el.append(made[0]);
+        text ||= made[1];
+      }
+      if (!text) return null;
+      // A group opened in the page whose own line is not selected: no browser-made "Details" line either.
+      if (el.tagName === 'DETAILS' && !el.querySelector(':scope > summary')) {
+        const summary = document.createElement('summary');
+        summary.hidden = true;
+        summary.style.display = 'none';
+        el.prepend(summary);
+      }
+      if (el.tagName === 'A') {
+        const span = document.createElement('span');
+        span.className = `${el.className} shot-link`.trim();
+        span.append(...el.childNodes);
+        return [span, true];
+      }
+      return [el, true];
+    };
+    return copy(unit)?.[0] || null;
+  }
+
   // ── Privacy: what a card's own lines (its source, who, path) may say ──────
   // Only names, numbers and titles: an address, an e-mail address or anything
   // shaped like a key or token is cut, whatever the title or path holds.
@@ -375,9 +516,11 @@
   const clock = (ts) => (ts ? new Date(Number(ts)).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : '');
 
   /**
-   * The card's element for `parts` ([{ md, who, ts, user, kind, lang, lines, path }])
-   * with `foot` ({ who, when, where }) and `brand` ({ mark, name }). Attached
-   * out of sight so the page's styles (and theme) apply; the caller removes it.
+   * The card's element for `parts` ([{ md, who, ts, user, kind, lang, lines, path }],
+   * or { kind: 'item', clone, area } for what lies between messages, drawn as
+   * the page draws it) with `foot` ({ who, when, where }) and `brand` ({ mark,
+   * name }). Attached out of sight so the page's styles (and theme) apply; the
+   * caller removes it.
    */
   async function buildCard(parts, { foot, brand, math, typeset, images }) {
     const frame = document.createElement('div');
@@ -386,20 +529,46 @@
     const several = parts.length > 1;
     const code = parts.find((part) => part.kind === 'code');
     const head = code?.path ? `<div class="shot-path"><span>${esc(cardSafe(code.path))}</span>${code.lines ? `<span class="shot-lines">${code.lines[0] === code.lines[1] ? `line ${code.lines[0]}` : `lines ${code.lines[0]}–${code.lines[1]}`}</span>` : ''}</div>` : '';
-    const body = parts.map((part) => {
-      const said = several && part.who ? `<div class="shot-said">${esc(cardSafe(part.who))}${part.ts ? `<time>${esc(clock(part.ts))}</time>` : ''}</div>` : '';
+    // Items next to each other share one copy of the page's thread around them.
+    const groups = [];
+    for (const part of parts) {
+      if (part.kind === 'item' && groups.at(-1)?.items && groups.at(-1).area === part.area) groups.at(-1).items.push(part);
+      else groups.push(part.kind === 'item' ? { items: [part], area: part.area } : part);
+    }
+    const body = groups.map((part, n) => {
+      if (part.items) return `<div class="shot-part shot-items-part" data-group="${n}"></div>`;
+      const who = several && part.who ? `<div class="shot-said">${esc(cardSafe(part.who))}${part.ts ? `<time>${esc(clock(part.ts))}</time>` : ''}</div>` : '';
       if (part.kind === 'code') {
         const first = part.lines?.[0] || 1;
-        return `<div class="shot-part">${said}<div class="files-code shot-code">${part.text.split('\n').map((line, n) =>
+        return `<div class="shot-part">${who}<div class="files-code shot-code">${part.text.split('\n').map((line, n) =>
           `<div class="shot-line"><span class="shot-ln">${first + n}</span><span class="shot-lc" data-line="${esc(line)}">${esc(line) || ' '}</span></div>`).join('')}</div></div>`;
       }
-      return `<div class="shot-part">${said}<div class="msg-text md shot-body${part.user ? ' shot-user' : ''}">${MD().renderMarkdown(part.md, { math })}</div></div>`;
+      return `<div class="shot-part">${who}<div class="msg-text md shot-body${part.user ? ' shot-user' : ''}">${MD().renderMarkdown(part.md, { math })}</div></div>`;
     }).join('');
     const brandHtml = `<div class="shot-brand">${brand?.mark ? `<img src="${esc(brand.mark)}" alt="">` : ''}<span>${esc(brand?.name || 'tavya.io')}</span></div>`;
     const footWho = [foot?.who, foot?.when].map(cardSafe).filter(Boolean).join(' · ');
-    frame.innerHTML = `<div class="shot-card">${head}${body}<div class="shot-foot"><div class="shot-source">${footWho ? `<span class="shot-who">${esc(footWho)}</span>` : ''}${foot?.where ? `<span class="shot-where">${esc(cardSafe(foot.where))}</span>` : ''}</div>${brandHtml}</div></div>`;
+    frame.innerHTML = `<div class="shot-card">${head}<div class="shot-content">${body}</div><div class="shot-foot"><div class="shot-source">${footWho ? `<span class="shot-who">${esc(footWho)}</span>` : ''}${foot?.where ? `<span class="shot-where">${esc(cardSafe(foot.where))}</span>` : ''}</div>${brandHtml}</div></div>`;
+    groups.forEach((group, n) => {
+      if (!group.items) return;
+      // The area and whatever holds the items in it, as bare shells: the page's own rules draw them.
+      const shell = (el) => { const copy = el.cloneNode(false); for (const name of copy.getAttributeNames()) if (name !== 'class') copy.removeAttribute(name); return copy; };
+      const area = shell(group.area);
+      area.classList.add('shot-items');
+      const holders = new Map();
+      for (const item of group.items) {
+        let into = area;
+        const chain = [];
+        for (let el = item.root.parentElement; el && el !== group.area; el = el.parentElement) chain.unshift(el);
+        for (const el of chain) {
+          if (!holders.has(el)) { holders.set(el, shell(el)); into.append(holders.get(el)); }
+          into = holders.get(el);
+        }
+        if (item.clone) into.append(item.clone);
+      }
+      frame.querySelector(`[data-group="${n}"]`).append(area);
+    });
     // A link in the card is its text: an image cannot be clicked, and its address stays private.
-    frame.querySelectorAll('.shot-body a').forEach((a) => {
+    frame.querySelectorAll('.shot-content a').forEach((a) => {
       const span = document.createElement('span');
       span.className = 'shot-link';
       span.append(...a.childNodes);
@@ -432,16 +601,26 @@
     return frame;
   }
 
+  // A card holds at most this much of the selection (CSS px; styles.css .shot-cut): past it, a fade.
   const MAX_HEIGHT = 4000;
-  /** The card drawn as a PNG blob, at 2× or the screen's density. */
+  // Safari draws no canvas over 16 777 216 pixels (4096²): it comes out blank. A card stays under it.
+  const MAX_PIXELS = 16_000_000;
+  /** How densely to draw a card of `width`×`height` CSS px: 2×, or the screen's density up to 3×, but never past MAX_PIXELS. */
+  function cardScale(width, height, density = globalThis.devicePixelRatio || 1) {
+    const wanted = Math.max(2, Math.min(3, density));
+    return width > 0 && height > 0 ? Math.min(wanted, Math.sqrt(MAX_PIXELS / (width * height))) : wanted;
+  }
+  /** The card drawn as a PNG blob, at 2× or the screen's density (see cardScale); `blob.scale` says which. */
   async function drawCard(frame) {
     const lib = await loadScreenshot();
-    const card = frame.querySelector('.shot-card');
-    if (card.scrollHeight > MAX_HEIGHT) frame.classList.add('shot-cut');
-    return lib.domToBlob(frame, {
-      scale: Math.max(2, Math.min(3, globalThis.devicePixelRatio || 1)), type: 'image/png', backgroundColor: null, timeout: 15000,
+    if (frame.querySelector('.shot-content').scrollHeight > MAX_HEIGHT) frame.classList.add('shot-cut');
+    const scale = cardScale(frame.offsetWidth, frame.offsetHeight);
+    const blob = await lib.domToBlob(frame, {
+      scale, type: 'image/png', backgroundColor: null, timeout: 15000,
       fetch: { bypassingCache: false, placeholderImage: 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==' },
     });
+    blob.scale = scale;
+    return blob;
   }
 
   // ── The menu ─────────────────────────────────────────────────────────────
@@ -450,10 +629,10 @@
     copy: svg('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
     shot: svg('<path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h1.6l1.6-2.2h6.6L16.9 6h1.6A2.5 2.5 0 0 1 21 8.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5Z"/><circle cx="12" cy="12.8" r="3.6"/>'),
     check: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
-    small: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>', 12),
     download: svg('<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>'),
     // The system share sheet: Share's one glyph (web/file-view.js GLYPHS).
     share: svg(globalThis.KarmaxFileView?.GLYPHS.share ?? ''),
+    close: svg('<path d="M6 6l12 12"/><path d="M18 6 6 18"/>', 20),
     busy: '<span class="sel-spin" aria-hidden="true"></span>',
   };
   const MIN_CHARS = 2;
@@ -462,16 +641,45 @@
     if (install.done || typeof document === 'undefined') return;
     install.done = true;
     const touch = () => matchMedia('(pointer: coarse)').matches;
-    let menu = null, shown = null, pointerDown = false, settle = 0, returnFocus = null, result = null;
+    let menu = null, shown = null, pointerDown = false, settle = 0, returnFocus = null, overlay = null;
 
     const editable = (node) => {
       const el = node?.nodeType === 1 ? node : node?.parentElement;
       return !!el?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], .cm-editor, .sel-menu');
     };
     const areaOf = (node) => (node?.nodeType === 1 ? node : node?.parentElement)?.closest(config.areas) || null;
-    /** The rendered surfaces `range` touches, in page order, each with what the page knows of it. */
-    const surfaces = (range, area) => [...area.querySelectorAll(config.roots)].filter((root) => meets(range, root)
-      && !root.parentElement.closest(config.roots) && squash(clippedText(root, range))).map((root) => ({ root, ...config.describe(root) }));
+    /**
+     * What `range` holds, in page order: each rendered root it touches (a
+     * message, a file: `{ root, …describe(root) }`) and, between them, each
+     * item's visible part (`{ kind: 'item', root: item, nodes }`). One walk
+     * for Copy, Screenshot and the menu.
+     */
+    function pieces(range, area) {
+      const parts = [], look = looks(config);
+      const walk = (node) => {
+        if (!meets(range, node)) return;
+        if (node.nodeType === 3) {
+          const unit = config.items ? node.parentElement.closest(config.items) : null;
+          if (!unit || !area.contains(unit) || unit.closest(config.roots) || look.hidden(node.parentElement) || look.icon(node.parentElement)) return;
+          const last = parts.at(-1);
+          if (last?.kind === 'item' && last.root === unit) last.nodes.push(node);
+          else parts.push({ kind: 'item', root: unit, nodes: [node] });
+          return;
+        }
+        if (node.nodeType !== 1 || !isDrawn(node)) return;
+        if (node.matches(config.roots)) {
+          if (squash(clippedText(node, range))) parts.push({ root: node, ...config.describe(node) });
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      // A selection inside one root is that root's.
+      const inside = (range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement)?.closest(config.roots);
+      let outer = inside;
+      while (outer?.parentElement?.closest(config.roots)) outer = outer.parentElement.closest(config.roots);
+      walk(outer && area.contains(outer) ? outer : area);
+      return parts.filter((part) => part.kind !== 'item' || part.nodes.some((node) => clip(node, range).trim()));
+    }
 
     /** The current selection, if the menu belongs beside it. */
     function current() {
@@ -482,7 +690,7 @@
       const area = areaOf(range.startContainer);
       if (!area || area !== areaOf(range.endContainer)) return null;
       if (sel.toString().replace(/\s+/g, '').length < MIN_CHARS) return null;
-      const parts = surfaces(range, area);
+      const parts = pieces(range, area);
       if (!parts.length) return null;
       const forward = !(sel.focusNode === range.startContainer && sel.focusOffset === range.startOffset);
       return { range: range.cloneRange(), area, parts, forward };
@@ -503,7 +711,6 @@
         if (!button) return;
         if (button.dataset.sel === 'copy') doCopy(button);
         else if (button.dataset.sel === 'shot') doShot(button);
-        else if (button.dataset.sel === 'share') doShare();
       });
       menu.addEventListener('keydown', (event) => {
         const buttons = [...menu.querySelectorAll('button, a[href]')];
@@ -537,7 +744,6 @@
 
     function show(state) {
       if (!menu) build();
-      if (result) clearResult();
       shown = state;
       menu.hidden = false;
       menu.classList.toggle('touch', touch());
@@ -548,24 +754,13 @@
       const hadFocus = menu.contains(document.activeElement);
       menu.hidden = true;
       shown = null;
-      clearResult();
       if (hadFocus) (returnFocus?.isConnected ? returnFocus : document.body).focus?.({ preventScroll: true });
       returnFocus = null;
     }
-    function clearResult() {
-      if (!result) return;
-      URL.revokeObjectURL(result.url);
-      result = null;
-      menu.classList.remove('sel-result');
-      menu.innerHTML = `<button type="button" class="sel-btn" data-sel="copy" title="Copy as Markdown" aria-label="Copy as Markdown">${ICONS.copy}</button>`
-        + `<button type="button" class="sel-btn" data-sel="shot" title="Copy as image" aria-label="Copy as image">${ICONS.shot}</button>`;
-    }
-
     function evaluate() {
-      if (pointerDown) return;
+      if (pointerDown || overlay) return;
       const state = current();
-      if (!state) { if (!menu?.contains(document.activeElement) && !result) hide(); return; }
-      if (result && shown && state.range.toString() === shown.range.toString()) { shown.range = state.range; place(); return; }
+      if (!state) { if (!menu?.contains(document.activeElement)) hide(); return; }
       show(state);
     }
 
@@ -573,10 +768,11 @@
     // have rebuilt the conversation under it), else the one the menu was shown for.
     const acting = () => current() || shown;
 
-    /** The selection's Markdown, joined across surfaces (several messages: who said each). */
+    /** The selection's Markdown, in page order (several messages: who said each; what lies between as it reads). */
     function markdownOf(state) {
       const images = new Map();
-      const parts = state.parts.map((part) => ({ ...part, images, ...rootMarkdown(state.range, part.root, { ...part, images }) })).filter((part) => part.md);
+      const parts = state.parts.map((part) => (part.kind === 'item' ? { ...part, md: itemMarkdown(part.nodes, state.range) }
+        : { ...part, images, ...rootMarkdown(state.range, part.root, { ...part, images }) })).filter((part) => part.md);
       const several = parts.length > 1;
       const md = parts.map((part) => (several && part.who ? `**${part.who}**${part.ts ? ` · ${time(part.ts, true)}` : ''}\n\n${part.md}` : part.md)).join('\n\n');
       return { md, parts, images };
@@ -595,58 +791,104 @@
       const state = acting();
       if (!state) return;
       const { md } = markdownOf(state);
+      const copiedFor = shown;
       copyRich(md, richHtml(md)).then(() => {
         flash(button, true);
         config.onCopied?.('markdown');
-        setTimeout(() => { if (!menu?.contains(document.activeElement)) hide(); }, 900);
+        // Gone once copied, unless a new selection has its own menu by then.
+        setTimeout(() => { if (shown === copiedFor && !menu?.contains(document.activeElement)) hide(); }, 900);
       }, () => { flash(button, false, 'Couldn’t copy. Select the text and copy it with the keyboard.'); });
     }
 
     function doShot(button) {
       const state = acting();
       if (!state) return;
+      const before = document.activeElement;
       const { parts, images } = markdownOf(state);
       button.innerHTML = ICONS.busy;
       button.disabled = true;
       const card = config.card?.(state.parts) || {};
-      let frame = null;
+      const look = looks(config);
+      const drawn = parts.map((part) => (part.kind === 'item'
+        ? { kind: 'item', area: state.area, root: part.root, clone: itemClone(part.root, part.nodes, state.range, look) }
+        : { md: part.md, kind: part.kind, text: part.text, lines: part.lines, lang: part.lang, path: part.path, who: part.who, ts: part.ts, user: part.user }));
       const png = (async () => {
-        frame = await buildCard(parts.map((part) => ({ md: part.md, kind: part.kind, text: part.text, lines: part.lines, lang: part.lang, path: part.path,
-          who: part.who, ts: part.ts, user: part.user })), { foot: card.foot, brand: card.brand || config.brand?.(), math: config.math?.() ?? true, typeset: config.typeset, images });
+        const frame = await buildCard(drawn, { foot: card.foot, brand: card.brand || config.brand?.(), math: config.math?.() ?? true, typeset: config.typeset, images });
         try { return await drawCard(frame); } finally { frame.remove(); }
       })();
       // In the click itself, for Safari (see copyImage).
-      const copied = copyImage(png);
-      Promise.allSettled([png, copied]).then(([drawn, clip]) => {
-        if (menu?.hidden !== false) return;
-        if (drawn.status !== 'fulfilled') {
-          button.disabled = false;
-          button.innerHTML = ICONS.shot;
-          flash(button, false, 'Couldn’t make the image.');
-          return;
-        }
-        showResult(drawn.value, clip.status === 'fulfilled', card.name);
+      const can = canCopyImage();
+      const copied = can ? copyImage(png) : Promise.reject(new Error('unsupported'));
+      Promise.allSettled([png, copied]).then(([made, clip]) => {
+        button.disabled = false;
+        button.innerHTML = ICONS.shot;
+        if (made.status !== 'fulfilled') { flash(button, false, 'Couldn’t make the image.'); return; }
+        openOverlay(made.value, can ? (clip.status === 'fulfilled' ? 'copied' : 'failed') : 'unsupported', card.name, { before, area: state.area });
       });
     }
 
-    function showResult(blob, copied, name) {
+    // ── The image, large: "Copied" only once the clipboard took it ─────────
+    const SAID = { copied: 'Copied', failed: 'Couldn’t copy', unsupported: 'Can’t copy images here' };
+    function openOverlay(blob, outcome, name, { before, area }) {
+      closeOverlay(false);
       const url = URL.createObjectURL(blob);
       const file = `${(name || 'tavya').replace(/[^\w#.-]+/g, '-').replace(/^-+|-+$/g, '') || 'tavya'}.png`;
-      const canShare = touch() && navigator.canShare?.({ files: [new File([blob], file, { type: 'image/png' })] });
-      result = { url, blob, file };
-      menu.classList.add('sel-result');
-      menu.innerHTML = `<span class="sel-thumb" title="${copied ? 'Copied as image' : 'Couldn’t copy the image in this browser: download it instead'}"><img src="${url}" alt="Image of the selection">${copied ? `<span class="sel-ok" role="status" aria-label="Copied">${ICONS.small}</span>` : ''}</span>`
-        + (canShare ? `<button type="button" class="sel-btn" data-sel="share" title="Share" aria-label="Share">${ICONS.share}</button>`
-          : `<a class="sel-btn" href="${url}" download="${esc(file)}" title="Download" aria-label="Download">${ICONS.download}</a>`);
-      place();
-      if (menu.contains(document.activeElement) || document.activeElement === document.body) menu.querySelector('.sel-btn')?.focus({ preventScroll: true });
+      const shareable = touch() && !!navigator.share && !!navigator.canShare?.({ files: [new File([blob], file, { type: 'image/png' })] });
+      const primary = outcome === 'copied' ? '' : ' primary';
+      const root = document.createElement('div');
+      // .modal-overlay: what the console's shortcuts take for a modal on <body> (they stand still behind it).
+      root.className = 'shot-overlay modal-overlay';
+      root.innerHTML = `<div class="shot-dialog" role="dialog" aria-modal="true" aria-labelledby="shot-status">
+        <div class="shot-bar">
+          <span class="shot-status ${outcome}" id="shot-status" role="status">${outcome === 'copied' ? ICONS.check : ''}${SAID[outcome]}</span>
+          ${shareable ? `<button type="button" class="shot-act${primary}" data-shot="share" title="Share" aria-label="Share">${ICONS.share}<span>Share</span></button>` : ''}
+          <a class="shot-act${shareable ? '' : primary}" href="${url}" download="${esc(file)}" data-shot="download" title="Download" aria-label="Download">${ICONS.download}<span>Download</span></a>
+          <button type="button" class="shot-close" data-shot="close" title="Close (Esc)" aria-label="Close">${ICONS.close}</button>
+        </div>
+        <div class="shot-view"><img src="${url}" alt="Image of the selection"></div>
+      </div>`;
+      // Pressing anything here keeps the page's selection; a press on the backdrop closes.
+      root.addEventListener('mousedown', (event) => { if (!event.target.closest('a, img')) event.preventDefault(); });
+      // A click beside it closes it: pressed and let go on the backdrop, not a drag from inside out.
+      let pressedOutside = false;
+      root.addEventListener('pointerdown', (event) => { pressedOutside = event.target === root; });
+      root.addEventListener('click', (event) => {
+        if (event.target === root) { if (pressedOutside) closeOverlay(); return; }
+        const act = event.target.closest('[data-shot]')?.dataset.shot;
+        if (act === 'close') closeOverlay();
+        else if (act === 'share') navigator.share({ files: [new File([blob], file, { type: 'image/png' })] }).catch(() => {});
+      });
+      // Shown at the size it was drawn for (it is drawn at 2× or more), never wider than the screen.
+      const img = root.querySelector('.shot-view img');
+      const fit = () => { if (img.naturalWidth) img.style.width = `${Math.round(img.naturalWidth / (blob.scale || 2))}px`; };
+      img.addEventListener('load', fit);
+      fit();
+      document.body.appendChild(root);
+      overlay = { root, url, before, area };
+      (root.querySelector('.shot-act.primary') || root.querySelector('.shot-close')).focus({ preventScroll: true });
+      if (outcome === 'copied') config.onCopied?.('image');
     }
-    function doShare() {
-      if (!result) return;
-      navigator.share({ files: [new File([result.blob], result.file, { type: 'image/png' })] }).catch(() => {});
+    function closeOverlay(restore = true) {
+      if (!overlay) return;
+      const { root, url, before, area } = overlay;
+      overlay = null;
+      root.remove();
+      // After the image has had time to download.
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      if (!restore) return;
+      // Back where it was; if that is gone or hidden meanwhile (a repaint), to the conversation it was taken from.
+      const places = [before !== document.body && before, area, document.querySelector(config.areas)];
+      const back = places.find((el) => el?.isConnected && isDrawn(el) && (el.focus({ preventScroll: true }), document.activeElement === el));
+      if (!back) document.body.focus?.({ preventScroll: true });
+    }
+    /** Can this browser put an image on the clipboard at all? */
+    function canCopyImage() {
+      if (!globalThis.ClipboardItem || !navigator.clipboard?.write) return false;
+      try { return ClipboardItem.supports ? ClipboardItem.supports('image/png') : true; } catch { return true; }
     }
 
     document.addEventListener('pointerdown', (event) => {
+      if (overlay?.root.contains(event.target)) return;
       if (menu && !menu.hidden && menu.contains(event.target)) return;
       pointerDown = true;
       if (event.button === 0 || event.pointerType !== 'mouse') hide();
@@ -659,6 +901,15 @@
       settle = setTimeout(evaluate, 10);
     };
     document.addEventListener('pointerup', release, true);
+    // A drag that selects text and lets go on a group's line selects: the group neither opens nor closes.
+    let pressedAt = null;
+    document.addEventListener('pointerdown', (event) => { pressedAt = [event.clientX, event.clientY]; }, true);
+    document.addEventListener('click', (event) => {
+      const summary = event.target.closest?.('summary');
+      const sel = getSelection();
+      const dragged = pressedAt && Math.hypot(event.clientX - pressedAt[0], event.clientY - pressedAt[1]) > 4;
+      if (summary && dragged && areaOf(summary) && sel && !sel.isCollapsed && sel.toString().trim()) event.preventDefault();
+    }, true);
     document.addEventListener('pointercancel', release, true);
     document.addEventListener('dragend', release, true);
     document.addEventListener('selectionchange', () => {
@@ -667,6 +918,18 @@
       settle = setTimeout(evaluate, touch() ? 500 : 300);
     });
     document.addEventListener('keydown', (event) => {
+      if (overlay) {
+        if (event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); closeOverlay(); return; }
+        // Focus stays in it while it shows.
+        if (event.key === 'Tab') {
+          const stops = [...overlay.root.querySelectorAll('button, a[href]')];
+          const at = stops.indexOf(document.activeElement);
+          event.preventDefault();
+          const next = at < 0 ? (event.shiftKey ? stops.length - 1 : 0) : (at + (event.shiftKey ? stops.length - 1 : 1)) % stops.length;
+          stops[next]?.focus();
+        }
+        return;
+      }
       if (!menu || menu.hidden) return;
       if (event.key === 'Escape') {
         event.stopPropagation();
@@ -681,11 +944,13 @@
         menu.querySelector('.sel-btn')?.focus({ preventScroll: true });
       }
     }, true);
+    // What Copy would put on the clipboard for the selection now (null: no menu for it). Tests and agents read it.
+    globalThis.TavyaSelection.markdown = () => { const state = current(); return state ? markdownOf(state).md : null; };
     let frameRequest = 0;
     const follow = () => { cancelAnimationFrame(frameRequest); frameRequest = requestAnimationFrame(place); };
     document.addEventListener('scroll', follow, true);
     addEventListener('resize', follow);
   }
 
-  globalThis.TavyaSelection = { ICONS, install, rootMarkdown, richHtml, cardSafe, copyRich, copyImage, buildCard, drawCard, highlightCode, loadScreenshot };
+  globalThis.TavyaSelection = { ICONS, install, rootMarkdown, richHtml, cardSafe, copyRich, copyImage, buildCard, drawCard, cardScale, highlightCode, loadScreenshot };
 })();

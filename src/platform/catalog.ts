@@ -575,7 +575,9 @@ export const PLATFORM_API_CATALOG = {
     'DELETE /api/scheduling/order/:taskId (back to the scheduler\'s own order)',
     'PUT /api/scheduling/run-now/:taskId?organizationId= (run the task now: never hold it back for higher-priority work; it still waits for a free slot and a limit. Lasts until it is done)',
     'DELETE /api/scheduling/run-now/:taskId (let the scheduler hold it back again)',
-    'GET /api/metrics', 'GET|POST /api/remote-access (host-local only; body {action: setup|enable|disable})',
+    'GET /api/metrics',
+    'GET /api/metrics/latency?from=&to=&route=&kind=api|transfer|web|preview&step=5m|1h|1d&limit= (each route template\'s request count, errors and time to first byte — p50/p95/p99, histogram — in 5-minute buckets kept 30 days; default the last 24 h; series is the range per step)',
+    'GET|POST /api/remote-access (host-local only; body {action: setup|enable|disable})',
     // The inbox is per-USER by construction, so these three are the human surface:
     // a scoped agent token has no session.userId and gets a 400, whatever its
     // capabilities. An agent watches work through /ws and the task view instead.

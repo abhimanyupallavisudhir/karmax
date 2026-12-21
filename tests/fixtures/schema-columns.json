@@ -1179,6 +1179,20 @@
    "unique": ["(k)"],
    "checks": []
   },
+  "managed_usage_days": {
+   "columns": {
+    "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
+    "day": {"notnull":true,"default":false,"type":"INTEGER"},
+    "provider": {"notnull":true,"default":false,"type":"TEXT"},
+    "kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "costMicros": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "chargeMicros": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "seconds": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "firstStartedAt": {"notnull":true,"default":false,"type":"INTEGER"}
+   },
+   "unique": ["(organizationId, day, provider, kind)"],
+   "checks": []
+  },
   "metric_days": {
    "columns": {
     "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
@@ -1798,6 +1812,22 @@
    "unique": ["(repository, kind, name)"],
    "checks": []
   },
+  "resource_repository_prunes": {
+   "columns": {
+    "repository": {"notnull":true,"default":false,"type":"TEXT"},
+    "markedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "lastMarkedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "estimateBytes": {"notnull":true,"default":true,"type":"INTEGER"},
+    "unestimated": {"notnull":true,"default":true,"type":"INTEGER"},
+    "requestedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "startedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "endedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "interruptions": {"notnull":true,"default":true,"type":"INTEGER"},
+    "outcome": {"notnull":false,"default":false,"type":"TEXT"}
+   },
+   "unique": ["(repository)"],
+   "checks": []
+  },
   "resource_repository_usage": {
    "columns": {
     "attachmentId": {"notnull":true,"default":false,"type":"TEXT"},
@@ -1873,6 +1903,34 @@
     "busyUntil": {"notnull":false,"default":false,"type":"INTEGER"}
    },
    "unique": ["(id)"],
+   "checks": []
+  },
+  "route_latency": {
+   "columns": {
+    "bucket": {"notnull":true,"default":false,"type":"INTEGER"},
+    "route": {"notnull":true,"default":false,"type":"TEXT"},
+    "kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "count": {"notnull":true,"default":false,"type":"INTEGER"},
+    "errors": {"notnull":true,"default":true,"type":"INTEGER"},
+    "aborted": {"notnull":true,"default":true,"type":"INTEGER"},
+    "rejected": {"notnull":true,"default":true,"type":"INTEGER"},
+    "totalMs": {"notnull":true,"default":true,"type":"INTEGER"},
+    "maxMs": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le5ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le10ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le25ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le50ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le100ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le250ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le500ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le1000ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le2500ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le5000ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le10000ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "le30000ms": {"notnull":true,"default":true,"type":"INTEGER"},
+    "gt30000ms": {"notnull":true,"default":true,"type":"INTEGER"}
+   },
+   "unique": ["(bucket, route)"],
    "checks": []
   },
   "runner_pools": {
@@ -3815,6 +3873,21 @@
    "checks": [],
    "triggers": []
   },
+  "managed_usage_days": {
+   "columns": {
+    "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
+    "day": {"notnull":true,"default":false,"type":"BIGINT"},
+    "provider": {"notnull":true,"default":false,"type":"TEXT"},
+    "kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "costMicros": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "chargeMicros": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "seconds": {"notnull":true,"default":false,"type":"DOUBLE PRECISION"},
+    "firstStartedAt": {"notnull":true,"default":false,"type":"BIGINT"}
+   },
+   "unique": ["(\"organizationId\", day, provider, kind)"],
+   "checks": [],
+   "triggers": []
+  },
   "metric_days": {
    "columns": {
     "organizationId": {"notnull":true,"default":false,"type":"TEXT"},
@@ -4474,6 +4547,23 @@
    "checks": [],
    "triggers": []
   },
+  "resource_repository_prunes": {
+   "columns": {
+    "repository": {"notnull":true,"default":false,"type":"TEXT"},
+    "markedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "lastMarkedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "estimateBytes": {"notnull":true,"default":true,"type":"BIGINT"},
+    "unestimated": {"notnull":true,"default":true,"type":"BIGINT"},
+    "requestedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "startedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "endedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "interruptions": {"notnull":true,"default":true,"type":"BIGINT"},
+    "outcome": {"notnull":false,"default":false,"type":"TEXT"}
+   },
+   "unique": ["(repository)"],
+   "checks": [],
+   "triggers": []
+  },
   "resource_repository_usage": {
    "columns": {
     "attachmentId": {"notnull":true,"default":false,"type":"TEXT"},
@@ -4553,6 +4643,35 @@
     "busyUntil": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)"],
+   "checks": [],
+   "triggers": []
+  },
+  "route_latency": {
+   "columns": {
+    "bucket": {"notnull":true,"default":false,"type":"BIGINT"},
+    "route": {"notnull":true,"default":false,"type":"TEXT"},
+    "kind": {"notnull":true,"default":false,"type":"TEXT"},
+    "count": {"notnull":true,"default":false,"type":"BIGINT"},
+    "errors": {"notnull":true,"default":true,"type":"BIGINT"},
+    "aborted": {"notnull":true,"default":true,"type":"BIGINT"},
+    "rejected": {"notnull":true,"default":true,"type":"BIGINT"},
+    "totalMs": {"notnull":true,"default":true,"type":"BIGINT"},
+    "maxMs": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le5ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le10ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le25ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le50ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le100ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le250ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le500ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le1000ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le2500ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le5000ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le10000ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "le30000ms": {"notnull":true,"default":true,"type":"BIGINT"},
+    "gt30000ms": {"notnull":true,"default":true,"type":"BIGINT"}
+   },
+   "unique": ["(bucket, route)"],
    "checks": [],
    "triggers": []
   },
@@ -5126,7 +5245,7 @@
    },
    "unique": ["(id)"],
    "checks": [],
-   "triggers": []
+   "triggers": ["CREATE TRIGGER managed_usage_days_written AFTER INSERT OR DELETE OR UPDATE OF \"organizationId\", provider, kind, quantity, \"costMicros\", \"startedAt\", \"endedAt\", \"fundingSource\" ON public.usage_events FOR EACH ROW EXECUTE FUNCTION karmax_managed_usage_days()"]
   },
   "user": {
    "columns": {

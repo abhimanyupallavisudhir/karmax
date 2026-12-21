@@ -11,6 +11,8 @@ export interface WorkerProcessRuntime {
   worker: Pick<WorkerManager, 'start' | 'refresh' | 'stop'> & { status?(): Pick<WorkerHeap, 'workflows' | 'workflowCache'> }
     & Partial<Pick<WorkerManager, 'drain' | 'endDrain' | 'idle' | 'inFlight'>>;
   close(): Promise<void>;
+  /** This process's derivation jobs, Git mirror counters and restic pools (it runs the derive queue), sent with every ping. */
+  derive?(): import('../platform/derive-metrics.js').DeriveProcessSnapshot;
   /** A deploy drain: give up this home's worker lock once polling has stopped,
    * and hold the database pool to a drainer's share (wiki planned/deploy-drain). */
   drained?(): void;
@@ -141,7 +143,7 @@ export function serveWorkerProcess(create: () => Promise<WorkerProcessRuntime>, 
     if (closing || (pending >= 16 && request.action !== 'stop')) { void reply(id, false, 'worker is not accepting commands'); return; }
     if (request.action === 'ping') {
       void reply(id, !!runtime, runtime ? undefined : 'worker is not started',
-        { heap: heapNow(runtime?.worker.status?.()), store: storeMetricsSnapshot() });
+        { heap: heapNow(runtime?.worker.status?.()), store: storeMetricsSnapshot(), ...(runtime?.derive ? { derive: runtime.derive() } : {}) });
       return;
     }
     if (request.action === 'drain-end') {

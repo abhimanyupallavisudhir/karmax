@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Context } from '@temporalio/activity';
+import { routeTemplate } from '../domain/route-template.js';
 
 /**
  * Who holds a world's access, in words a person can follow to the code: the
@@ -21,10 +22,7 @@ export function accessCaller(): string {
   catch { return 'unnamed'; }
 }
 
-/** A request's route with its ids taken out, so one label names one route. */
+/** A request's route with its ids taken out, so one label names one route (src/domain/route-template.ts). */
 export function routeLabel(method: string | undefined, pathname: string): string {
-  const route = pathname
-    .replace(/\/[A-Za-z]+_[A-Za-z0-9]{6,}(?=\/|$)/g, '/:id')
-    .replace(/\/[0-9a-fA-F-]{16,}(?=\/|$)/g, '/:id');
-  return `${method ?? 'GET'} ${route}`.slice(0, 160);
+  return routeTemplate(method, pathname).route;
 }

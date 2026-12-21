@@ -78,3 +78,21 @@ it('caps at 4 GB unless KARMAX_RESTIC_CACHE_MAX_GB says otherwise', () => {
   expect(resticCacheCapBytes({ KARMAX_RESTIC_CACHE_MAX_GB: 'nonsense' })).toBe(4 * 1024 ** 3);
   expect(resticCacheCapBytes({ KARMAX_RESTIC_CACHE_MAX_GB: '0' })).toBe(4 * 1024 ** 3);
 });
+
+// The cap is an operator setting in `.turnkey.env`: Compose passes only the
+// variables a service names, so one it does not name never reaches the app
+// (KARMAX_RESTIC_NATIVE_INDEX_MB on 2026-12-20). Task #1677 raised it to fit a
+// repository's trees, so a prune reads them from disk instead of R2.
+it('reaches the app container from .turnkey.env in both Compose files', () => {
+  for (const file of ['compose.turnkey.yml', 'compose.hosted.yml']) {
+    const compose = fs.readFileSync(path.join(import.meta.dirname, '..', 'deploy', file), 'utf8');
+    // The app service's own block: up to the next service.
+    const start = compose.indexOf('\n  app:');
+    const next = compose.slice(start + 1).search(/\n  [a-z][\w-]*:\n/);
+    const app = compose.slice(start, next < 0 ? undefined : start + 1 + next);
+    expect(app, file).toMatch(/\n {6}KARMAX_RESTIC_CACHE_MAX_GB: \$\{KARMAX_RESTIC_CACHE_MAX_GB:-\}\n/);
+  }
+  // Empty (unset in .turnkey.env) keeps the default.
+  expect(resticCacheCapBytes({ KARMAX_RESTIC_CACHE_MAX_GB: '' })).toBe(RESTIC_CACHE_DEFAULT_GB * 1024 ** 3);
+  expect(resticCacheCapBytes({ KARMAX_RESTIC_CACHE_MAX_GB: '20' })).toBe(20 * 1024 ** 3);
+});

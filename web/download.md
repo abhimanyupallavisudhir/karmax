@@ -1,10 +1,14 @@
 # Download tavya
 
-tavya in its own window on your Mac or Linux computer: what's for you in the menu bar, Ask from any app with one shortcut, notifications, dictation, and project files kept offline. It keeps itself up to date.
+tavya in its own window on your Mac, Windows or Linux computer: what's for you in the menu bar, Ask from any app with one shortcut, notifications, dictation, and project files kept offline. It keeps itself up to date.
 
 ## Mac
 
 [Download for Mac](/download/desktop/tavya-mac.dmg) — Apple silicon and Intel, macOS 12 or later.
+
+## Windows
+
+[Download for Windows](/download/desktop/tavya-windows-x64.exe) — Windows 10 and 11, 64-bit. Your projects' files show in File Explorer.
 
 ## Linux
 
@@ -25,8 +29,8 @@ Or [download it](/download/browser-extension.zip) and load it yourself (it won't
 
 ## Using it
 
-- **Ask from anywhere**: ⌥⌘Space on a Mac, Ctrl+Alt+Space on Linux. Change it in Profile.
-- **Closing the window** keeps tavya in the menu bar or tray, so notifications still arrive. Quit it from there.
+- **Ask from anywhere**: ⌥⌘Space on a Mac, Ctrl+Alt+Space on Windows and Linux. Change it in Profile.
+- **Closing the window** keeps tavya in the menu bar or system tray, so notifications still arrive. Quit it from there.
 - **Sign in** happens in your browser, so Google, GitHub and passkeys work as usual.
 
 The apps are [open source](https://github.com/abhimanyupallavisudhir/karmax/tree/master/desktop), like the rest of tavya.

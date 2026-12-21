@@ -799,7 +799,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'create_task',
     description:
       'Create a new task on a project task list. It is queued and started immediately unless `draft` is true. '
-      + '`params` carries the full task-form field values for the chosen workflow (including `triggers`, so a draft can be armed on a schedule/dependency/event); '
+      + '`params` carries the full task-form field values for the chosen workflow (including `triggers`, which arm it to start later instead of now: '
+      + '{kind:"schedule", at:"2027-11-18T10:00:00Z"} (an ISO 8601 time with its zone, or epoch ms) once, or cron:"0 9 * * *" (UTC) recurring; {kind:"dependency", tasks:[id]}; {kind:"event", type}); '
       + 'Its Review comes to you: to you yourself while you still work (answer it with respond_to_sub_task), to a fork of you once you have finished; '
       + '`params.confirm` routes it otherwise, e.g. {"layers": [{"kind": "human", "audience": ["@creator"]}]} for the person you work for, {"layers": []} for none. '
       + '`tags` accepts names or `a/b` paths and creates missing ones. '
@@ -857,7 +858,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       type: 'object',
       properties: {
         task_id: { type: 'string', description: `Usually your own task. ${TASK_REF}` },
-        trigger: { type: 'object', description: 'Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" or at:<epoch ms>}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.' },
+        trigger: { type: 'object', description: 'Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" (UTC) or at:"2027-11-18T10:00:00Z" (ISO 8601 with its zone, or epoch ms)}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.' },
       },
       required: ['task_id', 'trigger'],
     },
@@ -1837,9 +1838,9 @@ export function platformToolHandlers(
           : `Asking ${who}. End your turn now${question}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes!)} min to carry on without it. ${REPLY_ONCE}`);
       }
       // pramana#22: an agent paused, then ended its turn with two questions that showed nobody Needs input.
-      // krmax#752: the reply itself mentions nobody; whether someone must see it is the agent's call.
+      // krmax#752 left the reply to reach nobody; pramana#231: it reaches the people it answers, as news.
       // #1134: told here to answer "in your final response", agents restated the reply they had written just before.
-      const reply = `${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them.`;
+      const reply = `${REPLY_ONCE} It answers anything you were just asked and reaches the people it answers, as news: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone else must act on it, notify them.`;
       return withdrawn + (jobs.length
         ? `Waiting for ${jobNames.length === jobs.length ? jobNames.join(', ') : jobs.join(', ')} (at most ${Math.round(minutes!)} min). End your turn now; you will be resumed when ${jobs.length > 1 ? 'they finish' : 'it finishes'}, a message arrives, or the time is up. ${reply}`
         : `Pausing for ${Math.round(minutes!)} min. End your turn now; you will be resumed then, or sooner if a message arrives. ${reply}`);

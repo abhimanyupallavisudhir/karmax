@@ -170,7 +170,10 @@ export async function claudeModels(
       sdkError = error;
     } finally {
       try { (await session?.close()); } finally {
-        fs.rmSync(probeHome, { recursive: true, force: true });
+        // Claude Code may still be writing there as it exits (ENOTEMPTY): retried,
+        // and a scratch directory left in the temp dir never fails the model list.
+        try { fs.rmSync(probeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+        catch (error) { console.warn(`[models] could not remove ${probeHome}: ${error instanceof Error ? error.message : String(error)}`); }
       }
     }
   }

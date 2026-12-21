@@ -152,11 +152,11 @@ Sign in, then try: dictating a reply (the mic in a task's message box); Share to
 The download page (`web/download.md`) opens with this line, and shows `web/media/download/desktop-{light,dark}.webp` beside the button:
 
 ```
-tavya in its own window on your Mac or Linux computer: what's for you in the menu bar, Ask from any app with one shortcut, notifications, dictation, and project files kept offline. It keeps itself up to date.
+tavya in its own window on your Mac, Windows or Linux computer: what's for you in the menu bar, Ask from any app with one shortcut, notifications, dictation, and project files kept offline. It keeps itself up to date.
 ```
 
 A blurb for elsewhere (a post, a newsletter, the changelog) (300):
 
 ```
-tavya now has a desktop app for Mac and Linux. Ask from any app with one shortcut, see what's waiting for you in the menu bar, get notified when an agent needs you, dictate replies, and keep project files on your computer. It updates itself. tavya.io/download
+tavya now has a desktop app for Mac, Windows and Linux. Ask from any app with one shortcut, see what's waiting for you in the menu bar, get notified when an agent needs you, dictate replies, and keep project files on your computer. It updates itself. tavya.io/download
 ```

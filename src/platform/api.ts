@@ -6964,7 +6964,7 @@ export class KarmaxApi {
    */
   async setArchived(token: string, taskId: string, archived: boolean): Promise<{ archived: boolean; disarmed: string[] }> {
     const task = (await this.deps.store.getTask(taskId));
-    (await this.require(token, 'edit_task', { projectId: task?.projectId ?? '__missing__', taskId }));
+    const caller = (await this.require(token, 'edit_task', { projectId: task?.projectId ?? '__missing__', taskId }));
     if (!task) throw new NotFoundError('no such task');
     const disarmed: string[] = [];
     if (archived) {
@@ -6975,6 +6975,11 @@ export class KarmaxApi {
       }
     }
     (await this.deps.store.setTaskArchived(taskId, archived));
+    // Who put it away, so its end is not news to them (the inbox); on every
+    // attempt, since each has its own bell row. An agent's archive is nobody's.
+    const by = speakingUser(caller);
+    if (by) for (const attempt of (await this.deps.store.attemptsOf(task.id)))
+      (await this.deps.store.appendEvent({ taskId: attempt.id, type: 'task.archived', ts: Date.now(), payload: { by, archived } }));
     return { archived, disarmed };
   }
 

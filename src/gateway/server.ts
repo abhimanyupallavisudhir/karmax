@@ -19,6 +19,8 @@ import { REPOSITORY_ROUTE } from '../world/resource-repository.js';
 import { clientAddress, ClientRequestLimits } from './client-address.js';
 import { parseDay, SiteAnalytics, siteAnalyticsReport } from '../platform/site-analytics.js';
 import { beaconSource, crawlerOf } from '../domain/site-analytics.js';
+import { routeTemplate } from '../domain/route-template.js';
+import { RouteLatency, routeLatencyReport, ROUTE_LATENCY_MAX_RANGE_MS, timeFirstByte, type RequestTiming } from '../platform/route-latency.js';
 import { checkForm, fillFormTemplate, formValues, messageFormPolicy } from '../domain/message-forms.js';
 import { pageOfResult } from '../domain/search.js';
 import { keepAuthorized, socketLifetime } from './socket-lifetime.js';
@@ -299,6 +301,8 @@ export interface GatewayDeps {
   besideAnotherApp?: () => boolean;
   /** The separate activity process's Store transaction timings, if any. */
   workerStoreMetrics?: () => import('../store/transaction-metrics.js').StoreMetricsSnapshot | undefined;
+  /** The worker child's derivation jobs and readers (process mode: it runs the derive queue). */
+  workerDeriveMetrics?: () => import('../platform/derive-metrics.js').DeriveProcessSnapshot | undefined;
   /** The worker's memory for /api/metrics (RT-35): its child's last report,
    * or the in-process worker's workflow heap and cache. */
   memory?: MemorySource;
@@ -387,6 +391,8 @@ export interface GatewayDeps {
   artificialAnalysis?: ArtificialAnalysis;
   /** Web analytics of the public site (default: counted into `store`). */
   siteAnalytics?: SiteAnalytics;
+  /** Per-route latency rollups (default: counted into `store`, written once a minute). */
+  routeLatency?: RouteLatency;
 }
 
 /** Coarse HTTP operation → capability binding. KarmaxApi performs the same check
@@ -436,7 +442,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/logout') return 'none';
   if (p === '/api/remote-access') return read ? 'settings:read' : 'settings:write';
   if (p.startsWith('/api/diagnostics')) return 'diagnostic:read';
-  if (p === '/api/metrics') return 'diagnostic:read';
+  if (p === '/api/metrics' || p === '/api/metrics/latency') return 'diagnostic:read';
   if (p.startsWith('/api/processes')) return read ? 'process:read' : 'process:kill';
   if (p === '/api/users/erasure-cases' || /^\/api\/users\/[^/]+\/erasure(?:\/export)?$/.test(p)) return 'user:write';
   // What it would stop lists someone's tasks everywhere: as much as doing it.
@@ -1246,6 +1252,9 @@ export class Gateway {
   private requestLimits = new ClientRequestLimits();
   /** Visits to the public site, and what crawlers fetch of it (wiki features/site-analytics). */
   private siteAnalytics!: SiteAnalytics;
+  /** Each route's latency, kept 30 days (wiki ops/diagnostics § Route latency), and each request's timing. */
+  private routeLatency!: RouteLatency;
+  private readonly requestTimings = new WeakMap<http.IncomingMessage, RequestTiming>();
   /** Which beacon paths are public pages, by the gateway's own routing: path → canonical path or null, briefly cached. */
   private sitePaths = new Map<string, { page: string | null; until: number }>();
   private artifactUrlSigner?: ArtifactUrls;
@@ -1466,6 +1475,7 @@ export class Gateway {
 
   private async initialize(deps: GatewayDeps) {
     this.siteAnalytics = deps.siteAnalytics ?? new SiteAnalytics(deps.store);
+    this.routeLatency = deps.routeLatency ?? new RouteLatency(deps.store);
     // The API reads other tasks' files through the same reader as Files (wiki features/task-files).
     // Lazily, so a reader is built only when one is read; a partial API (tests) has no such hook.
     if (deps.api && 'setProjectFiles' in deps.api) deps.api.setProjectFiles(() => this.projectFiles());
@@ -2487,7 +2497,12 @@ export class Gateway {
     // gateway's: a push of several GB takes longer, and it times out a stalled
     // transfer itself. Headers still have to arrive within headersTimeout.
     const server = serverWithRequestDeadline((req, res) => {
-      const finish = this.operationalMetrics!.begin(req.url ?? '/');
+      const metered = this.operationalMetrics!.begin(req.url ?? '/');
+      // Its route's latency, to the answer's first byte: counted in memory, written once a minute, never here.
+      const timing = this.routeLatency.begin(req.method, routedUrl(req.url)?.pathname ?? '/');
+      timeFirstByte(res, timing);
+      this.requestTimings.set(req, timing);
+      const finish = (status: number) => { metered(status); timing.end(status); };
       if (req.headers[CONSOLE_BUILD_HEADER] !== undefined) this.operationalMetrics!.consoleRequest(consoleBuildOf(req.headers[CONSOLE_BUILD_HEADER]));
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
@@ -2672,6 +2687,7 @@ export class Gateway {
     this.autonomyFirstPrune = setTimeout(pruneActions, 60_000);
     this.autonomyFirstPrune.unref();
     this.siteAnalytics.start();
+    this.routeLatency.start();
     // Search's indexer: places to walk, versions to catch up, texts; every project noted after a while (wiki planned/files-drive D10).
     this.filesSearch().indexer.start();
     // Imports from Google Drive and Dropbox go on with nobody watching, and after a restart (wiki features/project-files § Imports).
@@ -2734,6 +2750,8 @@ export class Gateway {
               await Promise.allSettled([...this.terminalStops].map(stop => stop()));
             })(),
           ]);
+          // Last: what the requests answered while closing counted too.
+          await this.routeLatency.stop();
           }
         },
     };
@@ -2993,6 +3011,7 @@ export class Gateway {
     // Repository applications are untrusted. In hosted mode they get an origin
     // that exposes only opaque preview leases, never Karmax API/static routes or
     // the reviewer's authenticated application cookies.
+    if (onPreviewOrigin) this.requestTimings.get(req)?.preview();
     if (onPreviewOrigin && this.requestIsShareHost(req)) return this.serveSharePage(req, res, url);
     if (onPreviewOrigin) return this.serveLeasedPreview(req, res, url);
     if (p.startsWith('/api/') && p !== '/api/health/live' && p !== '/api/health/serving' && this.deps.runtimeReady?.() === false)
@@ -6399,9 +6418,30 @@ export class Gateway {
           ts: Date.now(),
         });
       }
+      // Each route's latency over up to 30 days (wiki ops/diagnostics § Route latency), as /api/metrics is read: diagnostic:read.
+      if (p === '/api/metrics/latency' && method === 'GET') {
+        const q = url.searchParams;
+        const to = q.has('to') ? latencyTime(q.get('to')!) : Date.now();
+        const from = q.has('from') ? latencyTime(q.get('from')!) : to === undefined ? undefined : to - 86_400_000;
+        const step = q.has('step') ? latencyDuration(q.get('step')!) : undefined;
+        const limit = q.has('limit') ? Number(q.get('limit')) : undefined;
+        const kind = q.get('kind') || undefined;
+        if (from === undefined || to === undefined) return this.json(res, 400, { error: 'from and to are epoch milliseconds or ISO times' });
+        if (step === null) return this.json(res, 400, { error: 'step is a duration: 5m, 1h, 1d or milliseconds' });
+        if (limit !== undefined && !(Number.isInteger(limit) && limit > 0)) return this.json(res, 400, { error: 'limit is a whole number above 0' });
+        if (kind && !['api', 'transfer', 'web', 'preview'].includes(kind)) return this.json(res, 400, { error: 'kind is api, transfer, web or preview' });
+        if (to - from > ROUTE_LATENCY_MAX_RANGE_MS) return this.json(res, 400, { error: 'at most 30 days are kept: ask for a shorter range' });
+        try {
+          return this.json(res, 200, await routeLatencyReport(store, { from, to, ...(q.get('route') ? { route: q.get('route')! } : {}),
+            ...(kind ? { kind } : {}), ...(step ? { step } : {}), ...(limit ? { limit } : {}) }));
+        } catch (error) {
+          if (error instanceof RangeError) return this.json(res, 400, { error: error.message });
+          throw error;
+        }
+      }
       if (p === '/api/metrics' && method === 'GET') {
         const pool = store.asyncReadStats;
-        const value = prometheusMetrics((await store.operationalSnapshot())) + (this.operationalMetrics?.prometheus(this.deps.workerStoreMetrics?.()) ?? '')
+        const value = prometheusMetrics((await store.operationalSnapshot())) + (this.operationalMetrics?.prometheus(this.deps.workerStoreMetrics?.(), this.deps.workerDeriveMetrics?.()) ?? '')
           + `# TYPE karmax_database_pending gauge\nkarmax_database_pending ${pool.pending}\n`
           + `# TYPE karmax_database_connections gauge\nkarmax_database_connections ${pool.connections}\n`
           + `# TYPE karmax_database_waiting gauge\nkarmax_database_waiting ${pool.waiting}\n`;
@@ -18559,7 +18599,7 @@ export class Gateway {
     // features/error-reports). Other 5xx name a cause of their own (busy, a
     // provider down) and are answered as such.
     if (status === 500) reportError({ kind: 'request', error: e,
-      where: `${req?.method ?? 'request'} ${routeTemplate((req?.url ?? '').split('?')[0] ?? '')}` });
+      where: req ? routeTemplate(req.method, routedUrl(req.url)?.pathname ?? '/').route : 'request' });
     // Too late for an answer of its own: end the response, so the client is
     // not left waiting for the socket to time out.
     if (res.headersSent) { res.destroy(); return; }
@@ -19074,10 +19114,18 @@ async function cleanupExpiredResourceUploads(store: Store,
   }
 }
 
-/** A request's path with its ids taken out, so one route's failures group as one. */
-function routeTemplate(path: string): string {
-  return path.split('/').map((segment) => /^[a-z]{2,12}_[a-z0-9]{8,}$/i.test(segment) || /^\d+$/.test(segment)
-    || /^[0-9a-f-]{16,}$/i.test(segment) ? ':id' : segment).join('/').slice(0, 200);
+/** A `from`/`to` of /api/metrics/latency: epoch ms or an ISO time. */
+function latencyTime(value: string): number | undefined {
+  const at = /^\d+$/.test(value) ? Number(value) : Date.parse(value);
+  return Number.isSafeInteger(at) && at >= 0 ? at : undefined;
+}
+
+/** A `step` of /api/metrics/latency: `5m`, `1h`, `1d` or milliseconds; null when it is none. */
+function latencyDuration(value: string): number | null {
+  const match = /^(\d+)(m|h|d)?$/.exec(value.trim());
+  if (!match) return null;
+  const ms = Number(match[1]) * (match[2] === 'd' ? 86_400_000 : match[2] === 'h' ? 3_600_000 : match[2] === 'm' ? 60_000 : 1);
+  return ms > 0 && Number.isSafeInteger(ms) ? ms : null;
 }
 
 /** `?attempt=`: which attempt of the task `?task=` names, counted from 1. */

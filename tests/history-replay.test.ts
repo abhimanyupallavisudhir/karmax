@@ -34,6 +34,11 @@ import { historyFromJson } from './helpers/stub-task-worker.js';
 // the task and GitHub errors backed off (#1230): an agent-created task held on
 // a person after three GitHub errors, retried by Confirm, held on a draft pull
 // request, sent back to Do by a follow-up and held again.
+// Recorded at 4784f9cf, before a reply that goes on without asking reached the
+// people it answered (pramana#231, software-dev-unasked-reply-news-v1): a person
+// asks twice and the Agent answers, then pauses on a timer (it decided, by
+// krmax#752's marker, to mention nobody); and a permanent co-ordinator answers
+// twice and rests. Replay must still mention nobody in either.
 // Recorded on tavya.io (task #1322, redacted: free text and sealed world
 // references replaced, ids and SHAs kept): thesis #12's whole softwareDev@1.30.0
 // run, begun 2026-11-30 09:56 UTC before #1119 deployed (no
@@ -59,7 +64,7 @@ it('replays task histories recorded before history bounding', async () => {
     'history-landing-duplicate-v1_20-prechange', 'history-long-v1_23-prechange', 'history-merge-queue-prechange',
     'history-subtask-barrier-prechange', 'history-merge-failed-prechange', 'history-turn-failed-prechange',
     'history-infra-retry-prechange', 'history-resource-review-prechange', 'history-resource-review-justdo-prechange', 'history-landing-hold-prechange',
-    'history-responder-ask-prechange']) {
+    'history-responder-ask-prechange', 'history-reply-pause-prechange', 'history-coordinator-rest-prechange']) {
     const file = new URL(`./fixtures/${name}.json`, import.meta.url);
     const json = JSON.parse(fs.existsSync(file) ? fs.readFileSync(file, 'utf8')
       : zlib.gunzipSync(fs.readFileSync(new URL(`${file.href}.gz`))).toString('utf8'));

@@ -260,7 +260,7 @@ exec /bin/cat "$@"
 
       // indike.org#2: "End your turn now" alone made agents drop a question they were just asked.
       // #1134: and the reply written just before the pause is not to be restated after it.
-      expect(await t.pause!({ minutes: 10 })).toBe(`Pausing for 10 min. End your turn now; you will be resumed then, or sooner if a message arrives. ${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them.`);
+      expect(await t.pause!({ minutes: 10 })).toBe(`Pausing for 10 min. End your turn now; you will be resumed then, or sooner if a message arrives. ${REPLY_ONCE} It answers anything you were just asked and reaches the people it answers, as news: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone else must act on it, notify them.`);
       const running = await startJob(world, { command: 'sleep 30' });
       const waiting = await t.pause!({ minutes: 90, jobs: [running.id, done.id] });
       expect(waiting).toContain(`Waiting for ${running.id} (at most 90 min)`);

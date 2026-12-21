@@ -1573,6 +1573,9 @@ function appRoutePath(href) {
 // Delegated because policyTip()'s markup is re-rendered constantly and app.js is
 // a module (an inline handler cannot see `toast`).
 function installInfoDotTips() {
+  // Once: public pages (/download's ⓘ) install it before the console does.
+  if (installInfoDotTips.installed) return;
+  installInfoDotTips.installed = true;
   document.addEventListener('click', (ev) => {
     const dot = ev.target.closest('.info-dot, .disk-meter, .computer-quote');
     if (!dot) return;
@@ -6041,12 +6044,17 @@ function ensureMathJax() {
 // ── Select text → Copy (Markdown) / Screenshot (card) ──────────────────────
 // web/selection-share.js draws the menu; the console says what each rendered
 // surface is (a message: who said it and when, its exact text; a file: its
-// path, language and text) and what a card's footer names. Design:
-// design/selection-share/DESIGN.md.
+// path, language and text), what else sits in the conversation (an item: a
+// tool group, a step, a card, a note), what of it is a control, and what a
+// card's footer names. Design: design/selection-share/DESIGN.md.
 function installSelectionMenu() {
   globalThis.TavyaSelection?.install({
     areas: '#ck-thread, #files-body',
     roots: '.msg-text, .files-source-view',
+    items: '.thread > *',
+    // Of a message, all but its text (describe says who and when); a disclosure's own
+    // "Details"/"Output" toggle; the controls that read more of the conversation; text for screen readers.
+    chrome: '.msg:has(> .msg-meta) > :not(.msg-text), details:not(.conv-fold) > summary, .btn, .info-dot, .conv-earlier, .conv-gap, .fold-earlier, .sr-only',
     describe: selectionSurface,
     card: selectionCard,
     brand: selectionBrand,
@@ -6086,7 +6094,7 @@ function selectionCard(parts) {
   const title = v?.title || record?.title || '';
   const stamps = parts.map((part) => part.ts).filter(Boolean);
   return {
-    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], parts.length === 1),
+    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], stamps.length === 1),
       where: [project?.name, [num != null ? `#${num}` : '', title].filter(Boolean).join(' ')].filter(Boolean).join(' · ') },
     name: `${siteName().toLowerCase()}${num != null ? `-${num}` : ""}`,
   };
@@ -6973,7 +6981,7 @@ async function boot() {
     interReady(),
   ]);
   applyDocumentBrand();
-  if (publicPage) return siteView(publicPage);
+  if (publicPage) { installInfoDotTips(); return siteView(publicPage); }
   // Better Auth redirects the confirmation link back here with ?verified=1 after
   // marking the address verified. Note it, strip it from the URL, and surface it
   // (a toast in-app, or a line on the sign-in card if the link was opened while
@@ -19865,7 +19873,8 @@ function wireEarlierMessages(thread) {
   thread.earlierWired = true;
   thread.addEventListener('click', (event) => {
     // Opening work of which nothing was read yet reads it.
-    const opening = event.target.closest('.fold-head')?.parentElement;
+    // A click that ends a text selection opens nothing (web/selection-share.js), so reads nothing either.
+    const opening = event.defaultPrevented ? null : event.target.closest('.fold-head')?.parentElement;
     const unread = opening && !opening.open && opening.querySelectorAll('.fold-body > *').length === 1
       ? opening.querySelector('.fold-body > * [data-earlier-steps]') : null;
     const gap = event.target.closest('button[data-gap-way]');
@@ -42381,6 +42390,8 @@ function announceInbox(items, here = new Set()) {
   const receipts = [];
   const state = pageAlertState();
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
+    // A reply that asks nothing is news: the bell and For me list it, nothing pops up or sounds.
+    if (item.kind === 'mentioned' && !item.actionable) continue;
     const behaviour = prefs[item.urgency] || prefs.normal;
     if (behaviour.notify && !here.has(item.id)) showSystemNotification(item).then((shown) => { if (!shown) alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'failed', ...state }]); });
     // On the page itself the in-app alert stands in for the system popup (high's default is the popup alone).
@@ -44601,7 +44612,7 @@ function installationView() {
   return `<div class="organization-settings installation-settings"><div class="settings-header"><h1 class="page-title">Installation ${policyTip(`Settings for every organization and the machine running ${siteName()}. Only operators see them.`)}</h1></div>
   <div class="settings-layout">
     <nav class="settings-nav" aria-label="Installation settings sections">${settingsSearchHtml()}
-      <a href="#installation-appearance">Appearance</a><a href="#installation-health">Health</a><a href="#installation-traffic">Site traffic</a><a href="#installation-errors">Error reports</a><a href="#installation-early-access">Early access</a><a href="#installation-limits">Service limits</a><a href="#installation-compute">Managed compute</a><a href="#installation-capacity">Host capacity</a>
+      <a href="#installation-appearance">Appearance</a><a href="#installation-health">Health</a><a href="#installation-latency">Response times</a><a href="#installation-traffic">Site traffic</a><a href="#installation-errors">Error reports</a><a href="#installation-early-access">Early access</a><a href="#installation-limits">Service limits</a><a href="#installation-compute">Managed compute</a><a href="#installation-capacity">Host capacity</a>
       <a href="#installation-github">GitHub</a><a href="#installation-composio">Composio</a><a href="#installation-sign-in-apps">Sign-in apps</a><a href="#installation-paid-launch">Paid launch</a><a href="#installation-stripe">Agent cards</a><a href="#installation-email">Email</a><a href="#installation-phone-apps">Phone apps</a>
       <a href="#installation-access">Phone access</a>${S.meta.hosted ? '<a href="#installation-users">Users</a>' : ''}
     </nav><div class="settings-content">
@@ -44609,6 +44620,8 @@ function installationView() {
       <div class="settings-section-title" id="installation-health"><div>Health ${policyTip(`Load, agent turns and every process ${siteName()} runs. Memory and disk are under Service limits.`)}</div></div>
       <div id="host-diag"><div class="card"><span class="task-sub">Loading…</span></div></div>
       <div id="proc-panel" style="margin-top:12px"></div>
+      <div class="settings-section-title" id="installation-latency"><div>Response times ${policyTip(`How long each API route took to start answering, kept 30 days. Routes are counted by their shape, never by who asked or what for.`)}</div></div>
+      <div class="card route-latency" id="route-latency-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-traffic"><div>Site traffic ${policyTip(`Visits to the public pages and sign-in, counted by ${siteName()} itself: no cookies, no IP addresses kept. Days are UTC.`)}</div></div>
       <div class="card site-traffic" id="site-traffic-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-errors"><div>Error reports ${policyTip(`Unexpected errors of ${siteName()}’s own start a task in this project that finds the cause and fixes it. One runs at a time; it hears of further errors while it works.`)}</div></div>
@@ -45652,6 +45665,97 @@ function siteTrafficMarkup(data, days) {
         table([['Step'], ['People', '', true], ['%', 'Of visitors', true]], funnel))}
     </div>`;
 }
+// ── Response times (Installation) ────────────────────────────────────────────
+// Each route's time to first byte, from the 5-minute rollups the gateway keeps
+// 30 days (GET /api/metrics/latency; wiki ops/diagnostics § Route latency).
+const LATENCY_PERIODS = [['1d', 1], ['7d', 7], ['30d', 30]];
+const LATENCY_KINDS = [['api', 'API', 'Requests the console, the CLI and agents make'],
+  ['transfer', 'Transfers', 'Downloads, uploads, Git and model streams: timed to their first byte'],
+  ['web', 'Pages', 'The console’s pages and files, and the public site']];
+const latencyMs = (ms) => ms == null ? '—' : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+function latencySparkHtml(series) {
+  const points = series.filter((point) => point.p95Ms != null);
+  if (points.length < 2) return '';
+  const w = 280, h = 40, max = Math.max(...points.map((point) => point.p95Ms)) || 1;
+  const first = series[0].at, span = (series.at(-1).at - first) || 1;
+  const x = (point) => ((point.at - first) / span) * (w - 4) + 2;
+  const y = (point) => h - 3 - (point.p95Ms / max) * (h - 6);
+  const path = points.map((point, i) => `${i ? 'L' : 'M'}${x(point).toFixed(1)},${y(point).toFixed(1)}`).join('');
+  return `<div class="latency-spark" title="p95 over the period"><svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="p95 per step, at most ${esc(latencyMs(max))}">
+    <line class="base" x1="0" x2="${w}" y1="${h - 0.5}" y2="${h - 0.5}"/><path d="${path}"/><line class="cursor" y1="0" y2="${h}" visibility="hidden"/><circle r="3" visibility="hidden"/></svg>
+    <div class="ins-tip" hidden></div></div>`;
+}
+function routeLatencyMarkup(data, state) {
+  const seg = (label, options, current, attr) => `<div class="ins-seg${attr === 'latency-kind' ? ' sm' : ''}" role="radiogroup" aria-label="${label}">${options.map(([key, text, tip]) =>
+    `<button type="button" role="radio" aria-checked="${key === current}" class="${key === current ? 'on' : ''}" data-${attr}="${key}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(text)}</button>`).join('')}</div>`;
+  const head = `<div class="traffic-head">${seg('Routes', LATENCY_KINDS, state.kind, 'latency-kind')}${seg('Period', LATENCY_PERIODS.map(([key]) => [key, key]), state.period, 'latency-period')}</div>`;
+  const routes = data.routes || [];
+  if (!routes.length) return `${head}<div class="queue-empty">Nothing counted yet</div>`;
+  const total = data.total || { count: 0, errors: 0 };
+  const stat = (label, value, tip) => `<div class="traffic-stat" title="${esc(tip)}"><span>${esc(label)}</span><b>${esc(value)}</b></div>`;
+  const stats = `<div class="traffic-stats">${stat('Requests', trafficInt(total.count), 'Answered or given up in the period')}
+    ${stat('p50', latencyMs(total.p50Ms), 'Half took at most this long')}
+    ${stat('p95', latencyMs(total.p95Ms), '95 in 100 took at most this long')}
+    ${stat('Errors', total.count ? `${Math.round((total.errors / total.count) * 1000) / 10}%` : '—', 'Answered with a server error (5xx)')}</div>`;
+  const sorted = [...routes].sort((a, b) => state.sort === 'p95' ? (b.p95Ms ?? 0) - (a.p95Ms ?? 0) : b.count - a.count);
+  const shown = sorted.slice(0, 12);
+  const sortHead = (key, label, tip) => `<th scope="col" class="num"><button type="button" class="latency-sort${state.sort === key ? ' on' : ''}" data-latency-sort="${key}" title="${esc(tip)}">${esc(label)}</button></th>`;
+  const rows = shown.map((route) => `<tr><td class="ins-name"><span class="traffic-label latency-route" title="${esc(route.route)}">${esc(route.route)}</span></td>
+    <td class="num">${trafficInt(route.count)}</td><td class="num">${esc(latencyMs(route.p50Ms))}</td><td class="num">${esc(latencyMs(route.p95Ms))}</td>
+    <td class="num">${esc(latencyMs(route.p99Ms))}</td><td class="num"${route.aborted || route.rejected ? ` title="${esc(`${route.rejected} refused (4xx), ${route.aborted} closed before an answer`)}"` : ''}>${route.errors ? trafficInt(route.errors) : ''}</td></tr>`).join('');
+  const rest = sorted.slice(12);
+  const more = rest.length ? `<tr class="traffic-more"><td colspan="6" title="${esc(rest.map((route) => `${route.route}: ${route.count}, p95 ${latencyMs(route.p95Ms)}`).join('\n'))}">+${rest.length} more</td></tr>` : '';
+  return `${head}<div class="latency-summary">${stats}${latencySparkHtml(data.series)}</div>
+    <table class="ins-table traffic-table latency-table"><thead><tr><th scope="col"><span class="sr-only">Route</span></th>
+      ${sortHead('count', 'Requests', 'Sort by requests')}<th scope="col" class="num">p50</th>${sortHead('p95', 'p95', 'Sort by p95: the slowest first')}
+      <th scope="col" class="num">p99</th><th scope="col" class="num" title="Answered with a server error (5xx)">Errors</th></tr></thead><tbody>${rows}${more}</tbody></table>`;
+}
+function wireLatencySpark(card, series) {
+  const box = card.querySelector('.latency-spark');
+  if (!box) return;
+  const svg = box.querySelector('svg'), tip = box.querySelector('.ins-tip'), cursor = svg.querySelector('.cursor'), dot = svg.querySelector('circle');
+  const points = series.filter((point) => point.p95Ms != null);
+  const first = series[0].at, span = (series.at(-1).at - first) || 1, w = 280, h = 40;
+  const max = Math.max(...points.map((point) => point.p95Ms)) || 1;
+  const hide = () => { tip.hidden = true; cursor.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); };
+  const show = (event) => {
+    const rect = svg.getBoundingClientRect();
+    const at = first + ((event.clientX - rect.left - 2) / (w - 4)) * span;
+    const point = points.reduce((best, p) => Math.abs(p.at - at) < Math.abs(best.at - at) ? p : best, points[0]);
+    const cx = ((point.at - first) / span) * (w - 4) + 2, cy = h - 3 - (point.p95Ms / max) * (h - 6);
+    cursor.setAttribute('x1', String(cx)); cursor.setAttribute('x2', String(cx)); cursor.setAttribute('visibility', 'visible');
+    dot.setAttribute('cx', String(cx)); dot.setAttribute('cy', String(cy)); dot.setAttribute('visibility', 'visible');
+    tip.innerHTML = `<div class="ins-tip-h">${esc(new Date(point.at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))}</div>
+      <div><span>p95</span><b>${esc(latencyMs(point.p95Ms))}</b></div><div><span>p50</span><b>${esc(latencyMs(point.p50Ms))}</b></div>
+      <div><span>Requests</span><b>${trafficInt(point.count)}</b></div>`;
+    tip.hidden = false;
+    tip.style.left = `${cx + 12 + tip.offsetWidth > w ? Math.max(0, cx - 12 - tip.offsetWidth) : cx + 12}px`;
+  };
+  svg.addEventListener('pointermove', show);
+  svg.addEventListener('pointerdown', show);
+  svg.addEventListener('pointerleave', hide);
+}
+async function wireRouteLatencyCard(next = {}) {
+  const card = $('#route-latency-card');
+  if (!card) return;
+  const state = S.routeLatency = { kind: 'api', period: '1d', sort: 'count', ...S.routeLatency, ...next };
+  const days = LATENCY_PERIODS.find(([key]) => key === state.period)?.[1] || 1;
+  let data;
+  try { data = await api(`/api/metrics/latency?kind=${state.kind}&from=${Date.now() - days * 86_400_000}`); }
+  catch (error) { if (card.isConnected) paneError(card, error, () => wireRouteLatencyCard()); return; }
+  if (!card.isConnected || S.routeLatency !== state) return;
+  if (!Array.isArray(data?.routes)) data = { routes: [], series: [] };
+  renderRouteLatency(card, data, state);
+}
+function renderRouteLatency(card, data, state) {
+  card.innerHTML = routeLatencyMarkup(data, state);
+  card.querySelectorAll('[data-latency-kind]').forEach((button) => button.addEventListener('click', () => wireRouteLatencyCard({ kind: button.dataset.latencyKind })));
+  card.querySelectorAll('[data-latency-period]').forEach((button) => button.addEventListener('click', () => wireRouteLatencyCard({ period: button.dataset.latencyPeriod })));
+  // Sorting reorders what was read: nothing to fetch.
+  card.querySelectorAll('[data-latency-sort]').forEach((button) => button.addEventListener('click', () =>
+    renderRouteLatency(card, data, S.routeLatency = { ...state, sort: button.dataset.latencySort })));
+  wireLatencySpark(card, data.series || []);
+}
 async function wireSiteTrafficCard(days = S.siteTrafficDays || 30) {
   const card = $('#site-traffic-card');
   if (!card) return;
@@ -45747,6 +45851,7 @@ async function wireEarlyAccessCard() {
 
 function wireInstallationSettings() {
   wireInstallationUsers();
+  wireRouteLatencyCard();
   wireSiteTrafficCard();
   wireErrorReportsCard();
   wireEarlyAccessCard();
@@ -48036,9 +48141,15 @@ function downloadTarget(agent = navigator.userAgent, platform = navigator.platfo
   return /Ubuntu|Debian/i.test(agent) ? { file: `tavya-linux-${arch}.deb`, label: 'Download for Linux', detail: '.deb' }
     : { file: `tavya-linux-${arch}.AppImage`, label: 'Download for Linux', detail: 'AppImage' };
 }
+// The Windows installer is unsigned until the Microsoft Store listing signs tavya (desktop/README.md § Windows signing):
+// SmartScreen stops a new unsigned file once. Said in an ⓘ beside each Windows download, not on the page.
+const WINDOWS_UNSIGNED_TIP = 'Windows SmartScreen may stop the installer at first, as it does for apps it doesn’t know yet: choose More info → Run anyway.';
 async function enhanceDownloadPage() {
   const article = $('.docs-page');
   if (!article) return;
+  for (const link of article.querySelectorAll('a[href="/download/desktop/tavya-windows-x64.exe"]')) {
+    if (!link.nextElementSibling?.classList.contains('info-dot')) link.insertAdjacentHTML('afterend', ` ${policyTip(WINDOWS_UNSIGNED_TIP)}`);
+  }
   const stores = S.launch?.appStores || {};
   const badges = [stores.ios && `<a href="${esc(stores.ios)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/app-store.svg" alt="Download on the App Store" height="40"></a>`,
     stores.android && `<a href="${esc(stores.android)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/google-play.png" alt="Get it on Google Play" height="58"></a>`].filter(Boolean);
@@ -48063,7 +48174,11 @@ async function enhanceDownloadPage() {
   if (latest && (!latest.version || (target.file === 'tavya-windows-x64.exe' && !latest.files?.[target.file]))) {
     $('#download-this')?.replaceWith(Object.assign(document.createElement('span'), { className: 'landing-sign-in lp-large', textContent: 'Coming soon' }));
     version.textContent = '';
-  } else if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
+    return;
+  }
+  if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
+  // Inside the version's line, so the ⓘ never wraps alone onto a line of its own.
+  if (target.file === 'tavya-windows-x64.exe') version.insertAdjacentHTML('beforeend', ` ${policyTip(WINDOWS_UNSIGNED_TIP)}`);
 }
 
 async function renderLegalPage(slug) {

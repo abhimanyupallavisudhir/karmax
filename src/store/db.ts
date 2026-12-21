@@ -173,6 +173,7 @@ import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
 import { carries, completesMessage, liveSpeaker, sameAttempt, settlesLiveOutput, unsettledDraft, type AttemptRecord, type LiveDraft } from '../domain/live-output.js';
 import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
+import { addRouteLatency, pruneRouteLatency, readRouteLatency, ROUTE_LATENCY_TABLES, type RouteLatencyRow } from './route-latency.js';
 import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, POSTGRES_JSON_FUNCTION, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
@@ -182,6 +183,8 @@ import { FILE_ACTIVITY_TABLE_NAMES, activityFeed, activityHead, changedUnder, de
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
 import { DAV_TABLE_NAMES, migrateDav } from './dav.js';
 import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
+import { DAY_MS, MANAGED_USAGE_DAYS_TABLE, MANAGED_USAGE_DAY_TABLE_NAMES, MANAGED_USAGE_KINDS, migrateManagedUsageDays, priceChangesWithin,
+  splitWindow } from './managed-usage-days.js';
 import { FILE_EVENT_TABLES, FILE_EVENT_TABLE_NAMES } from './file-events.js';
 import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
 import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch, migrateTextQueue } from './file-search.js';
@@ -190,6 +193,9 @@ import { FILE_IMPORT_TABLES, deletePlaceImportRows, deleteProjectFileImports } f
 import { LINK_UPLOAD_TABLES, deleteProjectLinkUploads } from './link-uploads.js';
 import { FILE_ACTIVITY_ROWS_MAX, foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
+import { REPOSITORY_PRUNE_TABLES, abandonRepositoryPrune, deleteRepositoryPruneState, finishRepositoryPrune, markRepositoryGarbage,
+  repositoryPackBytesSince, repositoryPruneStates, repositoryStoredBytes, requestRepositoryPrune, startRepositoryPrune,
+  type PruneAttempt, type RepositoryPruneOutcome, type RepositoryPruneState } from './repository-prunes.js';
 import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
   checkRepositoryUsage, computeRepositoryUsage, countRepositoryFile, dropRepositoryUsage, locationRepositoryBytes, managedRepositoryBytesByAttachment,
   managedRepositoryBytesByProject } from './repository-usage.js';
@@ -582,6 +588,9 @@ export class Store {
     // turn mid-conflict-resolution — the 05f9802 postmortem).
     (await this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;'));
     (await this.migrate());
+    // Managed compute per day, kept by triggers (store/managed-usage-days.ts): its own short transaction, holding usage writers only while it fills.
+    const heldMs = await migrateManagedUsageDays(this.db, { get: (key) => this.kvGet(key), set: (key, value) => this.kvSet(key, value) });
+    if (heldMs !== undefined && dbPath !== ':memory:') console.log(`  • managed usage: daily totals built (usage writes held ${heldMs} ms)`);
     (await this.migrateData());
     (await this.migrateConversations());
     (await this.migrateSavedViews());
@@ -870,6 +879,8 @@ export class Store {
     await this.db.exec(AGENT_STEP_TABLES);
     // What each world used at most: Auto sizes new tasks from it (store/world-usage.ts).
     await this.db.exec(WORLD_USAGE_TABLES);
+    // The gateway's per-route latency rollups (store/route-latency.ts).
+    await this.db.exec(ROUTE_LATENCY_TABLES);
     // Each project's ready images and the plan of the next (store/ready-images.ts).
     await this.db.exec(READY_IMAGE_TABLES);
     if (this.db.dialect === 'postgres') {
@@ -1274,6 +1285,7 @@ export class Store {
         createdAt INTEGER NOT NULL,
         PRIMARY KEY (repository, kind, name)
       );
+      ${REPOSITORY_PRUNE_TABLES}
       CREATE TABLE IF NOT EXISTS storage_locations (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, name TEXT NOT NULL,
         kind TEXT NOT NULL, config TEXT NOT NULL, credentialHandle TEXT,
@@ -4232,6 +4244,8 @@ export class Store {
       (await this.db.prepare('DELETE FROM conversation_exports WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM agent_history_archives WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM usage_events WHERE organizationId=?').run(organizationId));
+      // Its triggers left the days at nothing: the rows go too.
+      (await this.db.prepare(`DELETE FROM ${MANAGED_USAGE_DAYS_TABLE} WHERE organizationId=?`).run(organizationId));
       (await this.db.prepare('DELETE FROM usage_admissions WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM world_leases WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM runner_pools WHERE organizationId=?').run(organizationId));
@@ -7262,9 +7276,16 @@ export class Store {
    * and push when they have a device subscribed.
    */
   private async queueDeliveries(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency,
-    at: number, options: { email?: boolean; delayMs?: number; ask?: string; test?: boolean; heldUntil?: number } = {}): Promise<void> {
+    at: number, options: { email?: boolean; delayMs?: number; ask?: string; test?: boolean; heldUntil?: number; news?: boolean } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
+    // News (a reply that asks nothing): listed for them, the page told, no device rung and nothing missed.
+    if (options.news) {
+      if (channels.length) (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
+        (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, 'browser', 'pending', 0, ?, ?)`)
+        .run(newId('delivery'), inboxId, at, at));
+      return;
+    }
     // Only what this installation delivers: an email channel it lacks would only fail, retried for ever.
     if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email) && this.delivers('email')) channels.push('email');
     if (preferences.slack && this.delivers('slack')) channels.push('slack');
@@ -7948,6 +7969,15 @@ export class Store {
     return ids.length;
   }
 
+  /** The people whose last word on a task was to archive it (`task.archived`
+   *  `by`, KarmaxApi.setArchived): unarchiving it again makes its end news again. */
+  private async archiversOf(taskId: string): Promise<string[]> {
+    const last = new Map<string, boolean>();
+    for (const event of (await this.eventsOfTypes(taskId, ['task.archived'])))
+      if (typeof event.payload.by === 'string') last.set(event.payload.by, event.payload.archived !== false);
+    return [...last].filter(([, archived]) => archived).map(([by]) => by);
+  }
+
   /** The people who asked to cancel a task (`task.cancel-requested` `by`). */
   private async cancellersOf(taskId: string): Promise<string[]> {
     return ((await this.db.prepare(`SELECT DISTINCT json_extract(payload, '$.by') AS by FROM events
@@ -8336,9 +8366,17 @@ export class Store {
         const cancellers = new Set((await this.cancellersOf(task.id)));
         users = users.filter((userId) => !cancellers.has(userId));
       }
+      // Nor is the end of one you archived: you said you were done with it.
+      const archivers = new Set((await this.archiversOf(task.id)));
+      users = users.filter((userId) => !archivers.has(userId));
     } else if (ev.type === 'task.cancel-requested' && typeof ev.payload.by === 'string') {
       // Recorded once the workflow accepted it, so the task may have ended first.
       (await this.deleteInbox("taskId=? AND userId=? AND kind='update'", [task.id, ev.payload.by]));
+      return;
+    } else if (ev.type === 'task.archived' && typeof ev.payload.by === 'string') {
+      // Archived after it ended: its end has stopped being news to them. Only
+      // that: an ask on an archived task is still an ask.
+      if (ev.payload.archived !== false) (await this.deleteInbox("taskId=? AND userId=? AND kind='update'", [task.id, ev.payload.by]));
       return;
     }
     if (!kind) return;
@@ -8433,7 +8471,7 @@ export class Store {
           item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt, heldUntil ?? null));
       if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt,
         { delayMs: heldUntil !== undefined ? heldUntil - item.createdAt : alertDelayMs, ...(ringAsk ? { ask: ringAsk } : {}),
-          ...(heldUntil !== undefined ? { heldUntil } : {}) }));
+          ...(heldUntil !== undefined ? { heldUntil } : {}), ...(kind === 'mentioned' && !actionable ? { news: true } : {}) }));
     }
   
     });
@@ -11403,6 +11441,21 @@ export class Store {
     }));
   }
 
+  // When each resource repository is next pruned (src/store/repository-prunes.ts, src/world/restic-prune-policy.ts).
+  markRepositoryGarbage(repository: string, garbage: { bytes?: number; unestimated?: number }, at = Date.now()): Promise<boolean> {
+    return markRepositoryGarbage(this.db, repository, garbage, at);
+  }
+  requestRepositoryPrune(repository: string, at = Date.now()): Promise<boolean> { return requestRepositoryPrune(this.db, repository, at); }
+  repositoryPruneStates(repositories?: readonly string[]): Promise<RepositoryPruneState[]> { return repositoryPruneStates(this.db, repositories); }
+  startRepositoryPrune(repository: string, at = Date.now()): Promise<PruneAttempt> { return startRepositoryPrune(this.db, repository, at); }
+  finishRepositoryPrune(attempt: PruneAttempt, outcome: RepositoryPruneOutcome, at = Date.now()): Promise<void> {
+    return finishRepositoryPrune(this.db, attempt, outcome, at);
+  }
+  abandonRepositoryPrune(attempt: PruneAttempt): Promise<void> { return abandonRepositoryPrune(this.db, attempt); }
+  deleteRepositoryPruneState(repository: string): Promise<void> { return deleteRepositoryPruneState(this.db, repository); }
+  repositoryStoredBytes(repository: string): Promise<number> { return repositoryStoredBytes(this.db, repository); }
+  repositoryPackBytesSince(repository: string, since: number): Promise<number> { return repositoryPackBytesSince(this.db, repository, since); }
+
   /** A resource repository's file, as its server recorded it (world/resource-repository.ts). */
   async repositoryFile(repository: string, kind: string, name: string): Promise<{ bytes: number; content?: string } | undefined> {
     const row = (await this.db.prepare('SELECT bytes, content FROM resource_repository_files WHERE repository=? AND kind=? AND name=?')
@@ -12543,6 +12596,21 @@ export class Store {
     });
   }
 
+  /** Add a flush of the gateway's per-route latency counts (store/route-latency.ts). */
+  async addRouteLatency(rows: readonly RouteLatencyRow[]): Promise<void> {
+    if (rows.length) await this.db.transaction(() => addRouteLatency(this.db, rows));
+  }
+
+  /** Delete latency buckets that started before `before` (epoch ms). */
+  async pruneRouteLatency(before: number): Promise<void> {
+    await pruneRouteLatency(this.db, before);
+  }
+
+  /** Latency rollups of [from, to), per route or, with `step`, per step. */
+  async routeLatency(options: { from: number; to: number; step?: number; route?: string; kind?: string }): Promise<RouteLatencyRow[]> {
+    return readRouteLatency(this.db, options);
+  }
+
   /** The counted rows of the days `fromDay` to `toDay` (inclusive, UTC). */
   async siteAnalyticsRows(fromDay: string, toDay: string): Promise<SiteAnalyticsRow[]> {
     const rows = (await this.db.prepare(`SELECT day, kind, path, source, count FROM site_analytics WHERE day>=? AND day<=?`)
@@ -12847,30 +12915,77 @@ export class Store {
    * 'managed'), machine time and disk, and the model tavya pays for
    * (`agent.cost`, wiki features/included-model), prorated to the window like
    * usageSummary: everything charged to the compute credit. `organizationId`
-   * narrows it to one organization. */
+   * narrows it to one organization.
+   *
+   * Whole UTC days are read from their daily totals (managed_usage_days, kept
+   * by triggers as usage is written), priced at the one price each day had;
+   * only the parts of days at the window's ends, and a day a price change
+   * falls inside, are read from usage rows (#1678). */
   async managedComputeCosts(from: number, to: number, organizationId?: string): Promise<Array<{
     organizationId: string; provider: string; costMicros: number; chargedMicros: number; seconds: number }>> {
-    const rows = (await this.db.prepare(`SELECT organizationId, provider, kind, quantity, costMicros, startedAt, endedAt FROM usage_events
-      WHERE fundingSource='managed' AND kind IN ('world.active','world.disk','agent.cost')${organizationId ? ' AND organizationId=?' : ''}
-        AND startedAt<? AND ((endedAt>startedAt AND endedAt>?) OR (endedAt<=startedAt AND startedAt>=?))`)
-      .all(...(organizationId ? [organizationId] : []), to, from, from)) as Array<Record<string, unknown>>;
     const { pricing } = await this.creditPricingByOrganization(organizationId);
     const totals = new Map<string, { organizationId: string; provider: string; costMicros: number; chargedMicros: number; seconds: number }>();
-    for (const row of rows) {
-      const startedAt = Number(row.startedAt), endedAt = Number(row.endedAt), duration = endedAt - startedAt;
-      const share = duration > 0 ? Math.max(0, Math.min(endedAt, to) - Math.max(startedAt, from)) / duration : 1;
-      const key = `${row.organizationId}\u0000${row.provider}`;
-      const entry = totals.get(key) ?? { organizationId: String(row.organizationId), provider: String(row.provider), costMicros: 0, chargedMicros: 0, seconds: 0 };
-      entry.costMicros += Number(row.costMicros) * share;
-      // What tavya charges for it: computers at the organization's price when
-      // they ran, everything else at cost from the cut-over.
-      entry.chargedMicros += usageChargeMicros(pricing(String(row.organizationId)),
-        { costMicros: Number(row.costMicros), startedAt, endedAt, kind: String(row.kind), provider: String(row.provider) }, from, to);
-      if (row.kind === 'world.active') entry.seconds += Number(row.quantity) * share;
-      totals.set(key, entry);
+    const entry = (org: string, provider: string) => {
+      const key = `${org}\u0000${provider}`;
+      let found = totals.get(key);
+      if (!found) totals.set(key, found = { organizationId: org, provider, costMicros: 0, chargedMicros: 0, seconds: 0 });
+      return found;
+    };
+    const boundaries = (org: string) => {
+      const prices = pricing(org);
+      return [...prices.changes.map((change) => change.from), ...(prices.passThroughSince != null ? [prices.passThroughSince] : [])];
+    };
+    const window = splitWindow(from, to);
+    // Parts of days read from usage rows, per organization.
+    const parts: Array<{ organizationId?: string; from: number; to: number }> = window.parts.map((part) => ({ ...part, ...(organizationId ? { organizationId } : {}) }));
+    if (window.days) {
+      const days = (await this.db.prepare(`SELECT organizationId, day, provider, kind, costMicros, chargeMicros, seconds FROM ${MANAGED_USAGE_DAYS_TABLE}
+        WHERE ${organizationId ? 'organizationId=? AND ' : ''}day>=? AND day<?`)
+        .all(...(organizationId ? [organizationId] : []), window.days.from, window.days.to)) as Array<Record<string, unknown>>;
+      const repriced = new Set<string>();
+      for (const row of days) {
+        const org = String(row.organizationId), day = Number(row.day), provider = String(row.provider), kind = String(row.kind);
+        if (priceChangesWithin(boundaries(org), day)) {
+          if (!repriced.has(`${org}\u0000${day}`)) parts.push({ organizationId: org, from: day, to: day + DAY_MS });
+          repriced.add(`${org}\u0000${day}`);
+          continue;
+        }
+        const total = entry(org, provider);
+        total.costMicros += Number(row.costMicros);
+        // What tavya charges for it: computers at the organization's price that
+        // day, everything else at cost from the cut-over.
+        total.chargedMicros += Number(row.chargeMicros) * creditMultiplierAt(pricing(org), { kind, provider }, day);
+        if (kind === 'world.active') total.seconds += Number(row.seconds);
+      }
     }
-    return [...totals.values()].map((entry) => ({ ...entry, costMicros: Math.round(entry.costMicros),
-      chargedMicros: Math.round(entry.chargedMicros), seconds: Math.round(entry.seconds) }));
+    for (const part of parts) for (const row of await this.managedUsageRows(part.from, part.to, part.organizationId)) {
+      const startedAt = Number(row.startedAt), endedAt = Number(row.endedAt), duration = endedAt - startedAt;
+      const share = duration > 0 ? Math.max(0, Math.min(endedAt, part.to) - Math.max(startedAt, part.from)) / duration : 1;
+      const total = entry(String(row.organizationId), String(row.provider));
+      total.costMicros += Number(row.costMicros) * share;
+      total.chargedMicros += usageChargeMicros(pricing(String(row.organizationId)),
+        { costMicros: Number(row.costMicros), startedAt, endedAt, kind: String(row.kind), provider: String(row.provider) }, part.from, part.to);
+      if (row.kind === 'world.active') total.seconds += Number(row.quantity) * share;
+    }
+    return [...totals.values()].map((total) => ({ ...total, costMicros: Math.round(total.costMicros),
+      chargedMicros: Math.round(total.chargedMicros), seconds: Math.round(total.seconds) }));
+  }
+
+  /** The managed usage rows that overlap [from, to), part of one UTC day:
+   * every one started at or after the earliest start its day's totals record,
+   * so idx_usage_org_time reads a bounded range. */
+  private async managedUsageRows(from: number, to: number, organizationId?: string): Promise<Array<Record<string, unknown>>> {
+    const day = Math.floor(from / DAY_MS) * DAY_MS;
+    const firsts = (await this.db.prepare(`SELECT organizationId, MIN(firstStartedAt) AS first FROM ${MANAGED_USAGE_DAYS_TABLE}
+      WHERE day=?${organizationId ? ' AND organizationId=?' : ''} GROUP BY organizationId`)
+      .all(day, ...(organizationId ? [organizationId] : []))) as Array<{ organizationId: string; first: number | string }>;
+    const rows: Array<Record<string, unknown>> = [];
+    for (const { organizationId: org, first } of firsts)
+      rows.push(...(await this.db.prepare(`SELECT organizationId, provider, kind, quantity, costMicros, startedAt, endedAt FROM usage_events
+        WHERE organizationId=? AND startedAt>=? AND startedAt<? AND fundingSource='managed' AND kind IN (${MANAGED_USAGE_KINDS.map((kind) => `'${kind}'`).join(',')})
+          AND ((endedAt>startedAt AND endedAt>?) OR (endedAt<=startedAt AND startedAt>=?))`)
+        .all(org, Number(first), to, from, from)) as Array<Record<string, unknown>>);
+    return rows;
   }
 
   /** What tavya's included model spent for an organization (wiki
@@ -15597,7 +15712,8 @@ export async function openStore(sqliteFile: string, databaseUrl?: string,
     const migration = (await importSqliteDatabase(sqliteFile, store.db, 'store', {
       sentinelTable: 'tasks',
       // Counted from the events as they are copied.
-      skipTables: [...AGENT_STEP_TABLE_NAMES, ...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TABLE_NAMES, ...REPOSITORY_USAGE_TABLE_NAMES],
+      skipTables: [...AGENT_STEP_TABLE_NAMES, ...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TABLE_NAMES, ...REPOSITORY_USAGE_TABLE_NAMES,
+        ...MANAGED_USAGE_DAY_TABLE_NAMES],
       transformRows: (table, rows) => table === 'organizations'
         ? disambiguateLegacyOrganizationNames(rows as LegacyOrganizationNameRow[])
         : rows,

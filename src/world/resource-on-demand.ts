@@ -292,8 +292,14 @@ export async function saveParts(restic: ResticResources, place: { world: World; 
     if (prior && digest && options.stamps!.shows(name, prior.snapshot, digest)) continue;
     const { stamps: _stamps, ...running } = options;
     const exclude = insidePart(options.others, name);
+    // A part that changed nothing since its snapshot makes none (task #1677: Pramāṇa's saves made
+    // hundreds a day, each discarded, forgotten an hour later and pruned).
     const capture = await restic.backup({ world: place.world, path: place.path, entries, ...(exclude.length ? { exclude } : {}) }, repository,
-      { ...running, key: `${options.key}:${name}`, ...(prior ? { parent: prior.snapshot } : {}) });
+      { ...running, key: `${options.key}:${name}`, ...(prior ? { parent: prior.snapshot, skipIfUnchanged: true } : {}) });
+    if (prior && capture.unchanged) {
+      if (digest) await options.stamps!.keep(name, prior.snapshot, digest);
+      continue;
+    }
     if (prior) {
       const changes = await restic.diff(repository, prior.snapshot, capture.snapshot);
       if (changes.added + changes.modified + changes.deleted === 0) {

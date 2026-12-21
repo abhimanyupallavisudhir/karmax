@@ -111,6 +111,16 @@ describe('task stage transitions', () => {
     } finally { await f.store.close(); }
   });
 
+  it('journals who archived or unarchived a task, so its end is not news to them', async () => {
+    const f = await fixture();
+    try {
+      await f.api.setArchived(f.token, f.task.id, true);
+      await f.api.setArchived(f.token, f.task.id, false);
+      expect((await f.store.eventsOfType(f.task.id, 'task.archived')).map((event) => event.payload))
+        .toEqual([{ by: 'test', archived: true }, { by: 'test', archived: false }]);
+    } finally { await f.store.close(); }
+  });
+
   // One Review, one approval: Confirm PR approves every branch of the task's
   // own proposal, so a per-branch mark is not something a task takes.
   it('refuses approveCheckout', async () => {

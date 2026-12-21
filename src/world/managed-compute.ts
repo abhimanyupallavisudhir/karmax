@@ -483,9 +483,12 @@ export async function outOfCompute(store: Store, organizationId: string, provide
  * a `machine`, unless the first minutes a hold would need fit
  * (`COMPUTE_HOLD.minStartMs` of it). */
 export async function assertComputeCredit(store: Store, organizationId: string, provider: string, now = Date.now(),
-  machine?: { shape?: { cpu?: number; memoryMb?: number; diskGb?: number }; taskId?: string; peek?: boolean }): Promise<void> {
+  machine?: { shape?: { cpu?: number; memoryMb?: number; diskGb?: number }; taskId?: string; peek?: boolean },
+  /** The organization's credit at `now`, when the caller already has it (one
+   * routing asks for every provider at once: ComputeRouter.options). */
+  known?: Promise<ComputeCredit>): Promise<void> {
   if (!store.hosted) return;
-  const credit = await computeCredit(store, organizationId, now);
+  const credit = await (known ?? computeCredit(store, organizationId, now));
   if (credit.availableMicros == null) return;
   let needed = 1;
   if (machine) {
