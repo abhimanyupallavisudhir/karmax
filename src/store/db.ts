@@ -7920,6 +7920,15 @@ export class Store {
     return ids.length;
   }
 
+  /** The people whose last word on a task was to archive it (`task.archived`
+   *  `by`, KarmaxApi.setArchived): unarchiving it again makes its end news again. */
+  private async archiversOf(taskId: string): Promise<string[]> {
+    const last = new Map<string, boolean>();
+    for (const event of (await this.eventsOfTypes(taskId, ['task.archived'])))
+      if (typeof event.payload.by === 'string') last.set(event.payload.by, event.payload.archived !== false);
+    return [...last].filter(([, archived]) => archived).map(([by]) => by);
+  }
+
   /** The people who asked to cancel a task (`task.cancel-requested` `by`). */
   private async cancellersOf(taskId: string): Promise<string[]> {
     return ((await this.db.prepare(`SELECT DISTINCT json_extract(payload, '$.by') AS by FROM events
@@ -8308,9 +8317,17 @@ export class Store {
         const cancellers = new Set((await this.cancellersOf(task.id)));
         users = users.filter((userId) => !cancellers.has(userId));
       }
+      // Nor is the end of one you archived: you said you were done with it.
+      const archivers = new Set((await this.archiversOf(task.id)));
+      users = users.filter((userId) => !archivers.has(userId));
     } else if (ev.type === 'task.cancel-requested' && typeof ev.payload.by === 'string') {
       // Recorded once the workflow accepted it, so the task may have ended first.
       (await this.deleteInbox("taskId=? AND userId=? AND kind='update'", [task.id, ev.payload.by]));
+      return;
+    } else if (ev.type === 'task.archived' && typeof ev.payload.by === 'string') {
+      // Archived after it ended: its end has stopped being news to them. Only
+      // that: an ask on an archived task is still an ask.
+      if (ev.payload.archived !== false) (await this.deleteInbox("taskId=? AND userId=? AND kind='update'", [task.id, ev.payload.by]));
       return;
     }
     if (!kind) return;
