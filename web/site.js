@@ -294,7 +294,7 @@
       ['repository', 'Repository', 'A Git repository of the project. Each task works on its own branch and lands through a pull request.'],
       ['data', 'Data', 'A project’s datasets, databases and models: files kept outside Git. Versioned; a task takes all, some folders or none, and its changes land as the next version.', 'resource (API, CLI), tavya diff, tavya-data'],
       ['files', 'Files', 'The project’s repositories, Memory and data as one folder tree, as a task’s computer has them.'],
-      ['artifact', 'Artifact', 'What a task shows you to check its work: a report, an image, a video, a live preview or a command to run. It tops the task’s Status; Files lists the files under Artifacts.', 'review info, review files, preview, run action, create_review_info'],
+      ['artifact', 'Artifact', 'What a task shows you to check its work: a report, image, video, live preview or command to run. It tops the task’s Status; Files lists them under Artifacts.', 'review info, review files, preview, run action, create_review_info'],
       ['bookmark', 'Bookmark', 'A pin on a message, shared with everyone on the task and listed under Artifacts.'],
       ['app-password', 'App password', 'Lets one app or computer open your Files as you, and nothing else: a drive in Finder or Windows, rclone. Revoke it in Profile.', 'files-only personal token, files: true, WebDAV'],
     ]],

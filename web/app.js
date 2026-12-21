@@ -23300,7 +23300,8 @@ function toggleStatusFold(v, key) {
 // actions are (reviewActionSource).
 const isArtifact = (item) => itemSection(item) === 'artifacts';
 function statusArtifacts(items, held = null) {
-  const mine = items.filter(isArtifact);
+  // In the Review's order (the card's list sorts by time, and a changed one is newer).
+  const mine = items.filter(isArtifact).sort((a, b) => (a.action?.index ?? 0) - (b.action?.index ?? 0));
   // Seen two weeks ago is still seen here: artifacts have no Archive.
   const seen = (item) => item.id !== held && (statusSeen(item) || item.archived);
   return { live: mine.filter((item) => !seen(item)), seen: mine.filter(seen) };
@@ -24329,7 +24330,10 @@ function statusArtifactsTabHtml(v, items, held, state) {
     };
     return `<div class="review-actions status-review-actions status-art-tiles">${list.map(one).join('')}</div>`;
   };
-  const key = JSON.stringify(['artifacts', live.map((item) => [item.id, item.action, item.unseen, item.updated]), seen.map((item) => [item.id, item.action]), caption, open, !!info.html]);
+  // Keyed without each file's saved copy (its tile's HTML does not show it): a file attached
+  // again keeps the row, and loadReviewThumbnails reloads that tile's thumbnail alone.
+  const shown = (item) => [item.id, { ...item.action, artifact: undefined }];
+  const key = JSON.stringify(['artifacts', live.map((item) => [...shown(item), item.unseen, item.updated]), seen.map(shown), caption, open, !!info.html]);
   return `<li class="todo-ov-artifacts" data-key="${esc(key)}" data-section="artifacts" role="presentation">
     <div class="todo-ov-gh"><span title="What the agent made for you to look at: files, pages, and commands to run">Artifacts</span>${unseen
       ? `<span class="status-gh-count" title="New to you">${unseen}</span>` : ''}<span class="q-spacer"></span>${unseen
