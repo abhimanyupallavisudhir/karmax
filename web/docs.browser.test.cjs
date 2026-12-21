@@ -176,6 +176,11 @@ const site = globalThis.KarmaxSite;
     assert.ok(await shot.evaluate((image) => image.decode().then(() => image.naturalWidth)) === 1600, 'the picture loads');
     assert.ok(await page.locator('.download-shot + .download-hero, .download-hero + .download-shot').count() === 1, 'beside the button');
     if (shots) await page.screenshot({ path: path.join(shots, 'download.png'), fullPage: true });
+    // The page names all three, and Windows' own section links its installer with the same ⓘ.
+    assert.match(await page.locator('.docs-page h1 + .md-p').innerText(), /Mac, Windows or Linux/);
+    const windowsLink = page.locator('.docs-page h2#windows ~ * a[href="/download/desktop/tavya-windows-x64.exe"]').first();
+    assert.equal(await windowsLink.innerText(), 'Download for Windows');
+    assert.match(await windowsLink.locator('xpath=following-sibling::button[contains(@class, "info-dot")][1]').getAttribute('title'), /SmartScreen/);
     const mac = await browser.newContext({ serviceWorkers: 'block', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36' });
     await fakeConsole(mac, { project: { id: 'p', organizationId: 'o', name: 'Website', config: {} }, async api(p) { if (p === '/api/launch') return { policyVersion: '1', policies, pricingCatalog: [] }; } });
     await mac.route('http://console.test/download/desktop/latest.json', (route) => route.fulfill({ json: { version: null, files: {} } }));
@@ -188,6 +193,8 @@ const site = globalThis.KarmaxSite;
     const windows = await browser.newContext({ serviceWorkers: 'block', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36' });
     await fakeConsole(windows, { project: { id: 'p', organizationId: 'o', name: 'Website', config: {} }, async api(p) { if (p === '/api/launch') return { policyVersion: '1', policies, pricingCatalog: [] }; } });
     let windowsFiles = {};
+    await windows.route('http://console.test/media/download/*', (route) => route.fulfill({ contentType: 'image/webp',
+      body: fs.readFileSync(path.join(__dirname, 'media', 'download', path.basename(new URL(route.request().url()).pathname))) }));
     await windows.route('http://console.test/download/desktop/latest.json', (route) => route.fulfill({ json: { version: '1.2.0', files: windowsFiles } }));
     const windowsPage = await windows.newPage();
     await windowsPage.goto('http://console.test/download');
@@ -196,6 +203,20 @@ const site = globalThis.KarmaxSite;
     await windowsPage.goto('http://console.test/download');
     await windowsPage.locator('#download-this', { hasText: 'Download for Windows' }).waitFor();
     assert.equal(await windowsPage.locator('#download-this').getAttribute('href'), '/download/desktop/tavya-windows-x64.exe');
+    // The installer is unsigned until the Microsoft Store listing: an ⓘ beside each Windows download says what
+    // SmartScreen shows and how to go on (hover: its title; tap: a toast), never visible text.
+    const unsigned = /SmartScreen[^]*More info → Run anyway/;
+    assert.match(await windowsPage.locator('#download-version .info-dot').getAttribute('title'), unsigned);
+    if (shots) {
+      for (const [width, height] of [[1280, 900], [390, 844]]) {
+        await windowsPage.setViewportSize({ width, height });
+        await windowsPage.locator('.download-shot img.lp-light').evaluate((image) => image.decode());
+        await windowsPage.screenshot({ path: path.join(shots, `download-windows-${width}.png`), fullPage: true });
+      }
+    }
+    // On a phone there is no hover: a tap says it.
+    await windowsPage.locator('#download-version .info-dot').click();
+    await windowsPage.locator('.toast', { hasText: 'Run anyway' }).waitFor();
     await windows.close();
     await mac.close();
 
