@@ -3,6 +3,29 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.7.0
+
+**tavya’s browser on your computer.** `tavya relay` now also opens a Chrome
+window of its own for your agents, one per signed-in account, titled
+`tavya — <account>`. Sign in to sites there once, as you would in any browser.
+Agents then use it for what a cloud computer can’t do: sites that turn cloud
+computers away, Chrome Web Store pages (no extension may touch them), and
+anything else the tavya extension can’t reach.
+
+- Your Autonomy settings decide every action it takes, exactly as in your own
+  browser with the extension: the same sites, the same cards for purchases,
+  security changes and sensitive sites, and the same Stop.
+- It runs on a profile of its own under the CLI’s config directory, never your
+  everyday Chrome profile. Chrome is driven over a pipe only the relay holds, so
+  no debugging port is open on your computer, not even on localhost.
+- Closing its window stops it. A sleep or a network change heals by itself:
+  agents waiting on it carry on when it is back.
+- It finds Chrome, then Chromium, then Edge (macOS, Windows, Linux).
+  `TAVYA_BROWSER=/path/to/chrome` picks another. `--no-tavya-browser` keeps the
+  relay to routing browsing only. It is not opened for `--service`, for a
+  `TAVYA_TOKEN` relay, or on Linux without a display.
+- It needs a sign-in you made yourself, with nothing held back (`tavya login`).
+
 ## 1.6.0
 
 **Tab completes everything.** Commands and their subcommands (`tavya task l<Tab>`

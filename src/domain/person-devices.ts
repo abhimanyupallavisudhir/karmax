@@ -13,8 +13,13 @@
 import { possessive } from './personal-items.js';
 import { matchAccounts, type AccountUser } from './account-match.js';
 
-export type DeviceKind = 'browser' | 'computer';
-export const DEVICE_KINDS: readonly DeviceKind[] = ['browser', 'computer'];
+/**
+ * `browser`: their own Chrome, through the tavya extension; `computer`: the browsing relay (`tavya relay`
+ * or the app's switch); `computer-browser`: tavya's browser on their computer, which `tavya relay`
+ * opens (src/relay/local-browser.mjs).
+ */
+export type DeviceKind = 'browser' | 'computer' | 'computer-browser';
+export const DEVICE_KINDS: readonly DeviceKind[] = ['browser', 'computer', 'computer-browser'];
 
 /** What a refused (or paused) task waits for: this person's device of this kind, at least this version. */
 export interface DeviceNeed {
@@ -90,7 +95,9 @@ export function versionAtLeast(version: string | undefined, min: string | undefi
 export const satisfies = (device: Pick<DeviceSeen, 'version'>, waiter: Pick<DeviceWaiter, 'minVersion'>): boolean =>
   versionAtLeast(device.version, waiter.minVersion);
 
-const NOUN: Record<DeviceKind, string> = { browser: 'browser', computer: 'computer' };
+const NOUN: Record<DeviceKind, string> = { browser: 'browser', computer: 'computer', 'computer-browser': 'tavya browser' };
+/** What an agent waiting on it carries on without. */
+const THEIR: Record<DeviceKind, string> = { browser: 'their browser', computer: 'their computer', 'computer-browser': 'tavya’s browser on their computer' };
 
 /** "Ada's browser (Chrome on macOS)". */
 export function deviceName(kind: DeviceKind, ownerName: string | undefined, label?: string): string {
@@ -102,7 +109,7 @@ export function deviceName(kind: DeviceKind, ownerName: string | undefined, labe
  * every refusal: it is woken by itself, so it never asks in a message.
  */
 export function deviceMeanwhileText(kind: DeviceKind): string {
-  const own = kind === 'browser' ? 'your own browser (chrome-devtools)' : 'this task’s own connection';
+  const own = kind === 'computer' ? 'this task’s own connection' : 'your own browser (chrome-devtools)';
   return `tavya wakes this task the moment it is back: to wait for it, pause (e.g. pause {minutes: 240}); or carry on with ${own} meanwhile. `
     + `If the work needs it and it may not come back by itself, ask the person with ${deviceAskCall(kind)}: one step they see, which ticks itself. `
     + 'Don’t ask them in a message.';
@@ -117,7 +124,7 @@ export function deviceBackText(args: { kind: DeviceKind; ownerName?: string; lab
 
 /** A device came back, but older than the feature needs: the task keeps waiting, and hears why once. */
 export function deviceTooOldText(args: { kind: DeviceKind; ownerName?: string; version: string; minVersion: string }): string {
-  const what = args.kind === 'browser' ? 'tavya extension' : 'tavya relay';
+  const what = args.kind === 'browser' ? 'tavya extension' : args.kind === 'computer' ? 'tavya relay' : 'tavya CLI';
   return `${deviceName(args.kind, args.ownerName)} is back, but its ${what} is ${args.version || 'of an unknown version'}; this needs ${args.minVersion} or later. `
     + 'This task keeps waiting, and is woken when an updated one connects.';
 }
@@ -193,6 +200,8 @@ export function accountSelector(self: AccountUser, linked: readonly AccountUser[
 
 /** The first tavya CLI with `tavya relay --account` (older ones need the update first). */
 export const RELAY_ACCOUNT_FROM = '1.5.0';
+/** The first tavya CLI whose `tavya relay` opens tavya's browser on the computer (older ones need the update first). */
+export const COMPUTER_BROWSER_FROM = '1.7.0';
 /** How a person updates an npm install of the tavya CLI. */
 export const CLI_UPDATE = 'npm install -g @tavya/cli@latest';
 
@@ -202,9 +211,9 @@ export const CLI_UPDATE = 'npm install -g @tavya/cli@latest';
  * RELAY_ACCOUNT_FROM or none has connected. Every relay instruction tavya
  * generates uses it: never a bare `tavya relay`.
  */
-export function relayCommand(args: { selector: string; cliVersion?: string; install?: boolean }): string {
+export function relayCommand(args: { selector: string; cliVersion?: string; install?: boolean; from?: string }): string {
   const relay = `tavya relay${args.install ? ' --install' : ''} --account ${args.selector}`;
-  const current = args.cliVersion !== undefined && versionAtLeast(args.cliVersion, RELAY_ACCOUNT_FROM);
+  const current = args.cliVersion !== undefined && versionAtLeast(args.cliVersion, args.from ?? RELAY_ACCOUNT_FROM);
   return current ? relay : `${CLI_UPDATE} && ${relay}`;
 }
 
@@ -237,6 +246,13 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
         + 'to update now, open chrome://extensions, turn on Developer mode and click **Update**.' };
     return { title: 'Open Chrome', how: `Open Chrome (the browser with the tavya extension, signed in as ${who}) on a computer that is online. It reconnects by itself.` };
   }
+  if (args.kind === 'computer-browser') {
+    // `tavya relay` opens it (a Chrome window of its own for agents); a CLI older than COMPUTER_BROWSER_FROM is updated first.
+    const command = relayCommand({ selector: args.selector, from: COMPUTER_BROWSER_FROM, ...(args.cliVersion ? { cliVersion: args.cliVersion } : {}) });
+    return { title: 'Open tavya’s browser on your computer', command,
+      how: `In a terminal on your computer, signed in as ${who}:\n\n\`\`\`\n${command}\n\`\`\`\n\n`
+        + 'It opens a Chrome window of its own for your agents (sign in to sites there as you would). Closing it stops it.' };
+  }
   const command = relayCommand({ selector: args.selector, ...(args.cliVersion ? { cliVersion: args.cliVersion } : {}) });
   const install = relayCommand({ selector: args.selector, cliVersion: RELAY_ACCOUNT_FROM, install: true });
   if (args.cause === 'too-old') {
@@ -255,7 +271,8 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
  * every refusal (CEO: agents ask proactively; never in a message).
  */
 export const deviceAskCall = (kind: DeviceKind): string =>
-  kind === 'browser' ? 'person_browser {action: "ask_person", why: "…"}' : 'use_person_computer {ask: "person"}';
+  kind === 'browser' ? 'person_browser {action: "ask_person", why: "…"}'
+    : kind === 'computer-browser' ? 'person_browser {action: "ask_person", browser: "computer", why: "…"}' : 'use_person_computer {ask: "person"}';
 
 /** What an agent hears when it asks: the step is open (or will be shown), and it is resumed by itself. */
 export function deviceAskedText(args: { kind: DeviceKind; ownerName?: string; title: string; showAt: number; now: number; joined: boolean }): string {
@@ -263,7 +280,7 @@ export function deviceAskedText(args: { kind: DeviceKind; ownerName?: string; ti
   const when = args.showAt > args.now
     ? ` It may come back by itself first: ${whose} is shown it only if it is still offline at ${new Date(args.showAt).toISOString().slice(11, 16)} UTC.`
     : '';
-  return `${args.joined ? `${whose} already has` : `Asked ${whose}:`} “${args.title}” — one step for every task waiting on ${args.kind === 'browser' ? 'their browser' : 'their computer'}.${when} `
+  return `${args.joined ? `${whose} already has` : `Asked ${whose}:`} “${args.title}” — one step for every task waiting on ${THEIR[args.kind]}.${when} `
     + 'It ticks itself, and this task resumes by itself the moment it is back. End your turn now (or pause with minutes to give up after a while); '
     + 'do not ask again, and do not tell them in a message: copy the exact command tavya gave if you must mention it.';
 }
@@ -278,7 +295,7 @@ export const DEVICE_ASIDE_MS = 24 * 3_600_000;
 
 /** The person put the step aside: every task waiting on it hears so (and carries on without it). */
 export function devicePutAsideText(args: { kind: DeviceKind; ownerName?: string; title: string }): string {
-  return `${args.ownerName ?? 'The person'} said not now to “${args.title}”. Carry on without ${args.kind === 'browser' ? 'their browser' : 'their computer'}; `
+  return `${args.ownerName ?? 'The person'} said not now to “${args.title}”. Carry on without ${THEIR[args.kind]}; `
     + 'tavya will not ask them again about it for a day, so do not ask (nor in a message). This task is still woken if it comes back.';
 }
 
@@ -286,7 +303,7 @@ export function devicePutAsideText(args: { kind: DeviceKind; ownerName?: string;
 export function deviceAsideText(args: { kind: DeviceKind; ownerName?: string; title: string; at: number }): string {
   const hhmm = (at: number) => new Date(at).toISOString().slice(11, 16);
   return `${args.ownerName ?? 'The person'} said not now to “${args.title}” at ${hhmm(args.at)} UTC; tavya does not ask them again before ${hhmm(args.at + DEVICE_ASIDE_MS)} UTC tomorrow. `
-    + `Carry on without ${args.kind === 'browser' ? 'their browser' : 'their computer'}, and do not ask them (nor in a message). This task is woken if it comes back.`;
+    + `Carry on without ${THEIR[args.kind]}, and do not ask them (nor in a message). This task is woken if it comes back.`;
 }
 
 /** An agent's step as recorded (`agent.activity`): what a turn did after a refusal. */

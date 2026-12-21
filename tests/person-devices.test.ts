@@ -715,6 +715,30 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     }
   });
 
+  it('tavya’s browser on the computer: its step is the exact relay command, a CLI older than 1.7.0 updated first', () => {
+    const step = (cliVersion?: string, cause: DeviceCause = 'never') => deviceStepText({ kind: 'computer-browser', cause, selector: 'nisada', name: 'Niṣāda',
+      ...(cliVersion ? { cliVersion } : {}) });
+    expect(step('1.7.0')).toMatchObject({ title: 'Open tavya’s browser on your computer', command: 'tavya relay --account nisada' });
+    expect(step('1.6.3').command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    expect(step().command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    expect(step('1.7.0', 'away').how).toContain('```\ntavya relay --account nisada\n```');
+    // The agent is told the one call that asks for it, never to ask in a message.
+    expect(deviceMeanwhileText('computer-browser')).toContain('person_browser {action: "ask_person", browser: "computer", why: "…"}');
+  });
+
+  it('the step follows the CLI the person runs: its browser’s version, else their relay’s', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    expect((await devices.stepText('nisada', 'computer-browser', { cause: 'never' })).command)
+      .toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada@example.com');
+    // A relay of CLI 1.7.0 ran (but its browser never opened: no display, say): no update in front.
+    await devices.offline(relayDevice({ userId: 'nisada', version: 'cli 1.7.0', label: 'Laptop' }));
+    expect((await devices.stepText('nisada', 'computer-browser', { cause: 'never' })).command).toBe('tavya relay --account nisada@example.com');
+    // Its browser last said 1.7.2 itself.
+    await devices.offline({ user: 'nisada', kind: 'computer-browser', version: '1.7.2' });
+    expect((await devices.stepText('nisada', 'computer-browser', { cause: 'away' })).command).toBe('tavya relay --account nisada@example.com');
+  });
+
   it('reads the relay hello strings the hub stores: CLI service, CLI in the foreground, the desktop app', () => {
     const seen = (version: string) => relayDevice({ userId: 'nisada', version, label: 'Laptop' });
     expect(seen('cli 1.5.0 service')).toEqual({ user: 'nisada', kind: 'computer', version: '1.5.0', app: 'cli', label: 'Laptop' });

@@ -6,6 +6,7 @@ import { CliError, EXIT, bytes, interactive, table, type Output } from '../util.
 import { VERSION } from '../version.js';
 import { decider } from './personal.js';
 import { createBudget, DEFAULT_CAPS, startRelay, type RelayEvent, type RelayHandle } from '../../relay/tunnel.mjs';
+import { findBrowser, LocalBrowser, noDisplay, profileDir, type LocalBrowserEvent } from '../../relay/local-browser.mjs';
 import { accountName, Credentials, matchAccounts, type Account } from '../config.js';
 import { login, pickAccount } from './auth.js';
 import { installService, realServiceHost, serviceArgs, servicePaths, ServiceError, uninstallService, type ServiceHost } from '../relay-service.js';
@@ -18,6 +19,9 @@ export const RELAY_HELP = `  relay                                  Route your a
         [--name <label>]                 … shown to you and in tavya (default: this computer's name)
         [--allow-lan <host[:port]>]…     … also reach this LAN host (refused otherwise, like every private address)
         [--max-connections N] [--max-mbps N] [--daily-gb N]   … limits (${DEFAULT_CAPS.maxConnections}, ${DEFAULT_CAPS.mbps} Mbit/s, ${DEFAULT_CAPS.dailyGb} GB a day)
+                                         It also opens tavya’s browser here: a Chrome of its own per account that agents drive (person_browser
+                                         browser "computer"), each action as your Autonomy settings say. Closing its window stops it
+        [--no-tavya-browser]             … route browsing only
   relay --install [--account …] [--name …] [--allow-lan …]   Keep it running on this computer as a service (systemd, launchd): for an
                                          always-on machine. Laptops sleep with the lid shut; with both on, a task keeps the computer it began on
   relay --uninstall                      Stop and remove that service, and its sign-ins
@@ -174,6 +178,10 @@ interface Served {
   account: Account;
   api: Api;
   handle: RelayHandle;
+  /** tavya's browser for this account, while it is open. */
+  browser?: LocalBrowser;
+  /** Its status last printed. */
+  browserSaid?: string;
   /** online/connecting/offline: still serving; refused/replaced/stopped: not, until something changes. */
   status: string;
   /** The sign-in it last connected with (a new one reconnects a refused relay). */
@@ -208,6 +216,11 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
     if (out.json) process.stdout.write(`${JSON.stringify(value)}\n`); else if (!out.quiet) process.stderr.write(`${text}\n`);
   };
   const served = new Map<string, Served>();
+  // tavya's browser (wiki features/computer-browser): for a person at this computer, not an installed service.
+  const browserWanted = flags['tavya-browser'] !== false && !service && !context.bearer;
+  const chrome = browserWanted ? findBrowser() : undefined;
+  const cannotOpen = !browserWanted ? undefined : noDisplay() ?? (chrome ? undefined : 'no Chrome, Chromium or Edge found (set TAVYA_BROWSER to one)');
+  if (cannotOpen && !out.json && !out.quiet) process.stderr.write(`tavya’s browser: not opened here: ${cannotOpen}.\n`);
   let finished: ((code: number) => void) | undefined;
   const done = new Promise<number>((resolve) => { finished = resolve; });
   /** More than one account: each line says whose. */
@@ -255,6 +268,47 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
       },
     });
     served.set(account.id, entry);
+    if (browserWanted && !cannotOpen) openBrowser(entry);
+  };
+
+  /** Open tavya's browser for an account: its own profile, connected to tavya as that account's browser. */
+  const openBrowser = (entry: Served) => {
+    const { account, api } = entry;
+    const who = { account: { id: account.id, name: account.name ?? null } };
+    const browser = new LocalBrowser({
+      server, chrome, profile: profileDir(store.dir, server, account.id), version: VERSION,
+      title: `tavya — ${accountName(account, store.accounts(server))}`,
+      token: async ({ renew = false } = {}) => {
+        try { return renew ? await api.renewToken() : await api.token(); } catch (error) {
+          if (error instanceof SignedOutError) throw Object.assign(new Error(signedOutText(error.reason)), { refused: true });
+          throw error;
+        }
+      },
+      onEvent: (event: LocalBrowserEvent) => {
+        if (event.type === 'action') {
+          // What an agent did in it, as it happens (never what a page holds).
+          print({ ...event, browser: true, ...who }, `${clock()}${tag(entry)}  ${taskName(event.task)}  browser  ${event.action}${event.site ? `  ${event.site}` : ''}${event.outcome && event.outcome !== 'done' ? `  ${event.outcome}` : ''}`);
+          return;
+        }
+        const words: Record<string, string> = {
+          opening: 'Opening tavya’s browser…',
+          online: `tavya’s browser${browser.label ? ` (${browser.label})` : ''} is ready for ${several() ? `${accountName(account, store.accounts(server))}’s` : 'your'} agents. Closing its window stops it.`,
+          offline: `tavya’s browser: offline (${event.detail ?? 'reconnecting'}).`,
+          closed: event.detail ?? 'tavya’s browser closed.',
+          ended: event.detail ?? 'tavya’s browser stopped.',
+        };
+        // Said once per change (it reconnects quietly after a drop that heals).
+        if (event.status === 'offline' && entry.browserSaid === 'offline') return;
+        entry.browserSaid = event.status;
+        print({ ...event, type: 'browser', ...who }, `${clock()}${tag(entry)}  ${words[event.status] ?? event.status}`);
+      },
+    });
+    entry.browser = browser;
+    browser.start().catch((error: Error) => {
+      if (entry.browser === browser) entry.browser = undefined;
+      print({ type: 'browser', status: 'unavailable', detail: error.message, ...who }, `${clock()}${tag(entry)}  tavya’s browser: not opened: ${error.message}`);
+      void browser.stop();
+    });
   };
 
   /** An interactive relay with nothing left to serve ends (3 when a sign-in was refused). */
@@ -286,6 +340,7 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
       served.delete(id);
       clearTimeout(entry.retry);
       entry.handle.stop();
+      void entry.browser?.stop();
       print({ type: 'status', status: 'removed', account: { id, name: entry.account.name ?? null } },
         `${clock()}  ${accountName(entry.account, [entry.account])}: signed out here; its agents’ browsing no longer comes through this computer.`);
     }
@@ -310,7 +365,7 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
   const poll = context.bearer ? undefined : setInterval(look, ACCOUNTS_POLL_MS);
   let watcher: fs.FSWatcher | undefined;
   if (!context.bearer) try { watcher = fs.watch(store.dir, () => setTimeout(look, 100)); } catch { /* the poll is enough */ }
-  const stop = () => { for (const entry of served.values()) entry.handle.stop(); finished?.(0); };
+  const stop = () => { for (const entry of served.values()) { entry.handle.stop(); void entry.browser?.stop(); } finished?.(0); };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   if (lan.length && !out.json) process.stderr.write(`LAN hosts it may reach: ${lan.join(', ')}\n`);
@@ -322,6 +377,7 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
   clearInterval(poll);
   watcher?.close();
   for (const entry of served.values()) { clearTimeout(entry.retry); entry.handle.stop(); }
+  await Promise.all([...served.values()].map((entry) => entry.browser?.stop()));
   process.off('SIGINT', stop);
   process.off('SIGTERM', stop);
   return code;

@@ -65,6 +65,7 @@ import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
 import { PersonDevices } from '../platform/person-devices.js';
+import type { DeviceKind } from '../domain/person-devices.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import { PUBLIC_HEADERS, PublicReads } from './public-read.js';
@@ -1511,6 +1512,9 @@ export class Gateway {
     if (deps.api && 'setPersonDevices' in deps.api) deps.api.setPersonDevices(this.personDevices);
     this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined)
       .map((c) => ({ user, kind: 'browser' as const, version: c.device.version, ...(c.device.browser ? { label: c.device.browser } : {}) })));
+    // tavya's browser on the person's computer (`tavya relay` opens it): a browser socket of the CLI's sign-in.
+    this.personDevices.setPresence('computer-browser', (user) => this.browserHub.online(user, 'computer').filter((c) => c.helloAt !== undefined)
+      .map((c) => ({ user, kind: 'computer-browser' as const, version: c.device.version, ...(c.device.browser ? { label: c.device.browser } : {}) })));
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
       devices: this.personDevices,
       // A person's browser came back: the agents refused while it was away are woken, as for a relay (api.relayNotice).
@@ -11819,7 +11823,7 @@ export class Gateway {
             res.once('close', () => { if (!res.writableEnded) abort.abort(); });
             const answer = await this.personBrowser.fillCredential({ taskId: callerTaskId, role,
               participant: authRecord?.participant ?? defaultParticipant(role as AgentRole), token, signal: abort.signal,
-              args: { uid, ...(b.page_id !== undefined ? { page_id: b.page_id } : {}), ...(b.person ? { person: b.person } : {}) } }, {
+              args: { uid, ...(b.page_id !== undefined ? { page_id: b.page_id } : {}), ...(b.person ? { person: b.person } : {}), ...(b.browser ? { browser: b.browser } : {}) } }, {
               domains: item.domains, secret: field !== 'username',
               mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
               access: async () => {
@@ -12835,8 +12839,8 @@ export class Gateway {
       if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p) || /^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)
         || /^\/api\/organizations\/[^/]+\/relay-settings$/.test(p))
         return this.relayRoute(req, res, method, p, callerIdentity, token, authRecord);
-      const deviceStep = p.match(/^\/api\/user\/devices\/(browser|computer)\/(check|dismiss)$/);
-      if (deviceStep) return this.deviceStepRoute(res, method, callerIdentity, deviceStep[1] as 'browser' | 'computer', deviceStep[2] as 'check' | 'dismiss');
+      const deviceStep = p.match(/^\/api\/user\/devices\/(browser|computer|computer-browser)\/(check|dismiss)$/);
+      if (deviceStep) return this.deviceStepRoute(res, method, callerIdentity, deviceStep[1] as DeviceKind, deviceStep[2] as 'check' | 'dismiss');
 
       // Git profiles: a person's development identity lives at /api/user/…;
       // organization profiles remain a distinct service/automation credential.
@@ -15342,7 +15346,7 @@ export class Gateway {
    * - `POST /api/user/devices/:kind/dismiss` ("Not now"): put aside, every waiting task carries on without it.
    * Only the person themself, never an agent: they say what happened on their own computer.
    */
-  private async deviceStepRoute(res: http.ServerResponse, method: string, identity: CallerIdentity, kind: 'browser' | 'computer', action: 'check' | 'dismiss') {
+  private async deviceStepRoute(res: http.ServerResponse, method: string, identity: CallerIdentity, kind: DeviceKind, action: 'check' | 'dismiss') {
     if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
     if (identity.actor.kind !== 'interactive-human') return this.json(res, 403, { error: 'Only the person whose device it is can say what they did on it.' });
     const userId = requireHumanSubject(identity).userId;

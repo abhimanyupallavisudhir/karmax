@@ -1,0 +1,528 @@
+/**
+ * tavya's browser on a person's computer, end to end (wiki features/computer-browser):
+ * the real `tavya relay` process opens a real Chromium with a profile of its own, drives it over a pipe
+ * (`--remote-debugging-pipe`: no port, not even on loopback), and connects to tavya's real gateway as one
+ * more of the person's browsers. A task's agent drives it with person_browser {browser: "computer"},
+ * through the same PersonBrowser, Autonomy table and cards as the extension. What it pins:
+ * - it opens pages, clicks, types, takes snapshots and screenshots, and types a vault login blind;
+ * - the Autonomy table asks where it should (a purchase raises the person's card) and blocks what it blocks;
+ * - who may use it: the person's own tasks; another person's task asks them; a task acting for nobody,
+ *   a task's own token, a sign-in an agent approved or one held back can never connect as it;
+ * - no TCP port is open in Chrome's process tree (and the check itself sees a port when there is one);
+ * - a drop (sleep, a network change) heals by itself and the command runs; closing its window stops it,
+ *   and agents are told so without waiting.
+ * Needs Xvfb on Linux (CI installs it) and Playwright's Chromium.
+ */
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import { chromium } from 'playwright';
+import { WebSocket } from 'ws';
+import { Store } from '../src/store/db.js';
+import { IdentityService } from '../src/auth/identity.js';
+import { Gateway } from '../src/gateway/server.js';
+import { KarmaxApi } from '../src/platform/api.js';
+import { TokenAuthority } from '../src/platform/tokens.js';
+import { AuthorizationService, organizationScope, projectScope } from '../src/platform/authorization.js';
+import { KarmaxBus } from '../src/contrib/bus.js';
+import { ContributionRegistry } from '../src/contrib/registry.js';
+import { WorldRegistry } from '../src/world/registry.js';
+import { Overlays } from '../src/store/overlays.js';
+import { Vault } from '../src/autonomy/vault.js';
+import { VaultItems } from '../src/autonomy/vault-items.js';
+import { CredentialBroker } from '../src/autonomy/broker.js';
+import { findFreePortFrom } from '../src/util/ports.js';
+import { setRolloutStage } from '../src/platform/early-access.js';
+import { BROWSER_PROTOCOL } from '../src/relay/local-browser.mjs';
+
+const CHROMIUM = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || chromium.executablePath();
+const LINUX = process.platform === 'linux';
+const runnable = fs.existsSync(CHROMIUM) && (!LINUX || spawnSync('which', ['Xvfb']).status === 0 || !!process.env.DISPLAY);
+if (!runnable) console.warn('[computer-browser] skipped: needs Playwright’s Chromium, and Xvfb on Linux (CI installs both)');
+const SHOTS = process.env.KARMAX_SHOTS;
+const PACE = Number(process.env.KARMAX_DEMO_PACE) || 0;
+const LIVE = process.env.KARMAX_RUN_LIVE === '1';
+const PASSWORD = 'Abhi-S3cret-Pass-5521';
+
+let directory: string;
+let store: Store;
+let server: Awaited<ReturnType<Gateway['listen']>>;
+let gateway: Gateway;
+let tokens: TokenAuthority;
+let authorization: AuthorizationService;
+let org: string;
+let shop: { id: string; name: string };
+let xvfb: ChildProcess | undefined;
+let display = process.env.DISPLAY ?? '';
+let site: http.Server, sitePort = 0, secure: https.Server, securePort = 0;
+let wrapper = '';
+let relayChild: ChildProcess | undefined;
+let relayOutput = '';
+let config = '';
+let identity: IdentityService;
+let loginItem = '';
+/** Abhimanyu, whose computer it is, and Jane, a colleague: their ids as tavya's sign-in service made them. */
+let ABHI = '', JANE = '';
+const PEOPLE: Array<[string, string, string]> = [];
+
+const PAGES: Record<string, string> = {
+  'shop.example/': `<!doctype html><title>Shop</title><h1>Shop</h1>
+    <button onclick="document.title='Added'">Add to cart</button>
+    <form action="/order" method="post"><input type="hidden" name="method" value="card"><input type="hidden" name="action" value="buy"><button>Place order</button></form>
+    <label>Note <input id="note" aria-label="Note" oninput="document.title='Note: ' + this.value"></label>`,
+  'shop.example/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
+  'blocked.example/': '<!doctype html><title>Blocked</title><h1>never loads</h1>',
+  'mybank.example/': '<!doctype html><title>Bank</title><h1>Your accounts</h1>',
+};
+const SECURE: Record<string, string> = {
+  'login.acme.example/': `<!doctype html><title>Sign in</title><h1>Sign in to Acme</h1>
+    <form><label>Email <input id="email" autocomplete="username"></label>
+    <label>Password <input id="pw" type="password" autocomplete="current-password"></label></form>
+    <p id="typed"></p><script>pw.addEventListener('input', () => { typed.textContent = pw.value.length + ' characters'; window.__typed = pw.value; });</script>`,
+};
+
+const until = async (check: () => boolean | Promise<boolean>, ms = 20_000, what = 'condition') => {
+  for (const end = Date.now() + ms; Date.now() < end;) { if (await check()) return; await new Promise((r) => setTimeout(r, 50)); }
+  throw new Error(`timed out waiting for ${what}\n${relayOutput}`);
+};
+const hub = () => (gateway as any).browserHub;
+const computers = (userId: string) => hub().online(userId, 'computer').filter((c: any) => c.helloAt !== undefined);
+
+/** A whole sign-in of the CLI (what `tavya login` leaves), or one an agent approved, or one held back. */
+async function cliGrant(userId: string, extra: Record<string, unknown> = {}) {
+  const grants = (gateway as any).appGrants;
+  const grant = await grants.create({ userId, kind: 'cli', clientId: 'tavya-cli', name: 'laptop', createdBy: { kind: 'user' }, ...extra });
+  return (await grants.issue(grant)).accessToken as string;
+}
+
+function signedIn(dir: string, accounts: Array<{ id: string; token: string }>) {
+  fs.mkdirSync(dir, { recursive: true });
+  const entries = Object.fromEntries(accounts.map(({ id, token }) => {
+    const [, name, email] = PEOPLE.find(([p]) => p === id)!;
+    return [id, { user: { id, name, email }, credential: { accessToken: token, expiresAt: Date.now() + 24 * 3600_000, clientId: 'tavya-cli' }, addedAt: Date.now() }];
+  }));
+  fs.writeFileSync(path.join(dir, 'accounts.json'), JSON.stringify({ version: 2, default: server.url, servers: { [server.url]: { active: accounts[0]!.id, accounts: entries } } }), { mode: 0o600 });
+}
+
+function startRelay() {
+  relayOutput = '';
+  const child = spawn(process.execPath, [path.resolve('bin/tavya.js'), 'relay'], {
+    env: { ...process.env, TAVYA_URL: server.url, TAVYA_TOKEN: '', KARMAX_TOKEN: '', KARMAX_GATEWAY_URL: '', TAVYA_ACCOUNT: '',
+      TAVYA_CONFIG_DIR: config, TAVYA_NO_KEYCHAIN: '1', TAVYA_BROWSER: wrapper, DISPLAY: display }, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout!.on('data', (chunk) => { relayOutput += chunk; });
+  child.stderr!.on('data', (chunk) => { relayOutput += chunk; });
+  relayChild = child;
+  return child;
+}
+async function stopRelay() {
+  const child = relayChild;
+  if (!child || child.exitCode !== null) return;
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  child.kill('SIGTERM');
+  await Promise.race([exited, new Promise((r) => setTimeout(r, 8000))]);
+  if (child.exitCode === null) child.kill('SIGKILL');
+}
+
+const task = async (userId: string | undefined, title = 'Publish the extension') => {
+  const created = await store.createTask({ projectId: shop.id, title, workflow: 'just-do', workflowVersion: '1', params: { prompt: '' },
+    ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}) });
+  await store.numberTask(created.id);
+  return (await store.getTask(created.id))!;
+};
+/** The task's agent: its token, acting for the person who made the task (or for nobody). */
+async function agentToken(taskId: string, userId?: string) {
+  const caps = userId ? await authorization.capabilities(`user:${userId}`, shop.id, org) : ['*'];
+  return (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal: userId ? `user:${userId}` : `task:${taskId}`, projectId: shop.id,
+    organizationId: org, ceiling: caps as any, grantorCaps: caps as any })).token;
+}
+/** person_browser as an agent calls it (the platform tool posts here). */
+async function personBrowser(token: string, args: Record<string, unknown>) {
+  // KARMAX_DEMO_PACE=<ms>: slowed so a screen recording can be followed.
+  if (PACE) await new Promise((r) => setTimeout(r, PACE));
+  const response = await fetch(`${server.url}/api/person-browser`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ browser: 'computer', ...args }) });
+  return await response.json() as any;
+}
+const elicitations = () => (gateway as any).elicitations();
+const openCard = async (taskId: string) => {
+  for (let i = 0; i < 200; i++) {
+    const open = (await elicitations().records(taskId)).find((r: any) => r.status === 'open');
+    if (open) return open;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error('no card');
+};
+const uidOf = (snapshot: string, name: RegExp) => snapshot.split('\n').find((line) => name.test(line))?.match(/uid=(\S+)/)?.[1];
+const shot = (name: string, png: string) => {
+  if (!SHOTS) return;
+  fs.mkdirSync(SHOTS, { recursive: true });
+  fs.writeFileSync(path.join(SHOTS, `${name}.png`), Buffer.from(png, 'base64'));
+};
+
+/** Every process under `pid` (Linux: /proc). */
+function descendants(pid: number): number[] {
+  const children = new Map<number, number[]>();
+  for (const entry of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${entry}/stat`, 'utf8');
+      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      children.set(ppid, [...(children.get(ppid) ?? []), Number(entry)]);
+    } catch { /* gone */ }
+  }
+  const out: number[] = [];
+  const walk = (p: number) => { for (const c of children.get(p) ?? []) { out.push(c); walk(c); } };
+  walk(pid);
+  return out;
+}
+/** The TCP ports these processes listen on (any address), from their sockets' inodes and /proc/net/tcp{,6}. */
+function listening(pids: number[]): number[] {
+  const inodes = new Set<string>();
+  for (const pid of pids) {
+    let fds: string[] = [];
+    try { fds = fs.readdirSync(`/proc/${pid}/fd`); } catch { continue; }
+    for (const fd of fds) { try { const link = fs.readlinkSync(`/proc/${pid}/fd/${fd}`); const m = link.match(/^socket:\[(\d+)\]$/); if (m) inodes.add(m[1]!); } catch { /* closed */ } }
+  }
+  const ports: number[] = [];
+  for (const table of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    let rows: string[] = [];
+    try { rows = fs.readFileSync(table, 'utf8').trim().split('\n').slice(1); } catch { continue; }
+    for (const row of rows) {
+      const cols = row.trim().split(/\s+/);
+      if (cols[3] === '0A' && inodes.has(cols[9]!)) ports.push(parseInt(cols[1]!.split(':')[1]!, 16));
+    }
+  }
+  return ports;
+}
+
+const describeIf = runnable ? describe : describe.skip;
+describeIf('tavya’s browser on the person’s computer, end to end', () => {
+  beforeAll(async () => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'computer-browser-'));
+    if (LINUX && !display) {
+      for (let n = 110; n < 130 && !xvfb; n++) {
+        if (fs.existsSync(`/tmp/.X11-unix/X${n}`)) continue;
+        xvfb = spawn('Xvfb', [`:${n}`, '-screen', '0', '1280x900x24'], { stdio: 'ignore' });
+        display = `:${n}`;
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    site = http.createServer((req, res) => {
+      const host = String(req.headers.host ?? '').replace(/:\d+$/, '');
+      const body = PAGES[`${host}${req.url}`];
+      res.writeHead(body ? 200 : 404, { 'content-type': 'text/html' });
+      res.end(body ?? 'not found');
+    });
+    await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve));
+    sitePort = (site.address() as { port: number }).port;
+    spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=acme.example',
+      '-keyout', path.join(directory, 'tls.key'), '-out', path.join(directory, 'tls.crt')], { stdio: 'ignore' });
+    secure = https.createServer({ key: fs.readFileSync(path.join(directory, 'tls.key')), cert: fs.readFileSync(path.join(directory, 'tls.crt')) }, (req, res) => {
+      const host = String(req.headers.host ?? '').replace(/:\d+$/, '');
+      const body = SECURE[`${host}${req.url}`];
+      res.writeHead(body ? 200 : 404, { 'content-type': 'text/html' });
+      res.end(body ?? 'not found');
+    });
+    await new Promise<void>((resolve) => secure.listen(0, '127.0.0.1', resolve));
+    securePort = (secure.address() as { port: number }).port;
+    // The person's Chrome, as `tavya relay` finds it (TAVYA_BROWSER): this test's Chromium, with the test sites
+    // mapped to this machine. A wrapper that execs it keeps the pipe (fds 3 and 4) Chrome is driven on.
+    wrapper = path.join(directory, 'chrome.sh');
+    fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${JSON.stringify(CHROMIUM)} --no-sandbox --ignore-certificate-errors `
+      + `'--host-resolver-rules=MAP *.example 127.0.0.1' --window-size=1200,800 "$@"\n`, { mode: 0o755 });
+
+    const port = await findFreePortFrom(52_780);
+    identity = await IdentityService.open(':memory:', { baseURL: `http://127.0.0.1:${port}` });
+    ABHI = (await identity.createUser({ name: 'Abhimanyu', email: 'abhi@example.test', password: 'correct horse battery staple' })).id;
+    JANE = (await identity.createUser({ name: 'Jane', email: 'jane@example.test', password: 'correct horse battery staple 2' })).id;
+    PEOPLE.push([ABHI, 'Abhimanyu', 'abhi@example.test'], [JANE, 'Jane', 'jane@example.test']);
+    store = await Store.create(':memory:');
+    org = (await store.createOrganization({ name: 'Firm', ownerUserId: 'owner' })).id;
+    shop = await store.createProject('Shop', {}, org);
+    tokens = new TokenAuthority(store);
+    authorization = await AuthorizationService.create(store);
+    await authorization.grant('system:test', { principalId: 'user:owner', scopeKey: organizationScope(org), profileId: 'superadmin' });
+    for (const user of [ABHI, JANE]) {
+      await authorization.grant('system:test', { principalId: `user:${user}`, scopeKey: organizationScope(org), profileId: 'viewer' });
+      await authorization.grant('system:test', { principalId: `user:${user}`, scopeKey: projectScope(shop.id), profileId: 'developer' });
+      await store.setOrganizationMembership(org, user, 'member');
+    }
+    store.connectUserNames(() => PEOPLE.map(([id, name, email]) => ({ id, name, email })) as any);
+    await setRolloutStage(store, 'person-browser', 'on');
+    const broker = new CredentialBroker(new Vault(path.join(directory, 'vault')));
+    loginItem = (await VaultItems.personal(store, broker, ABHI, directory).save({ type: 'login', label: 'Acme', domains: ['acme.example'],
+      username: 'abhi@example.test', secrets: { password: PASSWORD } })).id;
+    const client = { workflow: { getHandle: () => ({ terminate: async () => undefined, signal: async () => undefined, executeUpdate: async () => ({}),
+      query: async () => [], describe: async () => ({ status: { name: 'TERMINATED' } }) }) } } as any;
+    const bus = new KarmaxBus();
+    const worlds = new WorldRegistry();
+    const api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: directory, authorization, bus });
+    gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, broker, identity, taskQueue: 'test',
+      staticDir: path.resolve('web'), bus, contributions: new ContributionRegistry(), overlays: new Overlays(),
+      agentInfo: { provider: 'mock', reason: 'computer browser' } } as any);
+    server = await gateway.listen(port);
+
+    config = path.join(directory, 'config');
+    signedIn(config, [{ id: ABHI, token: await cliGrant(ABHI) }]);
+    startRelay();
+    await until(() => computers(ABHI).length === 1, 40_000, 'tavya’s browser to connect');
+  }, 90_000);
+
+  afterAll(async () => {
+    await stopRelay();
+    await server?.close();
+    await store?.close();
+    await identity?.close();
+    site?.close();
+    secure?.close();
+    xvfb?.kill();
+    if (directory) fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  it('connects as the person’s browser: its own profile under the CLI’s config, its own window, said in the relay', async () => {
+    const [connection] = computers(ABHI);
+    expect(connection).toMatchObject({ userId: ABHI, kind: 'computer', device: { version: expect.stringMatching(/^\d+\.\d+\.\d+/) } });
+    expect(connection.device.browser).toMatch(/^(Chrome|Chromium) \d+ on Linux$/);
+    expect(connection.credentials).toBeTruthy();
+    // The extension's place is untouched: an unnamed call still means the person's own browser.
+    expect(hub().online(ABHI)).toEqual([]);
+    expect(fs.existsSync(path.join(config, 'browser'))).toBe(true);
+    await until(() => /is ready for your agents/.test(relayOutput), 10_000, 'the relay to say it is ready');
+    expect(relayOutput).toMatch(/tavya’s browser \((Chrome|Chromium) \d+ on Linux\) is ready for your agents\. Closing its window stops it\./);
+    // Profile → Browser lists it, beside any extension, with no sign-out of the CLI there (its window stops it).
+    const signIn = await fetch(`${server.url}/api/auth/sign-in/email`, { method: 'POST', headers: { origin: server.url, 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'abhi@example.test', password: 'correct horse battery staple' }) });
+    expect(signIn.status).toBe(200);
+    const cookie = signIn.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    const view = await (await fetch(`${server.url}/api/user/browser`, { headers: { cookie, origin: server.url } })).json() as any;
+    expect(view.browsers).toEqual([expect.objectContaining({ kind: 'computer', online: true, browser: connection.device.browser, version: connection.device.version })]);
+    expect(view.history[0]).toMatchObject({ event: 'online', kind: 'computer' });
+    if (SHOTS) {
+      const browser = await chromium.launch({ executablePath: CHROMIUM, args: ['--no-sandbox'] });
+      try {
+        const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+        await context.addCookies(cookie.split('; ').map((pair) => { const [name, ...rest] = pair.split('='); return { name: name!, value: rest.join('='), url: server.url }; }));
+        const page = await context.newPage();
+        await page.goto(`${server.url}/profile`);
+        const box = page.locator('[data-personal="browser"]');
+        await box.scrollIntoViewIfNeeded();
+        await box.locator('.personal-row').first().waitFor();
+        await box.scrollIntoViewIfNeeded();
+        await box.screenshot({ path: path.join(SHOTS, 'profile-browser-computer.png') });
+      } finally { await browser.close(); }
+    }
+  });
+
+  it('has no TCP port at all: CDP is a pipe only the relay holds (and the check sees a port when one is open)', async () => {
+    const pids = descendants(relayChild!.pid!);
+    const chrome = pids.filter((pid) => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('--user-data-dir='); } catch { return false; } });
+    expect(chrome.length).toBeGreaterThan(0);
+    const args = fs.readFileSync(`/proc/${chrome[0]}/cmdline`, 'utf8').split('\0');
+    expect(args).toContain('--remote-debugging-pipe');
+    expect(args.some((arg) => arg.startsWith('--remote-debugging-port') || arg.startsWith('--remote-debugging-address'))).toBe(false);
+    expect(args.some((arg) => arg === '--enable-automation')).toBe(false);
+    expect(listening(pids)).toEqual([]);
+    const profile = args.find((arg) => arg.startsWith('--user-data-dir='))!.slice('--user-data-dir='.length);
+    expect(profile.startsWith(path.join(config, 'browser'))).toBe(true);
+    expect(fs.existsSync(path.join(profile, 'DevToolsActivePort'))).toBe(false);
+    // The control: a Chrome with a debugging port is seen listening.
+    const control = spawn(CHROMIUM, ['--headless=new', '--no-sandbox', '--remote-debugging-port=0', `--user-data-dir=${path.join(directory, 'control')}`, 'about:blank'], { stdio: 'ignore' });
+    try {
+      await until(() => listening([control.pid!, ...descendants(control.pid!)]).length > 0, 15_000, 'the control’s port');
+    } finally { control.kill('SIGKILL'); }
+  });
+
+  it('an agent drives it: opens a page, clicks, types, takes a snapshot and a screenshot; the Autonomy table asks for a purchase', async () => {
+    const own = await task(ABHI);
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const pageId = opened.data?.page_id ?? opened.page_id;
+    let snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    expect(snapshot.status).toBe('done');
+    const text = JSON.stringify(snapshot);
+    const add = uidOf(snapshot.data?.snapshot ?? snapshot.snapshot ?? text, /button "Add to cart"/);
+    expect(add).toBeTruthy();
+    expect(await personBrowser(token, { action: 'click', uid: add, page_id: pageId })).toMatchObject({ status: 'done' });
+    const note = uidOf(snapshot.data?.snapshot ?? snapshot.snapshot ?? text, /textbox "Note"/);
+    const filled = await personBrowser(token, { action: 'fill', uid: note, value: 'gift wrap', page_id: pageId });
+    expect(filled, JSON.stringify(filled)).toMatchObject({ status: 'done' });
+    const pages = await personBrowser(token, { action: 'list_pages' });
+    expect(JSON.stringify(pages)).toContain('Note: gift wrap');
+    const picture = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
+    expect(picture.status).toBe('done');
+    expect(Buffer.from(picture.png, 'base64').subarray(1, 4).toString()).toBe('PNG');
+    shot('computer-browser-shop', picture.png);
+    // A purchase asks Abhimanyu on a card, as in his own browser; nothing is sent until he allows it.
+    snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    const order = uidOf(snapshot.data?.snapshot ?? snapshot.snapshot ?? JSON.stringify(snapshot), /button "Place order"/);
+    const clicking = personBrowser(token, { action: 'click', uid: order, page_id: pageId });
+    const card = await openCard(own.id);
+    expect(card.request.message).toMatch(/Place order/);
+    expect(card.deciders).toEqual({ userId: ABHI });
+    await elicitations().answer(own.id, card.id, ABHI, 'accept');
+    expect(await clicking).toMatchObject({ status: 'done' });
+    await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Ordered'), 10_000, 'the order page');
+    // A site he blocked is refused there too, before anything is sent.
+    await (gateway as any).personBrowser.setSite(ABHI, 'blocked.example', { access: 'blocked' }, `user:${ABHI}`);
+    expect(await personBrowser(token, { action: 'navigate_page', url: `http://blocked.example:${sitePort}/`, page_id: pageId }))
+      .toMatchObject({ status: 'refused', code: 'blocked' });
+    // The relay says what agents did (never what pages hold).
+    expect(relayOutput).toMatch(/#\d+  browser  click  shop\.example  asked\n.*#\d+  browser  click  shop\.example  done \(approved\)/);
+    expect(relayOutput).not.toContain('gift wrap');
+  });
+
+  // Live (the real Chrome Web Store): what no extension may script, tavya's browser drives. Its developer console
+  // sends a signed-out person to Google's sign-in, a sensitive site: the person's card asks before the agent goes on.
+  (LIVE ? it : it.skip)('the Chrome Web Store and its developer console: drivable, the sign-in asking the person first', async () => {
+    const own = await task(ABHI, 'Make the extension public');
+    const token = await agentToken(own.id, ABHI);
+    // A call that may raise the person's card: they allow it, and it goes on.
+    const allowing = async (call: Promise<any>) => {
+      let answer: any;
+      void call.then((value) => { answer = value; });
+      for (let i = 0; i < 400 && answer === undefined; i++) {
+        const card = (await elicitations().records(own.id)).find((r: any) => r.status === 'open');
+        if (card) { await elicitations().answer(own.id, card.id, ABHI, 'accept'); return { ...(await call), asked: card.request.message }; }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return answer ?? call;
+    };
+    const webStore = await personBrowser(token, { action: 'new_page', url: 'https://chromewebstore.google.com/' });
+    expect(webStore, JSON.stringify(webStore)).toMatchObject({ status: 'done', url: expect.stringMatching(/^https:\/\/chromewebstore\.google\.com\//) });
+    const pageId = webStore.page_id;
+    const home = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    expect(home.snapshot).toMatch(/Chrome Web Store/);
+    const search = uidOf(home.snapshot, /(combobox|textbox|searchbox) "Search/);
+    expect(search, home.snapshot).toBeTruthy();
+    expect(await personBrowser(token, { action: 'fill', uid: search, value: 'tavya', page_id: pageId })).toMatchObject({ status: 'done' });
+    expect(await personBrowser(token, { action: 'type_text', key: 'Enter', page_id: pageId })).toMatchObject({ status: 'done' });
+    await new Promise((r) => setTimeout(r, 2500));
+    const results = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
+    expect(results.status).toBe('done');
+    shot('webstore-search', results.png);
+    const devconsole = await allowing(personBrowser(token, { action: 'navigate_page', url: 'https://chrome.google.com/webstore/devconsole', page_id: pageId }));
+    const signIn = await allowing(personBrowser(token, { action: 'take_snapshot', page_id: pageId }));
+    expect(signIn, JSON.stringify(signIn).slice(0, 600)).toMatchObject({ status: 'done' });
+    expect(`${devconsole.asked ?? ''}${signIn.asked ?? ''}`).toMatch(/accounts\.google\.com|google\.com/);
+    expect(signIn.snapshot).toMatch(/Sign in|Email or phone/);
+    const picture = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
+    shot('webstore-devconsole-sign-in', picture.png);
+  }, 120_000);
+
+  it('types a vault login blind: the value reaches the page, never the agent', async () => {
+    const own = await task(ABHI, 'Sign in to Acme');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `https://login.acme.example:${securePort}/` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const pageId = opened.data?.page_id ?? opened.page_id;
+    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    const raw = snapshot.data?.snapshot ?? snapshot.snapshot ?? JSON.stringify(snapshot);
+    const password = uidOf(raw, /textbox "Password"/);
+    const response = await fetch(`${server.url}/api/vault/fill`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ itemId: loginItem, field: 'password', uid: password, page_id: pageId, browser: 'computer' }) });
+    const answer = await response.text();
+    expect(response.status, answer).toBe(200);
+    expect(JSON.parse(answer), answer).toMatchObject({ status: 'done' });
+    expect(answer).not.toContain(PASSWORD);
+    const after = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    expect(JSON.stringify(after)).toContain(`${PASSWORD.length} characters`);
+    expect(JSON.stringify(after)).not.toContain(PASSWORD);
+    expect(relayOutput).not.toContain(PASSWORD);
+    const picture = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
+    shot('computer-browser-vault-fill', picture.png);
+  });
+
+  it('several tasks share it, each in its own tabs: one task’s Allow once opens a sensitive site for that task only', async () => {
+    const [one, two] = [await task(ABHI, 'Pay the bill'), await task(ABHI, 'Read the news')];
+    const [first, second] = [await agentToken(one.id, ABHI), await agentToken(two.id, ABHI)];
+    const shop = `http://shop.example:${sitePort}/`, bank = `http://mybank.example:${sitePort}/`;
+    const a = await personBrowser(first, { action: 'new_page', url: shop });
+    const b = await personBrowser(second, { action: 'new_page', url: shop });
+    expect([a.status, b.status]).toEqual(['done', 'done']);
+    // A bank is a sensitive site: the person is asked, for this task.
+    const going = personBrowser(first, { action: 'navigate_page', url: bank, page_id: a.page_id });
+    const card = await openCard(one.id);
+    expect(card.request.message).toMatch(/mybank\.example/);
+    await elicitations().answer(one.id, card.id, ABHI, 'accept');
+    expect(await going).toMatchObject({ status: 'done', title: 'Bank' });
+    // The other task, attached to the same browser, keeps it from nobody and gets nothing from it.
+    expect(await personBrowser(first, { action: 'take_snapshot', page_id: a.page_id })).toMatchObject({ status: 'done', snapshot: expect.stringContaining('Your accounts') });
+    const other = personBrowser(second, { action: 'navigate_page', url: bank, page_id: b.page_id });
+    const asked = await openCard(two.id);
+    await elicitations().answer(two.id, asked.id, ABHI, 'decline');
+    expect(await other).toMatchObject({ status: 'refused', code: 'declined' });
+    expect(JSON.stringify(await personBrowser(second, { action: 'list_pages' }))).not.toContain('Bank');
+  });
+
+  it('only for the person: another person’s task asks them; a task acting for nobody has none', async () => {
+    const janes = await task(JANE);
+    const asking = personBrowser(await agentToken(janes.id, JANE), { action: 'list_pages', person: ABHI });
+    const card = await openCard(janes.id);
+    expect(card.request.message).toMatch(/^Let Jane’s task #\d+ use your browser\?/);
+    expect(card.deciders).toEqual({ userId: ABHI });
+    await elicitations().answer(janes.id, card.id, ABHI, 'decline');
+    expect(await asking).toMatchObject({ status: 'refused', code: 'declined' });
+    const nobodys = await task(undefined);
+    expect(await personBrowser(await agentToken(nobodys.id), { action: 'list_pages' })).toMatchObject({ status: 'refused', code: 'no_person' });
+  });
+
+  it('no other sign-in connects as it: a task’s token, a sign-in an agent approved, or one held back', async () => {
+    const socket = (token: string) => new Promise<{ code?: number; reason?: string; status?: number; opened: boolean }>((resolve) => {
+      const ws = new WebSocket(`${server.url.replace(/^http/, 'ws')}/ws/browser`, [BROWSER_PROTOCOL, token]);
+      let opened = false;
+      ws.on('open', () => { opened = true; });
+      ws.on('unexpected-response', (_req, res) => resolve({ status: res.statusCode, opened }));
+      ws.on('close', (code, reason) => resolve({ code, reason: reason.toString(), opened }));
+      ws.on('error', () => undefined);
+    });
+    const own = await task(ABHI);
+    // A task's own token is refused before any socket opens.
+    expect(await socket(await agentToken(own.id, ABHI))).toMatchObject({ opened: false });
+    expect(await socket(await cliGrant(ABHI, { createdBy: { kind: 'agent' } }))).toMatchObject({ code: 4003, reason: expect.stringMatching(/agent approved/) });
+    expect(await socket(await cliGrant(ABHI, { ceiling: { projectIds: [shop.id] } }))).toMatchObject({ code: 4003, reason: expect.stringMatching(/limited/) });
+    expect(computers(ABHI)).toHaveLength(1);
+  });
+
+  it('a drop (sleep, a network change) heals by itself: a command sent meanwhile runs once it is back', async () => {
+    const own = await task(ABHI);
+    const token = await agentToken(own.id, ABHI);
+    expect(await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` })).toMatchObject({ status: 'done' });
+    const [connection] = computers(ABHI);
+    // The computer slept: its socket ends without a close.
+    connection.ws.terminate();
+    await until(() => !computers(ABHI).includes(connection), 5_000, 'the drop');
+    const answer = await personBrowser(token, { action: 'list_pages' });
+    expect(answer).toMatchObject({ status: 'done' });
+    expect(JSON.stringify(answer)).toContain('Shop');
+    expect(computers(ABHI)).toHaveLength(1);
+    expect(computers(ABHI)[0]).not.toBe(connection);
+  });
+
+  it('closing its window stops it: agents are told at once (no wait), and the relay says how to open it again', async () => {
+    const own = await task(ABHI);
+    const token = await agentToken(own.id, ABHI);
+    const chrome = descendants(relayChild!.pid!).find((pid) => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('--remote-debugging-pipe'); } catch { return false; } })!;
+    // The person closes it (Chrome quits as when its last window closes).
+    process.kill(chrome, 'SIGTERM');
+    await until(() => computers(ABHI).length === 0, 15_000, 'it to close');
+    await until(() => /You closed tavya’s browser/.test(relayOutput), 5_000, 'the relay to say so');
+    const started = Date.now();
+    const answer = await personBrowser(token, { action: 'list_pages' });
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(answer).toMatchObject({ status: 'refused', code: 'offline' });
+    expect(answer.reason).toMatch(/Abhimanyu closed it\./);
+    expect(answer.reason).toContain('person_browser {action: "ask_person", browser: "computer"');
+    // The relay itself keeps running (browsing through this computer goes on).
+    expect(relayChild!.exitCode).toBeNull();
+    // Started again, it is back, and the task waiting on it is woken by the one mechanism.
+    await stopRelay();
+    startRelay();
+    await until(() => computers(ABHI).length === 1, 40_000, 'it to open again');
+    expect(await personBrowser(token, { action: 'list_pages' })).toMatchObject({ status: 'done' });
+  });
+});

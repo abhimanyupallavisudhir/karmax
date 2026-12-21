@@ -562,7 +562,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_credential',
     description:
-      `Type a vault credential into a field WITHOUT the secret ever entering your context: ${BRAND} resolves it and types it, verifying first that the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page, typed over CDP; no manual Chrome launch needed); uid (+ page_id, person) → a field in a person's own browser, the uid from person_browser take_snapshot (their tavya extension types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call this per field (username, password, then totp if the site asks for a code). An API key's secret or an SSH key's privateKey is typed into a field (e.g. a CI secret form) the same way: never copy a key into a login item to fill it. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
+      `Type a vault credential into a field WITHOUT the secret ever entering your context: ${BRAND} resolves it and types it, verifying first that the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page, typed over CDP; no manual Chrome launch needed); uid (+ page_id, person, browser) → a field in a person's browser, the uid from person_browser take_snapshot (their tavya extension, or tavya's browser on their computer with browser: "computer", types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call this per field (username, password, then totp if the site asks for a code). An API key's secret or an SSH key's privateKey is typed into a field (e.g. a CI secret form) the same way: never copy a key into a login item to fill it. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
     parameters: {
       type: 'object',
       properties: {
@@ -573,6 +573,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         uid: { type: 'string', description: 'A person’s browser: the field’s uid from person_browser take_snapshot (instead of selector).' },
         page_id: { type: 'number', description: 'With uid: the person_browser page (default: the last one used).' },
         person: { type: 'string', description: 'With uid: whose browser (as person_browser’s person).' },
+        browser: { type: 'string', enum: ['extension', 'computer'], description: 'With uid: which of their browsers (as person_browser’s browser).' },
       },
     },
   },
@@ -1976,7 +1977,7 @@ export function platformToolHandlers(
     async fill_credential(args) {
       return JSON.stringify(await platformRequest('POST', '/api/vault/fill', {
         itemId: args?.item_id, domain: args?.domain, field: args?.field,
-        ...(args?.uid !== undefined ? { uid: String(args.uid), page_id: args?.page_id, person: args?.person } : { selector: String(args?.selector ?? '') }),
+        ...(args?.uid !== undefined ? { uid: String(args.uid), page_id: args?.page_id, person: args?.person, browser: args?.browser } : { selector: String(args?.selector ?? '') }),
       }));
     },
     async get_credential(args) {

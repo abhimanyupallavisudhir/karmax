@@ -284,6 +284,7 @@ export const COMMANDS: CommandSpec[] = [
     { name: 'max-connections', value: 'text', about: 'At most this many connections' },
     { name: 'max-mbps', value: 'text', about: 'At most this many Mbit/s' },
     { name: 'daily-gb', value: 'text', about: 'At most this many GB a day' },
+    { name: 'tavya-browser', negatable: true, about: 'Open tavya’s browser for agents here (default)', negated: 'Route browsing only' },
     { name: 'install', about: 'Keep it running as a service' }, { name: 'uninstall', about: 'Remove that service' },
     { name: 'service', hidden: true, about: 'Run as the service' }], commands: [
     { name: 'status', about: 'Whether your relay is online' },

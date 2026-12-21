@@ -4,6 +4,7 @@ This page lists what is new in tavya, newest first: the features, providers, pla
 
 ## December 2026
 
+- **tavya’s browser on your computer** — `tavya relay` (CLI 1.7.0) also opens a Chrome window of its own that your agents drive, for sites that turn cloud computers away and pages no extension may touch, such as the Chrome Web Store. Your Autonomy settings decide every action, as in your own browser; closing the window stops it.
 - **Security architecture & use cases** — one [page](/docs/security-architecture) on how tavya protects logins, keys and cards, with the code behind each claim and what the operator can and cannot read; and [three projects built with tavya](/use-cases), from a 200 GB corpus to its own launch film. Every guide now shows the screen it describes.
 - **Share what you review** — give anyone a public link to a Review attachment or a running app ([how](/docs)). A shared app opens on its own, with nothing of tavya around it; links to apps expire after 1, 7 or 30 days.
 - **Memory** — the wiki is now called Memory, and its entries are skills & facts; a long-running agent's Notes are now its working memory. Old `/wiki` links and tool names keep working.
