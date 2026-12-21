@@ -2,7 +2,7 @@
 // provider "Any" runs on whichever reachable account fits and has room — its
 // organization's own first, then managed compute by price — and a full one
 // gives way to the next.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -239,6 +239,27 @@ describe('the accounts Any can reach', () => {
     await expect(connections.assertFits(organization.id, 'any', { cpu: 2, network: { unrestricted: true, basic: true } })).resolves.toBeUndefined();
     await expect(connections.assertFits(organization.id, 'any', { network: { unrestricted: false } }))
       .rejects.toThrow('None of the computers this organization can use has an outbound allowlist');
+  });
+
+  // #1678: the lifecycle sweep looks where each parked world would run every
+  // minute; asking the credit once per managed account was ~250 reads of
+  // every month's usage a minute on tavya.io.
+  it('reads the organization\'s credit once, however many managed accounts it asks about', async () => {
+    const f = await fixture({ plan: 'team' });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h', config: {} });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'aws', apiKey: 'AKIA1234567890ABCDEF:secretvalue', config: {} });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'gcp', apiKey: JSON.stringify(fakeServiceAccount()), config: {} });
+    const reads = vi.spyOn(f.store, 'managedComputeCosts');
+    const options = await f.router.options(f.organization.id, {}, { peek: true });
+    expect(options.map((value) => value.provider).sort()).toEqual(['aws', 'gcp', 'hetzner']);
+    expect(options.every((value) => !value.busy)).toBe(true);
+    expect(reads).toHaveBeenCalledTimes(1);
+    // Spent, every one of them says so.
+    reads.mockResolvedValue([{ organizationId: f.organization.id, provider: 'aws', costMicros: 1e12, chargedMicros: 2e12, seconds: 1 }]);
+    reads.mockClear();
+    const spent = await f.router.options(f.organization.id, {}, { peek: true });
+    expect(spent.map((value) => value.busy)).toEqual(['out of credits this month', 'out of credits this month', 'out of credits this month']);
+    expect(reads).toHaveBeenCalledTimes(1);
   });
 
   it('knows managed compute is full or out of credit, and remembers a provider\'s refusal for a while', async () => {

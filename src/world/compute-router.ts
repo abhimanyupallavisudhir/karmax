@@ -8,7 +8,7 @@ import { COMPUTE_PRICE_MULTIPLIER, computeChargeMicros } from '../domain/entitle
 import type { ProjectConfig } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { MANAGED_COMPUTE } from './connections.js';
-import { assertComputeCredit, ComputeCreditExhausted, listRate, ManagedComputeBusy, managedRoom } from './managed-compute.js';
+import { assertComputeCredit, computeCredit, ComputeCreditExhausted, listRate, ManagedComputeBusy, managedRoom, type ComputeCredit } from './managed-compute.js';
 import { accountRoom, forgetCeiling, noteCeiling } from './account-room.js';
 import { accountKey, dequeue, enqueue } from './compute-queue.js';
 
@@ -306,6 +306,11 @@ export class ComputeRouter {
       .filter((view) => cloudProviders().includes(view.provider) && view.enabled && view.credentialConfigured);
     const managed = views.some((view) => view.managed);
     const accounts = managed ? await this.connections.managedConnections() : [];
+    // The credit is the organization's, not an account's: read once for every
+    // managed account asked about (#1678: once per account, it was most of
+    // tavya.io's database reads, from the lifecycle sweep's look at each parked world).
+    let credit: Promise<ComputeCredit> | undefined;
+    const creditNow = () => credit ??= computeCredit(this.store, organizationId, this.now());
     return Promise.all(views.map(async (view): Promise<ComputeOption> => {
       // The machine there: Auto's sizes at most what it allows, its disk what
       // is asked or enough for the data.
@@ -327,7 +332,8 @@ export class ComputeRouter {
       if (funding === 'managed') {
         // Room in the credit for this machine's first minutes, as admission
         // will judge it (holds, top-ups: managed-compute.ts).
-        const short = await assertComputeCredit(this.store, organizationId, view.provider, this.now(), { shape: fitted, ...(look?.peek ? { peek: true } : {}) })
+        const short = await assertComputeCredit(this.store, organizationId, view.provider, this.now(), { shape: fitted, ...(look?.peek ? { peek: true } : {}) },
+          this.store.hosted ? creditNow() : undefined)
           .then(() => undefined, (error: unknown) => { if (error instanceof ComputeCreditExhausted) return error; throw error; });
         if (short) return { ...option, busy: 'out of credits this month', outOfCredit: short.message };
         // The account's budget, its queue and this organization's fair share of it.
