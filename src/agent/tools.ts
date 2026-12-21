@@ -1837,9 +1837,9 @@ export function platformToolHandlers(
           : `Asking ${who}. End your turn now${question}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes!)} min to carry on without it. ${REPLY_ONCE}`);
       }
       // pramana#22: an agent paused, then ended its turn with two questions that showed nobody Needs input.
-      // krmax#752: the reply itself mentions nobody; whether someone must see it is the agent's call.
+      // krmax#752 left the reply to reach nobody; pramana#231: it reaches the people it answers, as news.
       // #1134: told here to answer "in your final response", agents restated the reply they had written just before.
-      const reply = `${REPLY_ONCE} It answers anything you were just asked, and alerts nobody: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone must act on it, notify them.`;
+      const reply = `${REPLY_ONCE} It answers anything you were just asked and reaches the people it answers, as news: if it asks something, call pause again with needs_input: true (a question in prose alone is never answered); if someone else must act on it, notify them.`;
       return withdrawn + (jobs.length
         ? `Waiting for ${jobNames.length === jobs.length ? jobNames.join(', ') : jobs.join(', ')} (at most ${Math.round(minutes!)} min). End your turn now; you will be resumed when ${jobs.length > 1 ? 'they finish' : 'it finishes'}, a message arrives, or the time is up. ${reply}`
         : `Pausing for ${Math.round(minutes!)} min. End your turn now; you will be resumed then, or sooner if a message arrives. ${reply}`);

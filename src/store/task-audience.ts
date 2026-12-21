@@ -1,5 +1,6 @@
 import type { TaskRecord, ProjectPrincipalRef } from '../domain/types.js';
-import { LEVEL_AUDIENCES, holdsLevel, type CapabilityRead } from '../platform/authorization.js';
+import { LEVEL_AUDIENCES, capabilityPolicy, holdsLevel, type CapabilityRead } from '../platform/authorization.js';
+import { allows } from '../platform/capabilities.js';
 
 export interface AudienceQuery { sql: string; params: unknown[] }
 type Read<T> = Generator<AudienceQuery, T, any[]>;
@@ -70,6 +71,37 @@ export function* taskPerson(taskOrId: AudienceTask | string): Read<string | unde
   return undefined;
 }
 
+/** What a notification about a task shows (its title, a reply's or a question's
+ * words): readable to someone who holds both of what its page needs, now. */
+const TASK_PAGE_READ = ['task:read', 'task:conversation:read'] as const;
+
+/** Whether `principal` posted a message in the task's conversation: every
+ * person's message is journaled as a `conversation.message` event
+ * (KarmaxApi.publishConversationMessage). The LIKE only narrows; the author
+ * is compared exactly. */
+function* spokeIn(taskId: string, principal: string): Read<boolean> {
+  const found = yield* rows(`SELECT payload FROM events WHERE taskId=? AND type='conversation.message' AND payload LIKE ?`,
+    [taskId, `%${principal}%`]);
+  return found.some((row) => {
+    try { return JSON.parse(String(row.payload))?.message?.author === principal; } catch { return false; }
+  });
+}
+
+/** Whether `principal` may read the task's page now: the same capability
+ * policy a person's session is minted from (AuthorizationService.capabilities). */
+function* readsTask(principal: string, projectId: string): Read<boolean> {
+  const held = yield* authority(capabilityPolicy(principal, projectId));
+  return TASK_PAGE_READ.every((capability) => allows(held, capability));
+}
+
+/**
+ * The people a task's selectors name. `user:<id>` names a member of the
+ * task's organization, or someone who is not but spoke in this task and can
+ * still read it (a God or an organization's Super-administrator working in a
+ * tenant it does not belong to): they hear the answers and questions their
+ * messages led to. Never broader: a reader who never spoke there, or a speaker
+ * who can no longer read it, is nobody here.
+ */
 export function* humanAudience(taskOrId: AudienceTask | string, requested?: string[]): Read<string[]> {
   const task = typeof taskOrId === 'string' ? yield* taskMetadata(taskOrId) : taskOrId;
   if (!task) return [];
@@ -96,7 +128,8 @@ export function* humanAudience(taskOrId: AudienceTask | string, requested?: stri
         if (yield* authority(holdsLevel(`user:${member.userId}`, task.projectId, level))) users.add(member.userId);
     } else if (selector.startsWith('user:')) {
       const userId = selector.slice(5);
-      if ((yield* organizationMembers(project.organizationId)).some(member => member.userId === userId)) users.add(userId);
+      if ((yield* organizationMembers(project.organizationId)).some(member => member.userId === userId)
+        || (task.id && (yield* spokeIn(task.id, selector)) && (yield* readsTask(selector, task.projectId)))) users.add(userId);
     } else if (selector.startsWith('@team:')) {
       const params = [project.organizationId, selector.slice(6), task.projectId, task.projectId];
       let [team] = yield* rows(`SELECT id FROM teams WHERE organizationId=? AND slug=? AND (projectId=? OR projectId IS NULL)

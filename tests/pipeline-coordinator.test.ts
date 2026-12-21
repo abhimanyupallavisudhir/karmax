@@ -58,6 +58,27 @@ describe('software-dev: a permanent co-ordinator', () => {
     }
   }, 120_000);
 
+  /** pramana#231: CEO co-ordinators answered their owner, then rested, and
+   * the answer reached nobody (91 such answers in a week). */
+  it('an answer to a person before it rests reaches them as news', async () => {
+    const { taskId, handle } = await start('coordinator-answer', '@say Planned the week.', { wakeHours: 24 });
+    try {
+      await expect.poll(async () => (await view(handle)).waitingFor?.summary, { timeout: 30_000, interval: 100 }).toBe('Checks in');
+      // Its own turn answered nobody: nobody is told.
+      expect(await h.store.eventsOfType(taskId, ['task.mentioned'])).toEqual([]);
+      await handle.signal('followUp', { id: 'u-bea', role: 'user', author: 'user:bea', authorLabel: 'Bea', ts: Date.now(),
+        text: 'Which market first?\n@say India first.' });
+      await expect.poll(async () => (await view(handle)).messages.at(-1), { timeout: 30_000 })
+        .toMatchObject({ role: 'agent', to: ['user:bea'] });
+      await expect.poll(async () => (await view(handle)).waitingFor?.summary, { timeout: 30_000, interval: 100 }).toBe('Checks in');
+      expect((await h.store.eventsOfType(taskId, ['task.mentioned'])).map((e: any) => e.payload))
+        .toEqual([expect.objectContaining({ recipients: ['user:bea'], by: 'agent:do', ask: false })]);
+    } finally {
+      await handle.signal('cancel');
+      await handle.result();
+    }
+  }, 120_000);
+
   it('an ask without minutes still wakes it within its interval (#1119)', async () => {
     // One minute of 4 s: its ask waits for an answer 4 s at most.
     const { handle } = await start('coordinator-ask', '@pause :: input -- Which market first?', { wakeHours: 1 / 60, waitMinuteMs: 4_000 });
