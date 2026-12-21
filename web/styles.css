@@ -1587,18 +1587,22 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-reply.on { opacity: 1; color: var(--accent); }
 /* Its box, right under the item: one line until the person types more; a send icon and ✕. */
 .todo-item:has(> .status-reply-box, > .status-reply-sent) { flex-wrap: wrap; }
-.status-reply-box { flex-basis: 100%; display: flex; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
+.status-reply-box { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
 .status-reply-box:focus-within { border-color: var(--accent); }
 .todo-ov-item > .status-reply-box, .todo-ov-item > .status-reply-sent { margin: 0 12px 10px 41px; }
 .status-reply-input { flex: 1; min-width: 0; box-sizing: border-box; height: auto; min-height: 0; margin: 0; padding: 3px 0; border: 0; outline: none; background: none; box-shadow: none; resize: none; overflow-y: auto; color: var(--ink); font: var(--fs-13)/1.4 var(--font-ui); }
 .todo-ov-item .status-reply-input { font-size: var(--fs-14); }
-.status-reply-send, .status-reply-close { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
-.status-reply-send svg, .status-reply-close svg { width: 14px; height: 14px; }
+.status-reply-send, .status-reply-close, .status-reply-attach { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
+.status-reply-send svg, .status-reply-close svg, .status-reply-attach svg { width: 14px; height: 14px; }
 .status-reply-send { color: var(--accent); }
-.status-reply-send:hover, .status-reply-close:hover, .status-reply-send:focus-visible, .status-reply-close:focus-visible { background: var(--tint, var(--surface-2)); }
-.status-reply-close:hover { color: var(--ink); }
+.status-reply-send:hover, .status-reply-close:hover, .status-reply-attach:hover, .status-reply-send:focus-visible, .status-reply-close:focus-visible, .status-reply-attach:focus-visible { background: var(--tint, var(--surface-2)); }
+.status-reply-close:hover, .status-reply-attach:hover { color: var(--ink); }
+.status-reply-attach:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .status-reply-box[aria-busy="true"] { opacity: .6; }
-@media (pointer: coarse) { .status-reply-send, .status-reply-close { width: 36px; height: 36px; } }
+.status-reply-box[aria-busy="true"] .status-reply-attach { pointer-events: none; }
+/* Its pictures and files: a row of their own under the text, as in the message box. */
+.status-reply-box > .composer-chips { flex-basis: 100%; margin: 2px 0 4px; }
+@media (pointer: coarse) { .status-reply-send, .status-reply-close, .status-reply-attach { width: 36px; height: 36px; } }
 /* Sent: a moment's line under the item, with the way to the message. */
 .status-reply-sent { flex-basis: 100%; display: flex; align-items: center; gap: 6px; margin: 1px 0 3px 21px; color: var(--merged); font: 500 var(--fs-12)/1.5 var(--font-ui); animation: status-reply-sent 8s ease-in forwards; }
 .status-reply-sent > span::before { content: '✓ '; }
