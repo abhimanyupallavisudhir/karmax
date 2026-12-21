@@ -12992,10 +12992,52 @@ function sortVaultItems(items, selectedIds = new Set(), now = Date.now()) {
 
 function vaultItemSearchText(item) {
   return [
-    item.label, item.type, item.username, item.envVar,
-    ...(item.domains || []), ...(item.tags || []),
+    item.label, item.type, item.username, item.envVar, item.id,
+    ...(item.domains || []), ...(item.tags || []), ...vaultItemPlaces(item).map((place) => place.path),
   ].filter(Boolean).join(' ').toLowerCase();
 }
+
+// Where a vault item is kept outside tavya, to find it there: the entry of each
+// password store it is written to or mirrored from, or the password manager it
+// refers to — each as that store's own tool takes it (`pass show <path>`,
+// `op read <ref>`). A file import is a snapshot, in no store. One chip per
+// path; the stores holding it are its tooltip.
+const VAULT_STORE_NAMES = { pass: 'unix pass', 'pass-git': 'unix pass (Git)', bitwarden: 'Bitwarden', '1password': '1Password' };
+function vaultItemPlaces(item) {
+  const places = [];
+  const add = (path, store) => {
+    if (typeof path !== 'string' || !path) return;
+    const known = places.find((place) => place.path === path);
+    if (!known) places.push({ path, store });
+    else if (!known.store.split(', ').includes(store)) known.store += `, ${store}`;
+  };
+  const { source = '', externalId, externalIds } = item?.provenance || {};
+  const storeName = (name) => VAULT_STORE_NAMES[name] || name;
+  if (source.startsWith('connector:')) add(externalId, storeName(source.slice('connector:'.length)));
+  for (const [name, path] of Object.entries(externalIds || {})) add(path, storeName(name));
+  // The legacy single write-back binding names no store.
+  if (!source.startsWith('connector:') && !source.startsWith('import:') && !places.some((place) => place.path === externalId)) add(externalId, 'Password store');
+  if (item?.reference?.ref) add(item.reference.ref, item.reference.ref.startsWith('op://') ? '1Password' : 'Bitwarden');
+  return places;
+}
+
+// The item's id and its places as quiet monospace chips for a meta line, each
+// after a " · " that wraps with it (`dot: false` where a flex row spaces them);
+// a click copies one (the listener below).
+function vaultPlaceChips(item, { dot = true } = {}) {
+  return [{ path: item.id, store: 'Vault item id' }, ...vaultItemPlaces(item)].map(({ path, store }) => {
+    const chip = `<button type="button" class="vault-place mono" data-copy-place="${esc(path)}" title="${esc(store)}" aria-label="Copy ${esc(store)}: ${esc(path)}">${esc(path)}</button>`;
+    return dot ? ` <span class="vault-place-at">·&nbsp;${chip}</span>` : chip;
+  }).join('');
+}
+document.addEventListener('click', (event) => {
+  const chip = event.target?.closest?.('[data-copy-place]');
+  if (!chip) return;
+  // Inside a row's <label> or a clickable row: copy, and nothing else.
+  event.preventDefault();
+  event.stopPropagation();
+  copyToClipboard(chip.dataset.copyPlace).then(() => toast('Copied'), () => toast('Could not copy', true));
+});
 
 // The keyboard of the vault credential dialogs, as in the other pickers: focus
 // stays in the search box while ↑/↓ move a highlighted row (kept in view); from a
@@ -13081,7 +13123,7 @@ function openVaultGrantPicker(items, selectedIds, policyOverrides, onApply, { si
                 <input type="${single ? 'radio' : 'checkbox'}" ${single ? 'name="vault-grant-pick"' : ''} class="vault-grant-pick" value="${esc(item.id)}" ${selectedIds.has(item.id) ? 'checked' : ''} />
                 <span class="vault-grant-item-text">
                   <span>${esc(item.label)}</span>
-                  <span class="vault-grant-meta mono">${esc(item.type)}${item.username ? ` · ${esc(item.username)}` : ''}${item.domains?.length ? ` · ${esc(item.domains.join(', '))}` : ''}</span>
+                  <span class="vault-grant-meta mono">${esc(item.type)}${item.username ? ` · ${esc(item.username)}` : ''}${item.domains?.length ? ` · ${esc(item.domains.join(', '))}` : ''}${vaultPlaceChips(item)}</span>
                 </span>
               </label>
               ${single ? '' : `<span class="vault-grant-policies">
@@ -39561,7 +39603,7 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
           <span class="vm-icon" title="${esc(i.type)}" aria-hidden="true">${VAULT_TYPE_ICON[i.type] || VAULT_TYPE_ICON.login}</span>
           <span class="vm-main">
             <span class="vm-label">${esc(i.label)}${ownerBadge(i)}${sourceBadge(i.provenance?.source)}</span>
-            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
+            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${vaultPlaceChips(i)}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
           </span>
           <span class="vm-cols">
             <select class="vi-pol-use" aria-label="Blind use" title="${esc(POL_USE_TIP)}" ${i.canManage !== true ? 'disabled' : ''}>${['auto', 'ask'].map((v) => `<option ${i.policy?.use === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
@@ -42851,7 +42893,7 @@ function personalItemRow(item) {
   const sites = [...(item.domains || []), item.username].filter(Boolean).join(' · ');
   const attr = `data-pi="${esc(item.id)}"`;
   return `<div class="setting-row personal-row" ${attr}>
-    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span>${sites ? `<span class="personal-sites setting-muted" title="${esc(sites)}">${esc(sites)}</span>` : ''}</span></span>
+    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span><span class="personal-sites setting-muted">${sites ? `<span title="${esc(sites)}">${esc(sites)}</span>` : ''}${vaultPlaceChips(item, { dot: false })}</span></span></span>
     <span class="setting-value">${personalSharingSelects(item.sharing, attr)}${personalPeopleHtml(item.sharing, attr, item.peopleNames)}</span>
     <span class="setting-actions">
       ${item.fields?.length ? `<button type="button" class="btn sm icon-btn" ${attr} data-pi-reveal aria-label="Show ${esc(item.label)}" title="Show the secret">👁</button>` : ''}

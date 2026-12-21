@@ -207,3 +207,67 @@ it.runIf(process.env.KARMAX_TEST_PASS_INTEROP === '1')('round-trips pass-otp and
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 90000);
+
+/** Where tavya's write-back puts a login's TOTP, read by the real `pass otp`
+ * (pass-otp takes the first line whose first word starts `otpauth://`) and
+ * `gopass otp`, for a login with a password, a note and a TOTP. */
+it.runIf(process.env.KARMAX_TEST_PASS_INTEROP === '1')('a written-back login with a password, a note and a TOTP: what pass otp and gopass otp read', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-pass-otp-'));
+  const gpgHome = path.join(root, 'gnupg');
+  fs.mkdirSync(gpgHome, { mode: 0o700 });
+  const env = { ...process.env, GNUPGHOME: gpgHome, GOPASS_HOMEDIR: path.join(root, 'gopass-home'),
+    XDG_CONFIG_HOME: path.join(root, 'config'), XDG_DATA_HOME: path.join(root, 'data'), XDG_CACHE_HOME: path.join(root, 'cache'),
+    PASSWORD_STORE_DIR: path.join(root, 'store'), PASSWORD_STORE_ENABLE_EXTENSIONS: 'true' };
+  const run = (cmd: string, args: string[], input?: string) => execFileSync(cmd === 'gopass' ? process.env.GOPASS_BIN || cmd : cmd, args,
+    { env, input, encoding: 'utf8', timeout: 30000, stdio: ['pipe', 'pipe', 'pipe'] });
+  const reads = (cmd: string, args: string[]) => { try { return run(cmd, args).trim(); } catch { return undefined; } };
+  try {
+    run('gpg', ['--batch', '--passphrase', '', '--quick-generate-key', 'Otp <otp@example.invalid>', 'rsa2048', 'encr', '0']);
+    const fingerprint = run('gpg', ['--with-colons', '--list-secret-keys']).split('\n').find(l => l.startsWith('fpr:'))!.split(':')[9]!;
+    run('pass', ['init', fingerprint]);
+    run('gopass', ['config', 'mounts.path', env.PASSWORD_STORE_DIR]);
+    run('gopass', ['config', 'core.autosync', 'false']);
+    const local = new PassConnector(async (cmd, args, opts) => execFileSync(cmd, args,
+      { env: { ...env, ...opts?.env }, input: opts?.input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }), env.PASSWORD_STORE_DIR);
+    const seed = 'JBSWY3DPEHPK3PXP';
+    const codes = () => { const now = Date.now(); return [totpCode(seed, now - 1000), totpCode(seed, now), totpCode(seed, now + 1000)]; };
+    const login = (id: string, secrets: Record<string, string>, username?: string) => local.push({ externalId: `tavya/${id}.login`, type: 'login',
+      label: id, ...(username ? { username } : {}), fields: Object.keys(secrets) as never, secrets: { password: 'pw-1', ...secrets, totp: seed } });
+
+    // A plain note (or none, just the username): the URI is appended as its own
+    // line, so both tools read it, also after the TOTP and the note are rotated.
+    for (const [id, secrets] of [['vi_plain', { note: 'Recovery codes: 1111 2222\n' }], ['vi_user', {}]] as const) {
+      const { externalId } = await login(id, secrets, 'owner@example.test');
+      expect(run('pass', ['show', externalId]).split('\n')[0]).toBe('pw-1');
+      expect(codes()).toContain(reads('pass', ['otp', externalId]));
+      expect(codes()).toContain(reads('gopass', ['otp', '-o', externalId]));
+      await local.updateSecret(externalId, 'totp', seed);
+      await local.updateSecret(externalId, 'note', 'Rotated note\n');
+      expect(codes()).toContain(reads('pass', ['otp', externalId]));
+      expect(codes()).toContain(reads('gopass', ['otp', '-o', externalId]));
+    }
+
+    // A YAML note (gopass's `---` front matter): the URI goes in as a `totp:`
+    // key, which gopass reads and pass-otp does not ("OTP secret not found").
+    // This asserts today's gap; a fix flips the pass-otp line.
+    const yaml = await login('vi_yaml', { note: '---\nusername: alice\n' });
+    expect(run('pass', ['show', yaml.externalId])).toContain(`totp: otpauth://totp/`);
+    expect(codes()).toContain(reads('gopass', ['otp', '-o', yaml.externalId]));
+    expect(reads('pass', ['otp', yaml.externalId])).toBeUndefined();
+
+    // The proposed layout for that case: the bare URI on line two, before the
+    // `---`. Both tools read the TOTP, gopass keeps the YAML fields, and
+    // tavya's own reader still finds password and TOTP.
+    const proposed = `pw-1\notpauth://totp/tavya?secret=${seed}\n---\nusername: alice\n`;
+    run('pass', ['insert', '-m', '-f', 'tavya/vi_proposed.login'], proposed);
+    expect(codes()).toContain(reads('pass', ['otp', 'tavya/vi_proposed.login']));
+    expect(codes()).toContain(reads('gopass', ['otp', '-o', 'tavya/vi_proposed.login']));
+    expect(reads('gopass', ['show', '-o', 'tavya/vi_proposed.login', 'username'])).toBe('alice');
+    const parsed = (await local.pull(['tavya/vi_proposed.login'])).items[0]!;
+    expect(parsed.secrets.password).toBe('pw-1');
+    expect(parsed.secrets.totp).toBe(`otpauth://totp/tavya?secret=${seed}`);
+  } finally {
+    try { run('gpgconf', ['--kill', 'gpg-agent']); } catch { /* none started */ }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 90000);
