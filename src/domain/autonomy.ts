@@ -435,12 +435,15 @@ export function nextPreset(preset: Preset): Preset | undefined {
 export const presetNeedsAuthorizer = (preset: Preset, kind?: ScopeKind) => !isOrgScope(kind) && ROWS.some((row) => PRESETS[preset][row] === 'authorizer');
 
 const CELL_PHRASE: Record<Cell, string> = { do: 'Do', authorizer: 'Authorizer', ask: 'Ask me' };
+/** An organization's or project's cells, as its Settings names them: its Authorizer is the Approver; Ask asks people. */
+const ORG_CELL_PHRASE: Record<Cell, string> = { do: 'Do', authorizer: 'Approver', ask: 'Ask' };
 /** One line saying which rows change between two tables, grouped by their new cell ("Sensitive places, Security, Lending access: Authorizer"). */
-export function tableDiff(from: Table, to: Table): string {
+export function tableDiff(from: Table, to: Table, kind?: ScopeKind): string {
+  const phrase = kind && isOrgScope(kind) ? ORG_CELL_PHRASE : CELL_PHRASE;
   const groups = new Map<Cell, Row[]>();
   for (const row of ROWS) if (from[row] !== to[row]) groups.set(to[row], [...(groups.get(to[row]) ?? []), row]);
   if (!groups.size) return 'Nothing changes';
-  return [...groups].map(([cell, rows]) => `${rows.map((row) => ROW_LABELS[row]).join(', ')}: ${CELL_PHRASE[cell]}`).join(' · ');
+  return [...groups].map(([cell, rows]) => `${rows.map((row) => ROW_LABELS[row]).join(', ')}: ${phrase[cell]}`).join(' · ');
 }
 
 /** One line for a change in the history ("Preset: Balanced → Delegated", "Exception: shop.example · Money · Do"). */
@@ -456,12 +459,12 @@ export function changeSummary(before: AutonomySettings | undefined, after: Auton
     return label(before) === label(after) ? 'No change' : `Preset: ${label(before)} → ${label(after)}`;
   }
   if (before.preset !== after.preset) parts.push(`Preset: ${PRESET_LABELS[before.preset]} → ${PRESET_LABELS[after.preset]}`);
-  const diff = tableDiff(tableOf(before), tableOf(after));
+  const diff = tableDiff(tableOf(before), tableOf(after), after.scope?.kind);
   if (diff !== 'Nothing changes' && before.preset === after.preset) parts.push(diff);
   const ids = new Set(before.exceptions.map((e) => e.id));
   const kept = new Set(after.exceptions.map((e) => e.id));
   const rows = (e: AutonomySettings['exceptions'][number]) => e.rows === '*' ? 'Everything' : e.rows.map((row) => ROW_LABELS[row]).join(', ');
-  for (const e of after.exceptions) if (!ids.has(e.id)) parts.push(`Exception: ${e.place.key} · ${rows(e)} · ${CELL_LABELS[e.cell]}`);
+  for (const e of after.exceptions) if (!ids.has(e.id)) parts.push(`Exception: ${e.place.key} · ${rows(e)} · ${e.cell !== 'block' && after.scope && isOrgScope(after.scope.kind) ? ORG_CELL_PHRASE[e.cell] : CELL_LABELS[e.cell]}`);
   for (const e of before.exceptions) if (!kept.has(e.id)) parts.push(`Exception removed: ${e.place.key} · ${rows(e)}`);
   if (before.burstBrake !== after.burstBrake) parts.push(`Burst brake ${after.burstBrake ? 'on' : 'off'}`);
   if ((before.newMembers ?? DEFAULT_PRESET) !== (after.newMembers ?? DEFAULT_PRESET))
@@ -472,7 +475,7 @@ export function changeSummary(before: AutonomySettings | undefined, after: Auton
 
 /** The preview of switching presets, as the card shows it. */
 export function presetPreview(settings: Pick<AutonomySettings, 'preset' | 'cells'> & { scope?: { kind: ScopeKind } }, to: Preset): string {
-  return tableDiff(tableOf(settings), presetTable(to, settings.scope?.kind));
+  return tableDiff(tableOf(settings), presetTable(to, settings.scope?.kind), settings.scope?.kind);
 }
 
 // ── validation ─────────────────────────────────────────────────────────────

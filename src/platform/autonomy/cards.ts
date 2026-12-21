@@ -72,7 +72,7 @@ export async function requestCard(store: { kvGet(key: string): Promise<string | 
   if (!(raw.kind in REQUEST_CARD_KINDS)) return undefined;
   const kind = raw.kind as RequestCardKind;
   const r = raw.request;
-  const open = r.status === undefined || r.status === 'pending' || r.status === 'open' || r.status === 'needs_connection';
+  const open = r.status === undefined || r.status === 'pending' || r.status === 'open' || r.status === 'needs_connection' || r.status === 'pending_approval'; // (a payment's)
   const base = { kind, id: r.id, open, ...(r.taskId ? { taskId: r.taskId } : {}), ...(r.organizationId ? { organizationId: r.organizationId } : {}) };
   if (kind === 'credential') {
     // An organization's or project's item: kept like the other requests'.

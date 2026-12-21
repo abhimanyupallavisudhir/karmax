@@ -34324,6 +34324,7 @@ function settingsView(proj) {
     ${paymentsCard('project')}
     <div class="settings-section-title" id="project-people"><div>People &amp; authorization</div></div>
     <div class="card"><div id="project-access">Loading…</div></div>
+    <div class="card" id="project-autonomy"><div class="setting-row setting-muted">Loading…</div></div>
     <div class="card"><div id="project-conversation-sharing">Loading…</div></div>
     ${proj.coordinator ? '' : '<div class="card"><div id="project-public-access">Loading…</div></div>'}
     <div class="settings-section-title" id="project-workflows"><div>Workflows ${policyTip(`The recipes this project's tasks run on, and their versions. New tasks start on the version chosen here; running tasks keep the version they started on. Latest follows platform releases.`)}</div></div>
@@ -34726,24 +34727,103 @@ async function hydrateOrganizationRelays(organizationId) {
   } catch (error) { paneError(box, error, () => hydrateOrganizationRelays(organizationId)); }
 }
 
-// Whether members' Lending: Do approves here ("Approve all I hold" before; wiki features/task-authorizer). Off stops it at once.
-async function hydrateOrganizationAutoApprove(organizationId) {
-  const box = $('#organization-auto-approve');
+// ── An organization's or project's Autonomy (wiki features/autonomy § Organizations and projects) ──
+// What agents may do with the organization's things (its cards, vault items, access, a project's apps) without a
+// check: the same rows and presets as Profile → Autonomy, its Approver for Authorizer, people with the authority
+// for Ask. A project's is never looser than its organization's ("Same as organization" adds nothing).
+const SCOPE_AUTONOMY_ROWS = [
+  ['read', 'Read and browse', 'Reading through the organization’s and its projects’ app accounts.'],
+  ['act', 'Act', 'Sending, posting and changing things through those accounts.'],
+  ['sensitive', 'Sensitive places', 'Those accounts in email, banking, payment, password, government and health apps.'],
+  ['security', 'Security', 'Seeing the secret of an organization’s or project’s vault item; account and sharing settings.'],
+  ['money', 'Money', 'Paying with the organization’s or a project’s cards. Never beyond a task’s budget; never the Approver’s to decide.'],
+  ['lending', 'Lending access', 'Giving tasks permissions and repository access no member lends them. Members whose Lending is Do still lend what they hold, unless this says Ask.'],
+];
+const SCOPE_AUTONOMY_CELLS = [['do', 'Do', 'Agents go ahead without a check.'],
+  ['authorizer', 'Approver', 'The project’s Approver decides (else the organization’s); without one, people do.'],
+  ['ask', 'Ask', 'People with the authority decide; the Approver doesn’t.']];
+const SCOPE_AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read with the organization’s things and ask before anything else.'],
+  ['balanced', 'Balanced', 'Agents read and act through its apps; sensitive places, security, money and lending ask.'],
+  ['delegated', 'Delegated', 'Like Balanced, but the Approver decides sensitive places, security and lending. Money still asks.'],
+  ['full', 'Full', 'Agents do everything, money within each task’s budget; the Approver decides security and lending.']];
+const SCOPE_STRICTNESS = { do: 0, authorizer: 1, ask: 2, block: 3 };
+const NEW_MEMBER_TIP = 'The Autonomy new members start with. It is theirs to change, and never changes anyone already here.';
+async function hydrateScopeAutonomy(kind, id) {
+  const box = $(kind === 'organization' ? '#organization-autonomy' : '#project-autonomy');
   if (!box) return;
-  const url = `/api/organizations/${encodeURIComponent(organizationId)}/auto-approve`;
+  const base = `/api/${kind === 'organization' ? 'organizations' : 'projects'}/${encodeURIComponent(id)}/autonomy`;
+  let view, history;
   try {
-    const settings = await api(url);
-    if (!box.isConnected) return;
-    box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-auto-approve-toggle">Automatic approvals</label>
-      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow automatic approvals" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members whose Autonomy says Lending: Do get their own tasks’ requests approved automatically, within what they hold, including GitHub access to repositories they’re an admin of. Off stops it at once: Lending asks them.')}</span></div>`;
-    const input = box.querySelector('input');
-    input.onchange = async () => {
-      input.disabled = true;
-      try { const saved = await api(url, { method: 'PUT', body: JSON.stringify({ allowed: input.checked }) }); S.autoApprove = undefined; toast(saved.allowed ? 'Automatic approvals allowed' : 'Automatic approvals off'); }
-      catch (error) { input.checked = !input.checked; toast(error.message, true); }
-      finally { input.disabled = false; }
-    };
-  } catch (error) { paneError(box, error, () => hydrateOrganizationAutoApprove(organizationId)); }
+    [view, { changes: history = [] } = {}] = await Promise.all([
+      api(base).then((r) => kind === 'project' ? r.table : r), api(`${base}/history?limit=10`).catch(() => ({}))]);
+  } catch (error) { paneError(box, error, () => hydrateScopeAutonomy(kind, id)); return; }
+  if (!box.isConnected || !view?.table) return;
+  // A redraw keeps what was open (Customize, History).
+  const opened = { customize: box.querySelector('.autonomy-customize')?.open, history: box.querySelector('.autonomy-history')?.open };
+  const refresh = () => hydrateScopeAutonomy(kind, id);
+  const undo = async (version) => {
+    try { await api(`${base}/undo`, { method: 'POST', body: JSON.stringify({ version }) }); toast('Undone'); }
+    catch (error) { toast(plainError(error), true); }
+    await refresh();
+  };
+  const save = async (body, done = 'Saved', method = 'PATCH') => {
+    try {
+      const before = view.version || 0;
+      const after = await api(base, { method, body: JSON.stringify(method === 'PATCH' ? { ...body, version: before } : body) });
+      const version = (after.table && kind === 'project' && method === 'POST' ? after.table : after).version || 0;
+      toast(done, false, version > before ? { label: 'Undo', fn: () => undo(version) } : undefined);
+    } catch (error) { toast(plainError(error), true); }
+    await refresh();
+  };
+  const project = kind === 'project';
+  const org = view.organization?.table;
+  const shown = project ? view.effective : view.table;
+  const off = view.canEdit ? '' : ' disabled';
+  // Do on Security or Lending is an owner's alone; a project's cell never looser than its organization's.
+  const cellSelect = (row, label) => `<select class="personal-select" data-scope-cell="${row}" aria-label="${esc(label)}"${off}>${
+    SCOPE_AUTONOMY_CELLS.filter(([cell]) => !(row === 'money' && cell === 'authorizer')).map(([cell, word, tip]) => {
+      const ownerOnly = cell === 'do' && (row === 'security' || row === 'lending') && !view.owner && shown[row] !== 'do';
+      const looser = project && org && SCOPE_STRICTNESS[cell] < SCOPE_STRICTNESS[org[row]];
+      const why = looser ? `The organization’s table says ${SCOPE_AUTONOMY_CELLS.find(([c]) => c === org[row])?.[1] || org[row]}` : ownerOnly ? 'Only an owner can set this' : tip;
+      return `<option value="${cell}" title="${esc(why)}"${cell === shown[row] ? ' selected' : ''}${looser || ownerOnly ? ' disabled' : ''}>${word}</option>`;
+    }).join('')}</select>`;
+  const inherit = project && view.inherit;
+  const presetButtons = [...(project ? [['inherit', 'Same as organization', `Follows the organization’s table (${SCOPE_AUTONOMY_PRESETS.find(([p]) => p === view.organization?.preset)?.[1] || 'Full'}) and adds nothing.`]] : []), ...SCOPE_AUTONOMY_PRESETS];
+  const pressed = (value) => value === 'inherit' ? !!inherit : !inherit && view.preset === value;
+  const presets = `<span class="segmented" role="group" aria-label="${esc(project ? 'Project autonomy preset' : 'Organization autonomy preset')}">${presetButtons.map(([value, label, tip]) =>
+    `<button type="button" data-scope-preset="${value}" aria-pressed="${pressed(value)}" title="${esc(value === 'full' && project ? `${tip} The project runs itself: a CEO plans the work and its Approver decides requests.` : tip)}"${off}>${label}</button>`).join('')}</span>${
+    view.customized ? '<span class="autonomy-customized">· customized</span>' : ''}`;
+  const table = `<div class="autonomy-table">${SCOPE_AUTONOMY_ROWS.map(([row, label, tip]) => `<span>${esc(label)} ${policyTip(tip)}</span>${cellSelect(row, label)}`).join('')}</div>`;
+  const warning = view.warning ? `<div class="scope-autonomy-warning" role="note">${esc(view.warning)}${view.backer ? ` <span class="setting-muted">· ${esc(view.backer)}</span>` : ''}</div>` : '';
+  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task(?:-agent)?:/.test(by) ? 'An agent' : by.startsWith('user:') ? 'A member' : by.startsWith('organization:') ? 'New member' : by;
+  const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
+      <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' && view.canEdit ? `<button type="button" class="btn sm" data-scope-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
+  const newMembers = project ? '' : `<div class="setting-row"><label class="setting-label" for="scope-new-members">Preset for new members ${policyTip(NEW_MEMBER_TIP)}</label>
+      <span class="setting-value"><select class="personal-select" id="scope-new-members" data-scope-new-members${off}>${AUTONOMY_PRESETS.map(([value, label]) =>
+        `<option value="${value}"${value === view.newMembers ? ' selected' : ''}>${label}</option>`).join('')}</select></span><span class="setting-actions"></span></div>`;
+  box.innerHTML = `<div class="setting-rows autonomy-pane scope-autonomy" data-scope-autonomy="${kind}">
+    <div class="setting-row"><span class="setting-label">Autonomy ${policyTip(project
+      ? 'What agents do with this project’s things and the organization’s without a check. Never looser than the organization’s; a task can be stricter.'
+      : 'What agents do with the organization’s things (its cards, vault items, access and apps) without a check, in every task. Members’ own Autonomy never loosens it; a task can be stricter.')}</span>
+      <span class="setting-value">${presets}</span><span class="setting-actions"></span></div>
+    ${warning}${newMembers}
+    <div class="autonomy-more">
+      <details class="autonomy-customize"${opened.customize ?? (view.customized || view.warning) ? ' open' : ''}><summary>Customize table</summary>${table}</details>
+      ${changes ? `<details class="browser-log autonomy-history"${opened.history ? ' open' : ''}><summary>History</summary>${changes}</details>` : ''}
+    </div></div>`;
+  box.querySelectorAll('[data-scope-preset]').forEach((button) => button.addEventListener('click', () => {
+    const preset = button.dataset.scopePreset;
+    if (button.getAttribute('aria-pressed') === 'true' && !view.customized) return;
+    const label = button.textContent;
+    if (!project) return void save({ preset }, `Autonomy: ${label}`);
+    if (preset === 'full' && !confirm('Make this project run itself? A CEO plans its work and its Approver decides requests. Spending starts at a $50 budget.')) return;
+    void save({ preset }, `Autonomy: ${label}`, 'POST');
+  }));
+  box.querySelectorAll('[data-scope-cell]').forEach((select) => select.addEventListener('change', () =>
+    save({ cells: { ...Object.fromEntries(SCOPE_AUTONOMY_ROWS.map(([row]) => [row, (inherit ? org : view.table)?.[row] ?? shown[row]])), [select.dataset.scopeCell]: select.value } },
+      `${SCOPE_AUTONOMY_ROWS.find(([row]) => row === select.dataset.scopeCell)?.[1]}: ${SCOPE_AUTONOMY_CELLS.find(([cell]) => cell === select.value)?.[1]}`)));
+  box.querySelector('[data-scope-new-members]')?.addEventListener('change', (event) => save({ newMembers: event.target.value }, 'New members’ preset saved'));
+  box.querySelectorAll('[data-scope-undo]').forEach((button) => button.addEventListener('click', () => undo(Number(button.dataset.scopeUndo))));
 }
 
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
@@ -35890,6 +35970,7 @@ function wireSettingsView(proj) {
   wireVaultCards(proj.organizationId, { projectId: proj.id });
   hydrateProjectConnections(proj);
   hydrateConversationSharing('project', proj.id);
+  hydrateScopeAutonomy('project', proj.id);
   hydratePublicAccess('project', proj.id);
   hydrateAvatarAvailability('project', proj.id);
   hydrateProjectSecrets(proj);
@@ -38158,7 +38239,7 @@ function askAlwaysHtml(shortcuts) {
   // A preset switch is confirmed in place (its first click shows what changes); Delegated without an Authorizer leads to choosing one.
   const item = (s) => s.needsAuthorizer
     ? `<a role="menuitem" class="ask-always-item" href="${esc(profileRoute())}#autonomy" data-spa title="${esc(conceptText('avatar'))}">${esc(s.label)}</a>`
-    : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.route?.body?.request ? ` data-ask-body="${esc(JSON.stringify(s.route.body))}"` : ''}${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
+    : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.route?.body?.request ? ` data-ask-body="${esc(JSON.stringify(s.route.body))}"${s.route.path ? ` data-ask-path="${esc(s.route.path)}"` : ''}` : ''}${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
       s.preview && s.kind !== 'preset' ? `<span class="ask-always-preview">${esc(s.preview)}</span>` : ''}</button>`;
   return shortcuts?.length ? `<details class="ask-always"><summary class="btn sm" title="Allow this from now on">Always ▾</summary><div class="ask-always-menu" role="menu">${
     shortcuts.map(item).join('')}</div></details>` : '';
@@ -38265,13 +38346,15 @@ function wireAskShortcuts(root, onDone) {
       try {
         // A request's card ({request, id, …}) changes the table; its own Allow once then answers it, through its surface's route.
         const body = button.dataset.askBody ? JSON.parse(button.dataset.askBody) : { card: card.dataset.askCard, task: card.dataset.askTask, kind: button.dataset.askShortcut };
-        const done = await api('/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify(body) });
+        const done = await api(button.dataset.askPath || '/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify(body) });
         if (done.allowOnce) {
           card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
           (card.querySelector('[data-ask-once]') || card.querySelector('.btn.primary:not([data-ask-shortcut])'))?.click();
         }
         toast('Done', false, { label: 'Undo', fn: async () => {
-          try { await api('/api/user/autonomy/undo', { method: 'POST', body: JSON.stringify({ version: done.undo }) }); toast('Undone'); }
+          // An organization's or project's card changed that table: Undo there.
+          const table = done.scope ? `/api/${done.scope.kind === 'organization' ? 'organizations' : 'projects'}/${encodeURIComponent(done.scope.id)}/autonomy` : '/api/user/autonomy';
+          try { await api(`${table}/undo`, { method: 'POST', body: JSON.stringify({ version: done.undo }) }); toast('Undone'); }
           catch (error) { toast(plainError(error), true); }
         } });
         await onDone?.(card);
@@ -45429,7 +45512,8 @@ function organizationView() {
       </select></span></div>
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
       <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div>
-      <div id="organization-auto-approve"><div class="setting-row setting-muted">Loading…</div></div></div></div>
+</div></div>
+    <div class="card" id="organization-autonomy"><div class="setting-row setting-muted">Loading…</div></div>
     <div class="card"><div class="setting-rows" id="organization-public-access"><div class="setting-row setting-muted">Loading…</div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code" data-search="resources"><div>Infrastructure</div></div>
@@ -45559,7 +45643,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
     hydratePublicAccess('organization', organizationId);
     hydrateEarlyAccess(organizationId);
     hydrateOrganizationRelays(organizationId);
-    hydrateOrganizationAutoApprove(organizationId);
+    hydrateScopeAutonomy('organization', organizationId);
     hydrateAskTarget(organizationId);
     hydrateAvatarAvailability('organization', organizationId);
     void hydrateBrowserAvailability(organizationId);

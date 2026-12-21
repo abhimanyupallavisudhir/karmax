@@ -249,7 +249,7 @@ export function orgShortcutsFor(settings: AutonomySettings, action: Action, judg
   const ownerOnly = OWNER_DO_ROWS.includes(action.row);
   if (!ownerOnly && action.place && !placeKeyProblem({ kind: action.place.kind, key: action.place.key.toLowerCase() })) out.push({ kind: 'here', label: hereLabel(action) });
   const looser = looserCell(action.row, tableOf(settings)[action.row], judge);
-  if (looser && !(looser === 'do' && ownerOnly)) out.push({ kind: 'kind', label: `${ROW_LABELS[action.row]}: ${looser === 'do' ? 'always allow' : 'the judge decides'}` });
+  if (looser && !(looser === 'do' && ownerOnly)) out.push({ kind: 'kind', label: `${ROW_LABELS[action.row]}: ${looser === 'do' ? 'always allow' : 'the Approver decides'}` });
   const next = nextPreset(settings.preset);
   if (next) out.push({ kind: 'preset', label: `Switch to ${PRESET_LABELS[next]}`, preview: presetPreview(settings, next) });
   return out;

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { BudgetService, MockPaymentProvider, PaymentRegistry } from '../src/autonomy/payments.js';
 import { autonomyFor, budgetLeft, createAutonomy, useAutonomy } from '../src/platform/autonomy/index.js';
-import { keptCard } from '../src/platform/autonomy/cards.js';
+import { keptCard, requestCard } from '../src/platform/autonomy/cards.js';
 import { ORG_PRESETS, PRESETS_ORDER, type Preset } from '../src/domain/autonomy.js';
 import { storeBackends } from './helpers/store-backends.js';
 
@@ -46,6 +46,8 @@ describe.each(storeBackends)('organization and project cards on decide() ($name)
         expect(paid).toMatchObject({ status: 'needs_approval', cardId: card.id });
         expect(paid.ownerUserId).toBeUndefined();
         expect(await keptCard(f.store, 'spend', paid.requestId!)).toMatchObject({ row: 'money', decider: 'organization', owner: f.org, scope: { kind: 'organization', id: f.org } });
+        // Its card is open while it waits (Always ▾ is offered on it).
+        expect(await requestCard(f.store, { kind: 'spend', request: await f.store.getPaymentSpendRequest(paid.requestId!) })).toMatchObject({ open: true, decider: 'organization' });
         // The budget's release loop never lets it go: people decide it.
         expect(await f.budget.reconcileTask(f.ctx(t.id))).toEqual([]);
         // One card per intent: the same payment is the same request.

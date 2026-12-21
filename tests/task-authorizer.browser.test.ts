@@ -1,7 +1,7 @@
 // A task's Authorizer in the shipped console (wiki features/task-authorizer):
 // the chip field in the task form, Task defaults and a started task's
 // Parameters (saved at once); Lending: Do in Profile → Autonomy ("Approve all
-// I hold" before) and the organization's switch that turns it off; a request card's line for the fallback and for an
+// I hold" before) and the organization's Lending row that turns it off (its switch before); a request card's line for the fallback and for an
 // automatic approval with Revoke. On a desktop and a phone. Screens land in
 // design/task-authorizer/ when SHOTS=1.
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
@@ -79,21 +79,21 @@ for (const device of [
       await shoot(page, `${device.name}-profile-lending`, '#profile-autonomy');
     });
 
-    await step('the organization switch: on by default; off says so on the person’s Autonomy', async () => {
+    await step('the organization’s Lending (its switch before): Approver by default; Ask says so on the person’s Autonomy', async () => {
       await page.goto(`${g.url}/acme/settings#settings-people`);
-      const toggle = page.locator('#organization-auto-approve-toggle');
-      await toggle.waitFor({ state: 'attached' });
-      expect(await toggle.isChecked()).toBe(true);
-      await page.locator('#organization-auto-approve').evaluate((box) => (box as unknown as { scrollIntoView(o: unknown): void }).scrollIntoView({ block: 'center' }));
-      await page.waitForTimeout(300);
-      if (await page.locator('#organization-auto-approve').isVisible()) await shoot(page, `${device.name}-organization-switch`, '#organization-auto-approve');
-      await toggle.evaluate((input) => (input as unknown as { click(): void }).click());
+      const pane = page.locator('[data-scope-autonomy="organization"]');
+      await pane.waitFor();
+      await pane.locator('summary', { hasText: 'Customize table' }).click();
+      const lending = pane.locator('[data-scope-cell="lending"]');
+      expect(await lending.inputValue()).toBe('authorizer');
+      await lending.selectOption('ask');
       await expect.poll(() => g.store.kvGet(autoApproveOrganizationKey(organization.id))).toBe('disabled');
       await page.goto(`${g.url}/profile#autonomy`);
       const section = page.locator('#profile-autonomy [data-personal="auto-approve"]');
       await expect.poll(() => section.innerText(), { timeout: 10_000 }).toMatch(/Automatic approvals off/);
       await shoot(page, `${device.name}-profile-disabled`, '#profile-autonomy [data-personal="auto-approve"]');
-      await g.store.kvDelete(autoApproveOrganizationKey(organization.id));
+      await consoleRequest(context, g.url, 'PATCH', `/api/organizations/${organization.id}/autonomy`, { cells: { lending: 'authorizer' } });
+      expect(await g.store.kvGet(autoApproveOrganizationKey(organization.id))).toBeUndefined();
     });
 
     await step('a started task: its Authorizer on Parameters, and a request card for each route', async () => {

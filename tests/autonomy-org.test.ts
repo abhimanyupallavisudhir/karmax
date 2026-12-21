@@ -162,7 +162,7 @@ describe('decide() on an organization’s things', () => {
       expect([row, v.shortcuts.map((s) => s.kind)]).toEqual([row, []]);
       const asking = verdictOf([orgTable('balanced')], orgAction(row, { place: { kind: 'item', key: 'vi_org' } }), { org: { tables: [], judge: 'j' } }) as Extract<Verdict, { verdict: 'ask' }>;
       // Ask → the judge decides is offered; never Do.
-      expect([row, asking.shortcuts.map((s) => s.label)]).toEqual([row, [`${row === 'security' ? 'Security' : 'Lending access'}: the judge decides`, 'Switch to Delegated']]);
+      expect([row, asking.shortcuts.map((s) => s.label)]).toEqual([row, [`${row === 'security' ? 'Security' : 'Lending access'}: the Approver decides`, 'Switch to Delegated']]);
     }
     // Both tables ask: no single table to change.
     const tie = verdictOf([careful, projectTable('careful')], orgAction('act')) as Extract<Verdict, { verdict: 'ask' }>;
