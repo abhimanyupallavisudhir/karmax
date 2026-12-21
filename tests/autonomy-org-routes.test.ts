@@ -188,6 +188,32 @@ describe('a project’s table', () => {
     await f.call('POST', route(), { cookie: f.cookie }, { preset: 'inherit' });
   });
 
+  it('setting up a project that runs itself judges the loosening inside its write: a tightening landing meanwhile is kept (review #1460)', async () => {
+    const me = { cookie: f.cookie };
+    expect((await f.call('POST', route(), me, {})).status).toBe(200);
+    const tables = autonomyFor(f.g.store).deps.tables;
+    const full = await tables.get({ kind: 'project', id: f.site.id });
+    // A person tightens it; the agent's check then reads the Full it saw before (the race), its write must not undo the tightening.
+    await f.call('PATCH', route(), me, { cells: { act: 'ask' } });
+    const get = tables.get.bind(tables);
+    let stale = true;
+    (tables as any).get = async (scope: { kind: string; id: string }) => scope.kind === 'project' && stale ? (stale = false, full) : get(scope as never);
+    const { bearer } = await agent(['project:read', 'project:settings:write', 'task:read']);
+    try { expect((await f.call('POST', route(), { bearer }, {})).status).toBe(403); } finally { (tables as any).get = get; }
+    forget();
+    expect((await f.call('GET', route())).body.table.table).toMatchObject({ act: 'ask' });
+    await f.call('POST', route(), me, { preset: 'inherit' });
+  });
+
+  it('a project with no organization (older rows) is the personal organization’s, as the store lists it (rowToProject maps it; review #1460)', async () => {
+    const old = await f.g.store.createProject('Old', {});
+    await (f.g.store as any).db.prepare('UPDATE projects SET organizationId = NULL WHERE id = ?').run(old.id);
+    const { AutonomyRoutes } = await import('../src/gateway/autonomy-routes.js');
+    const routes = new AutonomyRoutes({ store: f.g.store, autonomy: autonomyFor(f.g.store) } as never);
+    expect(await (routes as any).organizationOf({ kind: 'project', id: old.id })).toBe('org_personal');
+    expect(await (routes as any).organizationOf({ kind: 'project', id: 'proj_gone' })).toBeUndefined();
+  });
+
   it('a Do on Lending in a project: the organization’s owner only', async () => {
     expect((await f.call('PATCH', route(), { cookie: admin.cookie }, { cells: { lending: 'do' } })).status).toBe(403);
     expect((await f.call('PATCH', route(), { cookie: f.cookie }, { cells: { lending: 'do' } })).body).toMatchObject({ table: { lending: 'do' }, warning: OWNER_DO_WARNING });

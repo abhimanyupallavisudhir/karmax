@@ -78,9 +78,10 @@ export async function setUpAutonomy(
   };
   const looser = mayLoosen ? undefined : loosening(await tables.get({ kind: 'project', id: projectId }), toFull(await tables.get({ kind: 'project', id: projectId })));
   if (looser) throw new LooseningRefused(looser);
-  // Written even when it equals the unstored default: the project then shows Full, not “Same as organization”.
+  // Written even when it equals the unstored default: the project then shows Full, not “Same as organization”. The
+  // write judges the loosening again, inside its compare-and-set: a tightening that lands meanwhile is never overwritten.
   const full = async () => tables.change({ kind: 'project', id: projectId }, toFull,
-    { by, via: 'settings', mayLoosen: true, force: !(await tables.stored({ kind: 'project', id: projectId })) });
+    { by, via: 'settings', mayLoosen, force: !(await tables.stored({ kind: 'project', id: projectId })) });
   const existing = await projectAutonomy(store, projectId);
   if (existing) { await full(); return existing; }
 
