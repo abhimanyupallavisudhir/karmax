@@ -575,6 +575,21 @@ Node 22. Targets p50 < 50 µs, p95 < 2 ms. Wiki `features/autonomy`.
 | [PostgreSQL](autonomy-decide-postgres.json) | 17 µs | 30 µs | 1.0 ms | 1.9 ms |
 | [SQLite in memory](autonomy-decide-sqlite.json) | 21 µs | 34 µs | 333 µs | 498 µs |
 
+Phase 4 (task #1668, 2026-12-21, same E2B 8 vCPU machine, two rounds each; base = the phase-3 branch `a4082ff5c` run with
+this harness minus its organization surfaces). The JSON files above are now phase 4's round 2. p50 / p95 in µs:
+
+| | base PG | phase 4 PG | base SQLite | phase 4 SQLite |
+|---|---|---|---|---|
+| person only, `quietWarm` | 71.2/123 · 70.2/119 | 69.3/109 · 69.9/114 | 52.2/83 · 48.3/78 | 49.9/83 · 47.7/76 |
+| vault use (own item), warm | 8.0/11 · 8.0/18 | 13.4/18 · 7.9/12 | 7.7/10 · 7.4/10 | 7.6/10 · 7.9/11 |
+| lending (permission), warm | 22.1/38 · 21.9/33 | 22.4/43 · 22.9/44 | 21.9/43 · 21.4/32 | 22.3/34 · 21.6/35 |
+| org card spend, warm / cold | – | 29.9/43 · 29.6/58 / 2,489/3,880 · 2,373/3,692 | – | 29.6/56 · 29.2/62 / 1,329/3,773 · 1,318/3,334 |
+| org vault use, warm / cold | – | 9.3/13 · 10.0/17 / 2,124/3,259 · 2,106/3,242 | – | 8.8/12 · 8.6/11 / 1,020/1,655 · 1,091/1,585 |
+| project app act, warm / cold | – | 34.1/61 · 35.3/68 / 2,361/3,602 · 2,367/3,691 | – | 34.1/70 · 34.6/86 / 1,288/3,501 · 1,363/3,521 |
+
+The person-only path is unchanged within noise. An organization surface cold reads the organization's and the project's
+tables and the judges besides the person's (about +0.5–1 ms on PostgreSQL over a personal surface's cold call).
+
 ## Native writer memory (restic-native-write-memory-*)
 
 `benchmarks/restic-native-write-memory.ts`: N large native writes at once, each into its own restic repository, through

@@ -567,7 +567,7 @@ describe('when the browser is away (tavya #1644: a VPN switch, an hour “connec
     const f = await fixture();
     const routes = new PersonBrowserRoutes({ store: f.store, service: f.service, hub: f.hub, grants: { get: async () => ({}) } as any, consoleHosts: () => ['tavya.io'] });
     const events = routes.hubEvents();
-    await f.service.setStopped('ada', true, 'user:ada');
+    await f.service.setStopped('ada', true, 'user:ada', { mayLoosen: true });
     const stop = (await f.service.settings('ada')).stopped!;
     // The stop's own time reaches the extension in its policy.
     await f.service.welcome(f.browser, { id: 'ada', name: 'Ada' });
