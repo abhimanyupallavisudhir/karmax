@@ -17,6 +17,13 @@
  * 20 in 10 minutes. `evaluate` is the same judgment with neither, for the
  * difference; at the end every allowed call must be in the log.
  *
+ * Phase 4 (wiki features/autonomy § Organizations and projects): the organization's
+ * things go through decide() on the organization's table (stored Full, as the
+ * migration writes it) and the project's (none: it follows the organization), never
+ * the person's: an organization card's payment, an organization vault item's use and
+ * an act through a project's app account. The person-only surfaces above read no
+ * organization table (the path phase 4 must not slow).
+ *
  * - warm: the person's table, the task chain and the Authorizer cached (what a
  *   working task sees: every read is a Map lookup).
  * - cold: every cache dropped before each call, so each decide() reads the
@@ -74,24 +81,30 @@ try {
     ] as never[]),
     cells: { act: 'ask', lending: 'do' },
   }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+  // The organization's table as the phase-4 migration stores it (Full); the project has none (Same as organization).
+  await tables.change({ kind: 'organization', id: org }, (t) => ({ ...t, preset: 'full', cells: {} }), { by: 'migration', via: 'migration', mayLoosen: false, force: true });
   const warmup = 2_000, coldCalls = Math.min(calls, 5_000);
   // Phase 2's surfaces, each: a JIT warm-up, warm and cold (three of them outward, so counted by the brake too).
-  const surfaceWarmup = 500, surfaceWarm = Math.min(calls, 5_000), surfaceCold = Math.min(calls, 2_000), outwardSurfaces = 3;
+  const surfaceWarmup = 500, surfaceWarm = Math.min(calls, 5_000), surfaceCold = Math.min(calls, 2_000);
   // At most BURST.actions outward calls per task tree over the whole run (one of them the first touch below): the brake
   // counts per root of the task chain, so each child has a parent of its own, and the brake counts, never trips. Each
-  // timed run starts again at the first task, so a run of n calls adds at most ⌈n / tasks⌉ to any one tree.
-  const outwardRuns = [warmup, calls, Math.min(calls, 5_000), coldCalls, Math.min(calls, 2_000),
-    ...Array.from({ length: outwardSurfaces }, () => [surfaceWarmup, surfaceWarm, surfaceCold]).flat()];
-  let taskCount = Math.ceil(outwardRuns.reduce((a, b) => a + b, 0) / (BURST.actions - 1));
-  while (1 + outwardRuns.reduce((a, n) => a + Math.ceil(n / taskCount), 0) > BURST.actions - 1) taskCount++;
-  const actors: Actor[] = [];
-  for (let i = 0; i < taskCount; i++) {
-    const parent = await store.createTask({ projectId: project.id, title: `Parent ${i}`, workflow: 'just-do', workflowVersion: '1',
-      createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', autonomy: 'full' } }); // (a field of its own; Balanced's would ask what the person's exceptions allow)
-    const task = await store.createTask({ projectId: project.id, title: `Child ${i}`, workflow: 'just-do', workflowVersion: '1',
-      createdBy: { kind: 'user', userId: 'ada' }, parentTaskId: parent.id, params: { prompt: '', autonomy: 'same' } } as never);
-    actors.push({ taskId: task.id, personUserId: 'ada', organizationId: org, projectId: project.id, principal: `task:${task.id}` });
-  }
+  // timed run starts again at the first task of its pool, so a run of n calls adds at most ⌈n / tasks⌉ to any one tree.
+  // The browser's runs have one pool, each surface its own (else 3 runs per surface would pass the brake's bound on their own).
+  const poolFor = async (runs: number[]): Promise<Actor[]> => {
+    let count = Math.ceil(runs.reduce((a, b) => a + b, 0) / (BURST.actions - 1));
+    while (1 + runs.reduce((a, n) => a + Math.ceil(n / count), 0) > BURST.actions - 1) count++;
+    const pool: Actor[] = [];
+    for (let i = 0; i < count; i++) {
+      const parent = await store.createTask({ projectId: project.id, title: `Parent ${i}`, workflow: 'just-do', workflowVersion: '1',
+        createdBy: { kind: 'user', userId: 'ada' }, params: { prompt: '', autonomy: 'full' } }); // (a field of its own; Balanced's would ask what the person's exceptions allow)
+      const task = await store.createTask({ projectId: project.id, title: `Child ${i}`, workflow: 'just-do', workflowVersion: '1',
+        createdBy: { kind: 'user', userId: 'ada' }, parentTaskId: parent.id, params: { prompt: '', autonomy: 'same' } } as never);
+      pool.push({ taskId: task.id, personUserId: 'ada', organizationId: org, projectId: project.id, principal: `task:${task.id}` });
+    }
+    return pool;
+  };
+  const actors = await poolFor([warmup, calls, Math.min(calls, 5_000), coldCalls, Math.min(calls, 2_000)]);
+  const surfaceActors = async () => poolFor([surfaceWarmup, surfaceWarm, surfaceCold]);
   const action: Action = { surface: 'browser', row: 'act', kind: 'send', place: { kind: 'site', key: 'site100.example' }, what: 'Send', outward: true };
   const owner = { kind: 'user' as const, userId: 'ada' };
   const account = { id: 'conn_1', label: 'ada@gmail' };
@@ -108,24 +121,33 @@ try {
     'spend (own card)': () => ({ surface: 'spend', row: 'money', kind: 'purchase', place: itemPlace('card_1'), resource: { id: 'card_1', label: 'Visa ••4242' }, owner,
       amount: { minor: 1_500, currency: 'usd' }, what: 'Pay Example with “Visa ••4242”', outward: true }),
     'lending (permission)': () => ({ surface: 'permission', row: 'lending', kind: 'lend', owner, what: 'Lend project:write', outward: true }),
+    // Phase 4: the organization's things, on its table.
+    'org card spend': () => ({ surface: 'spend', row: 'money', kind: 'purchase', place: itemPlace('card_org'), resource: { id: 'card_org', label: 'Bench card' },
+      amount: { minor: 1_500, currency: 'usd' }, what: 'Pay Example with “Bench card”', outward: true, org: {} }),
+    'org vault use': () => ({ surface: 'vault', row: 'read', kind: 'use', place: itemPlace('vi_org'), resource: { id: 'vi_org', label: 'Deploy key' }, what: 'Use “Deploy key”', outward: false, org: {} }),
+    'project app act': () => {
+      const cls = classifyAppTool({ toolkit: 'linear' }, 'LINEAR_CREATE_ISSUE', { title: 'Bug' });
+      return { surface: 'app', row: cls.row, ...(cls.kind ? { kind: cls.kind } : {}), place: cls.place, resource: { id: 'conn_project', label: 'Linear' },
+        what: 'LINEAR_CREATE_ISSUE', outward: true, org: {} } as Action;
+    },
   };
 
   let next = 0, allowed = 0;
 
   // quiet: the log's previous write finished before each timed call (decide()'s own cost); else rows are written
   // while calls run, at this loop's rate (tens of thousands a second: far more write load than a person's agents make).
-  const run = async (cold: boolean, n: number, how: 'decide' | 'evaluate' = 'decide', quiet = false, make: () => Action = () => action) => {
+  const run = async (cold: boolean, n: number, how: 'decide' | 'evaluate' = 'decide', quiet = false, make: () => Action = () => action, pool: Actor[] = actors) => {
     const samples: number[] = [];
     next = 0;
     for (let i = 0; i < n; i++) {
-      const actor = how === 'decide' ? actors[next++ % actors.length]! : actors[0]!;
+      const actor = how === 'decide' ? pool[next++ % pool.length]! : pool[0]!;
       if (quiet) {
         await autonomy.deps.actions!.flush();
         // Its caches (the table's 1 s, the brake record's as long, the chain's 2 s) warm again after the wait, as for a task acting now.
         if (!cold) { await autonomy.evaluate(actor, action); await autonomy.deps.brake!.prime('ada', (await autonomy.chainOf(actor.taskId)).root); }
       }
       // Cold: as after a restart, the brake's counts too (each task's window is read from agent_actions again).
-      if (cold) { tables.forget(); autonomy.forgetTask(); autonomy.forgetAuthorizer(); autonomy.deps.brake!.forget(); }
+      if (cold) { tables.forget(); autonomy.forgetTask(); autonomy.forgetAuthorizer(); autonomy.forgetJudge(); autonomy.deps.brake!.forget(); }
       const start = process.hrtime.bigint();
       const act = make();
       const verdict = how === 'decide' ? await autonomy.decide(actor, act) : await autonomy.evaluate(actor, act);
@@ -146,19 +168,23 @@ try {
   const cold = await run(true, coldCalls);
   const quietCold = await run(true, Math.min(calls, 2_000), 'decide', true);
   // Every surface (phase 2), with the log and the brake on as for the browser.
+  const surfaceTasks: Actor[] = [];
   const bySurface: Record<string, { warm: Awaited<ReturnType<typeof run>>; cold: Awaited<ReturnType<typeof run>> }> = { browser: { warm, cold } };
   for (const [surface, make] of Object.entries(surfaces)) {
     if (surface === 'browser') continue;
-    await run(false, surfaceWarmup, 'decide', false, make);
-    bySurface[surface] = { warm: await run(false, surfaceWarm, 'decide', false, make), cold: await run(true, surfaceCold, 'decide', false, make) };
+    const pool = await surfaceActors();
+    for (const actor of pool) { await autonomy.decide(actor, make()); if (outwardAllow(make())) allowed++; }
+    await run(false, surfaceWarmup, 'decide', false, make, pool);
+    bySurface[surface] = { warm: await run(false, surfaceWarm, 'decide', false, make, pool), cold: await run(true, surfaceCold, 'decide', false, make, pool) };
+    surfaceTasks.push(...pool);
   }
   const flushStart = process.hrtime.bigint();
   await autonomy.deps.actions!.flush();
   const flushMs = +(micros(process.hrtime.bigint() - flushStart) / 1000).toFixed(1);
   let logged = 0;
-  for (const actor of actors) logged += (await store.agentActions('ada', { taskId: actor.taskId, limit: 100 })).length;
+  for (const actor of [...actors, ...surfaceTasks]) logged += (await store.agentActions('ada', { taskId: actor.taskId, limit: 100 })).length;
   if (logged !== allowed) throw new Error(`logged ${logged} of ${allowed} allowed calls`);
-  const result = { store: name, at: new Date().toISOString(), node: process.version, exceptions: 202, tasks: taskCount,
+  const result = { store: name, at: new Date().toISOString(), node: process.version, exceptions: 202, tasks: actors.length + surfaceTasks.length,
     logging: true, burstBrake: true, warm, cold, quietWarm, quietCold, evaluateWarm, surfaces: bySurface, logged, lastFlushMs: flushMs,
     targets: { p50_us: 50, p95_us: 2_000 }, met: quietWarm.p50_us < 50 && quietWarm.p95_us < 2_000 && quietCold.p95_us < 2_000
       && Object.values(bySurface).every((r) => r.warm.p95_us < 2_000 && r.cold.p95_us < 2_000) };
