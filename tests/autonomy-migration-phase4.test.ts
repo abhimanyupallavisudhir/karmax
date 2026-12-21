@@ -32,7 +32,7 @@ const OLD = {
   lend: (o: Old): Level => decided(o.judge),
   // Members' own “Approve all I hold”: on unless the switch is off (then the request routes as any other).
   memberLends: (o: Old): Level => o.switchOff ? decided(o.judge) : 3,
-  call: (): Level => 3,
+  call: (_o: Old): Level => 3,
   question: (o: Old): Level => {
     const policy = o.answer ?? (o.autonomous ? 'avatar' : 'ask');
     return policy === 'auto' ? 3 : policy === 'avatar' ? decided(o.judge) : 1;
@@ -47,13 +47,13 @@ function migrated(o: Old): AutonomySettings[] {
   return o.autonomous ? [org, phase4Project(defaultSettings({ kind: 'project', id: 'p' }), false)] : [org];
 }
 function decide(o: Old, row: Row, own?: Cell, extra: Partial<Action> = {}): Level {
-  const action: Action = { surface: 'vault', row, kind: 'use', what: 'x', place: itemPlace('vi_1'), org: own ? { cell: own } : {}, ...extra };
+  const action: Action = { surface: 'vault', row, kind: 'use', what: 'x', outward: false, place: itemPlace('vi_1'), org: own ? { cell: own } : {}, ...extra };
   return level(judge({ actor: { taskId: 't', organizationId: 'org', projectId: 'p', principal: 'task:t' }, action, owner: undefined,
     settings: defaultSettings({ kind: 'user', id: 'nobody' }), org: { tables: migrated(o), ...(o.judge ? { judge: 'judge' } : {}) },
     budget: { remaining: o.inBudget ? 1000 : 0, currency: 'usd' } }));
 }
 const NEW = {
-  spend: (o: Old) => decide(o, 'money', undefined, { surface: 'spend', kind: 'pay', amount: { minor: 500, currency: 'usd' } }),
+  spend: (o: Old) => decide(o, 'money', undefined, { surface: 'spend', kind: 'purchase', amount: { minor: 500, currency: 'usd' } }),
   use: (o: Old) => decide(o, 'read', o.use === 'auto' ? undefined : 'authorizer'),
   reveal: (o: Old) => o.reveal === 'never' ? 0 : decide(o, 'security', o.reveal === 'auto' ? 'do' : undefined, { kind: 'reveal' }),
   lend: (o: Old) => decide(o, 'lending', undefined, { surface: 'permission', kind: 'lend' }),
@@ -144,7 +144,7 @@ describe.each(storeBackends)('migrateAutonomyPhase4 ($name)', ({ open }) => {
     const tables = autonomyFor(store).deps.tables;
     const real = tables.change.bind(tables);
     let failB = true;
-    (tables as any).change = async (scope: any, ...rest: any[]) => { if (failB && scope.id === b.id) throw new Error('boom'); return real(scope, ...rest); };
+    (tables as any).change = async (scope: any, ...rest: Parameters<typeof real> extends [any, ...infer R] ? R : never) => { if (failB && scope.id === b.id) throw new Error('boom'); return real(scope, ...rest); };
     const first = (await migrateAutonomyPhase4(store, tables))!;
     expect(first.failed).toEqual([b.id]);
     expect(await store.kvGet(AUTONOMY_PHASE4_KEY)).toBeUndefined();
