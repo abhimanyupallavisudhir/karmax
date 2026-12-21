@@ -8269,6 +8269,7 @@ function connectWs() {
   // gap were never re-fetched. Surface the gap; the gateway sends what was
   // missed, or `hello` says to read the page again (reloadShown).
   ws.onopen = () => {
+    ws.opened = true;
     wsRetryMs = 0;
     wsHeardAt = Date.now();
     setWsOnline(true);
@@ -8280,7 +8281,9 @@ function connectWs() {
     wsHadDropped = false;
   };
   ws.onclose = () => {
+    const neverOpened = !ws.opened;
     wsHadDropped = true; setWsOnline(false);
+    if (neverOpened) wsConnectFailed();
     if (wsReplaying) { wsReplaying = false; releaseHeldReads(); }
     // Most drops are over by the time anyone sees them (a background tab the
     // browser froze, a laptop that slept: the gateway let go of a socket that
@@ -8354,16 +8357,42 @@ function watchWsLiveness() {
   window.addEventListener('online', () => { if (S.ws) reconnectWs(); });
 }
 // A gap the next connection closes at once is not worth a word: the page
-// re-reads what it missed. Only one that lasts says live updates are paused.
+// re-reads what it missed. Only one that lasts says live updates are paused:
+// 4 s once the gateway refused two connections in a row (it is away: a
+// restart) or the browser is offline. A busy gateway is slow, not away: a
+// connection it is still opening, or refused once, is retried quietly for up
+// to 15 s, as what the page misses meanwhile is sent when it opens (#1666:
+// 4–5 s gateway freezes said "paused" at every reconnect that met one).
 const WS_OFFLINE_NOTICE_MS = 4_000;
+const WS_SLOW_NOTICE_MS = 15_000;
 let wsOfflineNotice;
 let wsOfflineShown = false;
+let wsGapSince = 0;
+let wsFailedConnects = 0; // connections in a row that closed before opening, during this gap
 function setWsOnline(online) {
   if (online === S.wsOnline) return;
   S.wsOnline = online;
   clearTimeout(wsOfflineNotice);
-  if (online) { wsOfflineShown = false; paintReconnecting(); }
-  else wsOfflineNotice = setTimeout(() => { wsOfflineShown = true; paintReconnecting(); }, WS_OFFLINE_NOTICE_MS);
+  if (online) { wsOfflineShown = false; paintReconnecting(); return; }
+  wsGapSince = Date.now();
+  wsFailedConnects = 0;
+  noticeWsGap();
+}
+/** A connection of this gap closed without ever opening. */
+function wsConnectFailed() {
+  wsFailedConnects++;
+  noticeWsGap();
+}
+/** Says live updates are paused once the gap lasts (see WS_OFFLINE_NOTICE_MS), else asks again when it might. */
+function noticeWsGap() {
+  if (S.wsOnline || wsOfflineShown) return;
+  clearTimeout(wsOfflineNotice);
+  const gap = Date.now() - wsGapSince;
+  const away = wsFailedConnects >= 2 || navigator.onLine === false;
+  const after = (away ? WS_OFFLINE_NOTICE_MS : WS_SLOW_NOTICE_MS) - gap;
+  if (after > 0) { wsOfflineNotice = setTimeout(noticeWsGap, Math.min(after, away ? after : WS_OFFLINE_NOTICE_MS)); return; }
+  wsOfflineShown = true;
+  paintReconnecting();
 }
 /** The Reconnecting pill: a socket gap that lasted, or a session not yet confirmed. */
 function paintReconnecting() {

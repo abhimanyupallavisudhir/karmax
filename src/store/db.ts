@@ -46,6 +46,7 @@ import { isIP } from 'node:net';
 import { sameRepository } from '../world/repository-identity.js';
 import { hostedRepositoryUrl, landsByPushOnTavya, parseHostedUrl, type HostedRepositoryState } from '../domain/hosted-repository.js';
 import { pinTarget, workingFolder, worldCheckoutNames } from '../domain/world-location.js';
+import { ensureUndispatchedEventsIndex } from './project-events-index.js';
 import { CHECKED_JSON_COLUMNS, isPostgresTarget, jsonText, openSqlDatabase, storableJsonText, type SqlDatabase } from './sql.js';
 import { watchAuthorityWrites } from './authorization-epoch.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
@@ -2102,6 +2103,9 @@ export class Store {
       await this.db.exec('ALTER TABLE project_events ADD COLUMN dispatchedCount INTEGER NOT NULL DEFAULT 0');
       await this.db.exec('UPDATE project_events SET dispatchedCount=1 WHERE dispatchedAt IS NOT NULL');
     }
+    // The trigger scheduler's poll reads only pending events through a partial index (#1666): made here
+    // on SQLite; on PostgreSQL CONCURRENTLY beside the boot (src/main.ts), never holding back inserts.
+    if (this.db.dialect !== 'postgres') await ensureUndispatchedEventsIndex(this.db);
     const eventClaimCols = await this.db.prepare('PRAGMA table_info(project_event_claims)').all() as { name: string }[];
     if (!eventClaimCols.some(column => column.name === 'gated')) await this.db.exec('ALTER TABLE project_event_claims ADD COLUMN gated INTEGER NOT NULL DEFAULT 0');
     // What its gate said about a run it let start (a skip says it in \`reason\`).

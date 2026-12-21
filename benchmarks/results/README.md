@@ -26,6 +26,18 @@ active tenants) and its cause. Each run has a directory `load-<label>-<date>/`:
   `sut-setup.log`, `world-prepare.log`, `world-setup.log`, `driver.log`, `containers-at-end.txt`,
   `sandboxes-at-end.txt` and `kernel-oom.txt`.
 
+## Production check step timings (scripts/smoke.mjs on tavya.io)
+
+`prod-smoke-latency-<from>_<to>.csv`: every Production check run in a window (the smoke test of tavya.io every 15
+minutes, `.github/workflows/production-check.yml`), one row per run: its start (UTC), run id, conclusion, and the
+milliseconds of each step the run's log reports (`ready`, `console`, `public pages`, `api`, `signed in`, `task`;
+empty where that run had no such step). Read from the runs' logs; no request contents.
+
+- [prod-smoke-latency-2026-12-13_20.csv](prod-smoke-latency-2026-12-13_20.csv) — 736 runs, 13–20 Dec: the slowdown of
+  [#1666](https://tavya.io/personal/tavya/tasks/1666) as a step between the 16:07 and 16:23 UTC runs on 20 Dec (public
+  pages 297 → 988 ms, api 275 → 745 ms, signed in 144 → 786 ms), none at the 18:53 deploy, back at baseline from 23:06
+  once the deriver was paused (wiki `incidents/lessons`).
+
 ## Share guard (tests/share-guard.test.ts)
 
 [share-guard-2026-12-10.json](share-guard-2026-12-10.json): what an open in a guarded data folder costs

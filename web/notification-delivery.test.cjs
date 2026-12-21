@@ -39,7 +39,7 @@ function browser() {
     updateBell() {}, refreshForMeCounts() {}, bgRenderMain() {}, scheduleHomeRefresh() {}, async checkMissedAlert() {},
     // The task on screen, in front of the person: its asks are read as they arrive.
     readAsksOnScreen() { for (const item of state.inbox) if (state.selected && item.taskId === state.selected) item.unread = false; }, refreshListQuietly() {}, homeEventChangesList: () => false, patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false,
-    LIST_RELOAD_EVENTS: new Set(), setWsOnline() {}, checkConsoleRevision() {}, syncLiveWatch() {}, announceDesktopPush() {}, reportPresence() {},
+    LIST_RELOAD_EVENTS: new Set(), setWsOnline() {}, wsConnectFailed() {}, checkConsoleRevision() {}, syncLiveWatch() {}, announceDesktopPush() {}, reportPresence() {},
     refreshTasks: async () => {}, releaseHeldReads() {}, reloadShown: () => { reloads.push('page'); },
     setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {},
   });

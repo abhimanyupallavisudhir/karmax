@@ -431,6 +431,14 @@ async function main() {
     void convertOwnerLinksToLatest({ store, check: filesPathCheck(store, projectFiles), log: (line) => console.log(`  • ${line}`) })
       .catch((error: unknown) => console.warn(`[file links] the owner's links to Latest: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
   }
+  // The trigger scheduler's index of pending events, built CONCURRENTLY on PostgreSQL beside the boot (#1666; SQLite: Store.create).
+  {
+    const { ensureUndispatchedEventsIndex } = await import('./store/project-events-index.js');
+    const started = Date.now();
+    void ensureUndispatchedEventsIndex(store.db)
+      .then((outcome) => { if (outcome === 'built') console.log(`  • project events: pending-events index built (${((Date.now() - started) / 1000).toFixed(1)} s, writes not held)`); })
+      .catch((error: unknown) => console.warn(`[project events] building the pending-events index: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
+  }
   // Latest links follow their file through moves the activity log saw (src/platform/file-link-follow.ts): the log's old moves get
   // their old path hashed and indexed, in batches beside the boot (Latest links answer as unknown until it is done); once.
   {
