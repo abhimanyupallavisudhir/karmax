@@ -401,6 +401,10 @@ const ASK_CREATOR_AGENT = 'software-dev-ask-creator-agent-v1';
  * (#1610, 8 h). One whose asked agent stops before answering goes to the next
  * one above that works, then to people. */
 const ASK_CREATOR_CHAIN = 'software-dev-ask-creator-chain-v1';
+/** A question put to another task's agent (a sub-task's parent, the agent above that created it) names that
+ * task on itself (`to: ['task:<id>']`): once its wait is over and that agent stops, it reaches people
+ * (src/domain/task-asks.ts askReach; wiki features/task-status § Every open ask reaches someone). */
+const ASK_ROUTE_RECORDED = 'software-dev-ask-route-recorded-v1';
 /** At most this many moves up the creator chain for one question (as CREATOR_CHAIN_MAX in src/domain/creator-chain.ts). */
 const CREATOR_ASK_MOVES = 16;
 /** An agent waiting for the answer to its question wakes on any message to it,
@@ -505,6 +509,8 @@ const HUMAN_STEP_OWN_CONFIRM = 'software-dev-human-step-own-confirm-v1';
  * is named in this task's conversation, and that agent is told its review is no
  * longer needed, so it neither reviews on nor answers for nothing (#1629). */
 const PERSON_CONFIRMS_LIVE_REVIEW = 'software-dev-person-confirms-live-review-v1';
+/** A maintainer's Confirm of a Review waiting on others is noted in its conversation (#1704). */
+const MAINTAINER_CONFIRMS_NOTE = 'software-dev-maintainer-confirms-note-v1';
 /** A message to the agent at a failed landing returns the proposal to Do,
  * as at every other Merge wait on people, instead of retrying the merge. */
 const ESCALATED_MERGE_MESSAGE_TO_DO = 'software-dev-escalated-merge-message-to-do-v1';
@@ -1249,6 +1255,8 @@ async function softwareDevImpl(
   let confirmed = carried?.confirmed ?? false;
   /** Who sent the last Confirm, as the gateway names them (a person by name). */
   let confirmedBy: string | undefined;
+  /** A maintainer confirmed a Review waiting on others: whom it waited on (#1704). */
+  let confirmedFor: string | undefined;
   /** "Send to the agent" on a CI hold, not yet acted on. */
   let ciRepairRequested = false;
   let manualPrConfirmer: string | undefined = continued?.manualPrConfirmer;
@@ -2606,6 +2614,12 @@ async function softwareDevImpl(
         if (repair) return repairBeforeReview(repair);
         if (confirmEpoch !== epoch) { layerIndex = 0; confirmed = false; continue; }
         if (!confirmed) return 'do';
+        // Someone it did not wait on decided, as a maintainer: its conversation says so to those it did.
+        // (Only a signal carrying `for` reaches the patch: earlier histories never do.)
+        if (confirmedFor && patched(MAINTAINER_CONFIRMS_NOTE))
+          msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+            text: `${confirmedBy ?? 'A maintainer'} confirmed it for ${confirmedFor}, as a maintainer of this project.` });
+        confirmedFor = undefined;
         if (multiPrEnabled && world)
           checkoutApprovals = approveAll(worldRepos(world as any), checkoutHeads, checkoutApprovals);
         confirmed = false;
@@ -2893,9 +2907,10 @@ async function softwareDevImpl(
     providerChangeEpoch++;
     await landingWatcher?.signal('providerChanged').catch(() => undefined);
   });
-  setHandler(confirmSignal, (request?: { by?: string }) => {
+  setHandler(confirmSignal, (request?: { by?: string; for?: string }) => {
     automatedRevisions = {};
     confirmedBy = typeof request?.by === 'string' && request.by ? request.by : undefined;
+    confirmedFor = typeof request?.for === 'string' && request.for ? request.for : undefined;
     if (awaitingResourceDecision) return;
     // Held for a stopped agent: nothing is in Review to confirm.
     if (lineStopHold) return;
@@ -5747,6 +5762,7 @@ async function softwareDevImpl(
             moves++;
             const previous = creatorTask;
             creatorTask = now.taskId;
+            routeQuestion(asker, now.taskId);
             if (asker !== MAIN_AGENT) {
               const entry = participantWaits[asker]!;
               entry.ask = { ...entry.ask!, reviewerTask: now.taskId } as typeof entry.ask;
@@ -5780,6 +5796,14 @@ async function softwareDevImpl(
         return;
       }
     })();
+  }
+
+  /** Record on agent `asker`'s open question that it went to task `to`'s agent (ASK_ROUTE_RECORDED). */
+  function routeQuestion(asker: string, to: string | undefined, text?: string): void {
+    if (!to || !patched(ASK_ROUTE_RECORDED)) return;
+    const question = msgs.findLast((m) => m.role === 'agent' && messageAuthor(m) === asker && (m.asks || (text !== undefined && m.text.trim() === text.trim())));
+    // Never over people it was asked of (escalate_to_human's audience).
+    if (question && (question.to ?? []).every((selector) => selector.startsWith('task:'))) question.to = [`task:${to}`];
   }
 
   /** Whether a question's route is just the default "the creator": the agent that created the task, if one did. */
@@ -5818,6 +5842,7 @@ async function softwareDevImpl(
     }
     if (managedByParent && await notifyParent(raiseType ?? 'needs_info', `${agentLabel(key)} asks: ${detail}`)) {
       parentAsker = key;
+      routeQuestion(key, input.parentTaskId);
       return { kind: 'parent', detail, items };
     }
     if (routedInputResponder && liveResponder?.kind === 'agent' && key !== 'responder' && participantKeys().includes('responder')) {
@@ -5830,7 +5855,7 @@ async function softwareDevImpl(
     // The Responder's own question, or anyone's routed to "the creator": the
     // agent above the task, if an agent created it — not the person behind it.
     const toCreator = creatorOnly(audience) ? await askCreatorAgent(key, detail, items) : undefined;
-    if (toCreator) return toCreator;
+    if (toCreator) { routeQuestion(key, toCreator.reviewerTask); return toCreator; }
     await deliverReply(question, audience, true);
     // By the Responder route: an agent Responder could have answered it (wiki features/automation-tips).
     return { kind: 'human', audience, detail, ...urgency, items, route: 'responder' as const };
@@ -7356,6 +7381,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           && (route?.kind !== 'agent' || responderGaveNothing)
           && creatorOnly(asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']))
           ? await askCreatorAgent(MAIN_AGENT, question, askItems) : undefined;
+        if (needsInput && (askedParent || creatorAsk)) routeQuestion(MAIN_AGENT, askedParent ? input.parentTaskId : creatorAsk!.reviewerTask, needsInput.message ?? question);
         // A paused agent can be stopped too: its pause ends without resuming it.
         if (multiAgent) turnOwners.push(MAIN_AGENT);
         const rerouting = () => reroutable && responderEpoch !== routeEpoch;
@@ -7907,6 +7933,7 @@ Inspect the complete current diff and specifically compare its delta from the re
                 // "The creator" by default: the agent that created the task, if one did, asked once (ASK_CREATOR_AGENT).
                 const creatorAsk = route?.kind !== 'agent' && creatorOnly(audience)
                   ? (creatorWait ??= await askCreatorAgent(MAIN_AGENT, question)) : undefined;
+                if (creatorAsk) routeQuestion(MAIN_AGENT, creatorAsk.reviewerTask, question);
                 waitingFor = creatorAsk ?? {
                   kind: 'human',
                   audience,

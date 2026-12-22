@@ -1,4 +1,5 @@
 import { IMPORT_FILES, importFilesRequest } from '../platform/import-files-tool.js';
+import { CREDENTIAL_GRANTS_TEXT } from '../domain/credential-grants.js';
 import { explainQuery } from '../domain/authorization-explain.js';
 import { LIST_PAYMENTS_DESCRIPTION, REPORT_PAYMENT_FAILED_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
 import { boundedExec } from '../world/bounded-exec.js';
@@ -856,7 +857,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           },
           required: ['level', 'scope'],
         },
-        credential_grants: { type: 'array', items: { type: 'string' } },
+        credential_grants: { type: 'array', items: { type: 'string' }, description: CREDENTIAL_GRANTS_TEXT },
         credential_policies: { type: 'object', description: 'Per granted vault item id: {"use"?: "auto"|"ask", "reveal"?: "auto"|"ask"|"never"}, overriding its policy for this task.' },
         authorization_audience: { type: 'array', items: { type: 'string' }, description: 'Whom to ask for what you cannot grant (default: the lowest level that can).' },
         authorization_reason: { type: 'string', description: 'Why the task needs what you cannot grant, for whoever approves it.' },

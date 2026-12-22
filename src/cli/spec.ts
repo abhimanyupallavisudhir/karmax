@@ -237,7 +237,7 @@ export const COMMANDS: CommandSpec[] = [
       { name: 'name', value: 'text', about: 'Its name' }, { name: 'role', value: 'text', about: 'Its role' },
       { name: 'level', value: 'text', hidden: true, about: 'Former name of --role' }, project,
       { name: 'organization', value: 'organization', about: 'In this organization' },
-      { name: 'expires', value: 'text', about: 'In this many days' }] },
+      { name: 'expires', value: 'text', about: 'In this many days, or never' }] },
     { name: 'list', aliases: ['ls'], about: 'Your tokens and sign-ins' },
     { name: 'revoke', aliases: ['rm'], about: 'Revoke one', args: [{ name: 'id', value: 'text' }] }] },
   { name: 'personal', aliases: ['mine'], about: 'Your own logins, keys and cards', commands: [

@@ -80,8 +80,8 @@ export interface DecideConfirmation extends Base {
   type: 'confirmation';
   /** `waitingFor`: the wait the caller shows (a live view, which the stored one may lag); absent: the stored view's. */
   request: { taskId: string; waitingFor?: NonNullable<TaskRecord['lastView']>['waitingFor'] };
-  /** What answering sends: Confirm (default; an agent needs review:approve for it) or Open PR. */
-  signal?: 'confirm' | 'openPr';
+  /** What answering sends: Confirm (default; an agent needs review:approve for it), Open PR, or an answer to its question. */
+  signal?: ConfirmationSignal;
 }
 
 export type DecideRequest = DecideCredential | DecideSpend | DecideConnection | DecideRepositoryAccess | DecideElicitation | DecideConfirmation;
@@ -387,33 +387,69 @@ async function elicitation(engine: AuthorizationEngine, principal: Principal, ac
 
 // ── A task waiting on a person ──────────────────────────────────────────────
 
+/** What answering a task's wait sends: Confirm, Open PR (opening the proposal a
+ * hold keeps), or an answer to its question (a message; judged for who it asks). */
+export type ConfirmationSignal = 'confirm' | 'openPr' | 'answer';
+
 /** Who is answering a task's wait, as facts: whether they may act on the task at all (task:signal there, now),
- * the person speaking (a session's, or the one an agent's token carries), and — an agent — its task and whether
- * it holds review:approve there now. */
-export interface ConfirmationAnswerer { signals: boolean; person?: string; agent?: { taskId?: string; reviewer: boolean } }
+ * the person speaking (a session's, or the one an agent's token carries), whether that person speaks from their
+ * own session and holds review:approve in the task's project now (`maintains`: maintainers and above, however
+ * they hold it — a membership, an organization's or a site-wide grant), and — an agent — its task and whether it
+ * holds review:approve there now. */
+export interface ConfirmationAnswerer { signals: boolean; person?: string; maintains?: boolean; agent?: { taskId?: string; reviewer: boolean } }
+
+/** Who else may confirm it, as principals: the project's maintainers (holders of review:approve there). */
+export type ConfirmationMaintainers = () => Promise<string[]>;
 
 /**
  * Who may answer a task waiting on a person (SPEC §8; wiki
- * features/permission-engine): one of the people its wait names
- * (`humanAudience`: its audience, else its creator), whatever their rank
- * (task #1093). An agent answers only for the person it acts for, so only
- * where they would, and only with review:approve (maintainer and above) —
- * always to Confirm, and to open a held proposal when its token speaks for
- * nobody (its task's person stands in). Answering is acting on the task, so
- * it needs task:signal there too (the route's own capability). Judged from
- * facts (no bearer needed): what `confirmManualPr` asks for a person who
- * merged on GitHub.
+ * features/permission-engine § Who decides a task's wait). Its wait names
+ * who is asked and notified (`humanAudience`: its audience, else its
+ * creator); routing decides who is notified, not who may decide (#1093,
+ * #1704):
+ *
+ * - Anyone it names answers it.
+ * - Confirm and Open PR are the project's business: a person holding
+ *   review:approve in its project (maintainer and above), speaking for
+ *   themself, may send them although the wait names someone else. A question
+ *   (`answer`) stays with the people it asks: nothing marks which questions
+ *   are personal, so none is taken from them by rank.
+ * - An agent answers only for the person it acts for, so only where they are
+ *   named — never by rank — and only with review:approve: always to Confirm,
+ *   and to open a held proposal when its token speaks for nobody (its task's
+ *   person stands in).
+ *
+ * Answering is acting on the task, so it needs task:signal there too (the
+ * route's own capability). Judged from facts (no bearer needed): what
+ * `confirmManualPr` asks for a person who merged on GitHub.
  */
-export async function judgeConfirmation(store: Pick<Store, 'humanAudience' | 'taskPersonUserId'>, task: Pick<TaskRecord, 'id' | 'lastView'>,
-  who: ConfirmationAnswerer, signal: 'confirm' | 'openPr', names: (principals: string[]) => Promise<string | undefined>): Promise<Decision> {
+export async function judgeConfirmation(store: Pick<Store, 'humanAudience' | 'taskPersonUserId'>, task: Pick<TaskRecord, 'id' | 'projectId' | 'lastView'>,
+  who: ConfirmationAnswerer, signal: ConfirmationSignal, names: (principals: string[]) => Promise<string | undefined>,
+  maintainers: ConfirmationMaintainers = async () => []): Promise<Decision> {
   if (task.lastView?.waitingFor?.kind !== 'human')
     return refused([step('confirmation.waiting', false, `{task:${task.id}} isn't waiting on a person`)], { text: 'a task waiting on a person' });
   const audience = await store.humanAudience(task.id);
   const asked = audience.map((id) => `user:${id}`);
   const whoCan = asked.length ? await names(asked) : undefined;
+  /** Below maintainer: what is missing, and who can (those it waits on, then the project's maintainers), in plain words. */
+  const belowMaintainer = async (person: string): Promise<Decision> => {
+    const others = (await maintainers().catch(() => [] as string[])).filter((id) => !asked.includes(id) && id !== `user:${person}`);
+    const deciders = [...asked, ...others];
+    const what = signal === 'openPr' ? 'open it' : 'confirm it';
+    const summary = `${whoCan ? `It waits on ${whoCan}` : 'It waits on someone else'}. To ${what} for them, you need to be a maintainer of this project`
+      + (deciders.length ? '; {grantors} can' : '');
+    return { ...refused([step('confirmation.audience', false, `{task:${task.id}} doesn't wait on {user:${person}}`),
+      step('confirmation.maintainer', false, who.signals ? `review:approve is not held in {project:${task.projectId}}` : `neither task:signal nor review:approve is held on {task:${task.id}}`)],
+    { capability: 'review:approve', text: 'a maintainer\'s role in this project' }, deciders, deciders.length ? await names(deciders) : undefined), summary };
+  };
   const refuse = (reasons: Decision['reasons'], summary: string, missing: Decision['missing'] = { text: 'a place among those it waits on' }): Decision =>
     ({ ...refused(reasons, missing, asked, whoCan), summary });
   const { agent } = who;
+  // A person below maintainer whom the wait does not name: told plainly what is missing and who can.
+  const person = !agent && who.person ? who.person : undefined;
+  const projectBusiness = signal !== 'answer';
+  if (person && projectBusiness && !audience.includes(person) && !who.maintains)
+    return belowMaintainer(person);
   if (!who.signals)
     return refuse([step('capability', false, `task:signal is not held on {task:${task.id}}`)], 'answering it acts on the task, which needs task:signal there',
       { capability: 'task:signal', text: 'task:signal' });
@@ -430,22 +466,36 @@ export async function judgeConfirmation(store: Pick<Store, 'humanAudience' | 'ta
     ? [step('confirmation.reviewer', true, `{task:${agent.taskId}}'s agent holds review:approve and stands in for ${acting ? `{user:${acting}}` : 'no person'}`)] : [];
   if (acting && audience.includes(acting))
     return allowed(...standIn, step('confirmation.audience', true, `{task:${task.id}} waits on {user:${acting}}`));
-  return refuse([...standIn, step('confirmation.audience', false, acting ? `{task:${task.id}} doesn't wait on {user:${acting}}` : 'no person is behind it')],
+  const named = step('confirmation.audience', false, acting ? `{task:${task.id}} doesn't wait on {user:${acting}}` : 'no person is behind it');
+  // A person (never an agent: it cannot use rank over a named person) may decide the project's business.
+  if (person && projectBusiness)
+    return allowed(named, step('confirmation.maintainer', true, `{user:${person}} holds review:approve in {project:${task.projectId}}, so may ${signal === 'openPr' ? 'open it' : 'confirm it'} for those it waits on`));
+  return refuse([...standIn, named],
     asked.length ? 'this is waiting on {grantors}; only they can answer it' : 'this workflow confirmation step is assigned to someone else');
 }
+
+/** Whether a decision on a task's wait was allowed only as a maintainer (the wait names someone else). */
+export const confirmedAsMaintainer = (decision: Decision): boolean =>
+  decision.allow && decision.reasons.some((reason) => reason.rule === 'confirmation.maintainer' && reason.ok);
 
 async function confirmation(engine: AuthorizationEngine, principal: Principal, action: DecideConfirmation): Promise<Decision> {
   const store = engine.store!;
   const task = await store.getTask(action.request.taskId);
   if (!task) return refused([step('confirmation.task', false, 'no such task')], { text: 'a task waiting on a person' });
   const { token } = principal;
+  const scope = { projectId: task.projectId, taskId: task.id };
   const agent = token.kind === 'agent'
-    ? { ...(principal.taskId ? { taskId: principal.taskId } : {}), reviewer: await may(engine, principal, 'review:approve', { projectId: task.projectId, taskId: task.id }) }
+    ? { ...(principal.taskId ? { taskId: principal.taskId } : {}), reviewer: await may(engine, principal, 'review:approve', scope) }
     : undefined;
-  const signals = await may(engine, principal, 'task:signal', { projectId: task.projectId, taskId: task.id });
+  const signals = await may(engine, principal, 'task:signal', scope);
+  // A person's own session or app grant, never an agent acting for them: its review:approve, however held.
+  const maintains = !agent && principal.kind === 'person' && await may(engine, principal, 'review:approve', scope);
   const shown = action.request.waitingFor ? { ...task, lastView: { ...task.lastView!, waitingFor: action.request.waitingFor } } : task;
-  return judgeConfirmation(store, shown, { signals, ...(token.humanSubject?.userId ? { person: token.humanSubject.userId } : {}), ...(agent ? { agent } : {}) },
-    action.signal ?? 'confirm', (principals) => engine.names(principals));
+  const organizationId = action.organizationId;
+  return judgeConfirmation(store, shown, { signals, ...(token.humanSubject?.userId ? { person: token.humanSubject.userId } : {}),
+    ...(maintains ? { maintains } : {}), ...(agent ? { agent } : {}) },
+  action.signal ?? 'confirm', (principals) => engine.names(principals),
+  () => engine.holders(organizationId, [{ capabilities: ['review:approve'], projectId: task.projectId }]));
 }
 
 export const decideRequestRule: Rule<DecideRequest | { type: string; kind: 'decide-request' }> = async (engine, principal, action) => {

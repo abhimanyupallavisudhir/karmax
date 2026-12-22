@@ -15,13 +15,15 @@ import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
+  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
   | 'attachments'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
     asker?: string;
     /** Asked of people by name (`asksPeople`): only a person answers it, and while it is open their Inbox lists it. */
-    people?: true };
+    people?: true;
+    /** Whom its message was put to (`Message.to`): people, the task it went to (`task:<id>`), or an agent of this task. */
+    to?: string[] };
 
 /** Questions a person put aside ("Not now"), by their item's id. */
 export type AskDismissals = Record<string, { by: string; at: number; byLabel?: string }>;
@@ -345,6 +347,7 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     const text = String(entry.text).replace(/\r\n?/g, '\n');
     const prose = text.replace(/```[^\n]*\n[\s\S]*?```/g, '').trim();
     const people = asksPeople(entry);
+    const route = entry.to?.length ? { to: [...entry.to] } : {};
     // The evidence it asks a decision on (§ Evidence on an ask): its message's, on every ask it makes.
     const evidence = entry.attachments?.length ? { attachments: entry.attachments } : {};
     let forms = 0;
@@ -354,14 +357,14 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
       forms++;
       const ask: TodoAsk = { id: `form:${entry.id}:${index}`, kind: 'question', asker: messageAuthor(entry) ?? MAIN_AGENT, title: formSubject(parsed.form) || 'Answer the form',
         form: fence.source, ...(entry.id !== 'wait' ? { messageId: entry.id } : {}), done: false, ...(current ? { wait: true } : {}),
-        createdAt: entry.id === 'wait' ? (view.waitingFor?.until ?? 0) : entry.ts, ...evidence };
+        createdAt: entry.id === 'wait' ? (view.waitingFor?.until ?? 0) : entry.ts, ...route, ...evidence };
       if (prose) ask.body = prose;
       add(ask, formIdentity(parsed.form), at, people, parsed.form);
     });
     // A question in prose its asker marked (a needs_input pause, escalate_to_human): open after its wait, too.
     if (!forms && entry.asks && prose) {
       add({ id: `question:${entry.id}`, kind: 'question', asker: messageAuthor(entry) ?? MAIN_AGENT, title: askTitle(text) || 'Answer the question', body: text.trim(),
-        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts, ...evidence }, textIdentity(text), at, people);
+        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts, ...route, ...evidence }, textIdentity(text), at, people);
     }
   });
   closeUntil(Number.POSITIVE_INFINITY, !!wait && !settled);
@@ -410,6 +413,53 @@ export function asksPeople(message: Pick<Message, 'to'>): boolean {
 /** Whether a derived ask is still open: not answered, put aside, replaced or withdrawn. */
 export function askOpen(ask: Pick<TodoAsk, 'done' | 'dismissed' | 'replaced' | 'withdrawn'>): boolean {
   return !ask.done && !ask.dismissed && !ask.replaced && !ask.withdrawn;
+}
+
+/** Selectors that name people (not an agent, a task or an Authorizer): `asksPeople`'s rule. */
+const peopleSelectors = (to: readonly string[]) => to.filter((selector) => !/^(?:agent|task|avatar|task-agent):/.test(String(selector)));
+
+/**
+ * Who has an open ask now (wiki features/task-status § Every open ask reaches
+ * someone): an agent that can still answer it, or people, who then find it in
+ * For you until it is answered, withdrawn, replaced or put aside — whatever
+ * the task waits on meanwhile (a timer, a job, nothing) and whoever created
+ * it (#1531: a timed ask's row went with its wait, and its forms sat on the
+ * card alone for five days).
+ *
+ * - The ask the task waits on now is its wait's: the Responder answering it,
+ *   the task it was put to (a sub-task's parent, the agent above that created
+ *   it) while that task's agent still works, else the wait's people.
+ * - Any other is its message's (`to`): the people named; else a task it was
+ *   put to whose agent still works, or this task's Responder; else — no route
+ *   recorded (older asks), or one that can no longer answer (finished, in
+ *   Review, stopped), or an agent that answers nobody's questions (a
+ *   Responder's form sent back to the agent that asked: #1693) — the task's
+ *   person (`@creator`).
+ *
+ * `works(taskId)`: whether that task's agent still works (in Do, not ended or
+ * blocked): src/activities/children.ts agentWorks.
+ */
+export function askReach(ask: TodoAsk, context: {
+  wait?: Pick<NonNullable<TaskView['waitingFor']>, 'kind' | 'audience' | 'reviewerTask'> | undefined;
+  parentTaskId?: string | undefined;
+  works: (taskId: string) => boolean;
+}): { agent: string } | { people: string[] } | undefined {
+  if (!askOpen(ask)) return undefined;
+  const creator = { people: ['@creator'] };
+  const wait = ask.wait ? context.wait : undefined;
+  if (wait?.kind === 'responder') return { agent: 'agent:responder' };
+  if (wait?.kind === 'parent') {
+    const above = wait.reviewerTask ?? context.parentTaskId;
+    return above && context.works(above) ? { agent: `task:${above}` } : creator;
+  }
+  if (wait?.kind === 'human') return wait.audience?.length ? { people: [...wait.audience] } : creator;
+  const to = ask.to ?? [];
+  const people = peopleSelectors(to);
+  if (people.length) return { people };
+  const above = to.find((selector) => selector.startsWith('task:') && context.works(selector.slice(5)));
+  if (above) return { agent: above };
+  if (to.includes('agent:responder') && ask.asker !== 'responder') return { agent: 'agent:responder' };
+  return creator;
 }
 
 /** A request's record, reduced to what its "You" item says (src/platform/task-asks.ts reads them). */

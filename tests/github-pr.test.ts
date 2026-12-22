@@ -815,7 +815,7 @@ describe('GitHub-authoritative merge activity', () => {
   // #1112: consent is not authorship. The pull request lands as the person
   // whose work it is, with the account the task pushed and opened it with.
   describe('the account a pull request lands with', () => {
-    async function land(options: { stamped: 'task' | 'parent'; creatorCanMerge?: boolean }) {
+    async function land(options: { stamped: 'task' | 'parent'; creatorCanMerge?: boolean; asMaintainer?: boolean }) {
       const puts: Array<{ auth: string; body: any }> = [];
       const approvals: Array<{ auth: string; body: any }> = [];
       const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
@@ -857,9 +857,11 @@ describe('GitHub-authoritative merge activity', () => {
       const task = (await core.store.createTask({ projectId: project.id, title: 'Merge me', workflow: 'software-dev',
         workflowVersion: '1.12.0', params: { prompt: 'x', ...(options.stamped === 'task' ? { _githubAccountId: '111' } : {}) },
         ...(parent ? { parentTaskId: parent.id } : {}), createdBy: { kind: 'user', userId: 'owner' } }));
-      // A reviewer who can merge confirmed it (as the CEO did #1099).
+      // A reviewer who can merge confirmed it (as the CEO did #1099) — or, `asMaintainer`, a maintainer
+      // the Review did not wait on confirmed it for the people it did (#1704), as the route records it.
       (await core.store.appendEvent({ taskId: task.id, type: 'task.confirmation-voted', ts: 1,
         payload: { userId: 'reviewer', satisfied: true, githubMergeAuthorized: true,
+          ...(options.asMaintainer ? { by: 'user:reviewer', audience: ['@creator'], asMaintainer: true, githubMergeIntentAuthorized: true } : {}),
           githubPrHeads: [{ slug: SLUG, number: 7, headSha: 'reviewed-head' }] } }));
       const result = await core.mergeGithubPrs({ id: task.id, kind: 'worktree', branch: 'tavya/task_merge',
         base: 'main', repo: tmp, root: tmp } as any, [{ repo: 'widgets', slug: SLUG, number: 7,
@@ -880,6 +882,14 @@ describe('GitHub-authoritative merge activity', () => {
       const { result, puts } = await land({ stamped: 'parent' });
       expect(result).toMatchObject({ status: 'merged', actorUserId: 'owner' });
       expect(puts.map((put) => put.auth)).toEqual(['Bearer owner:111']);
+    });
+
+    it('is the task\'s own when a maintainer confirmed for the person it waited on (#1704)', async () => {
+      const { result, puts, approvals } = await land({ stamped: 'task', asMaintainer: true });
+      expect(result).toMatchObject({ status: 'merged', actorUserId: 'owner' });
+      expect(puts.map((put) => put.auth)).toEqual(['Bearer owner:111']);
+      // The maintainer's consent is mirrored on GitHub as theirs.
+      expect(approvals.map((approval) => approval.auth)).toEqual(['Bearer reviewer:reviewer-active']);
     });
 
     it('falls to a confirmer only when GitHub refuses the task\'s account the merge', async () => {

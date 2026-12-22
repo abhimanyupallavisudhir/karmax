@@ -114,7 +114,7 @@ import { CredentialBroker } from '../autonomy/broker.js';
 import { VaultItems, removeTurnKeys, turnKeyDirectory } from '../autonomy/vault-items.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
 import { engineFor } from '../platform/authz/index.js';
-import { judgeConfirmation } from '../platform/authz/rules/requests.js';
+import { confirmedAsMaintainer, judgeConfirmation } from '../platform/authz/rules/requests.js';
 import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor, avatarRoleOf } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
 import { baseTaskAuthority, beyondPerson as beyondPersonOf, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf, turnApprovals } from '../platform/task-authority.js';
@@ -9575,18 +9575,21 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
     async confirmManualPr(taskId: string, userId: string): Promise<boolean> {
       const task = (await store.getTask(taskId));
-      const signals = !deps.authorization || allows((await deps.authorization.capabilities(`user:${userId}`, task?.projectId)), 'task:signal');
+      const held = deps.authorization ? await deps.authorization.capabilities(`user:${userId}`, task?.projectId) : undefined;
+      const signals = !held || allows(held, 'task:signal');
       if (!signals) return false;
+      // A maintainer may confirm a Review that waits on someone else (#1704): as their own session would.
+      const maintains = !!held && allows(held, 'review:approve');
       const view = task?.lastView;
       if (!task || view?.stage !== 'review' || view.waitingFor?.kind !== 'human'
         || !view.actions.some((action) => action.name === 'confirm' && action.enabled)) return false;
       // Whether they may Confirm it is the engine's `confirmation` rule, judged from facts (they are not here to hold a token).
       const engine = deps.tokens && engineFor({ store, tokens: deps.tokens, authorization: deps.authorization });
-      const decision = await judgeConfirmation(store, task, { signals, person: userId }, 'confirm', async () => undefined);
+      const decision = await judgeConfirmation(store, task, { signals, person: userId, ...(maintains ? { maintains } : {}) }, 'confirm', async () => undefined);
       // The code it replaced, as the shadow comparator (wiki features/permission-engine § Migration).
-      await engine?.shadow('confirmation.manual-pr', { kind: 'person' }, decision, async () => (await store.humanAudience(taskId)).includes(userId), { taskId });
+      await engine?.shadow('confirmation.manual-pr', { kind: 'person' }, decision, async () => maintains || (await store.humanAudience(taskId)).includes(userId), { taskId });
       if (!decision.allow) return false;
-      (await recordHumanConfirmation(store, taskId, userId));
+      (await recordHumanConfirmation(store, taskId, userId, undefined, { asMaintainer: confirmedAsMaintainer(decision) }));
       return true;
     },
 

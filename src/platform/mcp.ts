@@ -1,4 +1,5 @@
 import { explainQuery } from '../domain/authorization-explain.js';
+import { CREDENTIAL_GRANTS_TEXT } from '../domain/credential-grants.js';
 import type { GithubActionsInspectOptions } from '../integrations/github-actions.js';
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { TOOL_NOTES, TOOL_OUTPUTS, structuredResult, toolAnnotations } from './mcp-tool-notes.js';
@@ -501,7 +502,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         params: z.record(z.string(), z.unknown()).optional(),
         authorization: z.object({ level: z.string().describe('viewer, developer or maintainer (scope projects or organization); administrator or superadmin (scope organization); god (scope global); or an organization role id'),
           scope: z.enum(['projects', 'organization', 'global']), projectIds: z.array(z.string()).optional() }).optional(),
-        credentialGrants: z.array(z.string()).optional(),
+        credentialGrants: z.array(z.string()).optional().describe(CREDENTIAL_GRANTS_TEXT),
         credentialPolicies: z.record(z.string(), z.object({ use: z.enum(['auto', 'ask']).optional(), reveal: z.enum(['auto', 'ask', 'never']).optional() }))
           .optional().describe('Per granted vault item id: its use/reveal policy for this task.'),
         authorizationAudience: z.array(z.string()).optional().describe('Whom to ask for what you cannot grant (default: the lowest level that can).'),
