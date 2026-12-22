@@ -501,6 +501,10 @@ const OPEN_PR_AS_IT_STANDS = 'software-dev-open-pr-as-it-stands-v1';
 /** A Confirm sent while a Reviewer agent worked approved the next human step
  * unseen; each human step now waits for its own. */
 const HUMAN_STEP_OWN_CONFIRM = 'software-dev-human-step-own-confirm-v1';
+/** A person who confirms a Review another task's agent holds (ConfirmLayer.live)
+ * is named in this task's conversation, and that agent is told its review is no
+ * longer needed, so it neither reviews on nor answers for nothing (#1629). */
+const PERSON_CONFIRMS_LIVE_REVIEW = 'software-dev-person-confirms-live-review-v1';
 /** A message to the agent at a failed landing returns the proposal to Do,
  * as at every other Merge wait on people, instead of retrying the merge. */
 const ESCALATED_MERGE_MESSAGE_TO_DO = 'software-dev-escalated-merge-message-to-do-v1';
@@ -1243,6 +1247,8 @@ async function softwareDevImpl(
   let base = input.base ?? input.project.defaultBase ?? 'main';
   let goalMode = !!input.goalMode;
   let confirmed = carried?.confirmed ?? false;
+  /** Who sent the last Confirm, as the gateway names them (a person by name). */
+  let confirmedBy: string | undefined;
   /** "Send to the agent" on a CI hold, not yet acted on. */
   let ciRepairRequested = false;
   let manualPrConfirmer: string | undefined = continued?.manualPrConfirmer;
@@ -1858,7 +1864,10 @@ async function softwareDevImpl(
   let openPrInert = false;
   /** A person approved the Review step whose Reviewer agent failed. */
   let stepConfirmedByPerson = false;
-  const reviewerWorking = (): boolean => waitingFor?.kind === 'confirm'
+  /** A Reviewer agent of this task is deciding: a Confirm now would pass its
+   * step unseen. Another task's agent holding the Review (ConfirmLayer.live,
+   * `reviewerTask`) is not: a person may step in there, as its wait says (#1629). */
+  const reviewerWorking = (): boolean => (waitingFor?.kind === 'confirm' && !waitingFor.reviewerTask)
     || (!!runningParticipant && participantRole(runningParticipant) === 'confirm');
   function allowedNow(): DeclaredAction[] {
     if (applyingResources || stagingResources || mergingResources) return [];
@@ -2884,8 +2893,9 @@ async function softwareDevImpl(
     providerChangeEpoch++;
     await landingWatcher?.signal('providerChanged').catch(() => undefined);
   });
-  setHandler(confirmSignal, () => {
+  setHandler(confirmSignal, (request?: { by?: string }) => {
     automatedRevisions = {};
+    confirmedBy = typeof request?.by === 'string' && request.by ? request.by : undefined;
     if (awaitingResourceDecision) return;
     // Held for a stopped agent: nothing is in Review to confirm.
     if (lineStopHold) return;
@@ -4469,7 +4479,21 @@ async function softwareDevImpl(
     if (confirmEpoch !== epoch) return 'restart';
     if (decision) return liveDecision(decision, names.reviewer, reviewerTaskId);
     // A person approved this step themselves.
-    if (confirmed) { confirmed = false; return 'confirm'; }
+    if (confirmed) {
+      confirmed = false;
+      if (patched(PERSON_CONFIRMS_LIVE_REVIEW)) {
+        const by = confirmedBy ?? 'A person';
+        msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(), text: `${by} confirmed it.` });
+        // Its request stands in its conversation: withdraw it. A later answer
+        // is dropped (the Review no longer names it), never acted on twice.
+        await getExternalWorkflowHandle(reviewerTaskId).signal(followUpSignal, {
+          id: `${ask.id}-withdrawn`, role: 'user', author: `task:${taskId}`, authorLabel: names.task,
+          to: [agentSelector(role)], ts: Date.now(),
+          text: `${by} confirmed ${names.task} "${input.title}" themselves: it no longer needs your review, and needs no answer.`,
+        } satisfies Message, role).catch(() => undefined);
+      }
+      return 'confirm';
+    }
     if (fork) {
       if (!handoff) msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
         text: `${names.reviewer} stopped working before it answered, so a fork of its agent reviews.` });
