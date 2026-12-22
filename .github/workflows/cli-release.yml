@@ -74,7 +74,7 @@ jobs:
       - if: steps.version.outputs.release == 'true'
         run: node cli/dist/tavya.mjs --version
       - if: steps.version.outputs.release == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: tavya-mjs, path: cli/dist/tavya.mjs }
       - name: Summary
         env: { VERSION: '${{ steps.version.outputs.version }}', RELEASE: '${{ steps.version.outputs.release }}', PUBLISHED: '${{ steps.version.outputs.published }}' }
@@ -135,7 +135,7 @@ jobs:
           suffix=""
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
           "./tavya-${{ matrix.target }}${suffix}" --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: 'tavya-${{ matrix.target }}', path: 'tavya-${{ matrix.target }}*' }
 
   # Runs whatever the executables did: a release with the platforms that were
