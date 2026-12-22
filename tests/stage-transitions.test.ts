@@ -1048,12 +1048,16 @@ describe('task stage transitions', () => {
     expect(notes[0]!.args[0]).toMatchObject({ role: 'user', author: `task:${child.id}`, authorLabel: `Task #${child.num}`,
       to: ['@creator'], text: 'Finish the AWS sign-up, then tell me.' });
 
-    // The parent passing on its sub-task's request knows already; a parent from
-    // before shared conversations would read a note as a follow-up for its agent.
+    // The parent escalating its sub-task knows already; a parent from before
+    // shared conversations would read a note as a follow-up for its agent. A
+    // sub-task at work that asks it nothing is not stopped for it (#1668).
     const parentAgent = (await f.tokens.mint({ taskId: parent.id, profileId: 'do', role: 'do',
       principal: `task-agent:${parent.id}:do`, projectId: f.project.id, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
     (await f.store.saveView(child.id, { ...f.view, taskId: child.id, title: 'Child' }));
-    (await f.api.escalateToHuman(parentAgent, { taskId: child.id, audience: ['user:test'], message: 'Over to you.' }));
+    const starts = f.starts.length;
+    await expect(f.api.escalateToHuman(parentAgent, { taskId: child.id, audience: ['user:test'], message: 'Over to you.' }))
+      .rejects.toThrow(`Task #${child.num} asks you nothing now`);
+    expect(f.starts).toHaveLength(starts);
     const legacy = (await f.store.createTask({ projectId: f.project.id, title: 'Legacy child', workflow: 'software-dev',
       workflowVersion: '1.4.0', parentTaskId: f.task.id, createdBy: { kind: 'task-agent', taskId: f.task.id, role: 'do' },
       params: { prompt: 'child work', base: 'main', target: 'main' } }));

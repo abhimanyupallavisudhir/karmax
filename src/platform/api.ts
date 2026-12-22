@@ -209,7 +209,7 @@ import type { GithubActionsStatus, GithubActionsInspectOptions } from '../integr
 import { BRAND } from '../domain/brand.js';
 import { withPullRequestStates } from '../integrations/github-pr.js';
 import { canMergeAll, mergeCapableUsers } from '../integrations/github-merge-rights.js';
-import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
+import { escalatedQuestion, putTo, throughYouText, viaParent, type Via } from './sub-task-asks.js';
 import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-todos.js';
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
@@ -8630,14 +8630,24 @@ export class KarmaxApi {
       (await this.require(token, 'escalate_to_human', { projectId: task?.projectId, taskId }));
     if (!task) throw new Error(`no task ${taskId}`);
     const view = await this.transitionSourceView(task);
-    // Escalating a request the task is already waiting on redirects it: the
+    const waitingOn = view.waitingFor?.kind;
+    // Another task escalates only what the task put to it (wiki features/collaboration-model
+    // § Escalating): its open requests routed through or to it, which go on to these people
+    // as themselves (their Allow/Deny cards, with its note); a question the task waits on it
+    // for; or a Review it was to decide. It never stops a task at work nor replaces the wait
+    // it has (#1668: a parent's escalate of a request granted a moment before held its
+    // sub-task 19 hours on a question nobody could answer).
+    const own = caller.taskId === '*' || caller.taskId === taskId;
+    const passing = own ? undefined : await this.subTaskAsks(task, caller.taskId);
+    const asksCaller = !own && waitingOn === 'parent' && (view.waitingFor?.reviewerTask ?? task.parentTaskId) === caller.taskId;
+    const reviewing = !own && !asksCaller && view.status === 'waiting' && reviewedBy(view, caller.taskId);
+    if (!own && !passing?.count && !asksCaller && !reviewing)
+      throw new ConflictError(await this.nothingToEscalate(task, view, caller.taskId, passing?.organizationId));
+    // Escalating a question the task is already waiting on redirects it: the
     // same wait, asking other people (software-dev ≥1.27). Anything else is the
     // historical lifecycle move that stops the work and holds for input.
-    const waitingOn = view.waitingFor?.kind;
-    const redirect = this.sharedConversation(task) && (waitingOn === 'human' || waitingOn === 'parent' || waitingOn === 'responder');
-    // A parent adding its note to its sub-task's requests through it: they go
-    // to these people with it, and a sub-task still at work keeps working.
-    const passing = caller.taskId !== '*' && caller.taskId !== taskId ? await this.subTaskAsks(task, caller.taskId) : undefined;
+    const redirect = this.sharedConversation(task)
+      && (own ? waitingOn === 'human' || waitingOn === 'parent' || waitingOn === 'responder' : asksCaller);
     if (!redirect && !passing?.count && !(await this.availableStageTransitions(task, view)).some((move) => move.target === 'human'))
       throw new Error(`cannot request human input from ${stageName(view.stage)}`);
 
@@ -8667,17 +8677,20 @@ export class KarmaxApi {
 
     let held: TaskView;
     if (!redirect && passing?.count) {
-      await this.passOnSubTaskAsks(token, task, passing, audience, { taskId: caller.taskId, note: detail, at: Date.now() });
-      return { ...view, note: `Passed ${passing.count === 1 ? 'its request' : `its ${passing.count} requests`} on to ${audience.join(', ')}.` } as TaskView;
+      // Only who is asked changes: the task keeps working, or keeps waiting on its own requests.
+      const passed = await this.passOnSubTaskAsks(token, task, passing, audience, { taskId: caller.taskId, note: detail, at: Date.now() });
+      return { ...view, note: passed.note } as TaskView;
     }
     if (redirect) {
       // The task's own agent rewording the question: its new words are said in
       // the conversation too (once, waking nobody), as the first asking was.
       const message: Message | undefined = caller.taskId === taskId ? { id: `ask-${randomUUID()}`, role: 'agent', text: detail, ts: Date.now(),
         author: caller.participant && isParticipantKey(caller.participant) ? caller.participant : MAIN_AGENT, to: audience } : undefined;
+      // A task passing on the question asked of it keeps that question: its note is context.
+      const question = own ? detail : escalatedQuestion(view.waitingFor?.detail, await this.taskWords(caller.taskId), detail);
       await (await this.workflowHandle(taskId)).signal('reroute', { audience: audience.filter((selector) => !selector.startsWith('avatar:')).length
-        ? audience : [...audience, '@creator'], detail, ...(message ? { message } : {}) });
-      held = { ...view, waitingFor: { ...view.waitingFor!, kind: 'human', audience, detail } };
+        ? audience : [...audience, '@creator'], detail: question, ...(message ? { message } : {}) });
+      held = { ...view, waitingFor: { ...view.waitingFor!, kind: 'human', audience, detail: question } };
       // A sub-task's question passed on to people no longer waits on its parent,
       // which would otherwise keep being prompted to answer it (#454).
       if (waitingOn === 'parent' && task.parentTaskId) {
@@ -10200,27 +10213,72 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }
   }
 
-  /** A sub-task's requests through its parent `parentId` that still wait (sub-task-asks.ts). */
+  /** A sub-task's requests that still wait and were put to its parent `parentId`
+   * (sub-task-asks.ts): through it to people, or to it to grant. */
   private async subTaskAsks(task: TaskRecord, parentId: string) {
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId;
     if (!organizationId) return undefined;
     const permissions = (await new PermissionRequests(this.deps.store, organizationId).requests({ taskId: task.id, status: 'pending' }))
-      .filter((request) => request.via?.taskId === parentId);
+      .filter((request) => putTo(request, parentId));
     const credentials = (await new VaultItems(this.deps.store, this.deps.broker, undefined, organizationId).requests({ taskId: task.id, status: 'pending' }))
       .filter((request) => request.via?.taskId === parentId);
     const connections = await connectionRequestsVia(this.deps.store, task.id, parentId);
     return { organizationId, permissions, credentials, connections, count: permissions.length + credentials.length + connections.length };
   }
 
+  /** Why a task's escalate of `task` did nothing: the request it was asked is
+   * already decided ("…was already approved by Task #2's agent at …; nothing to
+   * do"), or `task` asks it nothing now. */
+  private async nothingToEscalate(task: TaskRecord, view: TaskView, parentId: string, organizationId?: string): Promise<string> {
+    const name = `Task #${task.num ?? task.id}`;
+    const decided = organizationId ? await this.decidedSubTaskAsk(task, parentId, organizationId) : undefined;
+    const waits = view.status === 'waiting' ? 'it waits on something else, which stays as it is' : `it is ${view.status === 'active' ? 'working' : view.status}`;
+    return decided
+      ? `${name}'s request ${decided}; nothing to do: nothing was escalated, and ${name} asks you nothing now (${waits}).`
+      : `${name} asks you nothing now (${waits}); nothing was escalated. To tell it something, use message_agent.`;
+  }
+
+  /** The latest of `task`'s requests put to `parentId` that is no longer open, in
+   * words: "preq_… for permission to … was already approved by X at T". */
+  private async decidedSubTaskAsk(task: TaskRecord, parentId: string, organizationId: string): Promise<string | undefined> {
+    const at = (time: number | undefined) => time ? ` at ${new Date(time).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+    const ended = (request: { status: string; resolution?: { at: number }; withdrawn?: { at: number } }) =>
+      request.status !== 'pending' ? request.resolution?.at ?? request.withdrawn?.at ?? 0 : -1;
+    const permission = (await new PermissionRequests(this.deps.store, organizationId).requests({ taskId: task.id }))
+      .filter((request) => putTo(request, parentId) && ended(request) >= 0).sort((a, b) => ended(b) - ended(a))[0];
+    const credential = (await new VaultItems(this.deps.store, this.deps.broker, undefined, organizationId).requests({ taskId: task.id }))
+      .filter((request) => request.via?.taskId === parentId && ended(request) >= 0).sort((a, b) => ended(b) - ended(a))[0];
+    if (!permission && !credential) return undefined;
+    if (permission && (!credential || ended(permission) >= ended(credential)))
+      return `${permission.id} for permission to ${(await this.permissionAskOf(permission, 'its agent', { ids: true })).grant} was already `
+        + `${await decidedText(this.deps.store, permission)}${at(ended(permission))}`;
+    return `${credential!.id} for a credential was already ${await decidedText(this.deps.store, credential!)}${at(ended(credential!))}`;
+  }
+
+  /** "Task #12", or its id. */
+  private async taskWords(taskId: string): Promise<string> {
+    const task = await this.deps.store.getTask(taskId).catch(() => undefined);
+    return `Task #${task?.num ?? taskId}`;
+  }
+
   /** Address a sub-task's requests through its parent to the people (and, for
-   * permissions, Authorizers) the parent named, with its note. */
+   * permissions, Authorizers) the parent named, with its note: the requests
+   * themselves, each checked still open in the transaction that passes it on.
+   * One decided meanwhile is left as it is and said so; none left open is a 409. */
   private async passOnSubTaskAsks(token: string, task: TaskRecord, asks: NonNullable<Awaited<ReturnType<KarmaxApi['subTaskAsks']>>>,
-    audience: string[], via: Via) {
+    audience: string[], via: Via): Promise<{ passed: number; note: string }> {
     const people = audience.filter((selector) => !selector.startsWith('avatar:'));
     const recipients = people.length ? await this.deps.store.humanAudience(task.id, people) : [];
     const avatarIds = audience.filter((selector) => selector.startsWith('avatar:')).map((selector) => selector.slice(7));
     if (!recipients.length && !avatarIds.length && (asks.credentials.length || asks.connections.length))
       throw new ValidationError('Name the people or an Authorizer to pass its requests on to.');
+    let passed = 0;
+    const decided: string[] = [];
+    // Decided between reading it open and passing it on: as it ended, never asked again.
+    const settled = async (error: unknown, words: () => Promise<string | undefined>) => {
+      if (!(error instanceof ConflictError)) throw error;
+      decided.push((await words()) ?? error.message);
+    };
     // An Authorizer named decides its credential and app requests too; one it
     // cannot decide is refused, saying why (the parent then names people).
     if (avatarIds.length) {
@@ -10229,7 +10287,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }
     const service = new PermissionRequests(this.deps.store, asks.organizationId);
     for (const pending of asks.permissions) {
-      const request = await service.passOn(pending.id, { audience, recipients, avatarRecipients: avatarIds, via });
+      let request: PermissionRequest;
+      try {
+        request = await service.passOn(pending.id, { audience, recipients, avatarRecipients: avatarIds, via });
+      } catch (error) {
+        await settled(error, async () => {
+          const now = (await service.requests({ taskId: task.id })).find((request) => request.id === pending.id);
+          return now && `${now.id} was already ${await decidedText(this.deps.store, now)}`;
+        });
+        continue;
+      }
+      passed++;
       const event = { taskId: task.id, type: 'permission.approval-requested', ts: via.at, payload: {
         requestId: request.id, ask: (await this.permissionAskOf(request, 'its agent')).question, role: request.role, capabilities: request.capabilities, projectIds: request.projectIds,
         audience: request.audience, recipients: request.recipients, avatarRecipients: request.avatarRecipients,
@@ -10241,9 +10309,23 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }
     const vault = new VaultItems(this.deps.store, this.deps.broker, undefined, asks.organizationId);
     if (people.length) {
-      for (const pending of asks.credentials) await vault.passOn(pending.id, people, via);
-      for (const pending of asks.connections) await passOnConnectionRequest(this.deps.store, pending.id, people, via);
-    }
+      for (const pending of asks.credentials) {
+        try { await vault.passOn(pending.id, people, via); passed++; } catch (error) {
+          await settled(error, async () => {
+            const now = (await vault.requests({ taskId: task.id })).find((request) => request.id === pending.id);
+            return now && `${now.id} was already ${await decidedText(this.deps.store, now)}`;
+          });
+        }
+      }
+      for (const pending of asks.connections) {
+        if (await passOnConnectionRequest(this.deps.store, pending.id, people, via)) passed++;
+        else decided.push(`${pending.id} was already settled`);
+      }
+    } else passed += asks.credentials.length + asks.connections.length;
+    const name = `Task #${task.num ?? task.id}`;
+    if (!passed && decided.length) throw new ConflictError(`${name}'s request ${decided.join('; ')}; nothing to do: nothing was escalated.`);
+    return { passed, note: `Passed ${passed === 1 ? 'its request' : `its ${passed} requests`} on to ${audience.join(', ')}, with your note; `
+      + `their answer goes to ${name}, which keeps working or waiting as it was.${decided.length ? ` Left as decided: ${decided.join('; ')}.` : ''}` };
   }
 
   /** Tell a sub-task's parent's agent of a request that came through it
