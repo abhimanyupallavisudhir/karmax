@@ -550,6 +550,11 @@ const WORLD_REOPENS_WAIT = 'software-dev-world-reopens-wait-v1';
  * Review waits on anyone. Setup used to publish a wait, which parked the world
  * first, and its message started nothing until the park ended (legibench3 #20). */
 const REVIEW_SETUP_FOLLOW_UP = 'software-dev-review-setup-follow-up-v1';
+/** A Confirm that came while Review set up (merging newer published data in
+ * can take an hour) goes on at once when setup ends. It used to be shown
+ * "Waiting for you" first, which parked the world, only for the next step to
+ * wake it again (pramana#231: Confirm at 01:59, a park at 02:57). */
+const REVIEW_EARLY_CONFIRM = 'software-dev-review-early-confirm-v1';
 /** A message in Review that the agent answers without touching the proposal
  * (every checkout at the head Review showed, nothing uncommitted) returns to
  * Review: there is nothing new to propose, so no Open PR is asked (#1020). */
@@ -2369,7 +2374,8 @@ async function softwareDevImpl(
         ? `${r.path} was not updated with a sub-task's data.\n${r.guide}\nIt comes in when the next sub-task finishes, or when this task is confirmed.`
         : r.conflicts
         ? `${r.path} was not updated with a sub-task's data: ${r.conflicts.length === 1 ? 'a file you changed differs' : `${r.conflicts.length} files you changed differ`} from the sub-task's (${r.conflicts.slice(0, 5).join(', ')}${r.conflicts.length > 5 ? ', …' : ''}). Keep one version (rename or remove yours); it comes in when the next sub-task finishes, and your publication fails until it does.`
-        : `${r.path} now includes a sub-task's data: ${r.added} new, ${r.modified} changed, ${r.deleted} removed file${r.deleted === 1 ? '' : 's'}.`;
+        : `${r.path} now includes a sub-task's data: ${r.added} new, ${r.modified} changed, ${r.deleted} removed file${r.deleted === 1 ? '' : 's'}${r.unheldParts
+          ? `, and newer versions of ${r.unheldParts} part${r.unheldParts === 1 ? '' : 's'} this world does not hold (\`tavya-data get\` fetches them)` : ''}.`;
       msgs.push({ id: `st-${msgs.length}`, role: 'user', ts: Date.now(), text });
     }
   }
@@ -2582,15 +2588,19 @@ async function softwareDevImpl(
           // Undecided because a message sent the work back meanwhile: straight to the agent, not via a person's step.
           if (!decision && answerFirst() && multiAgent && patched(ASKER_WAKES)) return 'do';
         }
-        if (patched('human-confirm-waiting-status-v1')) status = 'waiting';
-        waitingFor = {
-          kind: 'human',
-          ...(undecided !== undefined ? { summary: REVIEWER_UNDECIDED, detail: undecided.trim() || `${REVIEWER_UNDECIDED}.` }
-            : revisionBound ? { detail: `${agentLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
-            : gateDetail ? { detail: gateDetail } : {}),
-          audience: layer.kind === 'human' && layer.audience?.length ? layer.audience : ['@creator'],
-        };
-        await publish();
+        // Already confirmed (during setup): nothing to wait for, so no wait is shown or parks the world.
+        const confirmedEarly = confirmed && !cancelled && !mainUnreadSince(options.messagesSeen) && patched(REVIEW_EARLY_CONFIRM);
+        if (!confirmedEarly) {
+          if (patched('human-confirm-waiting-status-v1')) status = 'waiting';
+          waitingFor = {
+            kind: 'human',
+            ...(undecided !== undefined ? { summary: REVIEWER_UNDECIDED, detail: undecided.trim() || `${REVIEWER_UNDECIDED}.` }
+              : revisionBound ? { detail: `${agentLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
+              : gateDetail ? { detail: gateDetail } : {}),
+            audience: layer.kind === 'human' && layer.audience?.length ? layer.audience : ['@creator'],
+          };
+          await publish();
+        }
         // No new commands are emitted for historical openPr signals (no payload),
         // so existing histories retain their original Review behavior.
         if (manualConfirmer && confirmEpoch === epoch && !mainUnreadSince(options.messagesSeen) && !cancelled) {

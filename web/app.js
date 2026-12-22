@@ -20373,8 +20373,9 @@ function liveOnlyEvent(type) { return type === 'agent.output' || type === 'stagi
 
 // How far the save in flight has got: its latest progress event, unless that
 // is old enough that the figures may no longer be true.
-// How far saving data (or bringing it into the world: phase 'restore') has
-// got: bytes, else files, of the total. Figures a minute old are not shown.
+// How far saving data (or bringing it into the world: phase 'restore'; merging
+// newer data into it: 'merge') has got: bytes, else files, of the total.
+// Figures a minute old are not shown.
 function stagingProgress() {
   const event = (S.taskEvents || []).findLast((e) => e.type === 'staging.progress');
   const p = event?.payload;
@@ -20382,7 +20383,8 @@ function stagingProgress() {
   const amount = Number(p.totalBytes) > 0 ? `${formatBytes(p.bytes)} of ${formatBytes(p.totalBytes)}`
     : Number(p.totalFiles) > 0 ? `${Number(p.files).toLocaleString('en')} of ${Number(p.totalFiles).toLocaleString('en')} files` : '';
   if (!amount) return undefined;
-  return { text: `${p.phase === 'restore' ? 'Bringing in' : 'Saving'} ${p.path} · ${amount}`,
+  const verb = p.phase === 'restore' ? 'Bringing in' : p.phase === 'merge' ? 'Merging' : 'Saving';
+  return { text: `${verb} ${p.path} · ${amount}`,
     title: p.count > 1 ? `Resource ${p.index + 1} of ${p.count}` : '' };
 }
 
