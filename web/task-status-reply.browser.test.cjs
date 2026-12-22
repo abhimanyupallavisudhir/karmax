@@ -101,7 +101,7 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     // Every item on the card has one, faint until its row is pointed at.
     assert.deepEqual(await card.locator('.status-reply').evaluateAll((els) => els.map((el) => el.dataset.statusReply)), ['form:m1:0', 'dns', 'q-db', 'card']);
     const reply = card.locator('[data-status-reply="q-db"]');
-    assert.equal(await reply.getAttribute('title'), 'Reply');
+    assert.equal(await reply.getAttribute('title'), 'Reply (r)');
     assert.equal(await reply.getAttribute('aria-label'), 'Reply: Which database should we use?');
     assert.equal(await reply.evaluate((el) => getComputedStyle(el).opacity), '0', 'not cluttering the card');
     await card.locator('[data-todo-id="q-db"]').hover();
@@ -213,7 +213,7 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     const foot = pane.locator('[data-todo-id="q-db"] .todo-detail-foot');
     const big = foot.locator('[data-status-reply="q-db"]');
     assert.equal(await big.innerText(), 'Reply');
-    assert.equal(await big.getAttribute('title'), 'Reply (R)');
+    assert.equal(await big.getAttribute('title'), 'Reply (r)');
     assert.equal(await big.getAttribute('aria-label'), 'Reply: Which database should we use?');
     const seenBtn = foot.locator('[data-status-seen="q-db"]');
     assert.equal(await seenBtn.innerText(), 'Mark as seen');
@@ -257,14 +257,14 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     const designFoot = pane.locator('[data-todo-id="design"] .todo-detail-foot');
     await sideBySide(designFoot.locator('[data-status-reply="design"]'), designFoot.locator('[data-status-unseen="design"]'));
     // R on a folded row opens its box; Esc gives the keyboard back to the row.
-    await pane.locator('[data-todo-id="dns"]').focus();
+    await pane.locator('[data-todo-id="dns"] .todo-ov-title').focus();
     await page.keyboard.press('r');
     const dnsBox = pane.locator('[data-todo-id="dns"] > .status-reply-box');
     await dnsBox.waitFor();
     assert.ok(await activeIs('#status-tab .status-reply-input'));
     await page.keyboard.press('Escape');
     await dnsBox.waitFor({ state: 'detached' });
-    assert.ok(await activeIs('#status-tab .todo-ov-item[data-todo-id="dns"]'));
+    assert.ok(await activeIs('#status-tab .todo-ov-item[data-todo-id="dns"] .todo-ov-title'));
     // A question the agent asked: its one Reply is the same box, naming the ask.
     await pane.locator('[data-todo-toggle="form:m1:0"]').click();
     assert.equal(await pane.locator('[data-todo-id="form:m1:0"] [data-status-reply]').count(), 1);

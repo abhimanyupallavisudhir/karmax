@@ -134,9 +134,9 @@ function fixture() {
     // The card: a paperclip with the count on each item that has attachments, nothing on the others; no text.
     const clip = (id) => card.locator(`.todo-item[data-todo-id="${id}"] .status-att-clip`);
     assert.equal(await clip('q-landed').innerText(), '5');
-    assert.equal(await clip('q-landed').getAttribute('title'), '5 attachments');
+    assert.equal(await clip('q-landed').getAttribute('title'), '5 attachments (o)');
     assert.equal(await clip('shot').innerText(), '', 'one attachment: the clip alone');
-    assert.equal(await clip('shot').getAttribute('title'), 'Landed per week');
+    assert.equal(await clip('shot').getAttribute('title'), 'Landed per week (o)');
     assert.equal(await clip('q-plain').count(), 0);
     assert.equal(await card.locator('.status-att').count(), 0, 'no chips on the card: headings only');
     await page.locator('#tp-rail').evaluate((el) => { el.scrollTop = 0; });
@@ -159,7 +159,7 @@ function fixture() {
     await clip('ship').click();
     await page.waitForFunction(() => document.getElementById('tp-body')?.dataset.tab === 'status');
     const pane = page.locator('#status-tab');
-    assert.equal(await pane.locator('.todo-ov-item[data-todo-id="ship"]').getAttribute('aria-expanded'), 'true');
+    assert.equal(await pane.locator('.todo-ov-item[data-todo-id="ship"] .todo-ov-title').getAttribute('aria-expanded'), 'true');
 
     // The tab: under the body, a thumbnail per image and video, a chip per other file, page and command.
     await page.evaluate(() => window.todoTest.openStatusTab(window.todoTest.S.view, 'q-landed'));
@@ -200,7 +200,7 @@ function fixture() {
     await viewer(page).waitFor();
     assert.equal(await page.locator('.artifact-reader-name').innerText(), 'landed.png');
     await closeViewer(page);
-    assert.equal(await row.getAttribute('aria-expanded'), 'true');
+    assert.equal(await row.locator('.todo-ov-title').getAttribute('aria-expanded'), 'true');
     // A command runs through the item's route by its index: the client never names a command.
     await att.locator('.status-att-chip', { hasText: 'Recount' }).click();
     await page.waitForFunction(() => document.querySelector('.todo-ov-item[data-todo-id="q-landed"] .status-att-out:not(.hidden)'));
