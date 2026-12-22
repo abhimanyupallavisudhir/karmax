@@ -1643,11 +1643,14 @@ describe('task stage transitions', () => {
       taskId: f.task.id, profileId: 'do', role: 'do', principal: `task-agent:${f.task.id}:do`,
       projectId: f.project.id, ceiling: ['task:*', 'review:approve'], grantorCaps: ['task:*', 'review:approve'],
     })).token;
-    // The task's creator is not the selected reviewer, and neither is their agent.
-    // Held for a named person (owner-based, task #1093): the refusal says whose it is.
+    // The task's creator is not the selected reviewer, and neither is their agent: an agent
+    // stands in only for its own person, never by rank (#1704), so the refusal says whose it is.
     f.store.connectUserNames(() => [{ id: 'qa', name: 'Quinn QA' }]);
-    await expect(f.api.signalTask(f.token, f.task.id, 'confirm')).rejects.toThrow('This is waiting on Quinn QA; only they can answer it.');
     await expect(f.api.signalTask(maintainerAgent, f.task.id, 'confirm')).rejects.toThrow('This is waiting on Quinn QA; only they can answer it.');
+    // A person below maintainer is told what is missing and who can.
+    const developer = (await f.tokens.mintPrincipal('user:dev', ['task:*'], f.project.id)).token;
+    await expect(f.api.signalTask(developer, f.task.id, 'confirm'))
+      .rejects.toThrow(/^It waits on Quinn QA\. To confirm it for them, you need to be a maintainer of this project; .*Quinn QA.* can\.$/);
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(0);
     // An agent acting for the selected reviewer confirms.
     const reviewerTask = (await f.store.createTask({ projectId: f.project.id, title: 'QA helper', workflow: 'software-dev',
@@ -1658,6 +1661,48 @@ describe('task stage transitions', () => {
     })).token;
     await f.api.signalTask(reviewerAgent, f.task.id, 'confirm');
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(1);
+  });
+
+  /** #1704: routing decides who is notified, not who may decide. */
+  it('lets a maintainer the Review does not name confirm it in one step, recorded as theirs and noted for those it waited on', async () => {
+    const f = (await fixture());
+    (await f.store.setOrganizationMembership('org_personal', 'qa', 'member'));
+    (await f.store.saveView(f.task.id, {
+      ...f.view, stage: 'review', status: 'waiting',
+      waitingFor: { kind: 'human', audience: ['user:qa'] },
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+    }));
+    f.store.connectUserNames(() => [{ id: 'qa', name: 'Quinn QA' }, { id: 'test', name: 'Max Maintainer' }]);
+    // The project's owner (review:approve, from their own session) is not asked, and may.
+    expect((await f.api.getTaskView(f.token, f.task.id))!.humanSignals?.confirm).toEqual({ allow: true, waitingOn: 'Quinn QA', asMaintainer: true });
+    await f.api.signalTask(f.token, f.task.id, 'confirm');
+    const confirms = f.signalled.filter((s) => s.signal === 'confirm');
+    expect(confirms).toHaveLength(1);
+    // The workflow names who decided for whom in its conversation.
+    expect(confirms[0]!.args).toEqual([{ by: 'Max Maintainer', for: 'Quinn QA' }]);
+    expect((await f.store.eventsSince(f.task.id, 0)).filter((e) => e.type === 'task.confirmation-voted').at(-1)?.payload)
+      .toMatchObject({ userId: 'test', audience: ['user:qa'], satisfied: true, asMaintainer: true });
+  });
+
+  it('lets a maintainer override a named-reviewers policy, recorded as an override; a developer is refused plainly', async () => {
+    const f = (await fixture());
+    (await f.store.setOrganizationMembership('org_personal', 'qa', 'member'));
+    (await f.store.setOrganizationMembership('org_personal', 'qb', 'member'));
+    (await f.store.setTaskResponsibility(f.task.id, { confirmationPolicy: {
+      targets: [{ kind: 'user', userId: 'qa' }, { kind: 'user', userId: 'qb' }], rule: 'all' } as never }));
+    (await f.store.saveView(f.task.id, {
+      ...f.view, stage: 'review', status: 'active', waitingFor: undefined,
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+    }));
+    f.store.connectUserNames(() => [{ id: 'qa', name: 'Quinn QA' }, { id: 'qb', name: 'Quentin QB' }]);
+    const developer = (await f.tokens.mintPrincipal('user:dev', ['task:*'], f.project.id)).token;
+    await expect(f.api.signalTask(developer, f.task.id, 'confirm'))
+      .rejects.toThrow(/^It waits on its reviewers, Quinn QA.*Quentin QB\. To confirm it for them, you need to be a maintainer of this project\.$/);
+    expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(0);
+    await f.api.signalTask(f.token, f.task.id, 'confirm');
+    expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(1);
+    expect((await f.store.eventsSince(f.task.id, 0)).filter((e) => e.type === 'task.confirmation-voted').at(-1)?.payload)
+      .toMatchObject({ userId: 'test', satisfied: true, asMaintainer: true, override: true, required: 2 });
   });
 
   it('consumes a current Review-hold confirmation once instead of restoring the hold again', async () => {

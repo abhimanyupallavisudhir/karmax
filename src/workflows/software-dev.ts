@@ -505,6 +505,8 @@ const HUMAN_STEP_OWN_CONFIRM = 'software-dev-human-step-own-confirm-v1';
  * is named in this task's conversation, and that agent is told its review is no
  * longer needed, so it neither reviews on nor answers for nothing (#1629). */
 const PERSON_CONFIRMS_LIVE_REVIEW = 'software-dev-person-confirms-live-review-v1';
+/** A maintainer's Confirm of a Review waiting on others is noted in its conversation (#1704). */
+const MAINTAINER_CONFIRMS_NOTE = 'software-dev-maintainer-confirms-note-v1';
 /** A message to the agent at a failed landing returns the proposal to Do,
  * as at every other Merge wait on people, instead of retrying the merge. */
 const ESCALATED_MERGE_MESSAGE_TO_DO = 'software-dev-escalated-merge-message-to-do-v1';
@@ -1249,6 +1251,8 @@ async function softwareDevImpl(
   let confirmed = carried?.confirmed ?? false;
   /** Who sent the last Confirm, as the gateway names them (a person by name). */
   let confirmedBy: string | undefined;
+  /** A maintainer confirmed a Review waiting on others: whom it waited on (#1704). */
+  let confirmedFor: string | undefined;
   /** "Send to the agent" on a CI hold, not yet acted on. */
   let ciRepairRequested = false;
   let manualPrConfirmer: string | undefined = continued?.manualPrConfirmer;
@@ -2606,6 +2610,12 @@ async function softwareDevImpl(
         if (repair) return repairBeforeReview(repair);
         if (confirmEpoch !== epoch) { layerIndex = 0; confirmed = false; continue; }
         if (!confirmed) return 'do';
+        // Someone it did not wait on decided, as a maintainer: its conversation says so to those it did.
+        // (Only a signal carrying `for` reaches the patch: earlier histories never do.)
+        if (confirmedFor && patched(MAINTAINER_CONFIRMS_NOTE))
+          msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+            text: `${confirmedBy ?? 'A maintainer'} confirmed it for ${confirmedFor}, as a maintainer of this project.` });
+        confirmedFor = undefined;
         if (multiPrEnabled && world)
           checkoutApprovals = approveAll(worldRepos(world as any), checkoutHeads, checkoutApprovals);
         confirmed = false;
@@ -2893,9 +2903,10 @@ async function softwareDevImpl(
     providerChangeEpoch++;
     await landingWatcher?.signal('providerChanged').catch(() => undefined);
   });
-  setHandler(confirmSignal, (request?: { by?: string }) => {
+  setHandler(confirmSignal, (request?: { by?: string; for?: string }) => {
     automatedRevisions = {};
     confirmedBy = typeof request?.by === 'string' && request.by ? request.by : undefined;
+    confirmedFor = typeof request?.for === 'string' && request.for ? request.for : undefined;
     if (awaitingResourceDecision) return;
     // Held for a stopped agent: nothing is in Review to confirm.
     if (lineStopHold) return;
@@ -5808,6 +5819,7 @@ async function softwareDevImpl(
       if (caughtUp) state!.seen = msgs.length;
     }
     question.asks = true;
+    if (needsInput.attachments?.length) question.attachments = needsInput.attachments;
     const items = messageAskIds(question);
     const detail = question.text;
     const urgency = { ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}), ...(needsInput.headline ? { headline: needsInput.headline } : {}) };
@@ -7307,7 +7319,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (questionSaid || !needsInput?.message || needsInput.message.trim() === turn.output?.trim()) return;
         questionSaid = true;
         const caughtUp = !mainUnread();
-        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now(), asks: true });
+        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now(), asks: true,
+          ...(needsInput.attachments?.length ? { attachments: needsInput.attachments } : {}) });
         if (caughtUp) seen = msgs.length;
       };
       const routed = !!needsInput && !needsInput.audience?.length;
@@ -7344,7 +7357,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         pendingReroute = undefined;
         if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
         // The question stays open after the wait: marked as one, its items named if nobody answers in time.
-        const askItems = needsInput ? markAsked(msgs, needsInput.message ?? question) : [];
+        const askItems = needsInput ? markAsked(msgs, needsInput.message ?? question, needsInput.attachments) : [];
         // A Responder that answered the question by a message, or anyone who
         // answered while it worked: the asking agent reads it now (ASKER_WAKES).
         if (needsInput && route?.kind === 'agent' && mainUnread() && patched(ASKER_WAKES)) { responded = true; break; }

@@ -1790,7 +1790,22 @@ export interface Message {
    * (src/domain/task-asks.ts). A form in any agent message is a question by itself.
    */
   asks?: true;
+  /**
+   * The evidence a person needs to decide an ask (`attachments` on pause and
+   * escalate_to_human; wiki features/task-status § Evidence on an ask): files
+   * saved when asked, pages and commands, shown with the question wherever it
+   * shows. Kept after it is answered, replaced or withdrawn.
+   */
+  attachments?: AskAttachment[];
 }
+
+/**
+ * What an agent attaches to an ask or a Status item (wiki features/task-status
+ * § Attachments): a Review action's shape — `open` a file of its world or a
+ * web page, `run` a command in its world. A file is saved when attached
+ * (`artifact`: its saved copy's id), so it keeps showing what it showed then.
+ */
+export type AskAttachment = Pick<ReviewAction, 'label' | 'command' | 'server' | 'openUrls' | 'target' | 'artifact'> & { kind: 'open' | 'run' };
 
 /**
  * A provider-neutral item in an agent turn. Codex app-server and the Claude
@@ -2242,6 +2257,8 @@ export interface ChildTaskSummary {
   /** It is the parent's pull request of this checkout (SPEC §11.1), not a sub-task; `target` is where it lands,
    *  `pr` the provider's pull request it opened. */
   pullRequest?: { checkout: string; target?: string; pr?: Pick<TaskPullRequest, 'number' | 'url'> & Partial<Pick<TaskPullRequest, 'merged' | 'state'>> };
+  /** A pull request of its own in Review: its Confirm as the reader may send it (`TaskView.humanSignals`). */
+  humanSignals?: TaskView['humanSignals'];
 }
 
 /** A task in a fork lineage, as the Agent forks and Forked from panels show it;
@@ -2315,6 +2332,11 @@ export interface TaskView {
    * on: projected by the gateway until the workflow publishes its next view,
    * so the button it answered does not come back meanwhile (pramana#111). */
   acceptedAction?: { name: string; at: number };
+  /** Its Confirm and Open PR while it waits on people, as the reader may send them
+   * (the `confirmation` rule their route asks; projected per reader, never by
+   * workflows): `allow`, whom it waits on, and `asMaintainer` when the reader
+   * may only as a maintainer of its project (#1704). */
+  humanSignals?: Partial<Record<'confirm' | 'openPr', { allow: boolean; waitingOn?: string; asMaintainer?: true }>>;
   /** Messages said while the task could not take them, oldest first: each is
    * delivered when it can (wiki features/queued-messages). Projected by the
    * platform; workflows never see them. */
@@ -2854,7 +2876,9 @@ export interface AgentWait {
    * a sub-task's parent, a configured Responder, or its creator),
    * and `minutes`, when given, becomes the deadline after which the agent
    * carries on without it. `message` defaults to the turn's final response. */
-  needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency; /** What a ringing notification says (scrubbed; src/domain/alert-text.ts). */ headline?: string };
+  needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency; /** What a ringing notification says (scrubbed; src/domain/alert-text.ts). */ headline?: string;
+    /** The evidence the person decides on, already saved (Message.attachments). */
+    attachments?: AskAttachment[] };
 }
 
 /** A child-agent's explicit request up to its parent (the `raise_to_parent` tool). */

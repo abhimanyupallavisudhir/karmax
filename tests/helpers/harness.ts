@@ -109,6 +109,8 @@ export async function bootHarness(
      * own levels (`ownAuthority`, the Ask box) and task grants resolve as in
      * production instead of from the caller's token alone. */
     apiAuthorization?: boolean;
+    /** The API saves attached files in the object store, as a hosted install does (else they open from the world). */
+    apiObjects?: boolean;
     /** The worker's shutdown grace (src/temporal/worker.ts): production's managed worker has 45 minutes. */
     shutdownGraceTime?: string;
     /** Stand-ins for agent-checkout activities (concurrent agents' tests). */
@@ -202,6 +204,7 @@ export async function bootHarness(
   // The vault broker as src/main.ts passes it (incoming webhooks keep their secrets there).
   const api = new KarmaxApi({ store, client, taskQueue: TASK_QUEUE, tokens, contentDir, defaultAgentProvider: provider, bus, worlds, broker,
     ...(overrides.apiAuthorization ? { authorization } : {}),
+    ...(overrides.apiObjects ? { objects } : {}),
     refreshCredentialHealth: async (task, credentialProvider, options) => {
       if (credentialProvider) await retryCredentials({ store, client, taskQueue: TASK_QUEUE, broker, configHomes: overrides.configHomes }, task, credentialProvider, options);
     },

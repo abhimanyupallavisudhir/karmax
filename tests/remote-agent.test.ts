@@ -24,6 +24,7 @@ vi.mock('../src/world/bounded-exec.js', () => ({
   IncompleteOutputError: class IncompleteOutputError extends Error {},
 }));
 import { CodexAdapter, codexDynamicTools } from '../src/agent/codex.js';
+import { forWorld } from '../src/agent/desktop-tool.js';
 import { ensureRemoteBrowser, installedClaudeCodeVersion, materializeRemoteSession, remoteAgentCommand, remoteAgentEnv,
   remoteAgentHomeRelative, seedRemoteAgentHome, syncRemoteAgentHome,
   reconcileRemoteCodexSessionCopies, RemoteSpawnedProcess, CODEX_REMOTE_REFRESH_SENTINEL, installMemoryGuard,
@@ -1286,6 +1287,6 @@ function writeFakeHistory(world: ReturnType<typeof fakeWorld>, localHome: string
   const prefix = localHome ? remoteAgentHomeRelative('codex', localHome)
     : String(world.openedPty?.env?.CODEX_HOME).replace('/workspace/', '');
   world.files.set(`${prefix}/sessions/forked/rollout-2026-09-09T00-00-00-${id}.jsonl`, Buffer.from(JSON.stringify({
-    ordinal: 0, type: 'session_meta', payload: { id, timestamp: '2026-09-09T00:00:00Z', history_mode: 'paginated', dynamic_tools: codexDynamicTools(true) },
+    ordinal: 0, type: 'session_meta', payload: { id, timestamp: '2026-09-09T00:00:00Z', history_mode: 'paginated', dynamic_tools: forWorld(world, codexDynamicTools(true)) },
   }) + '\n'));
 }

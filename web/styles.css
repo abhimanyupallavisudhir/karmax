@@ -1567,6 +1567,30 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
   .status-att-media { width: 84px; height: 56px; }
   .status-att-chip { height: 32px; max-width: 100%; }
 }
+/* Evidence on an ask (wiki features/task-status § Evidence on an ask): an open ask shows what it
+   asks you to decide on, in place — under its row on the card and in the Status tab, under the
+   asking message, on its For you row. */
+.todo-item:has(> .ask-evidence) { flex-wrap: wrap; }
+.todo-item > .ask-evidence, .todo-item > .status-att-out { flex-basis: 100%; }
+.todo-item > .ask-evidence { gap: 5px; padding: 3px 0 3px 21px; }
+.ask-evidence .status-att-media { width: 56px; height: 38px; border-radius: 6px; }
+.ask-evidence .status-att-chip { height: 24px; max-width: 180px; padding: 0 8px 0 6px; font-size: var(--fs-12); }
+.todo-ov-evidence { padding: 0 12px 8px 41px; }
+.todo-ov-evidence .status-att-media { width: 72px; height: 48px; border-radius: 8px; }
+.msg-evidence { margin: 10px 0 12px; gap: 8px; }
+.msg-evidence .status-att-media { width: 120px; height: 80px; border-radius: 8px; }
+.msg-evidence .status-att-chip { height: 28px; font-size: var(--fs-12h); }
+.row-decision > .row-evidence { flex-basis: 100%; }
+.row-ask[data-row-quick] + .row-ask { margin-top: -2px; }
+.alldone-evidence { gap: 5px; padding: 4px 0 2px; }
+.row-evidence .status-att-media { width: 52px; height: 34px; }
+@media (max-width: 640px) {
+  .todo-item > .ask-evidence { padding-left: 0; }
+  .ask-evidence .status-att-media, .todo-ov-evidence .status-att-media { width: 72px; height: 48px; }
+  .ask-evidence .status-att-chip { height: 32px; }
+  .todo-ov-evidence { padding-left: 33px; }
+  .msg-evidence .status-att-media { width: 96px; height: 64px; }
+}
 .status-seen-btn { flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); font-size: 12px; line-height: 1; opacity: 0; cursor: pointer; }
 .todo-item:hover .status-seen-btn, .todo-ov-item:hover .status-seen-btn, .status-seen-btn:focus-visible { opacity: 1; }
 .status-seen-btn:hover { color: var(--merged); background: var(--merged-weak); }
@@ -1595,18 +1619,22 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-reply.on { opacity: 1; color: var(--accent); }
 /* Its box, right under the item: one line until the person types more; a send icon and ✕. */
 .todo-item:has(> .status-reply-box, > .status-reply-sent) { flex-wrap: wrap; }
-.status-reply-box { flex-basis: 100%; display: flex; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
+.status-reply-box { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
 .status-reply-box:focus-within { border-color: var(--accent); }
 .todo-ov-item > .status-reply-box, .todo-ov-item > .status-reply-sent { margin: 0 12px 10px 41px; }
 .status-reply-input { flex: 1; min-width: 0; box-sizing: border-box; height: auto; min-height: 0; margin: 0; padding: 3px 0; border: 0; outline: none; background: none; box-shadow: none; resize: none; overflow-y: auto; color: var(--ink); font: var(--fs-13)/1.4 var(--font-ui); }
 .todo-ov-item .status-reply-input { font-size: var(--fs-14); }
-.status-reply-send, .status-reply-close { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
-.status-reply-send svg, .status-reply-close svg { width: 14px; height: 14px; }
+.status-reply-send, .status-reply-close, .status-reply-attach { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
+.status-reply-send svg, .status-reply-close svg, .status-reply-attach svg { width: 14px; height: 14px; }
 .status-reply-send { color: var(--accent); }
-.status-reply-send:hover, .status-reply-close:hover, .status-reply-send:focus-visible, .status-reply-close:focus-visible { background: var(--tint, var(--surface-2)); }
-.status-reply-close:hover { color: var(--ink); }
+.status-reply-send:hover, .status-reply-close:hover, .status-reply-attach:hover, .status-reply-send:focus-visible, .status-reply-close:focus-visible, .status-reply-attach:focus-visible { background: var(--tint, var(--surface-2)); }
+.status-reply-close:hover, .status-reply-attach:hover { color: var(--ink); }
+.status-reply-attach:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .status-reply-box[aria-busy="true"] { opacity: .6; }
-@media (pointer: coarse) { .status-reply-send, .status-reply-close { width: 36px; height: 36px; } }
+.status-reply-box[aria-busy="true"] .status-reply-attach { pointer-events: none; }
+/* Its pictures and files: a row of their own under the text, as in the message box. */
+.status-reply-box > .composer-chips { flex-basis: 100%; margin: 2px 0 4px; }
+@media (pointer: coarse) { .status-reply-send, .status-reply-close, .status-reply-attach { width: 36px; height: 36px; } }
 /* Sent: a moment's line under the item, with the way to the message. */
 .status-reply-sent { flex-basis: 100%; display: flex; align-items: center; gap: 6px; margin: 1px 0 3px 21px; color: var(--merged); font: 500 var(--fs-12)/1.5 var(--font-ui); animation: status-reply-sent 8s ease-in forwards; }
 .status-reply-sent > span::before { content: '✓ '; }
@@ -1638,6 +1666,38 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-picker { display: inline-flex; align-items: center; gap: 6px; }
 .status-select { padding: 3px 6px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--ink); font: var(--fs-12)/1.4 var(--font-ui); }
 .status-note-input { width: 180px; flex: none; }
+/* Artifacts (wiki features/task-status § Artifacts): the task's review info at the top of the card.
+   The card: one row of small thumbnails and chips; seen ones fold. The tab: large tiles, each with its ✓. */
+.status-artifacts .status-sh { display: flex; align-items: center; gap: 8px; }
+.status-artifacts .status-sh .status-art-fold { margin: 0 0 0 auto; }
+.status-art-strip { flex-wrap: nowrap; overflow: hidden; gap: 5px; padding: 2px 0 3px; }
+.status-art-strip .status-att-media { width: 48px; height: 32px; border-radius: 6px; }
+.status-art-strip .status-att-chip { flex: 0 1 auto; min-width: 0; max-width: 132px; }
+.status-art-strip.seen { opacity: .7; }
+.status-art-more { flex: none; padding: 0 8px; color: var(--ink-3); }
+.status-art-fold { padding: 0; }
+.status-art-ref { flex: none; padding: 0 6px; border: 0; border-radius: 999px; background: var(--tint); color: var(--ink-3); font: 500 var(--fs-11)/1.7 var(--font-ui); white-space: nowrap; cursor: pointer; }
+.status-art-ref:hover, .status-art-ref:focus-visible { background: var(--accent-weak); color: var(--accent); outline: none; }
+.status-artifacts.flash { animation: status-art-flash 1.2s ease-out; border-radius: 8px; }
+@keyframes status-art-flash { from { background: var(--accent-weak); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .status-artifacts.flash { animation: none; } }
+.todo-ov-artifacts { display: grid; gap: 6px; padding: 0 8px 10px; }
+.todo-ov-artifacts > .todo-ov-gh { display: flex; align-items: center; gap: 6px; margin: 4px 0 0; }
+.status-art-caption { color: var(--ink); font-size: var(--fs-13); line-height: 1.5; white-space: pre-line; }
+.status-art-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; align-items: start; }
+.status-art { position: relative; min-width: 0; }
+.status-art > .review-tile { width: 100%; }
+.status-art:not(.tile) { align-self: center; display: flex; align-items: center; gap: 4px; }
+.status-art-seen { position: absolute; top: 6px; right: 6px; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--ink-3); font-size: 12px; line-height: 1; box-shadow: var(--shadow); opacity: 0; cursor: pointer; transition: opacity .15s; }
+.status-art:not(.tile) .status-art-seen { position: static; flex: none; box-shadow: none; }
+.status-art:hover .status-art-seen, .status-art-seen:focus-visible { opacity: 1; }
+.status-art-seen:hover { color: var(--merged); border-color: var(--merged); }
+@media (hover: none) { .status-art-seen { opacity: .85; } }
+@media (max-width: 640px) {
+  .status-art-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .status-art:not(.tile) { grid-column: 1 / -1; }
+}
 .status-foot:empty, .status-foot[hidden] { display: none; }
 .status-foot { display: grid; gap: 8px; margin: 0 8px 12px; padding: 10px 12px 12px; border-top: 1px solid var(--line); }
 .status-foot-head { color: var(--ink-3); font-size: var(--fs-11); font-weight: 600; letter-spacing: .02em; }
@@ -1660,6 +1720,8 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 }
 .todo-done-toggle:hover { color: var(--ink); }
 .todo-alldone { display: flex; align-items: center; gap: 8px; }
+/* A Review waiting on others that the reader may confirm as a maintainer (#1704): one muted line, ellipsed on a phone. */
+.confirm-as-maintainer { display: block; align-self: center; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-12); }
 .todo-card .todo-list + .todo-alldone, .todo-card .todo-done-toggle + .todo-alldone, .todo-card .todo-group + .todo-alldone { margin-top: 8px; }
 .todo-alldone-text { color: var(--merged); font-size: var(--fs-13); font-weight: 600; }
 .todo-alldone-text::before { content: '✓ '; }

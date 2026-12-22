@@ -55,6 +55,8 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
   const browser = await launch();
   try {
     const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1280, height: 800 }, locale: 'en-US', timezoneId: 'UTC' });
+    // The page's day is the conversation's (times today show without a date), whatever day the test runs.
+    await context.clock.setSystemTime(at(30));
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://tavya.io' });
     const project = { id: 'p', organizationId: 'o', name: 'Research', config: {} };
     const task = { id: 't', projectId: 'p', num: 1682, title: 'Login bug', workflow: 'software-dev', tags: [], lastView: { stage: 'review', status: 'waiting' },
@@ -76,7 +78,7 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
-    // The day of T0, so times read as today's (10:02:00 AM), whatever day the suite runs.
+    // The day the conversation happened: a step of today shows its time only, whatever day this runs.
     await page.clock.setFixedTime(new Date(at(30)));
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));

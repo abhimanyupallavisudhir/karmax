@@ -1,3 +1,4 @@
+import { credentialGrants as credentialGrantsOf } from '../domain/credential-grants.js';
 import { creatorChain } from '../domain/creator-chain.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { parseProjectFileRefs, type ProjectFileRef } from '../domain/project-file-ref.js';
@@ -9,7 +10,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
-import { isWebTarget, releaseReviewArtifacts, snapshotReviewArtifact, withReviewArtifacts } from '../store/review-artifacts.js';
+import { holdAskArtifacts, isWebTarget, readArtifactChanges, releaseReviewArtifacts, snapshotReviewArtifact, withReviewArtifacts } from '../store/review-artifacts.js';
 import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
@@ -35,7 +36,7 @@ import { Store, slugify, type CollaborationRequest, type PersonDelegationScope }
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, PUBLIC_PRINCIPAL, PUBLIC_READ, type Decision } from './authz/index.js';
-import { elicitationDecidersText } from './authz/rules/requests.js';
+import { confirmedAsMaintainer, elicitationDecidersText, type ConfirmationSignal } from './authz/rules/requests.js';
 import { ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
@@ -120,7 +121,7 @@ import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authoriz
 import { authorizerNominees, autoApprovalApplies, autoApprovalOf, lendingNotDone, lendingVerdict, markAutoApprovalRevoked, noteAutoApproval, orgDoApprover, orgLendingJudgeMay, taskAuthorizerField, type LendingAsk, type Nominees } from './task-authorizer.js';
 import type { Action } from './autonomy/decide.js';
 import type { AskVerdict } from './autonomy/cards.js';
-import { defaultAgentProfile } from './readiness.js';
+import { defaultAgentProfile, projectReadiness } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
 import { setupDataNeed } from '../world/data-disk.js';
@@ -149,7 +150,6 @@ import type { BuildConnections } from '../world/environment-build-start.js';
 import { ProjectEnvironment } from '../store/project-environment.js';
 import { McpElicitations, elicitationAnswers, type McpElicitation } from './mcp-elicitations.js';
 import { AVATAR_CALL_PREFIX, afterAvatarCall, avatarCallKey, subjectKinds, type AvatarCall, type AvatarCallEnd, type AvatarCallSubject } from '../domain/avatar-calls.js';
-import { computerlessModelNeed } from '../agent/computerless.js';
 import { elicitationFields } from '../mcp/elicitation.js';
 import { baseTaskAuthority, endedTaskGrants, previousTaskGrants, taskAuthorityNow, taskGrants, tokenScopeOf } from './task-authority.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from './delegation.js';
@@ -357,19 +357,13 @@ function principalRefOf(principal: string, kind?: 'agent' | 'human' | 'system'):
  * forks it (reading the conversation it forks). */
 const AVATAR_CALL_CAPABILITIES: Capability[] = ['task:create', 'task:read', 'task:conversation:read', 'task:conversation:fork'];
 
-/**
- * Whether an Authorizer's call to decide `subject` runs without a computer (wiki
- * features/avatars § Calling one in): deciding takes only tavya's platform
- * tools. Not an app connection, whose sign-in it may complete in a browser,
- * nor a model that cannot run without one (computerlessModelNeed: an agent
- * other than Claude, Codex or a host-served OpenCode model). Which login or
- * key a turn gets is known only then; a call that fails is made again on the
- * project's computer (settleAvatarCalls).
- */
-function decidesWithoutComputer(avatar: Pick<Avatar, 'runtime'>, subject: AvatarCallSubject | undefined): boolean {
-  if (!subject || subject.kind === 'connection') return false;
-  const runtime = avatar.runtime;
-  return !runtime?.provider || !computerlessModelNeed({ provider: runtime.provider, ...(runtime.model ? { model: runtime.model } : {}) }, { apiKey: true });
+/** Whether an Authorizer's call to decide `subject` may run without a computer
+ * at all (wiki features/avatars § Calling one in): deciding takes only tavya's
+ * platform tools. Not an app connection, whose sign-in it may complete in a
+ * browser. Whether its agent can is asked of readiness
+ * (KarmaxApi.decidesWithoutComputer). */
+function subjectDecidesWithoutComputer(subject: AvatarCallSubject | undefined): boolean {
+  return !!subject && subject.kind !== 'connection';
 }
 
 function creatorRefOf(caller: ScopedToken): PrincipalRef | undefined {
@@ -436,6 +430,9 @@ const UNKEPT_START_FIELDS: ReadonlySet<string> = new Set(['base', 'target', 'rep
 /** Decisions a task page shows as under way once accepted (`acceptedAction`). */
 const ACCEPTED_ACTIONS = new Set<string>([SIG.confirm, SIG.openPr, SIG.retry]);
 const acceptedActionKey = (taskId: string) => `accepted-action:${taskId}`;
+/** Whether a task's view offers this signal now (an enabled action of that name). */
+const offers = (view: Pick<TaskView, 'actions'> | undefined, name: string): boolean =>
+  !!view?.actions?.some((action) => action.name === name && action.enabled);
 
 /** Why an approval's Apply is disabled, in a tooltip's words; undefined once it may be applied. */
 function environmentApplyBlocked(change: EnvironmentChange): string | undefined {
@@ -2730,6 +2727,8 @@ export class KarmaxApi {
     authorizationRequest?: { id: string; audience: string[] } }> {
     // `agent_do` is `agent:do` (Gemini cannot write a key with a colon).
     if (args.params) args = { ...args, params: colonAgentKeys(args.params) };
+    // A vault item named by its id is its `use-credential:item:` grant; nothing else passes.
+    if (args.credentialGrants) args = { ...args, credentialGrants: credentialGrantsOf(args.credentialGrants) };
     if (args.templateId) {
       const { templateId, ...plain } = args;
       return this.createTask(token, await this.withTemplate(token, templateId, plain), receivedAt, internal);
@@ -4484,9 +4483,9 @@ export class KarmaxApi {
     const callerCaps = requested?.length && caller.taskId && caller.taskId !== '*'
       ? [...caller.caps, ...(await new VaultItems(this.deps.store, undefined, undefined, organizationId).createdCaps(caller.taskId))]
       : caller.caps;
-    for (const raw of requested ?? []) {
-      const cap = String(raw);
-      if (!cap.startsWith('use-credential:')) throw new Error(`credentialGrants entries must be use-credential:… capabilities (got ${cap})`);
+    // Every caller's grants pass credentialGrants(); a project's or organization's
+    // saved vault defaults are read here, so they are named the same way.
+    for (const cap of credentialGrantsOf(requested ?? [])) {
       if (canGrantCredential(callerCaps, cap)) {
         if (!authorization.capabilities.includes(cap)) authorization.capabilities.push(cap);
       } else {
@@ -4686,6 +4685,7 @@ export class KarmaxApi {
       /** Granting it to start it: a refusal's summons also starts it once approved. */
       queue?: boolean } = {},
   ): Promise<TaskRecord> {
+    credentialGrants = credentialGrants && credentialGrantsOf(credentialGrants);
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     // Drafts, armed triggers, and repeatable series have no running workflow — edit
@@ -5885,12 +5885,18 @@ export class KarmaxApi {
     const names = async (users: string[]) => (await decidersText(this.deps.store, users.map((id) => `user:${id}`))) || undefined;
     let question: TodoAskContext['question'];
     const wait = view?.status === 'waiting' ? view.waitingFor : undefined;
-    // Whether the reader answers its wait on people: the rule its Confirm (or Open PR) route asks (decide-request `confirmation`).
-    const confirmation = reader && wait?.kind === 'human' ? await this.confirmationDecision(token, reader, task, organizationId,
-      view?.stage === 'review' ? 'confirm' : 'openPr', 'confirmation.view', wait) : undefined;
+    // Whether the reader answers its wait on people: the rule its route asks (decide-request `confirmation`) —
+    // its Confirm in Review, or a hold another person's Confirm settles (an authority the task lacks, a failure);
+    // an agent's question stays with the people it asks.
+    const signal = wait?.kind !== 'human' ? undefined
+      : view?.stage === 'review' || ((wait.reason ?? 'input') !== 'input' && offers(view, 'confirm')) ? 'confirm' as const : 'answer' as const;
+    const confirmation = reader && signal ? await this.confirmationDecision(token, reader, task, organizationId,
+      signal, 'confirmation.view', wait) : undefined;
+    // Whom it waits on: the people its wait names (a maintainer may decide too, but is not asked).
+    const waitingOn = wait?.kind === 'human' ? await names(await this.deps.store.humanAudience(task.id, wait.audience)).catch(() => undefined) : undefined;
     if (reader && wait?.kind === 'human') {
       question = confirmation!.allow ? { mayDecide: true }
-        : { mayDecide: false, ...(confirmation!.whoCanGrantText ? { waitingOn: confirmation!.whoCanGrantText } : {}) };
+        : { mayDecide: false, ...(waitingOn ?? confirmation!.whoCanGrantText ? { waitingOn: waitingOn ?? confirmation!.whoCanGrantText } : {}) };
     } else if (reader && wait?.kind === 'parent' && (wait.reviewerTask || task.parentTaskId)) {
       // A sub-task's parent, or the agent that created a top-level task (#1391): that agent's to answer, nobody's step.
       const above = (wait.reviewerTask ?? task.parentTaskId)!;
@@ -5907,14 +5913,16 @@ export class KarmaxApi {
     let review: TodoAskContext['review'];
     if (view?.stage === 'review') {
       const reviewers = await this.deps.store.reviewAudienceOf(task.id).catch(() => [] as string[]);
-      const waitingOn = confirmation && !confirmation.allow ? confirmation.whoCanGrantText : await names(reviewers);
-      review = { named: !!task.confirmationPolicy, ...(waitingOn ? { waitingOn } : {}),
-        // Waiting on people, its Confirm is the rule's: one the reader is asked for but may not give is not theirs.
-        ...(confirmation ? { mayDecide: confirmation.allow } : {}) };
+      const waits = waitingOn ?? await names(reviewers);
+      review = { named: !!task.confirmationPolicy, ...(waits ? { waitingOn: waits } : {}),
+        // Waiting on people, its Confirm is the rule's: one the reader is asked for but may not give is not theirs,
+        // and one a maintainer may give for others is theirs to give (#1704), not asked of them.
+        ...(confirmation ? { mayDecide: confirmation.allow, ...(confirmedAsMaintainer(confirmation) ? { asMaintainer: true as const } : {}) } : {}) };
     }
     const closureRecord = await this.askClosureRecord(task.id);
     const answeringTasks = await this.answeringTasks(task);
-    return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id),
+    const artifacts = await this.taskArtifacts(task.id, view);
+    return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id), ...(artifacts ? { artifacts } : {}),
       closures: readAskClosures(closureRecord), ...(readAsksOpenFrom(closureRecord) !== undefined ? { openFrom: readAsksOpenFrom(closureRecord) } : {}),
       answeringTasks, question, review, ...(responderAnswers ? { responderAnswers } : {}),
       ...(reader && reader.taskId !== task.id ? { notNowRoute } : {}) };
@@ -5926,23 +5934,50 @@ export class KarmaxApi {
    * judges it, with the code it replaced as the shadow comparator at `site`.
    */
   private async confirmationDecision(token: string, caller: ScopedToken, task: TaskRecord, organizationId: string,
-    signal: 'confirm' | 'openPr', site: string, waitingFor?: TaskView['waitingFor']): Promise<Decision> {
+    signal: ConfirmationSignal, site: string, waitingFor?: TaskView['waitingFor']): Promise<Decision> {
     const asker = await this.authz.principalOf(caller, token);
     const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'confirmation', verb: 'approve', organizationId,
       request: { taskId: task.id, ...(waitingFor ? { waitingFor } : {}) }, signal } as never);
     await this.authz.shadow(site, asker, decision, async () => (await this.authz.can(token, 'task:signal', { projectId: task.projectId, taskId: task.id }))
-      && this.legacyMayConfirm(caller, task.id, signal), { taskId: task.id, signal });
+      && this.legacyMayConfirm(token, caller, task, signal), { taskId: task.id, signal });
     return decision;
   }
 
-  /** The checks the `confirmation` rule replaced (`deliverSignal` after its task:signal gate, before #1246), kept only as its shadow comparator. */
-  private async legacyMayConfirm(caller: ScopedToken, taskId: string, signal: 'confirm' | 'openPr'): Promise<boolean> {
+  /**
+   * The reader's part in a task's wait on people, for each of its Confirm and
+   * Open PR the view offers (wiki features/permission-engine § Who decides a
+   * task's wait): whether the `confirmation` rule lets them send it — the same
+   * answer its route gives a click — whom it waits on, and `asMaintainer` when
+   * they may only as a maintainer of its project. The console draws those
+   * buttons from it, never for someone their route refuses.
+   */
+  private async waitSignals(token: string, reader: ScopedToken, task: TaskRecord, view: TaskView): Promise<TaskView['humanSignals']> {
+    const wait = view.status === 'waiting' ? view.waitingFor : undefined;
+    if (wait?.kind !== 'human') return undefined;
+    const offered = (['confirm', 'openPr'] as const).filter((name) => offers(view, name));
+    if (!offered.length) return undefined;
+    const organizationId = (await this.deps.store.getProject(task.projectId).catch(() => undefined))?.organizationId ?? 'org_personal';
+    const waitingOn = await decidersText(this.deps.store, (await this.deps.store.humanAudience(task.id, wait.audience)).map((id) => `user:${id}`))
+      .catch(() => undefined) || undefined;
+    const signals: NonNullable<TaskView['humanSignals']> = {};
+    for (const name of offered) {
+      const decision = await this.confirmationDecision(token, reader, task, organizationId, name, 'confirmation.view', wait);
+      signals[name] = { allow: decision.allow, ...(waitingOn ? { waitingOn } : {}), ...(confirmedAsMaintainer(decision) ? { asMaintainer: true } : {}) };
+    }
+    return signals;
+  }
+
+  /** The checks the `confirmation` rule replaced (`deliverSignal` after its task:signal gate, before #1246), kept only as its
+   * shadow comparator — with #1704's clause: a person's own session holding review:approve in the project confirms or opens it too. */
+  private async legacyMayConfirm(token: string, caller: ScopedToken, task: TaskRecord, signal: ConfirmationSignal): Promise<boolean> {
     if (signal === 'confirm' && caller.kind === 'agent' && !allows(caller.caps, 'review:approve')) return false;
     const userId = caller.humanSubject?.userId;
     const delegatedReviewer = !userId && caller.kind === 'agent' && allows(caller.caps, 'review:approve');
     if (!userId && !delegatedReviewer) return false;
     const actingUserId = userId ?? (caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined);
-    return !!actingUserId && (await this.deps.store.humanAudience(taskId)).includes(actingUserId);
+    if (actingUserId && (await this.deps.store.humanAudience(task.id)).includes(actingUserId)) return true;
+    return signal !== 'answer' && caller.kind !== 'agent' && !!userId && (await this.authz.principalOf(caller, token)).kind === 'person'
+      && (await this.authz.can(token, 'review:approve', { projectId: task.projectId, taskId: task.id }));
   }
 
   /**
@@ -6339,8 +6374,9 @@ export class KarmaxApi {
   /** `POST /api/tasks/:id/status/seen` {ids, seen?}: mark items seen (or new again) for the caller — seen is per person. */
   async markTodosSeen(token: string, taskId: string, ids: unknown, seen = true): Promise<TodoList & { alreadySeen?: string[]; alreadyGone?: string[] }> {
     const { caller } = await this.todoTask(token, taskId, false);
+    const artifacts = await this.taskArtifacts(taskId, (await this.deps.store.taskSnapshotAsync(taskId)) ?? undefined);
     // Idempotent (wiki features/task-status § One click): items already so, or gone meanwhile, are named, not refused.
-    const { alreadySeen, alreadyGone } = await this.todos.markSeen(taskId, caller, ids, seen);
+    const { alreadySeen, alreadyGone } = await this.todos.markSeen(taskId, caller, ids, seen, artifacts);
     return { ...(await this.listTodos(token, taskId)), ...(alreadySeen.length ? { alreadySeen } : {}), ...(alreadyGone.length ? { alreadyGone } : {}) };
   }
 
@@ -6556,14 +6592,70 @@ export class KarmaxApi {
   }
 
   /**
+   * The task's Artifacts (wiki features/task-status § Artifacts): its review
+   * info's actions as its page shows them (pending ones of a running turn, each
+   * open file named by its saved copy), and when each last changed.
+   */
+  private async taskArtifacts(taskId: string, view: TaskView | undefined): Promise<TodoAskContext['artifacts']> {
+    if (!view) return undefined;
+    const shown = await withReviewArtifacts(this.deps.store, taskId, await this.deps.store.withPendingReviewInfoAsync(taskId, view));
+    const actions = shown.reviewInfo?.actions ?? [];
+    return actions.length ? { actions, changes: await readArtifactChanges(this.deps.store, taskId) } : undefined;
+  }
+
+  /**
+   * The evidence an ask carries (wiki features/task-status § Evidence on an
+   * ask), made ready for the message that asks it: checked and saved as a
+   * Status item's attachments are, by the same code and limits. Named none
+   * (`undefined`) and replacing another ask, it carries that ask's evidence
+   * over; `[]` asks without any. Each saved copy is held by the task's asks
+   * for good (holdAskArtifacts): an answered question still shows it.
+   */
+  private async askEvidence(task: TaskRecord, raw: unknown, replaces: unknown): Promise<StatusAttachment[] | undefined> {
+    if (raw === undefined || raw === null) {
+      const carried = typeof replaces === 'string' && replaces ? (await this.askMessage(task.id, replaces))?.attachments : undefined;
+      return carried?.length ? carried : undefined;
+    }
+    if (Array.isArray(raw) && !raw.length) return undefined;
+    const saved = (await this.savedTodoAttachments(task, raw)) ?? [];
+    await holdAskArtifacts(this.deps.store, task.id, savedAttachmentIds({ attachments: saved }));
+    return saved.length ? saved : undefined;
+  }
+
+  /** The message that asked a question of the card (`question:<message>`, `form:<message>:<n>`), in any agent's transcript. */
+  private async askMessage(taskId: string, itemId: string): Promise<Message | undefined> {
+    const messageId = /^(?:form|question):(.+?)(?::\d+)?$/.exec(itemId)?.[1];
+    if (!messageId || messageId === 'wait') return undefined;
+    const view = await this.deps.store.taskSnapshotAsync(taskId).catch(() => undefined);
+    return view?.messages?.find((message) => message.id === messageId)
+      ?? view?.transcripts?.flatMap((transcript) => transcript.messages).find((message) => message.id === messageId);
+  }
+
+  /**
+   * `POST /api/agent/ask-attachments` {attachments?, replaces?}: the evidence
+   * for the question the calling agent is about to ask with pause, saved now
+   * (its tool call holds the task's world), or carried from the one it replaces.
+   */
+  async askAttachments(token: string, input: { attachments?: unknown; replaces?: unknown }): Promise<{ attachments: StatusAttachment[] }> {
+    const caller = await this.require(token, 'escalate_to_human');
+    const task = caller.kind === 'agent' && caller.taskId !== '*' ? await this.deps.store.getTask(caller.taskId) : undefined;
+    if (!task) throw new CapabilityError('only a task\'s own agent attaches evidence to its questions');
+    await this.require(token, 'escalate_to_human', { projectId: task.projectId, taskId: task.id });
+    return { attachments: (await this.askEvidence(task, input.attachments, input.replaces)) ?? [] };
+  }
+
+  /**
    * One attachment of a Status item, for whoever may read the task (`POST
    * /api/tasks/:id/status/:itemId/attachment`): the gateway opens it (a
    * file's saved copy) or, for whoever may run review actions, runs it. By
-   * `target` for a file (what the page shows), else by `index`.
+   * `target` for a file (what the page shows), else by `index`. An ask's
+   * (`question:…`, `form:…`) are its message's, open, answered or not.
    */
   async statusAttachment(token: string, taskId: string, itemId: string, pick: { index?: unknown; target?: unknown }): Promise<{ task: TaskRecord; attachment: StatusAttachment }> {
     const { task, caller } = await this.todoTask(token, taskId, false);
-    const attachments = (await this.todos.item(taskId, itemId, caller)).attachments ?? [];
+    const ask = /^(?:form|question):/.test(itemId);
+    const attachments = ask ? (await this.askMessage(taskId, itemId))?.attachments ?? []
+      : (await this.todos.item(taskId, itemId, caller)).attachments ?? [];
     const attachment = typeof pick.target === 'string'
       ? attachments.find((candidate) => candidate.kind === 'open' && candidate.target === pick.target)
       : attachments[Number(pick.index)];
@@ -7306,8 +7398,14 @@ export class KarmaxApi {
       const task = await this.deps.store.taskMetadataAsync(taskId);
       const group = await this.deps.store.attemptCommitAsync(taskId);
       const childWaits = await machineWaits(this.deps.store).catch(() => new Map<string, MachineWait>());
-      const subTaskSummaries = await Promise.all((await this.deps.store.childTaskSummaries(taskId)).map(async (child) =>
-        child.lastView ? { ...child, lastView: await this.withLiveWait(child.id, child.lastView, childWaits) } : child));
+      const subTaskSummaries = await Promise.all((await this.deps.store.childTaskSummaries(taskId)).map(async (child) => {
+        const summary = child.lastView ? { ...child, lastView: await this.withLiveWait(child.id, child.lastView, childWaits) } : child;
+        // A pull request of its own in Review: its Confirm (Approve on its row), as this reader may send it.
+        if (!summary.pullRequest || summary.lastView?.stage !== 'review' || summary.lastView.waitingFor?.kind !== 'human') return summary;
+        const record = await this.deps.store.getTask(child.id).catch(() => undefined);
+        const humanSignals = record?.lastView ? await this.waitSignals(token, viewer, record, record.lastView).catch(() => undefined) : undefined;
+        return humanSignals ? { ...summary, humanSignals } : summary;
+      }));
       const forkSummaries = await this.deps.store.forkTaskSummaries(taskId);
       const forkSourceSummaries = await this.deps.store.forkSourceTaskSummaries(taskId);
       const accepted = (await this.acceptedAction(taskId, view));
@@ -7330,8 +7428,11 @@ export class KarmaxApi {
       // The task's title is its record's: a rename never reaches its workflow,
       // whose view keeps the title it started with (wiki features/task-titles).
       const mayEdit = !!task && (await this.authz.check(token, 'task:edit', { projectId: task.projectId, taskId })).ok;
+      // Its Confirm and Open PR, as this reader may send them (the confirmation rule its route asks).
+      const humanSignals = task && viewer ? await this.waitSignals(token, viewer, task, view).catch(() => undefined) : undefined;
       return {
         ...view,
+        ...(humanSignals ? { humanSignals } : {}),
         ...(task ? { title: task.title } : {}),
         ...(mayEdit ? { mayEdit: true as const } : {}),
         ...(creator ? { creator } : {}),
@@ -8154,14 +8255,22 @@ export class KarmaxApi {
    * last message already says it. The agent has seen what it wrote: a message
    * past `turnsSeen` is one it has not read, and would wake it.
    */
-  private withAgentQuestion(task: TaskRecord, view: TaskView, callerRole: string | undefined, text: string, audience: string[])
-    : { view: TaskView; role: AgentRole; message: Message } | undefined {
+  private withAgentQuestion(task: TaskRecord, view: TaskView, callerRole: string | undefined, text: string, audience: string[],
+    attachments?: Message['attachments']): { view: TaskView; role: AgentRole; message: Message } | undefined {
     const role: AgentRole = callerRole && callerRole !== 'do' && view.transcripts?.some((t) => t.role === callerRole)
       ? callerRole as AgentRole : 'do';
     const said = role === 'do' ? view.messages : view.transcripts?.find((t) => t.role === role)?.messages ?? [];
-    if (said.findLast((m) => m.role === 'agent')?.text.trim() === text.trim()) return undefined;
+    const last = said.findLast((m) => m.role === 'agent');
+    if (last?.text.trim() === text.trim()) {
+      // Already said: its evidence goes on that message, which is the question.
+      if (!attachments?.length) return undefined;
+      const message: Message = { ...last, attachments };
+      const replace = (messages: Message[]) => messages.map((candidate) => (candidate.id === last.id ? message : candidate));
+      return { view: { ...view, messages: replace(view.messages),
+        ...(view.transcripts ? { transcripts: view.transcripts.map((t) => ({ ...t, messages: replace(t.messages) })) } : {}) }, role, message };
+    }
     const message: Message = { id: `ask-${randomUUID()}`, role: 'agent', text, ts: Date.now(), asks: true,
-      ...(this.sharedConversation(task) ? { author: MAIN_AGENT, to: audience } : {}) };
+      ...(this.sharedConversation(task) ? { author: MAIN_AGENT, to: audience } : {}), ...(attachments?.length ? { attachments } : {}) };
     const next = this.withConversationMessage(view, role, message);
     const seen = view.state?.turnsSeen;
     if (role === 'do' && typeof seen === 'number' && seen >= view.messages.length)
@@ -8567,7 +8676,9 @@ export class KarmaxApi {
    */
   async escalateToHuman(
     token: string,
-    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string },
+    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string;
+      /** Evidence to decide on (pause's `attachments`), saved with the question (askEvidence). */
+      attachments?: unknown },
   ): Promise<TaskView> {
     const caller = (await this.require(token, 'escalate_to_human'));
     args = { ...args, audience: canonicalSelectors(args.audience) };
@@ -8602,6 +8713,7 @@ export class KarmaxApi {
     token: string,
     caller: ScopedToken,
     args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; ringAsk?: string;
+      replaces?: string; attachments?: unknown;
       /** Run once the ask is valid, before anything stops the asking turn (and its token). */
       beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
@@ -8615,8 +8727,10 @@ export class KarmaxApi {
       && task.lastView?.waitingFor?.kind !== 'responder') {
       if (!args.audience?.length) throw new ValidationError(unnamedAudienceError(await this.escalationTargets(task), !!task.parentTaskId));
       const audience = args.audience;
+      const evidence = await this.askEvidence(task, args.attachments, args.replaces);
       const posted = await this.postTaskMessage(token, taskId, { text: args.message, to: audience,
-        ...(args.urgency ? { urgency: args.urgency } : {}), ...(args.headline ? { headline: args.headline } : {}) });
+        ...(args.urgency ? { urgency: args.urgency } : {}), ...(args.headline ? { headline: args.headline } : {}),
+        ...(evidence ? { attachments: evidence } : {}) });
       return { ...(task.lastView as TaskView), asked: posted.notified, ...(posted.reached ? { reached: posted.reached } : {}),
         note: `Asked ${posted.notified.join(', ')} in the conversation. End your turn; their reply calls you back.${posted.note ? ` ${posted.note}` : ''}` } as TaskView;
     }
@@ -8673,6 +8787,11 @@ export class KarmaxApi {
     const detail = String(args.message ?? '').trim();
     if (!detail) throw new Error('message is required');
     if ([...detail].length > 4_000) throw new Error('message must be at most 4000 characters');
+    // Evidence goes with the question said in the asking task's own conversation.
+    const ownQuestion = caller.taskId === taskId;
+    if (!ownQuestion && args.attachments !== undefined && args.attachments !== null)
+      throw new ValidationError('attachments go with a question about your own task');
+    const evidence = ownQuestion ? await this.askEvidence(task, args.attachments, args.replaces) : undefined;
     await args.beforeAsking?.();
 
     let held: TaskView;
@@ -8685,7 +8804,8 @@ export class KarmaxApi {
       // The task's own agent rewording the question: its new words are said in
       // the conversation too (once, waking nobody), as the first asking was.
       const message: Message | undefined = caller.taskId === taskId ? { id: `ask-${randomUUID()}`, role: 'agent', text: detail, ts: Date.now(),
-        author: caller.participant && isParticipantKey(caller.participant) ? caller.participant : MAIN_AGENT, to: audience } : undefined;
+        author: caller.participant && isParticipantKey(caller.participant) ? caller.participant : MAIN_AGENT, to: audience,
+        ...(evidence ? { attachments: evidence } : {}) } : undefined;
       // A task passing on the question asked of it keeps that question: its note is context.
       const question = own ? detail : escalatedQuestion(view.waitingFor?.detail, await this.taskWords(caller.taskId), detail);
       await (await this.workflowHandle(taskId)).signal('reroute', { audience: audience.filter((selector) => !selector.startsWith('avatar:')).length
@@ -8700,7 +8820,7 @@ export class KarmaxApi {
       }
     } else {
       await this.stopTaskActivity(task, view, `Escalated to ${audience.join(', ')}`);
-      const asked = caller.taskId === taskId ? this.withAgentQuestion(task, view, caller.role, detail, audience) : undefined;
+      const asked = caller.taskId === taskId ? this.withAgentQuestion(task, view, caller.role, detail, audience, evidence) : undefined;
       held = await this.startTransitionReplacement(task, asked?.view ?? view, view.stage, true, { audience, detail });
       if (asked) await this.publishConversationMessage(taskId, asked.role, asked.message);
     }
@@ -8783,7 +8903,7 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
       attempt?: number;
     } = {}): Promise<boolean> {
     const attempt = opts.attempt ?? 1;
-    const computerless = role === 'decide' && attempt === 1 && decidesWithoutComputer(avatar, opts.subject);
+    const computerless = role === 'decide' && attempt === 1 && await this.decidesWithoutComputer(avatar, opts.subject);
     // A decision ends in one sentence the asking task's cards and agent show (task #1205).
     const decides = role === 'decide' ? opts.subject : undefined;
     try {
@@ -8820,6 +8940,48 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
       if (decides) await this.noteAvatarCall({ requestId: decides.id, avatarId: avatar.id, forTaskId: failure.taskId, error: message });
       return false;
     }
+  }
+
+  /**
+   * Whether an Authorizer's call to decide `subject` runs without a computer
+   * (wiki features/avatars § Calling one in): when deciding it needs no
+   * browser (subjectDecidesWithoutComputer) and the agent its fork will run
+   * can run without one on what the organization has: an API key of its own,
+   * the included model, or a login whose CLI has a login sandbox — readiness's
+   * computerless check, the one the task form shows and the turn itself
+   * enforces (computerlessModelNeed in runAgentTurn). A Claude or Codex agent
+   * on a model gateway or the compute credit's OpenRouter rail runs its CLI,
+   * which needs a computer: such a call failed every time without one, and
+   * left a Failed task behind before the call on a computer decided
+   * (tavya-error e30f388ccb4bb74f). Unsure is a computer: the call that works
+   * everywhere, only slower to start.
+   */
+  private async decidesWithoutComputer(avatar: Avatar, subject: AvatarCallSubject | undefined): Promise<boolean> {
+    if (!subjectDecidesWithoutComputer(subject)) return false;
+    try {
+      const agent = await this.avatarForkAgent(avatar);
+      const readiness = await projectReadiness({ store: this.deps.store, hosted: this.deps.hosted === true, broker: this.deps.broker,
+        configHomes: this.deps.configHomes, providerConnections: this.deps.providerConnections },
+      { organizationId: avatar.organizationId, projectId: avatar.projectId }, [agent], { computerless: true });
+      return readiness.agents[0]?.ready === true;
+    } catch (error) {
+      console.warn(`[karmax] could not tell whether Authorizer ${avatar.id} decides without a computer; it gets one:`, error);
+      return false;
+    }
+  }
+
+  /** The agent a fork of Authorizer `avatar` runs, as createTask resolves it:
+   *  its configured agent; naming no model, its source's (inheritForkAgent);
+   *  naming no harness, the project's default. */
+  private async avatarForkAgent(avatar: Avatar): Promise<Pick<AgentSpec, 'provider' | 'model'>> {
+    const spec: Partial<AgentSpec> = { ...avatar.runtime };
+    const agent = spec.model ? spec : inheritForkAgent(spec, await this.forkSourceAgent({ taskId: avatar.id, role: MAIN_AGENT }));
+    if (agent.provider) return { provider: agent.provider, ...(agent.model ? { model: agent.model } : {}) };
+    const project = await this.deps.store.getProject(avatar.projectId);
+    const profile = project ? (await this.defaultAgent('do', project)).profile : undefined;
+    const provider = (profile?.provider ?? this.deps.defaultAgentProvider ?? defaultProvider().provider) as Provider;
+    const model = profile?.model ?? defaultModel(provider);
+    return { provider, ...(model ? { model } : {}) };
   }
 
   private avatarCallSweep?: Promise<number>;
@@ -10548,9 +10710,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!project?.organizationId) throw new NotFoundError('project organization not found');
     const authorization = this.deps.authorization;
     if (!authorization) throw new Error('authorization service is unavailable');
-    const credentialGrants = [...new Set((input.credentialGrants ?? []).map(String))];
-    const invalid = credentialGrants.find((grant) => !grant.startsWith('use-credential:'));
-    if (invalid) throw new ValidationError(`credentialGrants entries must be use-credential:… capabilities (got ${invalid})`);
+    const credentialGrants = credentialGrantsOf(input.credentialGrants ?? []);
     const levelCapabilities = (await authorization.requestedCapabilities(input.projectId, input.authorization));
     const requestedCapabilities = [...levelCapabilities, ...credentialGrants.filter((grant) => !levelCapabilities.includes(grant))];
     const missingCredentials = credentialGrants.filter((grant) => !canGrantCredential(caller.caps, grant));
@@ -10693,7 +10853,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       throw new CapabilityError('only the task creator can route its authorization request');
     // The project's Authorizer is never run: approval grants it, and it decides from then on.
     if (targetTask.params?.judge && input.target.queueAfterApproval) input.target = { ...input.target, queueAfterApproval: false };
-    const credentialGrants = input.credentialGrants?.length ? [...new Set(input.credentialGrants.map(String))] : undefined;
+    const credentialGrants = input.credentialGrants?.length ? credentialGrantsOf(input.credentialGrants) : undefined;
     const targets = (await this.authorizationEscalationTargets(token, {
       projectId: input.projectId, authorization: input.authorization, credentialGrants,
     }));
@@ -12952,6 +13112,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
      *  wiki planned/assistant §3): the message is attributed to them. Honoured
      *  only for a system caller; never read from a request. */
     onBehalfOf?: string;
+    /** An agent's question's evidence, already saved (escalate_to_human); never read from a request. */
+    attachments?: Message['attachments'];
   }): Promise<{ message?: SentMessage; notified: string[]; continuedIn?: TaskLink; reached?: string[]; note?: string }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
@@ -13046,7 +13208,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       // Own-agent messages are its words, not input to itself; everything else is
       // a follow-up the workflow routes by `to`.
       message = (await this.deliverSignal('message_agent', token, taskId, SIG.followUp, text, undefined, input.images, input.files,
-        undefined, undefined, { ...authorFields, ...(to !== undefined ? { to } : {}) }));
+        undefined, undefined, { ...authorFields, ...(to !== undefined ? { to } : {}),
+          ...(ownAgent && input.attachments?.length ? { attachments: input.attachments } : {}) }));
     }
     const people = (to ?? []).filter((selector) => !selector.startsWith(AGENT_SELECTOR));
     const humans = people.filter((selector) => !selector.startsWith('avatar:'));
@@ -13450,12 +13613,25 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   private async deliverSignal(tool: 'signal_task' | 'message_agent', token: string, taskId: string, signal: string, text?: string, role?: string, images?: ImageRef[], files?: FileRef[], attemptChoice?: { otherAttempts?: 'keep' | 'cancel'; saveOtherAttemptsDefault?: boolean }, receivedAt?: { monoMs: number; wallMs: number },
     /** Shared-conversation fields of a follow-up: who says it and to whom. */
-    addressed?: Partial<Pick<Message, 'role' | 'author' | 'authorLabel' | 'to'>>): Promise<SentMessage | undefined> {
+    addressed?: Partial<Pick<Message, 'role' | 'author' | 'authorLabel' | 'to' | 'attachments'>>): Promise<SentMessage | undefined> {
     receivedAt ??= (await timingEnabled(this.deps.store)) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
     // Any reference (wiki features/task-references); a missing task is refused after the capability check, as before.
     let scopedTask: TaskRecord | undefined, missing: unknown;
     try { scopedTask = await this.taskByRef(token, taskId); } catch (error) { if (!(error instanceof NotFoundError)) throw error; missing = error; }
-    const caller = (await this.require(token, tool, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId }));
+    const checked = await this.checkTool(token, tool, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId });
+    if (!checked.ok) {
+      // Confirm or Open PR on a wait on people, refused: what is missing and who can, in plain words (the
+      // `confirmation` rule's refusal, which checks task:signal too), never the bare capability (#1704).
+      const verified = scopedTask && (signal === SIG.confirm || signal === SIG.openPr) && scopedTask.lastView?.waitingFor?.kind === 'human'
+        ? await this.deps.tokens.verify(token).catch(() => undefined) : undefined;
+      if (verified && scopedTask) {
+        const organizationId = (await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined))?.organizationId ?? 'org_personal';
+        const decision = await this.confirmationDecision(token, verified, scopedTask, organizationId, signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
+        if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(verified, token), decision));
+      }
+      throw new CapabilityError(checked.reason ?? `denied: ${TOOL_CAPABILITY[tool] ?? tool}`);
+    }
+    const caller = checked.record!;
     // Only a task's own workflow, and only with what a task takes from people
     // and agents. Every workflow shares one namespace: a coordinator id has no
     // project to scope-check, and internal signals (grants, sub-task replies,
@@ -13512,6 +13688,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         await this.deps.refreshCredentialHealth?.(scopedTask, credentialFailure[1]);
       }
     }
+    // Whom a maintainer's Confirm decided for, named in the conversation (#1704).
+    let confirmedFor: string | undefined;
     const heldOrigin =
       heldView?.status === 'waiting'
       && heldView.waitingFor?.kind === 'human'
@@ -13544,12 +13722,14 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if ((signal === SIG.confirm || signal === SIG.openPr)
       && scopedTask?.lastView?.waitingFor?.kind === 'human') {
       // Who may answer a task waiting on people is the engine's `confirmation` rule
-      // (src/platform/authz/rules/requests.ts), as the to-do list and explain show
-      // it: one of the people the wait names, whatever another's rank (task #1093);
-      // the human is the verified subject, not the token's grantor principal. An
-      // agent authorized with `review:approve` (maintainer and above) stands in
-      // for the person its task works for, so only where they would; a
-      // developer-level agent does not. A refusal says whose it is.
+      // (src/platform/authz/rules/requests.ts), as the to-do list, the task view
+      // and explain show it: one of the people the wait names, or — Confirm and
+      // Open PR being the project's business — a person holding review:approve in
+      // its project (maintainer and above), however they hold it (#1704: routing
+      // decides who is notified, not who may decide). The human is the verified
+      // subject, not the token's grantor principal. An agent authorized with
+      // `review:approve` stands in for the person its task works for, so only
+      // where they are named, never by rank. A refusal says what is missing and who can.
       const userId = caller.humanSubject?.userId;
       const project = await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined);
       const decision = await this.confirmationDecision(token, caller, scopedTask, project?.organizationId ?? 'org_personal',
@@ -13558,19 +13738,30 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       // Opening a proposal defers its confirmation until Review is ready.
       // Only a direct Confirm decision is journalled at this point.
       if (signal === SIG.confirm) {
-        (await recordHumanConfirmation(this.deps.store, taskId, userId ?? caller.principal, decidingPrincipal(caller)));
+        const asMaintainer = confirmedAsMaintainer(decision);
+        (await recordHumanConfirmation(this.deps.store, taskId, userId ?? caller.principal, decidingPrincipal(caller), { asMaintainer }));
+        // Its conversation says who decided for those it waited on (the workflow's note).
+        if (asMaintainer) confirmedFor = (await decidersText(this.deps.store,
+          (await this.deps.store.humanAudience(taskId)).map((id) => `user:${id}`))) || 'those it waited on';
       }
     } else if (signal === SIG.confirm && scopedTask?.confirmationPolicy) {
       const userId = caller.humanSubject?.userId;
       if (!userId) throw new CapabilityError('only an explicitly targeted human can satisfy this confirmation policy');
-      const vote = (await this.deps.store.voteConfirmation(taskId, userId));
+      // Named reviewers are who is asked; a maintainer of the project (a person,
+      // never an agent: review:approve from their own session) may confirm in
+      // their place, recorded as an override of the policy (#1704).
+      const overrides = async () => (await this.authz.principalOf(caller, token)).kind === 'person'
+        && await this.authz.can(token, 'review:approve', { projectId: scopedTask.projectId, taskId });
+      let vote = (await this.deps.store.voteConfirmation(taskId, userId));
+      if (!vote.authorized && await overrides()) vote = (await this.deps.store.voteConfirmation(taskId, userId, { override: true }));
       if (!vote.authorized) {
-        // Named reviewers are a choice of people, not of rank (task #1093).
         const who = await decidersText(this.deps.store, (await this.deps.store.reviewAudienceOf(taskId)).map((id) => `user:${id}`));
-        throw new CapabilityError(who ? `Only ${who} can confirm this task: they are its reviewers.` : 'you are not a reviewer for this task');
+        throw new CapabilityError(who
+          ? `It waits on its reviewers, ${who}. To confirm it for them, you need to be a maintainer of this project.`
+          : 'To confirm it, you need to be one of its reviewers or a maintainer of this project.');
       }
       (await this.deps.store.appendEvent({ taskId, type: 'task.confirmation-voted', ts: Date.now(),
-        payload: { userId, votes: vote.votes, required: vote.required, satisfied: vote.satisfied } }));
+        payload: { userId, votes: vote.votes, required: vote.required, satisfied: vote.satisfied, ...(vote.override ? { asMaintainer: true, override: true } : {}) } }));
       if (!vote.satisfied) return;
     }
     const chosenOtherAttempts = attemptChoice?.otherAttempts ?? (needsAttemptChoice ? (await this.deps.store.otherAttemptsDefault(taskId)) : undefined);
@@ -13734,7 +13925,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         // Who confirmed, named in the conversation when it passes another
         // task's agent holding the Review (ConfirmLayer.live, #1629).
         const by = (await this.speaker(caller, scopedTask?.projectId)).authorLabel;
-        await handle.signal(signal, ...(by ? [{ by }] : []));
+        await handle.signal(signal, ...(by || confirmedFor ? [{ ...(by ? { by } : {}), ...(confirmedFor ? { for: confirmedFor } : {}) }] : []));
       } else {
         await handle.signal(signal);
         // Interrupt expensive waiting-world maintenance after Temporal accepts
