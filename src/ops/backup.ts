@@ -149,10 +149,10 @@ export async function createBackup(options: {
       else if (component === 'vault')
         // A crash during atomic key publication may leave a private temporary
         // key. Never export it, including when excludeSecrets is requested.
-        copyTree(path.join(home, component), path.join(payload, component),
+        snapshotTree(path.join(home, component), path.join(payload, component),
           file => !/^vault\.key\..*\.tmp$/.test(path.basename(file))
             && (options.includeVaultKey === true || file !== path.join(home, component, 'vault.key')));
-      else copyTree(path.join(home, component), path.join(payload, component));
+      else snapshotTree(path.join(home, component), path.join(payload, component));
     }
 
     // Copy non-database state such as the local auth secret, but never transient
@@ -162,7 +162,7 @@ export async function createBackup(options: {
     // redundant, and repository-owned symlinks are incompatible with the backup
     // format's deliberate no-symlink invariant.
     const passGitCache = path.join('connectors', 'pass-git');
-    copyTree(p.state, path.join(payload, 'state'), (file) => {
+    snapshotTree(p.state, path.join(payload, 'state'), (file) => {
       const relative = path.relative(p.state, file);
       return relative !== 'instances' && !relative.startsWith(`instances${path.sep}`)
         && relative !== passGitCache && !relative.startsWith(`${passGitCache}${path.sep}`)
@@ -173,7 +173,7 @@ export async function createBackup(options: {
 
     if (!options.externalTemporal)
       await backupSqlite(path.join(p.temporal, 'temporal.db'), path.join(payload, 'temporal', 'temporal.db'));
-    if (!options.externalObjectStore) copyTree(p.objects, path.join(payload, 'objects'));
+    if (!options.externalObjectStore) snapshotTree(p.objects, path.join(payload, 'objects'));
 
     if (options.excludeSecrets) {
       for (const relative of SECRET_FILES) fs.rmSync(path.join(payload, relative), { force: true });
@@ -523,7 +523,7 @@ async function copyConfigHomes(source: string, destination: string): Promise<voi
   if (!fs.existsSync(source)) return;
   const databases = discoverConfigHomeSqlite(source);
   const omitted = new Set(databases.flatMap((file) => [file, `${file}-wal`, `${file}-shm`]));
-  copyTree(source, destination, (file) => {
+  snapshotTree(source, destination, (file) => {
     const relative = path.relative(source, file);
     return !isManagedCodexTemp(relative) && !omitted.has(file);
   });
@@ -565,6 +565,51 @@ function isSqliteDatabase(file: string): boolean {
     } finally { fs.closeSync(fd); }
   } catch { return false; }
 }
+
+/**
+ * Copy a tree for a backup, which may run beside the app (`--allow-running`:
+ * every deploy's pre-update snapshot) while it creates and deletes files there:
+ * locks taken and released, temporary files renamed into place. An entry that
+ * is gone by the time the copy reaches it was simply not part of the snapshot.
+ * `fs.cpSync` instead failed the whole backup, and with it the deploy (Promote
+ * run 50971726801: the Project Memory's lock directory, released between the
+ * copy listing its folder and reading it). Anything else (EACCES, ENOSPC, a
+ * socket) still fails it. Symbolic links are copied as links, for
+ * `listFiles(payload)` to reject outside the paths a caller filters out.
+ */
+export function snapshotTree(source: string, destination: string, filter: (file: string) => boolean = () => true): void {
+  if (!filter(source)) return;
+  let entry: fs.Stats;
+  try { entry = fs.lstatSync(source); } catch (error) { if (vanished(error)) return; throw error; }
+  if (entry.isDirectory()) {
+    let names: string[];
+    try { names = fs.readdirSync(source); } catch (error) { if (vanished(error)) return; throw error; }
+    fs.mkdirSync(destination, { recursive: true, mode: 0o700 });
+    for (const name of names) snapshotTree(path.join(source, name), path.join(destination, name), filter);
+    // After its contents: a read-only directory would refuse them.
+    fs.chmodSync(destination, entry.mode & 0o7777);
+    fs.utimesSync(destination, entry.atime, entry.mtime);
+  } else if (entry.isFile()) {
+    try { fs.copyFileSync(source, destination); } catch (error) { if (vanished(error)) return; throw error; }
+    fs.utimesSync(destination, entry.atime, entry.mtime);
+  } else if (entry.isSymbolicLink()) {
+    let target: string;
+    try { target = fs.readlinkSync(source); } catch (error) { if (vanished(error)) return; throw error; }
+    fs.symlinkSync(target, destination);
+  } else {
+    throw new Error(`backup cannot copy ${source}: not a file, directory or symbolic link`);
+  }
+}
+
+/** ENOENT: deleted since it was listed. ENOTDIR: a directory replaced by a file
+ *  (or a path through one) since it was listed. */
+function vanished(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/** Copy a tree nothing else writes (a verified restore stage): every entry
+ *  must copy. */
 
 function copyTree(source: string, destination: string, filter: (file: string) => boolean = () => true): void {
   if (!fs.existsSync(source) || !filter(source)) return;
