@@ -122,7 +122,7 @@ const MEANWHILE_ASK = deviceMeanwhileText('browser');
  * how it went — and what usually causes it.
  */
 export function browserOfflineText(args: { ownerName: string; drop?: BrowserEvent; now: number; /** In place of how to ask: the person said not now (deviceAsideText). */ aside?: string;
-  /** tavya's browser on their computer (`tavya relay` opens it), not their own through the extension. */ kind?: 'extension' | 'computer' }): string {
+  /** tavya's browser on their computer (the tavya app or `tavya relay` opens it), not their own through the extension. */ kind?: 'extension' | 'computer' }): string {
   if (args.kind === 'computer') return computerBrowserOfflineText(args);
   const whose = `${possessive(args.ownerName)} browser`;
   const drop = args.drop;
@@ -139,12 +139,12 @@ function computerBrowserOfflineText(args: { ownerName: string; drop?: BrowserEve
   const whose = `${possessive(args.ownerName)} tavya browser`;
   const MEANWHILE = args.aside ?? deviceMeanwhileText('computer-browser');
   const drop = args.drop;
-  if (!drop) return `${whose} (a Chrome of its own that their tavya relay opens on their computer, CLI 1.9.0 or later) hasn’t connected to tavya. ${MEANWHILE}`;
+  if (!drop) return `${whose} (a Chrome of its own that the tavya app or their tavya relay opens on their computer: app 1.2.0, CLI 1.9.0 or later) hasn’t connected to tavya. ${MEANWHILE}`;
   const seen = lastSeenAt(drop);
   const since = `${whose}${drop.browser ? ` (${drop.browser})` : ''} has been offline since ${hhmm(seen)} (${ago(args.now - seen)})`;
   if (drop.closer === 'browser' && drop.reason === 'closed by the person') return `${since}: ${args.ownerName} closed it. ${MEANWHILE}`;
   if (drop.closer === 'tavya' && drop.reason === 'signed out') return `${since}: its sign-in to tavya ended. ${MEANWHILE}`;
-  return `${since}. Sleep, a network change or a stopped relay usually causes this; it reconnects by itself while the relay runs. ${MEANWHILE}`;
+  return `${since}. Sleep, a network change, or the tavya app or relay that opened it stopping usually causes this; it reconnects by itself while that runs. ${MEANWHILE}`;
 }
 
 /** The browser is back: what an agent refused while it was away hears (it is woken with it). */

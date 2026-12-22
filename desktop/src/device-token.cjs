@@ -54,10 +54,11 @@ class DeviceToken {
 
   clear() { return this.serial(async () => { this.access = null; this.removeFile(); }); }
 
-  /** A current access token (tva_…), refreshing the device token when needed; null when signed out. */
-  accessToken() {
+  /** A current access token (tva_…), refreshing the device token when needed (or when `renew`: tavya refused the one
+   *  held); null when signed out. */
+  accessToken({ renew = false } = {}) {
     return this.serial(async () => {
-      if (this.access && this.access.expiresAt - 60_000 > Date.now()) return this.access.token;
+      if (!renew && this.access && this.access.expiresAt - 60_000 > Date.now()) return this.access.token;
       const refresh = this.read();
       if (!refresh) return null;
       if (this.limitedUntil > this.now()) throw limited(this.limitedUntil - this.now());

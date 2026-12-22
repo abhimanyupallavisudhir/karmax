@@ -21,6 +21,8 @@ export type BrowserKind = 'extension' | 'computer';
 export const BROWSER_KINDS: readonly BrowserKind[] = ['extension', 'computer'];
 export interface BrowserConnection {
   id: string; userId: string; grantId: string; kind: BrowserKind; device: BrowserDevice; connectedAt: number; ws: WebSocket;
+  /** tavya's browser on a computer: which program runs it (its sign-in says: `tavya relay` or the desktop app). */
+  app?: 'cli' | 'desktop';
   /** Pages it holds: `<taskId>:<pageId>`. */
   pages: Set<string>;
   pending: Map<string, { resolve(result: BrowserResult): void; timer: NodeJS.Timeout }>;
@@ -76,8 +78,9 @@ export class BrowserHub {
   constructor(private events: HubEvents) {}
 
   /** A socket the gateway authenticated for this grant's person. */
-  accept(ws: WebSocket, grant: { id: string; userId: string; kind?: BrowserKind }): void {
+  accept(ws: WebSocket, grant: { id: string; userId: string; kind?: BrowserKind; app?: 'cli' | 'desktop' }): void {
     const connection: BrowserConnection = { id: crypto.randomUUID(), userId: grant.userId, grantId: grant.id, kind: grant.kind ?? 'extension', ws, connectedAt: Date.now(),
+      ...(grant.app ? { app: grant.app } : {}),
       device: { id: '', browser: '', version: '' }, pages: new Set(), pending: new Map(), alive: true, lastHeard: Date.now(), decides: false,
       policy: { version: 0, json: '', acked: 0, waiters: [] }, attached: new Map(), learned: new Set() };
     const hello = setTimeout(() => ws.close(4001, 'hello expected'), HELLO_MS);

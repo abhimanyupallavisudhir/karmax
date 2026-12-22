@@ -2,6 +2,17 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.2.0
+
+**tavya’s browser on your computer.** Tick **Open tavya’s browser** in the tavya menu (the tavya icon in the menu bar or system tray) and the app opens a Chrome window of its own for your agents, as `tavya relay` does. Sign in to sites there once, as you would in any browser; agents then use it for sites that turn cloud computers away, Chrome Web Store pages, and anything the tavya extension can’t reach.
+
+- Your Autonomy settings decide every action it takes, exactly as in your own browser with the extension.
+- It has a profile of its own, never your everyday Chrome’s, and no debugging port is open on your computer.
+- Several accounts: one window each (the menu lists your accounts).
+- It stays on: when your computer wakes or the app starts again, the window comes back and agents waiting on it carry on. Closing its window closes it until you tick it again (or the app restarts).
+- If `tavya relay` already has it open for that account, the app says so and leaves it to the relay, and takes over if the relay stops (and the other way round).
+- It needs Chrome (or Chromium or Edge), and on Linux a system keychain to keep your sign-in.
+
 ## 1.1.0
 
 **Several tavya accounts in one app.** Stay signed in to your work and personal accounts at once.

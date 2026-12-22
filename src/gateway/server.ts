@@ -1544,7 +1544,8 @@ export class Gateway {
       .map((c) => ({ user, kind: 'browser' as const, version: c.device.version, ...(c.device.browser ? { label: c.device.browser } : {}) })));
     // tavya's browser on the person's computer (`tavya relay` opens it): a browser socket of the CLI's sign-in.
     this.personDevices.setPresence('computer-browser', (user) => this.browserHub.online(user, 'computer').filter((c) => c.helloAt !== undefined)
-      .map((c) => ({ user, kind: 'computer-browser' as const, version: c.device.version, ...(c.device.browser ? { label: c.device.browser } : {}) })));
+      .map((c) => ({ user, kind: 'computer-browser' as const, version: c.device.version, ...(c.device.browser ? { label: c.device.browser } : {}),
+        ...(c.app ? { app: c.app } : {}) })));
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, elicitations: () => this.elicitations(), consoleHosts: hosts, autonomy: this.autonomy,
       devices: this.personDevices,
       // A person's browser came back: the agents refused while it was away are woken, as for a relay (api.relayNotice).
