@@ -1441,7 +1441,15 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 .todo-ov-gh:first-child { margin-top: 4px; }
 .todo-ov-empty { padding: 14px 8px; }
 .todo-ov-item { border-radius: 8px; outline: none; }
-.todo-ov-item:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+/* The keyboard's place (wiki features/task-status § Keyboard): the item whose title has the focus is ringed whole,
+   and the controls on its line show as on hover. */
+.todo-ov-item:has(> .todo-ov-row > .todo-ov-title:focus-visible) { box-shadow: inset 0 0 0 2px var(--accent); }
+.todo-ov-title:focus-visible, .todo-text:focus-visible { outline: none; }
+.todo-item { border-radius: 6px; }
+.todo-item:has(> .todo-text:focus-visible) { box-shadow: 0 0 0 2px var(--accent); }
+.todo-done-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.todo-ov-item:has(.todo-ov-title:focus-visible) :is(.todo-delete, .status-seen-btn),
+.todo-item:has(> .todo-text:focus-visible) :is(.status-seen-btn, .status-reply:not(:disabled)) { opacity: 1; }
 .todo-ov-item.open { background: var(--surface-2); }
 .todo-ov-item.dragging { opacity: .45; }
 .todo-ov-item.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
@@ -1587,18 +1595,22 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-reply.on { opacity: 1; color: var(--accent); }
 /* Its box, right under the item: one line until the person types more; a send icon and ✕. */
 .todo-item:has(> .status-reply-box, > .status-reply-sent) { flex-wrap: wrap; }
-.status-reply-box { flex-basis: 100%; display: flex; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
+.status-reply-box { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
 .status-reply-box:focus-within { border-color: var(--accent); }
 .todo-ov-item > .status-reply-box, .todo-ov-item > .status-reply-sent { margin: 0 12px 10px 41px; }
 .status-reply-input { flex: 1; min-width: 0; box-sizing: border-box; height: auto; min-height: 0; margin: 0; padding: 3px 0; border: 0; outline: none; background: none; box-shadow: none; resize: none; overflow-y: auto; color: var(--ink); font: var(--fs-13)/1.4 var(--font-ui); }
 .todo-ov-item .status-reply-input { font-size: var(--fs-14); }
-.status-reply-send, .status-reply-close { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
-.status-reply-send svg, .status-reply-close svg { width: 14px; height: 14px; }
+.status-reply-send, .status-reply-close, .status-reply-attach { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
+.status-reply-send svg, .status-reply-close svg, .status-reply-attach svg { width: 14px; height: 14px; }
 .status-reply-send { color: var(--accent); }
-.status-reply-send:hover, .status-reply-close:hover, .status-reply-send:focus-visible, .status-reply-close:focus-visible { background: var(--tint, var(--surface-2)); }
-.status-reply-close:hover { color: var(--ink); }
+.status-reply-send:hover, .status-reply-close:hover, .status-reply-attach:hover, .status-reply-send:focus-visible, .status-reply-close:focus-visible, .status-reply-attach:focus-visible { background: var(--tint, var(--surface-2)); }
+.status-reply-close:hover, .status-reply-attach:hover { color: var(--ink); }
+.status-reply-attach:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .status-reply-box[aria-busy="true"] { opacity: .6; }
-@media (pointer: coarse) { .status-reply-send, .status-reply-close { width: 36px; height: 36px; } }
+.status-reply-box[aria-busy="true"] .status-reply-attach { pointer-events: none; }
+/* Its pictures and files: a row of their own under the text, as in the message box. */
+.status-reply-box > .composer-chips { flex-basis: 100%; margin: 2px 0 4px; }
+@media (pointer: coarse) { .status-reply-send, .status-reply-close, .status-reply-attach { width: 36px; height: 36px; } }
 /* Sent: a moment's line under the item, with the way to the message. */
 .status-reply-sent { flex-basis: 100%; display: flex; align-items: center; gap: 6px; margin: 1px 0 3px 21px; color: var(--merged); font: 500 var(--fs-12)/1.5 var(--font-ui); animation: status-reply-sent 8s ease-in forwards; }
 .status-reply-sent > span::before { content: '✓ '; }
@@ -4687,8 +4699,24 @@ html[data-theme="dark"] .github-signin-btn:active,
 .vm-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .vm-label { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--fs-13); font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
 .vm-source { flex: none; font-size: var(--fs-10); font-weight: 600; letter-spacing: .02em; color: var(--ink-3); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; line-height: 16px; }
-.vm-meta { font-size: var(--fs-12); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vm-meta { font-size: var(--fs-12); color: var(--ink-3); overflow-wrap: anywhere; }
 .vm-meta .mono { font-size: var(--fs-11); }
+/* A vault item's id and store paths (vaultPlaceChips): quiet chips, a click copies one.
+   One line each: the head stays, the rest gives way from its start ("tavya/…c80014.login").
+   Its box is a whole number of characters (monospace), so the "…" meets the head with no
+   gap; what is left over falls at the chip's end, as padding. */
+.vault-place { font-family: var(--font-mono); font-size: var(--fs-11); font-weight: normal; line-height: inherit; color: inherit; background: var(--surface-2);
+  border: 0; border-radius: 3px; padding: 0 3px; margin: 0; cursor: copy; display: inline-flex; max-width: 100%; overflow: hidden; white-space: pre;
+  text-align: start; vertical-align: bottom; }
+.vault-place-head { flex: none; }
+.vault-place-rest { flex: 0 1 auto; min-width: 0; }
+.vault-place-cut { display: block; overflow: hidden; text-overflow: ellipsis; direction: rtl;
+  max-width: calc(round(down, calc(100% + .05ch), 1ch) + .05ch); }
+.vault-place-cut > span { unicode-bidi: isolate; }
+.vault-place-at { white-space: nowrap; }
+.vault-place-at .vault-place { max-width: calc(100% - 1.5em); }
+.vault-place:hover { color: var(--ink-2); background: var(--line); }
+.vault-place:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .vm-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
 .vm-act { width: 30px; height: 30px; }
 .vm-act:disabled { opacity: .35; cursor: default; }
@@ -4706,7 +4734,6 @@ html[data-theme="dark"] .github-signin-btn:active,
   .vm-headlabel, .vm-headrow:has(.vm-bulk:not([hidden])) .vm-headlabel { grid-column: 2; }
   .vm-headrow .vm-cols { display: none !important; }
   .vm-bulk { grid-column: 1 / -1; justify-content: flex-start; }
-  .vm-meta { white-space: normal; }
 }
 .vault-reveal-panel { flex-basis: 100%; padding: 10px; border-radius: 7px; background: var(--surface-2); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .vault-reveal-panel[hidden], .vault-reveal-value[hidden] { display: none !important; }
@@ -6603,8 +6630,8 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 #profile-personal .personal-avatars .setting-label { width: 190px; }
 #profile-personal .personal-what { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 #profile-personal .personal-name,
-#profile-personal .personal-sites { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#profile-personal .personal-sites { font-size: var(--fs-12); font-weight: normal; }
+#profile-personal .personal-sites > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+#profile-personal .personal-sites { display: flex; flex-wrap: wrap; gap: 2px 4px; font-size: var(--fs-12); font-weight: normal; }
 #profile-personal .personal-row .setting-value { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 #profile-personal .personal-select { font-size: var(--fs-12); padding: 2px 4px; width: auto; max-width: 14rem; }
 #profile-personal .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }

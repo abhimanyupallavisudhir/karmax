@@ -7,6 +7,11 @@ import { PlatformToolContext } from './types.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, validateReviewInfoCall } from './review-info.js';
 import { World, worldWorkingDirectory } from '../world/types.js';
+import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopHandler, worldHasDesktop } from './desktop-tool.js';
+import type { ToolHandlers } from './tool-output.js';
+
+/** Handlers that answer text, as every platform tool but the desktop tool does. */
+export type StringToolHandlers = Record<string, (args: any) => Promise<string>>;
 import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
@@ -784,6 +789,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       },
     },
   },
+  // This computer's screen, on a Desktop computer only (wiki features/computer-use; forWorld drops it elsewhere).
+  DESKTOP_TOOL_SCHEMA,
   // A person's own browser through their tavya extension (wiki features/browser-extension).
   { name: 'person_browser', description: PERSON_BROWSER_DESCRIPTION, parameters: PERSON_BROWSER_PARAMETERS },
   // A model login's sign-in renewed in its signer's browser (task #1624; wiki features/model-logins).
@@ -1217,10 +1224,10 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'escalate',
     description:
-      'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as a ' +
-      'Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app requests ' +
-      'that came through you go to them with your note, the context they lack. The request waits for them instead; your own ' +
-      'work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
+      'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as ' +
+      'a Responder, or a sub-task\'s request routed to you (pass its task_id). Its open requests go to them as ' +
+      'themselves (Allow/Deny), with your note; neither it nor you is stopped. One already decided is answered ' +
+      '"already …; nothing to do". Audience selectors as for notify (people, teams, Authorizers).',
     parameters: {
       type: 'object',
       properties: {
@@ -1560,8 +1567,8 @@ export const WORLD_TOOL_NAMES = new Set([
   'start_job', 'stop_job', 'create_branch', 'open_pr',
   'publish_task_branch', 'import_task_branch', 'refresh_upstream',
   'verify_resource_revision', 'propose_project_resource', 'propose_environment_change',
-  // They drive the browser in the world.
-  'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
+  // They drive the browser in the world, or its screen.
+  DESKTOP_TOOL_NAME, 'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
 ]);
 
 /** Every tool a task without a computer has: tavya's platform tools only. */
@@ -1580,9 +1587,19 @@ export function uploadPath(world: World, file: string): string {
 
 /** The handlers of exactly {@link COMPUTERLESS_TOOL_SCHEMAS}: nothing that
  * runs, reads or writes in a world can be called, whatever the model names. */
-export function computerlessToolHandlers(world: World, ctx: PlatformToolContext): Record<string, (args: any) => Promise<string>> {
+export function computerlessToolHandlers(world: World, ctx: PlatformToolContext): StringToolHandlers {
   const all = platformToolHandlers(world, ctx);
   return Object.fromEntries(COMPUTERLESS_TOOL_SCHEMAS.flatMap((tool) => all[tool.name] ? [[tool.name, all[tool.name]!]] : []));
+}
+
+/**
+ * What an agent's turn can call: the platform tools, and on a Desktop computer
+ * the desktop tool, which answers with a screenshot (wiki features/computer-use).
+ * Every rail builds its handlers here; `forWorld` gives the matching schemas.
+ */
+export function turnToolHandlers(world: World, ctx: PlatformToolContext, workEnv?: () => Record<string, string>): ToolHandlers {
+  const handlers: ToolHandlers = platformToolHandlers(world, ctx, workEnv);
+  return worldHasDesktop(world) ? { ...handlers, [DESKTOP_TOOL_NAME]: desktopHandler(() => world.desktop!()) } : handlers;
 }
 
 /** Returns name → executor for the platform tools, bound to a world + context. */
@@ -1591,7 +1608,7 @@ export function platformToolHandlers(
   ctx: PlatformToolContext,
   /** Read per command: project secrets can change mid-turn. */
   workEnv?: () => Record<string, string>,
-): Record<string, (args: any) => Promise<string>> {
+): StringToolHandlers {
   /** Whose working memory a read_working_memory/update_working_memory call names (absent: the caller's own). */
   const notesAgentQuery = (agent: unknown) => typeof agent === 'string' && agent.trim() ? `?agent=${encodeURIComponent(agent.trim())}` : '';
   const platformRequest = (method: string, requestPath: string, body?: unknown) => {
@@ -1633,7 +1650,7 @@ export function platformToolHandlers(
     const headline = typeof args?.headline === 'string' && args.headline.trim() ? args.headline.trim().slice(0, 120) : undefined;
     return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}) };
   };
-  const handlers: Record<string, (args: any) => Promise<string>> = {
+  const handlers: StringToolHandlers = {
     async bash(args) {
       const cmd = String(args?.command ?? '');
       const env = workEnv?.();
@@ -1717,7 +1734,8 @@ export function platformToolHandlers(
         // Only this task's own children, and tasks waiting for it to review them, receive it
         // (ownSubTaskResponses drops the rest after the turn): say so now.
         if (child?.stage && child.parentTaskId !== self && !reviewedBy(child, self))
-          return `${named} is not one of this task's sub-tasks and is not waiting for this task's review, so nothing was sent. To tell another task something, use message_agent.`;
+          // Also a task whose Review it held but a person (or its fork) decided first.
+          return `${named} is not waiting for this task's review now${child.stage === 'review' ? '' : ` (${['done', 'cancelled', 'failed'].includes(child.status ?? '') ? `it is ${child.status}` : `it has moved on to ${child.stage === 'do' ? 'Do' : child.stage === 'merge' || child.stage === 'pr' ? 'Landing' : child.stage}`})`} and is not one of this task's sub-tasks, so nothing was sent. To tell another task something, use message_agent.`;
         const applicable = child?.stage ? applicableSubTaskActions(child) : undefined;
         if (applicable && !applicable.includes(action as SubTaskAction))
           return `"${action}" does not apply now: that sub-task is at ${child!.stage === 'escalated' || child!.status === 'blocked' ? 'a failed step' : child!.stage === 'review' ? 'Review' : 'the end of a turn'}. Answer with ${applicable.join(' | ')}.`;

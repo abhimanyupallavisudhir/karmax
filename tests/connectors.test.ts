@@ -892,6 +892,32 @@ describe('Connectors sync into the vault (§9)', () => {
     ]);
   });
 
+  // tavya keeps a login's username apart from its note; a pass entry has only
+  // its text, so the note tavya writes there says the username (gopass reads
+  // it as a field). An entry mirrored in is its own text: its note is written as is.
+  it('writes a kept login’s username into the note it writes to pass, not a mirrored one’s', async () => {
+    const { items, store, broker } = makeVault();
+    const updated: any[] = [];
+    const connector = new PassConnector(scriptedExec({}));
+    (connector as any).push = async () => ({ externalId: 'tavya/kept' });
+    (connector as any).updateSecret = async (externalId: string, field: string, value: string) => { updated.push({ externalId, field, value }); };
+    const connectors = new Connectors(store, items, broker);
+    connectors.register(connector);
+    (await connectors.setConfig('pass', { writeBack: true }));
+    const kept = (await items.save({ type: 'login', label: 'kept', username: 'alice', secrets: { password: 'pw', note: 'first\n' },
+      provenance: { source: 'task:t1', taskId: 't1' } }));
+    await connectors.writeBackCreated(kept.id);
+    (await items.save({ id: kept.id, type: 'login', secrets: { note: 'second\n' } }));
+    await connectors.propagate(kept.id, ['note']);
+    expect(updated).toEqual([{ externalId: 'tavya/kept', field: 'note', value: 'username: alice\nsecond\n' }]);
+
+    updated.length = 0;
+    const mirrored = (await items.save({ type: 'login', label: 'mirrored', username: 'bob', secrets: { password: 'pw', note: 'Username: admin\n' },
+      provenance: { source: 'connector:pass', externalId: 'sites/example.com' } }));
+    await connectors.propagate(mirrored.id, ['note']);
+    expect(updated).toEqual([{ externalId: 'sites/example.com', field: 'note', value: 'Username: admin\n' }]);
+  });
+
   // A saved browser session expires and rotates within days; copying it into
   // the person's own password store would leave stale bearer cookies there.
   it('never writes a saved browser session back to an external store', async () => {

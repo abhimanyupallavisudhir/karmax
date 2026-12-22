@@ -155,7 +155,10 @@ async function callTool(params) {
   const name = params?.name ?? '';
   try {
     const reply = await (await client()).request({ op: 'call', name, args: params?.arguments ?? {} });
-    if (reply?.ok) return { content: [{ type: 'text', text: String(reply.text ?? '') }] };
+    if (reply?.ok) return { content: [{ type: 'text', text: String(reply.text ?? '') },
+      // A screenshot of the desktop tool (wiki features/computer-use).
+      ...(Array.isArray(reply.images) ? reply.images.filter((image) => typeof image?.data === 'string' && typeof image?.mimeType === 'string')
+        .map((image) => ({ type: 'image', data: image.data, mimeType: image.mimeType })) : [])] };
     return { content: [{ type: 'text', text: `error: ${String(reply?.error ?? 'tavya control call failed')}` }], isError: true };
   } catch (error) {
     return { content: [{ type: 'text', text: `error: ${String(error?.message ?? error)}` }], isError: true };
