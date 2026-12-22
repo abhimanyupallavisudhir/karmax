@@ -278,9 +278,10 @@ describe('on-demand resources', () => {
     expect((await f.current()).id).toBe(f.first.id);
 
     const [taken] = await f.resources.takeDeliveries(parent.task.id);
-    expect(taken).toMatchObject({ added: 1, modified: 0, deleted: 1 });
+    // The parent never fetched ocr: it received the part's snapshot, no files, so
+    // none are counted (comparing the part's files is what took pramana#231 an hour).
+    expect(taken).toMatchObject({ added: 0, modified: 0, deleted: 0, unheldParts: 1 });
     expect(taken!.conflicts).toBeUndefined();
-    // The parent never fetched ocr: it received the part's snapshot, no files.
     expect(fs.existsSync(f.at(parent.world, 'ocr'))).toBe(false);
     expect((await f.tool(parent.world, 'ls')).stdout).toMatch(/ocr\/\s+\d+ B\s+2 files\n/);
     await f.tool(parent.world, 'get', `${RESOURCE}/ocr`);
@@ -393,6 +394,57 @@ describe('on-demand resources', () => {
     await f.publish(task.id, 'editor');
     expect(await f.version(await f.current())).toMatchObject({ 'mt/y.txt': sha('mt y'), 'ocr/page-1.txt': sha('paid ocr 1') });
   }, 180_000);
+
+  // pramana#231 (2026-12-22): Review merged newer published raw_data (165
+  // parts, 1.69M files) into a world holding one 13-file part. Every part
+  // other tasks had saved again was compared on the host, file by file, only
+  // to count files that never came into the world: 68 minutes, and Confirm waited.
+  it('merges newer parts the world does not hold by their snapshots alone, comparing only the parts it holds', async () => {
+    const f = await fixture(CORPUS);
+    const reader = await f.task('Reader');
+    await f.tool(reader.world, 'get', `${RESOURCE}/ocr`);
+    f.write(reader.world, 'ocr/page-3.txt', 'ocr 3');
+    const other = await f.task('Other');
+    await f.tool(other.world, 'get', `${RESOURCE}/gretil`, `${RESOURCE}/mt`);
+    f.write(other.world, 'gretil/c.txt', 'gretil c');
+    f.write(other.world, 'mt/x.txt', 'mt x, revised');
+    await f.publish(other.task.id, 'other');
+    const afterOther = await f.current();
+
+    const compares = vi.spyOn(f.resources.restic, 'changeSet');
+    const progress: Array<{ phase: string; files: number; totalFiles: number }> = [];
+    try {
+      const [report] = await f.resources.integratePublished(reader.task.id, { onProgress: (next) => progress.push(next) });
+      expect(report).toMatchObject({ revisionId: afterOther.id, added: 0, modified: 0, deleted: 0, unheldParts: 2 });
+      // gretil and mt changed only in the published version, and the world holds neither: nothing compared.
+      expect(compares).not.toHaveBeenCalled();
+      expect(progress.filter((next) => next.phase === 'merge')).toEqual([]);
+      expect(f.inWorld(reader.world)).toEqual({ 'ocr/page-1.txt': 'paid ocr 1', 'ocr/page-2.txt': 'paid ocr 2', 'ocr/page-3.txt': 'ocr 3' });
+
+      // A newer version that changes the part it holds is compared, and only that part; Review says how far it has got.
+      const third = await f.task('Third');
+      await f.tool(third.world, 'get', `${RESOURCE}/ocr`, `${RESOURCE}/mt`);
+      f.write(third.world, 'ocr/page-4.txt', 'ocr 4');
+      f.write(third.world, 'mt/w.txt', 'mt w');
+      await f.publish(third.task.id, 'third');
+      const afterThird = await f.current();
+      compares.mockClear(); progress.length = 0;
+      const [second] = await f.resources.integratePublished(reader.task.id, { onProgress: (next) => progress.push(next) });
+      expect(second).toMatchObject({ revisionId: afterThird.id, added: 1, unheldParts: 1 });
+      const ocrSnapshots = new Set([f.parts(afterOther).ocr!.snapshot, f.parts(afterThird).ocr!.snapshot]);
+      expect(compares.mock.calls.length).toBeGreaterThan(0);
+      expect(compares.mock.calls.every(([, from, to]) => (!from || ocrSnapshots.has(from) || !Object.values(f.parts(afterThird)).some((part) => part.snapshot === from))
+        && !Object.entries(f.parts(afterThird)).some(([name, part]) => name !== 'ocr' && (part.snapshot === to || part.snapshot === from)))).toBe(true);
+      const merges = progress.filter((next) => next.phase === 'merge');
+      expect(merges[0]).toMatchObject({ files: 0, totalFiles: 1 });
+      expect(merges.at(-1)).toMatchObject({ files: 1, totalFiles: 1 });
+      expect(f.inWorld(reader.world)).toEqual({ 'ocr/page-1.txt': 'paid ocr 1', 'ocr/page-2.txt': 'paid ocr 2', 'ocr/page-3.txt': 'ocr 3', 'ocr/page-4.txt': 'ocr 4' });
+    } finally { compares.mockRestore(); }
+    // Published, the copy keeps everything both sides made, the parts it never held too.
+    await f.publish(reader.task.id, 'reader');
+    expect(await f.version(await f.current())).toEqual(f.hashed({ ...CORPUS, 'gretil/c.txt': 'gretil c', 'mt/x.txt': 'mt x, revised',
+      'mt/w.txt': 'mt w', 'ocr/page-3.txt': 'ocr 3', 'ocr/page-4.txt': 'ocr 4' }));
+  }, 240_000);
 
   it('leaves resources that are not on demand exactly as before: whole snapshots, restored whole', async () => {
     const f = await fixture(CORPUS, { onDemand: false });
