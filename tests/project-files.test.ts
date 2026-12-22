@@ -112,7 +112,7 @@ it('refuses what is not there or not yours to read', async () => {
   expect((await (await f.get('site/data', noData)).json()).entries).toEqual([{ name: 'raw', kind: 'directory', mount: 'data' }]);
   const refused = await f.get('site/data/raw', noData);
   expect(refused.status).toBe(403);
-  expect((await refused.json()).error).toMatch(/project settings/);
+  expect((await refused.json()).error).toMatch(/project’s settings/);
   expect((await f.get('site/data/raw/pages/a.txt', noData, true)).status).toBe(403);
 });
 

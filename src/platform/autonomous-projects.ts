@@ -15,7 +15,7 @@ import {
   AUTONOMY_DEFAULT_BUDGET, AUTONOMY_KEY, AUTONOMY_WIKI_PATH, type AutonomyBudget, autonomyAvatarPrompt,
   autonomyJudgeTitle, autonomyWikiPage, organizationCoordinatorPrompt, type AutonomyScope, type ProjectAutonomy,
 } from '../domain/autonomous-projects.js';
-import { CapabilityError, NotFoundError } from './errors.js';
+import { NotFoundError } from './errors.js';
 import { engineFor } from './authz/index.js';
 
 /** An autonomous project's judge: the store's, callable by Everyone. */
@@ -60,8 +60,7 @@ export async function setUpAutonomy(
   const project = await store.getProject(projectId);
   if (!project) throw new NotFoundError(`no project ${projectId}`);
   const organizationId = project.organizationId ?? 'org_personal';
-  const allowed = await engineFor({ store, tokens }).check(token, 'project:settings:write', { projectId, organizationId });
-  if (!allowed.ok) throw new CapabilityError(allowed.reason ?? 'denied: project:settings:write');
+  await engineFor({ store, tokens }).requireCapability(token, 'project:settings:write', { projectId, organizationId });
   const existing = await projectAutonomy(store, projectId);
   if (existing) return existing;
 
