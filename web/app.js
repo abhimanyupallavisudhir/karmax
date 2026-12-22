@@ -25485,6 +25485,8 @@ function messageSpeaker(m, v) {
 }
 function recipientLabel(selector, v) {
   if (selector.startsWith('agent:')) return participantLabelOf(selector.slice(6), v);
+  // A question put to another task's agent (its parent, the agent above that created it).
+  if (selector.startsWith('task:')) return `Task ${numLabel(selector.slice(5))}`;
   if (selector.startsWith('user:')) return principalLabel({ kind: 'user', userId: selector.slice(5) });
   const agentRoute = /^(?:avatar|authorizer|authorized-agent):/i.exec(selector);
   if (agentRoute) return principalLabel({ kind: 'avatar', avatarId: selector.slice(agentRoute[0].length) });

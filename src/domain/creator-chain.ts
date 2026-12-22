@@ -12,6 +12,14 @@
  */
 export const CREATOR_CHAIN_MAX = 16;
 
+/** Whether a task's agent still works, so a question put to it reaches it: in
+ * Do, not ended (done, cancelled, failed) nor replaced. Stopped on a failed
+ * turn (blocked) still counts: it reads the question once retried. In Review,
+ * at a pull request or merging, it answers nobody. */
+export function agentWorks(view: { stage?: string; status?: string; state?: { lifecycleReplacement?: unknown } } | undefined | null): boolean {
+  return !!view && view.stage === 'do' && !['done', 'cancelled', 'failed'].includes(view.status ?? '') && !view.state?.lifecycleReplacement;
+}
+
 export interface CreatorLink {
   id: string;
   createdBy?: { kind: string; taskId?: string } | undefined;

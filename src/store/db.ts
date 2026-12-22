@@ -1,4 +1,5 @@
-import { creatorChain, type CreatorLink } from '../domain/creator-chain.js';
+import { CREATOR_CHAIN_MAX, agentWorks, creatorChain, type CreatorLink } from '../domain/creator-chain.js';
+import { MAIN_AGENT } from '../domain/participants.js';
 import { notPullRequestSql, pullRequestOf, type PullRequestOf } from '../domain/pull-requests.js';
 
 /** A task as a list row or a notification names it. */
@@ -31,7 +32,7 @@ import { utf8Tail } from '../util/utf8-tail.js';
 import { sponsoredBy } from '../domain/automation-sponsor.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
-import { alerts, askFirstLine, askRingKey, missedAlertKey, missedAlertPrefix, readMissedAlert, ringTime, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
+import { alerts, askFirstLine, askReachNoticeKey, askRingKey, missedAlertKey, missedAlertPrefix, readMissedAlert, ringTime, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
 import { accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
 import { activeHold, AUTHORIZER_HOLD_MS, heldForAuthorizer, holdRelease, readRequestHold, requestHoldKey, requestHoldPrefix, type HoldRelease } from '../domain/authorizer-hold.js';
@@ -150,7 +151,7 @@ import type { TaskTemplateContent } from '../domain/task-templates.js';
 import type { RestartCause, RestartFailure } from '../domain/turn-admission.js';
 import { TODO_TITLE_SPLIT, settledByTaskEnd, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
-import { askClosuresKey, askDismissalsKey, askOpen, conversationAsks, readAskClosures, readAskDismissals, readAsksOpenFrom, waitSignature, withDismissals } from '../domain/task-asks.js';
+import { askClosuresKey, askDismissalsKey, askOpen, askReach, conversationAsks, type TodoAsk, readAskClosures, readAskDismissals, readAsksOpenFrom, waitSignature, withDismissals } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
   boundEventPayload, hasTemplate, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
@@ -6347,10 +6348,19 @@ export class Store {
     // An answer to a question asked of people, given while the task works on, changes no lifecycle state.
     (await this.dischargeAnsweredEscalations(taskId));
     const lifecycle = lifecycleEventPayload(view);
-    if (options?.lifecycleEvent !== false
-      && (!prev?.lastView || JSON.stringify(lifecycleEventPayload(prev.lastView)) !== JSON.stringify(lifecycle))) {
+    const lifecycleChanged = !prev?.lastView || JSON.stringify(lifecycleEventPayload(prev.lastView)) !== JSON.stringify(lifecycle);
+    if (options?.lifecycleEvent !== false && lifecycleChanged) {
       (await this.appendEvent({ type: 'view.updated', taskId, ts: Date.now(), payload: lifecycle }));
     }
+    // Every open ask reaches someone (wiki features/task-status § Every open ask reaches someone): one
+    // its wait no longer holds (a timed ask's minutes passed), asked in a reply, or put to an agent that
+    // cannot answer it is listed for its people now. Asks are made as a turn ends, which changes the lifecycle.
+    if (lifecycleChanged) (await this.raiseUnreachedAsk(taskId));
+    // This task's agent stopped working (finished, in Review, cancelled): what tasks below it put to it
+    // reaches their people instead. After this write, each in its own.
+    if (prev?.lastView && agentWorks(prev.lastView) && !agentWorks(view))
+      this.db.afterCommit(() => void this.raiseAsksPutTo(taskId).catch((error) =>
+        console.warn(`  • Asks put to ${taskId} not passed on: ${error instanceof Error ? error.message : String(error)}`)));
     return true;
 
     });
@@ -6847,7 +6857,7 @@ export class Store {
         continue;
       }
       // A question or a message to them: its first line (what a push, a popup and the row say; #1494).
-      const said = event?.type === 'task.escalated' ? event.payload?.detail : event?.type === 'task.mentioned' ? event.payload?.text
+      const said = event?.type === 'task.escalated' || event?.type === 'ask.unreached' ? event.payload?.detail : event?.type === 'task.mentioned' ? event.payload?.text
         : event?.type === 'view.updated' && event.payload?.waitingFor === 'human' ? event.payload?.waitingDetail : undefined;
       const line = typeof said === 'string' ? askFirstLine(scrubSecrets(said)) : '';
       if (line) out.set(item.id, line);
@@ -8085,55 +8095,175 @@ export class Store {
   }
 
   /**
-   * Whether the task has a question open that its agent asked of people by
-   * name (escalate_to_human): the same derivation as its Status card
-   * (conversationAsks, with its closures, "Not now"s and the tasks it reports
-   * to), so the person's Inbox row and the card open and close together. A
-   * question stays open while the task works on, woken by another message or
-   * a restarted turn (#1494: #1456's critical asks left the owner's Inbox 9 s
-   * and 63 s after they were asked, while the card still listed them).
+   * Whether the task has a question open that people must answer now: any
+   * open ask (askReach in src/domain/task-asks.ts) that no agent able to
+   * answer it holds — asked of people by name, waited on by people, or put to
+   * an agent that has since stopped (finished, in Review, cancelled) — read
+   * as its Status card reads its asks (conversationAsks, with its closures,
+   * "Not now"s and the tasks it reports to), so the person's For you row and
+   * the card open and close together. It stays open whatever the task does
+   * meanwhile: works on, woken by another message or a restarted turn (#1494),
+   * or waits on a timer once a timed ask's minutes passed (#1531).
    */
   async personAsksOpen(taskId: string): Promise<boolean> {
-    // Everything the answer depends on except the conversation itself, which is named by its
-    // revision (conversationRef) or, stored inline, its length: a save that changes none of it
-    // (most saves while an ask is open) reuses the last answer instead of parsing the whole
+    return !!(await this.unreachedAsk(taskId));
+  }
+
+  /**
+   * The first open ask of a task that waits on people now (personAsksOpen),
+   * with the people it waits on (selectors: `@creator`, `user:…`, `@admins`…),
+   * or undefined. Its derivation is kept per task while the task's state and
+   * asks are unchanged; whether a task it was put to still works is read anew
+   * each time (it changes without this task changing).
+   */
+  async unreachedAsk(taskId: string): Promise<{ ask: TodoAsk; audience: string[] } | undefined> {
+    const derived = await this.openAsks(taskId);
+    if (!derived) return undefined;
+    const working = new Map<string, boolean>();
+    for (const ask of derived.asks) {
+      const above = new Set([...(ask.to ?? []).filter((selector) => selector.startsWith('task:')).map((selector) => selector.slice(5)),
+        ...(ask.wait && derived.wait?.kind === 'parent' ? [derived.wait.reviewerTask ?? derived.parentTaskId ?? ''] : [])].filter(Boolean));
+      for (const id of above) if (!working.has(id)) working.set(id, agentWorks((await this.taskMetadataAsync(id))?.lastView));
+      const reach = askReach(ask, { wait: derived.wait, parentTaskId: derived.parentTaskId, works: (id) => working.get(id) ?? false });
+      if (reach && 'people' in reach) return { ask, audience: reach.people };
+    }
+    return undefined;
+  }
+
+  /** A live task's open asks, as its Status card derives them (memoized while their inputs are unchanged). */
+  private async openAsks(taskId: string): Promise<{ asks: TodoAsk[]; wait?: TaskView['waitingFor']; parentTaskId?: string } | undefined> {
+    // Every input but the conversation is read first, and the conversation only when one changed: an
+    // answer, a withdrawal or a "Not now" changes no lifecycle state, so the key holds all of them, and
+    // reading it costs a few small reads where the derivation parses the whole
     // conversation again (≈29 ms for 5,000 messages / 3 MB, measured for #1494).
     const head = (await this.db.prepare(`SELECT lastView, conversationRef, LENGTH(conversation) conversationLength, parentTaskId, createdBy
       FROM tasks WHERE id=?`).get(taskId)) as { lastView?: string; conversationRef?: string | null; conversationLength?: number | string | null;
         parentTaskId?: string | null; createdBy?: string | null } | undefined;
-    if (!head?.lastView) return false;
+    if (!head?.lastView) return undefined;
     let status: Partial<TaskView> & { messages?: unknown[] };
-    try { status = JSON.parse(head.lastView); } catch { return false; }
-    if (!status.status || ['done', 'cancelled'].includes(status.status)) return false;
+    try { status = JSON.parse(head.lastView); } catch { return undefined; }
+    if (!status.status || ['done', 'cancelled'].includes(status.status)) return undefined;
     const closures = (await this.kvGet(askClosuresKey(taskId)));
     const dismissals = (await this.kvGet(askDismissalsKey(taskId)));
     const key = JSON.stringify([status.status, status.waitingFor ?? null, head.conversationRef ?? null, Number(head.conversationLength ?? 0),
       status.messages?.length ?? null, closures ?? null, dismissals ?? null, head.parentTaskId ?? null, head.createdBy ?? null]);
+    const parentTaskId = head.parentTaskId ?? undefined;
     const cached = this.personAsksMemo.get(taskId);
-    if (cached?.key === key) return cached.open;
+    if (cached?.key === key) return { asks: cached.asks, wait: status.waitingFor, ...(parentTaskId ? { parentTaskId } : {}) };
     const row = (await this.db.prepare('SELECT conversation FROM tasks WHERE id=?').get(taskId)) as { conversation?: string | null } | undefined;
     let view: TaskView;
-    try { view = { ...(row?.conversation ? JSON.parse(row.conversation) : {}), ...status } as TaskView; } catch { return false; }
+    try { view = { ...(row?.conversation ? JSON.parse(row.conversation) : {}), ...status } as TaskView; } catch { return undefined; }
     const parse = (raw: string | undefined) => { try { return raw ? JSON.parse(raw) as unknown : undefined; } catch { return undefined; } };
     const record = parse(closures);
     let creator: { kind?: string; taskId?: string } = {};
     try { creator = head.createdBy ? JSON.parse(head.createdBy) : {}; } catch { /* none */ }
     // Its parent and the tasks above it by who created it (any of them may be asked: ASK_CREATOR_CHAIN).
-    const answeringTasks = [head.parentTaskId ?? undefined, ...(await creatorChain({ id: taskId, createdBy: creator as CreatorLink['createdBy'] },
+    const answeringTasks = [parentTaskId, ...(await creatorChain({ id: taskId, createdBy: creator as CreatorLink['createdBy'] },
       (id) => this.taskMetadataAsync(id))).map((above) => above.id)].filter((id): id is string => !!id && id !== taskId);
     const openFrom = readAsksOpenFrom(record);
     const asks = withDismissals(conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
       { closed: readAskClosures(record), answeringTasks, ...(openFrom !== undefined ? { openFrom } : {}) }),
-      readAskDismissals(parse(dismissals)).items);
-    const open = asks.some((ask) => ask.people && askOpen(ask));
-    // A few hundred tasks with a person's ask open at once at most; the oldest entry goes first.
+      readAskDismissals(parse(dismissals)).items).filter(askOpen);
+    // A few hundred tasks with an ask open at once at most; the oldest entry goes first.
     this.personAsksMemo.delete(taskId);
-    this.personAsksMemo.set(taskId, { key, open });
+    this.personAsksMemo.set(taskId, { key, asks });
     if (this.personAsksMemo.size > 512) this.personAsksMemo.delete(this.personAsksMemo.keys().next().value!);
-    return open;
+    return { asks, wait: status.waitingFor, ...(parentTaskId ? { parentTaskId } : {}) };
   }
-  /** personAsksOpen's last answer per task, and the inputs it was derived from. */
-  private readonly personAsksMemo = new Map<string, { key: string; open: boolean }>();
+  /** openAsks' last derivation per task, and the inputs it was derived from. */
+  private readonly personAsksMemo = new Map<string, { key: string; asks: TodoAsk[] }>();
+
+  /**
+   * List a task's open ask that reaches no one for its people (unreachedAsk;
+   * wiki features/task-status § Every open ask reaches someone), through an
+   * `ask.unreached` event on the task, which materializeInbox lists as an
+   * escalation: For you, alerts (unless `quiet`), and the asking agent told on
+   * its next turn. Nothing when a hold of the task already asks people (Needs
+   * input, an escalated stage, a Review), an agent works on it right now (its
+   * asks come as the turn ends), it already has an escalation row (which stays
+   * while an ask is open), or every open ask is with an agent that answers it.
+   */
+  async raiseUnreachedAsk(taskId: string, options: { quiet?: boolean; because?: string } = {}): Promise<boolean> {
+    const state = (await this.db.prepare(`SELECT json_extract(lastView, '$.stage') stage, json_extract(lastView, '$.status') status,
+      json_extract(lastView, '$.waitingFor.kind') waiting, json_extract(lastView, '$.waitingFor.reviewerTask') above,
+      json_extract(lastView, '$.agentTurn.state') turn FROM tasks WHERE id=?`).get(taskId)) as
+      { stage?: string | null; status?: string | null; waiting?: string | null; above?: string | null; turn?: string | null } | undefined;
+    if (!state?.status || ['done', 'cancelled', 'failed'].includes(String(state.status))) return false;
+    if (state.waiting === 'human' || state.stage === 'escalated' || state.stage === 'review' || state.turn === 'running') return false;
+    // Waiting on the agent above that created it: its wait watches that agent and moves the question on
+    // itself — to the next agent above, or to people as Needs input (software-dev watchCreatorAsk).
+    if (state.waiting === 'parent' && state.above) return false;
+    if ((await this.hasEscalationRow(taskId))) return false;
+    const task = (await this.getTaskShallow(taskId));
+    if (!task || stoppedWithItsSeries(task)) return false;
+    const unreached = (await this.unreachedAsk(taskId));
+    if (!unreached) return false;
+    const { ask, audience } = unreached;
+    const above = (ask.to ?? []).find((selector) => selector.startsWith('task:'))?.slice(5);
+    const because = options.because ?? (above ? 'the task it went to stopped before its agent answered' : 'it was on this task alone, in nobody\'s For you');
+    const now = Date.now();
+    (await this.appendEvent({ type: 'ask.unreached', taskId, ts: now, payload: {
+      audience, item: ask.id, asker: ask.asker ?? MAIN_AGENT, title: ask.title, detail: [...(ask.body ?? ask.title)].slice(0, 500).join(''),
+      askedAt: ask.createdAt, because, ...(above ? { wentTo: above } : {}), ...(options.quiet ? { quiet: true } : {}) } }));
+    // What its asking agent reads on its next turn (core runAgentTurn's reach notice): it was asked of no one until now.
+    const when = ask.createdAt > 0 ? ` (asked ${new Date(ask.createdAt).toISOString().slice(0, 16).replace('T', ' ')} UTC)` : '';
+    const who = audience.map((selector) => selector === '@creator' ? "this task's person" : selector).join(', ');
+    (await this.kvSet(askReachNoticeKey(taskId, ask.asker ?? MAIN_AGENT),
+      `Your question "${ask.id}"${when} had reached no one: ${because}. It is now in For you for ${who}, and stays there until it is answered, `
+      + 'or you withdraw or replace it. Do not ask it again.'));
+    return true;
+  }
+
+  /**
+   * Task `taskId`'s agent stopped working: the tasks below it — its sub-tasks
+   * and the tasks its agent created, and theirs, down CREATOR_CHAIN_MAX
+   * levels — whose open asks it held reach their people now (raiseUnreachedAsk:
+   * askReach puts an ask to a stopped agent with people). A task whose wait
+   * still holds the question for the agent above moves it itself
+   * (software-dev watchCreatorAsk); a sub-task waiting on its parent is raised.
+   */
+  async raiseAsksPutTo(taskId: string): Promise<number> {
+    let raised = 0;
+    const seen = new Set([taskId]);
+    let level = [taskId];
+    for (let depth = 0; depth < CREATOR_CHAIN_MAX && level.length; depth++) {
+      const next: string[] = [];
+      for (const above of level) {
+        const rows = (await this.db.prepare(`SELECT id, json_extract(lastView, '$.status') status FROM tasks WHERE parentTaskId=? OR createdBy LIKE ?`)
+          .all(above, `%"taskId":${JSON.stringify(above)}%`)) as Array<{ id: string; status?: string | null }>;
+        for (const row of rows) {
+          const id = String(row.id);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          next.push(id);
+          if (!['done', 'cancelled', 'failed'].includes(String(row.status ?? '')) && (await this.raiseUnreachedAsk(id))) raised++;
+        }
+      }
+      level = next;
+    }
+    return raised;
+  }
+
+  /**
+   * The net under raiseUnreachedAsk, run at boot (so at every deploy) and
+   * hourly with the inbox repair: every live task whose conversation asks
+   * something and that has no escalation row is read, and an open ask that
+   * reaches no one is listed — quietly, since it may be days old (#1531's
+   * forms, five days). Returns how many were listed, per organization.
+   */
+  async raiseUnreachedAsks(): Promise<Record<string, number>> {
+    const rows = (await this.db.prepare(`SELECT t.id, COALESCE(p.organizationId, 'org_personal') organizationId FROM tasks t
+        LEFT JOIN projects p ON p.id=t.projectId
+      WHERE COALESCE(json_extract(t.lastView, '$.status'), '') NOT IN ('', 'done', 'cancelled', 'failed')
+        AND (t.conversation LIKE '%"asks":true%' OR t.conversation LIKE '%\`\`\`form%')
+        AND t.id NOT IN (SELECT taskId FROM inbox WHERE kind='escalated' AND subject IS NULL)`).all()) as Array<{ id: string; organizationId: string }>;
+    const raised: Record<string, number> = {};
+    for (const row of rows) {
+      if (!(await this.raiseUnreachedAsk(String(row.id), { quiet: true }).catch(() => false))) continue;
+      raised[row.organizationId] = (raised[row.organizationId] ?? 0) + 1;
+    }
+    return raised;
+  }
 
   /** Whether anyone has a task's escalation row (idx_inbox_task): the cheap check before deriving its asks. */
   private async hasEscalationRow(taskId: string): Promise<boolean> {
@@ -8271,6 +8401,8 @@ export class Store {
     let actionable = false;
     let users: string[] = [];
     let alertDelayMs = 0;
+    // Listed without alerting anyone (an old ask found by the repair: nobody is rung about it weeks late).
+    let quiet = false;
     // Held for an Authorizer deciding (Authorizer first): listed for nobody, and notifying nobody, until then.
     let heldUntil: number | undefined;
     if (ev.type === 'task.responsibility-changed' || ev.type === 'task.assigned') {
@@ -8311,6 +8443,13 @@ export class Store {
         : [];
       // An ask that resolves to nobody still reaches someone who can act.
       if (!users.length) users = (await this.escalationAudience(task));
+    } else if (ev.type === 'ask.unreached') {
+      // An open ask that reached no one (raiseUnreachedAsk): its people now, as an escalation lists them.
+      kind = 'escalated'; actionable = true;
+      users = Array.isArray(ev.payload.audience) && ev.payload.audience.length
+        ? (await this.humanAudience(task.id, ev.payload.audience.map(String))) : [];
+      if (!users.length) users = (await this.escalationAudience(task));
+      quiet = ev.payload.quiet === true;
     } else if (coordinatorFailed) {
       kind = 'escalated'; actionable = true;
       users = (await this.escalationAudience(task));
@@ -8362,6 +8501,7 @@ export class Store {
     // A request (a card, an app, a payment…) is its own ask: a second card on a task rings a minute after the first, not five.
     const request = (kind === 'approval-requested' || kind === 'needs-you') && typeof ev.payload.requestId === 'string' && ev.payload.requestId ? ev.payload.requestId : undefined;
     const ringAsk = ev.type === 'task.escalated' ? (typeof ev.payload.ask === 'string' && ev.payload.ask ? ev.payload.ask : askRingKey(ev.payload.detail))
+      : ev.type === 'ask.unreached' ? askRingKey(ev.payload.detail)
       : ev.type === 'task.mentioned' ? askRingKey(ev.payload.text)
       : request ? `request:${request}`
       : ev.type === 'view.updated' && ev.payload.waitingFor === 'human' ? askRingKey(ev.payload.waitingDetail) : undefined;
@@ -8441,7 +8581,7 @@ export class Store {
         (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, heldUntil)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
           item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt, heldUntil ?? null));
-      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt,
+      if (Number(inserted.changes) && !quiet) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt,
         { delayMs: heldUntil !== undefined ? heldUntil - item.createdAt : alertDelayMs, ...(ringAsk ? { ask: ringAsk } : {}),
           ...(heldUntil !== undefined ? { heldUntil } : {}), ...(kind === 'mentioned' && !actionable ? { news: true } : {}) }));
     }
@@ -8493,6 +8633,8 @@ export class Store {
     for (const row of (await this.db.prepare("SELECT DISTINCT taskId FROM inbox WHERE kind='needs-you' AND subject IS NULL").all()) as Array<{ taskId: string }>)
       dropped += (await this.dischargeTurnOnSteps(String(row.taskId)));
     (await this.backfillEscalations());
+    for (const [organizationId, count] of Object.entries((await this.raiseUnreachedAsks())))
+      console.log(`  • Open asks: ${count} task(s) whose question reached no one listed in For you in ${organizationId}`);
     return dropped;
   }
 
