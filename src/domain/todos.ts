@@ -161,6 +161,8 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
    *  buttons'); false: it waits on someone else, named in `waitingOn`. */
   mayDecide?: boolean;
   waitingOn?: string;
+  /** A Review the reader may confirm only as a maintainer of its project: it waits on `waitingOn`, not on them (#1704). */
+  asMaintainer?: true;
   /** The reader's own other account that decides it (#1596's linked accounts): "Open in your … window". */
   linkedDecider?: { userId: string; name: string };
   /** A request an Authorizer was called in to decide: deciding, what it decided,

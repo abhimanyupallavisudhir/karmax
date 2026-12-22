@@ -2,6 +2,7 @@ import type { AgentAuthority, AgentRole, AgentSpec, AuthorizationSelection, Conf
 import { confirmLayersOf } from '../domain/confirm.js';
 import { MAIN_AGENT, isParticipantKey, reviewerKey } from '../domain/participants.js';
 import { ValidationError } from './errors.js';
+import { credentialGrantError, credentialGrants } from '../domain/credential-grants.js';
 
 /**
  * Per-agent authority (wiki features/collaboration-model, SPEC §8.2).
@@ -110,9 +111,11 @@ export function normalizeAgentAuthority(raw: unknown, label = 'agent'): AgentAut
   }
   if (value.credentialGrants !== undefined) {
     const grants = value.credentialGrants;
-    if (!Array.isArray(grants) || grants.length > 500 || grants.some((grant) => typeof grant !== 'string' || !GRANT.test(grant)))
-      throw new ValidationError(`the ${label}'s credentialGrants must be use-credential:… capabilities`);
-    out.credentialGrants = [...new Set(grants as string[])];
+    if (!Array.isArray(grants) || grants.length > 500)
+      throw new ValidationError(`the ${label}'s credentialGrants must be a list of vault grants`);
+    out.credentialGrants = credentialGrants(grants, `the ${label}'s credentialGrants`);
+    const broad = out.credentialGrants.find((grant) => !GRANT.test(grant));
+    if (broad) throw credentialGrantError(broad, `the ${label}'s credentialGrants`);
   }
   if (value.credentialPolicies !== undefined) {
     const policies = value.credentialPolicies;
