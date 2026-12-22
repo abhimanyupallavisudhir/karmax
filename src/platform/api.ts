@@ -117,7 +117,7 @@ import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type Authori
 import { isTaskAutonomy, PRESET_LABELS, TASK_AUTONOMY_FIELD, taskAutonomyTighter, type TaskAutonomy } from '../domain/autonomy.js';
 import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
 import { authorizerNominees, autoApprovalApplies, autoApprovalOf, autoApprovesNow, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
-import { defaultAgentProfile } from './readiness.js';
+import { defaultAgentProfile, projectReadiness } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
 import { setupDataNeed } from '../world/data-disk.js';
@@ -146,7 +146,6 @@ import type { BuildConnections } from '../world/environment-build-start.js';
 import { ProjectEnvironment } from '../store/project-environment.js';
 import { McpElicitations, elicitationAnswers, type McpElicitation } from './mcp-elicitations.js';
 import { AVATAR_CALL_PREFIX, afterAvatarCall, avatarCallKey, subjectKinds, type AvatarCall, type AvatarCallEnd, type AvatarCallSubject } from '../domain/avatar-calls.js';
-import { computerlessModelNeed } from '../agent/computerless.js';
 import { elicitationFields } from '../mcp/elicitation.js';
 import { baseTaskAuthority, endedTaskGrants, previousTaskGrants, taskAuthorityNow, taskGrants, tokenScopeOf } from './task-authority.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from './delegation.js';
@@ -353,19 +352,13 @@ function principalRefOf(principal: string, kind?: 'agent' | 'human' | 'system'):
  * forks it (reading the conversation it forks). */
 const AVATAR_CALL_CAPABILITIES: Capability[] = ['task:create', 'task:read', 'task:conversation:read', 'task:conversation:fork'];
 
-/**
- * Whether an Authorizer's call to decide `subject` runs without a computer (wiki
- * features/avatars § Calling one in): deciding takes only tavya's platform
- * tools. Not an app connection, whose sign-in it may complete in a browser,
- * nor a model that cannot run without one (computerlessModelNeed: an agent
- * other than Claude, Codex or a host-served OpenCode model). Which login or
- * key a turn gets is known only then; a call that fails is made again on the
- * project's computer (settleAvatarCalls).
- */
-function decidesWithoutComputer(avatar: Pick<Avatar, 'runtime'>, subject: AvatarCallSubject | undefined): boolean {
-  if (!subject || subject.kind === 'connection') return false;
-  const runtime = avatar.runtime;
-  return !runtime?.provider || !computerlessModelNeed({ provider: runtime.provider, ...(runtime.model ? { model: runtime.model } : {}) }, { apiKey: true });
+/** Whether an Authorizer's call to decide `subject` may run without a computer
+ * at all (wiki features/avatars § Calling one in): deciding takes only tavya's
+ * platform tools. Not an app connection, whose sign-in it may complete in a
+ * browser. Whether its agent can is asked of readiness
+ * (KarmaxApi.decidesWithoutComputer). */
+function subjectDecidesWithoutComputer(subject: AvatarCallSubject | undefined): boolean {
+  return !!subject && subject.kind !== 'connection';
 }
 
 function creatorRefOf(caller: ScopedToken): PrincipalRef | undefined {
@@ -8716,7 +8709,7 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
       attempt?: number;
     } = {}): Promise<boolean> {
     const attempt = opts.attempt ?? 1;
-    const computerless = role === 'decide' && attempt === 1 && decidesWithoutComputer(avatar, opts.subject);
+    const computerless = role === 'decide' && attempt === 1 && await this.decidesWithoutComputer(avatar, opts.subject);
     // A decision ends in one sentence the asking task's cards and agent show (task #1205).
     const decides = role === 'decide' ? opts.subject : undefined;
     try {
@@ -8753,6 +8746,48 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
       if (decides) await this.noteAvatarCall({ requestId: decides.id, avatarId: avatar.id, forTaskId: failure.taskId, error: message });
       return false;
     }
+  }
+
+  /**
+   * Whether an Authorizer's call to decide `subject` runs without a computer
+   * (wiki features/avatars § Calling one in): when deciding it needs no
+   * browser (subjectDecidesWithoutComputer) and the agent its fork will run
+   * can run without one on what the organization has: an API key of its own,
+   * the included model, or a login whose CLI has a login sandbox — readiness's
+   * computerless check, the one the task form shows and the turn itself
+   * enforces (computerlessModelNeed in runAgentTurn). A Claude or Codex agent
+   * on a model gateway or the compute credit's OpenRouter rail runs its CLI,
+   * which needs a computer: such a call failed every time without one, and
+   * left a Failed task behind before the call on a computer decided
+   * (tavya-error e30f388ccb4bb74f). Unsure is a computer: the call that works
+   * everywhere, only slower to start.
+   */
+  private async decidesWithoutComputer(avatar: Avatar, subject: AvatarCallSubject | undefined): Promise<boolean> {
+    if (!subjectDecidesWithoutComputer(subject)) return false;
+    try {
+      const agent = await this.avatarForkAgent(avatar);
+      const readiness = await projectReadiness({ store: this.deps.store, hosted: this.deps.hosted === true, broker: this.deps.broker,
+        configHomes: this.deps.configHomes, providerConnections: this.deps.providerConnections },
+      { organizationId: avatar.organizationId, projectId: avatar.projectId }, [agent], { computerless: true });
+      return readiness.agents[0]?.ready === true;
+    } catch (error) {
+      console.warn(`[karmax] could not tell whether Authorizer ${avatar.id} decides without a computer; it gets one:`, error);
+      return false;
+    }
+  }
+
+  /** The agent a fork of Authorizer `avatar` runs, as createTask resolves it:
+   *  its configured agent; naming no model, its source's (inheritForkAgent);
+   *  naming no harness, the project's default. */
+  private async avatarForkAgent(avatar: Avatar): Promise<Pick<AgentSpec, 'provider' | 'model'>> {
+    const spec: Partial<AgentSpec> = { ...avatar.runtime };
+    const agent = spec.model ? spec : inheritForkAgent(spec, await this.forkSourceAgent({ taskId: avatar.id, role: MAIN_AGENT }));
+    if (agent.provider) return { provider: agent.provider, ...(agent.model ? { model: agent.model } : {}) };
+    const project = await this.deps.store.getProject(avatar.projectId);
+    const profile = project ? (await this.defaultAgent('do', project)).profile : undefined;
+    const provider = (profile?.provider ?? this.deps.defaultAgentProvider ?? defaultProvider().provider) as Provider;
+    const model = profile?.model ?? defaultModel(provider);
+    return { provider, ...(model ? { model } : {}) };
   }
 
   private avatarCallSweep?: Promise<number>;

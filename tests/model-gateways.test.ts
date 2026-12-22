@@ -422,6 +422,21 @@ describe('readiness and the default agent', () => {
     expect(viaGateway!.cost!).toBeCloseTo(opus!.cost! * 0.3 / 1.055, 0);
   });
 
+  // tavya-error e30f388ccb4bb74f: an Authorizer on the credit was sent to decide
+  // without a computer, where its CLI cannot run. Readiness is what decides that now.
+  it('a Claude model on the credit runs its CLI through the gateway: ready on a computer, not without one', async () => {
+    const f = await fixture({ included: true });
+    const deps = { store: f.store, hosted: true, broker: f.broker };
+    const scope = { organizationId: f.organization.id, projectId: f.project.id };
+    const opus = { provider: 'claude' as const, model: 'claude-opus-5-5' };
+    for (const rail of ['OpenRouter', 'Company proxy']) {
+      if (rail === 'Company proxy') await saveModelGateway(f.store, f.broker, undefined, gatewayInput({ enabled: true }));
+      expect((await projectReadiness(deps, scope, [opus])).agents[0]).toMatchObject({ ready: true, gateway: rail });
+      const [without] = (await projectReadiness(deps, scope, [opus], { computerless: true })).agents;
+      expect(without, rail).toMatchObject({ ready: false, need: { computerless: expect.stringMatching(/API key is needed/) } });
+    }
+  });
+
   it('keeps the included model as the default of an organization without a login, though Claude could run on its credit', async () => {
     const f = await fixture({ included: true });
     fs.mkdirSync(f.homes, { recursive: true });
