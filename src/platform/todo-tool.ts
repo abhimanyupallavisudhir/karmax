@@ -39,20 +39,27 @@ export async function updateTodos(request: PlatformRequester, taskId: string, ra
   // read-only: it ticks itself when answered, so the agent never adds it.
   return {
     ...(list.now?.text ? { now: list.now.text } : {}),
-    items: (list.items ?? []).map(({ id, title, body, section, status, group, note, waitsOn, task, attachments, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed, replaced, withdrawn, avatarDecision }) =>
+    // Artifacts are the agent's review info, which it sets with create_review_info: not repeated here.
+    items: (list.items ?? []).filter((item) => item.section !== 'artifacts').map(({ id, title, body, section, status, group, note, waitsOn, task, attachments, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed, replaced, withdrawn, avatarDecision }) =>
       // `done: false` only while it is open: one replaced or withdrawn says so instead (task #1361: a Replaced
       // form read as `done: false`, and its asker told the person it was waiting under Needs you).
       kind ? { id, kind, section: 'you', title, ...(replaced ? { replacedBy: (replaced as { by?: string }).by ?? '' } : withdrawn ? { withdrawn: true } : { done }),
         ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}),
+        // A question's evidence (§ Evidence on an ask), as the agent named it.
+        ...(Array.isArray(attachments) && attachments.length ? { attachments: shownAttachments(attachments as Array<Record<string, unknown>>) } : {}),
         // An Authorizer called in to decide it (task #1205): which task, and why.
         ...(avatarDecision ? { avatar: avatarDecisionWords(avatarDecision as AvatarDecision) } : {}), readOnly: true }
         : { id, section, title, ...(body ? { body } : {}), ...(status ? { status } : section === 'you' ? { done } : {}),
           ...(group ? { group } : {}), ...(note ? { note } : {}), ...(waitsOn ? { waits_on: waitsOn } : {}), ...(task ? { task } : {}),
           // What it shows people, as the agent named it (not the saved copies' ids).
-          ...(Array.isArray(attachments) && attachments.length ? { attachments: (attachments as Array<Record<string, unknown>>).map(({ kind, label, target, command }) =>
-            ({ kind, label, ...(target ? { target } : { command }) })) } : {}),
+          ...(Array.isArray(attachments) && attachments.length ? { attachments: shownAttachments(attachments as Array<Record<string, unknown>>) } : {}),
           ...(createdByLabel !== 'Agent' ? { addedBy: createdByLabel } : {}),
           ...(done && doneByLabel && doneByLabel !== 'Agent' ? { doneBy: doneByLabel } : {}) }),
     ...(notes.length ? { notes } : {}),
   };
+}
+
+/** Attachments as the agent named them (not the saved copies' ids). */
+function shownAttachments(attachments: Array<Record<string, unknown>>) {
+  return attachments.map(({ kind, label, target, command }) => ({ kind, label, ...(target ? { target } : { command }) }));
 }

@@ -5819,6 +5819,7 @@ async function softwareDevImpl(
       if (caughtUp) state!.seen = msgs.length;
     }
     question.asks = true;
+    if (needsInput.attachments?.length) question.attachments = needsInput.attachments;
     const items = messageAskIds(question);
     const detail = question.text;
     const urgency = { ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}), ...(needsInput.headline ? { headline: needsInput.headline } : {}) };
@@ -7318,7 +7319,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (questionSaid || !needsInput?.message || needsInput.message.trim() === turn.output?.trim()) return;
         questionSaid = true;
         const caughtUp = !mainUnread();
-        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now(), asks: true });
+        msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now(), asks: true,
+          ...(needsInput.attachments?.length ? { attachments: needsInput.attachments } : {}) });
         if (caughtUp) seen = msgs.length;
       };
       const routed = !!needsInput && !needsInput.audience?.length;
@@ -7355,7 +7357,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         pendingReroute = undefined;
         if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
         // The question stays open after the wait: marked as one, its items named if nobody answers in time.
-        const askItems = needsInput ? markAsked(msgs, needsInput.message ?? question) : [];
+        const askItems = needsInput ? markAsked(msgs, needsInput.message ?? question, needsInput.attachments) : [];
         // A Responder that answered the question by a message, or anyone who
         // answered while it worked: the asking agent reads it now (ASKER_WAKES).
         if (needsInput && route?.kind === 'agent' && mainUnread() && patched(ASKER_WAKES)) { responded = true; break; }

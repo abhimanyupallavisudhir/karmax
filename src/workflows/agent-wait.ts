@@ -43,11 +43,13 @@ export function unattendedJobsReminder(turn: {
  * (src/domain/task-asks.ts). Returns its "You" items' ids, which the agent
  * is told if nobody answers in time.
  */
-export function markAsked(msgs: Message[], question: string): string[] {
+export function markAsked(msgs: Message[], question: string, attachments?: Message['attachments']): string[] {
   if (!question.trim()) return [];
   const asked = msgs.findLast((m) => m.role === 'agent' && m.text.trim() === question.trim());
   if (!asked) return [];
   asked.asks = true;
+  // Its evidence (pause's attachments) goes with it (wiki features/task-status § Evidence on an ask).
+  if (attachments?.length) asked.attachments = attachments;
   return messageAskIds(asked);
 }
 
