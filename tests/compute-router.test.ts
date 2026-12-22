@@ -280,6 +280,70 @@ describe('the accounts Any can reach', () => {
     f.advance(FULL_MEMORY_MS + 1);
     expect((await f.router.options(f.organization.id)).find((value) => value.provider === 'gcp')?.doubt).toBeUndefined();
   });
+
+  // tavya.io, 2026-12-15 11:49: Agent37's workspace refused an 8 CPU / 64 GB
+  // machine for its memory, and for 10 minutes every task, 2 CPU / 4 GB ones
+  // too, was sent past it — to Hetzner, Google Cloud or E2B at 2–8× its price,
+  // although 48 GB were free. A refusal says only that a machine that big did
+  // not fit: a smaller one is still tried at its price.
+  it('remembers a refusal for the machine refused, not for every machine of that provider', async () => {
+    const f = await fixture({ plan: 'team' });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'agent37', apiKey: 'managed', config: { region: 'eu' } });
+    const doubt = async (needs: Parameters<ComputeRouter['options']>[1]) =>
+      (await f.router.options(f.organization.id, needs)).find((value) => value.provider === 'agent37')?.doubt;
+    const big = { cpu: 8, memoryMb: 65_536, auto: ['cpu', 'memoryMb', 'diskGb'] as const } as const;
+    const routed = rankComputeOptions({ cpu: 32, memoryMb: 32_768, auto: ['cpu', 'memoryMb', 'diskGb'] },
+      await f.router.options(f.organization.id, { cpu: 32, memoryMb: 32_768, auto: ['cpu', 'memoryMb', 'diskGb'] }));
+    await f.router.run(f.organization.id, routed, async (candidate) => {
+      if (candidate.provider === 'agent37') throw new ProviderCapacityFull('Your workspace can run 200 GB of memory at once and has 152 GB running');
+      return 'never';
+    }, async () => {}).catch(() => undefined);
+    // Auto's 32 / 32 is Agent37's 8 / 64: that size, or a larger disk of it, waits behind others for 10 minutes…
+    expect(await doubt({ ...big, auto: [...big.auto] })).toBe('full a few minutes ago');
+    expect(await doubt({ cpu: 8, memoryMb: 65_536, diskGb: 80 })).toBe('full a few minutes ago');
+    // …but a 2 CPU / 4 GB or a 4 CPU / 16 GB machine is still tried first, at its price.
+    expect(await doubt({ cpu: 2, memoryMb: 4096 })).toBeUndefined();
+    expect(await doubt({ cpu: 4, memoryMb: 16_384 })).toBeUndefined();
+    const small = rankComputeOptions({ cpu: 2, memoryMb: 4096 }, await f.router.options(f.organization.id, { cpu: 2, memoryMb: 4096 }));
+    expect(small.candidates[0]!.provider).toBe('agent37');
+
+    // A smaller machine refused too: from then on that size and larger wait.
+    await f.router.noteFull(f.organization.id, { provider: 'agent37', funding: 'managed' }, 'full', { cpu: 4, memoryMb: 16_384, diskGb: 20 });
+    expect(await doubt({ cpu: 4, memoryMb: 16_384 })).toBe('full a few minutes ago');
+    expect(await doubt({ cpu: 8, memoryMb: 65_536 })).toBe('full a few minutes ago');
+    expect(await doubt({ cpu: 2, memoryMb: 4096 })).toBeUndefined();
+    // A machine made there shows every refusal of its size or smaller is over; a larger one's stands.
+    await f.router.noteRoom(f.organization.id, { provider: 'agent37', funding: 'managed' }, { cpu: 4, memoryMb: 16_384, diskGb: 20 });
+    expect(await doubt({ cpu: 4, memoryMb: 16_384 })).toBeUndefined();
+    expect(await doubt({ cpu: 8, memoryMb: 65_536 })).toBe('full a few minutes ago');
+    await f.router.noteRoom(f.organization.id, { provider: 'agent37', funding: 'managed' }, { cpu: 8, memoryMb: 65_536, diskGb: 20 });
+    expect(await doubt({ cpu: 8, memoryMb: 65_536 })).toBeUndefined();
+    expect(await f.store.kvGet(`compute-full:${MANAGED_COMPUTE}:agent37`)).toBeUndefined();
+
+    // A refusal for the number of machines (or one that names no size) holds for every size, as before.
+    await f.router.noteFull(f.organization.id, { provider: 'agent37', funding: 'managed' }, 'all instances in use');
+    expect(await doubt({ cpu: 2, memoryMb: 4096 })).toBe('full a few minutes ago');
+    await f.router.noteRoom(f.organization.id, { provider: 'agent37', funding: 'managed' }, { cpu: 2, memoryMb: 4096, diskGb: 20 });
+    await f.router.run(f.organization.id, small, async (candidate) => {
+      if (candidate.provider === 'agent37') throw new ProviderCapacityFull('instance limit', { limit: 'machines' });
+      return 'made';
+    }, async () => {}).catch(() => undefined);
+    const refused = JSON.parse((await f.store.kvGet(`compute-full:${MANAGED_COMPUTE}:agent37`))!);
+    expect(refused.refused).toEqual([{ at: expect.any(Number) }]);
+    // (The learned machine ceiling also holds it back: account-room.ts noteCeiling.)
+    expect((await f.router.options(f.organization.id, { cpu: 2, memoryMb: 4096 })).find((value) => value.provider === 'agent37'))
+      .toMatchObject({ busy: expect.stringMatching(/in use/) });
+    f.advance(FULL_MEMORY_MS + 1);
+    expect(await doubt({ cpu: 8, memoryMb: 65_536 })).toBeUndefined();
+  });
+
+  it('reads a refusal remembered before sizes were (no machine) as one for every size', async () => {
+    const f = await fixture({ plan: 'team' });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'agent37', apiKey: 'managed', config: { region: 'eu' } });
+    await f.store.kvSet(`compute-full:${MANAGED_COMPUTE}:agent37`, JSON.stringify({ at: Date.now(), reason: 'old' }));
+    expect((await f.router.options(f.organization.id, { cpu: 2, memoryMb: 4096 })).find((value) => value.provider === 'agent37')?.doubt)
+      .toBe('full a few minutes ago');
+  });
 });
 
 describe('a CPU quota shared by an account\'s machines', () => {

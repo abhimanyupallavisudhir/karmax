@@ -1988,6 +1988,10 @@ export class Store {
       await this.autoSizeStoredDefaults();
       await this.kvSet('migration:auto-computer-size', '1');
     }
+    if (!(await this.kvGet('migration:inherited-e2b-default'))) {
+      await this.releaseInheritedE2bDefaults();
+      await this.kvSet('migration:inherited-e2b-default', '1');
+    }
     // A task's searchable history (wiki features/history-search): derived, indexed on demand.
     for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
     // Its steps are read once more, the agent's notes on the way with them (wiki features/conversation-find).
@@ -2754,6 +2758,35 @@ export class Store {
     }
   }
 
+  /**
+   * E2B was every hosted organization's default until Any (tavya.io,
+   * 2026-10-29), and saving any Computer default stored it, so organizations
+   * that saved one still named E2B. While the organization had its own E2B
+   * account that was harmless; once it moved to tavya's computers it put every
+   * new task on tavya's E2B, the dearest of them (xatra #15, 2026-12-22). Such
+   * a stored E2B, in an organization with no E2B of its own turned on, follows
+   * the default again (Any); each one released is in the audit log. Stated
+   * trade-off: an organization that chose tavya's E2B on purpose must choose
+   * it again. Returns the organizations released.
+   */
+  private async releaseInheritedE2bDefaults(): Promise<string[]> {
+    if (this.defaultOrganizationExecutionPolicy().worldProvider !== ANY_PROVIDER) return [];
+    const released: string[] = [];
+    for (const { key, value } of await this.kvEntries('organization-execution:')) {
+      let saved: OrganizationExecutionPolicy;
+      try { saved = JSON.parse(value) as OrganizationExecutionPolicy; } catch { continue; }
+      if (saved.worldProvider !== 'e2b') continue;
+      const organizationId = key.slice('organization-execution:'.length);
+      if ((await this.getWorldProviderConnection(organizationId, 'e2b'))?.enabled) continue;
+      const { worldProvider: _e2b, ...rest } = saved;
+      await this.kvSet(key, JSON.stringify(rest));
+      await this.appendAudit({ principalId: 'system:migration', action: 'organization.computer-default.released', scopeKey: `organization:${organizationId}`,
+        detail: { from: 'e2b', to: ANY_PROVIDER, reason: 'stored while E2B was the default; no E2B of its own' } });
+      released.push(organizationId);
+    }
+    return released;
+  }
+
   async getOrganizationExecutionPolicy(organizationId: string): Promise<OrganizationExecutionPolicy> {
     if (!(await this.getOrganization(organizationId))) throw new Error(`no organization ${organizationId}`);
     const fallback = this.defaultOrganizationExecutionPolicy();
@@ -2775,8 +2808,16 @@ export class Store {
 
     if (!(await this.getOrganization(organizationId))) throw new Error(`no organization ${organizationId}`);
     const current = (await this.getOrganizationExecutionPolicy(organizationId));
+    // The provider is stored only when someone names one: an organization that
+    // names none follows the installation's default as it changes. Storing the
+    // default of the day with any other edit kept organizations on E2B after
+    // the default became Any (xatra #15, 2026-12-22; wiki features/compute-routing).
+    const raw = await this.kvGet(`organization-execution:${organizationId}`);
+    const named = 'worldProvider' in policy ? policy.worldProvider || undefined
+      : raw ? (JSON.parse(raw) as OrganizationExecutionPolicy).worldProvider : undefined;
     const next: OrganizationExecutionPolicy = {
       ...current, ...policy,
+      worldProvider: named ?? this.defaultOrganizationExecutionPolicy().worldProvider,
       resources: policy.resources ? { ...current.resources, ...policy.resources } : current.resources,
       network: policy.network ? { ...policy.network } : current.network,
       environment: policy.environment ? { ...current.environment, ...policy.environment } : current.environment,
@@ -2797,7 +2838,8 @@ export class Store {
           throw new Error(`project "${project.name}" would inherit an incompatible runner pool`);
       }
     }
-    (await this.kvSet(`organization-execution:${organizationId}`, JSON.stringify(next)));
+    const { worldProvider: _default, ...unnamed } = next;
+    (await this.kvSet(`organization-execution:${organizationId}`, JSON.stringify(named ? next : unnamed)));
     return (await this.getOrganizationExecutionPolicy(organizationId));
   
     });
