@@ -76,6 +76,8 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
+    // The conversation's day is today's: a time alone, never a date that depends on when the test runs.
+    await page.clock.setFixedTime(new Date(at(30)));
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await page.goto('https://tavya.io/org/research');
