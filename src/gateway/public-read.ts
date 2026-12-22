@@ -142,6 +142,8 @@ export class PublicReads {
     m = path.match(/^\/projects\/([^/]+)\/tasks\/by-num\/(\d{1,9})$/);
     if (m) return q.has('attempt') ? false : ok(await view.taskByNum(decodeURIComponent(m[1]!), Number(m[2])));
 
+    m = path.match(/^\/tasks\/([^/]+)\/file-location$/);
+    if (m) return ok(await this.fileLocation(decodeURIComponent(m[1]!), q.get('path') ?? ''));
     m = path.match(/^\/tasks\/([^/]+)\/(runs|address)$/);
     if (m) return ok(m[2] === 'runs' ? await view.runs(decodeURIComponent(m[1]!)) : await view.address(decodeURIComponent(m[1]!)));
     m = path.match(/^\/tasks\/([^/]+)(?:\/(transcript))?$/);
@@ -172,6 +174,21 @@ export class PublicReads {
       return true;
     }
     return false;
+  }
+
+  /**
+   * Where a file a public task's agent cited is in its project's public Files:
+   * the same path on the default branches and current data (what the task
+   * landed), never its world. Undefined when the task is not public or the
+   * path is one Files hides.
+   */
+  private async fileLocation(taskId: string, cited: string): Promise<{ projectId: string; taskId: string; path: string } | undefined> {
+    const task = cited ? await this.deps.view.taskProject(taskId) : undefined;
+    if (!task) return undefined;
+    const data = await this.deps.view.readable({ projectId: task.projectId }, 'project-data');
+    const path = await this.deps.projectFiles().citedPath(task.projectId, taskId, cited, data, { landed: true });
+    if ((await this.deps.hiddenFiles(task.projectId))(path)) return undefined;
+    return { projectId: task.projectId, taskId, path };
   }
 
   /**

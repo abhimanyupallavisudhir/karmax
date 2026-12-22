@@ -196,6 +196,13 @@ export class PublicView {
     return task ? { id: task.id, ...(task.num != null ? { num: task.num } : {}) } : undefined;
   }
 
+  /** A public task's project. */
+  async taskProject(taskId: string): Promise<{ projectId: string } | undefined> {
+    if (!(await this.readable({ taskId }))) return undefined;
+    const task = await this.deps.store.taskMetadataAsync(taskId);
+    return task ? { projectId: task.projectId } : undefined;
+  }
+
   async taskByNum(projectId: string, num: number): Promise<{ id: string; num: number; projectId: string } | undefined> {
     const task = await this.deps.store.getTaskByNum(projectId, num);
     if (!task || !(await this.readable({ projectId, taskId: task.id }))) return undefined;

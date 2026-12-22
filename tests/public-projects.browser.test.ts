@@ -31,7 +31,7 @@ const WRITE_CONTROLS = ['.msg-fork', '#todo-plus', '#todo-ov-add', '#task-notes'
   '.review-run', 'button:has-text("Deploy")', 'a[href$="/settings"]', '#org-switcher', '.rail-ask', '.tabs a[data-tab="settings"]', '.tabs a[data-tab="queue"]',
   'button:has-text("Fork")', '.bookmark-toggle', 'button:has-text("Share")', '[data-archive]', '[data-unarchive]', '[data-runnow]', '[data-runagain]',
   '[data-canceltrig]', '[data-delseries]', '[data-deldraft]', '[data-queue]', 'button:has-text("Run again")', 'button:has-text("Run now")', 'button:has-text("Save changes")',
-  '.title-input', '#tf-body', '#tf-notes', '.trig-section'];
+  '.title-input', '#tf-body', '#tf-notes', '.trig-section', '.files-more', '#files-drive', '#files-share', '#files-upload', '.files-menu'];
 
 async function expectNoWriteControls(page: Page, where: string) {
   for (const selector of WRITE_CONTROLS) {
@@ -141,9 +141,17 @@ it('opens a public project read-only to anyone, and closes it at once', async ()
         await page.goto(`${f.url}/acme/website/files/site`);
         await page.getByText('README.md').first().waitFor();
         expect(await page.locator('body').innerText()).not.toContain('.env');
+        // A row's right-click opens no menu of writes (Rename, Delete, Ask about this…).
+        await page.locator('.files-row', { hasText: 'README.md' }).first().click({ button: 'right' });
         await expectNoWriteControls(page, 'files');
         await expectNoLeaks(page, 'files');
         if (shots) await page.screenshot({ path: path.join(shots, 'public-files.png') });
+      });
+      await step('a file the agent cited opens in Files, as the task landed it', async () => {
+        await page.goto(`${f.url}/acme/website/tasks/${f.task.num}/file?path=${encodeURIComponent('site/README.md')}`);
+        await page.waitForURL(/\/acme\/website\/files\/site\/README\.md/);
+        await page.getByText('The public site.').first().waitFor();
+        expect(page.url()).not.toContain('from');
       });
       await step('Files: a data folder, without its hidden files, and a data file opened', async () => {
         await page.goto(`${f.url}/acme/website/files/site`);
