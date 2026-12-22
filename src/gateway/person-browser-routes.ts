@@ -126,11 +126,11 @@ export class PersonBrowserRoutes {
         await service.rememberDevice(connection.grantId, connection.device);
         // Stopped there while offline: everywhere now (the safe side).
         let settings = await service.settings(connection.userId);
-        if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`);
+        if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`, { mayLoosen: true });
         // Resumed there while offline (wiki features/person-devices § 5): that very stop is lifted, never a newer one made
         // elsewhere since (the extension names the stop it saw, by tavya's own clock, not the computer's).
         else if (!stopped && settings.stopped && said.resumed?.of === settings.stopped.at) {
-          settings = await service.setStopped(connection.userId, false, `user:${connection.userId}`);
+          settings = await service.setStopped(connection.userId, false, `user:${connection.userId}`, { mayLoosen: true });
           await store.appendAudit({ principalId: `user:${connection.userId}`, action: 'person-browser.resume',
             detail: { via: { kind: 'browser', grantId: connection.grantId }, offline: true } });
         }
@@ -147,7 +147,8 @@ export class PersonBrowserRoutes {
           detail: { via: { kind: 'browser', grantId: connection.grantId }, ...detail } });
         try {
           if (message.type === 'stop' || message.type === 'resume') {
-            await service.setStopped(connection.userId, message.type === 'stop', by);
+            // The person's own extension (its grant is theirs): Stop and Resume both.
+            await service.setStopped(connection.userId, message.type === 'stop', by, { mayLoosen: true });
             await audit(message.type, {});
           } else if (message.type === 'set-site' && typeof message.site === 'string' && message.rule && typeof message.rule === 'object') {
             await service.setSite(connection.userId, message.site, message.rule as Parameters<PersonBrowser['setSite']>[2], by);
@@ -255,7 +256,7 @@ export class PersonBrowserRoutes {
             const next = normalizeSharing(b.sharing, prior.sharing);
             const widens = widensSharing(prior.sharing, next);
             if (widens && !themself) return json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` }), true;
-            await service.setSharing(userId, next);
+            await service.setSharing(userId, next, { by, mayLoosen: themself });
             await audit('sharing', { sharing: next });
           }
           if (b.otherSites !== undefined) { await service.setOtherSites(userId, b.otherSites, { narrowOnly: !themself }); await audit('other-sites', { value: b.otherSites }); }
@@ -274,7 +275,7 @@ export class PersonBrowserRoutes {
         const b = await ctx.body(req);
         const stopped = b?.stopped !== false;
         if (!stopped && !themself) return json(res, 403, { error: 'Only you can let agents back into your browser.' }), true;
-        await service.setStopped(userId, stopped, by);
+        await service.setStopped(userId, stopped, by, { mayLoosen: themself });
         await audit(stopped ? 'stop' : 'resume', {});
         return json(res, 200, await this.view(userId)), true;
       }

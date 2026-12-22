@@ -60,7 +60,7 @@ import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRo
 import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 import type { ProjectEventInput } from '../domain/project-events.js';
 import { modelLoginHandle } from '../autonomy/model-logins.js';
-import { AutonomyRoutes, autonomyRouteCapability } from './autonomy-routes.js';
+import { AutonomyRoutes, autonomyRouteCapability, scopeAutonomyRoute } from './autonomy-routes.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
@@ -92,7 +92,7 @@ import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../p
 import { coarseNeeds } from '../platform/task-needs.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference } from '../platform/task-ref.js';
-import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
+import { autoApproveWiderThan, listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
 import type { AgentRole, ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
@@ -103,7 +103,7 @@ import { AttachmentStore, AttachmentError, MAX_FILE_BYTES, MAX_IMAGE_BYTES } fro
 import { ConversationImportError, MAX_CONVERSATION_IMPORT_BYTES } from '../store/conversation-imports.js';
 import { importConversationShare, importConversationUpload } from '../agent/conversation-sources.js';
 import { KarmaxBus } from '../contrib/bus.js';
-import { TokenAuthority, type ScopedToken } from '../platform/tokens.js';
+import { personSessionUser, TokenAuthority, type ScopedToken } from '../platform/tokens.js';
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
@@ -195,7 +195,11 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
-import { budgetLeft, createAutonomy, type Autonomy } from '../platform/autonomy/index.js';
+import { budgetLeft, createAutonomy, useAutonomy, type Autonomy } from '../platform/autonomy/index.js';
+import { itemPlace, legacySharing } from '../platform/autonomy/items.js';
+import { AppAutonomy, legacyAnswerPolicy, withAnswerPolicy } from '../platform/autonomy/apps.js';
+import { LooseningRefused } from '../platform/autonomy/tables.js';
+import { brakeCardOpen, brakeCards, brakeDecided, brakeReleased } from '../platform/autonomy/cards.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { slug } from '../cli/ref-syntax.js';
@@ -230,7 +234,7 @@ import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesCha
 import { ChangeNoticeRelay } from './notice-relay.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
-import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader, previewShareOrigin,
+import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewAppCookie, previewAppSetCookie, previewCookieHeader, previewShareOrigin,
   previewCookieValue, previewLeaseUrl, previewOrigins, previewTokenMatches } from './previews.js';
 import type { RemoteAccessController } from '../remote/access.js';
 import { GithubEvents } from '../integrations/github-events.js';
@@ -414,6 +418,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/organizations\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (p === '/api/settings/feature-flags') return read ? 'settings:read' : 'settings:write';
+  // Whether the caller manages the installation: the flag every signed-in console asks at boot. Its details are
+  // the operator's; anyone else is told only canManage: false (refused before, on every load: task #1701).
+  if (p === '/api/settings/installation' && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'project:settings:read' : 'project:settings:write';
   // Public read-only browsing (wiki features/public-projects): /api/public is answered before any session is
   // read (PublicReads, Gateway.handle) and needs no capability; the organization allows it, each project opts in.
@@ -426,6 +433,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
   if (autonomyRouteCapability(p)) return 'none';
+  // An organization's or project's Autonomy table (wiki features/autonomy § Organizations and projects): agents tighten only.
+  const scopeTable = scopeAutonomyRoute(p);
+  if (scopeTable) return scopeTable.kind === 'organization' ? (read ? 'organization:read' : 'organization:edit') : (read ? 'project:read' : 'project:settings:write');
   if (/^\/api\/tasks\/[^/]+\/autonomy$/.test(p)) return 'task:read';
   const personBrowserRoute = personBrowserRouteCapability(p, read);
   if (personBrowserRoute) return personBrowserRoute as KnownCapability | 'none';
@@ -811,6 +821,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/agent/collaboration/request'
     || /^\/api\/agent\/collaboration\/[^/]+\/cancel$/.test(p)) return 'task:conversation:message';
   if (/\/(?:file|open-command|file-checkout)$/.test(p)) return 'task:conversation:read';
+  // A Review's own tile or button: opening a file is reading the task and a payment's Approve is its card's decision,
+  // so the gate asks only to read it; the handler asks Run for task:review:execute (reviewActionStart).
+  if (/^\/api\/tasks\/[^/]+\/review-action$/.test(p) && method === 'POST') return 'task:read';
   if (/\/review-action/.test(p) || /\/artifact$/.test(p) || /\/preview\//.test(p) || /\/desktop$/.test(p)) return 'task:review:execute';
   if (/\/artifacts(?:\/promote)?$/.test(p) || /^\/api\/artifacts\//.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/\/preview-leases$/.test(p) || /^\/api\/preview-leases\//.test(p)) return read ? 'task:read' : 'task:review:execute';
@@ -1241,6 +1254,8 @@ export class Gateway {
   private terminalStarts = new Set<Promise<void>>();
   private terminalStops = new Set<() => Promise<void>>();
   private requestGuards = new WeakMap<http.IncomingMessage, () => Promise<void>>();
+  /** Who made a request and where, once signed in: a refusal its handler raises is audited as the route gate's are. */
+  private requestAuditors = new WeakMap<http.IncomingMessage, (error: CapabilityError) => Promise<unknown>>();
   private terminalTickets = new Map<string, { taskId: string; session: Session; expiresAt: number }>();
   private personDecisions = new Map<string, { caps: Promise<Capability[] | undefined>; until: number; seq: number; subject: AuthoritySubject }>();
   private requestLimits = new ClientRequestLimits();
@@ -1327,6 +1342,8 @@ export class Gateway {
   personDevices!: PersonDevices;
   /** decide() and the Autonomy tables (wiki features/autonomy). */
   autonomy!: Autonomy;
+  private autonomyPrune?: NodeJS.Timeout;
+  private autonomyFirstPrune?: NodeJS.Timeout;
   private personBrowserRoutes!: PersonBrowserRoutes;
   /** Renewals of model logins' sign-ins under way (swept when abandoned). */
   modelLoginRenewals?: ModelLoginRenewals;
@@ -1502,7 +1519,20 @@ export class Gateway {
       if (!task || !rails) return undefined;
       const { BudgetService } = await import('../autonomy/payments.js');
       return budgetLeft(new BudgetService(deps.store, rails), task.projectId, taskId, participant);
-    } });
+    },
+      // The burst brake's one card per spike (wiki features/autonomy § Burst brake).
+      brakeCard: brakeCards({ store: deps.store, elicitations: () => this.elicitations() }),
+      brakeCardOpen: brakeCardOpen({ elicitations: () => this.elicitations() }),
+      brakeReleased: brakeReleased({ elicitations: () => this.elicitations(), tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) }) });
+    useAutonomy(deps.store, this.autonomy);
+    // Stop all, or the person letting agents act again: every task working for them hears it at once (wiki features/autonomy § Stop all).
+    this.autonomy.deps.tables.onChange(async (scope, before, after) => {
+      if (scope.kind !== 'user' || !before.stopped === !after.stopped || !deps.api || !('tellTasksActingFor' in deps.api)) return;
+      const name = (await deps.store.userDisplayName(scope.id)) ?? 'The person you act for';
+      await deps.api.tellTasksActingFor(scope.id, after.stopped
+        ? `${name} pressed Stop all: every agent acting as them is stopped. Everything you would do for them (in their browser, apps, logins, payments, access) is refused until they let agents act again. Don’t retry or work around it: finish what needs nothing of theirs, or end your turn with pause.`
+        : `${name} let agents act for them again (Stop all is off). Carry on where you stopped; repeat what was refused, once.`);
+    });
     const noticeApi = deps.api && 'relayNotice' in deps.api ? deps.api : undefined;
     // Work waiting on a person's browser or computer is woken when it is back (wiki features/person-devices): one mechanism, durable.
     this.personDevices = new PersonDevices({ store: deps.store,
@@ -1533,7 +1563,16 @@ export class Gateway {
     this.personBrowser.setRenewals(renewals);
     this.modelLoginRenewals = renewals;
     this.autonomyRoutes = new AutonomyRoutes({ store: deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations(),
-      breaches: (userId) => this.personBrowser.personBreaches(userId) });
+      mayEditScope: async (token, scope) => (await this.authz.check(token, scope.kind === 'organization' ? 'organization:edit' : 'project:settings:write',
+        scope.kind === 'organization' ? { organizationId: scope.id } : { projectId: scope.id })).ok,
+      openRequest: async (organizationId, taskId, kind, id) => this.deps.api?.openTaskRequest(organizationId, taskId, kind, id),
+      breaches: (userId) => this.personBrowser.personBreaches(userId),
+      setStopped: (userId, stopped, by, who) => this.personBrowser.setStopped(userId, stopped, by, who),
+      mayReadTask: async (token, taskId) => {
+        const task = await deps.store.taskMetadata(taskId);
+        return !!task && !!deps.api && 'engine' in deps.api && deps.api.engine.can(token, 'task:read', { projectId: task.projectId, taskId });
+      },
+      tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers, ...(renewals ? { renewals } : {}) });
     if (deps.identity) {
@@ -1976,6 +2015,8 @@ export class Gateway {
     }
     const service = this.deps.serviceConnections;
     if (service && !service.elicitations) service.elicitations = this.elicitations();
+    // A person's account's calls and questions go through decide() (wiki features/autonomy § Apps).
+    if (service && !service.autonomy) service.autonomy = new AppAutonomy({ store: this.deps.store, autonomy: this.autonomy, elicitations: () => this.elicitations() });
     return service;
   }
   /** " Decided by Authorizer Atlas in task #16 (…)." for an agent's note, when an Authorizer decided `requestId` (avatar-decisions.ts). */
@@ -1990,7 +2031,11 @@ export class Gateway {
       emit: (event) => this.emitTaskEvent(event),
       tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role),
       // What an answer to a person's browser's card grants (a site allowed), and the Authorizer's decisions it lists (wiki features/browser-extension).
-      decided: (record, action, by) => this.personBrowser.decided(record, action, by) });
+      decided: async (record, action, by) => {
+        await this.personBrowser.decided(record, action, by);
+        // The burst brake's card: the person lets the task go on, or keeps it paused.
+        await brakeDecided(this.autonomy.deps.brake, record, action, by);
+      } });
   }
   private sweepConnections(): void {
     if (!this.githubWebhookSweep && this.deps.githubApp?.retryWebhooks) {
@@ -2131,7 +2176,9 @@ export class Gateway {
     // Only my tasks: nobody but its owner learns even its name.
     const personal = found && found.ownerUserId !== readerUserId && normalizeSharing(found.sharing).visibility === 'private'
       ? { ...found, label: 'a private item', domains: [] } : found;
-    if (personal !== found) request = { ...request, name: undefined, domain: undefined };
+    if (personal !== found) request = { ...request, name: undefined, domain: undefined, autonomy: undefined };
+    // The card's “Always ▾” changes its owner's table: theirs alone to see.
+    else if (request.autonomy && request.ownerUserId !== readerUserId) request = { ...request, autonomy: { ...request.autonomy, shortcuts: [] } };
     const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
     const owner = personal?.ownerUserId ? { owner: { userId: personal.ownerUserId, name: (await this.deps.store.userDisplayName(personal.ownerUserId)) ?? 'a member' },
       ...(requester ? { requester: { userId: requester, name: (await this.deps.store.userDisplayName(requester)) ?? 'a member' } } : {}),
@@ -2648,6 +2695,13 @@ export class Gateway {
     this.sweepConnections();
     this.connectionTimer = setInterval(() => this.sweepConnections(), 5000);
     this.connectionTimer.unref();
+    // "What agents did as you" keeps 90 days (wiki features/autonomy § What agents did as you).
+    const pruneActions = () => void Promise.all([this.autonomy.deps.actions?.prune(), this.autonomy.deps.brake?.prune()])
+      .catch((error) => console.warn('[autonomy] pruning agent actions failed:', error instanceof Error ? error.message : error));
+    this.autonomyPrune = setInterval(pruneActions, 6 * 3600_000);
+    this.autonomyPrune.unref();
+    this.autonomyFirstPrune = setTimeout(pruneActions, 60_000);
+    this.autonomyFirstPrune.unref();
     this.siteAnalytics.start();
     this.routeLatency.start();
     // Search's indexer: places to walk, versions to catch up, texts; every project noted after a while (wiki planned/files-drive D10).
@@ -2671,6 +2725,9 @@ export class Gateway {
           await this.filesSearchService?.indexer.stop();
           await this.fileImportsService?.stop();
           if (this.connectionTimer) clearInterval(this.connectionTimer);
+          if (this.autonomyPrune) clearInterval(this.autonomyPrune);
+          if (this.autonomyFirstPrune) clearTimeout(this.autonomyFirstPrune);
+          await this.autonomy.deps.actions?.close();
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
           this.stopTaskNeedsNotices?.();
@@ -3107,7 +3164,10 @@ export class Gateway {
           const gitOnboarding = (await this.deps.store.kvGet(onboardingKey)) === 'pending';
           if (gitOnboarding) (await this.deps.store.kvSet(onboardingKey, 'seen'));
           const missedAlert = await this.missedAlertView(current.user.id);
+          // Stop all is on: the console shows one banner on every page (wiki features/autonomy § Stop all).
+          const autonomyStopped = (await this.autonomy.deps.tables.get({ kind: 'user', id: current.user.id }).catch(() => undefined))?.stopped;
           return this.json(res, 200, { authRequired: true, authenticated: true, user: current.user, gitOnboarding,
+          ...(autonomyStopped ? { autonomyStopped } : {}),
           preferences: (await this.deps.store.userPreferences(current.user.id)),
           // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
           ...(missedAlert ? { missedAlert } : {}),
@@ -3710,8 +3770,8 @@ export class Gateway {
       const projectId = url.searchParams.get('projectId') ?? undefined;
       const attachmentSession = await this.auth(req, projectId);
       if (!attachmentSession) return this.json(res, 401, { error: 'unauthorized' });
-      if (projectId && !(await this.authz.check(attachmentSession.apiToken, 'task:read', { projectId })).ok)
-        return this.json(res, 403, { error: 'missing capability task:read' });
+      const attachmentRefusal = projectId ? await this.refusal(attachmentSession.apiToken, 'task:read', { projectId }) : undefined;
+      if (attachmentRefusal) return this.json(res, 403, { error: attachmentRefusal });
       // New uploads are project-scoped. Unscoped rows are legacy attachments
       // created before the ACL table existed and remain readable for migration.
       if ((await this.deps.store.attachmentIsScoped(attGet[1]!)) && (!projectId || !(await this.deps.store.attachmentAllowed(attGet[1]!, projectId))))
@@ -3752,6 +3812,9 @@ export class Gateway {
     const named = await this.taskRouteRef(req, url);
     if (named) return this.json(res, named.status, { error: named.error });
     p = url.pathname;
+    // An address with an empty part (`/api/tasks//messages`: a client that lost an id) names nothing:
+    // a missing thing, not a refusal across the whole installation.
+    if (/\/\//.test(p)) return this.json(res, 404, { error: 'Not found' });
     const requestedScope = await this.requestScope(p, url);
     const auditScope = requestedScope.projectId ? `project:${requestedScope.projectId}`
       : requestedScope.organizationId ? `organization:${requestedScope.organizationId}` : 'global';
@@ -3820,7 +3883,7 @@ export class Gateway {
         // learns nothing of it — not its name, not that it exists: the answer a
         // missing one gets (wiki features/public-projects § Zero leakage).
         if (!(await this.maySee(token, authRecord, callerIdentity.humanSubject?.userId ?? session.userId, requestedScope))) return this.json(res, 404, { error: 'Not found' });
-        return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord) });
+        return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord, token), missing: required });
       }
       if (checked.ok && checked.record) {
         authRecord = checked.record;
@@ -3831,6 +3894,11 @@ export class Gateway {
           { path: p, ...identityAuditDetail(auditedIdentity), ...this.requestOrigin(req, session) }));
     }
 
+    // A refusal raised past the gate (a handler's own check, a store task installed in another project, …) is
+    // audited too, with its precise reason: before, only the gate's left a trace (task #1701).
+    this.requestAuditors.set(req, (error) => this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'http.denied.handler', auditScope,
+      { path: p, method, reason: error.detail ?? error.message, ...(error.missing ? { missing: error.missing } : {}),
+        ...identityAuditDetail(callerIdentity), ...this.requestOrigin(req, session) }) ?? Promise.resolve());
     if (required && requestedScope.projectId && !['GET', 'HEAD'].includes(method)) {
       const originalOrganization = (await store.getProject(requestedScope.projectId))?.organizationId;
       this.requestGuards.set(req, async () => {
@@ -3841,13 +3909,13 @@ export class Gateway {
           if (!(await this.filesAccess(token, requestedScope.projectId!)).read) throw new CapabilityError('Access changed. Reload and retry.');
           return;
         }
-        const checked = await this.authz.check(token, required, requestedScope);
-        if (!checked.ok) throw new CapabilityError(checked.reason ?? 'Access changed. Reload and retry.');
+        await this.authz.requireCapability(token, required, requestedScope);
       });
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
-      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
+      if (await this.autonomyRoutes.handle(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
+      if (await this.autonomyRoutes.handleScope(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
@@ -4397,6 +4465,7 @@ export class Gateway {
         });
       }
       if (p === '/api/settings/installation' && method === 'GET') {
+        if (!(await this.authz.check(token, 'settings:read')).ok) return this.json(res, 200, { canManage: false });
         return this.json(res, 200, { canManage: (await this.authz.check(token, 'settings:write')).ok,
           hostLocal: this.hostLocal, siteName: (await this.siteName) });
       }
@@ -4824,7 +4893,7 @@ export class Gateway {
         (await store.setProjectMembership(project.id, { kind: 'user', userId: subject.userId }, 'owner'));
         await this.ensureProjectWiki(project, subject.userId);
         const inOrganization = (await this.auth(req, undefined, organization.id))?.apiToken ?? token;
-        return this.json(res, 200, { ...organization, project, ...(await this.autonomous(inOrganization, project.id, 'organization')) });
+        return this.json(res, 200, { ...organization, project, ...(await this.autonomous(inOrganization, project.id, 'organization', callerIdentity)) });
       }
       if (p === '/api/invitations/accept' && method === 'POST') {
         const subject = requireHumanSubject(callerIdentity);
@@ -5770,7 +5839,7 @@ export class Gateway {
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
           await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
           project = (await store.projectView(project));
-          return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
+          return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project', callerIdentity)) } : project);
         }
       }
       const runnerPools = p.match(/^\/api\/organizations\/([^/]+)\/runner-pools$/);
@@ -6596,17 +6665,31 @@ export class Gateway {
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
         await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
         project = (await store.projectView(project));
-        return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
+        return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project', callerIdentity)) } : project);
       }
       const projectAutonomyRoute = p.match(/^\/api\/projects\/([^/]+)\/autonomy$/);
       if (projectAutonomyRoute) {
         const projectId = projectAutonomyRoute[1]!;
-        if (method === 'GET') return this.json(res, 200, { autonomy: await api.autonomy(token, projectId) });
+        // Its table (phase 4): an autonomous project is its Full preset; what Project settings shows and sets.
+        const table = async () => this.autonomyRoutes.scopeView({ kind: 'project', id: projectId }, {
+          canEdit: (await this.authz.check(token, 'project:settings:write', { projectId })).ok,
+          owner: callerIdentity.actor.kind === 'interactive-human' && (await store.organizationMembership((await store.getProject(projectId))?.organizationId ?? '', callerIdentity.humanSubject?.userId ?? ''))?.role === 'owner' });
+        if (method === 'GET') return this.json(res, 200, { autonomy: await api.autonomy(token, projectId), table: await table() });
         if (method === 'POST') {
           const b = await this.body(req);
           if (b.scope !== undefined && b.scope !== 'project' && b.scope !== 'organization')
             return this.json(res, 400, { error: 'scope must be "project" or "organization"' });
-          return this.json(res, 200, { autonomy: await api.makeAutonomous(token, projectId, b.scope ?? 'project') });
+          if (b.preset !== undefined && b.preset !== 'full') {
+            if (!['careful', 'balanced', 'delegated', 'inherit'].includes(b.preset)) return this.json(res, 400, { error: 'preset must be careful, balanced, delegated, full or inherit' });
+            try { await this.autonomyRoutes.setProjectPreset(projectId, b.preset, callerIdentity); }
+            catch (error) { if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message }); throw error; }
+            return this.json(res, 200, { autonomy: await api.autonomy(token, projectId), table: await table() });
+          }
+          // Full (or none named, as before): the project runs itself — its judge, its CEO, its table's Full preset.
+          let autonomy;
+          try { autonomy = await api.makeAutonomous(token, projectId, b.scope ?? 'project', { mayLoosen: callerIdentity.actor.kind === 'interactive-human' }); }
+          catch (error) { if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message }); throw error; }
+          return this.json(res, 200, { autonomy, table: await table() });
         }
         return this.json(res, 405, { error: 'Method not allowed.' });
       }
@@ -6646,12 +6729,13 @@ export class Gateway {
         }
         const authorize = async (cap: string, org: string) => {
           const scoped = orgSessions.get(org);
+          // Never naming an organization the reader may not see; the capability stays in the audit's detail.
+          const refused = () => new CapabilityError(`You can’t move projects ${cap === 'project:transfer-out' ? 'out of' : 'into'} that organization. `
+            + 'Its Super-administrators can, or can give you that access there.', { detail: `missing organization permission ${cap} in ${org}`, missing: cap });
           const checked = scoped && await this.authz.check(scoped.apiToken, cap, { organizationId: org });
-          if (!checked?.ok || checked.record?.projectId || checked.record?.projectIds?.length)
-            throw new CapabilityError(`Missing organization permission ${cap}.`);
+          if (!checked?.ok || checked.record?.projectId || checked.record?.projectIds?.length) throw refused();
           if (scoped?.userId && this.deps.identity && this.deps.authorization
-            && !allows(await this.personCaps(scoped, undefined, org), cap))
-            throw new CapabilityError(`Missing organization permission ${cap}.`);
+            && !allows(await this.personCaps(scoped, undefined, org), cap)) throw refused();
         };
         if (!destination) {
           await authorize('project:transfer-out', project.organizationId!);
@@ -7638,7 +7722,7 @@ export class Gateway {
               if (!located || located.info.kind !== 'data' || located.info.shape !== 'directory')
                 return this.json(res, 400, { error: 'Upload only links go to a folder of the project’s data (Files at the top level, or a data folder).' });
               if (!(await this.authz.check(token, 'project:settings:write', scope)).ok)
-                return this.json(res, 403, { error: 'An upload link adds data: it needs project settings access (project:settings:write).' });
+                return this.json(res, 403, { error: 'An upload link adds data: it needs permission to change the project’s settings.' });
               const node = await this.projectFiles().stat(projectId, filePath, { data: true, view: { kind: 'default' } });
               if (node.kind !== 'directory') return this.json(res, 400, { error: 'Upload only links go to a folder.' });
             }
@@ -8229,7 +8313,7 @@ export class Gateway {
             return this.json(res, 200, view);
           }
           if (!(await may('project:settings:write'))) return this.json(res, 403, { error: verb === 'cancel'
-            ? 'Only whoever started an import, or someone who manages this project’s data (project:settings:write), can stop it.'
+            ? 'Only whoever started an import, or someone who manages this project’s data, can stop it.'
             : 'Importing into a project’s files needs project:settings:write (who may change its data).' });
           if (!which && method === 'POST') {
             const body = await this.body(req);
@@ -8603,8 +8687,7 @@ export class Gateway {
           if (attachment.artifact && (!saved || saved.taskId !== taskId)) return this.json(res, 404, { error: 'This file is no longer kept' });
           return this.json(res, 200, await this.openActionAnswer(taskId, target, saved));
         }
-        const runs = await this.authz.check(token, 'task:review:execute', { projectId: task.projectId, taskId });
-        if (!runs.ok) throw new CapabilityError(runs.reason ?? 'denied: task:review:execute');
+        await this.authz.requireCapability(token, 'task:review:execute', { projectId: task.projectId, taskId });
         const handle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
         if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
         const rec = await this.reviewActions.start({ taskId, world: handle, label: attachment.label, command: String(attachment.command ?? ''),
@@ -9381,8 +9464,7 @@ export class Gateway {
         const task = await store.getTask(taskId);
         if (!task) return this.json(res, 404, { error: 'task not found' });
         // diagnostic:read is the route's; seeing the task at all is task:read's.
-        if (!(await this.authz.check(token, 'task:read', { projectId: task.projectId, taskId })).ok)
-          return this.json(res, 403, { error: 'missing capability task:read' });
+        await this.authz.requireCapability(token, 'task:read', { projectId: task.projectId, taskId });
         const viewHandle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
         if (!viewHandle) return this.json(res, 404, { error: 'this task has no world yet' });
         const handle = ((await store.currentWorld(viewHandle.id)) ?? viewHandle) as WorldHandle;
@@ -9971,8 +10053,7 @@ export class Gateway {
         const opensFile = requested(shown)?.kind === 'open';
         // Skipping the query must not skip what it checks: reading the task.
         if (opensFile) {
-          const readable = await this.authz.check(token, 'task:read', { projectId: record!.projectId, taskId });
-          if (!readable.ok) throw new CapabilityError(readable.reason ?? 'denied: task:read');
+          await this.authz.requireCapability(token, 'task:read', { projectId: record!.projectId, taskId });
         }
         const view = opensFile ? shown
           : (await api.getTaskView(token, taskId, { live: true }).catch(liveViewUnavailable)) ?? stored;
@@ -9996,7 +10077,8 @@ export class Gateway {
           return this.json(res, 200, await this.openActionAnswer(taskId, target,
             /^https?:\/\//i.test(target) ? undefined : await savedReviewArtifact(store, taskId, target)));
         }
-        // kind: 'run'
+        // kind: 'run': running a command in the task's computer, which the gate (reading) did not decide.
+        await this.authz.requireCapability(token, 'task:review:execute', { projectId: record!.projectId, taskId });
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
         const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
@@ -11070,7 +11152,8 @@ export class Gateway {
                 : c.ownerProjectId ? await api.holdersText(org, [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: c.ownerProjectId }])
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
-              const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
+              const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId)
+                ? (c.ownerId && !c.ownerProjectId ? legacyAnswerPolicy(await this.autonomy.deps.tables.get({ kind: 'user', id: c.ownerId }), c) : await elicitationPolicy(store, c.id)).policy : undefined;
               // An Authorizer called in to decide it (avatar-decisions.ts), for its card.
               const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
               return { ...c, canManage, ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
@@ -11240,7 +11323,9 @@ export class Gateway {
               if (c.grantedConnectionId || c.instant || !(c.ownerId || c.ownerProjectId) || !c.mcp)
                 return this.json(res, 400, { error: c.grantedConnectionId ? 'Set the answer policy on the account itself, not on a task’s use of it.'
                   : 'Only an app account connected through its MCP server asks questions, and so has an answer policy.' });
-              const current = await elicitationPolicy(store, c.id);
+              // A person's own account: its questions are their Autonomy table's (wiki features/autonomy § Apps); the old field reads it.
+              const personal = !!c.ownerId && !c.ownerProjectId;
+              const current = personal ? legacyAnswerPolicy(await this.autonomy.deps.tables.get({ kind: 'user', id: c.ownerId! }), c) : await elicitationPolicy(store, c.id);
               const view = (record: typeof current) => ({ connectionId: c.id, ...record, label: ELICITATION_POLICY_LABELS[record.policy] });
               if (method === 'GET') return this.json(res, 200, view(current));
               if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/connections/:id/elicitation-policy {policy: ask|avatar|auto}' });
@@ -11258,6 +11343,14 @@ export class Gateway {
                 return this.json(res, 403, { error: `Only a person can make ${c.label} ask less (from "${ELICITATION_POLICY_LABELS[current.policy]}" to "${ELICITATION_POLICY_LABELS[policy]}"); an agent may only make it ask more.` });
               if (loosens(current.policy, policy)) requireInteractiveHuman(callerIdentity);
               const by = callerTaskId ? decidingPrincipal(authRecord) : `user:${ownerId}`;
+              if (personal) {
+                // The exception it means, through the table's one write path (only the person loosens; every change logged, Undo-able).
+                try {
+                  const { after } = await this.autonomy.deps.tables.change({ kind: 'user', id: c.ownerId! }, (draft) => withAnswerPolicy(draft, c, policy, { by, at: Date.now(), via: 'api' }),
+                    { by, via: 'api', mayLoosen: callerIdentity.actor.kind === 'interactive-human' });
+                  return this.json(res, 200, view(legacyAnswerPolicy(after, c)));
+                } catch (error) { if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message }); throw error; }
+              }
               return this.json(res, 200, view(await setElicitationPolicy(store, { connectionId: c.id, organizationId: org, policy: policy, by, from: current.policy })));
             }
             if (action === 'tools' || action === 'execute') {
@@ -11397,7 +11490,9 @@ export class Gateway {
           if (await ownerPower(owner, power)) return undefined;
           const refused = (await this.refusal(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId }))
             ?? `missing capability ${ORGANIZATION_OWNER_CAPABILITY[power]}`;
-          return `You cannot ${doing}: ${refused}${owner ? ' Its project’s maintainers may.' : ''}`;
+          // A person reads only the reason in words (refusal-words.ts), never a capability.
+          return personSessionUser(authRecord!) ? `You can’t ${doing}. ${owner ? 'Its project’s maintainers can.' : refused.replace(/^You can’t [^.]*\. ?/, '')}`.trim()
+            : `You cannot ${doing}: ${refused}${owner ? ' Its project’s maintainers may.' : ''}`;
         };
         const caps = authRecord?.caps ?? [];
         // A human session's token is task-unscoped; per-task passes/extensions
@@ -11827,8 +11922,7 @@ export class Gateway {
             return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
           if (uid) {
             if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential with a uid is a task agent’s: call it with a task’s token' });
-            const browserUse = await this.authz.check(token, 'connection:use', requestedScope);
-            if (!browserUse.ok) return this.json(res, 403, { error: browserUse.reason ?? 'missing capability connection:use' });
+            await this.authz.requireCapability(token, 'connection:use', requestedScope);
             if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
             const role = callerIdentity.actor.kind === 'task-agent' ? String(callerIdentity.actor.role ?? 'do') : 'do';
             const abort = new AbortController();
@@ -11867,8 +11961,10 @@ export class Gateway {
               : await vault.resolveField(item, field as any, { taskId: callerTaskId, principal, mode: 'use' });
           };
           try {
+            // A username is not secret, and a one-time code is spent within the minute: redacting
+            // either from the browser's answers would hide ordinary text and protect nothing.
             const origin = await this.fillCredential(callerTaskId, {
-              selector: String(b.selector ?? ''), expectDomains: item.domains, resolveText,
+              selector: String(b.selector ?? ''), expectDomains: item.domains, resolveText, secret: field !== 'username' && field !== 'totp',
             });
             return this.json(res, 200, { status: 'granted', itemId: item.id, filled: true, origin });
           } catch (e) {
@@ -12051,7 +12147,8 @@ export class Gateway {
               // Replacing another task's session takes the grant that using it does;
               // a person's own session takes theirs, whatever the organization grants.
               if (prior && prior.provenance.taskId !== callerTaskId && (prior.ownerUserId || !allows(caps, 'credential:write'))) {
-                const decision = (await vault.access(caps, callerTaskId, prior, 'use'));
+                // (The overwrite is the use itself: decided, and a person's "once" for it spent.)
+                const decision = (await vault.access(caps, callerTaskId, prior, 'use', { consume: true }));
                 if (decision.status !== 'granted') return this.json(res, 200, await raise(decision, prior));
               }
               const domains = prior?.domains ?? (Array.isArray(b.domains) ? b.domains.map(String) : b.domain ? [String(b.domain)] : []);
@@ -12457,8 +12554,7 @@ export class Gateway {
         // (wiki features/personal-items § Cards). Anyone else: the organization's.
         const callerTask = authRecord?.taskId && authRecord.taskId !== '*' ? await store.getTask(authRecord.taskId) : undefined;
         if (!callerTask) {
-          const readable = await this.authz.check(token, 'payment:read', { organizationId: cardOrg ?? 'org_personal', ...(pid ? { projectId: pid } : {}) });
-          if (!readable.ok) return this.json(res, 403, { error: readable.reason ?? 'missing capability payment:read' });
+          await this.authz.requireCapability(token, 'payment:read', { organizationId: cardOrg ?? 'org_personal', ...(pid ? { projectId: pid } : {}) });
         }
         const rails = this.deps.paymentRegistry ?? this.deps.payments;
         const listed = callerTask && rails
@@ -13426,8 +13522,11 @@ export class Gateway {
       // than letting `fail` flatten everything but CapabilityError to a 500.
       const declared = errorStatus(e, 0) || undefined;
       const code = (e as { code?: unknown })?.code;
+      if (e instanceof CapabilityError) void this.requestAuditors.get(req)?.(e).catch(() => { /* the answer matters more than its record */ });
       if (declared && !(e instanceof URIError)) return this.json(res, declared, { error: (e as Error).message,
         ...(code ? { code: String(code) } : {}), ...(e instanceof AuthorizationGrantError ? e.gap : {}),
+        // The capability refused, as an agent asks for it (request_permission); the words are for people.
+        ...(e instanceof CapabilityError && e.missing ? { missing: e.missing } : {}),
         // A start refused because the computer now costs more: the new quote, to show.
         ...(e instanceof ComputeQuoteChanged ? { route: e.route } : {}) });
       throw e;
@@ -13542,8 +13641,9 @@ export class Gateway {
   /** Set a just-created project up to run itself (wiki features/autonomous-projects). The
    * project stays when that fails; the answer says why, for its creator to retry
    * from the project (POST /api/projects/:id/autonomy). */
-  private async autonomous(token: string, projectId: string, scope: AutonomyScope): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
-    try { return { autonomy: await this.deps.api.makeAutonomous(token, projectId, scope) }; }
+  /** Making it run itself is a loosening (wiki features/autonomy): `identity` a person in their own session may; an agent may not. */
+  private async autonomous(token: string, projectId: string, scope: AutonomyScope, identity: CallerIdentity): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
+    try { return { autonomy: await this.deps.api.makeAutonomous(token, projectId, scope, { mayLoosen: identity.actor.kind === 'interactive-human' }) }; }
     catch (error) { return { autonomyError: error instanceof Error ? error.message : String(error) }; }
   }
 
@@ -14171,8 +14271,8 @@ export class Gateway {
   }
 
   /** Reverse proxy for services inside a remote world. Provider traffic tokens
-   * stay server-side. Request credentials are deliberately not forwarded: the
-   * repository application receives only a small HTTP header allowlist. */
+   * stay server-side. The repository application receives a small HTTP header
+   * allowlist and, on a task's own lease host, its own cookies (never tavya's). */
   private async servePreview(req: http.IncomingMessage, res: http.ServerResponse, taskId: string,
     port: number, requestPath: string, proxyBase: string, extraHeaders: Record<string, string> = {},
     sharedLease?: import('../domain/types.js').PreviewLease) {
@@ -14207,6 +14307,14 @@ export class Gateway {
         if (typeof value === 'string') forwarded[name] = value;
         else if (Array.isArray(value)) forwarded[name] = value.join(', ');
       }
+      // On a host of its own the application's cookies are its own, as on any
+      // site: a sign-in, a cart or a CSRF token works. Sharing the console's
+      // origin, they would be the console's, so none pass either way; nor on a
+      // public preview link, whose anonymous visitors get none (wiki features/share-review-info).
+      const ownHost = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
+      const appCookies = ownHost && !sharedLease;
+      const cookie = appCookies ? previewAppCookie(req.headers.cookie) : undefined;
+      if (cookie) forwarded.cookie = cookie;
       const response = await world.fetchPort(port, requestPath, { method, headers: forwarded, body });
       const headers: Record<string, string> = {};
       for (const name of ['content-type', 'cache-control', 'etag', 'last-modified', 'location',
@@ -14218,9 +14326,11 @@ export class Gateway {
       headers['content-length'] = String(response.body.length);
       headers['referrer-policy'] = 'no-referrer';
       headers['x-content-type-options'] = 'nosniff';
-      if (!configuredPreviewOrigin() || !this.requestIsPreviewOrigin(req))
-        headers['content-security-policy'] = 'sandbox allow-scripts allow-forms allow-downloads';
+      if (!ownHost) headers['content-security-policy'] = 'sandbox allow-scripts allow-forms allow-downloads';
       Object.assign(headers, extraHeaders);
+      const setCookies = appCookies ? (response.setCookies ?? []).flatMap((value) => previewAppSetCookie(value) ?? []) : [];
+      // Beside, never instead of, the lease's own cookie set before the proxying.
+      for (const value of setCookies) res.appendHeader('set-cookie', value);
       res.writeHead(response.status, headers);
       res.end(method === 'HEAD' ? undefined : response.body);
     } catch (error) {
@@ -14510,7 +14620,9 @@ export class Gateway {
     catch { lifetime.close(); browser.close(1011, 'preview upstream unavailable'); return; }
     if (lifetime.closed) return;
     const protocols = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((value) => value.trim()).filter(Boolean);
-    const upstream = new WebSocketClient(target.url, protocols, { headers: target.headers });
+    // The application's own cookies, as its pages send them (servePreview).
+    const cookie = onPreviewOrigin && !sharedLink ? previewAppCookie(req.headers.cookie) : undefined;
+    const upstream = new WebSocketClient(target.url, protocols, { headers: { ...target.headers, ...(cookie ? { cookie } : {}) } });
     const pending: Array<{ data: import('ws').RawData; binary: boolean }> = [];
     browser.on('message', (data, binary) => {
       if (browser.readyState !== WebSocketClient.OPEN) return;
@@ -14980,7 +15092,9 @@ export class Gateway {
       if (method === 'PUT') {
         const body = await this.body(req);
         if (typeof body.allowed !== 'boolean') return this.json(res, 400, { error: 'allowed must be true or false' });
-        await setOrganizationAutoApprove(store, organizationId, body.allowed, actorPrincipal(identity.actor));
+        // (Its table's Lending row now: an agent may only turn it off, a tightening.)
+        try { await setOrganizationAutoApprove(store, organizationId, body.allowed, actorPrincipal(identity.actor), { mayLoosen: identity.actor.kind === 'interactive-human' }); }
+        catch (error) { if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message }); throw error; }
       } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
       return this.json(res, 200, { allowed: await organizationAllowsAutoApprove(store, organizationId),
         canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok });
@@ -15011,7 +15125,8 @@ export class Gateway {
       const organizations = [];
       for (const organizationId of (await store.personReachAsync(userId)).memberOf)
         organizations.push({ organizationId, name: (await store.getOrganization(organizationId))?.name ?? organizationId,
-          enabled: await personAutoApproves(store, userId, organizationId), allowed: await organizationAllowsAutoApprove(store, organizationId) });
+          // Their Lending row now (wiki features/autonomy § Lending): on = Do.
+          enabled: await personAutoApproves(store, userId), allowed: await organizationAllowsAutoApprove(store, organizationId) });
       return this.json(res, 200, { organizations });
     }
     if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/user/auto-approve' });
@@ -15024,6 +15139,9 @@ export class Gateway {
     if (!(await store.hasOrganizationMembershipAsync(body.organizationId, userId))) return this.json(res, 404, { error: 'not a member of that organization' });
     if (body.enabled && !(await organizationAllowsAutoApprove(store, body.organizationId)))
       return this.json(res, 409, { error: 'This organization turned off automatic approvals.' });
+    // "Approve all I hold" is their Lending row now (one table for every organization): on for one never lends in others.
+    const wider = body.enabled ? await autoApproveWiderThan(store, userId, body.organizationId) : undefined;
+    if (wider) return this.json(res, 409, { error: wider });
     await setPersonAutoApprove(store, userId, body.organizationId, body.enabled);
     return this.json(res, 200, { organizationId: body.organizationId, enabled: body.enabled,
       allowed: await organizationAllowsAutoApprove(store, body.organizationId) });
@@ -15234,7 +15352,8 @@ export class Gateway {
     const store = this.deps.store;
     const task = await store.getTask(request.taskId);
     if (!task || !this.deps.paymentRegistry && !this.deps.payments) return undefined;
-    if (!(await api.autoApprovalStillApplies(task, userId, request.organizationId))) return undefined;
+    if (!(await api.autoApprovalStillApplies(task, userId, request.organizationId,
+      { surface: 'spend', what: `Approve a payment of task #${task.num ?? task.id} past its budget`, id: request.id }))) return undefined;
     const token = await api.autoApproverToken(userId, task, request.organizationId);
     if (!token) return undefined;
     try {
@@ -15343,7 +15462,7 @@ export class Gateway {
     catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
     if (method === 'PATCH') {
       const body = await this.body(req);
-      try { await relays.saveRelaySharing(store, userId, body.sharing, { person: identity.actor.kind === 'interactive-human' }); }
+      try { await relays.saveRelaySharing(store, userId, body.sharing, { person: identity.actor.kind === 'interactive-human', by: actorPrincipal(identity.actor) }); }
       catch (error) { return failed(error); }
       await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: 'relay.sharing-updated', detail: { owner: userId } });
       void this.relayHub?.recheckAll();
@@ -15453,7 +15572,7 @@ export class Gateway {
     const { PersonalCards } = await import('../autonomy/personal-cards.js');
     const cards = new PersonalCards(store, this.deps.paymentRegistry);
     const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: actorPrincipal(identity.actor), action, detail: { ...detail, owner: userId } });
-    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : 400, { error: error instanceof Error ? error.message : String(error) });
+    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : error instanceof LooseningRefused ? 403 : 400, { error: error instanceof Error ? error.message : String(error) });
     if (!id) {
       if (method === 'GET') return this.json(res, 200, await cards.list(userId));
       if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/user/cards' });
@@ -15484,7 +15603,9 @@ export class Gateway {
         const rules = await this.editCardRules(card, { note: b.note, merchantLock: b.merchantLock }, identity, async () => undefined, true);
         if ('refused' in rules) return this.json(res, 403, { error: rules.refused });
         // One write: a limit or sharing refused below saves no note either.
-        const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing, rules: rules.patch });
+        // Its old Sharing fields are the person's Autonomy table's now: an agent acting for them only tightens it (logged as it).
+        const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing, rules: rules.patch },
+          { by: actorPrincipal(identity.actor), mayLoosen: interactive });
         await audit('payment.personal-card.updated', { cardId: id, label: saved.label, ...(rules.changed.length ? { changed: rules.changed } : {}) });
         return this.json(res, 200, saved);
       } catch (error) { return failed(error); }
@@ -15567,7 +15688,12 @@ export class Gateway {
         tags: Array.isArray(b.tags) ? b.tags.map(String) : undefined, envVar: b.envVar !== undefined ? String(b.envVar) : undefined,
         policy: b.policy, sharing, secrets: b.secrets, provenance: { source: 'manual' },
         ...(b.reference !== undefined ? { reference: b.reference } : {}),
+      // Its old fields are the person's Autonomy table's now: an agent acting for them only tightens it (logged as it).
+      }, { by: actorPrincipal(identity.actor), mayLoosen: interactive }).catch((error) => {
+        if (error instanceof LooseningRefused) return error;
+        throw error;
       });
+      if (saved instanceof LooseningRefused) return this.json(res, 403, { error: saved.message });
       (await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: prior ? 'vault.personal.updated' : 'vault.personal.created',
         detail: { itemId: saved.id, label: saved.label, owner: userId } }));
       return this.json(res, 200, saved);
@@ -15608,10 +15734,12 @@ export class Gateway {
     const memberOf = new Set((await store.personReachAsync(userId)).memberOf);
     const names = async (people: Record<string, unknown> | undefined) => Object.fromEntries(await Promise.all(Object.keys(people ?? {})
       .map(async (person) => [person, (await store.userDisplayName(person)) ?? 'a former member'] as const)));
+    // Its old Sharing fields as the person's table says them (their Read and Lending rows at its app; wiki features/autonomy § Personal items).
+    const table = await this.autonomy.deps.tables.get({ kind: 'user', id: userId });
     const shown = async (c: Awaited<ReturnType<ServiceConnections['personalAccounts']>>[number]) => ({
       id: c.id, label: c.label, toolkit: c.toolkit, ...(c.mcp ? { mcp: { type: c.mcp.type, url: c.mcp.url } } : {}), status: c.status,
       organizationId: c.organizationId, organizationName: (await store.getOrganization(c.organizationId))?.name ?? c.organizationId,
-      projectIds: c.projectIds, sharing: c.sharing, createdAt: c.createdAt,
+      projectIds: c.projectIds, sharing: legacySharing(table, itemPlace(c.id), 'read', accountSharing(c)), createdAt: c.createdAt,
       ...(Object.keys(c.sharing.people ?? {}).length ? { peopleNames: await names(c.sharing.people) } : {}) });
     const mine = (await service.personalAccounts(userId)).filter((c) => memberOf.has(c.organizationId));
     if (!id) {
@@ -15622,14 +15750,23 @@ export class Gateway {
     const prior = mine.find((c) => c.id === id);
     if (!prior) return this.json(res, 404, { error: `no app account ${id} of yours` });
     const b = await this.body(req);
+    const was = legacySharing(table, itemPlace(prior.id), 'read', accountSharing(prior));
     let sharing;
-    try { sharing = normalizeSharing(b.sharing, prior.sharing); }
+    try { sharing = normalizeSharing(b.sharing, was); }
     catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-    const widens = widensSharing(prior.sharing, sharing);
-    if (widens && identity.actor.kind !== 'interactive-human')
+    const interactive = identity.actor.kind === 'interactive-human';
+    const widens = widensSharing(was, sharing);
+    if (widens && !interactive)
       return this.json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` });
-    await service.setSharing(prior.organizationId, id, userId, sharing);
-    return this.json(res, 200, await shown((await service.personalAccounts(userId)).find((c) => c.id === id)!));
+    // Its old fields are the person's table's: an agent acting for them only tightens it (logged as it).
+    try { await service.setSharing(prior.organizationId, id, userId, sharing, { by: actorPrincipal(identity.actor), mayLoosen: interactive }); }
+    catch (error) {
+      if (error instanceof LooseningRefused) return this.json(res, 403, { error: error.message });
+      throw error;
+    }
+    const after = await this.autonomy.deps.tables.get({ kind: 'user', id: userId });
+    const now = (await service.personalAccounts(userId)).find((c) => c.id === id)!;
+    return this.json(res, 200, { ...(await shown(now)), sharing: legacySharing(after, itemPlace(now.id), 'read', accountSharing(now)) });
   }
 
   /** Whose an app account is, as an agent is told: a project's or a person's
@@ -15750,7 +15887,8 @@ export class Gateway {
     const userId = raised.authorizerRoute?.asked[0]?.startsWith('user:') ? raised.authorizerRoute.asked[0].slice(5) : undefined;
     const task = await store.getTask(raised.taskId);
     let approved = false;
-    if (userId && task && (await api.autoApprovalStillApplies(task, userId, organizationId))) {
+    if (userId && task && (await api.autoApprovalStillApplies(task, userId, organizationId,
+      { surface: 'permission', what: `Let task #${task.num ?? task.id} use a vault item`, id: raised.itemId }))) {
       const token = await api.autoApproverToken(userId, task, organizationId);
       const record = token ? await this.deps.tokens.verify(token) : undefined;
       try {
@@ -15829,6 +15967,8 @@ export class Gateway {
 
   private async fillCredential(callerTaskId: string | undefined, args: {
     selector: string; expectDomains?: string[]; resolveText: () => string | Promise<string>;
+    /** No browser tool answer may carry the value (browser-secrets.mjs). */
+    secret?: boolean;
   }): Promise<string> {
     const handle = await this.taskWorldHandle(callerTaskId);
     if (handle && this.agentRunsInWorld(handle)) {
@@ -15837,13 +15977,15 @@ export class Gateway {
         access = this.deps.worldAccess ? await this.deps.worldAccess.open(callerTaskId!, handle) : undefined;
         const world = access?.world ?? await this.deps.worlds.open(handle);
         const { fillInWorld } = await import('../autonomy/world-fill.js');
-        return (await fillInWorld(world, { selector: args.selector, expectDomains: args.expectDomains, cdpUrl: WORLD_CDP_URL, resolveText: args.resolveText })).origin;
+        return (await fillInWorld(world, { selector: args.selector, expectDomains: args.expectDomains, cdpUrl: WORLD_CDP_URL, resolveText: args.resolveText,
+          secret: args.secret })).origin;
       } finally {
         await access?.release();
       }
     }
     const { fillViaCdp } = await import('../autonomy/fill.js');
-    return (await fillViaCdp({ cdpUrl: localTaskBrowserUrl(callerTaskId), selector: args.selector, resolveText: args.resolveText, expectDomains: args.expectDomains })).origin;
+    return (await fillViaCdp({ cdpUrl: localTaskBrowserUrl(callerTaskId), selector: args.selector, resolveText: args.resolveText, expectDomains: args.expectDomains,
+      secret: args.secret })).origin;
   }
 
   /** A page session in the task world's browser, holding the world open until it closes. */
@@ -16679,7 +16821,7 @@ export class Gateway {
       // changes nothing yet, and asks what the top-level data it may come to hold will: project:settings:write.
       const capability = edits?.kind === 'repository' ? `merge-into:${edits.branch}` : 'project:settings:write';
       if (!(await this.authz.check(token, capability, scope)).ok)
-        return { error: `Sharing this to edit needs permission to change it yourself (${capability}).`, status: 403 };
+        return { error: 'Sharing this to edit needs permission to change it yourself.', status: 403 };
     }
     return { path: filePath, kind: node.kind === 'directory' ? 'folder' : 'file', data };
   }
@@ -16972,7 +17114,8 @@ export class Gateway {
       const task = await projectTaskByKey(this.deps.store, projectId, taskKey, attempt ? attemptParam(attempt) : undefined);
       if (!task) return { error: attempt && await projectTaskByKey(this.deps.store, projectId, taskKey)
         ? `That task has no attempt ${attempt}.` : 'No such task in this project.', status: 404 };
-      if (!(await this.authz.check(token, 'task:read', { projectId, taskId: task.id })).ok) return { error: 'missing capability task:read', status: 403 };
+      const unreadable = await this.refusal(token, 'task:read', { projectId, taskId: task.id });
+      if (unreadable) return { error: unreadable, status: 403 };
       return { kind: 'task', taskId: task.id };
     }
     if (branch) return validGitBranch(branch) ? { kind: 'branch', name: branch } : { error: 'invalid branch', status: 400 };
@@ -18094,8 +18237,10 @@ export class Gateway {
   }
 
   /** The 403 message for a refused `routeDecision`. */
-  private async routeRefusal(decision: RouteDecision & { required: string }, authRecord: ScopedToken): Promise<string> {
+  private async routeRefusal(decision: RouteDecision & { required: string }, authRecord: ScopedToken, token: string): Promise<string> {
     const { required, checked, scope } = decision;
+    // A person reads what they can't do, where, and who can fix it (refusal-words.ts); agents the precise reason below.
+    if (personSessionUser(checked.record ?? authRecord)) return this.authz.refusalWords(token, required, scope, checked);
     if (['settings:read', 'settings:write'].includes(required)
       && (authRecord.organizationId || authRecord.projectId || authRecord.projectIds?.length))
       return 'This endpoint configures the shared installation and requires global authority (God). Use /api/organizations/:id/settings/:workflow or /api/settings/project/:id/:workflow for your authorized scope.';
@@ -18312,11 +18457,11 @@ export class Gateway {
     if (excluded) return result(false, { reason: excluded });
     const gate = await this.gateFor(req, authRecord, method, target);
     if ('refused' in gate) return result(false, { reason: gate.refused });
-    const { decision, scope, record } = gate;
+    const { decision, scope, record, token } = gate;
     if (decision.allowed || !decision.required) return result(true);
     const organizationId = scope.organizationId ?? (scope.projectId ? await this.deps.store.projectOrganizationAsync(scope.projectId) : undefined);
     const request = permissionRequestFor(decision.checked, decision.checked.record ?? record, { projectId: scope.projectId, organizationId });
-    return result(false, { reason: await this.routeRefusal(decision, record), ...(request ? { request } : {}) });
+    return result(false, { reason: await this.routeRefusal(decision, record, token), ...(request ? { request } : {}) });
   }
 
   /** The 403 message when the caller lacks `capability`, or undefined when it holds it. */
@@ -18324,6 +18469,7 @@ export class Gateway {
     scope: { projectId?: string; organizationId?: string; taskId?: string }): Promise<string | undefined> {
     const checked = await this.authz.check(token, capability, scope);
     if (checked.ok) return undefined;
+    if (checked.record && personSessionUser(checked.record)) return this.authz.refusalWords(token, capability, scope, checked);
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
   }
 
@@ -18508,6 +18654,7 @@ export class Gateway {
     // report. The metrics count it as a 499, like any request closed unanswered.
     if (clientWentAway(e, req)) { res.destroy(); return; }
     const status = errorStatus(e, e instanceof AttachmentError && /too large/i.test(e.message) ? 413 : 500);
+    if (e instanceof CapabilityError && req) void this.requestAuditors.get(req)?.(e).catch(() => { /* the answer matters more than its record */ });
     // A 500 is a request nothing expected to fail: a bug to fix (wiki
     // features/error-reports). Other 5xx name a cause of their own (busy, a
     // provider down) and are answered as such.

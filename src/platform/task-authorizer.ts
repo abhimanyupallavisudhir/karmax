@@ -7,10 +7,12 @@
  */
 import type { TaskRecord } from '../domain/types.js';
 import {
-  AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, autoApprovalIndexKey, autoApprovalKey, autoApprovalPrefix, autoApproveKey,
-  autoApproveOrganizationKey, storedAuthorizer, type AutoApproval,
+  AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, autoApprovalIndexKey, autoApprovalKey, autoApprovalPrefix,
+  storedAuthorizer, type AutoApproval,
 } from '../domain/task-authorizer.js';
 import type { Store } from '../store/db.js';
+import type { Action, Verdict } from './autonomy/decide.js';
+import { cellAt, ownerDoBacker, PRESETS, presetTable, tableOf } from '../domain/autonomy.js';
 import { creatorChain } from '../domain/creator-chain.js';
 
 type AuthorizerStore = Pick<Store, 'getTask' | 'taskStart' | 'taskPersonUserId' | 'humanAudience' | 'kvGet' | 'kvSet' | 'kvEntries'>;
@@ -106,26 +108,116 @@ export async function authorizerNominees(store: AuthorizerStore, task: TaskRecor
   return out;
 }
 
-/** Whether an organization lets people approve automatically (on unless switched off). */
-export async function organizationAllowsAutoApprove(store: Pick<Store, 'kvGet'>, organizationId: string): Promise<boolean> {
-  return (await store.kvGet(autoApproveOrganizationKey(organizationId))) !== 'disabled';
+/**
+ * Whether members' own Lending Do ("Approve all I hold") applies in an organization (and its project): the
+ * organization's table's Lending row (and the project's) is not Ask (phase 4: the old switch, kv
+ * `auto-approve:organization:<org>`, is that row now; wiki features/autonomy § Lending).
+ */
+export async function organizationAllowsAutoApprove(store: Store, organizationId: string, projectId?: string): Promise<boolean> {
+  const { autonomyFor } = await import('./autonomy/index.js');
+  const tables = await autonomyFor(store).orgTables(organizationId, projectId);
+  return tables.every((table) => tableOf(table).lending !== 'ask');
 }
 
-/** Whether a person turned "Approve all I hold" on in an organization (whether it is allowed there is separate). */
-export async function personAutoApproves(store: Pick<Store, 'kvGet'>, userId: string, organizationId: string): Promise<boolean> {
-  return (await store.kvGet(autoApproveKey(userId, organizationId))) === 'on';
+/**
+ * The organization's side of a task asking for authority no person lends (phase 4): Lending of the organization's
+ * table and the task's project's, and the task's own field. Do: approved at once as the owner who set it (`backer`,
+ * still an owner); Authorizer: the judge decides (else people), as before phase 4; Ask: people decide, the judge is
+ * skipped. `approving`: the approval happens now (decide(): logged in its person's log, counted by their brake).
+ */
+export async function orgLendingVerdict(store: Store, task: TaskRecord, organizationId: string, ask: LendingAsk,
+  { approving = false }: { approving?: boolean } = {}): Promise<{ verdict: Verdict; backer?: string }> {
+  const { autonomyFor } = await import('./autonomy/index.js');
+  const autonomy = autonomyFor(store);
+  const person = await store.taskPersonUserId(task.id);
+  const action: Action = { surface: ask.surface, row: 'lending', kind: 'lend', ...(ask.id ? { resource: { id: ask.id, ...(ask.label ? { label: ask.label } : {}) } } : {}),
+    what: ask.what.slice(0, 300), ...(ask.why ? { why: ask.why.slice(0, 500) } : {}), outward: true, org: {} };
+  const actor = { taskId: task.id, ...(person ? { personUserId: person } : {}), organizationId, projectId: task.projectId, principal: `task:${task.id}` };
+  const verdict = approving ? await autonomy.decide(actor, action) : await autonomy.evaluate(actor, action);
+  if (verdict.verdict !== 'allow') return { verdict };
+  // Who backs it: each table's Do on Lending is its own owner's (the cell's, or the exception's that decides), and every
+  // one of them must still be an owner; it approves as the organization's (else the project's).
+  const tables = await autonomy.orgTables(organizationId, task.projectId);
+  const backers = tables.filter((table) => cellAt(table, 'lending') === 'do').map((table) => ownerDoBacker(table, 'lending'));
+  const owners = await Promise.all(backers.map(async (id) => !!id && (await store.organizationMembership(organizationId, id))?.role === 'owner'));
+  const backer = backers[0];
+  if (backer && owners.every(Boolean)) return { verdict, backer };
+  // Nobody backs the Do any more (its owner left or is no owner now): it is the judge's, as Authorizer is, else people's.
+  const judge = await autonomy.judgeOf(task.projectId);
+  return { verdict: { verdict: 'ask', row: 'lending', decider: { kind: 'organization', organizationId, projectId: task.projectId, ...(judge ? { avatarId: judge } : {}) },
+    card: { what: action.what, note: 'No owner backs this organization’s Do any more' }, shortcuts: [], cause: 'cell' } };
 }
 
-/** Whether a person's automatic approvals apply now: they opted in and the organization allows it. Read at every request. */
-export async function autoApprovesNow(store: Pick<Store, 'kvGet'>, userId: string, organizationId: string): Promise<boolean> {
-  return (await personAutoApproves(store, userId, organizationId)) && (await organizationAllowsAutoApprove(store, organizationId));
+/** Whether the organization's table lets the judge decide what a task asks that no person lends (not Ask). */
+export async function orgLendingJudgeMay(store: Store, task: TaskRecord, organizationId: string): Promise<boolean> {
+  const { verdict } = await orgLendingVerdict(store, task, organizationId, { surface: 'permission', what: 'Lend the organization’s authority' });
+  // Do or Authorizer with a judge: the judge may; Ask (the tables' or the task's own field), a Stop or a paused task: people.
+  return verdict.verdict === 'allow' || (verdict.verdict === 'ask' && verdict.decider.kind === 'organization' && !!verdict.decider.avatarId);
 }
 
-/** Whether `userId`'s "Approve all I hold" still applies to `task` now: they opted in, the
- *  organization allows it, and the task acts for them. Read at every request. */
-export async function autoApprovalApplies(store: Pick<Store, 'kvGet' | 'taskPersonUserId'>, task: TaskRecord, userId: string,
-  organizationId: string): Promise<boolean> {
-  return (await autoApprovesNow(store, userId, organizationId)) && (await store.taskPersonUserId(task.id)) === userId;
+/** Whether a person's "Approve all I hold" is on, as an old client reads it: their Lending row is Do (whether the organization allows it is separate). */
+export async function personAutoApproves(store: Store, userId: string): Promise<boolean> {
+  const { autonomyFor } = await import('./autonomy/index.js');
+  return tableOf(await autonomyFor(store).deps.tables.get({ kind: 'user', id: userId })).lending === 'do';
+}
+
+/** What a task asks of the authority its person holds (wiki features/autonomy § Lending), as decide() names it. */
+export interface LendingAsk { surface: 'permission' | 'authorization' | 'repository' | 'connection' | 'spend'; what: string; id?: string; label?: string; why?: string }
+
+/**
+ * decide() on the Lending row of the person `task` acts for (wiki features/autonomy § Lending): their own task asking
+ * for authority they hold — a permission, an authorization, repository access, a new app connection, a spend beyond
+ * the budget within their approval budget. Do approves it at once as them ("Approve all I hold" before); Authorizer
+ * and Ask me ask. The organization's switch stays an invariant (off: Do asks). Someone else's task never reaches here:
+ * nobody lends to it by Do (Decision 3).
+ */
+export async function lendingVerdict(store: Store, task: TaskRecord, userId: string, organizationId: string, ask: LendingAsk,
+  /** The approval happens now (decide(): logged, counted by the burst brake); else only what it would say (evaluate()). */
+  { approving = false }: { approving?: boolean } = {}): Promise<Verdict> {
+  const { autonomyFor } = await import('./autonomy/index.js');
+  const action: Action = { surface: ask.surface, row: 'lending', kind: 'lend', owner: { kind: 'user', userId },
+    ...(ask.id ? { resource: { id: ask.id, ...(ask.label ? { label: ask.label } : {}) } } : {}), what: ask.what.slice(0, 300),
+    ...(ask.why ? { why: ask.why.slice(0, 500) } : {}), outward: true };
+  const autonomy = autonomyFor(store);
+  const actor = { taskId: task.id, personUserId: userId, organizationId, projectId: task.projectId, principal: `task:${task.id}` };
+  // (The organization's switch first: an approval it holds back is no action of theirs.)
+  if (approving && !(await organizationAllowsAutoApprove(store, organizationId, task.projectId))) {
+    const peek = await autonomy.evaluate(actor, action);
+    if (peek.verdict === 'allow') return { verdict: 'ask', row: 'lending', decider: { kind: 'person', userId }, card: { what: action.what, note: 'Your organization turned automatic approval off' }, shortcuts: [], cause: 'cell' };
+    return peek;
+  }
+  const verdict = approving ? await autonomy.decide(actor, action) : await autonomy.evaluate(actor, action);
+  if (verdict.verdict === 'allow' && !(await organizationAllowsAutoApprove(store, organizationId, task.projectId)))
+    return { verdict: 'ask', row: 'lending', decider: { kind: 'person', userId }, card: { what: action.what, note: 'Your organization turned automatic approval off' }, shortcuts: [], cause: 'cell' };
+  return verdict;
+}
+
+/**
+ * An approval its decide() allowed (and logged) that then did not go through (GitHub refused, they no longer hold it):
+ * said so in their "What agents did as you", beside its row. The request then waits for them as any request does.
+ */
+export async function lendingNotDone(store: Store, task: TaskRecord, userId: string, organizationId: string, ask: LendingAsk): Promise<void> {
+  const { autonomyFor } = await import('./autonomy/index.js');
+  autonomyFor(store).deps.actions?.record({ personId: userId, taskId: task.id, organizationId, surface: ask.surface, row: 'lending',
+    what: `Not done: ${ask.what}`.slice(0, 300), via: 'table', by: `task:${task.id}` });
+}
+
+/**
+ * Whether `userId`'s Lending lets `task` have what it asks at once now (Do; their own task only; the organization allows
+ * it). Read at every request. `approving`: the approval happens now, if so — the one decide() of it (logged, counted).
+ */
+export async function autoApprovalApplies(store: Store, task: TaskRecord, userId: string,
+  organizationId: string, ask: LendingAsk = { surface: 'permission', what: 'Lend your access' }, opts: { approving?: boolean } = {}): Promise<boolean> {
+  if ((await store.taskPersonUserId(task.id)) === userId && (await lendingVerdict(store, task, userId, organizationId, ask, opts)).verdict === 'allow') return true;
+  // The organization's Lending Do (an owner's, interactively): approved as that owner.
+  const org = await orgLendingVerdict(store, task, organizationId, ask, opts);
+  return org.verdict.verdict === 'allow' && org.backer === userId;
+}
+
+/** The owner whose organization's Lending Do approves `task`'s ask at once (as them), if any (evaluated: routing). */
+export async function orgDoApprover(store: Store, task: TaskRecord, organizationId: string, ask: LendingAsk): Promise<string | undefined> {
+  const { verdict, backer } = await orgLendingVerdict(store, task, organizationId, ask);
+  return verdict.verdict === 'allow' ? backer : undefined;
 }
 
 /**
@@ -138,12 +230,15 @@ export async function autoApprovalApplies(store: Pick<Store, 'kvGet' | 'taskPers
  * as KarmaxApi.routeByAuthorizer's `auto`, for requests that route
  * elsewhere (a repository's GitHub admins).
  */
-export async function autoApproverOf(store: AuthorizerStore, task: TaskRecord, organizationId: string):
+export async function autoApproverOf(store: AuthorizerStore, task: TaskRecord, organizationId: string, ask?: LendingAsk):
 Promise<{ userId: string; field: string[] } | undefined> {
   const field = await taskAuthorizerField(store, task);
   const person = field ? await store.taskPersonUserId(task.id) : undefined;
-  if (!field || !person || !(await authorizerNominees(store, task, field)).users.has(person)) return undefined;
-  return (await autoApprovalApplies(store, task, person, organizationId)) ? { userId: person, field } : undefined;
+  if (field && person && (await authorizerNominees(store, task, field)).users.has(person)
+    && (await lendingVerdict(store as Store, task, person, organizationId, ask ?? { surface: 'permission', what: 'Lend your access' })).verdict === 'allow') return { userId: person, field };
+  // Nobody lends it: the organization's Lending Do approves it as the owner who set it (wherever the field points).
+  const owner = await orgDoApprover(store as Store, task, organizationId, ask ?? { surface: 'permission', what: 'Lend the organization’s authority' });
+  return owner ? { userId: owner, field: field ?? [] } : undefined;
 }
 
 /** Keep an automatic approval: the person's list, and the audit log (`request.auto-approved`, under them). No notification. */
@@ -184,17 +279,49 @@ export async function markAutoApprovalRevoked(store: Pick<Store, 'kvGet' | 'kvSe
 }
 
 /** Turn a person's opt-in on or off (the caller has checked it is them, from their own session). */
-export async function setPersonAutoApprove(store: Pick<Store, 'kvSet' | 'kvDelete' | 'appendAudit'>, userId: string, organizationId: string, on: boolean): Promise<void> {
-  if (on) await store.kvSet(autoApproveKey(userId, organizationId), 'on');
-  else await store.kvDelete(autoApproveKey(userId, organizationId));
+/**
+ * "Approve all I hold", as an old client sets it: the person's Lending row now (wiki features/autonomy § Lending; one
+ * table for every organization they belong to): on = Do (a customized cell), off = their preset's, never Do. The
+ * person's own act (the route lets only them). `personAutoApproves` reads it back from the table.
+ */
+/** Why an old client may not turn "Approve all I hold" on for one organization: their Lending row is every organization's. */
+export async function autoApproveWiderThan(store: Pick<Store, 'listOrganizations'>, userId: string, organizationId: string): Promise<string | undefined> {
+  const others = (await store.listOrganizations(userId)).filter((o) => o.id !== organizationId);
+  return others.length ? `“Approve all I hold” is your Lending row now, for all ${others.length + 1} of your organizations, not this one alone: set it in Profile → Autonomy.` : undefined;
+}
+
+export async function setPersonAutoApprove(store: Store, userId: string, organizationId: string, on: boolean): Promise<void> {
+  // On for one organization never lends in the person's others (off only tightens: it may).
+  const wider = on ? await autoApproveWiderThan(store, userId, organizationId) : undefined;
+  if (wider) throw new Error(wider);
+  const { autonomyFor } = await import('./autonomy/index.js');
+  await autonomyFor(store).deps.tables.change({ kind: 'user', id: userId }, (settings) => {
+    const cells = { ...settings.cells };
+    if (on) cells.lending = 'do';
+    else if (PRESETS[settings.preset].lending === 'do') cells.lending = 'ask';
+    else delete cells.lending;
+    return { ...settings, cells };
+  }, { by: `user:${userId}`, via: 'api', mayLoosen: true });
   await store.appendAudit({ principalId: `user:${userId}`, action: on ? 'auto-approve.enabled' : 'auto-approve.disabled',
     scopeKey: `organization:${organizationId}`, detail: {} });
 }
 
-/** Allow or disallow automatic approvals in an organization (organization:edit, checked by the caller). Off bites at once. */
-export async function setOrganizationAutoApprove(store: Pick<Store, 'kvSet' | 'kvDelete' | 'appendAudit'>, organizationId: string,
-  allowed: boolean, by: string): Promise<void> {
-  if (allowed) await store.kvDelete(autoApproveOrganizationKey(organizationId));
-  else await store.kvSet(autoApproveOrganizationKey(organizationId), 'disabled');
+/**
+ * The organization's old switch, as an old client sets it (organization:edit, checked by the caller): its table's Lending
+ * row now (phase 4) — off = Ask (members' "Approve all I hold" does not apply, people decide), on = its preset's, never
+ * Do (an owner's alone, in the table). On after off is loosening: a person, interactively (`mayLoosen`). The kv is
+ * still written as the table says, for a release draining beside this one that reads it.
+ */
+export async function setOrganizationAutoApprove(store: Store, organizationId: string,
+  allowed: boolean, by: string, { mayLoosen = true }: { mayLoosen?: boolean } = {}): Promise<void> {
+  const { autonomyFor } = await import('./autonomy/index.js');
+  await autonomyFor(store).deps.tables.change({ kind: 'organization', id: organizationId }, (settings) => {
+    const cells = { ...settings.cells };
+    const preset = presetTable(settings.preset, 'organization').lending;
+    if (!allowed) cells.lending = 'ask';
+    else if (cells.lending === 'ask' || (cells.lending === undefined && preset === 'ask')) { if (preset === 'ask') cells.lending = 'authorizer'; else delete cells.lending; }
+    return { ...settings, cells };
+  }, { by, via: 'api', mayLoosen });
+  // (The kv follows the row: the tables' change listener writes it, for a release draining beside this one.)
   await store.appendAudit({ principalId: by, action: 'auto-approve.organization-setting', scopeKey: `organization:${organizationId}`, detail: { allowed } });
 }

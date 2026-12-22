@@ -393,7 +393,7 @@ export class ProjectFiles {
     }
     for (const mount of layout.mounts) {
       if (!startsWith(segments, mount.segments) && !startsWith(mount.segments, segments)) continue;
-      if (!options.data) { if (startsWith(segments, mount.segments)) throw new FileAccessError('Sharing data needs access to project settings (project:settings:read).'); continue; }
+      if (!options.data) { if (startsWith(segments, mount.segments)) throw new FileAccessError('Sharing data needs access to the project’s settings.'); continue; }
       pins.data[mount.id] = mount.revisionId ?? null;
     }
     return { pins, node: await this.stat(projectId, relative, { data: options.data, pins }) };
@@ -441,7 +441,7 @@ export class ProjectFiles {
     const layout = await this.projectLayout(projectId, options);
     const { mount, checkout } = placeOf(segments, layout.mounts, layout.checkouts);
     if (mount) {
-      if (!options.data) throw new FileAccessError('Viewing data needs access to project settings (project:settings:read).');
+      if (!options.data) throw new FileAccessError('Viewing data needs access to the project’s settings.');
       const inside = segments.slice(mount.segments.length);
       if (mount.shape === 'file' ? inside.length : !inside.length) return undefined;
       const revisions = (await this.deps.store.listResourceRevisions(mount.id)).filter((revision) => revision.engine === RESTIC_ENGINE).slice(0, VERSION_SEARCH);
@@ -526,7 +526,7 @@ export class ProjectFiles {
     const components: unknown[] = [];
     const { mount, checkout } = placeOf(segments, layout.mounts, layout.checkouts);
     if (mount) {
-      if (!options.data) throw new FileAccessError('Viewing data needs access to project settings (project:settings:read).');
+      if (!options.data) throw new FileAccessError('Viewing data needs access to the project’s settings.');
       const place = await this.dataPlace(mount, segments.slice(mount.segments.length), files ? add : undefined);
       if (place.kind === 'file') return { path: display, kind: 'file', revision: place.version, size: place.size, data: true };
       components.push(['data', mount.id, segments.slice(mount.segments.length).join('/'), place.tree]);
@@ -1027,7 +1027,7 @@ export class ProjectFiles {
     // Whoever may not view data still sees the repositories at the top level, without the files kept there.
     const { mount, checkout } = placeOf(segments, options.data ? layout.mounts : layout.mounts.filter((candidate) => candidate.segments.length), layout.checkouts);
     if (mount) {
-      if (!options.data) throw new FileAccessError('Viewing data needs access to project settings (project:settings:read).');
+      if (!options.data) throw new FileAccessError('Viewing data needs access to the project’s settings.');
       const inside = segments.slice(mount.segments.length);
       // Data at the root (wiki features/project-files) still shows each repository below it as its folder.
       const repositories = layout.checkouts.filter((candidate) => candidate.segments.length === segments.length + 1 && startsWith(candidate.segments, segments))
@@ -1202,7 +1202,7 @@ export class ProjectFiles {
     const mounts = project.resources.flatMap((resource) => rootedPlaces(project, resource.path).map((place) => ({ ...resource, segments: splitPath(place) })))
       .filter((mount) => mount.segments.length > 0);
     const dataMount = mounts.find((mount) => startsWith(segments, mount.segments));
-    if (dataMount && !options.data) throw new FileAccessError('Viewing data needs access to project settings (project:settings:read).');
+    if (dataMount && !options.data) throw new FileAccessError('Viewing data needs access to the project’s settings.');
     const repos = worldRepos(live.handle);
     const withView = (node: FileNode): FileNode => ({ ...node, view: live.view });
     const inspect = async (world: World): Promise<LiveStat> => {

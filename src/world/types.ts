@@ -361,7 +361,10 @@ export type WorldLifecycleState = 'ready' | 'parked' | 'missing';
 
 export interface WorldHttpResponse {
   status: number;
+  /** One value per header name; `set-cookie` is never here (see setCookies). */
   headers: Record<string, string>;
+  /** Each `Set-Cookie` the service sent, unjoined. */
+  setCookies?: string[];
   body: Buffer;
 }
 

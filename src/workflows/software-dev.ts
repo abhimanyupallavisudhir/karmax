@@ -7062,7 +7062,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     stage = recoveryStage;
     status = 'waiting';
     waitingFor = preservesHumanHoldContext && recovery.humanWait
-      ? { kind: 'human', audience: [...recovery.humanWait.audience], detail: recovery.humanWait.detail }
+      ? { kind: 'human', audience: [...recovery.humanWait.audience], detail: recovery.humanWait.detail, ...(recovery.humanWait.reason ? { reason: recovery.humanWait.reason } : {}) }
       : { kind: 'human', audience: ['@creator'], detail: `Paused during ${recoveryStage}` };
     retryRequested = false;
     await publish();

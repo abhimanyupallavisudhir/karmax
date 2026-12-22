@@ -1103,6 +1103,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   const endHandovers = async (taskId: string) => {
     try { await taskHandovers().taskEnded(taskId); }
     catch (error) { console.warn(`[handover] ${taskId}: sign-ins not deleted at task end:`, error instanceof Error ? error.message : error); }
+    // A person's browser lent to it (Autonomy's Lending) is forgotten with it: continued later, it is decided and logged again.
+    try { await (await import('../platform/person-browser.js')).forgetTaskLending(store, taskId); }
+    catch (error) { console.warn(`[browser] ${taskId}: lending not forgotten at task end:`, error instanceof Error ? error.message : error); }
   };
   const activeGithubAccountId = async (userId: string) => typeof deps.githubApp?.activeUserAccountId === 'function'
     ? (await deps.githubApp.activeUserAccountId(userId)) : undefined;

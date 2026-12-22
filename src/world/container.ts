@@ -8,7 +8,7 @@ import { gitOrThrow } from './git.js';
 import { worldRepos } from './types.js';
 import { WorktreeProvider } from './worktree.js';
 import { paths } from '../config/paths.js';
-import { boundedResponseBody } from './http.js';
+import { worldHttpResponse } from './http.js';
 import { openSpawnedPty, runLocalCommand, startSpawnedProcess } from './local-execution.js';
 
 const pexec = promisify(execFile);
@@ -175,9 +175,7 @@ class ContainerWorld implements World {
       ...(!['GET', 'HEAD'].includes(method) && request.body?.length ? { body: request.body } : {}),
       redirect: 'manual',
     });
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, key) => { headers[key] = value; });
-    return { status: response.status, headers, body: await boundedResponseBody(response) };
+    return worldHttpResponse(response);
   }
 
   async previewSocketTarget(port: number, requestPath: string) {

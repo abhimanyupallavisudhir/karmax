@@ -1,6 +1,7 @@
 import type { AgentActivity } from '../domain/types.js';
 import { desktopActionTitle, isDesktopTool } from './desktop-tool.js';
 import { isToolOutput } from './tool-output.js';
+import { MIN_SECRET_CHARS, secretForms } from '../autonomy/browser-secrets.mjs';
 
 const LIMIT = 1600;
 /**
@@ -166,35 +167,8 @@ export class SecretScrubber {
   }
 }
 
-/** The shortest value worth scrubbing. */
-export const MIN_SECRET_CHARS = 8;
-
-/**
- * Every form of `value` the scrubber can cheaply recognize: as is; JSON-escaped
- * once (a tool result) and twice (that result inside a JSON transcript line);
- * URL-encoded (a query string, a form body); and base64/base64url at each of
- * the three byte alignments a value can have inside a longer encoded payload
- * (`Authorization: Basic …`, a data URL). For an alignment, only the characters
- * determined by the value's own bits are kept, so the form matches whatever
- * surrounds it. Forms shorter than MIN_SECRET_CHARS are dropped.
- */
-export function secretForms(value: string): string[] {
-  const forms = new Set<string>([value]);
-  const escaped = JSON.stringify(value).slice(1, -1);
-  forms.add(escaped);
-  forms.add(JSON.stringify(escaped).slice(1, -1));
-  const encoded = encodeURIComponent(value);
-  forms.add(encoded);
-  forms.add(encoded.replace(/%20/g, '+'));
-  const bytes = Buffer.from(value);
-  for (let offset = 0; offset < 3; offset++) {
-    const base64 = Buffer.concat([Buffer.alloc(offset), bytes]).toString('base64');
-    const core = base64.slice(Math.ceil((offset * 8) / 6), Math.floor(((offset + bytes.length) * 8) / 6));
-    forms.add(core);
-    forms.add(core.replace(/\+/g, '-').replace(/\//g, '_'));
-  }
-  return [...forms].filter((form) => form.length >= MIN_SECRET_CHARS);
-}
+// One definition with the browser's redaction of filled values (wiki features/browser-secret-redaction).
+export { MIN_SECRET_CHARS, secretForms };
 
 /** The shortest start of a secret a live publication may not end with. */
 const PARTIAL_SECRET_CHARS = 4;

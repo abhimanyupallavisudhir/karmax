@@ -172,7 +172,7 @@ describe('the Authorizer from the Task store', () => {
     expect(await permissionAudience(f)).toEqual([`avatar:${pending.id}`]);
     // Now that it decides, whether it does is for whoever may change the project's settings.
     await expect(f.api.updateArmedParams(dev, pending.id, { judge: { approves: false } }, { keepArmed: false }))
-      .rejects.toThrow(/project:settings:write/);
+      .rejects.toMatchObject({ missing: 'project:settings:write' });
   });
 
   it('on the organization’s CEO project it is the organization’s: Super-administrator across the organization', async () => {
@@ -357,7 +357,7 @@ describe('Approves requests', () => {
 describe('autonomy installs the same Authorizer', () => {
   it('an autonomous project shows it installed and behaves as before, also one set up before the store', async () => {
     const f = await fixture();
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
     expect((await entry(f)).installed).toEqual([autonomy.avatarTaskId]);
     expect((await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID)).id).toBe(autonomy.avatarTaskId);
     const routes = await common(f);
@@ -380,7 +380,7 @@ describe('autonomy installs the same Authorizer', () => {
   it('a project that took it from the store first keeps that one, approving, in autonomous words', async () => {
     const f = await fixture();
     const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: { judge: { approves: false } } });
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
     expect(autonomy.avatarTaskId).toBe(avatar.id);
     expect(await f.store.listAvatars(f.project.id)).toHaveLength(1);
     const stored = (await f.store.getTask(avatar.id))!;

@@ -82,6 +82,11 @@ ok(!taskHasUnreadAsk('task_4'), 'an unread update does not mark its row');
 // An update's news is the outcome, not the word "update".
 ok(inboxRowLabel(item('9', 'update', true, { task: { status: 'cancelled' } })) === 'cancelled', 'an update row names the outcome it reports');
 ok(inboxRowLabel(item('9', 'review-requested', true)) === 'review requested', 'an ask names itself');
+// Out of credits: a trial says choose a plan, Free's spent packs say add credits (nothing renews), a plan's month says when it renews.
+const compute = (subject) => inboxRowLabel(item('9', 'notice', true, { subject: { kind: 'compute', usedMicros: 1, creditMicros: 1, renewsAt: Date.UTC(2027, 0, 1), ...subject } }));
+ok(compute({ trial: true }) === 'Free trial over — choose a plan', 'a trial notice says choose a plan');
+ok(compute({ prepaidOnly: true }) === 'Out of credits — add credits', `Free's spent packs promise no renewal (got ${compute({ prepaidOnly: true })})`);
+ok(compute({}).startsWith('Out of credits — renew '), 'a plan\'s month names its renewal');
 
 // Every priority is explicit and ranked.
 ok(urgencyRank('critical') > urgencyRank('high') && urgencyRank('high') > urgencyRank('normal')

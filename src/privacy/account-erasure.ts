@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { kvPersonalItems, kvPersonalOwner } from '../autonomy/vault-items.js';
+import { kvPersonalItems, kvPersonalOwner, usedLoggedPrefix } from '../autonomy/vault-items.js';
 import { personalAvatarPrefix } from '../autonomy/personal-avatars.js';
 import { deleteOwnerManagers } from '../autonomy/password-managers.js';
 import type { Store } from '../store/db.js';
@@ -199,8 +199,13 @@ export class AccountErasureService {
         // index, usage, owner lookups and the Authorizers deciding for them; the
         // secrets go with the shred below.
         const personal = await this.store.kvGet(kvPersonalItems(userId));
-        try { for (const item of personal ? JSON.parse(personal) as Array<{ id?: unknown }> : []) if (typeof item.id === 'string') await this.store.kvDelete(kvPersonalOwner(item.id)); }
+        const itemIds = new Set<string>();
+        try { for (const item of personal ? JSON.parse(personal) as Array<{ id?: unknown }> : []) if (typeof item.id === 'string') itemIds.add(item.id); }
         catch { /* an unreadable index: its key is deleted below all the same */ }
+        for (const id of itemIds) await this.store.kvDelete(kvPersonalOwner(id));
+        // Which tasks' environments had them, logged once each (`<task>:<item>`: read across tasks, as erasure is rare).
+        if (itemIds.size) for (const row of await this.store.kvEntries(usedLoggedPrefix))
+          if (itemIds.has(row.key.slice(row.key.lastIndexOf(':') + 1))) await this.store.kvDelete(row.key);
         await this.store.kvDelete(kvPersonalItems(userId));
         // `push:last:<user>:`: what their last rings said, kept a day for a desktop app that missed them (push-delivery.ts).
         for (const prefix of [`vault:personal-usage:${userId}:`, personalAvatarPrefix(userId), `push:last:${userId}:`])
@@ -214,6 +219,11 @@ export class AccountErasureService {
         await (await import('../platform/relays.js')).deleteRelayData(this.store, userId);
         // Their browsers' connection history and the tasks waiting on them (wiki features/browser-extension § Connection).
         await (await import('../platform/browser-connections.js')).deleteBrowserConnectionData(this.store, userId);
+        // What agents did as them (wiki features/autonomy § What agents did as you): the log, who those agents wrote
+        // to, the burst brake's records and what their browser was lent.
+        await this.store.deleteAgentActionData(userId);
+        for (const row of await this.store.kvEntries(`autonomy:brake:${userId}:`)) await this.store.kvDelete(row.key);
+        await (await import('../platform/person-browser.js')).forgetLending(this.store, userId);
         // Crypto-shred everything else the user owns in the vault (SS-1).
         await this.broker.destroyScope(userScope(userId));
       });

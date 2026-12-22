@@ -129,7 +129,8 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const question = r.request.message.replace(/\s+/g, ' ').trim();
     // A person's browser asks in its own words ("Click “Send” on … in your browser?", wiki features/browser-extension);
     // what follows the question (what the action does, a sensitive site's warning) is its why.
-    const browser = r.source.kind === 'browser' ? question.replace(/\*\*/g, '') : undefined;
+    // So does decide()'s card for a call through a person's account ("Let task #1 send email to … in Gmail?"); an app's own question is its words.
+    const browser = r.source.kind === 'browser' || r.source.kind === 'autonomy' || (r.autonomy && r.autonomy.kind !== 'answer') ? question.replace(/\*\*/g, '') : undefined;
     const then = browser ? /^[^?]*\?\s+(\S[\s\S]*)$/.exec(browser)?.[1] : undefined;
     await push({ kind: 'elicitation', id: r.id, title: browser ?? `${r.source.label}: ${question}`,
       ...(r.request.mode === 'url' ? { why: `Opens ${hostOf(r.request.url)}` } : then ? { why: then } : {}),

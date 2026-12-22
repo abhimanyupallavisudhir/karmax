@@ -318,7 +318,7 @@ export class ProjectFileChanges {
     });
     for (const place of byRepository.keys())
       if (options.mayCommit && !(await options.mayCommit(place.branch)))
-        throw new FileAccessError(`Changing ${place.branch} needs permission to land work on it (merge-into:${place.branch}).`);
+        throw new FileAccessError(`Changing ${place.branch} needs permission to land work on it.`);
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-restore-'));
     const commits: FileChangeResult['commits'] = [];
     try {
@@ -399,7 +399,7 @@ export class ProjectFileChanges {
     let places = await this.deps.files.writePlaces(projectId, view);
     if (places.kind !== 'branch') throw new FileAccessError(RESUMABLE_UNAVAILABLE);
     const mayKeep = async () => {
-      if (options.mayKeep && !(await options.mayKeep())) throw new FileAccessError('Changing the project’s data needs project settings access (project:settings:write).');
+      if (options.mayKeep && !(await options.mayKeep())) throw new FileAccessError('Changing the project’s data needs permission to change the project’s settings.');
     };
     if (keeping.topLevel && topLevelOpen(places) && outsidePlaces(segments, places)) {
       await mayKeep();
@@ -638,10 +638,10 @@ export class ProjectFileChanges {
     // Everything is allowed before anything is changed.
     for (const place of byRepository.keys())
       if (options.mayCommit && !(await options.mayCommit(place.branch)))
-        throw new FileAccessError(`Changing ${place.branch} needs permission to land work on it (merge-into:${place.branch}).`);
+        throw new FileAccessError(`Changing ${place.branch} needs permission to land work on it.`);
     if (byData.size || created.size || secrets.length) {
       if (!this.deps.keeping) throw new FileAccessError('Data and secrets can’t be changed on this server.');
-      if (options.mayKeep && !(await options.mayKeep())) throw new FileAccessError('Changing the project’s data and secrets needs project settings access (project:settings:write).');
+      if (options.mayKeep && !(await options.mayKeep())) throw new FileAccessError('Changing the project’s data and secrets needs permission to change the project’s settings.');
     }
     if (secrets.length && options.maySecret && !(await options.maySecret())) throw new FileAccessError(SECRETS_NOT_FROM_FILES_ONLY);
     const result: FileChangeResult = { commits: [] };
