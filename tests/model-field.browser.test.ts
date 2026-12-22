@@ -69,10 +69,11 @@ describe('model field', () => {
     expect(await ui.page.locator('.mf-row').count()).toBeGreaterThan(10);
     await input.pressSequentially('opus hi');
     const first = ui.page.locator('.mf-row').first();
-    expect(await first.innerText()).toContain('Opus 5.5');
+    // The newest Opus first (Claude Code 2.1.354's Opus 5.6), as Fable 5.2 is above 5.1.
+    expect(await first.innerText()).toContain('Opus 5.6');
     expect(await first.locator('.mf-effort-chip.on').innerText()).toBe('high');
     await ui.page.keyboard.press('Enter');
-    expect(await read()).toMatchObject({ provider: 'claude', model: 'claude-opus-5-5', effort: 'high' });
+    expect(await read()).toMatchObject({ provider: 'claude', model: 'claude-opus-5-6', effort: 'high' });
 
     // Arrow into the list, step the effort with left/right, Enter picks.
     await input.click();
