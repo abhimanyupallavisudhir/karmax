@@ -78,6 +78,8 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
+    // The fixture's day is today: step times read as times, whatever day the test runs.
+    await page.clock.setFixedTime(at(30));
     await page.goto('https://tavya.io/org/research');
     await page.locator('[data-id="t"] .row-link').click();
     const thread = page.locator('#ck-thread');
