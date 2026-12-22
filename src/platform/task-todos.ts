@@ -4,10 +4,11 @@ import {
   OWN_AGENT, PERSON_SECTIONS, STATUS_GROUP_MAX, STATUS_NOTE_MAX, STATUS_NOW_MAX, STATUS_SECTION_LABELS, TODO_ITEMS_MAX, mergedNotice, openTodos, seenState, seeable,
   sectionOwner, sortTodos, sourceMessage, statusLine, statusReplyTarget, statusSection, statusTask, statusWaitsOn, TASK_END_ACTOR, todoBody, todoClosed, todoNoticeText, todoTitle, validTodoId, workStatus,
   type SeenMark, type StatusAttachment, type StatusNow, type StatusSection, type TodoActor, type TodoChange, type TodoItem, type TodoItemView, type TodoList, type TodoRoute, type TodoRow,
-  type WorkStatus,
+  type WorkStatus, ARTIFACTS_SECTION,
 } from '../domain/todos.js';
+import { artifactKey, isArtifactAction, type ArtifactChanges } from '../store/review-artifacts.js';
 import { askOpen, conversationAsks, requestAsks, withDismissals, type AskClosures, type AskDismissals, type RequestRecord, type TodoAsk } from '../domain/task-asks.js';
-import type { ChildTaskSummary, TaskView } from '../domain/types.js';
+import type { ChildTaskSummary, ReviewAction, TaskView } from '../domain/types.js';
 import { MAIN_AGENT } from '../domain/participants.js';
 
 /**
@@ -84,7 +85,31 @@ export interface TodoAskContext {
   review?: { named?: boolean; waitingOn?: string; mayDecide?: boolean };
   /** A question's Not now, for a reader who may put it aside. */
   notNowRoute?: (itemId: string) => TodoRoute;
+  /** The task's Artifacts (§ Artifacts): its review info's actions, each open file named by
+   *  its saved copy, and when each last changed (recordArtifactChanges). */
+  artifacts?: { actions: ReviewAction[]; changes: ArtifactChanges };
 }
+
+/** An artifact as a row of the card: read-only, its own seen marks (§ Artifacts). */
+type ArtifactRow = Omit<TodoItem, 'section'> & { section: typeof ARTIFACTS_SECTION; action: ReviewAction & { index: number } };
+
+/**
+ * The task's Artifacts as rows of its card, one per Review action that opens
+ * or runs something, in the Review's order, each with its `index` there. One
+ * never recorded as changed (from before records) reads as seen by everyone.
+ */
+export function artifactRows(artifacts: TodoAskContext['artifacts']): ArtifactRow[] {
+  if (!artifacts) return [];
+  return artifacts.actions.flatMap((action, index) => {
+    if (!isArtifactAction(action)) return [];
+    const key = artifactKey(action);
+    const at = artifacts.changes[key]?.at ?? 0;
+    return [{ id: `${ARTIFACT_ID_PREFIX}${key}`, title: action.label || action.target || action.command || 'Artifact', section: ARTIFACTS_SECTION,
+      owner: 'agent' as const, done: false, createdBy: 'system:artifacts', createdAt: at, updatedAt: at, changedAt: at,
+      ...(at ? {} : { seenAllAt: 0 }), action: { ...action, index } }];
+  });
+}
+const ARTIFACT_ID_PREFIX = 'artifact:';
 
 /** A derived item's id: a request's kind and id, a form's message — never a list item's (those have no ":"). */
 const isAskId = (id: string) => id.includes(':');
@@ -211,9 +236,22 @@ export class TaskTodos {
     const closed = (item: TodoItemView) => !askOpen(item);
     const askedOpen = derived.filter((item) => !closed(item));
     const now = await this.readNow(taskId);
-    const unseen = items.filter((item) => item.unseen).length;
-    return { items: [...askedOpen, ...you(false), ...derived.filter(closed), ...you(true), ...items.filter((item) => item.section !== 'you')], reviewsForYou,
+    const artifacts = artifactRows(asked.artifacts).map((row) => this.artifactView(row, marks?.get(row.id), !!marks));
+    const unseen = [...items, ...artifacts].filter((item) => item.unseen).length;
+    return { items: [...artifacts, ...askedOpen, ...you(false), ...derived.filter(closed), ...you(true), ...items.filter((item) => item.section !== 'you')], reviewsForYou,
       ...(now ? { now } : {}), ...(marks ? { unseen } : {}) };
+  }
+
+  /**
+   * An artifact as a reader sees it: seen per person, and new to them again
+   * whenever the agent changed it since they marked it — an artifact they
+   * looked at that changed is one they have not seen (§ Artifacts).
+   */
+  private artifactView(row: ArtifactRow, mark: SeenMark | undefined, read: boolean): TodoItemView {
+    if (!read) return row;
+    const seen = seenState(row, mark, this.now());
+    const fresh = seen.unseen || seen.updated;
+    return { ...row, ...(fresh ? { unseen: true } : { seenAt: seen.seenAt! }), ...(seen.archived && !fresh ? { archived: true } : {}) };
   }
 
   /** One item of the card as `caller` reads it, as it is now. */
@@ -255,11 +293,14 @@ export class TaskTodos {
    * Info, and the agent's work once finished. Seen is per person, so it
    * needs one; nothing else changes and nobody is told.
    */
-  async markSeen(taskId: string, caller: TodoCaller, raw: unknown, seen = true): Promise<SeenResult> {
+  async markSeen(taskId: string, caller: TodoCaller, raw: unknown, seen = true, artifacts?: TodoAskContext['artifacts']): Promise<SeenResult> {
     if (!caller.userId) throw new ValidationError('only a person marks items seen: seen is per person');
     if (!Array.isArray(raw) || !raw.length || !raw.every((id) => typeof id === 'string')) throw new ValidationError('ids must be a list of item ids');
     const ids = [...new Set(raw as string[])];
-    const rows = new Map((await this.store.todoRows(taskId)).map((row) => [row.id, row]));
+    // The task's Artifacts are seen as its items are (§ Artifacts), each by its own marks.
+    const rows = new Map<string, Pick<TodoRow, 'title' | 'status' | 'changedAt' | 'seenAllAt'> & { section: TodoItemView['section'] }>([
+      ...(await this.store.todoRows(taskId)).map((row) => [row.id, row] as const),
+      ...artifactRows(artifacts).map((row) => [row.id, row] as const)]);
     const marks = await this.store.statusSeenMarks(taskId, caller.userId);
     const now = this.now();
     // A mark is idempotent (wiki features/task-status § One click): an item

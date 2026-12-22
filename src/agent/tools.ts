@@ -7,6 +7,11 @@ import { PlatformToolContext } from './types.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, validateReviewInfoCall } from './review-info.js';
 import { World, worldWorkingDirectory } from '../world/types.js';
+import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopHandler, worldHasDesktop } from './desktop-tool.js';
+import type { ToolHandlers } from './tool-output.js';
+
+/** Handlers that answer text, as every platform tool but the desktop tool does. */
+export type StringToolHandlers = Record<string, (args: any) => Promise<string>>;
 import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
@@ -18,12 +23,12 @@ import { ACTIONS_REPOSITORY, GITHUB_TOOL, GITHUB_TOOL_PATH, GITHUB_TOOL_UPLOAD, 
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
 import {
-  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, TURN_CREDENTIALS,
+  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, ASK_EVIDENCE, ASK_ATTACHMENTS, TURN_CREDENTIALS,
   QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   compactSearch, compactOrganizationSearch, compactTags, normalizeRequestBody, platformRequestPathError,
   FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView,
 } from '../platform/platform-request.js';
-import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type SubTaskAction, type Urgency } from '../domain/types.js';
+import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type AskAttachment, type SubTaskAction, type Urgency } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
 import { TASK_DATA_TOOL_TEXT } from '../domain/task-data.js';
 import { REPLY_ONCE } from './turn-answer.js';
@@ -129,6 +134,26 @@ const NEW_AGENTS_PARAMETER = {
   },
 };
 
+/** One attachment: an update_status item's, an ask's (pause, escalate_to_human). */
+const ATTACHMENT_SCHEMA = {
+  type: 'object',
+  properties: {
+    kind: { type: 'string', enum: ['open', 'run'] },
+    label: { type: 'string', description: 'Short name people see.' },
+    target: { type: 'string', description: 'open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.' },
+    command: { type: 'string', description: 'run: the shell command executed in your world.' },
+    server: { type: 'boolean', description: 'run: a long-lived server (stream logs + Stop).' },
+    openUrls: { type: 'array', items: { type: 'string' }, description: 'run: URLs to open once it is up.' },
+  },
+  required: ['kind', 'label'],
+};
+/** An ask's attachment: the same fields, described once on update_status (Antigravity's tool budget). */
+const ASK_ATTACHMENT_SCHEMA = {
+  type: 'object',
+  properties: { kind: { type: 'string', enum: ['open', 'run'] }, label: { type: 'string' }, target: { type: 'string' },
+    command: { type: 'string' }, server: { type: 'boolean' }, openUrls: { type: 'array', items: { type: 'string' } } },
+  required: ['kind', 'label'],
+};
 const URGENCY_PARAMETER = {
   type: 'string',
   enum: URGENCY_LEVELS,
@@ -179,7 +204,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'create_review_info',
     description:
-      "Optional. Attach click-to-verify affordances only when they are relevant: `run` actions for useful verification commands (including starting an app/server; set `server: true` and use `openUrls` to open it), and `open` actions for human-readable outputs such as reports, documents, images, or videos. Local open targets must exist and be at most 100 MiB each; their current bytes are saved in durable artifact storage so they remain available after the task lands. Because that snapshot is what reviewers see, call it again after changing anything it shows. Actions stay until removed, including earlier turns': pass only the actions to add or refresh (a re-attached action, same `open` target or same `run` label, replaces the earlier one), and name any that should no longer show in `remove`. Source code is not a human-readable output and must not be attached as an `open` action. `caption` is optional, at most 280 characters, and says WHAT to verify. Put summaries of changes/answers in your normal response, or in a file only when the task requests one. The changed-files list is added automatically.",
+      "Optional. Sets this task's Artifacts (top of its Status card; its Review). Attach click-to-verify affordances only when they are relevant: `run` actions for useful verification commands (including starting an app/server; set `server: true` and use `openUrls` to open it), and `open` actions for human-readable outputs such as reports, documents, images, or videos. Local open targets must exist and be at most 100 MiB each; their current bytes are saved in durable artifact storage so they remain available after the task lands. Because that snapshot is what reviewers see, call it again after changing anything it shows. Actions stay until removed, including earlier turns': pass only the actions to add or refresh (a re-attached action, same `open` target or same `run` label, replaces the earlier one), and name any that should no longer show in `remove`. Source code is not a human-readable output and must not be attached as an `open` action. `caption` is optional, at most 280 characters, and says WHAT to verify. Put summaries of changes/answers in your normal response, or in a file only when the task requests one. The changed-files list is added automatically.",
     parameters: {
       type: 'object',
       properties: {
@@ -284,7 +309,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'pause',
     description:
       'End your turn to wait — for durable jobs, a real-world event (CI, a deploy, a set time), or an answer — and be resumed when every listed job has finished, when a message arrives, or after `minutes`, whichever comes first. Without jobs it is a timed pause; list every job that is still running, or the paused world could freeze it. You are resumed with each job\'s exit code and last output. ' +
-      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass; the question stays open. ' + ASK_ONCE + ' This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, an ask or open_pr without a branch, it goes on to its deadline (opening one branch\'s pull request does not end it). After calling it, end your turn.',
+      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass; the question stays open. ' + ASK_EVIDENCE + ' ' + ASK_ONCE + ' This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, an ask or open_pr without a branch, it goes on to its deadline (opening one branch\'s pull request does not end it). After calling it, end your turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -302,6 +327,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         urgency: URGENCY_PARAMETER,
         headline: HEADLINE_PARAMETER,
         replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
+        attachments: { type: 'array', description: `With needs_input: ${ASK_ATTACHMENTS}`, items: ASK_ATTACHMENT_SCHEMA },
       },
     },
   },
@@ -784,6 +810,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       },
     },
   },
+  // This computer's screen, on a Desktop computer only (wiki features/computer-use; forWorld drops it elsewhere).
+  DESKTOP_TOOL_SCHEMA,
   // A person's own browser through their tavya extension (wiki features/browser-extension).
   { name: 'person_browser', description: PERSON_BROWSER_DESCRIPTION, parameters: PERSON_BROWSER_PARAMETERS },
   // A model login's sign-in renewed in its signer's browser (task #1624; wiki features/model-logins).
@@ -870,7 +898,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'update_status',
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world; a decision's evidence goes on the ask. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     parameters: {
       type: 'object',
       properties: {
@@ -887,18 +915,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           task: { type: 'string', description: STATUS_ITEM_TASK },
           group: { type: 'string', description: 'info only: a sub-section, e.g. "Trade-offs".' },
           done: { type: 'boolean', description: 'you: ticked. work: same as status done.' },
-          attachments: { type: 'array', description: 'Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.', items: {
-            type: 'object',
-            properties: {
-              kind: { type: 'string', enum: ['open', 'run'] },
-              label: { type: 'string', description: 'Short name people see.' },
-              target: { type: 'string', description: 'open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.' },
-              command: { type: 'string', description: 'run: the shell command executed in your world.' },
-              server: { type: 'boolean', description: 'run: a long-lived server (stream logs + Stop).' },
-              openUrls: { type: 'array', items: { type: 'string' }, description: 'run: URLs to open once it is up.' },
-            },
-            required: ['kind', 'label'],
-          } },
+          attachments: { type: 'array', description: 'Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.', items: ATTACHMENT_SCHEMA },
           delete: { type: 'boolean' },
         }, required: ['id'] } },
       },
@@ -1167,7 +1184,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
       'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
       'Audience selectors: authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
-      'Discover valid choices with platform_request(GET, "/api/agent/escalation-targets"). ' + ASK_ONCE,
+      'Discover valid choices with platform_request(GET, "/api/agent/escalation-targets"). ' + ASK_EVIDENCE + ' ' + ASK_ONCE,
     parameters: {
       type: 'object',
       properties: {
@@ -1187,6 +1204,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
         urgency: URGENCY_PARAMETER,
         headline: HEADLINE_PARAMETER,
+        attachments: { type: 'array', description: ASK_ATTACHMENTS, items: ASK_ATTACHMENT_SCHEMA },
       },
       required: ['message'],
     },
@@ -1217,10 +1235,10 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'escalate',
     description:
-      'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as a ' +
-      'Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app requests ' +
-      'that came through you go to them with your note, the context they lack. The request waits for them instead; your own ' +
-      'work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
+      'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as ' +
+      'a Responder, or a sub-task\'s request routed to you (pass its task_id). Its open requests go to them as ' +
+      'themselves (Allow/Deny), with your note; neither it nor you is stopped. One already decided is answered ' +
+      '"already …; nothing to do". Audience selectors as for notify (people, teams, Authorizers).',
     parameters: {
       type: 'object',
       properties: {
@@ -1560,8 +1578,8 @@ export const WORLD_TOOL_NAMES = new Set([
   'start_job', 'stop_job', 'create_branch', 'open_pr',
   'publish_task_branch', 'import_task_branch', 'refresh_upstream',
   'verify_resource_revision', 'propose_project_resource', 'propose_environment_change',
-  // They drive the browser in the world.
-  'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
+  // They drive the browser in the world, or its screen.
+  DESKTOP_TOOL_NAME, 'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
 ]);
 
 /** Every tool a task without a computer has: tavya's platform tools only. */
@@ -1580,9 +1598,19 @@ export function uploadPath(world: World, file: string): string {
 
 /** The handlers of exactly {@link COMPUTERLESS_TOOL_SCHEMAS}: nothing that
  * runs, reads or writes in a world can be called, whatever the model names. */
-export function computerlessToolHandlers(world: World, ctx: PlatformToolContext): Record<string, (args: any) => Promise<string>> {
+export function computerlessToolHandlers(world: World, ctx: PlatformToolContext): StringToolHandlers {
   const all = platformToolHandlers(world, ctx);
   return Object.fromEntries(COMPUTERLESS_TOOL_SCHEMAS.flatMap((tool) => all[tool.name] ? [[tool.name, all[tool.name]!]] : []));
+}
+
+/**
+ * What an agent's turn can call: the platform tools, and on a Desktop computer
+ * the desktop tool, which answers with a screenshot (wiki features/computer-use).
+ * Every rail builds its handlers here; `forWorld` gives the matching schemas.
+ */
+export function turnToolHandlers(world: World, ctx: PlatformToolContext, workEnv?: () => Record<string, string>): ToolHandlers {
+  const handlers: ToolHandlers = platformToolHandlers(world, ctx, workEnv);
+  return worldHasDesktop(world) ? { ...handlers, [DESKTOP_TOOL_NAME]: desktopHandler(() => world.desktop!()) } : handlers;
 }
 
 /** Returns name → executor for the platform tools, bound to a world + context. */
@@ -1591,7 +1619,7 @@ export function platformToolHandlers(
   ctx: PlatformToolContext,
   /** Read per command: project secrets can change mid-turn. */
   workEnv?: () => Record<string, string>,
-): Record<string, (args: any) => Promise<string>> {
+): StringToolHandlers {
   /** Whose working memory a read_working_memory/update_working_memory call names (absent: the caller's own). */
   const notesAgentQuery = (agent: unknown) => typeof agent === 'string' && agent.trim() ? `?agent=${encodeURIComponent(agent.trim())}` : '';
   const platformRequest = (method: string, requestPath: string, body?: unknown) => {
@@ -1602,9 +1630,10 @@ export function platformToolHandlers(
    * checked against the ones escalate_to_human offers, so a typo cannot park the
    * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
   const pauseInput = async (args: any): Promise<AgentWait['needsInput']> => {
-    const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined || args?.headline !== undefined;
+    const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined || args?.headline !== undefined
+      || args?.attachments !== undefined;
     if (args?.needs_input !== true) {
-      if (asked) throw new Error('message, audience, urgency and headline apply only with needs_input: true');
+      if (asked) throw new Error('message, audience, urgency, headline and attachments apply only with needs_input: true');
       return undefined;
     }
     const message = args?.message === undefined ? undefined : String(args.message).trim();
@@ -1633,7 +1662,7 @@ export function platformToolHandlers(
     const headline = typeof args?.headline === 'string' && args.headline.trim() ? args.headline.trim().slice(0, 120) : undefined;
     return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}) };
   };
-  const handlers: Record<string, (args: any) => Promise<string>> = {
+  const handlers: StringToolHandlers = {
     async bash(args) {
       const cmd = String(args?.command ?? '');
       const env = workEnv?.();
@@ -1815,6 +1844,15 @@ export function platformToolHandlers(
       let needsInput: AgentWait['needsInput'];
       try { needsInput = await pauseInput(args); }
       catch (e: any) { return `error: ${e?.message ?? e}`; }
+      // Its evidence, saved now from this world (or carried from the question it replaces), goes on the question.
+      if (needsInput && ((args?.attachments !== undefined && args?.attachments !== null) || (args?.replaces !== undefined && args?.replaces !== null))) {
+        try {
+          const evidence = await platformRequest('POST', '/api/agent/ask-attachments', {
+            ...(args?.attachments !== undefined && args?.attachments !== null ? { attachments: args.attachments } : {}),
+            ...(args?.replaces ? { replaces: String(args.replaces) } : {}) }) as { attachments?: AskAttachment[] } | undefined;
+          if (evidence?.attachments?.length) needsInput = { ...needsInput, attachments: evidence.attachments };
+        } catch (e: any) { return `error: ${e?.message ?? e}`; }
+      }
       // The question it replaces is closed first: a wrong id stops the pause, saying which are open.
       if (args?.replaces !== undefined && args?.replaces !== null) {
         if (!needsInput) return 'error: replaces applies only with needs_input: true';
@@ -2412,6 +2450,7 @@ export function platformToolHandlers(
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
         ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(args?.replaces ? { replaces: String(args.replaces) } : {}),
+        ...(args?.attachments !== undefined ? { attachments: args.attachments } : {}),
       }));
     },
     async withdraw_ask(args) {

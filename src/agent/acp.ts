@@ -45,7 +45,8 @@ import { acpPromptBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
 import { sessionSaveNotice } from './session-notice.js';
 import { createCustodyEnv, registerAgent, unregisterAgent, killAgent } from './custody.js';
-import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES, platformToolHandlers } from './tools.js';
+import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES, turnToolHandlers } from './tools.js';
+import { desktopActionTitle, forWorld, isDesktopTool } from './desktop-tool.js';
 import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOOLS_ENV, controlMcpServerSpec, remoteControlBridge,
   startControlBridge, type ControlBridge, type RemoteControlBridge } from './control-bridge.js';
 import { trackProcess } from '../util/processes.js';
@@ -427,8 +428,9 @@ function mcpServers(input: TurnInput, control?: ControlBridge, remote?: { turn: 
   const gateway = platformMcpSpec(process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505');
   // A harness that caps its tool declarations gets the durable tools that fit
   // (the controls come through the bridge below).
-  const offered = harnessTools(input.profile.provider, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES);
-  if (offered.length < PLATFORM_TOOL_SCHEMAS.length) gateway.env = { ...gateway.env,
+  const schemas = forWorld(input.world, PLATFORM_TOOL_SCHEMAS);
+  const offered = harnessTools(input.profile.provider, schemas, SDK_CONTROL_TOOL_NAMES);
+  if (offered.length < schemas.length) gateway.env = { ...gateway.env,
     [PLATFORM_MCP_TOOLS_ENV]: offered.filter((tool) => !SDK_CONTROL_TOOL_NAMES.has(tool.name)).map((tool) => tool.name).join(',') };
   const declared = [
     { name: 'karmax', ...gateway },
@@ -521,7 +523,7 @@ function updateActivity(update: SessionUpdate, prior: Map<string, ToolCall>) {
       id: tool.toolCallId,
       kind,
       phase,
-      title: tool.title || tool.name || 'Tool call',
+      title: isDesktopTool(tool.name ?? undefined) || isDesktopTool(tool.title ?? undefined) ? desktopActionTitle(tool.rawInput) : tool.title || tool.name || 'Tool call',
       ...(detail ? { detail } : {}),
     } as const;
   }
@@ -655,7 +657,7 @@ export class AcpAdapter implements AgentAdapter {
     // The world's working directory is the session's, as for remote Claude and
     // Codex; a local harness keeps the world root it has always used.
     const cwd = remote ? worldWorkingDirectory(runtimeWorld.handle) : input.world.handle.root;
-    const handlers = platformToolHandlers(input.world, ctx, () => workEnvironment(input));
+    const handlers = turnToolHandlers(input.world, ctx, () => workEnvironment(input));
     let remoteTurn: RemoteAcpTurn | undefined;
     let remoteBridge: RemoteControlBridge | undefined;
     let remoteProcess: RemoteSpawnedProcess | undefined;
@@ -685,7 +687,7 @@ export class AcpAdapter implements AgentAdapter {
         // they mutate (control-bridge.ts). In a sandbox they also carry the
         // durable platform tools, as remote Claude and Codex do. Their list
         // goes with the turn's files, so the harness sees them at once.
-        remoteBridge = remoteControlBridge(handlers, harnessTools(this.provider, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES));
+        remoteBridge = remoteControlBridge(handlers, harnessTools(this.provider, forWorld(input.world, PLATFORM_TOOL_SCHEMAS), SDK_CONTROL_TOOL_NAMES));
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: this.provider, localHome, session: input.session,
           systemPrompt: input.systemPrompt, ...(remoteBridge ? { controlTools: remoteBridge.tools } : {}) });
         systemPrompt = `{file:${remoteTurn.promptFile}}`;
