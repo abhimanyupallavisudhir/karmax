@@ -334,6 +334,8 @@ export interface ComputeNotice {
   computers?: number;
   /** Only free-trial credit, which does not renew. */
   trial?: boolean;
+  /** No monthly credit (Free): only packs bought, which do not renew, and no auto top-up. */
+  prepaidOnly?: boolean;
 }
 
 /** A login only a person can restore: its sign-in lapses soon, or already did. */

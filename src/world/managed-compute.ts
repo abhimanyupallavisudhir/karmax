@@ -1,6 +1,6 @@
 import { ProviderCapacityFull } from '../agent/limits.js';
 import { BRAND } from '../domain/brand.js';
-import { COMPUTE_TERMS, COMPUTE_TRIAL, computeChargeMicros, creditMultiplierAt, prepaidExpiry } from '../domain/entitlements.js';
+import { COMPUTE_PACK, COMPUTE_TERMS, COMPUTE_TRIAL, computeChargeMicros, creditMultiplierAt, prepaidExpiry } from '../domain/entitlements.js';
 import { machineSize, providerDefaults, type AccountPool } from '../domain/computer-limits.js';
 import { flyComputeDollarsPerSecond, flyGuest, flyVolumeDollarsPerSecond } from './fly.js';
 import { agent37ComputeDollarsPerHour, agent37DiskDollarsPerHour } from './agent37.js';
@@ -423,7 +423,7 @@ function exhausted(credit: ComputeCredit, provider: string, url: string): Comput
   if (!credit.creditMicros && !credit.topUpMicros) {
     const trial = credit.trial;
     if (!trial) return new ComputeCreditExhausted(`Out of credits: ${provider === 'openrouter' ? `AI models through ${BRAND}` : `${BRAND}'s computers`} `
-      + `come with a paid plan. Choose one in ${billing}, or ${own}.`);
+      + `come with a paid plan or a $${COMPUTE_PACK.priceCents / 100} pack. Choose one in ${billing}, or ${own}.`);
     const state = trial.leftMicros > 0 ? `is used up or held by work running now (it ends on ${day(trial.endsAt)})`
       : trial.usedMicros < trial.creditMicros ? `ended on ${day(trial.endsAt)}` : 'is used up';
     return new ComputeCreditExhausted(`Out of credits: your ${dollars(trial.creditMicros)} free trial ${state}. `
@@ -432,6 +432,9 @@ function exhausted(credit: ComputeCredit, provider: string, url: string): Comput
   const renews = day(credit.to);
   const total = credit.creditMicros! + credit.topUpMicros + (credit.trial?.monthMicros ?? 0);
   const spent = `this month's ${dollars(total)} of ${BRAND} credits is used up${credit.heldMicros > 0 && credit.usedMicros < total ? ' or held by work running now' : ''}`;
+  // No monthly credit (Free with packs bought): nothing renews, and auto
+  // top-up needs a subscription's saved card.
+  if (!credit.creditMicros) return new ComputeCreditExhausted(`Out of credits: ${spent}. Add credits in ${billing}, or ${own}.`);
   return new ComputeCreditExhausted(`Out of credits: ${spent}. `
     + `Add credits or turn on auto top-up in ${billing}, or ${own}. They renew on ${renews}.`);
 }

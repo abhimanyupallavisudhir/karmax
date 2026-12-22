@@ -141,14 +141,14 @@ describe('changing storage packs', () => {
     const store = await Store.create(':memory:', { hosted: true });
     const organization = await store.createOrganization({ name: 'Free', ownerUserId: 'owner' });
     const billing = new SubscriptionBillingService(store, new FakeSubscriptionProvider(), true);
-    await expect(billing.storagePacks(organization.id, 1, 'free-packs')).rejects.toThrow(/need a paid plan/);
+    await expect(billing.storagePacks(organization.id, 1, 'free-packs')).rejects.toThrow(/^storage packs need a plan: choose Individual or Team first$/);
     await billing.gift(organization.id, 'team', 'user:operator', 'gift-no-packs');
     await expect(billing.storagePacks(organization.id, 1, 'gift-packs')).rejects.toThrow(/at checkout/);
     await store.close();
 
     const f = await subscribed('team');
     await f.update('canceled');
-    await expect(f.billing.storagePacks(f.organization.id, 1, 'canceled-packs')).rejects.toThrow(/need a paid plan/);
+    await expect(f.billing.storagePacks(f.organization.id, 1, 'canceled-packs')).rejects.toThrow(/^storage packs need a plan: choose Individual or Team first$/);
     await f.store.close();
 
     const unpriced = await subscribed('team');
@@ -580,7 +580,7 @@ describe('packs beside a gifted plan', () => {
     const provider = new FakeSubscriptionProvider();
     const billing = new SubscriptionBillingService(store, provider, true);
     await expect(billing.checkoutPacks(organization.id, { storagePacks: 1 }, urls, 'free-pack-checkout'))
-      .rejects.toThrow(/choose Individual or Team first/);
+      .rejects.toThrow(/^storage packs need a plan: choose Individual or Team first$/);
     await store.close();
 
     const f = await gifted('team');

@@ -112,7 +112,9 @@ export async function notifyComputeCredit(deps: {
     const notice = { month: day(credit.from).slice(0, 7), stage, usedMicros: credit.usedMicros,
       creditMicros: (credit.creditMicros ?? 0) + credit.topUpMicros + (credit.trial?.monthMicros ?? 0), renewsAt: credit.to,
       // Only a free trial's credit: it does not renew.
-      ...(credit.trial && !credit.creditMicros && !credit.topUpMicros ? { trial: true } : {}),
+      ...(credit.trial && !credit.creditMicros && !credit.topUpMicros ? { trial: true }
+        // Only packs bought (Free): nothing renews, and auto top-up needs a subscription.
+        : !credit.creditMicros ? { prepaidOnly: true } : {}),
       ...(state.hibernateAt !== undefined ? { hibernateAt: state.hibernateAt, computers: disks.length } : {}),
       ...(hibernated ? { computers: hibernated } : {}) };
     const fresh = await store.syncComputeInbox(organization.id, owners, notice, now);
@@ -134,13 +136,15 @@ const LOST = 'Their repositories\' files and uncommitted changes are saved and c
   + 'files Git ignores (installed dependencies, build output, caches) are deleted.';
 
 export function computeNoticeEmail(organization: string, site: string, notice: { stage: ComputeNoticeStage; usedMicros: number;
-  creditMicros: number; renewsAt: number; hibernateAt?: number; computers?: number; trial?: boolean }, planUrl?: string): { subject: string; text: string } {
+  creditMicros: number; renewsAt: number; hibernateAt?: number; computers?: number; trial?: boolean; prepaidOnly?: boolean },
+  planUrl?: string): { subject: string; text: string } {
   // `planUrl`: the organization's Plan & billing (creditsUrl), where credits are added.
   const manage = planUrl ? `\n\n${notice.trial ? 'Choose a plan' : 'Add credits'}: ${planUrl}` : '';
   const computers = (n = 0) => `${n} parked computer${n === 1 ? '' : 's'}`;
   const add = notice.trial ? 'choose a plan in Plan & billing, or connect your own provider account in Settings → Computers'
+    : notice.prepaidOnly ? 'add credits or choose a plan in Plan & billing, or connect your own provider account in Settings → Computers'
     : 'add credits, turn on auto top-up or change the plan in Plan & billing, or connect your own provider account in Settings → Computers';
-  const renews = notice.trial ? '' : ` The credits renew on ${day(notice.renewsAt)}.`;
+  const renews = notice.trial || notice.prepaidOnly ? '' : ` The credits renew on ${day(notice.renewsAt)}.`;
   if (notice.stage === 'hibernated') return {
     subject: `${organization}'s parked ${site} computers were hibernated`,
     text: `${organization} is out of ${site} credits, so its ${computers(notice.computers)} ${notice.computers === 1 ? 'was' : 'were'} hibernated: `
@@ -158,6 +162,11 @@ export function computeNoticeEmail(organization: string, site: string, notice: {
     subject: `${organization}'s free ${site} trial is over`,
     text: `${organization}'s free trial of ${site}'s computers is used up or has ended. `
       + `Tasks on ${site}'s computers wait until there is more: ${add}.${disks}${manage}`,
+  };
+  if (notice.prepaidOnly) return {
+    subject: `${organization} has used its ${site} credits`,
+    text: `${organization} has used its ${dollars(notice.creditMicros)} of ${site} credits. `
+      + `Tasks on ${site}'s computers and AI models wait until there are more: ${add}.${disks}${manage}`,
   };
   return {
     subject: `${organization} has used this month's ${site} credits`,

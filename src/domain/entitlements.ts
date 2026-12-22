@@ -29,11 +29,13 @@ const GIB = 1024 ** 3;
 
 /** A storage pack adds managed storage, billed monthly per pack on a
  * subscription. Buying one needs a plan, paid or gifted: a Free organization
- * chooses a plan first. */
+ * chooses a plan first (SPEC §16.2: on Free, $4 for 100 GB would undercut
+ * Individual). Credit packs (COMPUTE_PACK) need no plan. */
 export const STORAGE_PACK = Object.freeze({ bytes: 100 * GIB, monthlyPriceCents: 400 });
 
 /** A credit pack is prepaid compute credit, bought once (by hand, or by auto
- * top-up: the same thing) and charged at once: `priceCents` before tax buys
+ * top-up: the same thing) and charged at once, on any plan, Free included
+ * (owner's decision, 2026-12-21/22): `priceCents` before tax buys
  * `creditMicros` of credit at tavya's prices, usable until used or
  * `expiryMonths` after it was paid for (wiki features/managed-compute §
  * Prepaid credit). Every price tavya shows is before tax, as here. */

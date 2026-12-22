@@ -17,8 +17,9 @@ import { COMPUTE_LOW_MICROS, computeCredit, computeMonth, prepaidExpiry } from '
  * A purchase is a row written before the provider is asked, so a lost answer
  * is settled from the provider's records and never charged twice; an
  * Idempotency-Key replays the purchase it made. With a subscription, it is a
- * one-time charge to the saved payment method; without one (a gifted plan
- * alone), or when the bank wants the payer there, a checkout of its own. */
+ * one-time charge to the saved payment method; without one (Free, or a gifted
+ * plan alone), or when the bank wants the payer there, a checkout of its own
+ * that creates no subscription. */
 export const COMPUTE_TOP_UP = {
   /** One auto top-up is one pack. */
   amountCents: COMPUTE_PACK.priceCents,
