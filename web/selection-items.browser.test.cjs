@@ -76,6 +76,9 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
+    // The same day as the conversation: the console shows a bare time for today's steps and a date otherwise,
+    // so the expected lines below hold on any day the suite runs (it failed every run from 2026-12-22 on).
+    await page.clock.setFixedTime(new Date(at(30)));
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await page.goto('https://tavya.io/org/research');
