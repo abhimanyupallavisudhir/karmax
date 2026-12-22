@@ -223,9 +223,11 @@ class PipeConnection {
 
 // One debugger for the driver (src: browser-extension/driver.js), for every tavya browser this process runs
 // (one per account): tab ids are unique across them, and each knows its browser and its CDP session.
+// Set on the driver when a browser launches, never at import: importing this module (the CLI's config does,
+// for tavyaConfigDir) must leave the shared driver as it was.
 const routes = new Map();
 let nextTab = 1;
-cdp.useDebugger({
+const relayDebugger = {
   async attach({ tabId }) {
     const tab = routes.get(tabId);
     if (!tab) throw new Error('No such tab');
@@ -247,7 +249,7 @@ cdp.useDebugger({
     if (!tab?.sessionId) throw new Error('Not attached to the tab');
     return tab.browser.cdp.send(method, params, tab.sessionId);
   },
-});
+};
 
 // ── the browser ─────────────────────────────────────────────────────────────
 /**
@@ -345,6 +347,7 @@ export class LocalBrowser {
   }
 
   async launch(chrome) {
+    cdp.useDebugger(relayDebugger);
     const { profile, title = 'tavya' } = this.options;
     this.heldSaid = undefined;
     this.holder = undefined;
