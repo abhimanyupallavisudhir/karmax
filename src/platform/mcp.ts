@@ -165,7 +165,8 @@ export interface PlatformOps {
  * error can say *why* (403 escalate, 404 retry with another id, 5xx back off).
  */
 export class PlatformHttpError extends Error {
-  constructor(public status: number, message: string) {
+  /** A 403's refused capability (the gateway's `missing`), as the caller asks for it. */
+  constructor(public status: number, message: string, readonly missing?: string) {
     super(message);
     this.name = 'PlatformHttpError';
   }
@@ -299,7 +300,8 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     // capability) from 404 (wrong id — retry with a different one) from 5xx
     // (transient — back off). Flattening everything to the message alone made
     // every failure look the same.
-    if (!res.ok) throw new PlatformHttpError(res.status, (body as any)?.error || `HTTP ${res.status}`);
+    if (!res.ok) throw new PlatformHttpError(res.status, (body as any)?.error || `HTTP ${res.status}`,
+      typeof (body as any)?.missing === 'string' ? (body as any).missing : undefined);
     return body;
   };
   return {
@@ -465,8 +467,12 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         : typeof (e as { status?: unknown })?.status === 'number' ? (e as { status: number }).status : undefined;
       // In plain words: never a failed command line nor one of the server's folders.
       const said = publicErrorMessage(String((e as Error)?.message ?? e), [paths().home, paths().content, os.tmpdir(), process.cwd()]);
+      // An MCP caller is a model (an agent, or a person's AI client): it is told the capability to ask for,
+      // never more of the place than the words already say.
+      const refused = e instanceof CapabilityError || e instanceof PlatformHttpError ? e.missing : undefined;
+      const missing = refused && !said.includes(refused) ? ` (needs ${refused})` : '';
       const msg = e instanceof CapabilityError || status === 403
-        ? `permission denied: ${said}`
+        ? `permission denied: ${said}${missing}`
         : `error${status ? ` (HTTP ${status})` : ''}: ${said}`;
       return { content: [{ type: 'text' as const, text: msg }], isError: true };
     }

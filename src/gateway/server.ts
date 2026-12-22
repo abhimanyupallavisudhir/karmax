@@ -3826,7 +3826,7 @@ export class Gateway {
         // learns nothing of it — not its name, not that it exists: the answer a
         // missing one gets (wiki features/public-projects § Zero leakage).
         if (!(await this.maySee(token, authRecord, callerIdentity.humanSubject?.userId ?? session.userId, requestedScope))) return this.json(res, 404, { error: 'Not found' });
-        return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord, token) });
+        return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord, token), missing: required });
       }
       if (checked.ok && checked.record) {
         authRecord = checked.record;
@@ -13431,6 +13431,8 @@ export class Gateway {
       if (e instanceof CapabilityError) void this.requestAuditors.get(req)?.(e).catch(() => { /* the answer matters more than its record */ });
       if (declared && !(e instanceof URIError)) return this.json(res, declared, { error: (e as Error).message,
         ...(code ? { code: String(code) } : {}), ...(e instanceof AuthorizationGrantError ? e.gap : {}),
+        // The capability refused, as an agent asks for it (request_permission); the words are for people.
+        ...(e instanceof CapabilityError && e.missing ? { missing: e.missing } : {}),
         // A start refused because the computer now costs more: the new quote, to show.
         ...(e instanceof ComputeQuoteChanged ? { route: e.route } : {}) });
       throw e;
@@ -16682,7 +16684,7 @@ export class Gateway {
       // changes nothing yet, and asks what the top-level data it may come to hold will: project:settings:write.
       const capability = edits?.kind === 'repository' ? `merge-into:${edits.branch}` : 'project:settings:write';
       if (!(await this.authz.check(token, capability, scope)).ok)
-        return { error: `Sharing this to edit needs permission to change it yourself (${capability}).`, status: 403 };
+        return { error: 'Sharing this to edit needs permission to change it yourself.', status: 403 };
     }
     return { path: filePath, kind: node.kind === 'directory' ? 'folder' : 'file', data };
   }

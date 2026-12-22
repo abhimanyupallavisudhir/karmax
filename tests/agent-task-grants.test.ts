@@ -38,8 +38,10 @@ async function fixture() {
     start: async (_type: unknown, options: { workflowId: string }) => { started.push(options.workflowId); return {}; },
   } } as any;
   const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization });
+  tokens.connectIdentitySessions(async () => true); // every test sign-in is live
+  // A person's sign-in (it names its session), as the console mints it.
   const human = async (userId: string) => (await tokens.mintPrincipal(`user:${userId}`,
-    await authorization.capabilities(`user:${userId}`, project.id, organization.id), project.id, undefined, organization.id)).token;
+    await authorization.capabilities(`user:${userId}`, project.id, organization.id), project.id, undefined, organization.id, `session-${userId}`)).token;
   const vault = new VaultItems(store, undefined, undefined, organization.id);
   const login = await vault.save({ type: 'login', label: 'Stripe dashboard', domains: ['stripe.com'] });
   const cap = `use-credential:item:${login.id}`;

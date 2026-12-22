@@ -225,7 +225,7 @@ describe.each(storeBackends)('a task\'s human delegation ($name)', ({ open }) =>
     // Being able to create tasks there is not enough to stop someone else's automation.
     for (const caps of [['task:read'], ['task:read', 'task:create', 'task:signal'], ['task:read', 'task:create', 'task:manage-own']]) {
       expect(await api.taskDelegationState(await person('carol', caps), series.id)).toEqual({ active: true, revocable: false });
-      await expect(api.revokeTaskDelegation(await person('carol', caps), series.id)).rejects.toThrow(/task:edit/);
+      await expect(api.revokeTaskDelegation(await person('carol', caps), series.id)).rejects.toMatchObject({ missing: 'task:edit' });
     }
     expect((await store.humanDelegationRow(delegation.id))?.revokedAt).toBeUndefined();
 
