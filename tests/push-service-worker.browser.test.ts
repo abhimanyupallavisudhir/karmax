@@ -1,8 +1,10 @@
 // #1546: the real service worker (web/service-worker.js) in Chromium, fed by
 // the real push adapter through a stand-in push service: a task shows one
-// notification, replaced by its next; it closes when the task is answered on
-// another device ({close: tag}), when a later push finds it no longer unread
-// (a close that never arrived), and when it is read in this console.
+// notification, replaced by its next; once the task is answered on another
+// device it closes when a later push finds it no longer unread, and when a
+// tavya page reads the inbox here. The server sends browsers no silent close
+// (#1673: once Chrome's silent budget is spent, it posts "This site has been
+// updated in the background" in its place).
 //
 // Notifications need full Chromium in its new headless mode (`channel:
 // 'chromium'`); the headless shell shows none.
@@ -105,13 +107,17 @@ it('one notification per task, replaced by its next, closed once answered anywhe
     await ask(billing.id, 'card');
     await expect.poll(async () => (await shown(page)).map((n) => n.tag)).toEqual([`tavya:${deploy.id}`, `tavya:${billing.id}`].sort());
 
-    // Answered on another device: the server closes it here.
+    // Answered on another device, with no tavya page open here (one would read the inbox and close it):
+    // no silent push closes it (that would spend Chrome's budget).
+    await page.goto(`${g.url}/app.webmanifest`);
     await g.store.markInbox(user.id, (await row(deploy.id)).id, false);
+    const sent = received.length;
     expect(await push.sweepClears()).toBe(1);
-    expect(received.at(-1)).toMatchObject({ close: `tavya:${deploy.id}` });
-    await expect.poll(async () => (await shown(page)).map((n) => n.tag)).toEqual([`tavya:${billing.id}`]);
+    expect(received).toHaveLength(sent);
+    await page.waitForTimeout(PUSH_SETTLE_MS);
+    expect((await shown(page)).map((n) => n.tag)).toEqual([`tavya:${deploy.id}`, `tavya:${billing.id}`].sort());
 
-    // A close that never came (the device was offline): the next push finds it read and closes it.
+    // The next push finds both read (one more answered meanwhile) and closes them.
     await g.store.markInbox(user.id, (await row(billing.id)).id, false);
     const report = await task('Send the report');
     await ask(report.id, 'login');

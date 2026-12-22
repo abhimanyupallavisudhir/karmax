@@ -52,7 +52,7 @@ global.storeApp = () => false;
 // Not an iPhone Safari tab (push-and-voice.browser.test.ts covers that line).
 global.homeScreenForPush = () => false;
 for (const name of ['urgencyRank', 'notifyPrefs', 'setNotifyPref', 'inboxArrivals', 'inboxListedAt', 'arrivalGroup', 'announceInbox',
-  'notificationSoundPrefs', 'siteName', 'showSystemNotification', 'unlockNotificationAudio', 'inboxEventChanges', 'playNotificationSound', 'inboxRowLabel', 'inboxTitle', 'policyTip', 'notificationsCard']) eval(extractFn(name));
+  'notificationSoundPrefs', 'siteName', 'notifyLevel', 'unlockNotificationAudio', 'inboxEventChanges', 'playNotificationSound', 'inboxRowLabel', 'inboxTitle', 'policyTip', 'notificationsCard']) eval(extractFn(name));
 Object.assign(global, require('../tests/helpers/console-glossary.cjs')(policyTip));
 
 let pass = 0;
@@ -62,21 +62,24 @@ const ok = (condition, message) => condition ? pass++ : (fail++, console.error('
 // ── defaults ────────────────────────────────────────────────────────────────
 const defaults = notifyPrefs();
 ok(defaults.critical.visual && URGENCY_LEVELS.filter((x) => x !== 'critical').every((x) => !defaults[x].visual), 'only critical shows in-app by default');
-ok(defaults.critical.notify && defaults.critical.sound, 'critical both notifies and sounds by default');
-ok(defaults.high.notify && !defaults.high.sound, 'high notifies quietly by default');
-ok(!defaults.normal.notify && !defaults.normal.sound, 'normal is silent by default');
-ok(!defaults.low.notify && !defaults.low.sound, 'low is silent by default');
-ok(URGENCY_LEVELS.every((level) => defaults[level]), 'every urgency level has a behaviour');
+ok(defaults.critical.sound && !defaults.high.sound && !defaults.normal.sound && !defaults.low.sound, 'only critical sounds by default');
+ok(URGENCY_LEVELS.every((level) => defaults[level] && !('notify' in defaults[level])), 'every level has a behaviour, and Notify is not this browser\'s');
 
 // ── the person's choices survive, one level at a time ───────────────────────
 setNotifyPref('normal', 'sound', true);
 ok(notifyPrefs().normal.sound === true, 'a changed behaviour is remembered');
-ok(notifyPrefs().normal.notify === false, 'the other behaviour of that level is untouched');
-ok(notifyPrefs().critical.notify === true, 'and the other levels keep their defaults');
-setNotifyPref('critical', 'notify', false);
-ok(notifyPrefs().critical.notify === false, 'a default can be turned OFF, not just on');
-setNotifyPref('critical', 'notify', true);
+ok(notifyPrefs().normal.visual === false, 'the other behaviour of that level is untouched');
+ok(notifyPrefs().critical.sound === true, 'and the other levels keep their defaults');
+setNotifyPref('critical', 'sound', false);
+ok(notifyPrefs().critical.sound === false, 'a default can be turned OFF, not just on');
+setNotifyPref('critical', 'sound', true);
 setNotifyPref('normal', 'sound', false);
+// #1673 migration: a browser's old System choice is dropped on first read, and its Sound and In app stay.
+store.set('karmax-notify', JSON.stringify({ normal: { notify: true, sound: true }, high: { notify: false, visual: true } }));
+const migrated = notifyPrefs();
+ok(!JSON.parse(store.get('karmax-notify')).normal.hasOwnProperty('notify') && !store.get('karmax-notify').includes('notify'), 'the old System choice is gone from this browser');
+ok(migrated.normal.sound && migrated.high.visual && !('notify' in migrated.normal), 'its Sound and In app choices stay');
+store.delete('karmax-notify');
 
 // ── arrivals ────────────────────────────────────────────────────────────────
 const item = (id, urgency, unread = true) => ({ id, urgency, unread, kind: 'escalated', createdAt: 1,
@@ -111,22 +114,22 @@ ok(!inboxEventChanges({ type: 'agent.output' }), 'streaming tokens do not reload
 
 // ── what announcing does ────────────────────────────────────────────────────
 (async () => {
-// The page's popup resolves once shown (through the service worker where there is one: none here).
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 global.desktopShell = () => false;
 global.inboxItemRoute = () => null;
-global.pageAlertState = () => ({ visible: true, focused: true });
-global.systemNotifications = new Map();
+let visible = true;
+global.pageAlertState = () => ({ visible, focused: visible });
 const receipts = [];
 global.alertReceipts = (list) => receipts.push(...list);
-global.showVisualNotification = () => {};
-const shown = [];
-const blips = [];                                   // one entry per tone actually started
-global.Notification = function (title, options) {
-  shown.push({ title, ...options });
-  this.close = () => {};
-};
+const banners = [];
+global.alertsHere = new Set();
+global.showVisualNotification = (shown) => banners.push(shown.id);
+// #1673: a page posts no OS notification of its own: the server's ring is the only one.
+const posted = [];
+global.Notification = function (title, options) { posted.push({ title, ...options }); this.close = () => {}; };
 global.Notification.permission = 'granted';
+global.navigator = { serviceWorker: { getRegistration: async () => ({ showNotification: async (title) => posted.push({ title }) }) } };
+const blips = [];                                   // one entry per tone actually started
 const audioContext = () => ({
   currentTime: 0,
   resume() {},
@@ -140,54 +143,49 @@ const audioContext = () => ({
 });
 global.window = { focus: () => {}, AudioContext: function () { return audioContext(); } };
 
-announceInbox([item('a', 'critical'), item('b', 'high'), item('c', 'low')]);
+// The server marks the rows at the person's Notify levels (`notify`); here critical and high.
+const asked = (id, urgency) => ({ ...item(id, urgency), ...(['critical', 'high'].includes(urgency) ? { notify: true } : {}) });
+announceInbox([asked('a', 'critical'), asked('b', 'high'), asked('c', 'low')]);
 await settle();
-ok(shown.map((n) => n.title).join(',') === 'Task a,Task b', 'critical and high pop up; low does not');
-ok(shown[0].requireInteraction === true && shown[1].requireInteraction === false,
-  'only a critical popup waits to be dismissed');
-ok(shown[0].silent === true, 'native sound cannot override the sound preference');
-// #1546: no shouted level ("CRITICAL ·" reads like a scam); the popup says what its push says, under the task's tag.
-ok(!/CRITICAL|HIGH/.test(shown[0].body), 'a popup does not shout its level');
-ok(shown[0].tag === 'a', 'without the server\'s words a popup is tagged with its ask');
-shown.length = 0;
-await showSystemNotification({ ...item('w', 'high'), alert: { title: 'Approve SSH key use for #9', body: 'Deploy the site', tag: 'tavya:task_9' } });
-ok(shown[0].title === 'Approve SSH key use for #9' && shown[0].body === 'Deploy the site' && shown[0].tag === 'tavya:task_9',
-  'a popup says what its push says, one per task');
-shown.length = 0;
-await showSystemNotification({ id: 'z', urgency: 'critical', kind: 'escalated' });
-ok(shown[0].title === 'tavya', 'an ask with no task title falls back to the product name, spelled right');
+ok(posted.length === 0, 'the page posts no notification, whatever the level');
+ok(banners.join(',') === 'a,b', 'in sight, Notify levels show their banner in the held ring\'s place; low does not');
 ok(blips.length === 2 && blips.every((tone) => tone === 880),
   `one sound per batch, at the loudest level that arrived (got ${blips.join(',')})`);
-shown.length = 0;
-blips.length = 0;
+banners.length = 0; blips.length = 0;
+visible = false;
+announceInbox([asked('h', 'high')]);
+ok(banners.length === 0, 'a hidden page shows no banner for a Notify level: the ring reaches the person');
+announceInbox([asked('k', 'critical')]);
+ok(banners.join(',') === 'k', 'In app (critical\'s default) shows whatever the page');
+banners.length = 0; blips.length = 0;
+announceInbox([asked('t', 'high')], new Set(['t']));
+ok(banners.join(',') === 't' && alertsHere.has('t'), 'an urgent ask about the task on screen shows there, hidden or not');
+visible = true; banners.length = 0; blips.length = 0;
+ok(notifyLevel({ kind: 'linked', urgency: 'high' }) && !notifyLevel({ kind: 'linked', urgency: 'normal' }), 'a linked account\'s high and critical asks are Notify-level');
+ok(!notifyLevel(item('x', 'critical')), 'a row the server did not mark is not');
 // pramana#231: a reply that asked nothing is news, listed in the bell and For me, never announced.
-announceInbox([{ ...item('n', 'critical'), kind: 'mentioned', actionable: false }]);
+announceInbox([{ ...asked('n', 'critical'), kind: 'mentioned', actionable: false }]);
 await settle();
-ok(shown.length === 0 && blips.length === 0, 'news neither pops up nor sounds, whatever its urgency');
-announceInbox([{ ...item('m', 'critical'), kind: 'mentioned', actionable: true }]);
-await settle();
-ok(shown.map((n) => n.title).join(',') === 'Task m', 'a mention that asks still pops up');
+ok(banners.length === 0 && blips.length === 0, 'news neither shows nor sounds, whatever its urgency');
+announceInbox([{ ...asked('m', 'critical'), kind: 'mentioned', actionable: true }]);
+ok(banners.join(',') === 'm', 'a mention that asks still shows');
 
 // A quieter batch is a quieter sound, and only if that level asked for one.
 blips.length = 0;
-announceInbox([item('d', 'high')]);
+announceInbox([asked('d', 'high')]);
 ok(blips.length === 0, 'high is silent until the person turns its sound on');
 setNotifyPref('high', 'sound', true);
-announceInbox([item('e', 'high')]);
+announceInbox([asked('e', 'high')]);
 ok(blips.join(',') === '660', 'a high ask plays one lower blip');
 setNotifyPref('high', 'sound', false);
 
-await settle();
-shown.length = 0;
-blips.length = 0;
-global.Notification.permission = 'denied';
-ok(await showSystemNotification(item('a', 'critical')) === false, 'without permission nothing is shown');
-ok(shown.length === 0, 'and no popup is constructed');
-
 // A browser with no Notification API at all must not throw on the way past.
 delete global.Notification;
-announceInbox([item('a', 'critical')]);
-ok(blips.length === 2, 'the sound still plays where popups are unsupported');
+blips.length = 0;
+announceInbox([asked('a', 'critical')]);
+ok(blips.length === 2, 'the sound still plays where notifications are unsupported');
+await settle();
+ok(posted.length === 0, 'and still nothing was posted');
 
 // Sound selection changes the generated tone and caps the playback schedule.
 store.set('karmax-notify-sound', JSON.stringify({ tone: 'soft', duration: 3 }));
@@ -209,20 +207,18 @@ for (const level of URGENCY_LEVELS) {
 ok(card.indexOf('>Critical<') < card.indexOf('>Low<'), 'levels are listed loudest first, in sentence case');
 ok(card.includes('id="notifications"'), 'the card is linkable from the inbox');
 
-// Push: a column beside Email where the installation sends it, the person's levels
-// from the server; the device switch only where this browser can receive it.
-ok(!card.includes(':push"') && !card.includes('id="push-devices"'), 'no Push column where the installation does not send push');
+// Notify: the person's levels, from the server, first; Sound and In app are this browser's.
+ok(card.indexOf('data-notify="critical:notify"') < card.indexOf('data-notify="critical:email"')
+  && card.indexOf('data-notify="critical:email"') < card.indexOf('data-notify="critical:sound"'), 'Notify, Email, then this device\'s Sound and In app');
+ok(!card.includes(':push"') && card.includes('--notify-columns:4'), 'one Notify column, no separate Push or System');
+ok(card.includes('id="push-devices"'), 'the device rows are there even where this browser cannot be notified');
 S.meta = { deliveryChannels: ['browser', 'push'] };
 S.organizationId = 'org';
-S.deliveryPreferences = { organizationId: 'org', pushUrgencies: { low: false, normal: false, high: true, critical: true } };
-const withPush = notificationsCard();
-ok(withPush.indexOf('data-notify="critical:email"') < withPush.indexOf('data-notify="critical:push"'), 'Push sits beside Email');
-ok(/data-notify="critical:push"[^>]*checked/.test(withPush) && !/data-notify="normal:push"[^>]*checked/.test(withPush), 'push levels come from the server');
-ok(withPush.includes('--notify-columns:5'), 'the grid makes room for the extra column');
-ok(!withPush.includes('id="push-devices"'), 'no device switch in a browser that cannot receive push');
-pushHere = true;
-ok(notificationsCard().includes('id="push-devices"'), 'a device switch where it can');
-S.meta = {}; S.deliveryPreferences = undefined; pushHere = false;
+S.deliveryPreferences = { organizationId: 'org', pushUrgencies: { low: false, normal: true, high: true, critical: false } };
+const fromServer = notificationsCard();
+ok(/data-notify="normal:notify"[^>]*checked/.test(fromServer) && !/data-notify="critical:notify"[^>]*checked/.test(fromServer), 'Notify levels come from the server');
+ok(!/data-notify="normal:notify"[^>]*disabled/.test(fromServer), 'and can be changed once read');
+S.meta = {}; S.deliveryPreferences = undefined;
 ok(!card.includes('>Delivery<') && !card.includes('data-delivery='),
   'unimplemented delivery preferences are not shown as notification behaviour');
 ok(!card.includes('Outcome updates for tasks I follow'),
@@ -247,8 +243,8 @@ ok(inboxRowLabel(lapsing) === 'Sign-in expires in 2 days — renew it', 'an expi
 ok(inboxRowLabel({ ...lapsing, subject: { ...lapsing.subject, reason: 'signed-out' } }) === 'Signed out — sign in again',
   'a lapsed sign-in says to sign in again');
 
-// What the page reports (#1596): the box, the sound and each popup it put up, never a test-local id.
-ok(receipts.some((r) => r.inboxId === 'a' && r.surface === 'popup' && r.outcome === 'shown'), 'a popup it put up is reported');
+// What the page reports (#1596): the box and the sound; never a popup (#1673).
+ok(!receipts.some((r) => r.surface === 'popup'), 'no popup is reported');
 ok(receipts.some((r) => r.surface === 'sound' && r.outcome === 'shown') && receipts.some((r) => r.surface === 'in-app'), 'and the sound and the box');
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

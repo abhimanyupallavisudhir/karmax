@@ -3,7 +3,7 @@
 // planned/native-apps-round-2 § contracts defines it (getPlatform 'electron',
 // TavyaSignIn, TavyaDesktop). Signed out, the app signs in through the system
 // browser to a loopback listener and hands its device token to the shell;
-// "Push to this device" registers a desktop device reached over /ws; the For-me
+// "Notify this device" registers a desktop device reached over /ws; the For-me
 // count goes to the dock badge; io.tavya.app links and the tray open pages.
 // Screens: KARMAX_SHOTS=<dir> npx vitest run tests/desktop-app.browser.test.ts
 import fs from 'node:fs';
@@ -156,7 +156,7 @@ it('notifies over the app\'s own connection, badges the For-me count, opens link
 
     // On from sign-in (#1473): the app registers its device as the console starts, and
     // Profile's switch waits for that, so it never shows off for a device about to be on.
-    await step('the app registers a desktop device by itself; Profile shows it on, and the Push column', async () => {
+    await step('the app registers a desktop device by itself; Profile shows it on, and the Notify column', async () => {
       // A slow registration (a loaded runner, CI #4370): the switch must wait for it, not paint "off".
       await page.route('**/api/user/push-subscriptions', async (route) => {
         if (route.request().method() === 'POST') await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -165,7 +165,7 @@ it('notifies over the app\'s own connection, badges the For-me count, opens link
       await page.goto(`${g.url}/profile#notifications`);
       await toggle.waitFor();
       expect(await toggle.isChecked()).toBe(true);
-      expect(await page.locator('#notifications [data-notify="critical:push"]').count()).toBe(1);
+      expect(await page.locator('#notifications [data-notify="critical:notify"]').count()).toBe(1);
       expect((await g.store.listPushSubscriptions(user.id)).map((device) => device.kind)).toEqual(['desktop']);
       expect((await g.store.listPushSubscriptions(user.id))[0]!.label).toMatch(/^tavya on (Mac|Linux)$/);
       await page.unroute('**/api/user/push-subscriptions');

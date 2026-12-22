@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BrowserDeliveryAdapter, DeliveryDispatcher } from '../src/collaboration/delivery.js';
+import { DesktopPushSockets } from '../src/collaboration/desktop-push.js';
 import { PushDeliveryAdapter } from '../src/collaboration/push-delivery.js';
 import { PresenceBoard } from '../src/collaboration/presence.js';
 import { generateVapidKeys } from '../src/collaboration/web-push.js';
@@ -16,7 +17,8 @@ import { browserKeys, decryptPush } from './helpers/web-push-reader.js';
  *
  *  - one notification per task (its tag), replaced by the next; it alerts again
  *    only when louder (`renotify`), and it is closed once nothing about the
- *    task is unread, on every device it reached;
+ *    task is unread: by a running desktop app's connection, never by a silent
+ *    push to a browser (#1673: Chrome's "updated in the background" notice);
  *  - critical rings at once; anything else waits two minutes (answered at the
  *    keyboard, it never rings), waits while the person is at a tavya page,
  *    waits out their quiet hours, and at most six ring a day;
@@ -107,8 +109,9 @@ describe.each(storeBackends)('what rings ($name)', ({ open }) => {
     const now = () => Date.now() + ahead;
     const later = (ms: number) => { ahead += ms; };
     const presence = new PresenceBoard(now);
+    const desktop = new DesktopPushSockets();
     const push = new PushDeliveryAdapter({ store, keys: async () => vapid, fetcher, publicUrl: 'https://tavya.example',
-      siteName: async () => 'tavya', now, presence: (userId) => presence.activeUntil(userId) });
+      siteName: async () => 'tavya', now, presence: (userId) => presence.activeUntil(userId), desktop });
     const dispatcher = new DeliveryDispatcher(store, { browser: new BrowserDeliveryAdapter(), push }, undefined, 1_000, undefined, 5_000, now);
     const newTask = (title: string) => store.createTask({ projectId: project.id, title, workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'owner' } });
@@ -120,7 +123,7 @@ describe.each(storeBackends)('what rings ($name)', ({ open }) => {
     };
     const row = async (taskId: string) => (await store.listInbox('owner', org.id)).find((item) => item.taskId === taskId)!;
     const rings = () => sent.filter((message) => !message.close);
-    return { store, org, project, device, sent, rings, later, now, presence, push, dispatcher, approval, newTask, row };
+    return { store, org, project, device, sent, rings, later, now, presence, desktop, push, dispatcher, approval, newTask, row };
   }
 
   it('rings critical at once and high after two minutes; normal and low never, by default', async () => {
@@ -260,24 +263,48 @@ describe.each(storeBackends)('what rings ($name)', ({ open }) => {
     } finally { await f.store.close(); }
   });
 
-  it('closes a notification on every device it reached once its task has nothing unread, once', async () => {
+  it('closes a notification once its task has nothing unread: on a running desktop app, never by a silent push to a browser', async () => {
     const f = await fixture();
     try {
+      // The person's desktop app, running: its connection takes what is sent to it.
+      const app = await f.store.savePushSubscription('owner', { kind: 'desktop', key: 'desk-key-0123456789abcdef', label: 'tavya on Mac' });
+      const onApp: Array<{ type: string; close?: string }> = [];
+      f.desktop.announce(app.id, 'owner', (message) => (onApp.push(message), true));
       const task = await f.approval('critical', 'Answer me');
       await f.dispatcher.drain();
+      expect(f.rings()).toHaveLength(1);
+      expect(onApp.filter((message) => !('close' in message))).toHaveLength(1);
       expect(await f.push.sweepClears()).toBe(0);
       expect(await f.store.openPushTags('owner')).toEqual([pushTag(task.id)]);
       // Answered on another device: read there.
       await f.store.markInbox('owner', (await f.row(task.id)).id, false);
       expect(await f.store.openPushTags('owner')).toEqual([]);
       expect(await f.push.sweepClears()).toBe(1);
-      const close = f.sent.at(-1)!;
-      expect(close).toMatchObject({ close: pushTag(task.id) });
-      // Under the ring's own Topic: a push service still holding the ring for an offline phone drops it.
-      expect(close.topic).toBe(f.rings()[0]!.topic);
+      // #1673: the browser gets nothing (a push that shows nothing spends Chrome's silent budget, and then
+      // Chrome posts its own "updated in the background"); its service worker closes it on its next push or page.
+      expect(f.sent.filter((message) => message.close)).toEqual([]);
+      expect(onApp.at(-1)).toMatchObject({ type: 'push', close: pushTag(task.id) });
+      expect(await f.push.sweepClears()).toBe(0);
+      const log = await f.store.listPushSends('owner');
+      expect(log.filter((send) => send.kind === 'clear').map((send) => send.deviceId)).toEqual([app.id]);
+      // A close is never a device's "Last alert".
+      const devices = await f.store.listPushDevices('owner');
+      expect(devices.find((device) => device.id === app.id)?.lastSend).toMatchObject({ kind: 'ring' });
+    } finally { await f.store.close(); }
+  });
+
+  it('settles a close it sends nowhere: only browsers were rung', async () => {
+    const f = await fixture();
+    try {
+      const task = await f.approval('critical', 'Answer me');
+      await f.dispatcher.drain();
+      await f.store.markInbox('owner', (await f.row(task.id)).id, false);
+      expect(await f.push.sweepClears()).toBe(1);
+      expect(f.sent.filter((message) => message.close)).toEqual([]);
       expect(await f.push.sweepClears()).toBe(0);
       const log = await f.store.listPushSends('owner');
       expect(log.map((send) => send.kind).sort()).toEqual(['clear', 'ring']);
+      expect((await f.store.listPushDevices('owner'))[0]!.lastSend).toMatchObject({ kind: 'ring', service: 'fcm.googleapis.com' });
     } finally { await f.store.close(); }
   });
 

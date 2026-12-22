@@ -409,7 +409,7 @@ describe('what agents are told', () => {
 
   it('a timed ask nobody answered: still open, named, never asked again', () => {
     expect(unansweredAskNote(45, ['form:ask-15:0'])).toBe('(Resumed: nobody has answered yet within your 45-minute limit. Your question ("form:ask-15:0") is still open: '
-      + 'the people you asked see it on this task and can answer it at any time, and their answer will reach you as a message. Do not ask it again. '
+      + 'it stays in For you for the people you asked until they answer it. Their answer will reach you as a message. Do not ask it again. '
       + 'Carry on with what you can without it; if it has changed, ask the new version with replaces: "form:ask-15:0"; if you no longer need it, withdraw it with withdraw_ask.)');
   });
 });
