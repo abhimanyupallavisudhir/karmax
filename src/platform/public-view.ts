@@ -17,6 +17,7 @@
  * saved Review artifacts, the default branches' files and the canonical wikis,
  * so anonymous traffic can never wake a sandbox or replay a history.
  */
+import { messageOrigin } from '../domain/task-asks.js';
 import { isSeries, normalizeTriggers, taskUnstarted, type ScheduleTrigger } from '../domain/triggers.js';
 import { parseQuery } from '../domain/query-language.js';
 import { evaluateQuery, pageOfResult, fieldCatalogue, type EvalResult } from '../domain/search.js';
@@ -45,9 +46,6 @@ export function publicName(name: string | undefined): string {
   const trimmed = (name ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
   return trimmed && !EMAIL.test(trimmed) ? trimmed : 'Person';
 }
-
-/** tavya's own messages, by their ids (web/app.js messageOrigin reads the same). */
-const PLATFORM_MESSAGE = /^n[0-9a-f]{8}-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate|branch-warning)-?\d+$/;
 
 /** A diff without the sections of files a public reader may not see. */
 export function publicDiff(diff: string, hidden: (rel: string) => boolean): string {
@@ -235,7 +233,7 @@ export class PublicView {
       if (author.startsWith('task:')) return { ...base, author: 'task', authorLabel: 'Another task' };
       if (author) return { ...base, author: 'person', authorLabel: 'Person' };
       // Unsigned: tavya's own notices keep no author; anything else is the task's creator.
-      return PLATFORM_MESSAGE.test(m.id) ? base : { ...base, author: 'person', authorLabel: creator };
+      return messageOrigin(m) === 'platform' ? base : { ...base, author: 'person', authorLabel: creator };
     };
     const messages = await Promise.all((view.messages ?? []).map(message));
     const transcripts = view.transcripts && await Promise.all(view.transcripts.map(async (t) => ({ role: t.role, label: t.label,
