@@ -581,6 +581,15 @@ describe('packs beside a gifted plan', () => {
     const billing = new SubscriptionBillingService(store, provider, true);
     await expect(billing.checkoutPacks(organization.id, { storagePacks: 1 }, urls, 'free-pack-checkout'))
       .rejects.toThrow(/^storage packs need a plan: choose Individual or Team first$/);
+    // On Free, credit packs are pointed to their one-time route (they need no
+    // plan), and seats alone to Team; neither borrows the other's message.
+    await expect(billing.checkoutPacks(organization.id, { computePacks: 1 }, urls, 'free-credit-checkout'))
+      .rejects.toThrow(/^credit packs are one-time now: buy them with POST …\/subscription\/credit$/);
+    await expect(billing.checkoutPacks(organization.id, { storagePacks: 1, computePacks: 1 }, urls, 'free-both-checkout'))
+      .rejects.toThrow(/^credit packs are one-time now/);
+    await expect(billing.checkoutPacks(organization.id, { seats: 1 }, urls, 'free-seat-checkout'))
+      .rejects.toThrow(/^seats are part of Team: choose Team first$/);
+    expect(provider.calls.filter((call) => call.method === 'createCheckout')).toHaveLength(0);
     await store.close();
 
     const f = await gifted('team');
