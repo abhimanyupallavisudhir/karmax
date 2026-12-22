@@ -22,7 +22,7 @@ import { isKeyRefused } from '../src/world/provider-errors.js';
  * replace, not a bug of tavya's: the hourly upkeep records it on the
  * connection (Settings → Computers shows it Failing, with the provider's
  * words; Any ranks it last) instead of reporting a tavya error (tavya-error
- * 75a4ffded305f588: andhbhakt's Hetzner token, 2026-12-22). The installation's
+ * 75a4ffded305f588: an organization's revoked Hetzner token, 2026-12-22). The installation's
  * managed account is tavya's own key, so its refusal is still reported.
  */
 const stores: Store[] = [];
