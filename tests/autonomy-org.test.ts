@@ -83,6 +83,9 @@ describe('organization presets', () => {
     expect(loosening(projectTable('delegated'), projectTable('full'))).toBe('let the project run itself');
     expect(loosening(projectTable('full'), projectTable('full', { cells: { act: 'ask' } }))).toBeUndefined();
     expect(loosening(inherit, projectTable('careful'))).toBeUndefined();
+    // …except in an organization that runs itself: its projects' questions are its judge's already. Rows still count.
+    expect(loosening(inherit, projectTable('full'), { organizationRunsItself: true })).toBeUndefined();
+    expect(loosening(projectTable('careful'), projectTable('full'), { organizationRunsItself: true })).toBe('switch to Full');
     // An organization's Full is no project running itself.
     expect(loosening(orgTable('delegated'), orgTable('full'))).toBe('switch to Full');
     // Nor does a card offer it: Project settings' own step.

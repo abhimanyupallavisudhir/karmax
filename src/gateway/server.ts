@@ -4869,7 +4869,7 @@ export class Gateway {
         (await store.setProjectMembership(project.id, { kind: 'user', userId: subject.userId }, 'owner'));
         await this.ensureProjectWiki(project, subject.userId);
         const inOrganization = (await this.auth(req, undefined, organization.id))?.apiToken ?? token;
-        return this.json(res, 200, { ...organization, project, ...(await this.autonomous(inOrganization, project.id, 'organization')) });
+        return this.json(res, 200, { ...organization, project, ...(await this.autonomous(inOrganization, project.id, 'organization', callerIdentity)) });
       }
       if (p === '/api/invitations/accept' && method === 'POST') {
         const subject = requireHumanSubject(callerIdentity);
@@ -5815,7 +5815,7 @@ export class Gateway {
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
           await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
           project = (await store.projectView(project));
-          return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
+          return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project', callerIdentity)) } : project);
         }
       }
       const runnerPools = p.match(/^\/api\/organizations\/([^/]+)\/runner-pools$/);
@@ -6638,7 +6638,7 @@ export class Gateway {
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
         await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
         project = (await store.projectView(project));
-        return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
+        return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project', callerIdentity)) } : project);
       }
       const projectAutonomyRoute = p.match(/^\/api\/projects\/([^/]+)\/autonomy$/);
       if (projectAutonomyRoute) {
@@ -13605,8 +13605,9 @@ export class Gateway {
   /** Set a just-created project up to run itself (wiki features/autonomous-projects). The
    * project stays when that fails; the answer says why, for its creator to retry
    * from the project (POST /api/projects/:id/autonomy). */
-  private async autonomous(token: string, projectId: string, scope: AutonomyScope): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
-    try { return { autonomy: await this.deps.api.makeAutonomous(token, projectId, scope) }; }
+  /** Making it run itself is a loosening (wiki features/autonomy): `identity` a person in their own session may; an agent may not. */
+  private async autonomous(token: string, projectId: string, scope: AutonomyScope, identity: CallerIdentity): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
+    try { return { autonomy: await this.deps.api.makeAutonomous(token, projectId, scope, { mayLoosen: identity.actor.kind === 'interactive-human' }) }; }
     catch (error) { return { autonomyError: error instanceof Error ? error.message : String(error) }; }
   }
 

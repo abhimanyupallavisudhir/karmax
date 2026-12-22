@@ -127,7 +127,9 @@ export class AutonomyTables {
   async change(scope: Scope, edit: (settings: AutonomySettings) => AutonomySettings | void,
     who: { by: string; via: string; mayLoosen: boolean; expectVersion?: number; force?: boolean; restoring?: boolean;
       /** An owner of the organization, interactively: may set Do on Security or Lending of an organization's or project's table. */
-      ownerDo?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
+      ownerDo?: boolean;
+      /** A project's organization runs itself: its Full is then no loosening of its own (`loosening`'s option). */
+      organizationRunsItself?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
     const key = tableKey(scope);
     // A Stop still in an older release's record is the table's first (so a Resume here ends it everywhere).
     if (who.via !== 'migration') {
@@ -147,7 +149,9 @@ export class AutonomyTables {
       // Bounded before it is judged (plausible keys, at most 300 exceptions, an agent's change at most 20 of them), then judged once.
       const problem = changeProblem(before, edited, { mayLoosen: who.mayLoosen, restoring: !!who.restoring, migrating: who.via === 'migration' });
       if (problem) throw new ValidationError(problem);
-      const looser = who.mayLoosen ? undefined : loosening(before, edited);
+      // A project with no table of its own follows its organization: judged so (its Full would make it run itself).
+      const judged = raw === undefined && !legacy && scope.kind === 'project' ? { ...before, inherit: true as const } : before;
+      const looser = who.mayLoosen ? undefined : loosening(judged, edited, { organizationRunsItself: !!who.organizationRunsItself });
       if (looser) throw new LooseningRefused(looser);
       const ownerOnly = ownerDoAdded(before, edited);
       if (ownerOnly.length && !who.ownerDo) throw new OwnerDoRefused(ownerOnly);

@@ -76,12 +76,19 @@ export async function setUpAutonomy(
     const { inherit, ...rest } = settings;
     return { ...rest, preset: 'full', cells: {}, exceptions: inherit ? [] : settings.exceptions };
   };
-  const looser = mayLoosen ? undefined : loosening(await tables.get({ kind: 'project', id: projectId }), toFull(await tables.get({ kind: 'project', id: projectId })));
+  // A project with no table of its own follows its organization (“Same as organization”).
+  const current = await tables.get({ kind: 'project', id: projectId });
+  const seen = (await tables.stored({ kind: 'project', id: projectId })) ? current : { ...current, inherit: true as const };
+  // In an organization that runs itself, its projects' questions are already its judge's: a project of it may run itself
+  // on an agent's say (its CEO makes them so), the rest of the table still judged row by row.
+  const { organizationRunsItself } = await import('./elicitation-policy.js');
+  const orgRuns = scope === 'project' && await organizationRunsItself(store, projectId);
+  const looser = mayLoosen ? undefined : loosening(seen, toFull(current), { organizationRunsItself: orgRuns });
   if (looser) throw new LooseningRefused(looser);
   // Written even when it equals the unstored default: the project then shows Full, not “Same as organization”. The
   // write judges the loosening again, inside its compare-and-set: a tightening that lands meanwhile is never overwritten.
   const full = async () => tables.change({ kind: 'project', id: projectId }, toFull,
-    { by, via: 'settings', mayLoosen, force: !(await tables.stored({ kind: 'project', id: projectId })) });
+    { by, via: 'settings', mayLoosen, organizationRunsItself: orgRuns, force: !(await tables.stored({ kind: 'project', id: projectId })) });
   const existing = await projectAutonomy(store, projectId);
   if (existing) { await full(); return existing; }
 

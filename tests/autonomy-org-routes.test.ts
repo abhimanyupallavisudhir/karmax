@@ -174,6 +174,10 @@ describe('a project’s table', () => {
   it('making a project run itself (Full) is a loosening from anything, Same as organization included: a person’s, never an agent’s (review #1460)', async () => {
     const { bearer } = await agent(['project:read', 'project:settings:write', 'task:read']);
     expect((await f.call('GET', route())).body.table).toMatchObject({ inherit: true });
+    // A project whose table was never stored too: it follows its organization, and Full would make it run itself.
+    const fresh = `/api/projects/${f.g.store ? (await f.g.store.createProject('Fresh', undefined, f.organization.id)).id : ''}/autonomy`;
+    expect((await f.call('PATCH', fresh, { bearer }, { preset: 'full' })).status).toBe(403);
+    expect((await f.call('POST', fresh, { bearer }, {})).status).toBe(403);
     expect((await f.call('PATCH', route(), { bearer }, { preset: 'full' })).status).toBe(403);
     expect((await f.call('POST', route(), { bearer }, { preset: 'full' })).status).toBe(403);
     expect((await f.call('POST', route(), { bearer }, {})).status).toBe(403);

@@ -99,7 +99,8 @@ export async function migrateAutonomyPhase4(store: Phase4Store, tables: Autonomy
           const project = { kind: 'project' as const, id: projectId };
           const stored = !!(await tables!.getStored(project));
           if (stored) continue;
-          await tables!.change(project, (before) => phase4Project(before, false), { by: 'migration', via: 'migration', mayLoosen: false, force: true });
+          // Full is a project running itself, which its record already made it: the same behaviour, now in its table.
+          await tables!.change(project, (before) => phase4Project(before, false), { by: 'migration', via: 'migration', mayLoosen: true, force: true });
           projectsFull++;
         }
         // (A crash between the two re-runs this one organization at the next boot, against the tables just written.)

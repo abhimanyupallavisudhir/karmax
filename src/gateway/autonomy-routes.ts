@@ -155,6 +155,8 @@ export class AutonomyRoutes {
   /** PATCH of an organization's or project's table: preset (or `inherit`, a project's “Same as organization”), cells, exceptions, new members. */
   private async patchScope(scope: { kind: 'organization' | 'project'; id: string }, b: Record<string, any>, who: { by: string; themself: boolean; ownerDo: boolean }) {
     const via = who.themself ? 'profile' as const : 'api' as const;
+    const organizationRunsItself = scope.kind === 'project' && !who.themself
+      && await (await import('../platform/elicitation-policy.js')).organizationRunsItself(this.deps.store, scope.id);
     return this.tables.change(scope, (draft) => {
       const next: AutonomySettings = { ...draft };
       if (scope.kind === 'project' && b.inherit === true) return normalizeSettings({ ...next, inherit: true }, scope);
@@ -170,7 +172,7 @@ export class AutonomyRoutes {
         next.newMembers = b.newMembers;
       }
       return normalizeSettings(next, scope);
-    }, { by: who.by, via: who.themself ? 'settings' : 'api', mayLoosen: who.themself, ownerDo: who.ownerDo, ...(Number.isInteger(b.version) ? { expectVersion: b.version } : {}) });
+    }, { by: who.by, via: who.themself ? 'settings' : 'api', mayLoosen: who.themself, ownerDo: who.ownerDo, organizationRunsItself, ...(Number.isInteger(b.version) ? { expectVersion: b.version } : {}) });
   }
 
   /**

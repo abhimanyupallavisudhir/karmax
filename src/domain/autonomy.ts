@@ -358,11 +358,13 @@ function exceptionsTighter(before: AutonomySettings, after: AutonomySettings, ta
  */
 /** {@link loosening}'s answer when a project starts running itself (its Full). */
 export const PROJECT_RUNS_ITSELF = 'let the project run itself';
-export function loosening(before: AutonomySettings, after: AutonomySettings): string | undefined {
+export function loosening(before: AutonomySettings, after: AutonomySettings,
+  /** The project's organization runs itself: its projects' questions are already its judge's, so a project's Full adds no loosening of its own. */
+  { organizationRunsItself = false }: { organizationRunsItself?: boolean } = {}): string | undefined {
   // A project that starts running itself (its Full: questions with no answer policy go to its judge, not people) loosens,
   // whatever it followed before — Same as organization included.
   const runsItself = (settings: AutonomySettings) => settings.scope?.kind === 'project' && settings.preset === 'full' && !settings.inherit;
-  if (runsItself(after) && !runsItself(before)) return PROJECT_RUNS_ITSELF;
+  if (!organizationRunsItself && runsItself(after) && !runsItself(before)) return PROJECT_RUNS_ITSELF;
   // A project following its organization adds nothing: any table it takes only adds limits; dropping one may loosen.
   if (before.inherit) return undefined;
   if (after.inherit) return 'follow the organization’s table';

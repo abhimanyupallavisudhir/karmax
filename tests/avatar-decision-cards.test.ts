@@ -281,7 +281,7 @@ describe('an Authorizer whose decision task fails, and a browsing relay it decid
 
 describe('the project’s Approver deciding a permission or an app request', () => {
   it('a permission request: deciding, then approved for this task with its reason, which the asking agent is told', async () => {
-    const autonomy = await api.makeAutonomous(await person('owner', shop.id), shop.id);
+    const autonomy = await api.makeAutonomous(await person('owner', shop.id), shop.id, 'project', { mayLoosen: true });
     const janes = await running('jane', 'Release 2.0');
     const asked = await api.requestPermission(await agent(janes.id, 'jane'), { capabilities: ['review:approve'], reason: 'Approve my own release review' });
     expect(asked).toMatchObject({ status: 'needs_approval', audience: [`avatar:${autonomy.avatarTaskId}`] });
@@ -300,7 +300,7 @@ describe('the project’s Approver deciding a permission or an app request', () 
   });
 
   it('an app connection request: deciding, then declined by the Authorizer on its card', async () => {
-    const autonomy = await api.makeAutonomous(await person('owner', shop.id), shop.id);
+    const autonomy = await api.makeAutonomous(await person('owner', shop.id), shop.id, 'project', { mayLoosen: true });
     const janes = await running('jane', 'Answer the shop’s mail');
     const connection = { id: 'conn_gmail', organizationId: org, toolkit: 'gmail', label: 'Gmail', projectIds: [], taskId: janes.id,
       why: 'to answer customers', status: 'requested', createdAt: Date.now(), updatedAt: Date.now() };

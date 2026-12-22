@@ -53,7 +53,12 @@ async function autonomousAccount(store: Pick<Store, 'kvGet'> & Partial<Pick<Stor
   try { projectId = (JSON.parse((await store.kvGet(CONNECTION_PREFIX + connectionId)) ?? '{}') as { ownerProjectId?: string }).ownerProjectId; }
   catch { return false; }
   if (!projectId) return false;
-  if (await runsItself(store, projectId)) return true;
+  return await runsItself(store, projectId) || await organizationRunsItself(store, projectId);
+}
+
+/** Whether `projectId`'s organization runs itself (its CEO project's autonomy, organization-wide): its projects' unset answer policies are already its judge's. */
+export async function organizationRunsItself(store: Pick<Store, 'kvGet'> & Partial<Pick<Store, 'getProject' | 'organizationCoordinatorProject'>>,
+  projectId: string): Promise<boolean> {
   const organizationId = (await store.getProject?.(projectId))?.organizationId;
   const ceo = organizationId ? await store.organizationCoordinatorProject?.(organizationId) : undefined;
   const raw = ceo && await runsItself(store, ceo.id) ? await store.kvGet(AUTONOMY_KEY(ceo.id)) : undefined;
