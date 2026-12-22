@@ -221,10 +221,13 @@ it('a critical ask from an agent-created task reaches its owner: Inbox, push and
       await expect.poll(inboxRow, { timeout: 10_000 }).toBeUndefined();
       await expect.poll(() => alert.count(), { timeout: 10_000 }).toBe(0);
       expect((await g.store.db.prepare("SELECT COUNT(*) n FROM delivery_outbox WHERE channel='push' AND state='pending'").get()) as any).toMatchObject({ n: 0 });
-      // …and the notification on his phone (#1546): a close for its tag, under the ring's own Topic.
+      // …and the notification on his phone goes when its browser next hears from tavya (its next push, a page
+      // opened there: /api/push/open-tags no longer lists it), never by a silent push (#1673: once Chrome's
+      // silent budget is spent it posts "This site has been updated in the background" in its place).
+      const before = pushed.length;
       expect(await push.sweepClears()).toBe(1);
-      expect(decrypt(pushed.at(-1)!.body, phone)).toMatchObject({ close: `tavya:${task.id}` });
-      expect(pushed.at(-1)!.headers.topic).toBe(pushed[0]!.headers.topic);
+      expect(pushed).toHaveLength(before);
+      expect(await consoleRequest<any>(context, g.url, 'GET', '/api/push/open-tags')).toMatchObject({ tags: [] });
     });
     expect(errors).toEqual([]);
   } finally {

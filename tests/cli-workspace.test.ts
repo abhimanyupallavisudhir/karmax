@@ -155,6 +155,76 @@ it('pushes commits and data, pulls them into another workspace, and refuses a st
   expect(fs.existsSync(path.join(one, 'site', 'data', 'pages', 'one.txt'))).toBe(false);
 });
 
+// The owner, 2026-12-21: a commit made on another computer reached GitHub first, so `git push` was refused and
+// tavya printed git's hints (`git pull`), and `tavya pull` only said "diverged; merge or rebase it yourself".
+it('push says to pull when GitHub is ahead; pull rebases local commits onto it, or says exactly how when it cannot', async () => {
+  const f = await fixture();
+  for (const name of ['one', 'two']) expect((await f.tavya(f.laptop, ['clone', f.project.id, name, '--no-resources', '--no-secrets'])).code).toBe(0);
+  const one = path.join(f.laptop, 'one', 'site'); const two = path.join(f.laptop, 'two', 'site');
+  const commit = async (dir: string, file: string, text: string, message: string) => {
+    fs.writeFileSync(path.join(dir, file), text);
+    await gitOrThrow(dir, ['add', '-A']);
+    await f.commit(dir, ['commit', '-qm', message]);
+  };
+  const head = async (dir: string) => (await gitOrThrow(dir, ['rev-parse', 'HEAD'])).trim();
+  const log = async (dir: string) => (await gitOrThrow(dir, ['log', '--format=%s'])).trim().split('\n');
+
+  await commit(one, 'one.txt', 'one\n', 'from one');
+  expect((await f.tavya(path.join(f.laptop, 'one'), ['push', '--no-resources'])).code).toBe(0);
+  await commit(two, 'two.txt', 'two\n', 'from two');
+  // Uncommitted work beside it: push says the exact command to commit it, from where the person is.
+  fs.writeFileSync(path.join(two, 'draft.txt'), 'draft');
+  const refused = await f.tavya(path.join(f.laptop, 'two'), ['push', '--no-resources']);
+  expect(refused.code).toBe(4);
+  expect(refused.stderr).toContain("warning: site: 1 uncommitted change not pushed; to commit them: `git -C site add -A && git -C site commit`");
+  expect(refused.stderr).toContain("tavya: site: GitHub has commits you don't have; run `tavya pull`, then `tavya push`.");
+  expect(refused.stderr).not.toMatch(/hint:|non-fast-forward|git pull/);
+
+  // Diverged with uncommitted changes: nothing is touched, and the way on is said exactly.
+  const before = await head(two);
+  const dirtyPull = await f.tavya(path.join(f.laptop, 'two'), ['pull', '--json', '--no-resources', '--no-secrets']);
+  expect(dirtyPull.code, dirtyPull.stderr).toBe(0);
+  expect(JSON.parse(dirtyPull.stdout).repositories.site).toBe('diverged');
+  expect(dirtyPull.stderr).toContain("site: GitHub has commits you don't have, and you have uncommitted changes; commit them, then pull: "
+    + '`git -C site add -A && git -C site commit && tavya pull`');
+  expect(await head(two)).toBe(before);
+
+  // Clean: pull puts the local commit on top of GitHub's, and push goes through.
+  fs.rmSync(path.join(two, 'draft.txt'));
+  const pulled = await f.tavya(path.join(f.laptop, 'two'), ['pull', '--json', '--no-resources', '--no-secrets']);
+  expect(pulled.code, pulled.stderr).toBe(0);
+  expect(JSON.parse(pulled.stdout).repositories.site).toBe('rebased (1 local commit on top)');
+  expect((await log(two)).slice(0, 2)).toEqual(['from two', 'from one']);
+  expect(fs.readFileSync(path.join(two, 'one.txt'), 'utf8')).toBe('one\n');
+  const pushed = await f.tavya(path.join(f.laptop, 'two'), ['push', '--json', '--no-resources']);
+  expect(pushed.code, pushed.stderr).toBe(0);
+  expect(JSON.parse(pushed.stdout).repositories).toEqual({ site: 'pushed', 'site-wiki': 'up to date' });
+
+  // A conflict: the rebase is undone, nothing is left half done, and the commands to resolve it by hand are given.
+  await commit(one, 'README.md', '# site from one\n', 'readme one');
+  const pulledOne = await f.tavya(path.join(f.laptop, 'one'), ['pull', '--json', '--no-resources', '--no-secrets']);
+  expect(JSON.parse(pulledOne.stdout).repositories.site, pulledOne.stderr).toBe('rebased (1 local commit on top)');
+  expect((await f.tavya(path.join(f.laptop, 'one'), ['push', '--no-resources'])).code).toBe(0);
+  await commit(two, 'README.md', '# site from two\n', 'readme two');
+  const mine = await head(two);
+  const conflict = await f.tavya(two, ['pull', '--json', '--no-resources', '--no-secrets']);
+  expect(conflict.code, conflict.stderr).toBe(0);
+  expect(JSON.parse(conflict.stdout).repositories.site).toBe('conflict');
+  expect(conflict.stderr).toContain("site: your 1 commit conflict with GitHub's; nothing was changed. To resolve by hand:\n"
+    + '  git rebase origin/main\n  # fix the conflicted files, then: git add <files> && git rebase --continue\n  tavya push');
+  expect(await head(two)).toBe(mine);
+  expect(fs.readFileSync(path.join(two, 'README.md'), 'utf8')).toBe('# site from two\n');
+  expect((await gitOrThrow(two, ['status', '--porcelain'])).trim()).toBe('');
+  expect(fs.existsSync(path.join(two, '.git', 'rebase-merge'))).toBe(false);
+
+  // Left mid-rebase by hand: pull says how to finish or undo it, and changes nothing.
+  await f.commit(two, ['rebase', 'origin/main']).catch(() => undefined);
+  expect(fs.existsSync(path.join(two, '.git', 'rebase-merge'))).toBe(true);
+  const midway = await f.tavya(two, ['pull', '--json', '--no-resources', '--no-secrets']);
+  expect(JSON.parse(midway.stdout).repositories.site).toBe('rebase in progress');
+  expect(midway.stderr).toContain('site: a rebase is in progress; finish it (`git rebase --continue`) or undo it (`git rebase --abort`), then `tavya pull`');
+}, 60_000);
+
 // An on-demand resource's versions are one snapshot per top-level folder
 // (wiki features/resource-storage). A laptop holds all of it: clone restores
 // every part, pull makes the folder exactly the version, push is split into

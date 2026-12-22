@@ -913,10 +913,16 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .notify-row .urgency-chip { justify-self:start; font-family:var(--font-ui); font-size:var(--fs-11); text-transform:none; letter-spacing:0; }
 .notify-off { display:inline-flex; align-items:center; gap:4px; }
 /* Per-urgency behaviour: one row per level, one column per behaviour. */
-.notify-grid { overflow-x:auto; display:grid; gap:2px; margin:6px 0 12px; }
-.notify-row { display:grid; grid-template-columns:90px repeat(var(--notify-columns, 4),minmax(62px,1fr)) auto; gap:12px; align-items:center; padding:7px 0; border-bottom:1px solid var(--line); }
+/* One grid for every row (subgrid), so each header sits exactly over its column's boxes
+   whatever the last column holds (the head row has no Test button). */
+.notify-grid { overflow-x:auto; display:grid; grid-template-columns:90px repeat(var(--notify-columns, 4),minmax(62px,1fr)) auto; column-gap:12px; row-gap:2px; margin:6px 0 12px; }
+.notify-row { display:grid; grid-template-columns:subgrid; grid-column:1 / -1; align-items:center; padding:7px 0; border-bottom:1px solid var(--line); }
+.notify-row > span:not(:first-child) { justify-self:center; text-align:center; }
 .notify-row:last-child { border-bottom:0; }
 .notify-head { color:var(--ink-2); font-size:var(--fs-12); font-weight:600; border-bottom:1px solid var(--line); }
+/* Which columns are yours everywhere, which this device's: a caption over each pair. */
+.notify-scope { padding:0; border-bottom:0; color:var(--ink-3); font-size:var(--fs-11); }
+.notify-scope > span:nth-child(2), .notify-scope > span:nth-child(3) { grid-column:span 2; justify-self:stretch; border-top:1px solid var(--line-strong); padding-top:3px; }
 .settings-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px 14px; }
 .organization-settings { max-width:1080px; margin:0 auto; }
 .main-inner:has(> .organization-settings) { max-width:1160px; }
@@ -1567,6 +1573,30 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
   .status-att-media { width: 84px; height: 56px; }
   .status-att-chip { height: 32px; max-width: 100%; }
 }
+/* Evidence on an ask (wiki features/task-status § Evidence on an ask): an open ask shows what it
+   asks you to decide on, in place — under its row on the card and in the Status tab, under the
+   asking message, on its For you row. */
+.todo-item:has(> .ask-evidence) { flex-wrap: wrap; }
+.todo-item > .ask-evidence, .todo-item > .status-att-out { flex-basis: 100%; }
+.todo-item > .ask-evidence { gap: 5px; padding: 3px 0 3px 21px; }
+.ask-evidence .status-att-media { width: 56px; height: 38px; border-radius: 6px; }
+.ask-evidence .status-att-chip { height: 24px; max-width: 180px; padding: 0 8px 0 6px; font-size: var(--fs-12); }
+.todo-ov-evidence { padding: 0 12px 8px 41px; }
+.todo-ov-evidence .status-att-media { width: 72px; height: 48px; border-radius: 8px; }
+.msg-evidence { margin: 10px 0 12px; gap: 8px; }
+.msg-evidence .status-att-media { width: 120px; height: 80px; border-radius: 8px; }
+.msg-evidence .status-att-chip { height: 28px; font-size: var(--fs-12h); }
+.row-decision > .row-evidence { flex-basis: 100%; }
+.row-ask[data-row-quick] + .row-ask { margin-top: -2px; }
+.alldone-evidence { gap: 5px; padding: 4px 0 2px; }
+.row-evidence .status-att-media { width: 52px; height: 34px; }
+@media (max-width: 640px) {
+  .todo-item > .ask-evidence { padding-left: 0; }
+  .ask-evidence .status-att-media, .todo-ov-evidence .status-att-media { width: 72px; height: 48px; }
+  .ask-evidence .status-att-chip { height: 32px; }
+  .todo-ov-evidence { padding-left: 33px; }
+  .msg-evidence .status-att-media { width: 96px; height: 64px; }
+}
 .status-seen-btn { flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); font-size: 12px; line-height: 1; opacity: 0; cursor: pointer; }
 .todo-item:hover .status-seen-btn, .todo-ov-item:hover .status-seen-btn, .status-seen-btn:focus-visible { opacity: 1; }
 .status-seen-btn:hover { color: var(--merged); background: var(--merged-weak); }
@@ -1642,6 +1672,38 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-picker { display: inline-flex; align-items: center; gap: 6px; }
 .status-select { padding: 3px 6px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--ink); font: var(--fs-12)/1.4 var(--font-ui); }
 .status-note-input { width: 180px; flex: none; }
+/* Artifacts (wiki features/task-status § Artifacts): the task's review info at the top of the card.
+   The card: one row of small thumbnails and chips; seen ones fold. The tab: large tiles, each with its ✓. */
+.status-artifacts .status-sh { display: flex; align-items: center; gap: 8px; }
+.status-artifacts .status-sh .status-art-fold { margin: 0 0 0 auto; }
+.status-art-strip { flex-wrap: nowrap; overflow: hidden; gap: 5px; padding: 2px 0 3px; }
+.status-art-strip .status-att-media { width: 48px; height: 32px; border-radius: 6px; }
+.status-art-strip .status-att-chip { flex: 0 1 auto; min-width: 0; max-width: 132px; }
+.status-art-strip.seen { opacity: .7; }
+.status-art-more { flex: none; padding: 0 8px; color: var(--ink-3); }
+.status-art-fold { padding: 0; }
+.status-art-ref { flex: none; padding: 0 6px; border: 0; border-radius: 999px; background: var(--tint); color: var(--ink-3); font: 500 var(--fs-11)/1.7 var(--font-ui); white-space: nowrap; cursor: pointer; }
+.status-art-ref:hover, .status-art-ref:focus-visible { background: var(--accent-weak); color: var(--accent); outline: none; }
+.status-artifacts.flash { animation: status-art-flash 1.2s ease-out; border-radius: 8px; }
+@keyframes status-art-flash { from { background: var(--accent-weak); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .status-artifacts.flash { animation: none; } }
+.todo-ov-artifacts { display: grid; gap: 6px; padding: 0 8px 10px; }
+.todo-ov-artifacts > .todo-ov-gh { display: flex; align-items: center; gap: 6px; margin: 4px 0 0; }
+.status-art-caption { color: var(--ink); font-size: var(--fs-13); line-height: 1.5; white-space: pre-line; }
+.status-art-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; align-items: start; }
+.status-art { position: relative; min-width: 0; }
+.status-art > .review-tile { width: 100%; }
+.status-art:not(.tile) { align-self: center; display: flex; align-items: center; gap: 4px; }
+.status-art-seen { position: absolute; top: 6px; right: 6px; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--ink-3); font-size: 12px; line-height: 1; box-shadow: var(--shadow); opacity: 0; cursor: pointer; transition: opacity .15s; }
+.status-art:not(.tile) .status-art-seen { position: static; flex: none; box-shadow: none; }
+.status-art:hover .status-art-seen, .status-art-seen:focus-visible { opacity: 1; }
+.status-art-seen:hover { color: var(--merged); border-color: var(--merged); }
+@media (hover: none) { .status-art-seen { opacity: .85; } }
+@media (max-width: 640px) {
+  .status-art-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .status-art:not(.tile) { grid-column: 1 / -1; }
+}
 .status-foot:empty, .status-foot[hidden] { display: none; }
 .status-foot { display: grid; gap: 8px; margin: 0 8px 12px; padding: 10px 12px 12px; border-top: 1px solid var(--line); }
 .status-foot-head { color: var(--ink-3); font-size: var(--fs-11); font-weight: 600; letter-spacing: .02em; }
@@ -1664,6 +1726,8 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 }
 .todo-done-toggle:hover { color: var(--ink); }
 .todo-alldone { display: flex; align-items: center; gap: 8px; }
+/* A Review waiting on others that the reader may confirm as a maintainer (#1704): one muted line, ellipsed on a phone. */
+.confirm-as-maintainer { display: block; align-self: center; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-12); }
 .todo-card .todo-list + .todo-alldone, .todo-card .todo-done-toggle + .todo-alldone, .todo-card .todo-group + .todo-alldone { margin-top: 8px; }
 .todo-alldone-text { color: var(--merged); font-size: var(--fs-13); font-weight: 600; }
 .todo-alldone-text::before { content: '✓ '; }
@@ -4083,6 +4147,13 @@ html[data-theme="dark"] .github-signin-btn:active,
 @media (pointer: coarse) { .mic-button { width: 40px; height: 40px; } }
 .setting-label.nowrap { width: auto; white-space: nowrap; }
 #push-devices:empty { border: 0; }
+/* "Notify this device" and the other devices: one grid (subgrid rows), so every value starts at the
+   same x, on a phone too (beside its name, never wrapped under it). */
+#push-devices { display: grid; grid-template-columns: fit-content(50%) minmax(0, 1fr) auto; column-gap: 12px; }
+#push-devices > .setting-row { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }
+#push-devices > .setting-row > .setting-label { width: auto; }
+#push-devices > .setting-row > .setting-value:empty { display: flex; }
+#push-devices > .setting-row > .setting-actions { justify-self: end; }
 .push-last-send.warn { color: var(--danger); }
 .attach-file-button:focus,
 .attach-file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
@@ -4497,8 +4568,10 @@ html[data-theme="dark"] .github-signin-btn:active,
   :is(.installation-settings, .profile-page) .setting-row:has(> .setting-value:empty) > .setting-label { width: auto; flex: 1; }
   :is(.installation-settings, .profile-page) .setting-row > .setting-value:empty { display: none; }
   /* The urgency grid fits a phone instead of scrolling sideways with no hint. */
-  .profile-page .notify-row { grid-template-columns: 58px repeat(4, minmax(38px, 1fr)) auto; gap: 6px; }
+  .profile-page .notify-grid { grid-template-columns: 58px repeat(var(--notify-columns, 4), minmax(38px, 1fr)) auto; column-gap: 6px; }
   .profile-page .notify-head { font-size: 9.5px; letter-spacing: 0; }
+  /* One light Test per row: a text control (same tap height), not a pill crowding the edge. */
+  .profile-page .notify-row .btn.sm { padding: 3px 2px; border-color: transparent; background: none; box-shadow: none; color: var(--accent); font-size: var(--fs-12); }
 }
 
 /* ── wiki (org/project skills, memories, prompts) ─────────────────────────── */
@@ -5369,6 +5442,7 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .grant-msg:empty { display: none; }
 .app-token-form .grant-limit, .app-token-form .form-row { margin: 0; }
 .app-token-once > .btn { justify-self: start; }
+.app-token-never { margin: -4px 0 0; font-size: var(--fs-12); text-align: right; }
 
 /* ── One conversation, several agents (software-dev ≥1.27) ───────────────── */
 .msg-to { font-size: var(--fs-11); color: currentColor; opacity: .72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40ch; }
@@ -5774,8 +5848,6 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .notify-grid input[type="checkbox"]:disabled { cursor:not-allowed; }
 .notify-head span[title] { cursor:help; }
 .notify-sound-options { gap:8px; }
-.notify-note { margin:10px 0 0; color:var(--ink-3); font-size:var(--fs-12); }
-#notifications > #notify-permission { margin-top:12px; }
 .section-h-action { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .section-h-action .btn { text-transform:none; letter-spacing:0; }
 .app-grants-empty { margin:0; }

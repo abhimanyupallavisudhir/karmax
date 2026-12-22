@@ -3918,6 +3918,7 @@ class EnvironmentWorld implements World {
   previewSocketTarget(port: number, requestPath: string) { return this.inner.previewSocketTarget?.(port, requestPath)
     ?? Promise.reject(new Error('world does not support preview sockets')); }
   desktopSession() { return this.inner.desktopSession?.() ?? Promise.reject(new Error('world does not support desktop sessions')); }
+  get desktop() { return this.inner.desktop ? () => this.inner.desktop!() : undefined; }
   destroy() { return this.inner.destroy(); }
 }
 

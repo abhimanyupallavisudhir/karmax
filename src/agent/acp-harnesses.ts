@@ -126,8 +126,10 @@ export function kimiSandboxCredential(content: Buffer): Buffer {
  * 78 of tavya's sandbox tools took 91 KB of it, so the model lost
  * `create_review_info` (CI, 2026-11-30, task #1098) and a task's own MCP server
  * (the browser) would cost it `pause`, `create_sub_task` or `open_pr`. This
- * keeps about 45 KB free for a task's servers. */
-export const ANTIGRAVITY_TOOL_BYTES = 36_000;
+ * keeps about 43 KB free for a task's servers (36 000 until evidence on asks,
+ * #1629, added `attachments` to pause and escalate_to_human: 1.5 KB more, so
+ * the essential tools still fit). */
+export const ANTIGRAVITY_TOOL_BYTES = 37_500;
 
 /** After the turn-local controls, the platform tools a harness with a small
  * budget gets first; `platform_request` reaches every other operation. */

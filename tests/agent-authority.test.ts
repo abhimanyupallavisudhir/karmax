@@ -64,6 +64,9 @@ describe('agent authority specs', () => {
       .toEqual({ authorization: { level: 'viewer', scope: 'projects', projectIds: ['p'] }, paymentPolicy: { cardIds: ['c'], budget: 500, currency: 'usd' } });
     expect(() => normalizeAgentAuthority({ capabilities: ['*'] })).toThrow(/unknown/);
     expect(() => normalizeAgentAuthority({ credentialGrants: ['task:create'] })).toThrow(/use-credential/);
+    expect(() => normalizeAgentAuthority({ credentialGrants: ['use-credential:*'] })).toThrow(/use-credential/);
+    expect(normalizeAgentAuthority({ credentialGrants: ['vi_abc', 'use-credential:item:vi_abc'] }))
+      .toEqual({ credentialGrants: ['use-credential:item:vi_abc'] });
     expect(() => normalizeAgentAuthority({ paymentPolicy: { budget: -1 } })).toThrow(/budget/);
   });
 

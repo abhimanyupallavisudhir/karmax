@@ -49,6 +49,13 @@ export const WITHDRAW_ASK = 'Take back something this task asked of people and n
 export const ASK_ONCE = 'Ask once: an unanswered question or request stays open, visible to the people asked, until they answer it — '
   + 'never send it again. If it changed, replace it (replaces: its id); if you no longer need it, withdraw it (withdraw_ask).';
 
+/** The one rule for evidence on a decision (pause, escalate_to_human, update_status, the prompts; wiki features/task-status § Evidence on an ask). */
+export const ASK_EVIDENCE = 'When you ask a person to decide something, attach the evidence (screenshots, a report) to the ask itself (attachments), not to a work item.';
+
+/** `attachments` on pause and escalate_to_human. */
+export const ASK_ATTACHMENTS = 'Evidence shown with the question: open/run actions as on update_status items (a file is saved now). '
+  + 'With replaces, omitted carries the old question\'s over; [] none.';
+
 /** How a credential given in a turn's environment reaches it (request_credential and list_credentials, both tool surfaces; #1316). */
 export const TURN_CREDENTIALS = 'A credential given in your environment (an .env bag, an API key under its envVar, an SSH key as the file its envVar names) '
   + 'is written only when a turn starts: granted says `available` — this_turn (it is set now) or next_turn (end this turn with pause(1); your next turn has it) — and `next`. '

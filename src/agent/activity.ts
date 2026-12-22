@@ -1,4 +1,6 @@
 import type { AgentActivity } from '../domain/types.js';
+import { desktopActionTitle, isDesktopTool } from './desktop-tool.js';
+import { isToolOutput } from './tool-output.js';
 
 const LIMIT = 1600;
 /**
@@ -20,6 +22,10 @@ const SECRET_PAIR = new RegExp(
 
 function clean(value: unknown, depth = 0): unknown {
   if (depth > 3) return '…';
+  // A screenshot a tool returned (MCP image content, a {text, images} answer,
+  // an API image block): never base64 in the timeline.
+  if (isImagePart(value)) return '[screenshot]';
+  if (isToolOutput(value)) return clean(value.text, depth);
   if (Array.isArray(value)) return value.slice(0, 12).map((v) => clean(v, depth + 1));
   if (value && typeof value === 'object') {
     return Object.fromEntries(
@@ -30,6 +36,14 @@ function clean(value: unknown, depth = 0): unknown {
   }
   if (typeof value === 'string') return redactString(value);
   return value;
+}
+
+const isImagePart = (value: unknown): boolean => !!value && typeof value === 'object' && !Array.isArray(value)
+  && ['image', 'inputImage', 'input_image'].includes(String((value as { type?: unknown }).type));
+
+/** The timeline title of a tool call: the desktop tool's in words (wiki features/computer-use), else its name. */
+export function toolTitle(name: string, input: unknown): string {
+  return isDesktopTool(name) ? desktopActionTitle(input) : name;
 }
 
 /**
@@ -287,7 +301,7 @@ export function codexItemActivity(item: any, phase: AgentActivity['phase']): Age
       const name = [item.server ?? item.namespace, item.tool].filter(Boolean).join(' · ') || 'Tool call';
       // Suppress the detail entirely for credential-bearing tools (see SECRET_TOOL_NAMES).
       const detail = toolActivityDetail(item.tool ?? name, failed ? item.error?.message ?? item.error : item.arguments);
-      return { id, kind: 'tool', phase: failed ? 'failed' : phase, title: name, ...(detail ? { detail } : {}) };
+      return { id, kind: 'tool', phase: failed ? 'failed' : phase, title: isDesktopTool(item.tool) ? desktopActionTitle(item.arguments) : name, ...(detail ? { detail } : {}) };
     }
     case 'collabAgentToolCall':
     case 'subAgentActivity': {
@@ -326,7 +340,7 @@ export function claudeToolActivity(block: any, phase: AgentActivity['phase'], re
     id: String(block?.id ?? block?.tool_use_id ?? `${name}-tool`),
     kind: command ? 'command' : isFile ? 'file' : /^(Task|Agent)$/i.test(name) ? 'subagent' : /search|fetch/i.test(name) ? 'search' : 'tool',
     phase,
-    title: command ?? (isFile && typeof input?.file_path === 'string' ? `${name} ${input.file_path}` : name),
+    title: command ?? (isFile && typeof input?.file_path === 'string' ? `${name} ${input.file_path}` : toolTitle(name, input)),
     ...(detail ? { detail } : {}),
   };
 }
