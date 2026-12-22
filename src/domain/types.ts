@@ -1790,7 +1790,22 @@ export interface Message {
    * (src/domain/task-asks.ts). A form in any agent message is a question by itself.
    */
   asks?: true;
+  /**
+   * The evidence a person needs to decide an ask (`attachments` on pause and
+   * escalate_to_human; wiki features/task-status § Evidence on an ask): files
+   * saved when asked, pages and commands, shown with the question wherever it
+   * shows. Kept after it is answered, replaced or withdrawn.
+   */
+  attachments?: AskAttachment[];
 }
+
+/**
+ * What an agent attaches to an ask or a Status item (wiki features/task-status
+ * § Attachments): a Review action's shape — `open` a file of its world or a
+ * web page, `run` a command in its world. A file is saved when attached
+ * (`artifact`: its saved copy's id), so it keeps showing what it showed then.
+ */
+export type AskAttachment = Pick<ReviewAction, 'label' | 'command' | 'server' | 'openUrls' | 'target' | 'artifact'> & { kind: 'open' | 'run' };
 
 /**
  * A provider-neutral item in an agent turn. Codex app-server and the Claude
@@ -2853,7 +2868,9 @@ export interface AgentWait {
    * a sub-task's parent, a configured Responder, or its creator),
    * and `minutes`, when given, becomes the deadline after which the agent
    * carries on without it. `message` defaults to the turn's final response. */
-  needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency; /** What a ringing notification says (scrubbed; src/domain/alert-text.ts). */ headline?: string };
+  needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency; /** What a ringing notification says (scrubbed; src/domain/alert-text.ts). */ headline?: string;
+    /** The evidence the person decides on, already saved (Message.attachments). */
+    attachments?: AskAttachment[] };
 }
 
 /** A child-agent's explicit request up to its parent (the `raise_to_parent` tool). */
