@@ -2,7 +2,8 @@
 // against a real hosted gateway: a mic in the new-task prompt and the task's
 // message box only where the browser recognises speech; dictation fills the
 // field (interim words first) and stays editable; ⌘/Ctrl+⇧S toggles it. Push:
-// a Push column beside Email, and "Push to this device", which asks for the
+// the person's Notify column beside Email (#1673: one setting for every OS
+// notification), and "Notify this device", which asks for the
 // browser's permission only when switched on and registers the device with the
 // server — the browser's speech and push services are stand-ins here.
 // Screens: KARMAX_SHOTS=<dir> npx vitest run tests/push-and-voice.browser.test.ts
@@ -410,15 +411,15 @@ it('turns push on for this device from the notification settings, asking permiss
     const toggle = page.locator('#push-this-device');
     const card = page.locator('#notifications');
 
-    await step('a Push column beside Email, and the device switch, off', async () => {
+    await step('Notify first, beside Email, and the device switch, off', async () => {
       await page.goto(`${g.url}/profile#notifications`);
       await toggle.waitFor();
       expect(await toggle.isChecked()).toBe(false);
       const heads = await card.locator('.notify-head > span').allInnerTexts();
-      expect(heads.map((text) => text.split('\n')[0]!.trim()).slice(4, 6)).toEqual(['Email', 'Push']);
-      // The person's defaults: high and critical are pushed.
-      await expect.poll(() => card.locator('[data-notify="critical:push"]').isChecked()).toBe(true);
-      expect(await card.locator('[data-notify="normal:push"]').isChecked()).toBe(false);
+      expect(heads.map((text) => text.split('\n')[0]!.trim()).slice(1, 5)).toEqual(['Notify', 'Email', 'Sound', 'In app']);
+      // The person's defaults: high and critical notify.
+      await expect.poll(() => card.locator('[data-notify="critical:notify"]').isChecked()).toBe(true);
+      expect(await card.locator('[data-notify="normal:notify"]').isChecked()).toBe(false);
       expect(await page.evaluate('window.__push.asked')).toBe(0);
     });
 
@@ -434,8 +435,8 @@ it('turns push on for this device from the notification settings, asking permiss
       await expect.poll(() => toggle.isChecked()).toBe(true);
     });
 
-    await step('the Push column saves per level', async () => {
-      await card.locator('[data-notify="normal:push"]').check();
+    await step('the Notify column saves per level, on the server', async () => {
+      await card.locator('[data-notify="normal:notify"]').check();
       await expect.poll(async () => (await g.store.getDeliveryPreferences(user.id, organization.id)).pushUrgencies?.normal).toBe(true);
       // Her other devices are listed under this one, each removable.
       await expect.poll(() => card.locator('.push-device .setting-label').allInnerTexts()).toEqual(['Chrome on Android']);
@@ -446,7 +447,7 @@ it('turns push on for this device from the notification settings, asking permiss
     await step('quiet at night is on by default and turns off from its switch', async () => {
       const quiet = card.locator('#notify-quiet-hours');
       await expect.poll(() => quiet.isChecked()).toBe(true);
-      await card.getByRole('button', { name: 'Push waits from 22:00 to 08:00 your time. Critical still rings.' }).waitFor();
+      await card.getByRole('button', { name: 'Notifications wait from 22:00 to 08:00 your time. Critical still comes.' }).waitFor();
       await quiet.uncheck();
       await expect.poll(async () => (await g.store.getDeliveryPreferences(user.id, organization.id)).quietHours).toBe(false);
       await quiet.check();
@@ -465,7 +466,7 @@ it('turns push on for this device from the notification settings, asking permiss
       const phoneRow = card.locator('.push-device', { hasText: 'Chrome on Android' });
       // A level's Test rings its devices too, where that level is pushed.
       const test = card.locator('[data-notify-test="critical"]');
-      expect(await test.getAttribute('title')).toBe('Send a test critical notification here, and to your devices if Push is on');
+      expect(await test.getAttribute('title')).toBe('Send a test critical ask to yourself');
       // It is a real ask (#1596): the arrival path shows it, the outbox pushes it.
       await test.click();
       await page.locator('.toast', { hasText: 'Not sent to Safari on Mac (refused (403)).' }).waitFor();
@@ -475,16 +476,16 @@ it('turns push on for this device from the notification settings, asking permiss
       await expect.poll(() => macRow.locator('.push-last-send.warn').innerText()).toMatch(/^Test alert .+ · refused \(403\)$/);
       expect((await g.store.listPushSends(user.id)).filter((send) => send.test).map((send) => send.outcome).sort()).toEqual(['accepted', 'accepted', 'refused']);
       if (SHOTS) { await page.waitForTimeout(600); await shot(page, 'push-test-alert', '#notifications'); }
-      // A level not pushed tests this browser alone.
+      // A level that does not notify tests this browser alone.
       await card.locator('[data-notify-test="low"]').click();
       await page.locator('.toast', { hasText: 'low notifications are silent here.' }).waitFor();
       expect((await g.store.listPushSends(user.id)).filter((send) => send.test)).toHaveLength(3);
-      await card.getByRole('button', { name: 'Stop push to Safari on Mac' }).click();
+      await card.getByRole('button', { name: 'Stop notifying Safari on Mac' }).click();
       await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).map((entry) => entry.id)).not.toContain(mac.id);
     });
 
     await step('another device can be removed from here', async () => {
-      await card.getByRole('button', { name: 'Stop push to Chrome on Android' }).click();
+      await card.getByRole('button', { name: 'Stop notifying Chrome on Android' }).click();
       await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).map((entry) => entry.id)).not.toContain(phone.id);
       await expect.poll(() => card.locator('.push-device').count()).toBe(0);
     });
@@ -504,10 +505,12 @@ it('turns push on for this device from the notification settings, asking permiss
   await plain.context.addInitScript(fakeBrowser, { speech: false, push: false });
   try {
     await signIn(plain.context, g.url, 'bea@example.test', PASSWORD);
-    await plain.step('no device switch where the browser cannot receive push; the column stays', async () => {
+    await plain.step('where the browser cannot be notified, its switch says so, and the column stays', async () => {
       await plain.page.goto(`${g.url}/profile#notifications`);
-      await plain.page.locator('#notifications [data-notify="critical:push"]').waitFor();
-      expect(await plain.page.locator('#push-this-device').count()).toBe(0);
+      await plain.page.locator('#notifications [data-notify="critical:notify"]').waitFor();
+      await plain.page.locator('#push-this-device').waitFor();
+      expect(await plain.page.locator('#push-this-device').isDisabled()).toBe(true);
+      expect(await plain.page.locator('#push-device-row .setting-value').innerText()).toMatch(/^Not available here/);
     });
     expect(plain.errors).toEqual([]);
   } finally {
@@ -538,12 +541,12 @@ it('tells the person, once, that an urgent ask could not alert them, with push h
     await step('the banner names the ask, and offers push here', async () => {
       await page.goto(`${g.url}/`);
       await banner.waitFor();
-      expect(await banner.innerText()).toMatch(/asked you urgently, and nothing could alert you: no device of yours has push on\./);
+      expect(await banner.innerText()).toMatch(/asked you urgently, and nothing could alert you: no device of yours has notifications on\./);
       expect(await banner.locator('a').first().getAttribute('href')).toContain(String((await g.store.getTask(first.id))?.num ?? ''));
       await shot(page, 'urgent-ask-not-alerted', '#alert-banner');
     });
-    await step('Turn on push here registers this device, and the banner goes', async () => {
-      await banner.getByRole('button', { name: 'Turn on push here' }).click();
+    await step('Notify this device registers it, and the banner goes', async () => {
+      await banner.getByRole('button', { name: 'Notify this device', exact: true }).click();
       await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).length).toBe(1);
       await expect.poll(() => banner.count()).toBe(0);
       expect(await g.store.missedAlert(user.id, organization.id)).toBeUndefined();
@@ -608,8 +611,8 @@ it('offers push here the first time an ask arrives, once, and never on page load
       expect(await page.evaluate('window.__push.asked')).toBe(0);
       await shot(page, 'push-offer-web', '#alert-banner');
     });
-    await step('Turn on push here asks the browser and registers it', async () => {
-      await banner.getByRole('button', { name: 'Turn on push here' }).click();
+    await step('Notify this device asks the browser and registers it', async () => {
+      await banner.getByRole('button', { name: 'Notify this device', exact: true }).click();
       await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).length).toBe(1);
       expect(await page.evaluate('window.__push.asked')).toBe(1);
       await expect.poll(() => banner.count()).toBe(0);
@@ -667,7 +670,7 @@ it('tells an iPhone Safari tab to add tavya to the Home Screen instead of offeri
       const banner = tab.page.locator('#alert-banner');
       await banner.waitFor();
       expect(await banner.innerText()).toMatch(/Add tavya to your Home Screen to get alerts/);
-      expect(await banner.getByRole('button', { name: 'Turn on push here' }).count()).toBe(0);
+      expect(await banner.getByRole('button', { name: 'Notify this device', exact: true }).count()).toBe(0);
       await shot(tab.page, 'push-iphone-tab-banner');
     });
     expect(tab.errors).toEqual([]);

@@ -223,8 +223,31 @@ describe('personal access tokens', () => {
     expect((await f.call('GET', `/api/projects/${f.site.id}`, bearer)).status).toBe(401);
   });
 
+  it('makes a token that never expires with expiresInDays: null, and revokes it like any other', async () => {
+    const created = await f.call('POST', '/api/user/tokens', { cookie: f.cookie }, { name: 'forever', expiresInDays: null });
+    expect(created.status).toBe(201);
+    expect(created.body).toMatchObject({ token: expect.stringMatching(/^tvp_/), expiresAt: null });
+    const listed = (await f.call('GET', '/api/user/app-grants')).body.grants.find((grant: any) => grant.id === created.body.id);
+    expect(listed).toMatchObject({ kind: 'token', name: 'forever', expiresAt: null });
+    const bearer = { bearer: created.body.token };
+    expect((await f.call('GET', '/api/user/me', bearer)).body.via).toMatchObject({ grantId: created.body.id, expiresAt: null });
+    expect((await f.call('GET', `/api/projects/${f.site.id}`, bearer)).status).toBe(200);
+    const audited = (await f.g.store.auditRecentByActionPrefix('app-grant.token-created')).find((entry) => entry.detail.grantId === created.body.id);
+    expect(audited?.detail).toMatchObject({ expiresAt: null });
+    expect((await f.call('DELETE', `/api/user/app-grants/${created.body.id}`)).status).toBe(200);
+    expect((await f.call('GET', `/api/projects/${f.site.id}`, bearer)).status).toBe(401);
+  });
+
   it('validates input', async () => {
-    expect((await f.call('POST', '/api/user/tokens', { cookie: f.cookie }, { name: 'x', expiresInDays: 0 })).status).toBe(400);
+    // Days are whole, 1 to 366; only an explicit null means never, so leaving it out is still refused.
+    for (const expiresInDays of [0, 367, 1.5, -1, 'never', '', undefined, {}])
+      expect((await f.call('POST', '/api/user/tokens', { cookie: f.cookie }, { name: 'x', expiresInDays })).status, String(expiresInDays)).toBe(400);
+    for (const expiresInDays of [1, 366]) {
+      const made = await f.call('POST', '/api/user/tokens', { cookie: f.cookie }, { name: 'edge', expiresInDays });
+      expect(made.status).toBe(201);
+      expect(made.body.expiresAt).toBeGreaterThan(Date.now() + (expiresInDays - 1) * 24 * 60 * 60_000);
+      expect((await f.call('DELETE', `/api/user/app-grants/${made.body.id}`)).status).toBe(200);
+    }
     expect((await f.call('POST', '/api/user/tokens', { cookie: f.cookie }, { name: '', expiresInDays: 7 })).status).toBe(400);
     expect((await f.call('POST', '/api/user/tokens', { cookie: f.cookie }, { name: 'x', level: 'nonexistent', expiresInDays: 7 })).status).toBe(400);
     expect((await f.call('POST', '/api/user/tokens', { cookie: f.cookie }, { name: 'x', level: 'god', expiresInDays: 7 })).status).toBe(400);

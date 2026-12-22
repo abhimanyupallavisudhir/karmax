@@ -228,11 +228,12 @@ it('turns native push on for the phone once the installation can send it, and op
   try {
     await signIn(context, g.url, 'cy@example.test', PASSWORD);
 
-    await step('without the installation\'s Firebase key: no device switch and no Push column', async () => {
+    await step('without the installation\'s Firebase key: the Notify column, and this phone\'s switch says it cannot yet', async () => {
       await page.goto(`${g.url}/profile#notifications`);
-      await page.locator('#notifications [data-notify="critical:email"]').waitFor();
-      expect(await toggle.count()).toBe(0);
-      expect(await page.locator('#notifications [data-notify="critical:push"]').count()).toBe(0);
+      await page.locator('#notifications [data-notify="critical:notify"]').waitFor();
+      await toggle.waitFor();
+      expect(await toggle.isDisabled()).toBe(true);
+      expect(await page.locator('#push-device-row .setting-value').innerText()).toMatch(/^Not available here/);
     });
 
     await nativePush.configure(firebaseKey);
@@ -253,7 +254,8 @@ it('turns native push on for the phone once the installation can send it, and op
 
     await step('the switch stays in Profile, off, asking nothing yet', async () => {
       expect(await toggle.isChecked()).toBe(false);
-      expect(await page.locator('#notifications [data-notify="critical:push"]').count()).toBe(1);
+      expect(await toggle.isDisabled()).toBe(false);
+      expect(await page.locator('#notifications [data-notify="critical:notify"]').count()).toBe(1);
       expect(await page.evaluate(`${push}.calls.filter(([m]) => m === 'requestPermissions').length`)).toBe(0);
     });
 

@@ -5998,10 +5998,13 @@ export class Gateway {
           { unreadOnly: url.searchParams.get('unread') === '1', limit: Number(url.searchParams.get('limit') ?? 200) }));
         const headers = await store.taskHeaders(items.map((item) => item.taskId));
         const asks = await store.inboxAsks(items);
-        // What its notification says (the console's own popup: the same words and tag as a push).
+        // What its notification says (a push's words and tag; the console titles a test ask with it).
         const alerts = await store.inboxAlerts(items.filter((item) => item.unread), await this.siteName);
+        // At one of the person's Notify levels (#1673): an open page in sight shows it in the server's ring's place.
+        const { pushUrgencies } = await store.getDeliveryPreferences(subject.userId, requestedScope.organizationId);
         return this.json(res, 200, (await __asyncCollections.map(items, async (item) => {
           return { ...item, task: headers.get(item.taskId), ...(asks.has(item.id) ? { ask: asks.get(item.id) } : {}),
+            ...(item.unread && pushUrgencies?.[item.urgency] ? { notify: true } : {}),
             ...(alerts.has(item.id) ? { alert: { ...alerts.get(item.id)!, tag: pushTag(item.taskId) } } : {}) };
         })));
       }
@@ -6177,7 +6180,7 @@ export class Gateway {
         const urgency = b.urgency === undefined ? 'critical' : String(b.urgency);
         if (!['low', 'normal', 'high', 'critical'].includes(urgency)) return this.json(res, 400, { error: 'urgency must be low, normal, high or critical' });
         const sent = await this.deps.pushTest(subject.userId, urgency as import('../domain/types.js').Urgency);
-        if (!sent.length) return this.json(res, 409, { error: 'No device of yours has push on: turn on Push to this device first.' });
+        if (!sent.length) return this.json(res, 409, { error: 'No device of yours has notifications on: turn on Notify this device first.' });
         return this.json(res, 200, { sent });
       }
       // Can this account see a console address? (wiki features/apps-multi-account § Deep/share links). An app holding

@@ -15,7 +15,8 @@ import { FILES_CAPABILITIES } from '../platform/files-only.js';
  * - `tvr_<grant>.<secret>` refresh token, rotated on every use. The grant keeps
  *   the current digest and the last few rotated ones, so presenting a rotated
  *   token is recognized as reuse and revokes the whole grant;
- * - `tvp_…` personal access token, with the fixed expiry chosen at creation.
+ * - `tvp_…` personal access token, with the fixed expiry chosen at creation,
+ *   or none (`expiresAt: null`): it works until revoked.
  *
  * A token is valid only while its grant record exists, so revoking a grant (or
  * closing the account) kills every token at once on every gateway replica: each
@@ -65,7 +66,8 @@ export interface AppGrant {
   resource?: string;
   createdAt: number;
   lastUsedAt?: number;
-  expiresAt: number;
+  /** When it stops working; `null` only for a personal token made to never expire. Read it through `expired`. */
+  expiresAt: number | null;
   /** Who approved it: the person, or an agent acting for them. */
   createdBy?: { kind: 'user' } | { kind: 'agent'; principal: string };
   /** Refresh-token family (OAuth grants only). */
@@ -76,7 +78,10 @@ export interface AppGrant {
   exchangedFrom?: string;
 }
 
-interface TokenRecord { type: 'access' | 'pat'; grantId: string; userId: string; expiresAt: number }
+interface TokenRecord { type: 'access' | 'pat'; grantId: string; userId: string; expiresAt: number | null }
+
+/** The one expiry check: `null` never expires. */
+export const expired = (expiresAt: number | null, now = Date.now()): boolean => expiresAt !== null && expiresAt <= now;
 
 export const ACCESS_TOKEN_TTL_MS = 60 * 60_000;
 /** `cli` and `mcp` grants unused for this long expire. */
@@ -105,17 +110,17 @@ export class AppGrants {
   constructor(private store: Store, private options: { sessions?: AppSessions } = {}) {}
 
   async create(input: { userId: string; kind: AppGrantKind; clientId: string; name: string; ceiling?: AppGrantCeiling;
-    resource?: string; expiresAt?: number; createdBy?: AppGrant['createdBy']; sessionId?: string; exchangedFrom?: string }): Promise<AppGrant> {
+    resource?: string; expiresAt?: number | null; createdBy?: AppGrant['createdBy']; sessionId?: string; exchangedFrom?: string }): Promise<AppGrant> {
     const now = Date.now();
     if (input.kind === 'app' && !input.sessionId) throw new AppGrantError('invalid_request', 'An app grant stands for a console session');
-    if (input.kind === 'token' && !(Number.isFinite(input.expiresAt) && input.expiresAt! > now && input.expiresAt! <= now + MAX_TOKEN_TTL_MS))
-      throw new AppGrantError('invalid_request', 'A personal token needs an expiry between now and one year from now');
+    if (input.kind === 'token' && input.expiresAt !== null && !(Number.isFinite(input.expiresAt) && input.expiresAt! > now && input.expiresAt! <= now + MAX_TOKEN_TTL_MS))
+      throw new AppGrantError('invalid_request', 'A personal token needs an expiry between now and one year from now, or none');
     const grant: AppGrant = {
       id: `grant_${crypto.randomBytes(12).toString('hex')}`, userId: input.userId, kind: input.kind,
       clientId: input.clientId, name: input.name.trim().slice(0, 100) || input.clientId,
       ...(normalizeCeiling(input.ceiling) ? { ceiling: normalizeCeiling(input.ceiling) } : {}),
       ...(input.resource ? { resource: input.resource } : {}),
-      createdAt: now, expiresAt: input.kind === 'token' ? input.expiresAt! : now + GRANT_IDLE_TTL_MS,
+      createdAt: now, expiresAt: input.kind === 'token' ? input.expiresAt ?? null : now + GRANT_IDLE_TTL_MS,
       ...(input.createdBy ? { createdBy: input.createdBy } : {}),
       ...(input.kind === 'app' ? { sessionId: input.sessionId } : {}),
       ...(input.exchangedFrom ? { exchangedFrom: input.exchangedFrom } : {}),
@@ -133,7 +138,7 @@ export class AppGrants {
     if (!raw) return undefined;
     const grant = JSON.parse(raw) as AppGrant;
     if (grant.kind === 'app') return this.appGrant(grant);
-    if (grant.expiresAt <= Date.now()) { await this.delete(grant); return undefined; }
+    if (expired(grant.expiresAt)) { await this.delete(grant); return undefined; }
     if (await this.store.kvGet(`account-closed:${grant.userId}`)) return undefined;
     // An exchanged grant (the relay service's) lives only while the sign-in it was minted from does: however that
     // one ended (revoked, signed out, expired, or revoked for refresh-token reuse, i.e. theft), this one ends too.
@@ -226,7 +231,7 @@ export class AppGrants {
   private async accessToken(grant: AppGrant): Promise<string> {
     const token = `tva_${secret()}`;
     const record: TokenRecord = { type: 'access', grantId: grant.id, userId: grant.userId,
-      expiresAt: Math.min(Date.now() + ACCESS_TOKEN_TTL_MS, grant.expiresAt) };
+      expiresAt: Math.min(Date.now() + ACCESS_TOKEN_TTL_MS, grant.expiresAt ?? Number.POSITIVE_INFINITY) };
     await this.store.kvSet(tokenKey(digest(token)), JSON.stringify(record));
     return token;
   }
@@ -238,8 +243,8 @@ export class AppGrants {
     const raw = await this.store.kvGet(key);
     if (!raw) return undefined;
     const record = JSON.parse(raw) as TokenRecord;
-    if (record.expiresAt <= Date.now() || (record.type === 'access') !== token.startsWith('tva_')) {
-      if (record.expiresAt <= Date.now()) await this.store.kvDelete(key);
+    if (expired(record.expiresAt) || (record.type === 'access') !== token.startsWith('tva_')) {
+      if (expired(record.expiresAt)) await this.store.kvDelete(key);
       return undefined;
     }
     const grant = await this.get(record.grantId);
@@ -286,7 +291,7 @@ export class AppGrants {
     if (!raw) return 'This sign-in was revoked or signed out elsewhere';
     const grant = JSON.parse(raw) as AppGrant;
     if (await this.store.kvGet(`account-closed:${grant.userId}`)) return 'The tavya account was closed';
-    if (grant.kind !== 'app' && grant.expiresAt <= Date.now()) return 'This sign-in expired';
+    if (grant.kind !== 'app' && expired(grant.expiresAt)) return 'This sign-in expired';
     // An exchanged sign-in ends with the one it was minted from, and says why that one ended.
     return grant.exchangedFrom ? this.endedWhy(grant.exchangedFrom) : undefined;
   }
@@ -319,7 +324,7 @@ export class AppGrants {
     const now = Date.now();
     for (const { key, value } of await this.store.kvEntries('app-token:')) {
       const record = JSON.parse(value) as TokenRecord;
-      if (record.expiresAt <= now || !(await this.store.kvGet(grantKey(record.grantId)))) {
+      if (expired(record.expiresAt, now) || !(await this.store.kvGet(grantKey(record.grantId)))) {
         await this.store.kvDelete(key); removed++;
       }
     }
@@ -364,7 +369,7 @@ export class AppGrants {
   }
 }
 
-/** `cli` and `mcp` grants live while used; a personal token's expiry is fixed,
+/** `cli` and `mcp` grants live while used; a personal token's expiry is fixed (or none),
  * and an app grant lives exactly as long as its console session. */
 const slides = (grant: AppGrant) => grant.kind === 'cli' || grant.kind === 'mcp' || grant.kind === 'browser';
 

@@ -1,16 +1,12 @@
 import type { Store } from '../store/db.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { taskSenderLabel } from '../platform/task-ref.js';
-import { creatorChain, creatingTaskId } from '../domain/creator-chain.js';
+import { agentWorks as viewWorks, creatorChain, creatingTaskId } from '../domain/creator-chain.js';
 
 const SETTLED = ['done', 'cancelled', 'failed'];
 
-/** Whether a task's agent still works, so a message reaches it: in Do, not
- * ended. Stopped on a failed turn still counts: it reads the question once retried. */
-function agentWorks(task: { lastView?: { stage?: string; status?: string; state?: { lifecycleReplacement?: unknown } } } | undefined): boolean {
-  const view = task?.lastView;
-  return !!view && view.stage === 'do' && !SETTLED.includes(view.status ?? '') && !view.state?.lifecycleReplacement;
-}
+/** Whether a task's agent still works, so a message reaches it (src/domain/creator-chain.ts agentWorks). */
+const agentWorks = (task: { lastView?: Parameters<typeof viewWorks>[0] } | undefined): boolean => viewWorks(task?.lastView);
 
 /** One of a task's own pull requests (v1.30), as its record says it is: what a
  * replacement run rebuilds when its checkpoint lost it (pramana#102). */

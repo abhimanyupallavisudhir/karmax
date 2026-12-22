@@ -401,6 +401,10 @@ const ASK_CREATOR_AGENT = 'software-dev-ask-creator-agent-v1';
  * (#1610, 8 h). One whose asked agent stops before answering goes to the next
  * one above that works, then to people. */
 const ASK_CREATOR_CHAIN = 'software-dev-ask-creator-chain-v1';
+/** A question put to another task's agent (a sub-task's parent, the agent above that created it) names that
+ * task on itself (`to: ['task:<id>']`): once its wait is over and that agent stops, it reaches people
+ * (src/domain/task-asks.ts askReach; wiki features/task-status § Every open ask reaches someone). */
+const ASK_ROUTE_RECORDED = 'software-dev-ask-route-recorded-v1';
 /** At most this many moves up the creator chain for one question (as CREATOR_CHAIN_MAX in src/domain/creator-chain.ts). */
 const CREATOR_ASK_MOVES = 16;
 /** An agent waiting for the answer to its question wakes on any message to it,
@@ -5758,6 +5762,7 @@ async function softwareDevImpl(
             moves++;
             const previous = creatorTask;
             creatorTask = now.taskId;
+            routeQuestion(asker, now.taskId);
             if (asker !== MAIN_AGENT) {
               const entry = participantWaits[asker]!;
               entry.ask = { ...entry.ask!, reviewerTask: now.taskId } as typeof entry.ask;
@@ -5791,6 +5796,14 @@ async function softwareDevImpl(
         return;
       }
     })();
+  }
+
+  /** Record on agent `asker`'s open question that it went to task `to`'s agent (ASK_ROUTE_RECORDED). */
+  function routeQuestion(asker: string, to: string | undefined, text?: string): void {
+    if (!to || !patched(ASK_ROUTE_RECORDED)) return;
+    const question = msgs.findLast((m) => m.role === 'agent' && messageAuthor(m) === asker && (m.asks || (text !== undefined && m.text.trim() === text.trim())));
+    // Never over people it was asked of (escalate_to_human's audience).
+    if (question && (question.to ?? []).every((selector) => selector.startsWith('task:'))) question.to = [`task:${to}`];
   }
 
   /** Whether a question's route is just the default "the creator": the agent that created the task, if one did. */
@@ -5829,6 +5842,7 @@ async function softwareDevImpl(
     }
     if (managedByParent && await notifyParent(raiseType ?? 'needs_info', `${agentLabel(key)} asks: ${detail}`)) {
       parentAsker = key;
+      routeQuestion(key, input.parentTaskId);
       return { kind: 'parent', detail, items };
     }
     if (routedInputResponder && liveResponder?.kind === 'agent' && key !== 'responder' && participantKeys().includes('responder')) {
@@ -5841,7 +5855,7 @@ async function softwareDevImpl(
     // The Responder's own question, or anyone's routed to "the creator": the
     // agent above the task, if an agent created it — not the person behind it.
     const toCreator = creatorOnly(audience) ? await askCreatorAgent(key, detail, items) : undefined;
-    if (toCreator) return toCreator;
+    if (toCreator) { routeQuestion(key, toCreator.reviewerTask); return toCreator; }
     await deliverReply(question, audience, true);
     // By the Responder route: an agent Responder could have answered it (wiki features/automation-tips).
     return { kind: 'human', audience, detail, ...urgency, items, route: 'responder' as const };
@@ -7367,6 +7381,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           && (route?.kind !== 'agent' || responderGaveNothing)
           && creatorOnly(asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']))
           ? await askCreatorAgent(MAIN_AGENT, question, askItems) : undefined;
+        if (needsInput && (askedParent || creatorAsk)) routeQuestion(MAIN_AGENT, askedParent ? input.parentTaskId : creatorAsk!.reviewerTask, needsInput.message ?? question);
         // A paused agent can be stopped too: its pause ends without resuming it.
         if (multiAgent) turnOwners.push(MAIN_AGENT);
         const rerouting = () => reroutable && responderEpoch !== routeEpoch;
@@ -7918,6 +7933,7 @@ Inspect the complete current diff and specifically compare its delta from the re
                 // "The creator" by default: the agent that created the task, if one did, asked once (ASK_CREATOR_AGENT).
                 const creatorAsk = route?.kind !== 'agent' && creatorOnly(audience)
                   ? (creatorWait ??= await askCreatorAgent(MAIN_AGENT, question)) : undefined;
+                if (creatorAsk) routeQuestion(MAIN_AGENT, creatorAsk.reviewerTask, question);
                 waitingFor = creatorAsk ?? {
                   kind: 'human',
                   audience,
