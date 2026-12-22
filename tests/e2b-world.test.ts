@@ -411,12 +411,18 @@ describe('E2B cloud world provider', () => {
       proxyRequest = { url: String(input), method: init?.method,
         token: new Headers(init?.headers).get('x-access-token') ?? undefined,
         body: init?.body ? Buffer.from(init.body as any).toString() : undefined };
-      return new Response('ok');
+      const headers = new Headers({ 'content-type': 'text/plain' });
+      headers.append('set-cookie', 'pending=1; Expires=Thu, 01 Jan 2099 00:00:00 GMT');
+      headers.append('set-cookie', 'theme=dark');
+      return new Response('ok', { headers });
     }) as typeof fetch;
     try {
-      await world.fetchPort!(3000, '/save?x=1', { method: 'POST', body: Buffer.from('data') });
+      const response = await world.fetchPort!(3000, '/save?x=1', { method: 'POST', body: Buffer.from('data') });
       expect(proxyRequest).toEqual({ url: 'https://3000-sbx_test.e2b.app/save?x=1', method: 'POST',
         token: 'provider-secret', body: 'data' });
+      // Each cookie whole: joined, an Expires date's comma could not be told from the next cookie (c8c5f5dc052d5e08).
+      expect(response.setCookies).toEqual(['pending=1; Expires=Thu, 01 Jan 2099 00:00:00 GMT', 'theme=dark']);
+      expect(response.headers['set-cookie']).toBeUndefined();
     } finally { globalThis.fetch = originalFetch; }
     expect(ptySize).toEqual({ cols: 120, rows: 40 });
     expect(ptyKilled).toBe(1);

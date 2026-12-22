@@ -17,6 +17,9 @@
  *   argv[2] selector        CSS selector, or "@focused" / "@tab"
  *   argv[3] expectDomains   comma-separated domains the page origin must match
  *   argv[4] cdpUrl          loopback DevTools endpoint (default 127.0.0.1:19222, src/autonomy/cdp-endpoint.ts)
+ *   --check                 only verify the page and field; type nothing
+ *   --secret                the value is secret: the browser's tool launcher is told it first
+ *                           (browser-secrets.mjs, shipped beside this file), so no tool answer carries it
  * On success prints {"origin":"https://..."} to stdout; on failure prints
  * {"error":"..."} and exits 1.
  *
@@ -234,7 +237,8 @@ async function bridge(nonce, domainCsv, bridgeCdpUrl, anyPage = false) {
 
 async function main() {
   if (!expectDomains.length) fail('browser fill requires credential domains');
-  const checkOnly = process.argv[5] === '--check';
+  const flags = process.argv.slice(5);
+  const checkOnly = flags.includes('--check');
   const secret = await readStdin();
   if (!checkOnly && !secret) fail('no secret on stdin');
   let page;
@@ -263,6 +267,11 @@ async function main() {
     if (selector === '@tab') {
       await session.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab' });
       await session.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab' });
+    }
+    // A secret (not a username): the browser's tool launcher redacts it from every answer before it is typed.
+    if (flags.includes('--secret')) {
+      const { registerBrowserSecrets } = await import('./browser-secrets.mjs');
+      await registerBrowserSecrets(new URL(cdpUrl).port, [secret]);
     }
     const { origin } = await inPage(selector === '@tab' ? '@focused' : selector, secret);
     process.stdout.write(JSON.stringify({ origin }));

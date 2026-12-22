@@ -132,8 +132,9 @@ export class VmWorld implements World {
         response.on('end', () => {
           const headers: Record<string, string> = {};
           for (const [key, value] of Object.entries(response.headers))
-            if (value !== undefined) headers[key] = Array.isArray(value) ? value.join(', ') : value;
-          resolve({ status: response.statusCode ?? 502, headers, body: Buffer.concat(chunks) });
+            if (value !== undefined && key !== 'set-cookie') headers[key] = Array.isArray(value) ? value.join(', ') : value;
+          const setCookies = response.headers['set-cookie'] ?? [];
+          resolve({ status: response.statusCode ?? 502, headers, ...(setCookies.length ? { setCookies } : {}), body: Buffer.concat(chunks) });
         });
       });
       outgoing.on('error', reject);

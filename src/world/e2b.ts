@@ -31,7 +31,7 @@ import { diagnoseMetrics } from './health.js';
 import { withTimeout } from '../util/timeout.js';
 import { ReadyImageUnusable, worldRelativePath, worldWorkingDirectory, WorldCheckoutSpec } from './types.js';
 import { addCheckoutViaExec } from './checkout.js';
-import { boundedResponseBody } from './http.js';
+import { worldHttpResponse } from './http.js';
 import { sliceStream } from './file-prefix.js';
 import { serviceHomeLabel } from './services.js';
 import { connectionScope, fundingRef, type ResolvedWorldProviderConnection } from './connections.js';
@@ -1016,9 +1016,7 @@ class E2BWorld implements World {
       ...(!['GET', 'HEAD'].includes(method) && request.body?.length ? { body: request.body } : {}),
       redirect: 'manual',
     });
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, key) => { headers[key] = value; });
-    return { status: response.status, headers, body: await boundedResponseBody(response) };
+    return worldHttpResponse(response);
   }
 
   async previewSocketTarget(port: number, requestPath: string) {
