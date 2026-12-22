@@ -1,3 +1,4 @@
+import { credentialGrants as credentialGrantsOf } from '../domain/credential-grants.js';
 import { creatorChain } from '../domain/creator-chain.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { parseProjectFileRefs, type ProjectFileRef } from '../domain/project-file-ref.js';
@@ -2719,6 +2720,8 @@ export class KarmaxApi {
     authorizationRequest?: { id: string; audience: string[] } }> {
     // `agent_do` is `agent:do` (Gemini cannot write a key with a colon).
     if (args.params) args = { ...args, params: colonAgentKeys(args.params) };
+    // A vault item named by its id is its `use-credential:item:` grant; nothing else passes.
+    if (args.credentialGrants) args = { ...args, credentialGrants: credentialGrantsOf(args.credentialGrants) };
     if (args.templateId) {
       const { templateId, ...plain } = args;
       return this.createTask(token, await this.withTemplate(token, templateId, plain), receivedAt, internal);
@@ -4457,9 +4460,9 @@ export class KarmaxApi {
     const callerCaps = requested?.length && caller.taskId && caller.taskId !== '*'
       ? [...caller.caps, ...(await new VaultItems(this.deps.store, undefined, undefined, organizationId).createdCaps(caller.taskId))]
       : caller.caps;
-    for (const raw of requested ?? []) {
-      const cap = String(raw);
-      if (!cap.startsWith('use-credential:')) throw new Error(`credentialGrants entries must be use-credential:… capabilities (got ${cap})`);
+    // Every caller's grants pass credentialGrants(); a project's or organization's
+    // saved vault defaults are read here, so they are named the same way.
+    for (const cap of credentialGrantsOf(requested ?? [])) {
       if (canGrantCredential(callerCaps, cap)) {
         if (!authorization.capabilities.includes(cap)) authorization.capabilities.push(cap);
       } else {
@@ -4659,6 +4662,7 @@ export class KarmaxApi {
       /** Granting it to start it: a refusal's summons also starts it once approved. */
       queue?: boolean } = {},
   ): Promise<TaskRecord> {
+    credentialGrants = credentialGrants && credentialGrantsOf(credentialGrants);
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     // Drafts, armed triggers, and repeatable series have no running workflow — edit
@@ -10583,9 +10587,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!project?.organizationId) throw new NotFoundError('project organization not found');
     const authorization = this.deps.authorization;
     if (!authorization) throw new Error('authorization service is unavailable');
-    const credentialGrants = [...new Set((input.credentialGrants ?? []).map(String))];
-    const invalid = credentialGrants.find((grant) => !grant.startsWith('use-credential:'));
-    if (invalid) throw new ValidationError(`credentialGrants entries must be use-credential:… capabilities (got ${invalid})`);
+    const credentialGrants = credentialGrantsOf(input.credentialGrants ?? []);
     const levelCapabilities = (await authorization.requestedCapabilities(input.projectId, input.authorization));
     const requestedCapabilities = [...levelCapabilities, ...credentialGrants.filter((grant) => !levelCapabilities.includes(grant))];
     const missingCredentials = credentialGrants.filter((grant) => !canGrantCredential(caller.caps, grant));
@@ -10728,7 +10730,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       throw new CapabilityError('only the task creator can route its authorization request');
     // The project's Authorizer is never run: approval grants it, and it decides from then on.
     if (targetTask.params?.judge && input.target.queueAfterApproval) input.target = { ...input.target, queueAfterApproval: false };
-    const credentialGrants = input.credentialGrants?.length ? [...new Set(input.credentialGrants.map(String))] : undefined;
+    const credentialGrants = input.credentialGrants?.length ? credentialGrantsOf(input.credentialGrants) : undefined;
     const targets = (await this.authorizationEscalationTargets(token, {
       projectId: input.projectId, authorization: input.authorization, credentialGrants,
     }));
