@@ -198,13 +198,14 @@ test('one row draws a task’s quick answer, its requests and its steps together
       mine: { both: ['escalated', 'approval-requested', 'needs-you'], card: ['approval-requested'], asked: ['escalated'] },
       statusSteps: { both: [{ id: 'redirect', title: 'Add the redirect URI' }] },
     } } });
-  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowQuickHtml', 'rowRequestsHtml', 'rowQuickQuestion', 'rowStatusSteps', 'plainStepHow'].map(fn).join('\n'), ctx);
+  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowLoadsAsks', 'rowAskView', 'rowQuickHtml', 'rowRequestsHtml', 'rowQuickQuestion', 'rowStatusSteps', 'plainStepHow'].map(fn).join('\n'), ctx);
   const lastView = { waitingFor: { kind: 'human', detail: 'Pick one\n```form\n{}\n```' } };
   const both = ctx.rowAskHtml({ id: 'both', lastView });
   assert.match(both, /data-row-quick="both"[\s\S]*>Alpha<[\s\S]*data-row-decisions="both" data-loading[\s\S]*data-row-steps="both"[\s\S]*>Add the redirect URI</,
     'the question, then the cards (loaded into their box), then the steps: one row');
   assert.doesNotMatch(ctx.rowAskHtml({ id: 'card', lastView }), /data-row-quick/);
   assert.match(ctx.rowAskHtml({ id: 'card', lastView }), /data-row-decisions="card"/);
-  assert.doesNotMatch(ctx.rowAskHtml({ id: 'asked', lastView }), /data-row-decisions/);
+  // A question alone also reads its task's Status asks: the evidence it was asked with (features/task-status § Evidence on an ask).
+  assert.match(ctx.rowAskHtml({ id: 'asked', lastView }), /data-row-quick="asked"[\s\S]*data-row-decisions="asked" data-loading/);
   assert.match(ctx.rowAskHtml({ id: 'asked', lastView }), /data-row-quick="asked"/);
 });

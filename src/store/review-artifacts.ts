@@ -2,7 +2,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ReviewInfo, TaskView } from '../domain/types.js';
+import type { ReviewAction, ReviewInfo, TaskView } from '../domain/types.js';
 import { worldWorkingRelativePath, type World } from '../world/types.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import type { Store } from './db.js';
@@ -12,6 +12,26 @@ import { savedMediaBytes } from './mp4-faststart.js';
 
 export const MAX_REVIEW_ARTIFACT_BYTES = 100 * 1024 * 1024;
 const indexKey = (taskId: string) => `review-artifacts:${taskId}`;
+/** The saved copies a task's asks show (wiki features/task-status § Evidence on an ask): never released. */
+const askHoldsKey = (taskId: string) => `ask-artifacts:${taskId}`;
+const askHolds = async (store: Pick<Store, 'kvGet'>, taskId: string) => JSON.parse((await store.kvGet(askHoldsKey(taskId))) ?? '[]') as string[];
+
+/**
+ * Record saved copies as shown by the task's asks. A question keeps its
+ * evidence after it is answered, replaced or withdrawn (its history), so these
+ * are kept for the task's life: no Status item or Review change releases them.
+ */
+export async function holdAskArtifacts(store: Store, taskId: string, ids: Iterable<string>): Promise<void> {
+  const add = [...new Set(ids)].filter((id) => id.startsWith('review-'));
+  if (!add.length) return;
+  await store.transaction(async () => {
+    await store.lock(`kv:${askHoldsKey(taskId)}`);
+    const held = new Set(await askHolds(store, taskId));
+    if (add.every((id) => held.has(id))) return;
+    for (const id of add) held.add(id);
+    await store.kvSet(askHoldsKey(taskId), JSON.stringify([...held]));
+  });
+}
 const hash = (value: string | Buffer) => crypto.createHash('sha256').update(value).digest('hex');
 /** A target's key in its task's index of saved copies (`review-artifacts:<task>`). */
 export const reviewTargetKey = (target: string) => hash(target);
@@ -133,6 +153,8 @@ export async function releaseReviewArtifacts(store: Store, objects: ObjectStore 
     // A public link keeps the copy it shows (wiki features/share-review-info), indexed by it.
     const shared = `review-share-index:${taskId}:file:`;
     for (const entry of await store.kvEntries(shared)) kept.add(entry.key.slice(shared.length));
+    // An ask shows its evidence for good (holdAskArtifacts); the same bytes attached elsewhere share its copy.
+    for (const id of await askHolds(store, taskId)) kept.add(id);
     for (const row of await store.todoRows(taskId))
       for (const attachment of row.attachments ?? []) if (attachment.kind === 'open' && attachment.artifact) kept.add(attachment.artifact);
     const gone = [];
@@ -149,9 +171,10 @@ export async function releaseReviewArtifacts(store: Store, objects: ObjectStore 
   return released.map((artifact) => artifact.id);
 }
 
-/** Whether a saved copy is one the task shows now: in its Review, or attached to a Status item. */
+/** Whether a saved copy is one the task shows now: in its Review, attached to a Status item, or to an ask. */
 export async function artifactShownByTask(store: Store, taskId: string, id: string): Promise<boolean> {
   if (Object.values(JSON.parse((await store.kvGet(indexKey(taskId))) ?? '{}') as Record<string, string>).includes(id)) return true;
+  if ((await askHolds(store, taskId)).includes(id)) return true;
   for (const row of await store.todoRows(taskId))
     if ((row.attachments ?? []).some((attachment) => attachment.kind === 'open' && attachment.artifact === id)) return true;
   return false;
@@ -179,5 +202,66 @@ export async function preserveReviewArtifacts(store: Store, objects: ObjectStore
     await store.kvSet(indexKey(taskId), JSON.stringify({
       ...JSON.parse((await store.kvGet(indexKey(taskId))) ?? '{}'), ...index,
     }));
+  });
+}
+
+// ─── Artifacts: what changed, per artifact (wiki features/task-status § Artifacts) ───
+// A task's review info, as its Status card's Artifacts, is seen per artifact and per
+// person. An artifact is new again only when the agent changes that one: a file
+// saved with new bytes, or a new label, target or command. Each is recorded with a
+// fingerprint of what a reader sees of it and when that last changed.
+
+const changesKey = (taskId: string) => `review-artifact-changes:${taskId}`;
+/** Each artifact's fingerprint and when it last changed, by artifactKey. */
+export type ArtifactChanges = Record<string, { fp: string; at: number }>;
+
+type ArtifactAction = Pick<ReviewAction, 'kind' | 'label' | 'target' | 'command' | 'server' | 'openUrls' | 'artifact'>;
+
+/** Whether a Review action is an artifact (a file or page to open, a command to run), not a payment's buttons. */
+export const isArtifactAction = (action: Pick<ReviewAction, 'kind'>) => action.kind === 'open' || action.kind === 'run';
+
+/** An artifact's stable key: what makes create_review_info replace it (the same open target, the same run label). */
+export const artifactKey = (action: ArtifactAction) =>
+  `${action.kind === 'open' ? 'o' : 'r'}${hash(action.kind === 'open' ? String(action.target ?? '') : String(action.label ?? '')).slice(0, 20)}`;
+
+/** What a reader sees of an artifact: its saved copy names its bytes. */
+const artifactFingerprint = (action: ArtifactAction) => hash(JSON.stringify(action.kind === 'open'
+  ? ['open', action.label ?? '', action.target ?? '', action.artifact ?? '']
+  : ['run', action.label ?? '', action.command ?? '', !!action.server, action.openUrls ?? []]));
+
+export async function readArtifactChanges(store: Pick<Store, 'kvGetAsync'>, taskId: string): Promise<ArtifactChanges> {
+  try { return JSON.parse((await store.kvGetAsync(changesKey(taskId))) ?? '{}') as ArtifactChanges; } catch { return {}; }
+}
+
+/**
+ * Record what changed among a task's artifacts, after its review info was set
+ * (and its files saved): an artifact whose fingerprint differs from the one
+ * recorded changed now. One never recorded changed now if the agent attached
+ * it in this call (`supplied`), else it is from before records were kept and
+ * counts as seen by everyone (at 0), so no task's old artifacts turn new.
+ */
+export async function recordArtifactChanges(store: Store, taskId: string, info: ReviewInfo | undefined,
+  supplied: ReadonlyArray<Pick<ReviewAction, 'kind' | 'label' | 'target'>> = [], now = Date.now()): Promise<void> {
+  const actions = (info?.actions ?? []).filter(isArtifactAction);
+  if (!actions.length) return;
+  const index = JSON.parse((await store.kvGet(indexKey(taskId))) ?? '{}') as Record<string, string>;
+  const shown = actions.map((action) => {
+    const artifact = action.kind === 'open' && action.target ? index[reviewTargetKey(action.target)] : undefined;
+    return { ...action, ...(artifact ? { artifact } : {}) };
+  });
+  const fresh = new Set(supplied.filter(isArtifactAction).map((action) => artifactKey(action)));
+  await store.transaction(async () => {
+    await store.lock(`kv:${changesKey(taskId)}`);
+    const changes = JSON.parse((await store.kvGet(changesKey(taskId))) ?? '{}') as ArtifactChanges;
+    let changed = false;
+    for (const action of shown) {
+      const key = artifactKey(action);
+      const fp = artifactFingerprint(action);
+      const was = changes[key];
+      if (was?.fp === fp) continue;
+      changes[key] = { fp, at: was || fresh.has(key) ? now : 0 };
+      changed = true;
+    }
+    if (changed) await store.kvSet(changesKey(taskId), JSON.stringify(changes));
   });
 }
