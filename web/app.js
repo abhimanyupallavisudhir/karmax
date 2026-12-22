@@ -5308,7 +5308,9 @@ function api(path, opts = {}) {
   }
   if (method !== 'GET') {
     pending.clear(); defaults.clear();
-    return fetchApi(path, opts).finally(() => { pending.clear(); defaults.clear(); });
+    // The person's writes on their way (api.writes): an outdated page does not reload under them (unsentWork).
+    api.writes = (api.writes || 0) + 1;
+    return fetchApi(path, opts).finally(() => { api.writes--; pending.clear(); defaults.clear(); });
   }
   if (opts.signal) return fetchApi(path, opts);
   const key = JSON.stringify([S.token, typeof S.user === 'object' ? S.user?.id : S.user, path, opts]);
@@ -6702,7 +6704,7 @@ function consoleRevisionChanged(current, next) {
 // reloaded, and people acted on what it showed (#1585, #1623). So once the
 // server serves a newer one, a chip says so at the top of the page (the
 // sidebar's head; a phone's bar; beside ☰ with the sidebar folded) until the
-// page is reloaded. It never reloads by itself: an unsent draft stays.
+// page is reloaded — unless nobody would notice a reload (reloadWhenSafe).
 // `compact`: ↻ alone, under the folded sidebar's button, where only it fits.
 function outdatedChipHtml(compact = false) {
   if (!S.consoleOutdated) return '';
@@ -6719,6 +6721,111 @@ function showConsoleOutdated() {
 // Every Reload of an outdated page (the chip, a form that needs the new console).
 document.addEventListener('click', (event) => { if (event.target?.closest?.('[data-reload-console]')) location.reload(); });
 
+/** The server serves `next`: a newer console than this page runs? Then the chip, and a reload if nobody would notice. */
+function noteConsoleRevision(next) {
+  if (!consoleRevisionChanged(S.meta?.consoleRevision, next)) return false;
+  outdatedRevision = next;
+  // A form this console refused may be one the new console shows (formProblemHtml).
+  if (!S.consoleOutdated) {
+    S.consoleOutdated = true;
+    showConsoleOutdated();
+    if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
+  }
+  reloadWhenSafe();
+  return true;
+}
+
+// ── Reloading by itself where nobody would notice (#1691) ────────────────────
+// tavya.io deploys several times a day, so most open pages would wear the
+// chip. A page out of sight — another tab, a minimised or hidden window, a
+// phone's screen off or its app in the background — holding nothing the
+// person typed or started reloads itself instead: at once, or on its next
+// hide; at the same address, its conversation scrolled where it was. One that
+// is looked at, or holds a draft (kept in this browser or not), keeps the
+// chip. Once per new console: a reload that brings back the same console (a
+// cache) shows the chip and never reloads again for it.
+const OUTDATED_RELOAD_KEY = 'tavya:outdated-reload';
+const OUTDATED_RETRY_MS = 30_000;
+let outdatedRevision = '';
+let outdatedRetry = 0;
+// The phone apps' web view may stay "visible" in the background: the app says it paused.
+let appPaused = false;
+// A page being left (a reload, another address) is hidden too as it goes: not by the person.
+let pageLeaving = false;
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => { pageLeaving = true; });
+  window.addEventListener('pageshow', () => { pageLeaving = false; });
+}
+
+const outOfSight = () => (document.hidden || appPaused) && !pageLeaving;
+function outdatedReload() {
+  try { return JSON.parse(sessionStorage.getItem(OUTDATED_RELOAD_KEY) || 'null'); } catch { return null; }
+}
+/** A select whose chosen options differ from the ones it was drawn with. */
+function selectEdited(select) {
+  const options = [...select.options];
+  if (select.multiple || select.size > 1) return options.some((option) => option.selected !== option.defaultSelected);
+  const drawn = options.findLastIndex((option) => option.defaultSelected);
+  return options.length > 0 && select.selectedIndex !== Math.max(0, drawn);
+}
+const UNEDITED_INPUTS = new Set(['button', 'submit', 'reset', 'image', 'hidden']);
+/** A field holding something other than what the page drew in it: typed, picked, ticked, a file chosen. */
+function controlEdited(el) {
+  if (el.disabled || el.readOnly) return false;
+  if (el.tagName === 'SELECT') return selectEdited(el);
+  if (el.tagName === 'INPUT' && UNEDITED_INPUTS.has(el.type)) return false;
+  if (el.type === 'checkbox' || el.type === 'radio') return el.checked !== el.defaultChecked;
+  return el.value !== el.defaultValue;
+}
+/** What reloading now would lose that the person typed or started ('' when nothing). */
+function unsentWork() {
+  // A write on its way (api.writes): a reload would drop it, or its answer.
+  if (uploadsInFlight.size || filesTrays.size || api.writes || S.dictation) return 'busy';
+  // A message box's draft is kept in this browser, but where it was, half a thought, is not: it counts.
+  if (Object.values(S.messageDrafts || {}).some((draft) => draft.text?.trim() || draft.images?.length || draft.files?.length || draft.projectFiles?.length)
+    || Object.keys(S.paramEditDrafts || {}).length || Object.keys(S.formDrafts || {}).length) return 'draft';
+  // An editor open (a file's, a Status item's, a page's name, a terminal) is work under way, typed or not yet.
+  if (document.querySelector('[contenteditable=""], [contenteditable="true"], #files-editor, .todo-editor, .term-screen:not(.hidden)')) return 'editor';
+  if ([...document.querySelectorAll('input, textarea, select')].some(controlEdited)) return 'edited';
+  return '';
+}
+/** Where the conversation on screen is scrolled, to put it back after the reload. */
+function conversationScrollToKeep() {
+  const thread = document.getElementById('ck-thread');
+  const state = thread && captureConversationScroll(thread);
+  return state ? { taskId: thread.dataset.taskId, role: thread.dataset.role, ...state } : null;
+}
+function reloadWhenSafe() {
+  clearTimeout(outdatedRetry);
+  if (!outdatedRevision || !outOfSight() || outdatedReload()?.revision === outdatedRevision) return;
+  // Something unsent, or the server not reachable (offline, mid-deploy): look again later, while still out of sight.
+  if (unsentWork() || !navigator.onLine || !S.wsOnline) { outdatedRetry = setTimeout(reloadWhenSafe, OUTDATED_RETRY_MS); return; }
+  const marker = { revision: outdatedRevision, build: CONSOLE_BUILD, at: `${location.pathname}${location.search}${location.hash}`, scroll: conversationScrollToKeep() };
+  // No reload without the guard against reloading again.
+  try { sessionStorage.setItem(OUTDATED_RELOAD_KEY, JSON.stringify(marker)); } catch { return; }
+  location.reload();
+}
+/** At boot: a page this reload brought. The same build again (a cache kept it) is still outdated: the chip. */
+function arriveFromOutdatedReload() {
+  const marker = outdatedReload();
+  if (!marker) return;
+  if (!CONSOLE_BUILD.startsWith('__') && marker.build === CONSOLE_BUILD) { outdatedRevision = marker.revision; S.consoleOutdated = true; }
+  if (marker.scroll && marker.at === `${location.pathname}${location.search}${location.hash}`) S.reloadScroll = { ...marker.scroll, until: Date.now() + 10_000 };
+  if (marker.scroll) try { sessionStorage.setItem(OUTDATED_RELOAD_KEY, JSON.stringify({ ...marker, scroll: null })); } catch { /* the guard stays */ }
+}
+/** The conversation the reload left, once its row has arrived (within 10 s): scrolled back where it was. */
+function keepScrollAcrossReload(thread) {
+  const kept = S.reloadScroll;
+  if (!kept) return;
+  if (Date.now() > kept.until || thread.dataset.taskId !== kept.taskId || thread.dataset.role !== kept.role) { S.reloadScroll = null; return; }
+  if (!kept.atBottom && kept.key !== 'end' && ![...thread.querySelectorAll('[data-conversation-key]')].some((row) => row.dataset.conversationKey === kept.key)) return;
+  S.reloadScroll = null;
+  restoreConversationScroll(thread, kept);
+  // Where the page put the reader: a later render leaves them there (settleConversation).
+  const landing = thread.querySelector('[data-land]')?.dataset.conversationKey;
+  (S.conversationLandings ||= {})[`${kept.taskId}/${kept.role}`] = { key: landing, top: thread.scrollTop };
+}
+
 async function checkConsoleRevision() {
   if (document.hidden) return false;
   try {
@@ -6728,15 +6835,7 @@ async function checkConsoleRevision() {
       S.meta.messageForms = meta.messageForms;
       if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
     }
-    if (consoleRevisionChanged(S.meta?.consoleRevision, meta.consoleRevision)) {
-      // A form this console refused may be one the new console shows (formProblemHtml).
-      if (!S.consoleOutdated) {
-        S.consoleOutdated = true;
-        showConsoleOutdated();
-        if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
-      }
-      return true;
-    }
+    if (noteConsoleRevision(meta.consoleRevision)) return true;
     applyTimingSetting(meta.timingEnabled);
     if (!S.meta?.consoleRevision && meta.consoleRevision) S.meta.consoleRevision = meta.consoleRevision;
   } catch {}
@@ -6757,7 +6856,8 @@ const AWAY_REFRESH_MS = 15_000;
 const RESUME_PONG_WAIT_MS = 3_000;
 let hiddenSince = 0;
 function resumeVisibleUpdates() {
-  if (document.hidden) { hiddenSince ||= Date.now(); return; }
+  if (document.hidden) { hiddenSince ||= Date.now(); reloadWhenSafe(); return; }
+  clearTimeout(outdatedRetry);
   const away = hiddenSince ? Date.now() - hiddenSince : 0;
   hiddenSince = 0;
   catchUp(away >= AWAY_REFRESH_MS);
@@ -6800,7 +6900,8 @@ function watchConsoleRevision() {
   document.addEventListener('visibilitychange', resumeVisibleUpdates);
   // A page the browser froze and thawed (Chrome's page lifecycle), and the phone app brought back.
   document.addEventListener('resume', () => catchUp());
-  nativePlugin('App')?.addListener?.('resume', () => catchUp());
+  nativePlugin('App')?.addListener?.('resume', () => { appPaused = false; clearTimeout(outdatedRetry); catchUp(); });
+  nativePlugin('App')?.addListener?.('pause', () => { appPaused = true; reloadWhenSafe(); });
   // Back at this window: what arrived for the task on screen has now been seen.
   window.addEventListener('focus', readAsksOnScreen);
 }
@@ -6956,6 +7057,7 @@ function publicHomeView() {
 }
 
 async function boot() {
+  arriveFromOutdatedReload();
   // Public pages need no session, and must not read one: that provisions a
   // personal workspace and consumes the one-time git-onboarding flag. The
   // emailed password-reset link lands signed out, so it is one of them.
@@ -8162,6 +8264,8 @@ function connectWs() {
     if (ev.type === 'pong') return;
     if (ev.type === 'hello') {
       wsReplaying = false;
+      // Which console the server serves: a reconnect is most often a deploy, and a page out of sight hears it here.
+      if (ev.consoleRevision) noteConsoleRevision(ev.consoleRevision);
       releaseHeldReads();
       if (ev.resync || ws.readsAgain) reloadShown();
       return;
@@ -13000,10 +13104,57 @@ function sortVaultItems(items, selectedIds = new Set(), now = Date.now()) {
 
 function vaultItemSearchText(item) {
   return [
-    item.label, item.type, item.username, item.envVar,
-    ...(item.domains || []), ...(item.tags || []),
+    item.label, item.type, item.username, item.envVar, item.id,
+    ...(item.domains || []), ...(item.tags || []), ...vaultItemPlaces(item).map((place) => place.path),
   ].filter(Boolean).join(' ').toLowerCase();
 }
+
+// Where a vault item is kept outside tavya, to find it there: the entry of each
+// password store it is written to or mirrored from, or the password manager it
+// refers to — each as that store's own tool takes it (`pass show <path>`,
+// `op read <ref>`). A file import is a snapshot, in no store. One chip per
+// path; the stores holding it are its tooltip.
+const VAULT_STORE_NAMES = { pass: 'unix pass', 'pass-git': 'unix pass (Git)', bitwarden: 'Bitwarden', '1password': '1Password' };
+function vaultItemPlaces(item) {
+  const places = [];
+  const add = (path, store) => {
+    if (typeof path !== 'string' || !path) return;
+    const known = places.find((place) => place.path === path);
+    if (!known) places.push({ path, store });
+    else if (!known.store.split(', ').includes(store)) known.store += `, ${store}`;
+  };
+  const { source = '', externalId, externalIds } = item?.provenance || {};
+  const storeName = (name) => VAULT_STORE_NAMES[name] || name;
+  if (source.startsWith('connector:')) add(externalId, storeName(source.slice('connector:'.length)));
+  for (const [name, path] of Object.entries(externalIds || {})) add(path, storeName(name));
+  // The legacy single write-back binding names no store.
+  if (!source.startsWith('connector:') && !source.startsWith('import:') && !places.some((place) => place.path === externalId)) add(externalId, 'Password store');
+  if (item?.reference?.ref) add(item.reference.ref, item.reference.ref.startsWith('op://') ? '1Password' : 'Bitwarden');
+  return places;
+}
+
+// The item's id and its places as quiet monospace chips for a meta line, each
+// after a " · " that wraps with it (`dot: false` where a flex row spaces them);
+// a click copies one (the listener below). A chip keeps to one line: one too
+// long for it keeps its first segment (`tavya/`, `vi_`) and cuts the rest from
+// its start, so the distinctive end (`…c80014.login`) stays; the tooltip names
+// the store and holds the whole value.
+function vaultPlaceChips(item, { dot = true } = {}) {
+  return [{ path: item.id, store: 'Vault item id' }, ...vaultItemPlaces(item)].map(({ path, store }) => {
+    const folder = path.match(/^[^/]{1,12}\/+/)?.[0];
+    const head = folder && folder.length < path.length ? folder : path.slice(0, 3);
+    const chip = `<button type="button" class="vault-place mono" data-copy-place="${esc(path)}" title="${esc(`${store}: ${path}`)}" aria-label="Copy ${esc(store)}: ${esc(path)}"><span class="vault-place-head">${esc(head)}</span><span class="vault-place-rest"><span class="vault-place-cut"><span dir="ltr">${esc(path.slice(head.length))}</span></span></span></button>`;
+    return dot ? ` <span class="vault-place-at">·&nbsp;${chip}</span>` : chip;
+  }).join('');
+}
+document.addEventListener('click', (event) => {
+  const chip = event.target?.closest?.('[data-copy-place]');
+  if (!chip) return;
+  // Inside a row's <label> or a clickable row: copy, and nothing else.
+  event.preventDefault();
+  event.stopPropagation();
+  copyToClipboard(chip.dataset.copyPlace).then(() => toast('Copied'), () => toast('Could not copy', true));
+});
 
 // The keyboard of the vault credential dialogs, as in the other pickers: focus
 // stays in the search box while ↑/↓ move a highlighted row (kept in view); from a
@@ -13089,7 +13240,7 @@ function openVaultGrantPicker(items, selectedIds, policyOverrides, onApply, { si
                 <input type="${single ? 'radio' : 'checkbox'}" ${single ? 'name="vault-grant-pick"' : ''} class="vault-grant-pick" value="${esc(item.id)}" ${selectedIds.has(item.id) ? 'checked' : ''} />
                 <span class="vault-grant-item-text">
                   <span>${esc(item.label)}</span>
-                  <span class="vault-grant-meta mono">${esc(item.type)}${item.username ? ` · ${esc(item.username)}` : ''}${item.domains?.length ? ` · ${esc(item.domains.join(', '))}` : ''}</span>
+                  <span class="vault-grant-meta mono">${esc(item.type)}${item.username ? ` · ${esc(item.username)}` : ''}${item.domains?.length ? ` · ${esc(item.domains.join(', '))}` : ''}${vaultPlaceChips(item)}</span>
                 </span>
               </label>
               ${single ? '' : `<span class="vault-grant-policies">
@@ -16666,6 +16817,7 @@ function renderTaskPage() {
   if (thread) restoreConversationScroll(thread, retainedThread ? threadScroll : null);
   const kept = thread?.scrollTop;
   if (thread) settleConversation(thread, !retainedThread, retainedThread ? threadScroll : null);
+  if (thread && S.reloadScroll) keepScrollAcrossReload(thread);
   // Something new below a reader the page left where they were: ↓ says so.
   if (thread) wireConversationEnd(thread, retainedThread && thread.scrollTop === kept && lastConversationKey(thread) !== lastKey);
   if (thread) {
@@ -22170,6 +22322,8 @@ function waitingText(w) {
   }
   // A paused agent's ask carries the time it carries on without an answer.
   if (w?.kind === 'human') return Number.isFinite(w.until) ? `Needs you: an answer until ${waitDeadline(w.until)}` : 'Needs you: an answer';
+  // Another task's agent holds the Review: who ("Task #2 reviews it"), so a person sees whom Confirm steps in for.
+  if (w?.kind === 'confirm' && w.reviewerTask && typeof w.detail === 'string' && w.detail.trim()) return w.detail.trim().slice(0, 72);
   // A CI failure the target shares: who is fixing it.
   if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 96);
   // A permanent co-ordinator's rest says when it checks in; a task with
@@ -22249,6 +22403,11 @@ function conversationWaitNotice(v) {
     const link = name && w.repairTask.url
       ? said.replace(name, `<a href="${esc(safeHref(w.repairTask.url))}" data-app-link>${name}</a>`) : said;
     return `<div class="msg system wait-notice" role="status"${w.detail ? ` title="${esc(String(w.detail).replace(/\[([^\]\n]+)\]\([^\s)]+\)/g, '$1'))}"` : ''}>${link}</div>`;
+  }
+  // Another task's agent holds the Review: who, beside the Confirm that steps in for it (#1629).
+  if (w?.kind === 'confirm' && w.reviewerTask && w.detail) {
+    const canConfirm = (v.actions || []).some((action) => action.name === 'confirm' && action.enabled);
+    return `<div class="msg system wait-notice" role="status"${canConfirm ? ' title="Or confirm it yourself."' : ''}>${esc(waitingText(w))}</div>`;
   }
   const reason = w?.kind === 'account' ? accountWaitReason(w) : '';
   if (reason === 'held')
@@ -39690,7 +39849,7 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
           <span class="vm-icon" title="${esc(i.type)}" aria-hidden="true">${VAULT_TYPE_ICON[i.type] || VAULT_TYPE_ICON.login}</span>
           <span class="vm-main">
             <span class="vm-label">${esc(i.label)}${ownerBadge(i)}${sourceBadge(i.provenance?.source)}</span>
-            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
+            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${vaultPlaceChips(i)}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
           </span>
           <span class="vm-cols">
             <select class="vi-pol-use" aria-label="Blind use" title="${esc(POL_USE_TIP)}" ${i.canManage !== true ? 'disabled' : ''}>${['auto', 'ask'].map((v) => `<option ${i.policy?.use === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
@@ -43079,7 +43238,7 @@ function personalItemRow(item) {
   const sites = [...(item.domains || []), item.username].filter(Boolean).join(' · ');
   const attr = `data-pi="${esc(item.id)}"`;
   return `<div class="setting-row personal-row" ${attr}>
-    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span>${sites ? `<span class="personal-sites setting-muted" title="${esc(sites)}">${esc(sites)}</span>` : ''}</span></span>
+    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span><span class="personal-sites setting-muted">${sites ? `<span title="${esc(sites)}">${esc(sites)}</span>` : ''}${vaultPlaceChips(item, { dot: false })}</span></span></span>
     <span class="setting-value">${personalSharingSelects(item.sharing, attr)}${personalPeopleHtml(item.sharing, attr, item.peopleNames)}</span>
     <span class="setting-actions">
       ${item.fields?.length ? `<button type="button" class="btn sm icon-btn" ${attr} data-pi-reveal aria-label="Show ${esc(item.label)}" title="Show the secret">👁</button>` : ''}
