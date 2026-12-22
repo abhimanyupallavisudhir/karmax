@@ -5301,9 +5301,8 @@ function api(path, opts = {}) {
   const defaults = api.defaults ||= new Map();
   const method = String(opts.method || 'GET').toUpperCase();
   if (S.publicView) {
-    // A public view reads /api/public only, and writes nothing (fail-closed: never sent).
-    const mapped = method === 'GET' ? publicApiPath(path) : null;
-    if (!mapped) return Promise.reject(Object.assign(new Error(method === 'GET' ? 'Not found' : 'This is read-only.'), { status: 404 }));
+    const mapped = publicRequestPath(path, method);
+    if (mapped instanceof Error) return Promise.reject(mapped);
     path = mapped;
   }
   if (method !== 'GET') {
@@ -5467,7 +5466,19 @@ function sessionUnsure() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) now(); }, { once: true });
 }
 
+// A public view reads /api/public only, and writes nothing (fail-closed: never sent).
+// Checked here, where every request passes, not only in api(): a refused member
+// route would read as signed out, and signedOut() reloads the page, for ever.
+function publicRequestPath(path, method) {
+  const mapped = method === 'GET' ? publicApiPath(path) : null;
+  return mapped || Object.assign(new Error(method === 'GET' ? 'Not found' : 'This is read-only.'), { status: 404 });
+}
 async function fetchApi(path, { timeoutMs, retried, ...opts } = {}) {
+  if (S.publicView) {
+    const mapped = publicRequestPath(path, String(opts.method || 'GET').toUpperCase());
+    if (mapped instanceof Error) throw mapped;
+    path = mapped;
+  }
   const res = await feedbackFetch(path, {
     ...opts,
     ...(timeoutMs && !opts.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
@@ -29877,12 +29888,12 @@ function filesView(proj) {
   const view = S.filesView || '';
   const scope = S.tab === 'orgfiles' ? 'org' : 'project';
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
-    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
+    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view && !S.publicView, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share with people or by link" aria-label="Share"${sharing?.canShare && !view && !proj.sharedEntry ? '' : ' hidden'}>${FV.ICONS.share}</button>
       ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${view || proj.sharedEntry ? '' : connectDriveButtonHtml()}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
-    ${!parts.length && !view && !proj.sharedEntry ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
+    ${!parts.length && !view && !proj.sharedEntry ? (S.publicView ? '' : filesRecentShellHtml()) + artifactGalleryShellHtml() : ''}
   </div>`;
 }
 

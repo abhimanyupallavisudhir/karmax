@@ -137,6 +137,20 @@ it('opens a public project read-only to anyone, and closes it at once', async ()
         // Closing gives back the history entry the viewer held (a Back of its own).
         await page.waitForFunction(() => !(globalThis as any).history.state?.viewer);
       });
+      await step('Files at its top: no Recent (a person’s own) and no search, and the page stays put', async () => {
+        // A member route asked here read as signed out, and signedOut() reloads the page: it reloaded for ever.
+        let loads = 0;
+        const counted = (frame: any) => { if (frame === page.mainFrame()) loads++; };
+        page.on('framenavigated', counted);
+        await page.goto(`${f.url}/acme/website/files`);
+        await page.locator('.files-row', { hasText: 'site' }).first().waitFor();
+        await page.waitForTimeout(1500);
+        page.off('framenavigated', counted);
+        expect(loads).toBe(1);
+        expect(await page.locator('#files-recent').count()).toBe(0);
+        expect(await page.locator('#files-search-open').count()).toBe(0);
+        await expectNoWriteControls(page, 'files top');
+      });
       await step('Files: the repository without its secret files', async () => {
         await page.goto(`${f.url}/acme/website/files/site`);
         await page.getByText('README.md').first().waitFor();
