@@ -39799,6 +39799,8 @@ function browserHistoryWhat(e) {
   if (e.closer === 'network' || e.reason === 'heartbeat') return 'Dropped (network, VPN or sleep)';
   if (e.closer === 'tavya') return { replaced: 'Reconnected', restarting: 'tavya restarted', 'signed out': 'Signed out' }[e.reason] || 'Closed by tavya';
   if (e.reason === 'no heartbeat' || e.reason === 'network changed') return 'Reconnected (network changed)';
+  if (e.reason === 'closed by the person') return 'Window closed';
+  if (e.reason === 'stopped') return 'Relay stopped';
   return e.reason === 'going away' ? 'Browser closed' : 'Closed';
 }
 function browserHistoryRows(history) {
@@ -39806,7 +39808,7 @@ function browserHistoryRows(history) {
   return history.map((e) => {
     const detail = [e.count > 1 && e.first ? `${e.count} times since ${when(e.first)}` : '', e.version, e.code ? `code ${e.code}` : '',
       e.up != null ? `up ${insDuration(e.up * 1000)}` : '', e.heard && e.at - e.heard > 5000 ? `last heard ${when(e.heard)}` : ''].filter(Boolean).join(' · ');
-    return `<tr><td class="setting-muted">${esc(when(e.at))}</td><td title="${esc(e.browser || '')}">${esc(e.browser || 'Browser')}</td><td title="${esc(detail)}">${esc(browserHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
+    return `<tr><td class="setting-muted">${esc(when(e.at))}</td><td title="${esc(e.browser || '')}">${esc(e.kind === 'computer' ? 'tavya’s browser' : e.browser || 'Browser')}</td><td title="${esc(detail)}">${esc(browserHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
   }).join('');
 }
 async function hydratePersonalBrowser(card) {
@@ -39822,10 +39824,12 @@ async function hydratePersonalBrowser(card) {
   };
   // Which sites agents use and what asks is Autonomy's (Profile → Autonomy); this is the browser itself.
   view = { browsers: [], log: [], sharing: {}, ...view };
-  const browsers = view.browsers.map((b) => `<div class="setting-row personal-row">
-      <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.browser)}</span><span class="personal-sites setting-muted">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
+  // tavya's browser on a computer (`tavya relay`) is named so, its Chrome beside; its window stops it, so it has no sign-out here.
+  const browsers = view.browsers.map((b) => `<div class="setting-row personal-row browser-row">
+      <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.kind === 'computer' ? 'tavya’s browser' : b.browser)}</span><span class="personal-sites setting-muted" title="${esc([b.online ? 'Connected' : `Last seen ${fmtAgo(b.lastSeenAt)}`, b.kind === 'computer' ? b.browser : '', b.version].filter(Boolean).join(' · '))}">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.kind === 'computer' ? ` · ${esc(b.browser)}` : ''}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
       <span class="setting-value"></span>
-      <span class="setting-actions"><button type="button" class="icon-btn" data-browser-signout="${esc(b.id)}" aria-label="Sign ${esc(b.browser)} out" title="Sign this browser out of tavya">${trashIcon()}</button></span>
+      <span class="setting-actions">${b.kind === 'computer' ? policyTip('A Chrome window of its own that tavya relay opens on your computer for your agents. Close it to stop it.')
+        : `<button type="button" class="icon-btn" data-browser-signout="${esc(b.id)}" aria-label="Sign ${esc(b.browser)} out" title="Sign this browser out of tavya">${trashIcon()}</button>`}</span>
     </div>`).join('');
   const attr = 'data-pb';
   const log = (view.log || []).slice(0, 30).map((entry) => {
@@ -41337,15 +41341,17 @@ function inboxNoticeRows() {
 }
 // What a device step asks, in its row: the exact command to copy (when there is one), then I did it · Not now.
 // Its how is the title's tooltip; the tasks waiting on it are the row's second line.
+const DEVICE_CHECK_TIP = { browser: 'Checks that your browser is connected now', computer: 'Checks that your computer is online now',
+  'computer-browser': 'Checks that tavya’s browser is open on your computer now' };
 function deviceStepHtml(item) {
   const step = item.subject || {};
-  const kind = step.device === 'browser' ? 'browser' : 'computer';
+  const kind = ['browser', 'computer-browser'].includes(step.device) ? step.device : 'computer';
   const install = kind === 'browser' && step.cause === 'never'
     ? '<a class="btn sm primary" href="/download#in-your-browser" target="_blank" rel="noopener" data-device-install>Install ↗</a>' : '';
   return `<div class="row-ask row-steps device-step" data-device-step="${kind}">
     <div class="row-decision">
       ${step.command ? `<span class="row-ask-q device-cmd"><code>${esc(step.command)}</code><button type="button" class="btn sm copy-cmd" data-cmd="${esc(step.command)}" data-copy-icon="1" title="Copy" aria-label="Copy command">${ICON.copy}</button></span>` : ''}
-      <span class="row-ask-actions">${install}<button type="button" class="btn sm" data-device-check title="${esc(kind === 'browser' ? 'Checks that your browser is connected now' : 'Checks that your computer is online now')}">I did it</button><button type="button" class="btn sm" data-device-dismiss title="Put it aside: the waiting tasks carry on without it">Not now</button></span>
+      <span class="row-ask-actions">${install}<button type="button" class="btn sm" data-device-check title="${esc(DEVICE_CHECK_TIP[kind])}">I did it</button><button type="button" class="btn sm" data-device-dismiss title="Put it aside: the waiting tasks carry on without it">Not now</button></span>
     </div></div>`;
 }
 function deviceStepTasks(item) {
@@ -43384,7 +43390,7 @@ function personalSections() {
       typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
     ['managers', 'Password managers', conceptText('password-manager'),
       typeof hydratePersonalManagers === 'function' ? hydratePersonalManagers : undefined],
-    ['browser', 'Browser', 'Agents can work in your own browser, with your sign-ins, through the tavya extension: in tab groups of their own, only on sites you allow, asking before they send, buy, delete, post or change an account.',
+    ['browser', 'Browser', 'Agents can work in your own browser, with your sign-ins, through the tavya extension, or in tavya’s browser, which tavya relay opens on your computer: in tabs of their own, only on sites you allow, asking before they send, buy, delete, post or change an account.',
       // Where an organization of theirs has it (Early access: person-browser).
       (S.organizations || []).some((o) => (o.features || []).includes('person-browser')) && typeof hydratePersonalBrowser === 'function' ? hydratePersonalBrowser : undefined],
     ['relay', 'My computer', 'Agents’ browsing can go through your computer when you turn it on in the tavya app (or run tavya relay): sites that block cloud servers then see your home IP. It never reaches your home network. The log shows which task reached which site.',

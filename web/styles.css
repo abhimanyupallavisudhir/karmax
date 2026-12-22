@@ -6699,6 +6699,9 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 #profile-personal .personal-row .setting-label svg { flex: none; }
 #profile-personal .personal-row .setting-label,
 #profile-personal .personal-avatars .setting-label { width: 190px; }
+/* A browser's row has no value column: its name and detail take the free width (the full detail is also its tooltip). */
+#profile-personal .browser-row .setting-label { width: auto; flex: 1 1 auto; }
+#profile-personal .browser-row .setting-value:empty { display: none; }
 #profile-personal .personal-what { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 #profile-personal .personal-name,
 #profile-personal .personal-sites > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }

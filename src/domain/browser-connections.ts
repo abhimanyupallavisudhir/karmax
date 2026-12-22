@@ -18,6 +18,8 @@ export type BrowserCloser = 'tavya' | 'browser' | 'network';
 /** One line of a person's browser history (`person-browser:events:<user>`). */
 export interface BrowserEvent {
   at: number;
+  /** tavya's browser on the person's computer (`tavya relay`); absent: their own browser, through the extension. */
+  kind?: 'computer';
   /** `online`: it said hello; `closed`: its socket closed. */
   event: 'online' | 'closed';
   /** The sign-in it connected with (one per browser profile: Profile → Browser's rows). */
@@ -94,8 +96,8 @@ export function browserLogLine(event: BrowserEvent, userId: string): string {
  * reconnected). Usually a close; a connect when tavya stopped without
  * recording the close (it was seen then, at least).
  */
-export function lastDrop(events: readonly BrowserEvent[]): BrowserEvent | undefined {
-  return [...events].reverse().find((event) => !(event.event === 'closed' && event.closer === 'tavya' && event.reason === 'replaced'));
+export function lastDrop(events: readonly BrowserEvent[], kind: 'extension' | 'computer' = 'extension'): BrowserEvent | undefined {
+  return [...events].reverse().find((event) => (event.kind ?? 'extension') === kind && !(event.event === 'closed' && event.closer === 'tavya' && event.reason === 'replaced'));
 }
 
 /** When the person's browser was last seen working: when tavya last heard from it before it dropped. */
@@ -119,7 +121,9 @@ const MEANWHILE_ASK = deviceMeanwhileText('browser');
  * which guessed, and guessed wrong): what tavya knows — when it was last seen,
  * how it went — and what usually causes it.
  */
-export function browserOfflineText(args: { ownerName: string; drop?: BrowserEvent; now: number; /** In place of how to ask: the person said not now (deviceAsideText). */ aside?: string }): string {
+export function browserOfflineText(args: { ownerName: string; drop?: BrowserEvent; now: number; /** In place of how to ask: the person said not now (deviceAsideText). */ aside?: string;
+  /** tavya's browser on their computer (`tavya relay` opens it), not their own through the extension. */ kind?: 'extension' | 'computer' }): string {
+  if (args.kind === 'computer') return computerBrowserOfflineText(args);
   const whose = `${possessive(args.ownerName)} browser`;
   const drop = args.drop;
   const MEANWHILE = args.aside ?? MEANWHILE_ASK;
@@ -128,6 +132,19 @@ export function browserOfflineText(args: { ownerName: string; drop?: BrowserEven
   const since = `${whose}${drop.browser ? ` (${drop.browser})` : ''} has been offline since ${hhmm(seen)} (${ago(args.now - seen)})`;
   if (drop.closer === 'tavya' && drop.reason === 'signed out') return `${since}: its tavya extension was signed out. ${MEANWHILE}`;
   return `${since}. A network or VPN change, sleep or a closed browser usually causes this; the extension reconnects by itself. ${MEANWHILE}`;
+}
+
+/** tavya's browser on a person's computer is not connected: what tavya knows, and how the person opens it again. */
+function computerBrowserOfflineText(args: { ownerName: string; drop?: BrowserEvent; now: number; aside?: string }): string {
+  const whose = `${possessive(args.ownerName)} tavya browser`;
+  const MEANWHILE = args.aside ?? deviceMeanwhileText('computer-browser');
+  const drop = args.drop;
+  if (!drop) return `${whose} (a Chrome of its own that their tavya relay opens on their computer, CLI 1.9.0 or later) hasn’t connected to tavya. ${MEANWHILE}`;
+  const seen = lastSeenAt(drop);
+  const since = `${whose}${drop.browser ? ` (${drop.browser})` : ''} has been offline since ${hhmm(seen)} (${ago(args.now - seen)})`;
+  if (drop.closer === 'browser' && drop.reason === 'closed by the person') return `${since}: ${args.ownerName} closed it. ${MEANWHILE}`;
+  if (drop.closer === 'tavya' && drop.reason === 'signed out') return `${since}: its sign-in to tavya ended. ${MEANWHILE}`;
+  return `${since}. Sleep, a network change or a stopped relay usually causes this; it reconnects by itself while the relay runs. ${MEANWHILE}`;
 }
 
 /** The browser is back: what an agent refused while it was away hears (it is woken with it). */

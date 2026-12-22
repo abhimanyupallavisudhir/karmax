@@ -2,7 +2,15 @@
 // drives (wiki features/browser-extension § Mechanism). Only ever called with a
 // tab the extension opened for a task: background.js checks that first.
 
-export const send = (tabId, method, params = {}) => chrome.debugger.sendCommand({ tabId }, method, params);
+/**
+ * How CDP reaches a tab: `chrome.debugger` in the extension; in tavya's browser on a person's computer
+ * (src/relay/local-browser.mjs), the relay's own pipe to that Chrome. Same calls, same tab ids.
+ */
+let debuggerApi;
+export function useDebugger(api) { debuggerApi = api; }
+const debuggerOf = () => debuggerApi ?? chrome.debugger;
+
+export const send = (tabId, method, params = {}) => debuggerOf().sendCommand({ tabId }, method, params);
 
 /** Per tab, in memory (a restarted service worker rebuilds it on the next command): frames, uids, console, waiters. */
 export const tabs = new Map();
@@ -49,7 +57,7 @@ export async function shown(tabId, text) { return (await isSecret(tabId, text)) 
 export async function attach(tabId) {
   const entry = state(tabId);
   if (entry.attached) return entry;
-  try { await chrome.debugger.attach({ tabId }, '1.3'); }
+  try { await debuggerOf().attach({ tabId }, '1.3'); }
   catch (error) { if (!/already attached/i.test(String(error?.message ?? error))) throw error; }
   entry.attached = true;
   // Events were missed while detached: what was filled is not known to be on the page any more, nor gone.
@@ -69,7 +77,7 @@ export async function attach(tabId) {
 export async function detach(tabId) {
   const entry = tabs.get(tabId);
   if (entry) { entry.attached = false; entry.secrets = undefined; for (const waiter of entry.waiters.splice(0)) waiter(); }
-  await chrome.debugger.detach({ tabId }).catch(() => {});
+  await debuggerOf().detach({ tabId }).catch(() => {});
 }
 
 /** The page's current address and title (from its history: no page script runs). */

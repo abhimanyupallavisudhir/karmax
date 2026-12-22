@@ -21,6 +21,8 @@ on:
   push:
     branches: [master]
     paths: ['src/cli/**', 'src/domain/**', 'src/relay/**', 'src/world/restic-release.json', 'cli/**',
+      'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js',
+      'browser-extension/lib/classify.js', 'browser-extension/lib/sites.json',
       'scripts/build-cli.mjs', 'scripts/cli-release-version.mjs', '.github/workflows/cli-release.yml']
     tags: ['cli-v*']
   workflow_dispatch:

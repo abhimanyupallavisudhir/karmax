@@ -407,7 +407,8 @@ export class PersonDevices {
     const any = (this.presence.get(kind)?.(user) ?? [])[0];
     return { done: false, text: any && ask.minVersion
       ? `It is connected, but runs ${any.version || 'an unknown version'}: this needs ${ask.minVersion} or later.`
-      : `Not connected to tavya as ${name} yet. ${kind === 'browser' ? 'Open the tavya extension and check it is signed in as you.' : 'Run the command in the step, or turn on the tavya app’s switch.'}` };
+      : `Not connected to tavya as ${name} yet. ${kind === 'browser' ? 'Open the tavya extension and check it is signed in as you.'
+        : kind === 'computer-browser' ? 'Run the command in the step on your computer.' : 'Run the command in the step, or turn on the tavya app’s switch.'}` };
   }
 
   /** "Not now": the step closes for every task waiting on it, and each is woken to carry on without the device. */
@@ -468,7 +469,11 @@ export class PersonDevices {
     const linked = await Promise.all(((await store.linkedAccounts?.(user)) ?? []).map(async (id) => (await store.findPerson?.({ id })) ?? { id }));
     const lastSeen = await this.lastSeen(user, kind);
     const online = (this.presence.get(kind)?.(user) ?? [])[0];
-    const cliVersion = kind === 'computer' ? cliVersionOfRelay(online ?? lastSeen) : undefined;
+    // tavya's browser says the CLI's own version; before it ever connected, the person's relay tells which CLI they run.
+    const relay = kind === 'computer-browser' && !(online ?? lastSeen)?.version
+      ? (this.presence.get('computer')?.(user) ?? [])[0] ?? await this.lastSeen(user, 'computer') : undefined;
+    const cliVersion = kind === 'computer' ? cliVersionOfRelay(online ?? lastSeen)
+      : kind === 'computer-browser' ? (online ?? lastSeen)?.version || cliVersionOfRelay(relay) : undefined;
     const version = online?.version ?? lastSeen?.version;
     return deviceStepText({ kind, cause: ask.cause, selector: accountSelector({ id: self.id, ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}) },
       linked.map((a) => ({ id: a.id, ...('name' in a && a.name ? { name: a.name } : {}), ...('email' in a && a.email ? { email: a.email } : {}) }))),

@@ -16,7 +16,7 @@ import type { WebSocket } from 'ws';
 import type { Store } from '../store/db.js';
 import { onceGiven } from '../platform/browser-connections.js';
 import type { AppGrants } from '../auth/app-grants.js';
-import { BROWSER_CLIENT_ID } from '../auth/oauth-server.js';
+import { BROWSER_CLIENT_ID, CLI_CLIENT_ID, DESKTOP_CLIENT_ID } from '../auth/oauth-server.js';
 import { requireHumanSubject, actorPrincipal, type CallerIdentity } from '../platform/identity.js';
 import type { ScopedToken } from '../platform/tokens.js';
 import { defaultParticipant } from '../platform/agent-authority.js';
@@ -25,7 +25,8 @@ import { normalizeSharing, widensSharing } from '../domain/personal-items.js';
 import { ValidationError } from '../platform/errors.js';
 import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
 import { personalAvatar } from '../platform/personal-owner.js';
-import type { BrowserConnection, BrowserHub } from './browser-hub.js';
+import type { BrowserConnection, BrowserHub, BrowserKind } from './browser-hub.js';
+import type { AppGrant } from '../auth/app-grants.js';
 import { hostOf } from '../../browser-extension/lib/policy.js';
 import type { SignInHandovers } from '../platform/sign-in-handover.js';
 import type { ModelLoginRenewals } from '../platform/model-login-renewal.js';
@@ -61,7 +62,32 @@ export interface PersonBrowserRouteDeps {
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
 type Body = (req: http.IncomingMessage) => Promise<any>;
 
-const grantsOnUpgrade = new WeakMap<http.IncomingMessage, { id: string; userId: string }>();
+const grantsOnUpgrade = new WeakMap<http.IncomingMessage, { id: string; userId: string; kind: BrowserKind } | { refused: string }>();
+
+/**
+ * Which browser a sign-in may connect as (wiki features/computer-browser): the
+ * extension's own grant is the person's everyday browser; the person's own CLI or desktop app sign-in,
+ * whole (no ceiling) and approved by them (not minted by an agent), is tavya's browser on their computer.
+ * Anything else opens no browser socket (a task's token, an app password, a narrowed or agent-made grant).
+ */
+export function browserKindOf(grant: Pick<AppGrant, 'kind' | 'clientId' | 'ceiling' | 'createdBy'>): BrowserKind | undefined {
+  return browserAdmission(grant).kind;
+}
+
+/**
+ * Whether a sign-in may connect as one of its person's browsers, and why not when it is a CLI or desktop sign-in
+ * that may not (said to it as it is closed, so `tavya relay` stops trying and says why instead of retrying quietly).
+ */
+export function browserAdmission(grant: Pick<AppGrant, 'kind' | 'clientId' | 'ceiling' | 'createdBy'>): { kind?: BrowserKind; refused?: string } {
+  if (grant.clientId === BROWSER_CLIENT_ID && grant.kind === 'browser') return { kind: 'extension' };
+  const whole = !grant.ceiling || !Object.keys(grant.ceiling).length;
+  const computer = (grant.clientId === CLI_CLIENT_ID && grant.kind === 'cli') || (grant.clientId === DESKTOP_CLIENT_ID && grant.kind === 'app');
+  if (!computer) return {};
+  // A browser acts as its person everywhere: only a sign-in they made themselves, with nothing held back, may be one.
+  if (grant.createdBy?.kind === 'agent') return { refused: 'An agent approved this sign-in: sign in yourself (tavya login) to open tavya’s browser' };
+  if (!whole) return { refused: 'This sign-in is limited: sign in with full access (tavya login) to open tavya’s browser' };
+  return { kind: 'computer' };
+}
 
 export class PersonBrowserRoutes {
   constructor(private deps: PersonBrowserRouteDeps) {}
@@ -72,8 +98,10 @@ export class PersonBrowserRoutes {
     if (!offered.includes(BROWSER_PROTOCOL)) return undefined;
     const token = offered.find((part) => part.startsWith('tva_'));
     const grant = token ? await this.deps.grants.authenticate(token) : undefined;
-    if (!grant || grant.clientId !== BROWSER_CLIENT_ID || grant.kind !== 'browser') return undefined;
-    grantsOnUpgrade.set(req, { id: grant.id, userId: grant.userId });
+    const admission = grant ? browserAdmission(grant) : {};
+    if (grant && admission.refused) { grantsOnUpgrade.set(req, { refused: admission.refused }); return `browser:${grant.id}`; }
+    if (!grant || !admission.kind) return undefined;
+    grantsOnUpgrade.set(req, { id: grant.id, userId: grant.userId, kind: admission.kind });
     return `browser:${grant.id}`;
   }
 
@@ -85,6 +113,7 @@ export class PersonBrowserRoutes {
   connection(ws: WebSocket, req: http.IncomingMessage): void {
     const grant = grantsOnUpgrade.get(req);
     if (!grant) { ws.close(4001, 'unauthorized'); return; }
+    if ('refused' in grant) { ws.close(4003, grant.refused); return; }
     this.deps.hub.accept(ws, grant);
   }
 
@@ -297,6 +326,16 @@ export class PersonBrowserRoutes {
       const device = live?.device ?? stored;
       browsers.push({ id: grant.id, browser: device?.browser || 'Browser', version: device?.version ?? '', online: !!live,
         signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.lastUsedAt ?? grant.createdAt) });
+    }
+    // tavya's browser on their computers (`tavya relay`): a CLI or app sign-in that connected one. Its window stops it, not a sign-out here.
+    const computers = hub.online(userId, 'computer');
+    for (const grant of (await grants.list(userId)).filter((g) => browserKindOf(g) === 'computer')) {
+      const live = computers.find((connection) => connection.grantId === grant.id);
+      const stored = await service.device(grant.id);
+      if (!live && !stored) continue;
+      const device = live?.device ?? stored;
+      browsers.push({ id: grant.id, kind: 'computer' as const, browser: device?.browser || 'Chrome', version: device?.version ?? '', online: !!live,
+        signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.createdAt) });
     }
     const people = Object.keys(settings.sharing.people ?? {});
     return { sharing: settings.sharing, otherSites: settings.otherSites, ordinaryActions: settings.ordinaryActions, sites: settings.sites, stopped: settings.stopped ?? null, browsers,
