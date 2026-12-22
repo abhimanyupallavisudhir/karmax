@@ -17722,7 +17722,13 @@ export class Gateway {
     const user = grant && await this.deps.identity.userById(grant.userId);
     if (!grant || !user) return undefined;
     if (((await this.deps.paidLaunchSettings?.publicLaunchInfo()) ?? publicLaunchInfo()).paidLaunch && !await this.deps.store.hasSignupAcceptanceAsync(user.id)) return undefined;
-    const resolvedOrganizationId = organizationId ?? (projectId ? await this.deps.store.projectOrganizationAsync(projectId) : undefined);
+    // A grant limited to an organization acts there when the request names none. Unscoped, its token
+    // held the person's site-wide authority, and routes that default to the personal organization listed
+    // that one's vault items and cards to a token limited to another (tavya.io, 2026-12-22); scoped, the
+    // token's tenant fence refuses every other organization. (A project-limited grant reaches nothing
+    // unscoped: `grantReaches`.)
+    const resolvedOrganizationId = organizationId ?? (projectId ? await this.deps.store.projectOrganizationAsync(projectId) : undefined)
+      ?? grant.ceiling?.organizationId;
     if (resolvedOrganizationId && !(await this.ssoAdmits(user.id, user.email, resolvedOrganizationId))) return undefined;
     const session: Session = { user: user.name, userId: user.id, email: user.email, apiToken: '', identitySessionId: grant.id, appGrant: grant };
     const caps = await this.personCaps(session, projectId, resolvedOrganizationId);
