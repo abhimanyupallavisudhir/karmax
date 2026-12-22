@@ -30,14 +30,16 @@ import { accountKey, dequeue, enqueue } from './compute-queue.js';
  *
  * The qualifying candidates are tried in this order:
  *   1. a restored world's previous provider (it comes back where it was);
- *   2. candidates not refused for capacity in the last 10 minutes, nor
- *      failing their last connection test, before those that were;
+ *   2. candidates not refused for capacity in the last 10 minutes (for a
+ *      machine no larger than this one), nor failing their last connection
+ *      test, before those that were;
  *   3. the organization's own accounts before managed compute (it already
  *      pays for them);
  *   4. the lower list price per hour for this size (computer-limits.ts);
  *   5. the faster wake; then a fixed provider order.
  * A candidate that refuses for capacity, or whose provider is down, gives
- * way to the next (a capacity refusal is remembered); only when every one
+ * way to the next (a capacity refusal is remembered, with the machine it
+ * refused); only when every one
  * refuses does the task wait for a machine.
  */
 
@@ -156,15 +158,28 @@ export const QUOTE_STEP_MICROS = 1000;
  * only), rounded up to QUOTE_STEP_MICROS. */
 export function chargeOf(needs: ComputeNeeds, option: Pick<ComputeOption, 'provider' | 'funding'>, pricing: Pick<ComputePricing, 'multiplier' | 'metered'>):
   { machine: Required<MachineShape>; costMicrosPerHour: number; chargeMicrosPerHour: number } {
-  const defaults = providerDefaults(option.provider) ?? { cpu: 2, memoryMb: 2048, diskGb: 20 };
-  const asked = { cpu: needs.cpu ?? defaults.cpu, memoryMb: needs.memoryMb ?? defaults.memoryMb,
-    diskGb: diskHolding(option.provider, needs.diskGb, needs.holdsData?.diskGb) ?? defaults.diskGb };
+  const asked = askedOf(needs, option.provider);
   const machine = { ...asked, ...machineSize(option.provider, asked) };
   const rate = listRate(option.provider, asked);
   const cost = rate.activeMicrosPerHour + rate.diskMicrosPerHour;
   const up = (micros: number) => Math.ceil(micros / QUOTE_STEP_MICROS) * QUOTE_STEP_MICROS;
   return { machine, costMicrosPerHour: cost,
     chargeMicrosPerHour: option.funding === 'managed' && pricing.metered ? up(computeChargeMicros(cost, pricing.multiplier)) : 0 };
+}
+
+/** The size asked of `provider` for `needs`: its defaults for what is not
+ * said, the disk enough for the project's data. */
+function askedOf(needs: ComputeNeeds, provider: string): Required<MachineShape> {
+  const defaults = providerDefaults(provider) ?? { cpu: 2, memoryMb: 2048, diskGb: 20 };
+  return { cpu: needs.cpu ?? defaults.cpu, memoryMb: needs.memoryMb ?? defaults.memoryMb,
+    diskGb: diskHolding(provider, needs.diskGb, needs.holdsData?.diskGb) ?? defaults.diskGb };
+}
+
+/** The machine `provider` would make for `needs` (a provider that sells fixed
+ * sizes rounds up): what a capacity refusal is remembered for. */
+export function machineOf(needs: ComputeNeeds, provider: string): Required<MachineShape> {
+  const asked = askedOf(needs, provider);
+  return { ...asked, ...machineSize(provider, asked) };
 }
 
 export interface ComputeRoute {
@@ -180,8 +195,19 @@ export interface ComputeRoute {
   ceiling?: number;
 }
 
-/** A provider refusal is remembered this long, during which it is tried last. */
+/** A provider refusal is remembered this long, during which a machine at
+ * least as large as the one refused is tried last there. */
 export const FULL_MEMORY_MS = 10 * 60_000;
+
+/** One remembered refusal: the machine refused, or none when it held for
+ * every size (a limit on the number of machines, or a refusal remembered
+ * before sizes were). */
+interface Refusal { at: number; machine?: Required<MachineShape> }
+
+/** Whether `machine` is at least `refused` in CPU, memory and disk: where the
+ * smaller did not fit, it will not either. */
+const covers = (machine: Required<MachineShape>, refused: Required<MachineShape>) =>
+  machine.cpu >= refused.cpu && machine.memoryMb >= refused.memoryMb && machine.diskGb >= refused.diskGb;
 
 const gb = (mb: number) => (Number.isInteger(mb / 1024) ? String(mb / 1024) : (mb / 1024).toFixed(1));
 const REGION_LABEL: Record<ComputeRegion, string> = { eu: 'the EU', us: 'the US' };
@@ -350,7 +376,7 @@ export class ComputeRouter {
           { organizationId, ...size, ...look }, this.now());
         if (full) return { ...option, busy: full.reason };
       }
-      const full = await this.recentFull(funding === 'managed' ? MANAGED_COMPUTE : organizationId, view.provider);
+      const full = await this.recentFull(funding === 'managed' ? MANAGED_COMPUTE : organizationId, view.provider, machineOf(fitted, view.provider));
       if (full) option.doubt = full;
       return option;
     }));
@@ -439,26 +465,50 @@ export class ComputeRouter {
     return (await this.connections.list(organizationId)).find((view) => view.provider === provider && view.enabled && view.credentialConfigured)?.limits;
   }
 
-  /** Remember that an account refused for capacity, so the next routing tries it last. */
-  async noteFull(organizationId: string, candidate: ComputeCandidate, reason: string): Promise<void> {
-    const scope = candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
-    await this.store.kvSet(fullKey(scope, candidate.provider), JSON.stringify({ at: this.now(), reason: reason.slice(0, 300) }));
+  /** Remember that an account refused `machine` for capacity, so the next
+   * routing tries it last for a machine that large; without `machine`, for
+   * every machine (the refusal was for their number, or named no size). */
+  async noteFull(organizationId: string, candidate: Pick<ComputeCandidate, 'provider' | 'funding'>, reason: string,
+    machine?: Required<MachineShape>): Promise<void> {
+    const key = fullKey(candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId, candidate.provider);
+    const now = this.now();
+    // Each fresh one is kept: a machine made later of the smaller size says
+    // nothing about the larger.
+    const refused = [...await this.refusals(key), { at: now, ...(machine ? { machine } : {}) }].slice(-REFUSALS_KEPT);
+    await this.store.kvSet(key, JSON.stringify({ at: now, reason: reason.slice(0, 300), refused }));
   }
 
-  /** It took a machine: whatever refusal was remembered is over. */
-  async noteRoom(organizationId: string, candidate: ComputeCandidate): Promise<void> {
+  /** It took `machine`: a refusal of that size or smaller (or of every size) is over. */
+  async noteRoom(organizationId: string, candidate: Pick<ComputeCandidate, 'provider' | 'funding'>, machine?: Required<MachineShape>): Promise<void> {
     const scope = candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
-    if (await this.store.kvGet(fullKey(scope, candidate.provider))) await this.store.kvDelete(fullKey(scope, candidate.provider));
+    const key = fullKey(scope, candidate.provider);
+    if (await this.store.kvGet(key)) {
+      const left = machine ? (await this.refusals(key)).filter((refusal) => refusal.machine && !covers(machine, refusal.machine)) : [];
+      if (left.length) {
+        const value = JSON.parse((await this.store.kvGet(key))!) as { reason?: string };
+        await this.store.kvSet(key, JSON.stringify({ at: Math.max(...left.map((refusal) => refusal.at)), reason: value.reason, refused: left }));
+      } else await this.store.kvDelete(key);
+    }
     await forgetCeiling(this.store, scope, candidate.provider, this.now());
   }
 
-  private async recentFull(scope: string, provider: string): Promise<string | undefined> {
-    const raw = await this.store.kvGet(fullKey(scope, provider));
-    if (!raw) return undefined;
+  /** The refusals remembered for an account that are still fresh. */
+  private async refusals(key: string): Promise<Refusal[]> {
+    const raw = await this.store.kvGet(key);
+    if (!raw) return [];
     try {
-      const value = JSON.parse(raw) as { at: number; reason?: string };
-      return this.now() - value.at < FULL_MEMORY_MS ? 'full a few minutes ago' : undefined;
-    } catch { return undefined; }
+      const value = JSON.parse(raw) as { at: number; refused?: Refusal[] };
+      // Remembered before sizes were: one refusal, for every size.
+      const refused = Array.isArray(value.refused) ? value.refused : [{ at: value.at }];
+      return refused.filter((refusal) => typeof refusal.at === 'number' && this.now() - refusal.at < FULL_MEMORY_MS);
+    } catch { return []; }
+  }
+
+  /** Why `machine` is tried last on this account: refused there in the last
+   * minutes, as large or larger than a machine it refused. */
+  private async recentFull(scope: string, provider: string, machine: Required<MachineShape>): Promise<string | undefined> {
+    const refused = await this.refusals(fullKey(scope, provider));
+    return refused.some((refusal) => !refusal.machine || covers(machine, refusal.machine)) ? 'full a few minutes ago' : undefined;
   }
 
   /**
@@ -487,7 +537,7 @@ export class ComputeRouter {
     for (const candidate of route.candidates) {
       try {
         const value = await attempt(candidate, routeReason(route, candidate, full));
-        await this.noteRoom(organizationId, candidate).catch(() => undefined);
+        await this.noteRoom(organizationId, candidate, machineOf({ ...route.needs, ...candidate.size }, candidate.provider)).catch(() => undefined);
         if (route.taskId) await dequeue(this.store, route.taskId).catch(() => undefined);
         await record(decision(candidate)).catch(() => undefined);
         return { value, candidate };
@@ -500,9 +550,13 @@ export class ComputeRouter {
         // Spent credit and managed compute in use are counted, not discovered:
         // only a provider's own refusal is worth remembering.
         if (capacity?.name === 'ProviderCapacityFull') {
-          await this.noteFull(organizationId, candidate, cause.message).catch(() => undefined);
-          // The provider refused: the task waits its turn for this account too.
           const needs = { ...route.needs, ...candidate.size };
+          // A refusal for the number of machines holds for every size; any
+          // other, for machines as large as this one (a smaller one may fit).
+          const limit = (capacity as ProviderCapacityFull).limit;
+          await this.noteFull(organizationId, candidate, cause.message,
+            limit === 'machines' ? undefined : machineOf(needs, candidate.provider)).catch(() => undefined);
+          // The provider refused: the task waits its turn for this account too.
           const diskGb = diskHolding(candidate.provider, needs.diskGb, needs.holdsData?.diskGb);
           const scope = candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
           if (route.taskId) await enqueue(this.store, { taskId: route.taskId, organizationId,
@@ -510,7 +564,6 @@ export class ComputeRouter {
             ...(needs.cpu !== undefined ? { cpu: needs.cpu } : {}),
             ...(diskGb !== undefined ? { diskGb } : {}) }).catch(() => undefined);
           // What the account really holds, machines tavya does not run counted.
-          const limit = (capacity as ProviderCapacityFull).limit;
           if (limit) await noteCeiling(this.store, scope, candidate.provider, limit,
             { ...(route.taskId ? { taskId: route.taskId } : {}), ...(needs.cpu !== undefined ? { cpu: needs.cpu } : {}),
               ...(diskGb !== undefined ? { diskGb } : {}) }, this.now()).catch(() => undefined);
@@ -528,6 +581,8 @@ export class ComputeRouter {
 }
 
 const fullKey = (scope: string, provider: string) => `compute-full:${scope}:${provider}`;
+/** The refusals of one account remembered at once (the latest). */
+const REFUSALS_KEPT = 8;
 
 /** Why the chosen candidate, in a few words. */
 export function routeReason(route: ComputeRoute, chosen: ComputeCandidate,
