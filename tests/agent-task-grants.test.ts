@@ -4,6 +4,7 @@ import { AuthorizationGrantError, AuthorizationService, organizationScope, proje
 import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
+import { ValidationError } from '../src/platform/errors.js';
 import type { AuthorizationSelection } from '../src/domain/types.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -295,6 +296,39 @@ describe('an agent creating a task', () => {
     expect(evaluateQuery([waiting, draft], parseQuery('for:me'), { now: 0, userId: 'dev' }).tasks.map((t) => t.id)).toEqual(['d']);
     expect(evaluateQuery([waiting, draft], parseQuery('is:my-draft'), { now: 0, userId: 'dev' }).tasks.map((t) => t.id)).toEqual(['d']);
     expect(taskStatus(waiting)).toBe('waiting');
+  });
+
+  it('may name a credential by its vault item id, as store_credential returns it (tavya-error 2d725ec70b00ea25)', async () => {
+    const f = await fixture();
+    const id = f.cap.slice('use-credential:item:'.length);
+    const task = await f.api.createTask(await f.agent([f.cap]), { projectId: f.project.id, workflow: 'just-do', prompt: 'pay',
+      authorization: f.developer, credentialGrants: [id, f.cap], holdForAuthorization: true });
+    expect(task.params.draft).toBe(false);
+    expect(credentialsOf(task)).toEqual([f.cap]);
+    // One it cannot grant is asked for under its capability, not its bare id.
+    const held = await f.api.createTask(await f.agent(), { projectId: f.project.id, workflow: 'just-do', prompt: 'pay',
+      authorization: f.developer, credentialGrants: [id], holdForAuthorization: true });
+    expect(held.authorizationGap!.missingCapabilities).toEqual([f.cap]);
+    const draft = await f.api.createTask(await f.agent([f.cap]), { projectId: f.project.id, workflow: 'just-do', prompt: 'later',
+      authorization: f.developer, draft: true, holdForAuthorization: true });
+    await f.api.setTaskAuthorization(await f.agent([f.cap]), draft.id, f.developer, [id]);
+    expect(credentialsOf((await f.store.getTask(draft.id))!)).toEqual([f.cap]);
+    const targets = await f.api.authorizationEscalationTargets(await f.agent(), { projectId: f.project.id,
+      authorization: f.developer, credentialGrants: [id] });
+    expect(targets.missingCapabilities).toContain(f.cap);
+  });
+
+  it('refuses a credential grant that names no credential as a 400 that says what is accepted', async () => {
+    const f = await fixture();
+    for (const grants of [['stripe'], [42 as unknown as string], ['use-credential:']]) {
+      const refusal = await f.api.createTask(await f.agent([f.cap]), { projectId: f.project.id, workflow: 'just-do', prompt: 'pay',
+        authorization: f.developer, credentialGrants: grants, holdForAuthorization: true }).catch((error) => error);
+      expect(refusal).toBeInstanceOf(ValidationError);
+      expect(refusal.message).toMatch(/vault item ids \(vi_…\) or use-credential:item:<id>/);
+    }
+    const draft = await f.api.createTask(await f.agent(), { projectId: f.project.id, workflow: 'just-do', prompt: 'later',
+      authorization: f.developer, draft: true, holdForAuthorization: true });
+    await expect(f.api.setTaskAuthorization(await f.agent(), draft.id, f.developer, ['stripe'])).rejects.toBeInstanceOf(ValidationError);
   });
 
   it('cannot ask on behalf of a task it did not create, nor for one that needs nothing', async () => {

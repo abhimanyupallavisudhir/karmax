@@ -1998,6 +1998,17 @@ describe('gateway HTTP API (real server end-to-end)', () => {
       }),
     })).json();
     expect(task.params._authorization.credentialPolicies[item.id]).toEqual({ use: 'auto', reveal: 'ask' });
+    // A vault item named by its id is its grant; a grant naming nothing is a 400, never a 500
+    // (tavya-error 2d725ec70b00ea25).
+    const byId: any = await (await fetch(`${base}/api/projects/${project.id}/tasks`, {
+      method: 'POST', headers: auth(), body: JSON.stringify({ workflow: 'just-do', command: 'later', draft: true, credentialGrants: [item.id] }),
+    })).json();
+    expect(byId.params._authorization.capabilities).toContain(cap);
+    const refused = await fetch(`${base}/api/projects/${project.id}/tasks`, {
+      method: 'POST', headers: auth(), body: JSON.stringify({ workflow: 'just-do', command: 'later', draft: true, credentialGrants: ['stripe'] }),
+    });
+    expect(refused.status).toBe(400);
+    expect((await refused.json() as any).error).toMatch(/vault item ids \(vi_…\)/);
 
     const minted = (await h.tokens.mint({
       taskId: task.id, profileId: 'do', principal: 'user:test',
