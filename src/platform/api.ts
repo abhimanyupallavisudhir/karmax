@@ -34,7 +34,7 @@ import { Store, slugify, type CollaborationRequest, type PersonDelegationScope }
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, PUBLIC_PRINCIPAL, PUBLIC_READ, type Decision } from './authz/index.js';
-import { elicitationDecidersText } from './authz/rules/requests.js';
+import { confirmedAsMaintainer, elicitationDecidersText, type ConfirmationSignal } from './authz/rules/requests.js';
 import { ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
@@ -425,6 +425,9 @@ const UNKEPT_START_FIELDS: ReadonlySet<string> = new Set(['base', 'target', 'rep
 /** Decisions a task page shows as under way once accepted (`acceptedAction`). */
 const ACCEPTED_ACTIONS = new Set<string>([SIG.confirm, SIG.openPr, SIG.retry]);
 const acceptedActionKey = (taskId: string) => `accepted-action:${taskId}`;
+/** Whether a task's view offers this signal now (an enabled action of that name). */
+const offers = (view: Pick<TaskView, 'actions'> | undefined, name: string): boolean =>
+  !!view?.actions?.some((action) => action.name === name && action.enabled);
 
 /** Why an approval's Apply is disabled, in a tooltip's words; undefined once it may be applied. */
 function environmentApplyBlocked(change: EnvironmentChange): string | undefined {
@@ -5855,12 +5858,18 @@ export class KarmaxApi {
     const names = async (users: string[]) => (await decidersText(this.deps.store, users.map((id) => `user:${id}`))) || undefined;
     let question: TodoAskContext['question'];
     const wait = view?.status === 'waiting' ? view.waitingFor : undefined;
-    // Whether the reader answers its wait on people: the rule its Confirm (or Open PR) route asks (decide-request `confirmation`).
-    const confirmation = reader && wait?.kind === 'human' ? await this.confirmationDecision(token, reader, task, organizationId,
-      view?.stage === 'review' ? 'confirm' : 'openPr', 'confirmation.view', wait) : undefined;
+    // Whether the reader answers its wait on people: the rule its route asks (decide-request `confirmation`) —
+    // its Confirm in Review, or a hold another person's Confirm settles (an authority the task lacks, a failure);
+    // an agent's question stays with the people it asks.
+    const signal = wait?.kind !== 'human' ? undefined
+      : view?.stage === 'review' || ((wait.reason ?? 'input') !== 'input' && offers(view, 'confirm')) ? 'confirm' as const : 'answer' as const;
+    const confirmation = reader && signal ? await this.confirmationDecision(token, reader, task, organizationId,
+      signal, 'confirmation.view', wait) : undefined;
+    // Whom it waits on: the people its wait names (a maintainer may decide too, but is not asked).
+    const waitingOn = wait?.kind === 'human' ? await names(await this.deps.store.humanAudience(task.id, wait.audience)).catch(() => undefined) : undefined;
     if (reader && wait?.kind === 'human') {
       question = confirmation!.allow ? { mayDecide: true }
-        : { mayDecide: false, ...(confirmation!.whoCanGrantText ? { waitingOn: confirmation!.whoCanGrantText } : {}) };
+        : { mayDecide: false, ...(waitingOn ?? confirmation!.whoCanGrantText ? { waitingOn: waitingOn ?? confirmation!.whoCanGrantText } : {}) };
     } else if (reader && wait?.kind === 'parent' && (wait.reviewerTask || task.parentTaskId)) {
       // A sub-task's parent, or the agent that created a top-level task (#1391): that agent's to answer, nobody's step.
       const above = (wait.reviewerTask ?? task.parentTaskId)!;
@@ -5877,10 +5886,11 @@ export class KarmaxApi {
     let review: TodoAskContext['review'];
     if (view?.stage === 'review') {
       const reviewers = await this.deps.store.reviewAudienceOf(task.id).catch(() => [] as string[]);
-      const waitingOn = confirmation && !confirmation.allow ? confirmation.whoCanGrantText : await names(reviewers);
-      review = { named: !!task.confirmationPolicy, ...(waitingOn ? { waitingOn } : {}),
-        // Waiting on people, its Confirm is the rule's: one the reader is asked for but may not give is not theirs.
-        ...(confirmation ? { mayDecide: confirmation.allow } : {}) };
+      const waits = waitingOn ?? await names(reviewers);
+      review = { named: !!task.confirmationPolicy, ...(waits ? { waitingOn: waits } : {}),
+        // Waiting on people, its Confirm is the rule's: one the reader is asked for but may not give is not theirs,
+        // and one a maintainer may give for others is theirs to give (#1704), not asked of them.
+        ...(confirmation ? { mayDecide: confirmation.allow, ...(confirmedAsMaintainer(confirmation) ? { asMaintainer: true as const } : {}) } : {}) };
     }
     const closureRecord = await this.askClosureRecord(task.id);
     const answeringTasks = await this.answeringTasks(task);
@@ -5897,23 +5907,50 @@ export class KarmaxApi {
    * judges it, with the code it replaced as the shadow comparator at `site`.
    */
   private async confirmationDecision(token: string, caller: ScopedToken, task: TaskRecord, organizationId: string,
-    signal: 'confirm' | 'openPr', site: string, waitingFor?: TaskView['waitingFor']): Promise<Decision> {
+    signal: ConfirmationSignal, site: string, waitingFor?: TaskView['waitingFor']): Promise<Decision> {
     const asker = await this.authz.principalOf(caller, token);
     const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'confirmation', verb: 'approve', organizationId,
       request: { taskId: task.id, ...(waitingFor ? { waitingFor } : {}) }, signal } as never);
     await this.authz.shadow(site, asker, decision, async () => (await this.authz.can(token, 'task:signal', { projectId: task.projectId, taskId: task.id }))
-      && this.legacyMayConfirm(caller, task.id, signal), { taskId: task.id, signal });
+      && this.legacyMayConfirm(token, caller, task, signal), { taskId: task.id, signal });
     return decision;
   }
 
-  /** The checks the `confirmation` rule replaced (`deliverSignal` after its task:signal gate, before #1246), kept only as its shadow comparator. */
-  private async legacyMayConfirm(caller: ScopedToken, taskId: string, signal: 'confirm' | 'openPr'): Promise<boolean> {
+  /**
+   * The reader's part in a task's wait on people, for each of its Confirm and
+   * Open PR the view offers (wiki features/permission-engine § Who decides a
+   * task's wait): whether the `confirmation` rule lets them send it — the same
+   * answer its route gives a click — whom it waits on, and `asMaintainer` when
+   * they may only as a maintainer of its project. The console draws those
+   * buttons from it, never for someone their route refuses.
+   */
+  private async waitSignals(token: string, reader: ScopedToken, task: TaskRecord, view: TaskView): Promise<TaskView['humanSignals']> {
+    const wait = view.status === 'waiting' ? view.waitingFor : undefined;
+    if (wait?.kind !== 'human') return undefined;
+    const offered = (['confirm', 'openPr'] as const).filter((name) => offers(view, name));
+    if (!offered.length) return undefined;
+    const organizationId = (await this.deps.store.getProject(task.projectId).catch(() => undefined))?.organizationId ?? 'org_personal';
+    const waitingOn = await decidersText(this.deps.store, (await this.deps.store.humanAudience(task.id, wait.audience)).map((id) => `user:${id}`))
+      .catch(() => undefined) || undefined;
+    const signals: NonNullable<TaskView['humanSignals']> = {};
+    for (const name of offered) {
+      const decision = await this.confirmationDecision(token, reader, task, organizationId, name, 'confirmation.view', wait);
+      signals[name] = { allow: decision.allow, ...(waitingOn ? { waitingOn } : {}), ...(confirmedAsMaintainer(decision) ? { asMaintainer: true } : {}) };
+    }
+    return signals;
+  }
+
+  /** The checks the `confirmation` rule replaced (`deliverSignal` after its task:signal gate, before #1246), kept only as its
+   * shadow comparator — with #1704's clause: a person's own session holding review:approve in the project confirms or opens it too. */
+  private async legacyMayConfirm(token: string, caller: ScopedToken, task: TaskRecord, signal: ConfirmationSignal): Promise<boolean> {
     if (signal === 'confirm' && caller.kind === 'agent' && !allows(caller.caps, 'review:approve')) return false;
     const userId = caller.humanSubject?.userId;
     const delegatedReviewer = !userId && caller.kind === 'agent' && allows(caller.caps, 'review:approve');
     if (!userId && !delegatedReviewer) return false;
     const actingUserId = userId ?? (caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined);
-    return !!actingUserId && (await this.deps.store.humanAudience(taskId)).includes(actingUserId);
+    if (actingUserId && (await this.deps.store.humanAudience(task.id)).includes(actingUserId)) return true;
+    return signal !== 'answer' && caller.kind !== 'agent' && !!userId && (await this.authz.principalOf(caller, token)).kind === 'person'
+      && (await this.authz.can(token, 'review:approve', { projectId: task.projectId, taskId: task.id }));
   }
 
   /**
@@ -7292,8 +7329,14 @@ export class KarmaxApi {
       const task = await this.deps.store.taskMetadataAsync(taskId);
       const group = await this.deps.store.attemptCommitAsync(taskId);
       const childWaits = await machineWaits(this.deps.store).catch(() => new Map<string, MachineWait>());
-      const subTaskSummaries = await Promise.all((await this.deps.store.childTaskSummaries(taskId)).map(async (child) =>
-        child.lastView ? { ...child, lastView: await this.withLiveWait(child.id, child.lastView, childWaits) } : child));
+      const subTaskSummaries = await Promise.all((await this.deps.store.childTaskSummaries(taskId)).map(async (child) => {
+        const summary = child.lastView ? { ...child, lastView: await this.withLiveWait(child.id, child.lastView, childWaits) } : child;
+        // A pull request of its own in Review: its Confirm (Approve on its row), as this reader may send it.
+        if (!summary.pullRequest || summary.lastView?.stage !== 'review' || summary.lastView.waitingFor?.kind !== 'human') return summary;
+        const record = await this.deps.store.getTask(child.id).catch(() => undefined);
+        const humanSignals = record?.lastView ? await this.waitSignals(token, viewer, record, record.lastView).catch(() => undefined) : undefined;
+        return humanSignals ? { ...summary, humanSignals } : summary;
+      }));
       const forkSummaries = await this.deps.store.forkTaskSummaries(taskId);
       const forkSourceSummaries = await this.deps.store.forkSourceTaskSummaries(taskId);
       const accepted = (await this.acceptedAction(taskId, view));
@@ -7316,8 +7359,11 @@ export class KarmaxApi {
       // The task's title is its record's: a rename never reaches its workflow,
       // whose view keeps the title it started with (wiki features/task-titles).
       const mayEdit = !!task && (await this.authz.check(token, 'task:edit', { projectId: task.projectId, taskId })).ok;
+      // Its Confirm and Open PR, as this reader may send them (the confirmation rule its route asks).
+      const humanSignals = task && viewer ? await this.waitSignals(token, viewer, task, view).catch(() => undefined) : undefined;
       return {
         ...view,
+        ...(humanSignals ? { humanSignals } : {}),
         ...(task ? { title: task.title } : {}),
         ...(mayEdit ? { mayEdit: true as const } : {}),
         ...(creator ? { creator } : {}),
@@ -13438,7 +13484,20 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // Any reference (wiki features/task-references); a missing task is refused after the capability check, as before.
     let scopedTask: TaskRecord | undefined, missing: unknown;
     try { scopedTask = await this.taskByRef(token, taskId); } catch (error) { if (!(error instanceof NotFoundError)) throw error; missing = error; }
-    const caller = (await this.require(token, tool, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId }));
+    const checked = await this.checkTool(token, tool, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId });
+    if (!checked.ok) {
+      // Confirm or Open PR on a wait on people, refused: what is missing and who can, in plain words (the
+      // `confirmation` rule's refusal, which checks task:signal too), never the bare capability (#1704).
+      const verified = scopedTask && (signal === SIG.confirm || signal === SIG.openPr) && scopedTask.lastView?.waitingFor?.kind === 'human'
+        ? await this.deps.tokens.verify(token).catch(() => undefined) : undefined;
+      if (verified && scopedTask) {
+        const organizationId = (await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined))?.organizationId ?? 'org_personal';
+        const decision = await this.confirmationDecision(token, verified, scopedTask, organizationId, signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
+        if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(verified, token), decision));
+      }
+      throw new CapabilityError(checked.reason ?? `denied: ${TOOL_CAPABILITY[tool] ?? tool}`);
+    }
+    const caller = checked.record!;
     // Only a task's own workflow, and only with what a task takes from people
     // and agents. Every workflow shares one namespace: a coordinator id has no
     // project to scope-check, and internal signals (grants, sub-task replies,
@@ -13495,6 +13554,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         await this.deps.refreshCredentialHealth?.(scopedTask, credentialFailure[1]);
       }
     }
+    // Whom a maintainer's Confirm decided for, named in the conversation (#1704).
+    let confirmedFor: string | undefined;
     const heldOrigin =
       heldView?.status === 'waiting'
       && heldView.waitingFor?.kind === 'human'
@@ -13527,12 +13588,14 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if ((signal === SIG.confirm || signal === SIG.openPr)
       && scopedTask?.lastView?.waitingFor?.kind === 'human') {
       // Who may answer a task waiting on people is the engine's `confirmation` rule
-      // (src/platform/authz/rules/requests.ts), as the to-do list and explain show
-      // it: one of the people the wait names, whatever another's rank (task #1093);
-      // the human is the verified subject, not the token's grantor principal. An
-      // agent authorized with `review:approve` (maintainer and above) stands in
-      // for the person its task works for, so only where they would; a
-      // developer-level agent does not. A refusal says whose it is.
+      // (src/platform/authz/rules/requests.ts), as the to-do list, the task view
+      // and explain show it: one of the people the wait names, or — Confirm and
+      // Open PR being the project's business — a person holding review:approve in
+      // its project (maintainer and above), however they hold it (#1704: routing
+      // decides who is notified, not who may decide). The human is the verified
+      // subject, not the token's grantor principal. An agent authorized with
+      // `review:approve` stands in for the person its task works for, so only
+      // where they are named, never by rank. A refusal says what is missing and who can.
       const userId = caller.humanSubject?.userId;
       const project = await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined);
       const decision = await this.confirmationDecision(token, caller, scopedTask, project?.organizationId ?? 'org_personal',
@@ -13541,19 +13604,30 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       // Opening a proposal defers its confirmation until Review is ready.
       // Only a direct Confirm decision is journalled at this point.
       if (signal === SIG.confirm) {
-        (await recordHumanConfirmation(this.deps.store, taskId, userId ?? caller.principal, decidingPrincipal(caller)));
+        const asMaintainer = confirmedAsMaintainer(decision);
+        (await recordHumanConfirmation(this.deps.store, taskId, userId ?? caller.principal, decidingPrincipal(caller), { asMaintainer }));
+        // Its conversation says who decided for those it waited on (the workflow's note).
+        if (asMaintainer) confirmedFor = (await decidersText(this.deps.store,
+          (await this.deps.store.humanAudience(taskId)).map((id) => `user:${id}`))) || 'those it waited on';
       }
     } else if (signal === SIG.confirm && scopedTask?.confirmationPolicy) {
       const userId = caller.humanSubject?.userId;
       if (!userId) throw new CapabilityError('only an explicitly targeted human can satisfy this confirmation policy');
-      const vote = (await this.deps.store.voteConfirmation(taskId, userId));
+      // Named reviewers are who is asked; a maintainer of the project (a person,
+      // never an agent: review:approve from their own session) may confirm in
+      // their place, recorded as an override of the policy (#1704).
+      const overrides = async () => (await this.authz.principalOf(caller, token)).kind === 'person'
+        && await this.authz.can(token, 'review:approve', { projectId: scopedTask.projectId, taskId });
+      let vote = (await this.deps.store.voteConfirmation(taskId, userId));
+      if (!vote.authorized && await overrides()) vote = (await this.deps.store.voteConfirmation(taskId, userId, { override: true }));
       if (!vote.authorized) {
-        // Named reviewers are a choice of people, not of rank (task #1093).
         const who = await decidersText(this.deps.store, (await this.deps.store.reviewAudienceOf(taskId)).map((id) => `user:${id}`));
-        throw new CapabilityError(who ? `Only ${who} can confirm this task: they are its reviewers.` : 'you are not a reviewer for this task');
+        throw new CapabilityError(who
+          ? `It waits on its reviewers, ${who}. To confirm it for them, you need to be a maintainer of this project.`
+          : 'To confirm it, you need to be one of its reviewers or a maintainer of this project.');
       }
       (await this.deps.store.appendEvent({ taskId, type: 'task.confirmation-voted', ts: Date.now(),
-        payload: { userId, votes: vote.votes, required: vote.required, satisfied: vote.satisfied } }));
+        payload: { userId, votes: vote.votes, required: vote.required, satisfied: vote.satisfied, ...(vote.override ? { asMaintainer: true, override: true } : {}) } }));
       if (!vote.satisfied) return;
     }
     const chosenOtherAttempts = attemptChoice?.otherAttempts ?? (needsAttemptChoice ? (await this.deps.store.otherAttemptsDefault(taskId)) : undefined);
@@ -13717,7 +13791,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         // Who confirmed, named in the conversation when it passes another
         // task's agent holding the Review (ConfirmLayer.live, #1629).
         const by = (await this.speaker(caller, scopedTask?.projectId)).authorLabel;
-        await handle.signal(signal, ...(by ? [{ by }] : []));
+        await handle.signal(signal, ...(by || confirmedFor ? [{ ...(by ? { by } : {}), ...(confirmedFor ? { for: confirmedFor } : {}) }] : []));
       } else {
         await handle.signal(signal);
         // Interrupt expensive waiting-world maintenance after Temporal accepts

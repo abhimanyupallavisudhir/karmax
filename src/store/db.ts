@@ -6740,7 +6740,10 @@ export class Store {
     });
   }
 
-  async voteConfirmation(taskId: string, userId: string): Promise<{ authorized: boolean; satisfied: boolean; votes: number; required: number }> {
+  /** A reviewer's vote on a named-reviewers policy. `override`: a maintainer of
+   * the project who is none of its reviewers confirms in their place (#1704):
+   * their vote is kept and the cycle is satisfied, whatever the count. */
+  async voteConfirmation(taskId: string, userId: string, opts: { override?: boolean } = {}): Promise<{ authorized: boolean; satisfied: boolean; votes: number; required: number; override?: true }> {
     return this.db.transaction(async () => {
     // Votes are counted, and a cycle begun, one at a time per task.
     (await this.lockTask(taskId));
@@ -6757,16 +6760,17 @@ export class Store {
     const audiences = (await __asyncCollections.map(policy.targets, async (target) => target.kind === 'project-role'
       ? (await __asyncCollections.flatMap((await this.listProjectMemberships(target.projectId)).filter((member) => member.role === target.role), async (member) => (await this.expandPrincipal(member.principal, task.projectId))))
       : (await this.expandPrincipal(target, task.projectId))));
-    if (!audiences.some((users) => users.includes(userId))) return { authorized: false, satisfied: false, votes: 0, required: requiredTargets(policy) };
+    const override = !audiences.some((users) => users.includes(userId));
+    if (override && !opts.override) return { authorized: false, satisfied: false, votes: 0, required: requiredTargets(policy) };
     (await this.db.prepare('INSERT OR IGNORE INTO confirmation_votes (taskId, cycle, userId, votedAt) VALUES (?, ?, ?, ?)')
       .run(taskId, request.cycle, userId, Date.now()));
     const voters = new Set(((await this.db.prepare('SELECT userId FROM confirmation_votes WHERE taskId=? AND cycle=?').all(taskId, request.cycle)) as any[])
       .map((row) => String(row.userId)));
     const satisfiedTargets = audiences.filter((users) => users.some((candidate) => voters.has(candidate))).length;
     const required = requiredTargets(policy);
-    const satisfied = satisfiedTargets >= required;
+    const satisfied = override || satisfiedTargets >= required;
     if (satisfied && !request.satisfiedAt) (await this.db.prepare('UPDATE task_confirmation SET satisfiedAt=? WHERE taskId=? AND cycle=?').run(Date.now(), taskId, request.cycle));
-    return { authorized: true, satisfied, votes: satisfiedTargets, required };
+    return { authorized: true, satisfied, votes: satisfiedTargets, required, ...(override ? { override: true as const } : {}) };
   
     });
   }

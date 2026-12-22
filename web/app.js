@@ -18634,7 +18634,9 @@ function pullRequestRows(v) {
     const view = rec?.lastView;
     // This page's approval holds until the record has moved on from Review.
     if (view && view.stage !== 'review') delete S.prApprovals?.[lane.childTaskId];
-    const [label, tone, approvable] = branchPullRequestState(view, lane, !!S.prApprovals?.[lane.childTaskId]);
+    const [label, tone, reviewing] = branchPullRequestState(view, lane, !!S.prApprovals?.[lane.childTaskId]);
+    // Approved here only by whom its route allows (the server's `humanSignals` of its record, #1704).
+    const approvable = reviewing && summaries.get(lane.childTaskId)?.humanSignals?.confirm?.allow !== false;
     const detail = view?.waitingFor?.summary || view?.waitingFor?.detail || '';
     return { lane, rec, label, tone, approvable, detail, pr: summaries.get(lane.childTaskId)?.pullRequest?.pr };
   });
@@ -23308,6 +23310,7 @@ function todoByline(item) {
     item.withdrawn && `Withdrawn${item.withdrawn.reason ? `: ${item.withdrawn.reason}` : ''}`,
     item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`,
     todoIsDerived(item) && item.mayDecide === false && item.waitingOn && `Waiting on ${item.waitingOn}`,
+    todoIsDerived(item) && item.asMaintainer && `Waits on ${item.waitingOn || 'someone else'} · you can confirm as maintainer`,
     item.seenAt && !item.unseen && (item.putAway ? `Put away ${fmtWhen(item.seenAt)}` : `Seen ${fmtWhen(item.seenAt)}`),
   ].filter(Boolean).join(' · ');
 }
@@ -23551,7 +23554,7 @@ function statusSection(v) {
 function statusPeekHtml(v) {
   const { items, allDone } = todoView(v);
   if (!items.length && !allDone) return '';
-  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item) && item.mayDecide !== false).length;
+  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item) && item.mayDecide !== false && !item.asMaintainer).length;
   const unseen = items.filter((item) => item.unseen).length;
   const now = statusNow(v);
   return `<button type="button" class="status-peek" id="status-peek" data-tone="${now.tone}" aria-label="Open the Status tab">
@@ -23879,6 +23882,16 @@ function statusByTaskHtml(item) {
   return `<span class="status-waits" title="${tip}">By ${item.taskLink?.path ? `<a data-spa href="${esc(item.taskLink.path)}">${esc(label)}</a>` : esc(label)}</span>`;
 }
 
+// A Review (or a held proposal) that waits on someone else, which this reader
+// may decide as a maintainer of its project (#1704): one short line by its
+// button, the why in its tooltip. Refused, the button gives way to whom it waits on.
+const MAINTAINER_CONFIRM_TIP = 'You are not asked, but a maintainer of this project can decide this. Those it waits on see who did.';
+const WAITING_CONFIRM_TIP = 'Only they, or a maintainer of this project, can decide this.';
+function maintainerConfirmNote(signal, name = 'confirm') {
+  if (!signal?.asMaintainer) return '';
+  return `<span class="task-sub confirm-as-maintainer" title="${esc(MAINTAINER_CONFIRM_TIP)}">Waits on ${esc(signal.waitingOn || 'someone else')} · you can ${name === 'openPr' ? 'open it' : 'confirm'} as maintainer</span>`;
+}
+
 // What the card's Confirm would act on: the task's own proposal in Review and
 // each pull request of its own (several branches) not confirmed yet. `mine`:
 // it waits on this person; `blocked`: it cannot be confirmed now, and why.
@@ -23892,9 +23905,12 @@ function todoConfirmTargets(v) {
     const prs = (v.checkouts || []).filter((c) => !ownBranch.has(c.name) && c.pr && c.pr.state === 'open' && !c.pr.merged)
       .map((c) => ({ ...c.pr, checkout: c.name }));
     const pending = v.acceptedAction?.name === 'confirm';
+    // Whether this reader confirms it: the rule its route asks (a maintainer may for others), else whether it waits on them.
+    const signal = v.humanSignals?.confirm;
+    const own = !!confirm && (signal ? signal.allow : mine.has(v.taskId));
     targets.push({ kind: 'own', id: v.taskId, prs, label: prs.map((pr) => pr.checkout).join(', ') || 'This task',
-      mine: !!confirm && mine.has(v.taskId), pending, other: !pending && (!confirm || !mine.has(v.taskId)),
-      action: confirm, waiting: v.waitingFor?.summary || v.waitingFor?.detail || '' });
+      mine: own, pending, other: !pending && !own, asMaintainer: own && !!signal?.asMaintainer ? signal : undefined,
+      action: confirm, waiting: signal?.waitingOn ? `Waiting on ${signal.waitingOn}` : v.waitingFor?.summary || v.waitingFor?.detail || '' });
   }
   for (const row of rows) {
     if (['Approved', 'Landing', 'Landed', 'Closed'].includes(row.label) || row.lane.state !== 'open') continue;
@@ -23937,8 +23953,9 @@ function todoAllDoneHtml(v, targets) {
       ${target.mine ? `<button type="button" class="btn sm" data-todo-confirm-one="${esc(target.id)}">Confirm</button>`
         : `<span class="chip ${target.blocked ? 'blocked' : 'waiting'}" title="${esc(target.blocked || target.waiting || 'Someone else confirms this')}">${esc(target.blocked ? 'Blocked' : 'Not yours')}</span>`}
     </li>`).join('');
+  const asMaintainer = mine.find((target) => target.asMaintainer)?.asMaintainer;
   return `<div class="todo-alldone" id="todo-alldone">
-      <span class="todo-alldone-text">All done</span>
+      <span class="todo-alldone-text">All done</span>${maintainerConfirmNote(asMaintainer)}
       <span class="todo-confirm-wrap"${blocked.length ? ` title="${esc(`Can't confirm yet:\n${reasons}`)}"` : ''}>
         <button type="button" class="btn sm primary" id="todo-confirm" data-label="Confirm PR" ${blocked.length ? 'disabled' : ''}>${esc(label)}</button>
       </span>
@@ -24432,7 +24449,8 @@ function statusTabItemHtml(v, item, state) {
         : askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const askAct = act && item.actions?.length && statusAskCardAttrs(item) ? `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${act}${statusAskAlways(item)}</span>` : act;
-    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}` : '';
+    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}`
+      : derived && item.asMaintainer ? maintainerConfirmNote(item) : '';
     // The question (or failure) the task waits on now can be passed to someone who can answer it (it was the Input requested card's).
     const escalate = statusEscalatable(v, item) && !readOnly
       ? `<button type="button" class="btn sm ghost" data-status-escalate title="${esc(`Pass this to someone who can answer. ${conceptText('escalation')}`)}">Escalate…</button>` : '';
@@ -24483,7 +24501,7 @@ function statusTabRows(v, state) {
     const { live, seen } = statusParts(items, key, held);
     if (!live.length && !seen.length) continue;
     const seeAll = key !== 'you' && live.some((item) => item.unseen && statusSeeable(item));
-    const count = key === 'you' ? live.filter((item) => item.mayDecide !== false).length : live.filter((item) => item.unseen).length;
+    const count = key === 'you' ? live.filter((item) => item.mayDecide !== false && !item.asMaintainer).length : live.filter((item) => item.unseen).length;
     rows.push(`<li class="todo-ov-gh" data-key="${esc(`gh:${key}:${count}:${seeAll}`)}" data-section="${key}" role="presentation"><span role="heading" aria-level="2" title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${count
       ? `<span class="status-gh-count" title="${key === 'you' ? 'Open' : 'New to you'}">${count}</span>` : ''}<span class="q-spacer"></span>${seeAll
       ? `<button type="button" class="btn sm ghost" data-status-seen-all="${key}">Mark all as seen</button>` : ''}</li>`);
@@ -24884,6 +24902,7 @@ function statusItemLabel(item) {
   const files = item.attachments?.length || 0;
   if (files) states.push(files === 1 ? '1 attachment' : `${files} attachments`);
   if (todoIsDerived(item) && item.mayDecide === false && item.waitingOn) states.push(`Waiting on ${item.waitingOn}`);
+  if (todoIsDerived(item) && item.asMaintainer) states.push(`Waits on ${item.waitingOn || 'someone else'}, you can confirm as maintainer`);
   return [item.title, ...states].join(', ');
 }
 
@@ -25920,7 +25939,15 @@ function taskActions(v) {
     ? '<button class="btn primary" data-change-model="1">Change model</button>' : '';
   let html = `<div class="actions"${refreshing || accepted ? ' role="status" aria-live="polite"' : ''}>${accepted}${refreshing}${biggerDiskButton(v)}${changeModel}`;
   let slot = 0; // digits 1–9 press the Nth ENABLED button (see the command registry)
+  let waitingShown = false;
   for (const a of simple) {
+    // Confirm and Open PR while it waits on people: only for whom their route allows (the server's `humanSignals`).
+    const signal = v.humanSignals?.[a.name];
+    if (signal && !signal.allow) {
+      if (!waitingShown && signal.waitingOn) html += `<span class="task-sub" title="${esc(WAITING_CONFIRM_TIP)}">Waiting on ${esc(signal.waitingOn)}</span>`;
+      waitingShown = true;
+      continue;
+    }
     const cls = a.name === 'confirm' || a.name === 'openPr' ? 'primary' : a.danger ? 'danger' : '';
     const checking = a.name === 'retry' && offersAccountRecheck(v) && !!accountRechecks.get(v.taskId)?.checking;
     const label = checking ? 'Checking…' : taskActionLabel(v, a);
@@ -25931,6 +25958,7 @@ function taskActions(v) {
     // of "Confirmed" on the most-used control in the app.
     const tip = taskActionTip(v, a);
     html += `<button class="btn ${cls}" data-act="${esc(a.name)}" data-label="${esc(label)}"${tip ? ` title="${esc(tip)}"` : ''} ${a.enabled && !checking ? '' : 'disabled'}${checking ? ' aria-busy="true"' : ''}>${esc(label)}${kbd}</button>`;
+    if (signal?.asMaintainer) html += maintainerConfirmNote(signal, a.name);
   }
   // Target-branch editing lives in the Parameters tab (paramsSection), which
   // renders it editable/frozen per the workflow's window — no separate input here.

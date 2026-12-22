@@ -18032,7 +18032,9 @@ export class Gateway {
     } else if (kind === 'confirmation') {
       // A task waiting on a person: its id (Review's Confirm, escalate_to_human, a pause with needs_input).
       if (!(await readable(id))) return notFound;
-      action = { type: 'confirmation', request: { taskId: id }, ...(q('signal') === 'openPr' ? { signal: 'openPr' } : {}) };
+      // `signal`: Confirm (default), Open PR, or `answer` (its question: those it asks alone).
+      const signal = q('signal');
+      action = { type: 'confirmation', request: { taskId: id }, ...(signal === 'openPr' || signal === 'answer' ? { signal } : {}) };
     } else return { status: 400, body: { error: 'request kinds: credential, spend, permission, authorization, elicitation, confirmation' } };
     if (!action) return notFound;
     return explained(await this.authz.authorize(reader, { kind: 'decide-request', organizationId, verb, ...action } as never));
