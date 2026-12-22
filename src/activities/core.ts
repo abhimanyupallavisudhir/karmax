@@ -40,7 +40,7 @@ import { selectWorkdir } from '../world/workdir.js';
 import { McpConnections, type McpConnection } from '../mcp/connections/store.js';
 import { McpElicitations } from '../platform/mcp-elicitations.js';
 import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
-import { preserveReviewArtifacts, unsavedReviewArtifacts } from '../store/review-artifacts.js';
+import { preserveReviewArtifacts, recordArtifactChanges, unsavedReviewArtifacts } from '../store/review-artifacts.js';
 import { prepareConnections } from '../mcp/connections/runtime.js';
 import { checkoutBranches, expectedTaskRemoteHeads } from '../world/publication.js';
 import { applyConversationPatch, conversationPage, leavesWorldIdle, lifecycleEventPayload, transcriptOf, type PublishedView, type TurnConversationBase, type ViewConversation, type LifecyclePublication } from '../domain/view-publication.js';
@@ -5632,6 +5632,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           onReviewInfo: async (info, supplied) => {
             signal?.throwIfAborted();
             if (deps.objects) await preserveReviewArtifacts(store, deps.objects, world, args.taskId, supplied);
+            // Which Artifacts changed, so each is new again to people only when it did (wiki features/task-status § Artifacts).
+            await recordArtifactChanges(store, args.taskId, info, Array.isArray(supplied?.actions) ? supplied.actions : []);
             (await store.checkpointReviewInfo(args.taskId, (await taskSecrets.refresh()).scrubValue(info)));
             (await record(args.taskId, 'review.updated', {}));
           },
@@ -6093,6 +6095,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       // Adapters can also return review info directly without invoking the tool.
       if (deps.objects) await preserveReviewArtifacts(store, deps.objects, world, args.taskId, result.reviewInfo, true);
+      // Each create_review_info call recorded its own changes: what is left unrecorded is from before records, seen by everyone.
+      await recordArtifactChanges(store, args.taskId, result.reviewInfo);
       // The site may have rotated a saved session's cookies during the turn.
       await settleSessions(args.taskId, browserOutlivesTurns(world.handle.kind) ? world : undefined, false);
       if (result.subTaskResponses?.length) {

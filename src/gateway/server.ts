@@ -803,8 +803,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/agent/environment-changes') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
-  // A task takes back a question or request it asked (withdraw_ask).
-  if (/^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
+  // A task takes back a question or request it asked (withdraw_ask), or saves the evidence for one (pause's attachments).
+  if (/^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p) || p === '/api/agent/ask-attachments') return 'task:escalate';
   if (p === '/api/permission-requests' || /^\/api\/permission-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/repository-access-requests' || /^\/api\/repository-access-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/agent/notify') return 'task:conversation:message';
@@ -9685,10 +9685,15 @@ export class Gateway {
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
             ...(typeof b.headline === 'string' && b.headline.trim() ? { headline: b.headline } : {}),
             ...(typeof b.replaces === 'string' && b.replaces ? { replaces: b.replaces } : {}),
+            ...(b.attachments !== undefined ? { attachments: b.attachments } : {}),
           }));
         } catch (error) {
           return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) });
         }
+      }
+      if (p === '/api/agent/ask-attachments' && method === 'POST') {
+        const b = await this.body(req);
+        return this.json(res, 200, await api.askAttachments(token, { attachments: b.attachments, replaces: b.replaces }));
       }
       if (p === '/api/agent/notify' && method === 'POST') {
         const b = await this.body(req);

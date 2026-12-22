@@ -55,6 +55,8 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
   const browser = await launch();
   try {
     const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1280, height: 800 }, locale: 'en-US', timezoneId: 'UTC' });
+    // The page's day is the conversation's (times today show without a date), whatever day the test runs.
+    await context.clock.setSystemTime(at(30));
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://tavya.io' });
     const project = { id: 'p', organizationId: 'o', name: 'Research', config: {} };
     const task = { id: 't', projectId: 'p', num: 1682, title: 'Login bug', workflow: 'software-dev', tags: [], lastView: { stage: 'review', status: 'waiting' },
@@ -76,10 +78,10 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
+    // The day the conversation happened: a step of today shows its time only, whatever day this runs.
+    await page.clock.setFixedTime(new Date(at(30)));
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
-    // The fixture's day is today: step times read as times, whatever day the test runs.
-    await page.clock.setFixedTime(at(30));
     await page.goto('https://tavya.io/org/research');
     await page.locator('[data-id="t"] .row-link').click();
     const thread = page.locator('#ck-thread');
