@@ -96,6 +96,13 @@ export const CORE_COMMANDS: CommandDecl[] = [
   { id: 'files.rename', title: 'Rename', keybinding: 'F2' },
   { id: 'files.nextFile', title: 'Next file', keybinding: 'j' },
   { id: 'files.prevFile', title: 'Previous file', keybinding: 'k' },
+  // The Status keyboard (wiki features/task-status § Keyboard): the focused item of the Status tab or the rail's card.
+  { id: 'status.reply', title: 'Reply', keybinding: 'r' },
+  { id: 'status.check', title: 'Tick, or mark as seen', keybinding: 'x' },
+  { id: 'status.putAway', title: 'Put away', keybinding: 'e' },
+  { id: 'status.attachments', title: 'Open attachments', keybinding: 'o' },
+  { id: 'status.nextSection', title: 'Next section', keybinding: '}' },
+  { id: 'status.prevSection', title: 'Previous section', keybinding: '{' },
   { id: 'nav.orgwiki', title: 'Go to organization Memory', keybinding: 'g W' },
   { id: 'nav.global', title: 'Go to organization settings', keybinding: 'g S' },
   { id: 'nav.projects', title: 'Go to projects', keybinding: 'g P' },
