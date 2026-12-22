@@ -29,7 +29,7 @@ async function fixture() {
   // What the gateway mints for a browser session on a route in `projectId`.
   const routeToken = async (userId: string, projectId: string) => (await tokens.mintPrincipal(`user:${userId}`,
     (await sessionCapabilities(authorization, userId, undefined, { projectId, organizationId: 'org_personal' })),
-    projectId, undefined, 'org_personal')).token;
+    projectId, undefined, 'org_personal', `session-${userId}`)).token;
   const client = { workflow: { getHandle: () => ({ executeUpdate: async () => undefined }), start: async () => ({}) } } as any;
   const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization });
   const bus = new KarmaxBus();
@@ -64,7 +64,7 @@ describe('a task depending on a task in another project', () => {
   it("refuses a person who cannot read the dependency's project", async () => {
     const f = (await fixture());
     await expect(f.api.createTask((await f.routeToken('dev', f.target.id)), { projectId: f.target.id, draft: true,
-      params: after(f.task.id) })).rejects.toThrow(/missing capability task:read in project "Pramana"/);
+      params: after(f.task.id) })).rejects.toThrow(/^You can’t see tasks in a project you can’t see\. /);
     (await f.close());
   });
 
@@ -76,7 +76,7 @@ describe('a task depending on a task in another project', () => {
     const foreign = (await f.store.createTask({ projectId: outside.id, title: 'Foreign', workflow: 'software-dev', workflowVersion: '1.26.0',
       createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'foreign' } }));
     await expect(f.api.createTask((await f.routeToken('owner', f.target.id)), { projectId: f.target.id, draft: true,
-      params: after(foreign.id) })).rejects.toThrow(/belongs to another organization|scoped to/);
+      params: after(foreign.id) })).rejects.toThrow('You can’t see tasks there from here: it belongs to another organization. Switch to that organization and try again.');
     (await f.close());
   });
 

@@ -62,8 +62,9 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
   }, 60_000);
   afterAll(() => h?.stop());
   let current: any;
+  // On a failure in CI too: this file flakes there (wiki ops/ci) and never locally, so its view is the only evidence.
   afterEach(async (ctx: any) => {
-    if (process.env.CA_DEBUG && ctx.task.result?.state === 'fail' && current) {
+    if ((process.env.CA_DEBUG || process.env.CI) && ctx.task.result?.state === 'fail' && current) {
       const dv = await view(current);
       console.log('DEBUGVIEW', JSON.stringify({ stage: dv.stage, status: dv.status, waitingFor: dv.waitingFor, agentTurn: dv.agentTurn,
         participants: dv.participants, msgs: dv.messages.map((m: any) => [m.id, m.role, m.author, m.to, String(m.text).slice(0, 160)]) }, null, 1));

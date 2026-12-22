@@ -27,8 +27,10 @@ async function fixture() {
     await authorization.grant('system:test', { principalId: 'user:owner', scopeKey: projectScope(project.id), profileId: 'maintainer' });
   await authorization.grant('system:test', { principalId: 'user:dev', scopeKey: projectScope(work.id), profileId: 'developer' });
   const tokens = new TokenAuthority(store);
+  tokens.connectIdentitySessions(async () => true); // every test sign-in is live
+  // A person's sign-in (it names its session), as the console mints it.
   const person = async (userId: string, projectId: string) => (await tokens.mintPrincipal(`user:${userId}`,
-    await sessionCapabilities(authorization, userId, undefined, { projectId, organizationId: 'org_personal' }), projectId, undefined, 'org_personal')).token;
+    await sessionCapabilities(authorization, userId, undefined, { projectId, organizationId: 'org_personal' }), projectId, undefined, 'org_personal', `session-${userId}`)).token;
   const agent = async (taskId: string, projectId: string, caps = ['task:read', 'task:conversation:read']) => (await tokens.mint({
     taskId, projectId, organizationId: 'org_personal', profileId: 'do', role: 'do', principal: `task-agent:${taskId}:do`, ceiling: caps, grantorCaps: caps })).token;
   const client = { workflow: { getHandle: () => ({ query: async () => undefined }), start: async () => ({}) } } as any;
@@ -104,7 +106,7 @@ describe('task history API', () => {
     const reader = await f.task(f.work.id, 'Reader');
     const blind = await f.agent(reader.id, f.work.id, ['task:read']);
     const mine = await f.task(f.work.id, 'Mine');
-    await expect(f.api.readTaskHistory(blind, mine.id, {})).rejects.toThrow(/history needs the right to read its conversation \(task:conversation:read\)/);
+    await expect(f.api.readTaskHistory(blind, mine.id, {})).rejects.toMatchObject({ missing: 'task:conversation:read', message: expect.stringMatching(/history needs the right to read its conversation in its project/) });
     await expect(f.api.readTaskHistory(blind, mine.id, {})).rejects.toBeInstanceOf(CapabilityError);
     await f.store.close();
   });

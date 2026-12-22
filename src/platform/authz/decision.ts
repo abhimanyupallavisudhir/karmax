@@ -27,6 +27,8 @@ export interface Decision {
   whoCanGrantText?: string;
   /** Refused: the refusal in one line, when it reads better than its failed steps ("only Ada can decide use of their “GitHub”"). */
   summary?: string;
+  /** Refused: the precise reason (capability, scope) when `summary` is written for a person; for the audit log, never shown to them. */
+  detail?: string;
 }
 
 export const allowed = (...reasons: Reason[]): Decision => ({ allow: true, reasons });

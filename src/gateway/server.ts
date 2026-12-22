@@ -103,7 +103,7 @@ import { AttachmentStore, AttachmentError, MAX_FILE_BYTES, MAX_IMAGE_BYTES } fro
 import { ConversationImportError, MAX_CONVERSATION_IMPORT_BYTES } from '../store/conversation-imports.js';
 import { importConversationShare, importConversationUpload } from '../agent/conversation-sources.js';
 import { KarmaxBus } from '../contrib/bus.js';
-import { TokenAuthority, type ScopedToken } from '../platform/tokens.js';
+import { personSessionUser, TokenAuthority, type ScopedToken } from '../platform/tokens.js';
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
@@ -414,6 +414,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/organizations\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (p === '/api/settings/feature-flags') return read ? 'settings:read' : 'settings:write';
+  // Whether the caller manages the installation: the flag every signed-in console asks at boot. Its details are
+  // the operator's; anyone else is told only canManage: false (refused before, on every load: task #1701).
+  if (p === '/api/settings/installation' && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'project:settings:read' : 'project:settings:write';
   // Public read-only browsing (wiki features/public-projects): /api/public is answered before any session is
   // read (PublicReads, Gateway.handle) and needs no capability; the organization allows it, each project opts in.
@@ -811,6 +814,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/agent/collaboration/request'
     || /^\/api\/agent\/collaboration\/[^/]+\/cancel$/.test(p)) return 'task:conversation:message';
   if (/\/(?:file|open-command|file-checkout)$/.test(p)) return 'task:conversation:read';
+  // A Review's own tile or button: opening a file is reading the task and a payment's Approve is its card's decision,
+  // so the gate asks only to read it; the handler asks Run for task:review:execute (reviewActionStart).
+  if (/^\/api\/tasks\/[^/]+\/review-action$/.test(p) && method === 'POST') return 'task:read';
   if (/\/review-action/.test(p) || /\/artifact$/.test(p) || /\/preview\//.test(p) || /\/desktop$/.test(p)) return 'task:review:execute';
   if (/\/artifacts(?:\/promote)?$/.test(p) || /^\/api\/artifacts\//.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/\/preview-leases$/.test(p) || /^\/api\/preview-leases\//.test(p)) return read ? 'task:read' : 'task:review:execute';
@@ -1241,6 +1247,8 @@ export class Gateway {
   private terminalStarts = new Set<Promise<void>>();
   private terminalStops = new Set<() => Promise<void>>();
   private requestGuards = new WeakMap<http.IncomingMessage, () => Promise<void>>();
+  /** Who made a request and where, once signed in: a refusal its handler raises is audited as the route gate's are. */
+  private requestAuditors = new WeakMap<http.IncomingMessage, (error: CapabilityError) => Promise<unknown>>();
   private terminalTickets = new Map<string, { taskId: string; session: Session; expiresAt: number }>();
   private personDecisions = new Map<string, { caps: Promise<Capability[] | undefined>; until: number; seq: number; subject: AuthoritySubject }>();
   private requestLimits = new ClientRequestLimits();
@@ -3709,8 +3717,8 @@ export class Gateway {
       const projectId = url.searchParams.get('projectId') ?? undefined;
       const attachmentSession = await this.auth(req, projectId);
       if (!attachmentSession) return this.json(res, 401, { error: 'unauthorized' });
-      if (projectId && !(await this.authz.check(attachmentSession.apiToken, 'task:read', { projectId })).ok)
-        return this.json(res, 403, { error: 'missing capability task:read' });
+      const attachmentRefusal = projectId ? await this.refusal(attachmentSession.apiToken, 'task:read', { projectId }) : undefined;
+      if (attachmentRefusal) return this.json(res, 403, { error: attachmentRefusal });
       // New uploads are project-scoped. Unscoped rows are legacy attachments
       // created before the ACL table existed and remain readable for migration.
       if ((await this.deps.store.attachmentIsScoped(attGet[1]!)) && (!projectId || !(await this.deps.store.attachmentAllowed(attGet[1]!, projectId))))
@@ -3751,6 +3759,9 @@ export class Gateway {
     const named = await this.taskRouteRef(req, url);
     if (named) return this.json(res, named.status, { error: named.error });
     p = url.pathname;
+    // An address with an empty part (`/api/tasks//messages`: a client that lost an id) names nothing:
+    // a missing thing, not a refusal across the whole installation.
+    if (/\/\//.test(p)) return this.json(res, 404, { error: 'Not found' });
     const requestedScope = await this.requestScope(p, url);
     const auditScope = requestedScope.projectId ? `project:${requestedScope.projectId}`
       : requestedScope.organizationId ? `organization:${requestedScope.organizationId}` : 'global';
@@ -3819,7 +3830,7 @@ export class Gateway {
         // learns nothing of it — not its name, not that it exists: the answer a
         // missing one gets (wiki features/public-projects § Zero leakage).
         if (!(await this.maySee(token, authRecord, callerIdentity.humanSubject?.userId ?? session.userId, requestedScope))) return this.json(res, 404, { error: 'Not found' });
-        return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord) });
+        return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord, token), missing: required });
       }
       if (checked.ok && checked.record) {
         authRecord = checked.record;
@@ -3830,6 +3841,11 @@ export class Gateway {
           { path: p, ...identityAuditDetail(auditedIdentity), ...this.requestOrigin(req, session) }));
     }
 
+    // A refusal raised past the gate (a handler's own check, a store task installed in another project, …) is
+    // audited too, with its precise reason: before, only the gate's left a trace (task #1701).
+    this.requestAuditors.set(req, (error) => this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'http.denied.handler', auditScope,
+      { path: p, method, reason: error.detail ?? error.message, ...(error.missing ? { missing: error.missing } : {}),
+        ...identityAuditDetail(callerIdentity), ...this.requestOrigin(req, session) }) ?? Promise.resolve());
     if (required && requestedScope.projectId && !['GET', 'HEAD'].includes(method)) {
       const originalOrganization = (await store.getProject(requestedScope.projectId))?.organizationId;
       this.requestGuards.set(req, async () => {
@@ -3840,8 +3856,7 @@ export class Gateway {
           if (!(await this.filesAccess(token, requestedScope.projectId!)).read) throw new CapabilityError('Access changed. Reload and retry.');
           return;
         }
-        const checked = await this.authz.check(token, required, requestedScope);
-        if (!checked.ok) throw new CapabilityError(checked.reason ?? 'Access changed. Reload and retry.');
+        await this.authz.requireCapability(token, required, requestedScope);
       });
     }
     try {
@@ -4396,6 +4411,7 @@ export class Gateway {
         });
       }
       if (p === '/api/settings/installation' && method === 'GET') {
+        if (!(await this.authz.check(token, 'settings:read')).ok) return this.json(res, 200, { canManage: false });
         return this.json(res, 200, { canManage: (await this.authz.check(token, 'settings:write')).ok,
           hostLocal: this.hostLocal, siteName: (await this.siteName) });
       }
@@ -6645,12 +6661,13 @@ export class Gateway {
         }
         const authorize = async (cap: string, org: string) => {
           const scoped = orgSessions.get(org);
+          // Never naming an organization the reader may not see; the capability stays in the audit's detail.
+          const refused = () => new CapabilityError(`You can’t move projects ${cap === 'project:transfer-out' ? 'out of' : 'into'} that organization. `
+            + 'Its Super-administrators can, or can give you that access there.', { detail: `missing organization permission ${cap} in ${org}`, missing: cap });
           const checked = scoped && await this.authz.check(scoped.apiToken, cap, { organizationId: org });
-          if (!checked?.ok || checked.record?.projectId || checked.record?.projectIds?.length)
-            throw new CapabilityError(`Missing organization permission ${cap}.`);
+          if (!checked?.ok || checked.record?.projectId || checked.record?.projectIds?.length) throw refused();
           if (scoped?.userId && this.deps.identity && this.deps.authorization
-            && !allows(await this.personCaps(scoped, undefined, org), cap))
-            throw new CapabilityError(`Missing organization permission ${cap}.`);
+            && !allows(await this.personCaps(scoped, undefined, org), cap)) throw refused();
         };
         if (!destination) {
           await authorize('project:transfer-out', project.organizationId!);
@@ -7637,7 +7654,7 @@ export class Gateway {
               if (!located || located.info.kind !== 'data' || located.info.shape !== 'directory')
                 return this.json(res, 400, { error: 'Upload only links go to a folder of the project’s data (Files at the top level, or a data folder).' });
               if (!(await this.authz.check(token, 'project:settings:write', scope)).ok)
-                return this.json(res, 403, { error: 'An upload link adds data: it needs project settings access (project:settings:write).' });
+                return this.json(res, 403, { error: 'An upload link adds data: it needs permission to change the project’s settings.' });
               const node = await this.projectFiles().stat(projectId, filePath, { data: true, view: { kind: 'default' } });
               if (node.kind !== 'directory') return this.json(res, 400, { error: 'Upload only links go to a folder.' });
             }
@@ -8228,7 +8245,7 @@ export class Gateway {
             return this.json(res, 200, view);
           }
           if (!(await may('project:settings:write'))) return this.json(res, 403, { error: verb === 'cancel'
-            ? 'Only whoever started an import, or someone who manages this project’s data (project:settings:write), can stop it.'
+            ? 'Only whoever started an import, or someone who manages this project’s data, can stop it.'
             : 'Importing into a project’s files needs project:settings:write (who may change its data).' });
           if (!which && method === 'POST') {
             const body = await this.body(req);
@@ -8602,8 +8619,7 @@ export class Gateway {
           if (attachment.artifact && (!saved || saved.taskId !== taskId)) return this.json(res, 404, { error: 'This file is no longer kept' });
           return this.json(res, 200, await this.openActionAnswer(taskId, target, saved));
         }
-        const runs = await this.authz.check(token, 'task:review:execute', { projectId: task.projectId, taskId });
-        if (!runs.ok) throw new CapabilityError(runs.reason ?? 'denied: task:review:execute');
+        await this.authz.requireCapability(token, 'task:review:execute', { projectId: task.projectId, taskId });
         const handle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
         if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
         const rec = await this.reviewActions.start({ taskId, world: handle, label: attachment.label, command: String(attachment.command ?? ''),
@@ -9380,8 +9396,7 @@ export class Gateway {
         const task = await store.getTask(taskId);
         if (!task) return this.json(res, 404, { error: 'task not found' });
         // diagnostic:read is the route's; seeing the task at all is task:read's.
-        if (!(await this.authz.check(token, 'task:read', { projectId: task.projectId, taskId })).ok)
-          return this.json(res, 403, { error: 'missing capability task:read' });
+        await this.authz.requireCapability(token, 'task:read', { projectId: task.projectId, taskId });
         const viewHandle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
         if (!viewHandle) return this.json(res, 404, { error: 'this task has no world yet' });
         const handle = ((await store.currentWorld(viewHandle.id)) ?? viewHandle) as WorldHandle;
@@ -9970,8 +9985,7 @@ export class Gateway {
         const opensFile = requested(shown)?.kind === 'open';
         // Skipping the query must not skip what it checks: reading the task.
         if (opensFile) {
-          const readable = await this.authz.check(token, 'task:read', { projectId: record!.projectId, taskId });
-          if (!readable.ok) throw new CapabilityError(readable.reason ?? 'denied: task:read');
+          await this.authz.requireCapability(token, 'task:read', { projectId: record!.projectId, taskId });
         }
         const view = opensFile ? shown
           : (await api.getTaskView(token, taskId, { live: true }).catch(liveViewUnavailable)) ?? stored;
@@ -9995,7 +10009,8 @@ export class Gateway {
           return this.json(res, 200, await this.openActionAnswer(taskId, target,
             /^https?:\/\//i.test(target) ? undefined : await savedReviewArtifact(store, taskId, target)));
         }
-        // kind: 'run'
+        // kind: 'run': running a command in the task's computer, which the gate (reading) did not decide.
+        await this.authz.requireCapability(token, 'task:review:execute', { projectId: record!.projectId, taskId });
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
         const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
@@ -11396,7 +11411,9 @@ export class Gateway {
           if (await ownerPower(owner, power)) return undefined;
           const refused = (await this.refusal(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId }))
             ?? `missing capability ${ORGANIZATION_OWNER_CAPABILITY[power]}`;
-          return `You cannot ${doing}: ${refused}${owner ? ' Its project’s maintainers may.' : ''}`;
+          // A person reads only the reason in words (refusal-words.ts), never a capability.
+          return personSessionUser(authRecord!) ? `You can’t ${doing}. ${owner ? 'Its project’s maintainers can.' : refused.replace(/^You can’t [^.]*\. ?/, '')}`.trim()
+            : `You cannot ${doing}: ${refused}${owner ? ' Its project’s maintainers may.' : ''}`;
         };
         const caps = authRecord?.caps ?? [];
         // A human session's token is task-unscoped; per-task passes/extensions
@@ -11826,8 +11843,7 @@ export class Gateway {
             return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
           if (uid) {
             if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential with a uid is a task agent’s: call it with a task’s token' });
-            const browserUse = await this.authz.check(token, 'connection:use', requestedScope);
-            if (!browserUse.ok) return this.json(res, 403, { error: browserUse.reason ?? 'missing capability connection:use' });
+            await this.authz.requireCapability(token, 'connection:use', requestedScope);
             if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
             const role = callerIdentity.actor.kind === 'task-agent' ? String(callerIdentity.actor.role ?? 'do') : 'do';
             const abort = new AbortController();
@@ -12456,8 +12472,7 @@ export class Gateway {
         // (wiki features/personal-items § Cards). Anyone else: the organization's.
         const callerTask = authRecord?.taskId && authRecord.taskId !== '*' ? await store.getTask(authRecord.taskId) : undefined;
         if (!callerTask) {
-          const readable = await this.authz.check(token, 'payment:read', { organizationId: cardOrg ?? 'org_personal', ...(pid ? { projectId: pid } : {}) });
-          if (!readable.ok) return this.json(res, 403, { error: readable.reason ?? 'missing capability payment:read' });
+          await this.authz.requireCapability(token, 'payment:read', { organizationId: cardOrg ?? 'org_personal', ...(pid ? { projectId: pid } : {}) });
         }
         const rails = this.deps.paymentRegistry ?? this.deps.payments;
         const listed = callerTask && rails
@@ -13425,8 +13440,11 @@ export class Gateway {
       // than letting `fail` flatten everything but CapabilityError to a 500.
       const declared = errorStatus(e, 0) || undefined;
       const code = (e as { code?: unknown })?.code;
+      if (e instanceof CapabilityError) void this.requestAuditors.get(req)?.(e).catch(() => { /* the answer matters more than its record */ });
       if (declared && !(e instanceof URIError)) return this.json(res, declared, { error: (e as Error).message,
         ...(code ? { code: String(code) } : {}), ...(e instanceof AuthorizationGrantError ? e.gap : {}),
+        // The capability refused, as an agent asks for it (request_permission); the words are for people.
+        ...(e instanceof CapabilityError && e.missing ? { missing: e.missing } : {}),
         // A start refused because the computer now costs more: the new quote, to show.
         ...(e instanceof ComputeQuoteChanged ? { route: e.route } : {}) });
       throw e;
@@ -16678,7 +16696,7 @@ export class Gateway {
       // changes nothing yet, and asks what the top-level data it may come to hold will: project:settings:write.
       const capability = edits?.kind === 'repository' ? `merge-into:${edits.branch}` : 'project:settings:write';
       if (!(await this.authz.check(token, capability, scope)).ok)
-        return { error: `Sharing this to edit needs permission to change it yourself (${capability}).`, status: 403 };
+        return { error: 'Sharing this to edit needs permission to change it yourself.', status: 403 };
     }
     return { path: filePath, kind: node.kind === 'directory' ? 'folder' : 'file', data };
   }
@@ -16971,7 +16989,8 @@ export class Gateway {
       const task = await projectTaskByKey(this.deps.store, projectId, taskKey, attempt ? attemptParam(attempt) : undefined);
       if (!task) return { error: attempt && await projectTaskByKey(this.deps.store, projectId, taskKey)
         ? `That task has no attempt ${attempt}.` : 'No such task in this project.', status: 404 };
-      if (!(await this.authz.check(token, 'task:read', { projectId, taskId: task.id })).ok) return { error: 'missing capability task:read', status: 403 };
+      const unreadable = await this.refusal(token, 'task:read', { projectId, taskId: task.id });
+      if (unreadable) return { error: unreadable, status: 403 };
       return { kind: 'task', taskId: task.id };
     }
     if (branch) return validGitBranch(branch) ? { kind: 'branch', name: branch } : { error: 'invalid branch', status: 400 };
@@ -18093,8 +18112,10 @@ export class Gateway {
   }
 
   /** The 403 message for a refused `routeDecision`. */
-  private async routeRefusal(decision: RouteDecision & { required: string }, authRecord: ScopedToken): Promise<string> {
+  private async routeRefusal(decision: RouteDecision & { required: string }, authRecord: ScopedToken, token: string): Promise<string> {
     const { required, checked, scope } = decision;
+    // A person reads what they can't do, where, and who can fix it (refusal-words.ts); agents the precise reason below.
+    if (personSessionUser(checked.record ?? authRecord)) return this.authz.refusalWords(token, required, scope, checked);
     if (['settings:read', 'settings:write'].includes(required)
       && (authRecord.organizationId || authRecord.projectId || authRecord.projectIds?.length))
       return 'This endpoint configures the shared installation and requires global authority (God). Use /api/organizations/:id/settings/:workflow or /api/settings/project/:id/:workflow for your authorized scope.';
@@ -18311,11 +18332,11 @@ export class Gateway {
     if (excluded) return result(false, { reason: excluded });
     const gate = await this.gateFor(req, authRecord, method, target);
     if ('refused' in gate) return result(false, { reason: gate.refused });
-    const { decision, scope, record } = gate;
+    const { decision, scope, record, token } = gate;
     if (decision.allowed || !decision.required) return result(true);
     const organizationId = scope.organizationId ?? (scope.projectId ? await this.deps.store.projectOrganizationAsync(scope.projectId) : undefined);
     const request = permissionRequestFor(decision.checked, decision.checked.record ?? record, { projectId: scope.projectId, organizationId });
-    return result(false, { reason: await this.routeRefusal(decision, record), ...(request ? { request } : {}) });
+    return result(false, { reason: await this.routeRefusal(decision, record, token), ...(request ? { request } : {}) });
   }
 
   /** The 403 message when the caller lacks `capability`, or undefined when it holds it. */
@@ -18323,6 +18344,7 @@ export class Gateway {
     scope: { projectId?: string; organizationId?: string; taskId?: string }): Promise<string | undefined> {
     const checked = await this.authz.check(token, capability, scope);
     if (checked.ok) return undefined;
+    if (checked.record && personSessionUser(checked.record)) return this.authz.refusalWords(token, capability, scope, checked);
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
   }
 
@@ -18507,6 +18529,7 @@ export class Gateway {
     // report. The metrics count it as a 499, like any request closed unanswered.
     if (clientWentAway(e, req)) { res.destroy(); return; }
     const status = errorStatus(e, e instanceof AttachmentError && /too large/i.test(e.message) ? 413 : 500);
+    if (e instanceof CapabilityError && req) void this.requestAuditors.get(req)?.(e).catch(() => { /* the answer matters more than its record */ });
     // A 500 is a request nothing expected to fail: a bug to fix (wiki
     // features/error-reports). Other 5xx name a cause of their own (busy, a
     // provider down) and are answered as such.

@@ -6200,7 +6200,10 @@ function plainError(error) {
   if (/^HTTP 403$/.test(text)) return 'You don’t have permission to do that.';
   if (/^HTTP 413$/.test(text)) return 'That’s too big to send.';
   if (/^HTTP (?!429)\d{3}$/.test(text)) return 'That didn’t work. Refresh the page and try again.';
-  if (/missing capability |^denied: [\w:*.-]+$|capability_denied/.test(text) || error?.code === 'capability_denied') return permissionSentence(text);
+  // A refusal the server already worded for a person ("You can’t … in project X. Ann can give you access.") is shown as it is;
+  // only an agent-style reason (a capability, token jargon) is put in plain words here.
+  if (/missing capability |^denied: [\w:*.-]+$|capability_denied|token is scoped|scoped to (?:project|organization)/.test(text)) return permissionSentence(text);
+  if (error?.code === 'capability_denied') return text;
   if (/\btry again in \d+ (?:second|minute|hour)s?\.$/i.test(text)) return text; // a limit that says when it lifts
   if (/^HTTP 429$|too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
   const tooLarge = /upload too large \(> (\d+) bytes\)/i.exec(text);
@@ -7388,7 +7391,8 @@ async function loadCollaboration() {
   const [members, teams, users, catalog] = await Promise.allSettled([
     read(`/api/organizations/${organizationId}/members`),
     read(`/api/organizations/${organizationId}/teams`),
-    read('/api/users'),
+    // The installation's directory only fills in names; only its operator may read it (else a refusal on every load).
+    S.installationAccess ? read('/api/users') : Promise.resolve(null),
     read(`/api/organizations/${organizationId}/roles`),
   ]);
   if (S.collaborationLoadEpoch !== epoch || S.organizationId !== organizationId) return;
@@ -7397,7 +7401,7 @@ async function loadCollaboration() {
   S.authorizationCatalog = value(catalog, S.authorizationCatalog, null);
   S.organizationMembers = value(members, S.organizationMembers, []);
   S.teams = value(teams, S.teams, []);
-  S.users = users.status === 'fulfilled' ? users.value || [] : S.users || [];
+  S.users = users.status === 'fulfilled' ? users.value || S.users || [] : S.users || [];
   S.authorizationCatalogOrganization = organizationId;
   // The installation's user directory only fills in names the members already
   // carry, and an organization owner may not read it (hosted): not a failure.
