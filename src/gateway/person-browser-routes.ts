@@ -62,7 +62,7 @@ export interface PersonBrowserRouteDeps {
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
 type Body = (req: http.IncomingMessage) => Promise<any>;
 
-const grantsOnUpgrade = new WeakMap<http.IncomingMessage, { id: string; userId: string; kind: BrowserKind } | { refused: string }>();
+const grantsOnUpgrade = new WeakMap<http.IncomingMessage, { id: string; userId: string; kind: BrowserKind; app?: 'cli' | 'desktop' } | { refused: string }>();
 
 /**
  * Which browser a sign-in may connect as (wiki features/computer-browser): the
@@ -78,7 +78,7 @@ export function browserKindOf(grant: Pick<AppGrant, 'kind' | 'clientId' | 'ceili
  * Whether a sign-in may connect as one of its person's browsers, and why not when it is a CLI or desktop sign-in
  * that may not (said to it as it is closed, so `tavya relay` stops trying and says why instead of retrying quietly).
  */
-export function browserAdmission(grant: Pick<AppGrant, 'kind' | 'clientId' | 'ceiling' | 'createdBy'>): { kind?: BrowserKind; refused?: string } {
+export function browserAdmission(grant: Pick<AppGrant, 'kind' | 'clientId' | 'ceiling' | 'createdBy'>): { kind?: BrowserKind; refused?: string; app?: 'cli' | 'desktop' } {
   if (grant.clientId === BROWSER_CLIENT_ID && grant.kind === 'browser') return { kind: 'extension' };
   const whole = !grant.ceiling || !Object.keys(grant.ceiling).length;
   const computer = (grant.clientId === CLI_CLIENT_ID && grant.kind === 'cli') || (grant.clientId === DESKTOP_CLIENT_ID && grant.kind === 'app');
@@ -86,7 +86,8 @@ export function browserAdmission(grant: Pick<AppGrant, 'kind' | 'clientId' | 'ce
   // A browser acts as its person everywhere: only a sign-in they made themselves, with nothing held back, may be one.
   if (grant.createdBy?.kind === 'agent') return { refused: 'An agent approved this sign-in: sign in yourself (tavya login) to open tavya’s browser' };
   if (!whole) return { refused: 'This sign-in is limited: sign in with full access (tavya login) to open tavya’s browser' };
-  return { kind: 'computer' };
+  // Which program opened it (the CLI's `tavya relay` or the desktop app), from its sign-in: the person's step names that one.
+  return { kind: 'computer', app: grant.clientId === DESKTOP_CLIENT_ID ? 'desktop' : 'cli' };
 }
 
 export class PersonBrowserRoutes {
@@ -101,7 +102,7 @@ export class PersonBrowserRoutes {
     const admission = grant ? browserAdmission(grant) : {};
     if (grant && admission.refused) { grantsOnUpgrade.set(req, { refused: admission.refused }); return `browser:${grant.id}`; }
     if (!grant || !admission.kind) return undefined;
-    grantsOnUpgrade.set(req, { id: grant.id, userId: grant.userId, kind: admission.kind });
+    grantsOnUpgrade.set(req, { id: grant.id, userId: grant.userId, kind: admission.kind, ...(admission.app ? { app: admission.app } : {}) });
     return `browser:${grant.id}`;
   }
 

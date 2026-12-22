@@ -6,6 +6,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { Worker } from 'node:worker_threads';
 import { fold, matchAccounts, type AccountUser } from '../domain/account-match.js';
+import { tavyaConfigDir } from '../relay/local-browser.mjs';
 
 export { fold, matchAccounts, type AccountUser };
 
@@ -54,12 +55,9 @@ interface LegacyHosts {
   hosts: Record<string, { user?: { id?: string; name?: string; email?: string }; keychain?: boolean; credential?: StoredCredential }>;
 }
 
+/** The CLI's config directory: the desktop app finds tavya's browser profiles here too (src/relay/local-browser.mjs). */
 export function configDir(): string {
-  if (process.env.TAVYA_CONFIG_DIR) return process.env.TAVYA_CONFIG_DIR;
-  const base = process.platform === 'win32'
-    ? process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming')
-    : process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config');
-  return path.join(base, 'tavya');
+  return tavyaConfigDir();
 }
 
 export function cacheDir(): string {

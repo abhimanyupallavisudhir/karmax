@@ -14,7 +14,7 @@ export const PERSON_BROWSER_CONSEQUENCES = ['send', 'purchase', 'delete', 'accou
 export const PERSON_BROWSER_DESCRIPTION =
   'Work in a person’s own browser — the one they use every day, signed in to their sites — through their tavya extension, in a tab group of this task’s own. '
   + 'Use it only when the work needs their sign-ins or their browser; otherwise use your own browser (the chrome-devtools tools). '
-  + 'browser: "computer" is tavya’s own browser on their computer instead: a separate Chrome that their `tavya relay` opens there, signed in only to what they (or you, with fill_credential) signed in to there. '
+  + 'browser: "computer" is tavya’s own browser on their computer instead: a separate Chrome that their tavya app or `tavya relay` opens there, signed in only to what they (or you, with fill_credential) signed in to there. '
   + 'Use it for sites that turn cloud computers away (a phone check on a new sign-in, captchas, “this browser may not be secure”), the Chrome Web Store and its developer console '
   + '(Chrome lets no extension touch those pages), and anything else the extension cannot reach. Name it on new_page; later calls go to the browser holding this task’s pages. '
   + 'Same actions, same asks: every action is judged by the person’s Autonomy settings exactly as in their own browser. '

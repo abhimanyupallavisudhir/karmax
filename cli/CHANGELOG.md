@@ -3,6 +3,17 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.10.0
+
+**tavya’s browser, shared with the tavya app.** The desktop app (1.2.0) can now
+open tavya’s browser too, on the very same profile under the CLI’s config
+directory. Only one of them runs it for an account at a time:
+
+- If the app already has it open, `tavya relay` says so (“tavya’s browser is
+  open in the tavya app: your agents use that one.”) and opens nothing. Once
+  the app lets it go, the relay opens it by itself.
+- The other way round, the app says “open in tavya relay” and waits.
+
 ## 1.9.0
 
 **tavya’s browser on your computer.** `tavya relay` now also opens a Chrome
