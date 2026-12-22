@@ -309,8 +309,11 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     // capability) from 404 (wrong id — retry with a different one) from 5xx
     // (transient — back off). Flattening everything to the message alone made
     // every failure look the same.
-    if (!res.ok) throw new PlatformHttpError(res.status, (body as any)?.error || `HTTP ${res.status}`,
-      typeof (body as any)?.missing === 'string' ? (body as any).missing : undefined);
+    if (!res.ok) {
+      const answer = (body && typeof body === 'object' ? body : {}) as { error?: unknown; missing?: unknown };
+      throw new PlatformHttpError(res.status, typeof answer.error === 'string' && answer.error ? answer.error : `HTTP ${res.status}`,
+        typeof answer.missing === 'string' ? answer.missing : undefined);
+    }
     return body;
   };
   return {
