@@ -139,7 +139,7 @@ function computerBrowserOfflineText(args: { ownerName: string; drop?: BrowserEve
   const whose = `${possessive(args.ownerName)} tavya browser`;
   const MEANWHILE = args.aside ?? deviceMeanwhileText('computer-browser');
   const drop = args.drop;
-  if (!drop) return `${whose} (a Chrome of its own that their tavya relay opens on their computer, CLI 1.7.0 or later) hasn’t connected to tavya. ${MEANWHILE}`;
+  if (!drop) return `${whose} (a Chrome of its own that their tavya relay opens on their computer, CLI 1.9.0 or later) hasn’t connected to tavya. ${MEANWHILE}`;
   const seen = lastSeenAt(drop);
   const since = `${whose}${drop.browser ? ` (${drop.browser})` : ''} has been offline since ${hhmm(seen)} (${ago(args.now - seen)})`;
   if (drop.closer === 'browser' && drop.reason === 'closed by the person') return `${since}: ${args.ownerName} closed it. ${MEANWHILE}`;

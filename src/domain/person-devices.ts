@@ -201,7 +201,7 @@ export function accountSelector(self: AccountUser, linked: readonly AccountUser[
 /** The first tavya CLI with `tavya relay --account` (older ones need the update first). */
 export const RELAY_ACCOUNT_FROM = '1.5.0';
 /** The first tavya CLI whose `tavya relay` opens tavya's browser on the computer (older ones need the update first). */
-export const COMPUTER_BROWSER_FROM = '1.7.0';
+export const COMPUTER_BROWSER_FROM = '1.9.0';
 /** How a person updates an npm install of the tavya CLI. */
 export const CLI_UPDATE = 'npm install -g @tavya/cli@latest';
 

@@ -643,7 +643,7 @@ describe('when the browser is away (tavya #1644: a VPN switch, an hour “connec
 describe('tavya’s browser on the person’s computer', () => {
   const MIN = 60_000;
   const computer = (f: Awaited<ReturnType<typeof fixture>>, heard = 0) => ({ ...f.browser, id: 'c1', grantId: 'g-cli', kind: 'computer',
-    device: { id: 'profile-c', browser: 'Chrome 143 on macOS', version: '1.7.0' }, connectedAt: Date.now() - 3_600_000, helloAt: Date.now() - 3_600_000,
+    device: { id: 'profile-c', browser: 'Chrome 143 on macOS', version: '1.9.0' }, connectedAt: Date.now() - 3_600_000, helloAt: Date.now() - 3_600_000,
     lastHeard: Date.now() - heard });
 
   it('only the person’s own whole sign-in of the CLI or the desktop app connects as it; the extension’s stays the extension; nothing else', () => {
@@ -688,7 +688,7 @@ describe('tavya’s browser on the person’s computer', () => {
     const own = await f.task('ada');
     const answer = await f.run(own.id, 'new_page', { url: 'https://chromewebstore.google.com/', browser: 'computer' }) as any;
     expect(answer).toMatchObject({ status: 'refused', code: 'offline' });
-    expect(answer.reason).toMatch(/^Ada’s tavya browser \(a Chrome of its own that their tavya relay opens on their computer, CLI 1\.7\.0 or later\) hasn’t connected to tavya/);
+    expect(answer.reason).toMatch(/^Ada’s tavya browser \(a Chrome of its own that their tavya relay opens on their computer, CLI 1\.9\.0 or later\) hasn’t connected to tavya/);
     expect(answer.reason).toContain('person_browser {action: "ask_person", browser: "computer", why: "…"}');
     // Never a bare relay command in what an agent reads: it copies the step's.
     expect(answer.reason).not.toMatch(/tavya relay(?! opens)/);

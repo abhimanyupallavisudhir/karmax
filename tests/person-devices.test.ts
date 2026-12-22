@@ -715,13 +715,13 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     }
   });
 
-  it('tavya’s browser on the computer: its step is the exact relay command, a CLI older than 1.7.0 updated first', () => {
+  it('tavya’s browser on the computer: its step is the exact relay command, a CLI older than 1.9.0 updated first', () => {
     const step = (cliVersion?: string, cause: DeviceCause = 'never') => deviceStepText({ kind: 'computer-browser', cause, selector: 'nisada', name: 'Niṣāda',
       ...(cliVersion ? { cliVersion } : {}) });
-    expect(step('1.7.0')).toMatchObject({ title: 'Open tavya’s browser on your computer', command: 'tavya relay --account nisada' });
-    expect(step('1.6.3').command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    expect(step('1.9.0')).toMatchObject({ title: 'Open tavya’s browser on your computer', command: 'tavya relay --account nisada' });
+    expect(step('1.8.0').command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
     expect(step().command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
-    expect(step('1.7.0', 'away').how).toContain('```\ntavya relay --account nisada\n```');
+    expect(step('1.9.0', 'away').how).toContain('```\ntavya relay --account nisada\n```');
     // The agent is told the one call that asks for it, never to ask in a message.
     expect(deviceMeanwhileText('computer-browser')).toContain('person_browser {action: "ask_person", browser: "computer", why: "…"}');
   });
@@ -731,11 +731,11 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     const devices = f.devices();
     expect((await devices.stepText('nisada', 'computer-browser', { cause: 'never' })).command)
       .toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada@example.com');
-    // A relay of CLI 1.7.0 ran (but its browser never opened: no display, say): no update in front.
-    await devices.offline(relayDevice({ userId: 'nisada', version: 'cli 1.7.0', label: 'Laptop' }));
+    // A relay of CLI 1.9.0 ran (but its browser never opened: no display, say): no update in front.
+    await devices.offline(relayDevice({ userId: 'nisada', version: 'cli 1.9.0', label: 'Laptop' }));
     expect((await devices.stepText('nisada', 'computer-browser', { cause: 'never' })).command).toBe('tavya relay --account nisada@example.com');
-    // Its browser last said 1.7.2 itself.
-    await devices.offline({ user: 'nisada', kind: 'computer-browser', version: '1.7.2' });
+    // Its browser last said 1.9.2 itself.
+    await devices.offline({ user: 'nisada', kind: 'computer-browser', version: '1.9.2' });
     expect((await devices.stepText('nisada', 'computer-browser', { cause: 'away' })).command).toBe('tavya relay --account nisada@example.com');
   });
 
