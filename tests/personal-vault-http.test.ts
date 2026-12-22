@@ -129,6 +129,12 @@ describe('a request for a person’s item', () => {
     // An Administrator's task (credential:write) cannot overwrite Abhi's saved session: it asks him.
     const replaced = await call(await agent(admins.id, 'admin'), 'POST', '/api/vault/session/save', { itemId: shared.id });
     expect(replaced.body.status).toBe('needs_approval');
+    // Abhi allows it once: the overwrite is the use, so it spends that once (no browser here: it stops after the check)
+    // and the next overwrite asks again.
+    const asked = (await call(await agent(admins.id, 'admin'), 'POST', '/api/vault/requests', { itemId: shared.id, mode: 'use' })).body.requestId;
+    expect((await call(await person('abhi'), 'POST', `/api/vault/requests/${asked}/resolve`, { action: 'once' })).body).toMatchObject({ status: 'granted' });
+    expect((await call(await agent(admins.id, 'admin'), 'POST', '/api/vault/session/save', { itemId: shared.id })).body.status).toBeUndefined();
+    expect((await call(await agent(admins.id, 'admin'), 'POST', '/api/vault/session/save', { itemId: shared.id })).body.status).toBe('needs_approval');
   });
 
   it('a Viewer decides for their own item too; the Authorizer they chose decides for them', async () => {

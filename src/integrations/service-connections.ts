@@ -3,6 +3,7 @@ import { currentTiming, timed, toolFailed } from '../timing/index.js';
 import crypto from 'node:crypto';
 import Composio from '@composio/client';
 import type { Store } from '../store/db.js';
+import { cellAt } from '../domain/autonomy.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { newId } from '../util/id.js';
@@ -15,8 +16,9 @@ import { RefreshLeases } from '../autonomy/refresh-lease.js';
 import { authChallenge, authorizesWithGitHub, openRemoteMcp, remoteMcpAuth, type RemoteMcpTransport } from '../mcp/connections/remote.js';
 import { ProtocolError, InsufficientScopeError, computeScopeUnion } from '@modelcontextprotocol/client';
 import { scopeLabels, scopeList } from '../domain/oauth-scopes.js';
-import { ElicitingCalls } from '../mcp/connections/elicit-call.js';
+import { ElicitingCalls, waitingResult } from '../mcp/connections/elicit-call.js';
 import type { AskInput, McpElicitations } from '../platform/mcp-elicitations.js';
+import type { AppAutonomy } from '../platform/autonomy/apps.js';
 import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
 import { registryServer } from '../mcp/connections/registry.js';
 import { validateTransport } from '../mcp/connections/store.js';
@@ -302,6 +304,8 @@ export class ServiceConnections {
   private client?: ConnectionBackend;
   /** Where an MCP server's questions go (set by the gateway): without it, servers are not told tavya can ask. */
   elicitations?: McpElicitations;
+  /** decide() on a person's account's calls and its server's questions (wiki features/autonomy § Apps; set by the gateway). */
+  autonomy?: AppAutonomy;
   private locks = new Map<string, Promise<unknown>>();
   /** Apps looked up at Composio, by slug, until they are no longer believed (TOOLKIT_*_MS). */
   private toolkitLookups = new Map<string, { until: number; value: Promise<ToolkitLookup> }>();
@@ -553,7 +557,13 @@ export class ServiceConnections {
     if (this.canUse(c, at.chain, at.projectId)) return { c, tier: c.taskId && at.chain.includes(c.taskId) ? 0 : own ? 1 : 2, usable: true };
     const sharing = accountSharing(c);
     if (!sharingShows(sharing, c.ownerId, at.person)) return undefined;
-    return { c, tier: own ? 1 : 4, usable: sharingAllows(sharing, c.ownerId, at.person, 'use') };
+    return { c, tier: own ? 1 : 4, usable: own ? await this.ownTasksUse(c) : sharingAllows(sharing, c.ownerId, at.person, 'use') };
+  }
+  /** Whether its owner's own tasks open their account without asking: their Read row at its app (wiki features/autonomy § Personal items). */
+  private async ownTasksUse(c: ServiceConnection): Promise<boolean> {
+    const { autonomyFor } = await import('../platform/autonomy/index.js');
+    const { itemPlace } = await import('../platform/autonomy/items.js');
+    return cellAt(await autonomyFor(this.store as unknown as Store).deps.tables.get({ kind: 'user', id: c.ownerId! }), 'read', itemPlace(c.id)) === 'do';
   }
   /**
    * May a task use this record now, without asking — judged live: given to it
@@ -567,6 +577,7 @@ export class ServiceConnections {
     if (this.canUse(c, await this.taskChain(taskId), projectId)) return true;
     if (!c.ownerId || c.ownerProjectId || c.grantedConnectionId || c.instant || c.reconnects) return false;
     const person = await this.personOf(taskId);
+    if (person === c.ownerId) return this.ownTasksUse(c);
     return !!person && sharingAllows(accountSharing(c), c.ownerId, person, 'use');
   }
   /** Whom a task acts for: the person whose own accounts are its own (Store.taskPersonUserId). */
@@ -963,7 +974,18 @@ export class ServiceConnections {
   async allow(org: string, cardId: string, accountId: string, opts: { by: string; always?: boolean }) {
     const granted = await this.locked(cardId, async () => this.grantTo((await this.get(org, cardId)), (await this.get(org, accountId)), opts.by));
     const person = opts.always ? await this.personOf(granted.taskId!) : undefined;
-    if (person) await this.locked(accountId, async () => {
+    const owner = (await this.get(org, accountId)).ownerId;
+    if (person && person === owner) {
+      // Their own task: "always" is their own “Always allow” at the app (Read) — theirs alone, never an Authorizer's.
+      if (opts.by === `user:${owner}`) {
+        const { autonomyFor } = await import('../platform/autonomy/index.js');
+        const { itemPlace, withPlaceCell } = await import('../platform/autonomy/items.js');
+        const account = await this.get(org, accountId);
+        await autonomyFor(this.store as unknown as Store).deps.tables.change({ kind: 'user', id: owner },
+          (settings) => withPlaceCell(settings, itemPlace(account.id), 'read', 'do', { by: opts.by, at: Date.now(), via: 'card', label: account.label }),
+          { by: opts.by, via: 'card', mayLoosen: true });
+      }
+    } else if (person) await this.locked(accountId, async () => {
       const account = (await this.get(org, accountId));
       account.sharing = sharingAlwaysFor(accountSharing(account), account.ownerId!, person, 'use');
       (await this.save(account)); (await this.audit(account, opts.by, 'sharing-changed'));
@@ -986,12 +1008,18 @@ export class ServiceConnections {
   }
   /** A person's own account: who reaches it and who decides for it. The
    * gateway checks the person themself widens it. */
-  async setSharing(org: string, id: string, ownerId: string, sharing: PersonalSharing) {
+  /** Who sees it and who always may (stored); its old ownTasks / decides go to the owner's table at its app (opening it:
+   *  `connect`), where only they loosen (`who.mayLoosen`). */
+  async setSharing(org: string, id: string, ownerId: string, sharing: PersonalSharing, who: { by: string; mayLoosen: boolean } = { by: `user:${ownerId}`, mayLoosen: true }) {
     return this.locked(id, async () => {
       const c = (await this.get(org, id));
       if (!c.ownerId || c.grantedConnectionId || c.instant || c.reconnects) throw new ConnectionError('Only a person’s own account has sharing');
       if (c.ownerId !== ownerId) throw await this.ownerOnly(c, 'share');
-      c.sharing = normalizeSharing(sharing);
+      const { autonomyFor } = await import('../platform/autonomy/index.js');
+      const { applyLegacySharing, itemPlace, storedSharing } = await import('../platform/autonomy/items.js');
+      const tables = autonomyFor(this.store as unknown as Store).deps.tables;
+      await applyLegacySharing(tables, ownerId, itemPlace(c.id), 'read', sharing, { ...who, label: c.label });
+      c.sharing = await storedSharing(tables, ownerId, itemPlace(c.id), 'read', normalizeSharing(sharing));
       (await this.audit(c, `user:${ownerId}`, 'sharing-changed'));
       return this.view((await this.save(c)));
     });
@@ -1265,20 +1293,38 @@ export class ServiceConnections {
     // the person something (elicitation) and wait for minutes, and nothing it
     // does needs the lock (OAuth refresh has its own lease).
     const native = (await this.authorized(org, id, taskId, projectId));
+    let approved = false;
+    // decide() first (wiki features/autonomy § Apps): a person's account's call may need its owner's yes, on one card.
+    if (this.autonomy && !native.instant) {
+      if (!(native.mcp ? /^[A-Za-z0-9_.\-/]{1,128}$/ : /^[A-Z][A-Z0-9_]{1,199}$/).test(slug)) throw new ConnectionError('Invalid tool name');
+      const gate = await this.autonomy.call({ organizationId: org, projectId, taskId, role: context.role ?? 'do', account: native, tool: slug, args,
+        ...(context.elicitationAvatar ? { avatar: context.elicitationAvatar(native) } : {}), ...(context.signal ? { signal: context.signal } : {}) });
+      if ('refused' in gate) throw new ConnectionError(gate.refused, 403);
+      if ('waiting' in gate) return waitingResult(gate.waiting);
+      approved = !!gate.approved;
+    }
     if (native.mcp) {
       const c = native;
       if (!/^[A-Za-z0-9_.\-/]{1,128}$/.test(slug)) throw new ConnectionError('Invalid tool name');
       (await this.audit(c, `task:${taskId}`, 'execute', slug));
       const elicitations = this.elicitations;
+      const autonomy = this.autonomy;
       // Only where a person can answer is the capability declared (wiki features/mcp-elicitation).
-      const eliciting = elicitations && new ElicitingCalls((params, binding, stop) => elicitations.ask({
-        organizationId: org, projectId, taskId, role: context.role ?? 'do', params, tool: binding?.tool, args: binding?.args,
-        signal: context.signal ? AbortSignal.any([stop, context.signal]) : stop,
-        // The account's answer policy applies (a task's grant uses its owner's account, and so its policy).
-        source: { kind: 'account', connectionId: id, label: c.label, server: hostOf(c.mcp!.url), accountId: c.id },
-        deciders: c.ownerProjectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: c.ownerProjectId } : { userId: c.ownerId! },
-        ...(context.elicitationAvatar ? { avatar: context.elicitationAvatar(c) } : {}),
-      }), (elicitationId) => { void elicitations.completed(taskId, id, elicitationId).catch(() => {}); });
+      const eliciting = elicitations && new ElicitingCalls(async (params, binding, stop) => {
+        // A person's account: the question is the tool's row (decide()); a project's: its answer policy.
+        const routed = autonomy ? await autonomy.question({ organizationId: org, projectId, taskId, role: context.role ?? 'do', account: c,
+          tool: binding?.tool ?? slug, args: (binding?.args ?? args) as Record<string, unknown>, params, approved }) : undefined;
+        if (routed && 'decline' in routed) return { answer: { action: 'decline' as const } };
+        return elicitations.ask({
+          organizationId: org, projectId, taskId, role: context.role ?? 'do', params, tool: binding?.tool, args: binding?.args,
+          signal: context.signal ? AbortSignal.any([stop, context.signal]) : stop,
+          // The account's answer policy applies (a task's grant uses its owner's account, and so its policy).
+          source: { kind: 'account', connectionId: id, label: c.label, server: hostOf(c.mcp!.url), accountId: c.id },
+          deciders: c.ownerProjectId ? { capability: PROJECT_OWNER_CAPABILITY, projectId: c.ownerProjectId } : { userId: c.ownerId! },
+          ...(routed ? { policy: routed.policy, autonomy: routed.autonomy } : {}),
+          ...(context.elicitationAvatar && (!routed || routed.policy === 'avatar') ? { avatar: context.elicitationAvatar(c) } : {}),
+        });
+      }, (elicitationId) => { void elicitations.completed(taskId, id, elicitationId).catch(() => {}); });
       const call = () => timed('service.action.remote', () => this.mcpCall(c, taskId, client => eliciting
         ? eliciting.call(client, { name: slug, arguments: args }, { signal: context.signal })
         : client.callTool({ name: slug, arguments: args }, { timeout: 60_000 }), eliciting), undefined, toolFailed);

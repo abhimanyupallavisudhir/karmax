@@ -49,11 +49,14 @@ export function judgeAuthorized(task: Pick<TaskRecord, 'params'>): boolean {
   return !!stored && (!limited || stored.attenuationAccepted === true);
 }
 
-export async function readJudgeRecord(store: Store, projectId: string): Promise<JudgeRecord | undefined> {
+export async function readJudgeRecord(store: JudgeReader, projectId: string): Promise<JudgeRecord | undefined> {
   const raw = await store.kvGet(JUDGE_KEY(projectId));
   if (!raw) return undefined;
   try { return JSON.parse(raw) as JudgeRecord; } catch { return undefined; }
 }
+
+/** What finding a project's judges reads (a Store; the migration report's read-only database too). */
+export type JudgeReader = Pick<Store, 'kvGet' | 'getTask' | 'getProject' | 'organizationCoordinatorProject'>;
 
 /** A task that can still be the judge: an Authorizer, not cancelled. */
 export function liveJudge(task: TaskRecord | undefined): task is TaskRecord {
@@ -61,7 +64,7 @@ export function liveJudge(task: TaskRecord | undefined): task is TaskRecord {
 }
 
 /** An autonomous project's Authorizer made before the store, when its record names one. */
-export async function legacyAvatar(store: Store, projectId: string): Promise<TaskRecord | undefined> {
+export async function legacyAvatar(store: JudgeReader, projectId: string): Promise<TaskRecord | undefined> {
   const raw = await store.kvGet(AUTONOMY_KEY(projectId));
   if (!raw) return undefined;
   try {
@@ -71,7 +74,7 @@ export async function legacyAvatar(store: Store, projectId: string): Promise<Tas
 }
 
 /** The project's judge, if it has one. */
-export async function projectJudge(store: Store, projectId: string): Promise<ProjectJudge | undefined> {
+export async function projectJudge(store: JudgeReader, projectId: string): Promise<ProjectJudge | undefined> {
   const record = await readJudgeRecord(store, projectId);
   const task = record ? await store.getTask(record.taskId) : undefined;
   if (record && liveJudge(task)) {
@@ -85,7 +88,7 @@ export async function projectJudge(store: Store, projectId: string): Promise<Pro
 /** The organization's judge ("Whole organization": the one in its CEO project,
  * organization scope) as it decides for another of its projects, when it
  * approves requests. */
-export async function organizationJudge(store: Store, projectId: string): Promise<TaskRecord | undefined> {
+export async function organizationJudge(store: JudgeReader, projectId: string): Promise<TaskRecord | undefined> {
   const judge = await organizationJudgeOf(store, projectId);
   return judge?.active && judge.duties.approves ? judge.task : undefined;
 }
@@ -101,7 +104,7 @@ export async function organizationJudgeReaching(store: Store, projectId: string)
   return (await organizationJudgeOf(store, projectId))?.task;
 }
 
-async function organizationJudgeOf(store: Store, projectId: string): Promise<ProjectJudge | undefined> {
+async function organizationJudgeOf(store: JudgeReader, projectId: string): Promise<ProjectJudge | undefined> {
   const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
   const ceo = await store.organizationCoordinatorProject(organizationId);
   if (!ceo || ceo.id === projectId) return undefined;
@@ -113,7 +116,7 @@ async function organizationJudgeOf(store: Store, projectId: string): Promise<Pro
  * own, then the organization's, which decides what the project's own cannot
  * (an organization's vault item, organization-wide authority) and everything
  * in a project without one. */
-export async function approvingJudges(store: Store, projectId: string): Promise<TaskRecord[]> {
+export async function approvingJudges(store: JudgeReader, projectId: string): Promise<TaskRecord[]> {
   const own = await projectJudge(store, projectId);
   const organization = await organizationJudge(store, projectId);
   return [...(own?.active && own.duties.approves ? [own.task] : []), ...(organization ? [organization] : [])];

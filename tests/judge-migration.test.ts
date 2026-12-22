@@ -124,7 +124,7 @@ describe('the store Authorizer approves only: the boot migration', () => {
   it('an autonomous project from before the store (no record, no switches): agents, and the judge keeps approving', async () => {
     const f = await fixture();
     const lab = await f.project('Lab');
-    const autonomy = await f.api.makeAutonomous(f.owner, lab.id);
+    const autonomy = await f.api.makeAutonomous(f.owner, lab.id, 'project', { mayLoosen: true });
     // As it was before the store: no judge record, no `judge`, routes forking it in autonomous words, the old prompt.
     const avatar = autonomy.avatarTaskId;
     const { judge: _j, ...params } = (await f.store.getTask(avatar))!.params;

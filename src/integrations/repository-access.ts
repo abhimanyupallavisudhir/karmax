@@ -166,8 +166,9 @@ export class RepositoryAccessRequests {
     // The repository's admins as GitHub lists them now; the person needing access is not asked about it.
     const admins = await this.approvers(input.repository);
     const approvers = admins.filter((approver) => approver.userId !== input.userId);
-    // Its Authorizer's "Approve all I hold", when it applies to this task now and they administer the repository.
-    const auto = await autoApproverOf(this.deps.store, task, organizationId).catch(() => undefined);
+    // The task's person's Lending row (wiki features/autonomy § Lending), when it lends at once now and they administer the repository.
+    const auto = await autoApproverOf(this.deps.store, task, organizationId, { surface: 'repository',
+      what: `Give ${input.login} push access to ${input.repository.owner}/${input.repository.name}` }).catch(() => undefined);
     const autoApprover = auto && admins.some((admin) => admin.userId === auto.userId) ? auto : undefined;
     if (!approvers.length && !autoApprover) return undefined;
     const request: RepositoryAccessRequest = {
@@ -186,6 +187,15 @@ export class RepositoryAccessRequests {
         await this.deps.store.kvDelete(keyOf(request));
         return undefined;
       }
+    }
+    // The task's person among its admins, whose Lending asks: the one ask card, with its “Always ▾” (wiki features/autonomy § Cards).
+    const person = await this.deps.store.taskPersonUserId(task.id).catch(() => undefined);
+    if (person && approvers.some((approver) => approver.userId === person)) {
+      const { lendingVerdict } = await import('../platform/task-authorizer.js');
+      const { keepLendingCard } = await import('../platform/autonomy/cards.js');
+      const verdict = await lendingVerdict(this.deps.store as never, task, person, organizationId,
+        { surface: 'repository', what: `Give ${input.login} push access to ${input.repository.owner}/${input.repository.name}` }).catch(() => undefined);
+      if (verdict?.verdict === 'ask') await keepLendingCard(this.deps.store, 'repository', request.id, { verdict, action: { kind: 'lend' } }, person);
     }
     await this.record(task.id, 'repository-access.approval-requested', {
       requestId: request.id, slug: request.slug, login: request.login, recipients: request.recipients, urgency: 'high',
@@ -229,11 +239,17 @@ export class RepositoryAccessRequests {
    */
   private async approveAutomatically(request: RepositoryAccessRequest, approver: { userId: string; field: string[] }):
   Promise<RepositoryAccessRequest | undefined> {
+    // The approval itself: their Lending row's one decide() of it (logged, counted), re-read now.
+    const task = await this.deps.store.getTask(request.taskId);
+    const { autoApprovalApplies, lendingNotDone } = await import('../platform/task-authorizer.js');
+    const ask = { surface: 'repository' as const, what: `Give ${request.login} push access to ${request.slug}`, id: request.id };
+    if (!task || !(await autoApprovalApplies(this.deps.store as never, task, approver.userId, request.organizationId, ask, { approving: true }).catch(() => false))) return undefined;
     const at = Date.now();
     const auto: AuthorizerRoute = { field: approver.field, asked: [`user:${approver.userId}`], auto: { userId: approver.userId, at } };
     const approved = await this.decide({ organizationId: request.organizationId, requestId: request.id, userId: approver.userId,
       action: 'approve' }, auto).catch(() => undefined);
-    if (!approved) return undefined;
+    // (GitHub said no, or they no longer administer it: their log says the approval did not go through.)
+    if (!approved) { await lendingNotDone(this.deps.store as never, task, approver.userId, request.organizationId, ask).catch(() => undefined); return undefined; }
     await noteAutoApproval(this.deps.store, { kind: 'repository-access', requestId: request.id, taskId: request.taskId,
       projectId: request.projectId, organizationId: request.organizationId, userId: approver.userId, at,
       what: `GitHub write access to ${request.slug} for ${request.login}` });

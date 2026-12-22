@@ -16,6 +16,8 @@ import {
   autonomyJudgeTitle, autonomyWikiPage, organizationCoordinatorPrompt, type AutonomyScope, type ProjectAutonomy,
 } from '../domain/autonomous-projects.js';
 import { NotFoundError } from './errors.js';
+import { loosening, type AutonomySettings } from '../domain/autonomy.js';
+import { LooseningRefused } from './autonomy/tables.js';
 import { engineFor } from './authz/index.js';
 
 /** An autonomous project's judge: the store's, callable by Everyone. */
@@ -55,14 +57,39 @@ export async function setUpAutonomy(
   token: string,
   projectId: string,
   scope: AutonomyScope = 'project',
+  /** The caller is a person, interactively: it may loosen the project's table to Full (an agent may only from none). */
+  { mayLoosen = false }: { mayLoosen?: boolean } = {},
 ): Promise<ProjectAutonomy> {
   const { api, store, tokens } = deps;
   const project = await store.getProject(projectId);
   if (!project) throw new NotFoundError(`no project ${projectId}`);
   const organizationId = project.organizationId ?? 'org_personal';
   await engineFor({ store, tokens }).requireCapability(token, 'project:settings:write', { projectId, organizationId });
+  // A project that runs itself is its table's Full preset (phase 4). From a stricter table that loosens: a person's
+  // own act; from none (“Same as organization”) it only adds the project's limits. Checked before anything is made.
+  const verified = await tokens.verify(token);
+  const by = verified?.taskId ? `task:${verified.taskId}` : verified?.principal ?? 'unknown';
+  const { autonomyFor } = await import('./autonomy/index.js');
+  const tables = autonomyFor(store).deps.tables;
+  const toFull = (settings: AutonomySettings): AutonomySettings => {
+    const { inherit, ...rest } = settings;
+    return { ...rest, preset: 'full', cells: {}, exceptions: inherit ? [] : settings.exceptions };
+  };
+  // A project with no table of its own follows its organization (“Same as organization”).
+  const current = await tables.get({ kind: 'project', id: projectId });
+  const seen = (await tables.stored({ kind: 'project', id: projectId })) ? current : { ...current, inherit: true as const };
+  // In an organization that runs itself, its projects' questions are already its judge's: a project of it may run itself
+  // on an agent's say (its CEO makes them so), the rest of the table still judged row by row.
+  const { organizationRunsItself } = await import('./elicitation-policy.js');
+  const orgRuns = scope === 'project' && await organizationRunsItself(store, projectId);
+  const looser = mayLoosen ? undefined : loosening(seen, toFull(current), { organizationRunsItself: orgRuns });
+  if (looser) throw new LooseningRefused(looser);
+  // Written even when it equals the unstored default: the project then shows Full, not “Same as organization”. The
+  // write judges the loosening again, inside its compare-and-set: a tightening that lands meanwhile is never overwritten.
+  const full = async () => tables.change({ kind: 'project', id: projectId }, toFull,
+    { by, via: 'settings', mayLoosen, organizationRunsItself: orgRuns, force: !(await tables.stored({ kind: 'project', id: projectId })) });
   const existing = await projectAutonomy(store, projectId);
-  if (existing) return existing;
+  if (existing) { await full(); return existing; }
 
   const authorization: AuthorizationSelection = scope === 'organization'
     ? { level: 'superadmin', scope: 'organization' }
@@ -131,6 +158,7 @@ export async function setUpAutonomy(
       await store.kvSet(CEO_KEY(projectId), coordinatorId!);
       if (replaced) await store.deleteTask(replaced).catch(() => undefined);
     }
+    await full();
     return record;
   } catch (error) {
     if (budgetWritten) await store.setSettings(budgetWritten.scopeKey, 'payments', budgetWritten.previous).catch(() => undefined);

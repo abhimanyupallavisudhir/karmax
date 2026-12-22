@@ -53,11 +53,26 @@ async function autonomousAccount(store: Pick<Store, 'kvGet'> & Partial<Pick<Stor
   try { projectId = (JSON.parse((await store.kvGet(CONNECTION_PREFIX + connectionId)) ?? '{}') as { ownerProjectId?: string }).ownerProjectId; }
   catch { return false; }
   if (!projectId) return false;
-  if (await store.kvGet(AUTONOMY_KEY(projectId))) return true;
+  return await runsItself(store, projectId) || await organizationRunsItself(store, projectId);
+}
+
+/** Whether `projectId`'s organization runs itself (its CEO project's autonomy, organization-wide): its projects' unset answer policies are already its judge's. */
+export async function organizationRunsItself(store: Pick<Store, 'kvGet'> & Partial<Pick<Store, 'getProject' | 'organizationCoordinatorProject'>>,
+  projectId: string): Promise<boolean> {
   const organizationId = (await store.getProject?.(projectId))?.organizationId;
   const ceo = organizationId ? await store.organizationCoordinatorProject?.(organizationId) : undefined;
-  const raw = ceo ? await store.kvGet(AUTONOMY_KEY(ceo.id)) : undefined;
+  const raw = ceo && await runsItself(store, ceo.id) ? await store.kvGet(AUTONOMY_KEY(ceo.id)) : undefined;
   try { return !!raw && (JSON.parse(raw) as { scope?: string }).scope === 'organization'; } catch { return false; }
+}
+
+/**
+ * Whether a project runs itself: its Autonomy table is Full (phase 4: an autonomous project is its table's Full preset,
+ * wiki features/autonomous-projects). Before the migration stores its table, its record (kv autonomy:project:<id>) says.
+ */
+export async function runsItself(store: Pick<Store, 'kvGet'>, projectId: string): Promise<boolean> {
+  const table = await store.kvGet(`autonomy-table:project:${projectId}`);
+  if (table !== undefined) { try { const value = JSON.parse(table) as { preset?: string; inherit?: boolean }; return value.preset === 'full' && !value.inherit; } catch { return false; } }
+  return !!(await store.kvGet(AUTONOMY_KEY(projectId)));
 }
 
 export async function elicitationPolicy(store: Pick<Store, 'kvGet'> & Partial<Pick<Store, 'getProject' | 'organizationCoordinatorProject'>>,

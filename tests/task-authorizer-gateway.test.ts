@@ -122,6 +122,21 @@ describe('"Approve all I hold": only the person, signed in', () => {
       expect((await f.call('GET', `/api/user/auto-approvals?organizationId=${org}`)).body).toEqual([]);
     } finally { await f.g.close(); }
   });
+
+  it('an old client turning it on for one organization never lends in their others: refused, pointing to Profile → Autonomy; off still goes', async () => {
+    const f = await appGrantFixture();
+    try {
+      const org = f.organization.id;
+      await f.g.store.createOrganization({ name: 'Their own', ownerUserId: f.user.id });
+      const refused = await f.call('PUT', '/api/user/auto-approve', undefined, { organizationId: org, enabled: true });
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toMatch(/Profile → Autonomy/);
+      const { autonomyFor } = await import('../src/platform/autonomy/index.js');
+      const { tableOf } = await import('../src/domain/autonomy.js');
+      expect(tableOf(await autonomyFor(f.g.store).deps.tables.get({ kind: 'user', id: f.user.id })).lending).not.toBe('do');
+      expect((await f.call('PUT', '/api/user/auto-approve', undefined, { organizationId: org, enabled: false })).status).toBe(200);
+    } finally { await f.g.close(); }
+  });
 });
 
 describe('"Approve all I hold" through the gateway', () => {

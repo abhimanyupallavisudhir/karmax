@@ -8,7 +8,7 @@ import { PersonBrowserRoutes, browserAdmission, browserKindOf } from '../src/gat
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
-import { CLOSED_BY_PERSON, PersonBrowser, access, breachKey, deviceKindOf, normalizeSite, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, totalsFit } from '../src/platform/person-browser.js';
+import { CLOSED_BY_PERSON, PersonBrowser, access, breachKey, deviceKindOf, normalizeSite, forgetTaskLending, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, totalsFit } from '../src/platform/person-browser.js';
 import type { BrowserKind } from '../src/gateway/browser-hub.js';
 import { PRESETS, PRESETS_ORDER, ROWS as AUTONOMY_ROWS } from '../src/domain/autonomy.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
@@ -396,9 +396,15 @@ describe.each(BROWSER_KINDS)('who may use whose browser (%s)', (kind) => {
     const f = await fixture({ kind });
     expect(await f.run((await f.task(undefined)).id, 'list_pages')).toMatchObject({ status: 'refused', code: 'no_person' });
     const own = await f.task('ada');
-    await f.service.setStopped('ada', true, 'user:ada');
-    expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'stopped' });
-    await f.service.setStopped('ada', false, 'user:ada');
+    // The browser's Stop is Stop all: an agent may press it; every surface is refused; only the person resumes.
+    await f.service.setStopped('ada', true, `task-agent:${own.id}:do`, { mayLoosen: false });
+    expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'stopped', reason: expect.stringMatching(/stopped every agent acting as them/) });
+    expect(f.broadcasts.filter((b) => b.userId === 'ada').at(-1)?.message.policy).toMatchObject({ stopped: true });
+    expect((await f.autonomy.decide({ taskId: own.id, personUserId: 'ada', organizationId: f.org, projectId: f.project.id, principal: `task:${own.id}` },
+      { surface: 'app', row: 'act', what: 'Send', outward: true })).verdict).toBe('block');
+    await expect(f.service.setStopped('ada', false, `task-agent:${own.id}:do`, { mayLoosen: false })).rejects.toThrow(/Only you can/);
+    await f.service.setStopped('ada', false, 'user:ada', { mayLoosen: true });
+    expect((await f.autonomy.deps.tables.get({ kind: 'user', id: 'ada' })).stopped).toBeUndefined();
     f.online.delete('ada');
     expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'offline' });
     expect(f.sent).toEqual([]);
@@ -567,7 +573,7 @@ describe('when the browser is away (tavya #1644: a VPN switch, an hour “connec
     const f = await fixture();
     const routes = new PersonBrowserRoutes({ store: f.store, service: f.service, hub: f.hub, grants: { get: async () => ({}) } as any, consoleHosts: () => ['tavya.io'] });
     const events = routes.hubEvents();
-    await f.service.setStopped('ada', true, 'user:ada');
+    await f.service.setStopped('ada', true, 'user:ada', { mayLoosen: true });
     const stop = (await f.service.settings('ada')).stopped!;
     // The stop's own time reaches the extension in its policy.
     await f.service.welcome(f.browser, { id: 'ada', name: 'Ada' });
@@ -1413,7 +1419,7 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
 
 
 /**
- * Old extensions never bypass a stricter table (planned/autonomy § Decisions;
+ * Old extensions never bypass a stricter table (features/autonomy § Decisions;
  * the CEO's conditions of 2026-12-18): the broadcast policy is the strictest
  * of every task attached to the browser, anything it cannot express asks the
  * server; (a) a stale policy is never looser — until the browser acknowledges
@@ -1671,5 +1677,49 @@ describe.each(storeBackends)('old extensions never bypass a stricter table ($nam
       }
     }
     expect(outcomes).toHaveLength(24);
+  });
+});
+
+describe.each(storeBackends)('phase 3 review: lending is logged once per grant, and what happened in a spike is logged ($name)', ({ open }) => {
+  const full = (f: { autonomy: any }) => f.autonomy.deps.tables.change({ kind: 'user', id: 'ada' }, (t: any) => ({ ...t, preset: 'full', cells: {} }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+
+  it('30 commands from a task of someone she lends to make one log row, and no brake', async () => {
+    const f = await fixture({ open, fresh: true });
+    await full(f);
+    await f.service.setSharing('ada', { visibility: 'organization', people: { jane: 'use' } });
+    const borrowing = await f.task('jane');
+    for (let n = 0; n < 30; n++) expect([n, (await f.run(borrowing.id, 'take_snapshot', { person: 'ada' })).status]).toEqual([n, 'done']);
+    const lent = (await f.autonomy.deps.actions!.list('ada', { row: 'lending' })).actions;
+    expect(lent).toHaveLength(1);
+    expect(lent[0]).toMatchObject({ taskId: borrowing.id, via: 'sharing', surface: 'browser' });
+    expect((await f.elicitations.records(borrowing.id)).filter((r) => r.status === 'open')).toEqual([]);
+    expect(await f.autonomy.deps.brake!.pausedFor('ada')).toEqual([]);
+    // Taken back (she no longer lends): it asks again, and a new grant is logged once more.
+    await f.service.setSharing('ada', { people: null });
+    expect((await f.run(borrowing.id, 'take_snapshot', { person: 'ada' })).status).not.toBe('done');
+    // Lent again: a new grant, logged (and counted) once more.
+    await f.service.setSharing('ada', { visibility: 'organization', people: { jane: 'use' } });
+    for (let n = 0; n < 3; n++) expect((await f.run(borrowing.id, 'take_snapshot', { person: 'ada' })).status).toBe('done');
+    expect((await f.autonomy.deps.actions!.list('ada', { row: 'lending' })).actions).toHaveLength(2);
+    // The task ends: nothing of its lending is kept.
+    expect((await f.store.kvEntries('person-browser:lent:')).length).toBe(1);
+    await forgetTaskLending(f.store, borrowing.id);
+    expect(await f.store.kvEntries('person-browser:lent:')).toEqual([]);
+  });
+
+  it('an action the extension reports after the fact while the brake is tripped is logged (it happened)', async () => {
+    const f = await fixture({ open, fresh: true });
+    await full(f);
+    const own = await f.task('ada');
+    const actor = { taskId: own.id, personUserId: 'ada', organizationId: f.org, projectId: f.project.id, principal: `task:${own.id}` };
+    for (let n = 1; n <= 21; n++) await f.autonomy.decide(actor, { surface: 'app', row: 'act', kind: 'send', place: { kind: 'app', key: 'slack' }, what: `Send ${n}`, outward: true });
+    expect(await f.autonomy.deps.brake!.pausedFor('ada')).toHaveLength(1);
+    f.respondWith((command) => command.name === 'click' ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Send' } }
+      : { ok: true, data: { page_id: 1, url: 'https://example.com/', site: 'example.com' } });
+    await f.run(own.id, 'click', { uid: '4' });
+    const logged = (await f.autonomy.deps.actions!.list('ada', { surface: 'browser', task: own.id })).actions;
+    expect(logged.map((a) => a.what)).toEqual(['Send']);
+    // Not a breach: the table allowed it; the brake pauses what follows.
+    expect(await f.store.kvGet(pausedKey('ada', own.id))).toBeUndefined();
   });
 });

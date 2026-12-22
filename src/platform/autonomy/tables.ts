@@ -6,12 +6,12 @@
  * cached in this process and dropped on every write here (a second app, during
  * a deploy drain, sees another's write within `CACHE_MS`).
  *
- * Agents may tighten, never loosen (planned/autonomy § Decisions 6): a write
+ * Agents may tighten, never loosen (features/autonomy § Decisions 6): a write
  * that is not `isTighter` needs `mayLoosen`, which only an interactive person
  * session (their console or CLI) has; the routes decide that.
  */
 import type { Store } from '../../store/db.js';
-import { changeProblem, defaultSettings, loosening, normalizeSettings, type AutonomySettings, type Preset } from '../../domain/autonomy.js';
+import { changeProblem, defaultSettings, exceptionChanges, isOrgScope, loosening, normalizeSettings, OWNER_DO_ROWS, ownerDoAdded, ROW_LABELS, tableOf, type AutonomySettings, type Preset, type Row } from '../../domain/autonomy.js';
 import { ValidationError } from '../errors.js';
 
 export type Scope = AutonomySettings['scope'];
@@ -24,6 +24,16 @@ export class LooseningRefused extends Error {
   constructor(what: string) { super(`Only you can ${what}, from your own session or the CLI; an agent acting for you may only tighten it.`); }
 }
 
+/**
+ * A Do on Security or Lending at an organization's or project's table by anyone but an owner of the organization in
+ * their own session (features/autonomy § Decisions 2): never an agent, an admin, a card's shortcut or the migration.
+ */
+export class OwnerDoRefused extends Error {
+  constructor(readonly rows: Row[]) {
+    super(`Only an owner of the organization, from their own session, can let every member’s agent do ${rows.map((row) => ROW_LABELS[row]).join(' and ')} without a check.`);
+  }
+}
+
 export interface ChangeRecord { version: number; before?: AutonomySettings; after: AutonomySettings; by: string; via: string; at: number }
 export type ChangeListener = (scope: Scope, before: AutonomySettings, after: AutonomySettings) => void | Promise<void>;
 
@@ -34,7 +44,12 @@ export class AutonomyTables {
   constructor(private store: Pick<Store, 'kvGet' | 'kvCompareAndSet' | 'appendAutonomyChange' | 'autonomyChanges'>,
     private options: { defaultPreset?: (scope: Scope) => Preset; now?: () => number;
       /** A scope with no stored table but older settings that say more (a person's browser before Autonomy): judged by them, never looser. */
-      fallback?: (scope: Scope) => Promise<AutonomySettings | undefined> } = {}) {}
+      fallback?: (scope: Scope) => Promise<AutonomySettings | undefined>;
+      /**
+       * A Stop kept elsewhere by an older release (the browser's record, written by a release draining beside this
+       * one): read beside every re-read of the table, honoured at once and moved into it (never as a Resume).
+       */
+      legacyStop?: { read(scope: Scope): Promise<AutonomySettings['stopped'] | undefined>; clear(scope: Scope): Promise<void> } } = {}) {}
 
   onChange(listener: ChangeListener): () => void {
     this.listeners.push(listener);
@@ -48,12 +63,43 @@ export class AutonomyTables {
     const key = tableKey(scope);
     const cached = this.cache.get(key);
     if (cached && this.now() - cached.at < CACHE_MS) return cached.settings;
-    const raw = await this.store.kvGet(key);
+    const [raw, stop] = await Promise.all([this.store.kvGet(key), this.readLegacyStop(scope)]);
+    let settings: AutonomySettings | undefined;
     if (raw === undefined && this.options.fallback) {
       const legacy = await this.options.fallback(scope).catch(() => defaultSettings(scope, 'careful'));
-      if (legacy) { const settings = Object.freeze({ ...legacy, version: 0 }); this.cache.set(key, { at: this.now(), raw, settings }); return settings; }
+      if (legacy) { settings = Object.freeze({ ...legacy, version: 0 }); this.cache.set(key, { at: this.now(), raw, settings }); }
     }
-    return this.remember(key, raw, scope).settings;
+    settings ??= this.remember(key, raw, scope).settings;
+    return stop ? this.absorbLegacyStop(scope, stop, settings) : settings;
+  }
+
+  private readLegacyStop(scope: Scope) {
+    return this.options.legacyStop ? this.options.legacyStop.read(scope).catch(() => undefined) : Promise.resolve(undefined);
+  }
+
+  /**
+   * Stop all found in an older release's record: the table takes it (a tightening, recorded in History), then the
+   * record lets it go. Whatever fails, the Stop stands for this read: the emergency switch is never lost.
+   */
+  private async absorbLegacyStop(scope: Scope, stop: NonNullable<AutonomySettings['stopped']>, settings: AutonomySettings): Promise<AutonomySettings> {
+    try {
+      const { after } = await this.change(scope, (draft) => { draft.stopped = draft.stopped ?? stop; },
+        { by: 'migration', via: 'migration', mayLoosen: false });
+      await this.options.legacyStop!.clear(scope);
+      return after;
+    } catch (error) {
+      console.warn('[autonomy] moving a Stop into the table failed:', error instanceof Error ? error.message : String(error));
+      return settings.stopped ? settings : Object.freeze({ ...settings, stopped: stop });
+    }
+  }
+
+  /** The scope's settings only when it has a stored table (a project without one adds nothing to its organization's). Cached as `get`. */
+  async getStored(scope: Scope): Promise<AutonomySettings | undefined> {
+    const key = tableKey(scope);
+    const cached = this.cache.get(key);
+    if (cached && this.now() - cached.at < CACHE_MS) return cached.raw === undefined || cached.settings.inherit ? undefined : cached.settings;
+    const entry = this.remember(key, await this.store.kvGet(key), scope);
+    return entry.raw === undefined || entry.settings.inherit ? undefined : entry.settings;
   }
 
   /** Whether the scope has a stored table (a person who never had one gets the default). */
@@ -79,8 +125,17 @@ export class AutonomyTables {
    * `expectVersion`: refuse if the table moved on since the caller read it (Undo).
    */
   async change(scope: Scope, edit: (settings: AutonomySettings) => AutonomySettings | void,
-    who: { by: string; via: string; mayLoosen: boolean; expectVersion?: number; force?: boolean; restoring?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
+    who: { by: string; via: string; mayLoosen: boolean; expectVersion?: number; force?: boolean; restoring?: boolean;
+      /** An owner of the organization, interactively: may set Do on Security or Lending of an organization's or project's table. */
+      ownerDo?: boolean;
+      /** A project's organization runs itself: its Full is then no loosening of its own (`loosening`'s option). */
+      organizationRunsItself?: boolean }): Promise<{ before: AutonomySettings; after: AutonomySettings; changed: boolean }> {
     const key = tableKey(scope);
+    // A Stop still in an older release's record is the table's first (so a Resume here ends it everywhere).
+    if (who.via !== 'migration') {
+      const stop = await this.readLegacyStop(scope);
+      if (stop) await this.absorbLegacyStop(scope, stop, defaultSettings(scope, 'careful'));
+    }
     for (let attempt = 0; attempt < 8; attempt++) {
       const raw = await this.store.kvGet(key);
       const legacy = raw === undefined && this.options.fallback ? await this.options.fallback(scope).catch(() => defaultSettings(scope, 'careful')) : undefined;
@@ -92,10 +147,29 @@ export class AutonomyTables {
       if (!who.force && JSON.stringify({ ...edited, version: 0, updatedAt: 0, updatedBy: '' }) === JSON.stringify({ ...before, version: 0, updatedAt: 0, updatedBy: '' }))
         return { before, after: before, changed: false };
       // Bounded before it is judged (plausible keys, at most 300 exceptions, an agent's change at most 20 of them), then judged once.
-      const problem = changeProblem(before, edited, { mayLoosen: who.mayLoosen, restoring: !!who.restoring });
+      const problem = changeProblem(before, edited, { mayLoosen: who.mayLoosen, restoring: !!who.restoring, migrating: who.via === 'migration' });
       if (problem) throw new ValidationError(problem);
-      const looser = who.mayLoosen ? undefined : loosening(before, edited);
+      // A project with no table of its own follows its organization: judged so (its Full would make it run itself).
+      const judged = raw === undefined && !legacy && scope.kind === 'project' ? { ...before, inherit: true as const } : before;
+      const looser = who.mayLoosen ? undefined : loosening(judged, edited, { organizationRunsItself: !!who.organizationRunsItself });
       if (looser) throw new LooseningRefused(looser);
+      const ownerOnly = ownerDoAdded(before, edited);
+      if (ownerOnly.length && !who.ownerDo) throw new OwnerDoRefused(ownerOnly);
+      // Who backs a Do on Security or Lending, per cell: the owner who set it (kept while it stays; gone with it). An
+      // exception's Do is backed by its own `by`.
+      if (isOrgScope(scope.kind)) {
+        const owner = who.by.replace(/^user:/, '');
+        const was = tableOf(before), now = tableOf(edited);
+        const backed: NonNullable<AutonomySettings['backedBy']> = {};
+        for (const row of OWNER_DO_ROWS as Array<'security' | 'lending'>) {
+          if (now[row] !== 'do') continue;
+          const kept = was[row] === 'do' ? before.backedBy?.[row] : owner;
+          if (kept) backed[row] = kept;
+        }
+        if (Object.keys(backed).length) edited.backedBy = backed; else delete edited.backedBy;
+        const added = new Set(exceptionChanges(before, edited).added);
+        edited.exceptions = edited.exceptions.map((e) => added.has(e) && e.cell === 'do' && !e.by ? { ...e, by: who.by } : e);
+      }
       const after: AutonomySettings = { ...edited, version: before.version + 1, updatedAt: this.now(), updatedBy: who.by };
       const json = JSON.stringify(after);
       if (!(await this.store.kvCompareAndSet(key, raw, json))) continue;
@@ -125,11 +199,11 @@ export class AutonomyTables {
    * Undo version `version`: back to what it replaced, if nobody changed the
    * table since. An undo that loosens (undoing a tightening) needs `mayLoosen`.
    */
-  async undo(scope: Scope, version: number, who: { by: string; mayLoosen: boolean }) {
+  async undo(scope: Scope, version: number, who: { by: string; mayLoosen: boolean; ownerDo?: boolean }) {
     const [row] = await this.store.autonomyChanges(scope.kind, scope.id, { version });
     if (!row) throw new ValidationError(`No change ${version} to undo`);
     const change = this.record(scope, row);
     const back = change.before ?? defaultSettings(scope, this.options.defaultPreset?.(scope));
-    return this.change(scope, () => ({ ...back }), { by: who.by, via: 'undo', mayLoosen: who.mayLoosen, expectVersion: version, force: true, restoring: true });
+    return this.change(scope, () => ({ ...back }), { by: who.by, via: 'undo', mayLoosen: who.mayLoosen, ownerDo: !!who.ownerDo, expectVersion: version, force: true, restoring: true });
   }
 }
