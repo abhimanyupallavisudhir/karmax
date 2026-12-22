@@ -269,7 +269,7 @@ describe('the accounts Any can reach', () => {
     await f.store.setWorldProviderConnectionStatus(f.organization.id, 'e2b', 'error', 'bad key');
     let options = await f.router.options(f.organization.id);
     expect(options.find((value) => value.provider === 'gcp')).toMatchObject({ busy: 'out of credits this month',
-      outOfCredit: expect.stringMatching(/^Out of credits: tavya's computers come with a paid plan/) });
+      outOfCredit: expect.stringMatching(/^Out of credits: tavya's computers come with a paid plan or a \$10 pack\. Choose one/) });
     expect(options.find((value) => value.provider === 'e2b')).toMatchObject({ doubt: 'its last connection test failed' });
 
     await f.store.setOrganizationPlan(f.organization.id, 'team');

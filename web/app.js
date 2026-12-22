@@ -41285,7 +41285,8 @@ function inboxRowLabel(item) {
     const n = Number(item.subject.computers || 0), computers = `${n} parked computer${n === 1 ? '' : 's'}`;
     if (item.subject.stage === 'hibernated') return `Out of credits — ${computers} hibernated`;
     if (item.subject.hibernateAt) return `Out of credits — ${computers} hibernate ${new Date(item.subject.hibernateAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
-    return item.subject.trial ? 'Free trial over — choose a plan' : `Out of credits — renew ${new Date(item.subject.renewsAt).toLocaleDateString()}`;
+    return item.subject.trial ? 'Free trial over — choose a plan' : item.subject.prepaidOnly ? 'Out of credits — add credits'
+      : `Out of credits — renew ${new Date(item.subject.renewsAt).toLocaleDateString()}`;
   }
   // A person's one step for their browser or computer (wiki features/person-devices § The ask): how many tasks wait on it.
   if (item.subject?.kind === 'device') {
@@ -45561,7 +45562,8 @@ function planRow(key, label, info, body, className = '', attrs = '') {
   const open = Boolean(S.planInfoOpen?.has(key));
   const name = info ? `<button type="button" class="plan-info-toggle" aria-expanded="${open}" aria-controls="plan-info-${key}">${label}<span class="plan-info-icon" aria-hidden="true">ⓘ</span></button>` : label;
   const details = !info ? '' : typeof info === 'string' ? `<p>${esc(info)}</p>`
-    : `<dl>${info.filter(Boolean).map(([term, html]) => `<dt>${esc(term)}</dt><dd>${html}</dd>`).join('')}</dl>`;
+    // A line with nothing to say (e.g. Free's month, all of it in packs) is left out.
+    : `<dl>${info.filter((line) => line?.[1]).map(([term, html]) => `<dt>${esc(term)}</dt><dd>${html}</dd>`).join('')}</dl>`;
   return `<div class="setting-row${className ? ` ${className}` : ''}"${attrs}><span class="setting-label">${name}</span>${body}</div>${info ? `<div class="plan-info" id="plan-info-${key}" data-info="${key}"${open ? '' : ' hidden'}>${details}</div>` : ''}`;
 }
 // Amounts and what they are, one per line: "$10.00  1 × $10 pack".
@@ -45815,7 +45817,7 @@ function planBillingMarkup(e, state) {
       ['Pays for', `<ul class="plan-list"><li>${esc(`Computers ${siteName()} runs for you${providers ? ` (${providers})` : ''}`)}</li>`
         + `<li>${esc(`AI models agents use through ${siteName()}`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
       credit ? ['This month', planLines([trial ? [planDollars(trial.creditMicros), `free trial · ${trialLive ? 'until' : 'ended'} ${day(trial.endsAt)}`] : null,
-        e.includedComputeCreditMicros || !trial ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
+        e.includedComputeCreditMicros ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
         monthlyPacks ? [planDollars(monthlyPacks * packMicros), `${packsOf(monthlyPacks, 'monthly $10 pack')}${state?.monthlyComputePacksUntil ? ` · until ${day(state.monthlyComputePacksUntil)}` : ''}`] : null,
         // A monthly gift from before gifts were one-time, for its last month.
         e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), `gifted${state?.monthlyComputeGift?.endsAt ? ` · until ${day(state.monthlyComputeGift.endsAt - 1)}` : ' this month'}`] : null,
@@ -45828,11 +45830,12 @@ function planBillingMarkup(e, state) {
         use.models ? [planDollars(use.models), 'agents and models'] : null, use.apps ? [planDollars(use.apps), 'apps and media'] : null,
         held ? [planDollars(held), 'held for work running now'] : null])] : null,
       ['Price', esc('Twice what providers charge: a 2 CPU · 2 GB E2B computer is about $0.27 an hour. Your own accounts and logins cost nothing here.')],
-      credit && !(trialLive && !e.computeCreditMicros && !topUp) ? ['Renews', esc(`${day(e.compute.to)}; packs don’t renew`)] : null,
+      // Free has no month's credit: nothing renews.
+      credit && Number(e.computeCreditMicros) > 0 ? ['Renews', esc(`${day(e.compute.to)}; packs don’t renew`)] : null,
       state?.computePack?.available ? ['Buy', esc(conceptText('credit-pack'))] : null];
     computeRow = planRow('compute', `${siteName()} credits`, computeInfo,
       `<span class="setting-value">${credit ? `${planMeter(Number(e.compute.usedMicros || 0) + held, credit)}<span><b>${esc(planDollars(e.compute.usedMicros))}</b> <span class="setting-muted">of ${esc(planDollars(credit))} ${trialLive && !e.computeCreditMicros && !topUp ? `· free until ${esc(day(trial.endsAt))}` : 'this month'}</span></span>`
-        : '<span class="setting-muted">With a paid plan</span>'}</span>
+        : '<span class="setting-muted">None</span>'}</span>
       ${buyable ? `<span class="setting-actions"><button class="btn sm billing-credit" ${busy ? disabled : ''} title="${esc(`${packName} of credits for ${planMoney(pack.priceCents)} + tax`)}">Buy ${esc(packName)} packs</button></span>` : ''}`,
       'plan-limit', ' data-limit="compute"');
     // Auto top-up: once offered (its billing terms approved), or while on.
