@@ -15,7 +15,8 @@ import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'>
+  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
+  | 'attachments'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
     asker?: string;
@@ -246,7 +247,7 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     && typeof view.waitingFor?.detail === 'string' && view.waitingFor.detail.trim() ? view.waitingFor : undefined;
   // The wait's question, where the conversation does not already say it (asks from before #1060).
   const lastAgent = messages.findLast((m) => messageOrigin(m) === 'agent');
-  const entries: Array<Pick<Message, 'id' | 'role' | 'text' | 'ts' | 'author' | 'authorLabel' | 'asks' | 'to'>> = [...messages];
+  const entries: Array<Pick<Message, 'id' | 'role' | 'text' | 'ts' | 'author' | 'authorLabel' | 'asks' | 'to' | 'attachments'>> = [...messages];
   const waitSaid = !!wait && !!lastAgent && sameText(lastAgent.text, wait.detail!);
   if (wait && !waitSaid) entries.push({ id: 'wait', role: 'agent', text: wait.detail!, ts: Number.MAX_SAFE_INTEGER,
     ...(wait.participant && wait.participant !== MAIN_AGENT ? { author: wait.participant } : {}),
@@ -344,6 +345,8 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     const text = String(entry.text).replace(/\r\n?/g, '\n');
     const prose = text.replace(/```[^\n]*\n[\s\S]*?```/g, '').trim();
     const people = asksPeople(entry);
+    // The evidence it asks a decision on (§ Evidence on an ask): its message's, on every ask it makes.
+    const evidence = entry.attachments?.length ? { attachments: entry.attachments } : {};
     let forms = 0;
     formFences(text).forEach((fence, index) => {
       const parsed = parseForm(fence.source);
@@ -351,14 +354,14 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
       forms++;
       const ask: TodoAsk = { id: `form:${entry.id}:${index}`, kind: 'question', asker: messageAuthor(entry) ?? MAIN_AGENT, title: formSubject(parsed.form) || 'Answer the form',
         form: fence.source, ...(entry.id !== 'wait' ? { messageId: entry.id } : {}), done: false, ...(current ? { wait: true } : {}),
-        createdAt: entry.id === 'wait' ? (view.waitingFor?.until ?? 0) : entry.ts };
+        createdAt: entry.id === 'wait' ? (view.waitingFor?.until ?? 0) : entry.ts, ...evidence };
       if (prose) ask.body = prose;
       add(ask, formIdentity(parsed.form), at, people, parsed.form);
     });
     // A question in prose its asker marked (a needs_input pause, escalate_to_human): open after its wait, too.
     if (!forms && entry.asks && prose) {
       add({ id: `question:${entry.id}`, kind: 'question', asker: messageAuthor(entry) ?? MAIN_AGENT, title: askTitle(text) || 'Answer the question', body: text.trim(),
-        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts }, textIdentity(text), at, people);
+        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts, ...evidence }, textIdentity(text), at, people);
     }
   });
   closeUntil(Number.POSITIVE_INFINITY, !!wait && !settled);
@@ -374,7 +377,8 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
       kept.push({ id: waitSaid ? `question:${lastAgent!.id}` : 'question:wait', kind: wait.reason === 'error' ? 'attention' : 'question',
         asker: (waitSaid ? messageAuthor(lastAgent!) : wait.participant) ?? MAIN_AGENT,
         title: askTitle(said) || 'Answer the question', body: said.trim(), ...(waitSaid ? { messageId: lastAgent!.id } : {}),
-        done: false, wait: true, createdAt: waitSaid ? lastAgent!.ts : 0 });
+        done: false, wait: true, createdAt: waitSaid ? lastAgent!.ts : 0,
+        ...(waitSaid && lastAgent!.attachments?.length ? { attachments: lastAgent!.attachments } : {}) });
     }
   }
   // One replaced by its asker's next ask: the first question asked since (or the wait asking it now).

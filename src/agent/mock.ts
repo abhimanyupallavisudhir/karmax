@@ -44,6 +44,7 @@ import { claudeCodeExecutableOption } from './provider-cli.js';
  *   @pause <minutes> [:: last]      the pause tool: a timed pause, or (`last`) also wait
  *                                   for the job this turn started last; `:: input [<urgency>]
  *                                   [-- <question>]` sets needs_input (combinable with `last`);
+ *                                   `evidence=<path>[,<path>…]` attaches those files to the ask;
  *                                   `@pause :: input …` (no minutes) asks until answered
  *   @subagents <n>                  report in-harness sub-agents (Task tool) still running:
  *                                   N this turn, then N-1, … draining by one each turn until
@@ -85,6 +86,8 @@ import { claudeCodeExecutableOption } from './provider-cli.js';
  *   @heard                          report the conversation this turn was handed, one
  *                                   `role: first line` entry per message (shared conversations)
  *   @heardlast                      report the newest message this turn was handed, in full
+ *   @heardimages                    report the pictures of that message as the model gets them
+ *                                   (`heard images: <mediaType> <id>, …`; its files are in its text)
  *   @instructed <text>              report whether this turn's system prompt contains <text>
  *   @context <tokens> [compacted]   report the session's size (and a compaction), as a harness does
  *   @say <markdown>                 the turn's reply (\n decoded); replaces the directive log
@@ -389,8 +392,11 @@ export class MockAdapter implements AgentAdapter {
           const words = flags.trim().split(/\s+/);
           const jobs = words.includes('last') && lastJob ? [lastJob] : undefined;
           const urgency = words.find((word) => ['low', 'normal', 'high', 'critical'].includes(word));
+          // evidence=<path>[,<path>…]: the ask's attachments (wiki features/task-status § Evidence on an ask).
+          const evidence = words.find((word) => word.startsWith('evidence='))?.slice('evidence='.length).split(',').filter(Boolean);
           const asks = words.includes('input')
-            ? { needs_input: true, ...(urgency ? { urgency } : {}), ...(question?.trim() ? { message: question.trim() } : {}) } : {};
+            ? { needs_input: true, ...(urgency ? { urgency } : {}), ...(question?.trim() ? { message: question.trim() } : {}),
+              ...(evidence?.length ? { attachments: evidence.map((target) => ({ kind: 'open', label: target.split('/').pop(), target })) } : {}) } : {};
           outputs.push(await platformToolHandlers(input.world, ctx).pause!({ ...(minutes.trim() ? { minutes: Number(minutes.trim()) } : {}), ...(jobs ? { jobs } : {}), ...asks }));
           complete = false;
           break;
@@ -620,6 +626,9 @@ export class MockAdapter implements AgentAdapter {
           break;
         case 'heardlast':
           outputs.push(`heard last: ${handed.at(-1)?.text ?? ''}`);
+          break;
+        case 'heardimages':
+          outputs.push(`heard images: ${(handed.at(-1)?.images ?? []).map((image) => `${image.mediaType} ${image.id}`).join(', ') || 'none'}`);
           break;
         case 'heard':
           outputs.push(`heard: ${handed.map((m) => `${m.role}: ${m.text.split('\n')[0]}`).join(' | ')}`);

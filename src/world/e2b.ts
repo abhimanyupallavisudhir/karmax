@@ -38,6 +38,7 @@ import { connectionScope, fundingRef, type ResolvedWorldProviderConnection } fro
 import { provisionGitCredentials, provisionGitRepos, runOrThrow as provisionRun, type ProvisionTarget } from './provision-git.js';
 import { taskBranch } from '../domain/brand.js';
 import { isTransportError, ProviderCapacityFull } from '../agent/limits.js';
+import { x11Desktop, type DesktopControl } from './desktop-control.js';
 
 const HOME = '/home/user';
 const ROOT = '/home/user/karmax';
@@ -1026,6 +1027,12 @@ class E2BWorld implements World {
     const safePath = requestPath.startsWith('/') ? requestPath : `/${requestPath}`;
     return { url: `wss://${host}${safePath}`,
       ...(this.sandbox.trafficAccessToken ? { headers: { 'x-access-token': this.sandbox.trafficAccessToken } } : {}) };
+  }
+
+  private screen?: DesktopControl;
+  desktop(): DesktopControl {
+    if (this.handle.meta?.environmentFlavor !== 'desktop') throw new Error('this is a headless world');
+    return (this.screen ??= x11Desktop((cmd, args, opts) => this.exec(cmd, args, opts)));
   }
 
   async desktopSession() {
