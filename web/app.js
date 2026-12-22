@@ -5308,7 +5308,9 @@ function api(path, opts = {}) {
   }
   if (method !== 'GET') {
     pending.clear(); defaults.clear();
-    return fetchApi(path, opts).finally(() => { pending.clear(); defaults.clear(); });
+    // The person's writes on their way (api.writes): an outdated page does not reload under them (unsentWork).
+    api.writes = (api.writes || 0) + 1;
+    return fetchApi(path, opts).finally(() => { api.writes--; pending.clear(); defaults.clear(); });
   }
   if (opts.signal) return fetchApi(path, opts);
   const key = JSON.stringify([S.token, typeof S.user === 'object' ? S.user?.id : S.user, path, opts]);
@@ -5802,8 +5804,9 @@ function composerHtml(options) {
 // row, which a repaint may have replaced. `send()`: what ⌘/Ctrl+Enter does.
 // `wiki: false` leaves [[ alone (a shell command's field).
 // Kept fields (retainedComposer) are wired once; a call again repaints the chips.
+// A box of its own shape (a Status reply's) is `root` itself: its text, chips and file input inside.
 function wireComposer(root, { images, files, project, changed = () => {}, chips, send, wiki = true }) {
-  const box = root.matches('.prompt-field') ? root : root.querySelector('.prompt-field');
+  const box = root.matches('.prompt-field') ? root : root.querySelector('.prompt-field') || root;
   const field = box.querySelector(':scope > textarea, :scope > .wiki-ref-editor > textarea');
   const chipRow = () => chips?.() || root.querySelector('.composer-chips');
   const known = () => { const id = project(); return typeof id === 'string' ? id : S.projectId; };
@@ -6702,7 +6705,7 @@ function consoleRevisionChanged(current, next) {
 // reloaded, and people acted on what it showed (#1585, #1623). So once the
 // server serves a newer one, a chip says so at the top of the page (the
 // sidebar's head; a phone's bar; beside ☰ with the sidebar folded) until the
-// page is reloaded. It never reloads by itself: an unsent draft stays.
+// page is reloaded — unless nobody would notice a reload (reloadWhenSafe).
 // `compact`: ↻ alone, under the folded sidebar's button, where only it fits.
 function outdatedChipHtml(compact = false) {
   if (!S.consoleOutdated) return '';
@@ -6719,6 +6722,111 @@ function showConsoleOutdated() {
 // Every Reload of an outdated page (the chip, a form that needs the new console).
 document.addEventListener('click', (event) => { if (event.target?.closest?.('[data-reload-console]')) location.reload(); });
 
+/** The server serves `next`: a newer console than this page runs? Then the chip, and a reload if nobody would notice. */
+function noteConsoleRevision(next) {
+  if (!consoleRevisionChanged(S.meta?.consoleRevision, next)) return false;
+  outdatedRevision = next;
+  // A form this console refused may be one the new console shows (formProblemHtml).
+  if (!S.consoleOutdated) {
+    S.consoleOutdated = true;
+    showConsoleOutdated();
+    if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
+  }
+  reloadWhenSafe();
+  return true;
+}
+
+// ── Reloading by itself where nobody would notice (#1691) ────────────────────
+// tavya.io deploys several times a day, so most open pages would wear the
+// chip. A page out of sight — another tab, a minimised or hidden window, a
+// phone's screen off or its app in the background — holding nothing the
+// person typed or started reloads itself instead: at once, or on its next
+// hide; at the same address, its conversation scrolled where it was. One that
+// is looked at, or holds a draft (kept in this browser or not), keeps the
+// chip. Once per new console: a reload that brings back the same console (a
+// cache) shows the chip and never reloads again for it.
+const OUTDATED_RELOAD_KEY = 'tavya:outdated-reload';
+const OUTDATED_RETRY_MS = 30_000;
+let outdatedRevision = '';
+let outdatedRetry = 0;
+// The phone apps' web view may stay "visible" in the background: the app says it paused.
+let appPaused = false;
+// A page being left (a reload, another address) is hidden too as it goes: not by the person.
+let pageLeaving = false;
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => { pageLeaving = true; });
+  window.addEventListener('pageshow', () => { pageLeaving = false; });
+}
+
+const outOfSight = () => (document.hidden || appPaused) && !pageLeaving;
+function outdatedReload() {
+  try { return JSON.parse(sessionStorage.getItem(OUTDATED_RELOAD_KEY) || 'null'); } catch { return null; }
+}
+/** A select whose chosen options differ from the ones it was drawn with. */
+function selectEdited(select) {
+  const options = [...select.options];
+  if (select.multiple || select.size > 1) return options.some((option) => option.selected !== option.defaultSelected);
+  const drawn = options.findLastIndex((option) => option.defaultSelected);
+  return options.length > 0 && select.selectedIndex !== Math.max(0, drawn);
+}
+const UNEDITED_INPUTS = new Set(['button', 'submit', 'reset', 'image', 'hidden']);
+/** A field holding something other than what the page drew in it: typed, picked, ticked, a file chosen. */
+function controlEdited(el) {
+  if (el.disabled || el.readOnly) return false;
+  if (el.tagName === 'SELECT') return selectEdited(el);
+  if (el.tagName === 'INPUT' && UNEDITED_INPUTS.has(el.type)) return false;
+  if (el.type === 'checkbox' || el.type === 'radio') return el.checked !== el.defaultChecked;
+  return el.value !== el.defaultValue;
+}
+/** What reloading now would lose that the person typed or started ('' when nothing). */
+function unsentWork() {
+  // A write on its way (api.writes): a reload would drop it, or its answer.
+  if (uploadsInFlight.size || filesTrays.size || api.writes || S.dictation) return 'busy';
+  // A message box's draft is kept in this browser, but where it was, half a thought, is not: it counts.
+  if (Object.values(S.messageDrafts || {}).some((draft) => draft.text?.trim() || draft.images?.length || draft.files?.length || draft.projectFiles?.length)
+    || Object.keys(S.paramEditDrafts || {}).length || Object.keys(S.formDrafts || {}).length) return 'draft';
+  // An editor open (a file's, a Status item's, a page's name, a terminal) is work under way, typed or not yet.
+  if (document.querySelector('[contenteditable=""], [contenteditable="true"], #files-editor, .todo-editor, .term-screen:not(.hidden)')) return 'editor';
+  if ([...document.querySelectorAll('input, textarea, select')].some(controlEdited)) return 'edited';
+  return '';
+}
+/** Where the conversation on screen is scrolled, to put it back after the reload. */
+function conversationScrollToKeep() {
+  const thread = document.getElementById('ck-thread');
+  const state = thread && captureConversationScroll(thread);
+  return state ? { taskId: thread.dataset.taskId, role: thread.dataset.role, ...state } : null;
+}
+function reloadWhenSafe() {
+  clearTimeout(outdatedRetry);
+  if (!outdatedRevision || !outOfSight() || outdatedReload()?.revision === outdatedRevision) return;
+  // Something unsent, or the server not reachable (offline, mid-deploy): look again later, while still out of sight.
+  if (unsentWork() || !navigator.onLine || !S.wsOnline) { outdatedRetry = setTimeout(reloadWhenSafe, OUTDATED_RETRY_MS); return; }
+  const marker = { revision: outdatedRevision, build: CONSOLE_BUILD, at: `${location.pathname}${location.search}${location.hash}`, scroll: conversationScrollToKeep() };
+  // No reload without the guard against reloading again.
+  try { sessionStorage.setItem(OUTDATED_RELOAD_KEY, JSON.stringify(marker)); } catch { return; }
+  location.reload();
+}
+/** At boot: a page this reload brought. The same build again (a cache kept it) is still outdated: the chip. */
+function arriveFromOutdatedReload() {
+  const marker = outdatedReload();
+  if (!marker) return;
+  if (!CONSOLE_BUILD.startsWith('__') && marker.build === CONSOLE_BUILD) { outdatedRevision = marker.revision; S.consoleOutdated = true; }
+  if (marker.scroll && marker.at === `${location.pathname}${location.search}${location.hash}`) S.reloadScroll = { ...marker.scroll, until: Date.now() + 10_000 };
+  if (marker.scroll) try { sessionStorage.setItem(OUTDATED_RELOAD_KEY, JSON.stringify({ ...marker, scroll: null })); } catch { /* the guard stays */ }
+}
+/** The conversation the reload left, once its row has arrived (within 10 s): scrolled back where it was. */
+function keepScrollAcrossReload(thread) {
+  const kept = S.reloadScroll;
+  if (!kept) return;
+  if (Date.now() > kept.until || thread.dataset.taskId !== kept.taskId || thread.dataset.role !== kept.role) { S.reloadScroll = null; return; }
+  if (!kept.atBottom && kept.key !== 'end' && ![...thread.querySelectorAll('[data-conversation-key]')].some((row) => row.dataset.conversationKey === kept.key)) return;
+  S.reloadScroll = null;
+  restoreConversationScroll(thread, kept);
+  // Where the page put the reader: a later render leaves them there (settleConversation).
+  const landing = thread.querySelector('[data-land]')?.dataset.conversationKey;
+  (S.conversationLandings ||= {})[`${kept.taskId}/${kept.role}`] = { key: landing, top: thread.scrollTop };
+}
+
 async function checkConsoleRevision() {
   if (document.hidden) return false;
   try {
@@ -6728,15 +6836,7 @@ async function checkConsoleRevision() {
       S.meta.messageForms = meta.messageForms;
       if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
     }
-    if (consoleRevisionChanged(S.meta?.consoleRevision, meta.consoleRevision)) {
-      // A form this console refused may be one the new console shows (formProblemHtml).
-      if (!S.consoleOutdated) {
-        S.consoleOutdated = true;
-        showConsoleOutdated();
-        if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
-      }
-      return true;
-    }
+    if (noteConsoleRevision(meta.consoleRevision)) return true;
     applyTimingSetting(meta.timingEnabled);
     if (!S.meta?.consoleRevision && meta.consoleRevision) S.meta.consoleRevision = meta.consoleRevision;
   } catch {}
@@ -6757,7 +6857,8 @@ const AWAY_REFRESH_MS = 15_000;
 const RESUME_PONG_WAIT_MS = 3_000;
 let hiddenSince = 0;
 function resumeVisibleUpdates() {
-  if (document.hidden) { hiddenSince ||= Date.now(); return; }
+  if (document.hidden) { hiddenSince ||= Date.now(); reloadWhenSafe(); return; }
+  clearTimeout(outdatedRetry);
   const away = hiddenSince ? Date.now() - hiddenSince : 0;
   hiddenSince = 0;
   catchUp(away >= AWAY_REFRESH_MS);
@@ -6800,7 +6901,8 @@ function watchConsoleRevision() {
   document.addEventListener('visibilitychange', resumeVisibleUpdates);
   // A page the browser froze and thawed (Chrome's page lifecycle), and the phone app brought back.
   document.addEventListener('resume', () => catchUp());
-  nativePlugin('App')?.addListener?.('resume', () => catchUp());
+  nativePlugin('App')?.addListener?.('resume', () => { appPaused = false; clearTimeout(outdatedRetry); catchUp(); });
+  nativePlugin('App')?.addListener?.('pause', () => { appPaused = true; reloadWhenSafe(); });
   // Back at this window: what arrived for the task on screen has now been seen.
   window.addEventListener('focus', readAsksOnScreen);
 }
@@ -6956,6 +7058,7 @@ function publicHomeView() {
 }
 
 async function boot() {
+  arriveFromOutdatedReload();
   // Public pages need no session, and must not read one: that provisions a
   // personal workspace and consumes the one-time git-onboarding flag. The
   // emailed password-reset link lands signed out, so it is one of them.
@@ -8160,6 +8263,8 @@ function connectWs() {
     if (ev.type === 'pong') return;
     if (ev.type === 'hello') {
       wsReplaying = false;
+      // Which console the server serves: a reconnect is most often a deploy, and a page out of sight hears it here.
+      if (ev.consoleRevision) noteConsoleRevision(ev.consoleRevision);
       releaseHeldReads();
       if (ev.resync || ws.readsAgain) reloadShown();
       return;
@@ -10791,8 +10896,14 @@ function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/
 // steps. A question asked while a card is open hides neither (pramana#292).
 function rowAskDecisionsHtml(t) {
   const kinds = S.searchResult?.mine?.[t.id] || [];
-  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (kinds.includes('approval-requested') ? rowRequestsHtml(t) : '');
+  // A question or Review shows the evidence it was asked with (read from the task's Status asks).
+  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) ? rowRequestsHtml(t) : '');
 }
+function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested', 'escalated', 'review-requested'].includes(kind)); }
+// The task's Status asks as a row's pseudo-view: what its evidence opens through.
+// A row's Review: the task's artifacts are what it is reviewed on.
+function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
+function rowAskView(t) { return { taskId: t.id, num: t.num, projectId: t.projectId, todos: { items: rowDecisions.get(t.id)?.asks || [] } }; }
 function rowQuickHtml(t) {
   const quick = rowQuickQuestion(t);
   if (!quick) return '';
@@ -10841,8 +10952,14 @@ function rowRequestsHtml(t) {
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
     // Answered with its Status item's own answers; an app's form or page is answered on the task page.
+    // A question or Review with evidence shows it, under the quick question that asks it if the row has one.
     ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
-      && (item.actions?.length || item.kind === 'elicitation')).map((item) => {
+      && (item.actions?.length || item.kind === 'elicitation' || item.attachments?.length || rowReviewArtifacts(loaded, item).length)).map((item) => {
+      const artifacts = rowReviewArtifacts(loaded, item);
+      const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
+        : artifacts.length ? artifactStripHtml(rowAskView(t), artifacts, 'all', 'ask-evidence row-evidence') : '';
+      if (evidence && item.form && rowQuickQuestion(t) && KarmaxMarkdown.parseForm(item.form).form?.quick)
+        return `<div class="row-decision row-evidence-only" data-ask="${esc(item.id)}">${evidence}</div>`;
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
       // A browser card: the one ask card (Allow once · Deny · Always ▾), compact.
       if (item.shortcuts || item.noAuthorizer) return askCard({ compact: true,
@@ -10851,8 +10968,8 @@ function rowRequestsHtml(t) {
         buttons: (item.actions || []).map((action, index) => ({ label: action.label, primary: action.primary, tip: action.tip, attr: `data-ask-act="${index}"${action.disabled ? ' disabled' : ''}` })),
         shortcuts: item.shortcuts });
       const answers = (item.actions || []).map((action, index) => askActionHtml(action, `data-ask-act="${index}"`)).join('');
-      return `<div class="row-decision" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}</span>
-        <span class="row-ask-actions">${answers || '<span class="task-sub">Open to answer</span>'}</span></div>`;
+      return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}</span>
+        <span class="row-ask-actions">${answers || (evidence ? '' : '<span class="task-sub">Open to answer</span>')}</span>${evidence}</div>`;
     }),
   ];
   // Out of date and with nothing to show, it still holds its place: the reload
@@ -10872,16 +10989,21 @@ async function loadRowDecisions(t) {
   const query = `taskId=${encodeURIComponent(t.id)}&organizationId=${encodeURIComponent(organizationId || '')}`;
   const load = { key };
   const promise = (async () => {
+    // A row asking only a question or a Review reads only its Status asks (their evidence).
+    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested');
+    const none = async () => [];
     const [credential, permission, authorization, repository, connections, status] = await Promise.all([
-      api(`/api/vault/requests?${query}`).catch(() => []), api(`/api/permission-requests?${query}`).catch(() => []),
-      api(`/api/authorization-requests?${query}`).catch(() => []), api(`/api/repository-access-requests?${query}`).catch(() => []),
-      api(`/api/connections?${query}`).catch(() => []), api(`/api/tasks/${encodeURIComponent(t.id)}/status`).catch(() => ({}))]);
+      requests ? api(`/api/vault/requests?${query}`).catch(() => []) : none(), requests ? api(`/api/permission-requests?${query}`).catch(() => []) : none(),
+      requests ? api(`/api/authorization-requests?${query}`).catch(() => []) : none(), requests ? api(`/api/repository-access-requests?${query}`).catch(() => []) : none(),
+      requests ? api(`/api/connections?${query}`).catch(() => []) : none(), api(`/api/tasks/${encodeURIComponent(t.id)}/status`).catch(() => ({}))]);
     const items = credential.some((request) => request.status === 'pending')
       || authorization.some((request) => request.status === 'pending' && requestedCredentialIds(request).length)
       ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
-    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind));
+    // Questions with evidence, and a Review with the task's artifacts (what it is reviewed on).
+    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || (item.attachments?.length && todoIsDerived(item))
+      || todoIsReview(item) || isArtifact(item));
     rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
   load.promise = promise;
@@ -10938,10 +11060,12 @@ function wireRowAsks(root = $('#main')) {
     const t = taskOf(taskId);
     const organizationId = t ? rowOrganizationId(t) : S.organizationId;
     // Pressed, the answer stays pressed until it lands; landed, it leaves the row at once.
+    // Its evidence opens and runs as a Status item's does; looking is not answering.
+    wireStatusAttachments(rowAskView(t || { id: taskId }), box);
     box.addEventListener('click', (event) => {
       const pressed = event.target.closest('button');
       const row = pressed?.closest('.row-decision');
-      if (!row || pressed.disabled || !rowDecisionId(row)) return;
+      if (!row || pressed.disabled || !rowDecisionId(row) || pressed.closest('.status-att')) return;
       rowAnswering.add(rowDecisionId(row));
       // One answer per ask: its handler disables the button pressed, this the others.
       row.querySelectorAll('button').forEach((button) => { if (button !== pressed) button.disabled = true; });
@@ -12992,10 +13116,57 @@ function sortVaultItems(items, selectedIds = new Set(), now = Date.now()) {
 
 function vaultItemSearchText(item) {
   return [
-    item.label, item.type, item.username, item.envVar,
-    ...(item.domains || []), ...(item.tags || []),
+    item.label, item.type, item.username, item.envVar, item.id,
+    ...(item.domains || []), ...(item.tags || []), ...vaultItemPlaces(item).map((place) => place.path),
   ].filter(Boolean).join(' ').toLowerCase();
 }
+
+// Where a vault item is kept outside tavya, to find it there: the entry of each
+// password store it is written to or mirrored from, or the password manager it
+// refers to — each as that store's own tool takes it (`pass show <path>`,
+// `op read <ref>`). A file import is a snapshot, in no store. One chip per
+// path; the stores holding it are its tooltip.
+const VAULT_STORE_NAMES = { pass: 'unix pass', 'pass-git': 'unix pass (Git)', bitwarden: 'Bitwarden', '1password': '1Password' };
+function vaultItemPlaces(item) {
+  const places = [];
+  const add = (path, store) => {
+    if (typeof path !== 'string' || !path) return;
+    const known = places.find((place) => place.path === path);
+    if (!known) places.push({ path, store });
+    else if (!known.store.split(', ').includes(store)) known.store += `, ${store}`;
+  };
+  const { source = '', externalId, externalIds } = item?.provenance || {};
+  const storeName = (name) => VAULT_STORE_NAMES[name] || name;
+  if (source.startsWith('connector:')) add(externalId, storeName(source.slice('connector:'.length)));
+  for (const [name, path] of Object.entries(externalIds || {})) add(path, storeName(name));
+  // The legacy single write-back binding names no store.
+  if (!source.startsWith('connector:') && !source.startsWith('import:') && !places.some((place) => place.path === externalId)) add(externalId, 'Password store');
+  if (item?.reference?.ref) add(item.reference.ref, item.reference.ref.startsWith('op://') ? '1Password' : 'Bitwarden');
+  return places;
+}
+
+// The item's id and its places as quiet monospace chips for a meta line, each
+// after a " · " that wraps with it (`dot: false` where a flex row spaces them);
+// a click copies one (the listener below). A chip keeps to one line: one too
+// long for it keeps its first segment (`tavya/`, `vi_`) and cuts the rest from
+// its start, so the distinctive end (`…c80014.login`) stays; the tooltip names
+// the store and holds the whole value.
+function vaultPlaceChips(item, { dot = true } = {}) {
+  return [{ path: item.id, store: 'Vault item id' }, ...vaultItemPlaces(item)].map(({ path, store }) => {
+    const folder = path.match(/^[^/]{1,12}\/+/)?.[0];
+    const head = folder && folder.length < path.length ? folder : path.slice(0, 3);
+    const chip = `<button type="button" class="vault-place mono" data-copy-place="${esc(path)}" title="${esc(`${store}: ${path}`)}" aria-label="Copy ${esc(store)}: ${esc(path)}"><span class="vault-place-head">${esc(head)}</span><span class="vault-place-rest"><span class="vault-place-cut"><span dir="ltr">${esc(path.slice(head.length))}</span></span></span></button>`;
+    return dot ? ` <span class="vault-place-at">·&nbsp;${chip}</span>` : chip;
+  }).join('');
+}
+document.addEventListener('click', (event) => {
+  const chip = event.target?.closest?.('[data-copy-place]');
+  if (!chip) return;
+  // Inside a row's <label> or a clickable row: copy, and nothing else.
+  event.preventDefault();
+  event.stopPropagation();
+  copyToClipboard(chip.dataset.copyPlace).then(() => toast('Copied'), () => toast('Could not copy', true));
+});
 
 // The keyboard of the vault credential dialogs, as in the other pickers: focus
 // stays in the search box while ↑/↓ move a highlighted row (kept in view); from a
@@ -13081,7 +13252,7 @@ function openVaultGrantPicker(items, selectedIds, policyOverrides, onApply, { si
                 <input type="${single ? 'radio' : 'checkbox'}" ${single ? 'name="vault-grant-pick"' : ''} class="vault-grant-pick" value="${esc(item.id)}" ${selectedIds.has(item.id) ? 'checked' : ''} />
                 <span class="vault-grant-item-text">
                   <span>${esc(item.label)}</span>
-                  <span class="vault-grant-meta mono">${esc(item.type)}${item.username ? ` · ${esc(item.username)}` : ''}${item.domains?.length ? ` · ${esc(item.domains.join(', '))}` : ''}</span>
+                  <span class="vault-grant-meta mono">${esc(item.type)}${item.username ? ` · ${esc(item.username)}` : ''}${item.domains?.length ? ` · ${esc(item.domains.join(', '))}` : ''}${vaultPlaceChips(item)}</span>
                 </span>
               </label>
               ${single ? '' : `<span class="vault-grant-policies">
@@ -16571,8 +16742,9 @@ function renderTaskPage() {
   // snapshot the active one by its agent role to re-focus the matching box after
   // the swap and carry over any half-typed follow-up.
   const fuState = captureFollowupFocus(main);
-  // An open Status reply box is kept itself if its item is redrawn.
+  // An open Status reply box is kept itself if its item is redrawn; a focus in the card stays on its item.
   const carryReply = takeStatusReplyBox(main);
+  const statusFocus = statusFocusTake(document.getElementById('task-status'));
   const rec = taskRecord(v.taskId);
   const base = taskUrl(v.taskId);
   const body = taskTabBody(v, tab);
@@ -16658,18 +16830,21 @@ function renderTaskPage() {
   if (thread) restoreConversationScroll(thread, retainedThread ? threadScroll : null);
   const kept = thread?.scrollTop;
   if (thread) settleConversation(thread, !retainedThread, retainedThread ? threadScroll : null);
+  if (thread && S.reloadScroll) keepScrollAcrossReload(thread);
   // Something new below a reader the page left where they were: ↓ says so.
   if (thread) wireConversationEnd(thread, retainedThread && thread.scrollTop === kept && lastConversationKey(thread) !== lastKey);
   if (thread) {
     restoreThreadSelection(thread, threadSel);
     wireMessageCopies(thread);
     wireMessageForms(thread, v);
+    wireStatusAttachments(v, thread);
     typesetMath(thread);
     thread.querySelectorAll('.live-text').forEach(typesetLiveMath);
     paintConversationSearch(thread);
   }
   restoreFocus(main, focusState);
   restoreFollowupFocus(main, fuState);
+  statusFocusGive(document.getElementById('task-status'), statusFocus);
   paintApprovalHistory(v);
   // The scrollable body is the page's own scroll container (the app shell is
   // overflow:hidden), so PgUp/PgDn/Home/End/space/arrows only scroll it while it
@@ -16924,7 +17099,7 @@ function shouldFocusTaskBody(root, active, overlayOpen) {
   if (overlayOpen) return false;
   if (!active || active === document.body) return true; // fresh open: nothing focused
   if (!root.contains(active)) return false; // focus lives outside the page (e.g. an overlay)
-  if (active.closest?.('#status-tab')) return false; // a Status row or control keeps it (the tab is kept across repaints)
+  if (active.closest?.('#status-tab, #task-status')) return false; // a Status row or control keeps it (the tab is kept across repaints; the card's focus is given back)
   if (active.classList?.contains('recipient-chip')) return false; // so does the message box's recipient chip (kept with its field)
   if (active.matches?.('input, textarea, select') || active.isContentEditable || active.classList?.contains('term-screen')) return false;
   return true; // focus is the page body itself (or a non-field) — keep/take it
@@ -17761,8 +17936,25 @@ async function publicArtifact(v, action) {
     name, mediaType: ARTIFACT_TYPES[name.split('.').pop().toLowerCase()] || 'application/octet-stream', artifact: action.artifact };
 }
 function statusAttachmentSource(v, itemId) {
+  const current = () => (S.view?.taskId === v.taskId ? S.view : v);
+  // A strip of artifacts (the card's, a For you row's): opened and run as the Review's actions.
+  const strip = /^artifacts:(live|seen|all)$/.exec(itemId)?.[1];
+  if (strip) {
+    const listed = () => {
+      const items = (current().todos?.items || []).filter(isArtifact);
+      const parts = statusArtifacts(items);
+      const chosen = strip === 'all' ? items : parts[strip];
+      return (strip === 'live' ? artifactRow(chosen).shown : chosen).map((item) => item.action);
+    };
+    const review = reviewActionSource({ ...v, reviewInfo: current().reviewInfo });
+    return { actions: listed, call: (body) => review.call({ ...body, index: listed()[body.index]?.index }) };
+  }
+  // An asking message's evidence: the message's own list, opened through its ask's id.
+  const asked = /^question:(.+)$/.exec(itemId)?.[1];
+  const said = () => asked && [...(current().messages || []), ...(current().transcripts || []).flatMap((t) => t.messages || [])]
+    .find((m) => m.id === asked && m.attachments?.length);
   // The item as the page has it now: attaching again may have changed its list.
-  const item = () => ((S.view?.taskId === v.taskId ? S.view : v).todos?.items || []).find((candidate) => candidate.id === itemId);
+  const item = () => (current().todos?.items || []).find((candidate) => candidate.id === itemId) || said() || undefined;
   if (S.publicView) return { actions: () => item()?.attachments || [], call: ({ index }) => publicArtifact(v, (item()?.attachments || [])[index]) };
   return { actions: () => item()?.attachments || [],
     call: (body) => api(`/api/tasks/${v.taskId}/status/${encodeURIComponent(itemId)}/attachment`, { method: 'POST', body: JSON.stringify(body) }) };
@@ -21329,7 +21521,11 @@ function renderConversationEntry(entry, v = S.view) {
       : (replied ? statusQuoteHtml(replied.quote, v, !entry.inherited) : answered ? formAnswerRefHtml(answered, !entry.inherited) : '')
         + (sender && markdownEnabled() ? withTaskLinks(renderMessageBody(text, math), sender) : renderMessageBody(text, math));
     // A person's [[wiki]] references open their pages, as in the box they were written in.
-    const body = m.role === 'user' ? withWikiRefLinks(said, taskRecord(v.taskId)?.projectId || S.projectId) : said;
+    const plain = m.role === 'user' ? withWikiRefLinks(said, taskRecord(v.taskId)?.projectId || S.projectId) : said;
+    // An ask's evidence sits between what it says and its answers: seen before deciding.
+    const evidence = messageEvidenceHtml(v, m);
+    const formAt = evidence ? plain.indexOf('<form class="ask-form') : -1;
+    const body = formAt >= 0 ? plain.slice(0, formAt) + evidence + plain.slice(formAt) : plain;
     const otherAgent = shared && m.role === 'agent' && m.author && m.author !== 'do' ? ' other-agent' : '';
     const platform = m.role === 'user' && messageOrigin(m) === 'platform' ? ' platform' : '';
     // A form's answer goes back to the agent that asked (in a shared conversation).
@@ -21337,7 +21533,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // A system note (who stopped an agent, who took over a wait) is one quiet line; its time is on hover.
     if (m.role === 'system') return `<div class="msg system note-line${mark.cls}"${mark.attrs}${m.ts ? ` title="${esc(new Date(m.ts).toLocaleString())}"` : ''}><div class="msg-text${md}">${body}</div></div>`;
-    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
@@ -22160,6 +22356,8 @@ function waitingText(w) {
   }
   // A paused agent's ask carries the time it carries on without an answer.
   if (w?.kind === 'human') return Number.isFinite(w.until) ? `Needs you: an answer until ${waitDeadline(w.until)}` : 'Needs you: an answer';
+  // Another task's agent holds the Review: who ("Task #2 reviews it"), so a person sees whom Confirm steps in for.
+  if (w?.kind === 'confirm' && w.reviewerTask && typeof w.detail === 'string' && w.detail.trim()) return w.detail.trim().slice(0, 72);
   // A CI failure the target shares: who is fixing it.
   if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 96);
   // A permanent co-ordinator's rest says when it checks in; a task with
@@ -22239,6 +22437,11 @@ function conversationWaitNotice(v) {
     const link = name && w.repairTask.url
       ? said.replace(name, `<a href="${esc(safeHref(w.repairTask.url))}" data-app-link>${name}</a>`) : said;
     return `<div class="msg system wait-notice" role="status"${w.detail ? ` title="${esc(String(w.detail).replace(/\[([^\]\n]+)\]\([^\s)]+\)/g, '$1'))}"` : ''}>${link}</div>`;
+  }
+  // Another task's agent holds the Review: who, beside the Confirm that steps in for it (#1629).
+  if (w?.kind === 'confirm' && w.reviewerTask && w.detail) {
+    const canConfirm = (v.actions || []).some((action) => action.name === 'confirm' && action.enabled);
+    return `<div class="msg system wait-notice" role="status"${canConfirm ? ' title="Or confirm it yourself."' : ''}>${esc(waitingText(w))}</div>`;
   }
   const reason = w?.kind === 'account' ? accountWaitReason(w) : '';
   if (reason === 'held')
@@ -23000,7 +23203,7 @@ const itemSection = (item) => item.section || (item.owner === 'you' ? 'you' : 'w
 const todoClosed = (item) => !!item.done || !!item.dismissed || !!item.replaced || !!item.withdrawn || item.status === 'dropped';
 // Seen by this reader (Answers, Info, finished work), or put away by them.
 const statusSeen = (item) => itemSection(item) !== 'you' && (item.seenAt != null || !!item.putAway) && !item.unseen;
-const statusSeeable = (item) => ['answers', 'info'].includes(itemSection(item)) || (itemSection(item) === 'work' && ['done', 'dropped'].includes(item.status));
+const statusSeeable = (item) => ['answers', 'info', 'artifacts'].includes(itemSection(item)) || (itemSection(item) === 'work' && ['done', 'dropped'].includes(item.status));
 // A step the agent wrote for a person: ticking it says "I did it", and the agent hears.
 const todoAgentAsks = (item) => !todoIsDerived(item) && itemSection(item) === 'you' && item.createdBy === 'agent';
 // Crossed out: a step done or put aside, anything else once the reader has seen it
@@ -23138,8 +23341,26 @@ function statusTagsHtml(item, where) {
   if (item.avatarDecision) tags.push(avatarDecisionHtml(item.avatarDecision, { compact: true }));
   if (where === 'card' && item.note && ['blocked', 'dropped'].includes(item.status)) tags.push(`<span class="status-note" title="${esc(item.note)}">${esc(item.note)}</span>`);
   if ((item.unseen || item.updated) && statusSeeable(item))
-    tags.push(`<button type="button" class="status-seen-btn" data-status-seen="${esc(item.id)}" title="Mark as seen" aria-label="${esc(`Mark as seen: ${item.title}`)}">✓</button>`);
+    tags.push(`<button type="button" class="status-seen-btn" data-status-seen="${esc(item.id)}" title="${esc(commandHint('Mark as seen', 'status.check'))}" aria-label="${esc(`Mark as seen: ${item.title}`)}">✓</button>`);
   return tags.join('');
+}
+
+// ── Evidence on an ask (wiki features/task-status § Evidence on an ask) ──
+// What a person needs to decide travels with the ask: the files, pages and
+// commands an agent attached to its question (pause / escalate_to_human
+// `attachments`, kept on the asking message and so on its Needs-you item),
+// and for this task's Review its review info (each naming its `index` there,
+// opened as the Review opens it). Drawn wherever the ask is: the card's
+// Needs-you row, the Status tab, the asking message, a For you row.
+function statusItemAttachments(_v, item) { return item.attachments || []; }
+// An open ask shows its evidence itself, not behind a paperclip: it is what the person decides on.
+function askShowsEvidence(v, item) {
+  return todoIsDerived(item) && !todoClosed(item) && item.mayDecide !== false && statusItemAttachments(v, item).length > 0;
+}
+// The asking message's evidence in the conversation (answered or not: it stays with what was asked).
+function messageEvidenceHtml(v, m) {
+  if (m.role !== 'agent' || !m.attachments?.length) return '';
+  return statusAttachmentsHtml(v, { id: `question:${m.id}`, attachments: m.attachments }, 'ask-evidence msg-evidence');
 }
 
 // ── Attachments on a Status item (wiki features/task-status § Attachments) ──
@@ -23149,8 +23370,8 @@ function statusTagsHtml(item, where) {
 // on a row (the card's, a folded one in the tab) a paperclip with their count
 // opens its files in the viewer. Files open and commands run exactly as the
 // Review's do (wireReviewActions over statusAttachmentSource).
-function statusAttachmentsHtml(v, item) {
-  const list = item.attachments || [];
+function statusAttachmentsHtml(v, item, cls = '') {
+  const list = statusItemAttachments(v, item);
   if (!list.length) return '';
   const chip = (attrs, icon, label, tip) => `<${attrs} title="${esc(tip)}"><span class="status-att-icon" aria-hidden="true">${icon}</span><span class="status-att-label">${esc(label)}</span>`;
   const chips = list.map((a, i) => {
@@ -23164,13 +23385,14 @@ function statusAttachmentsHtml(v, item) {
       return `<button type="button" class="status-att-thumb review-action" data-idx="${i}" data-kind="open" title="${esc(label)}" aria-label="${esc(label)}"><span class="status-att-media" data-thumb="${kind}">${kind === 'video' ? '<span class="review-tile-play" aria-hidden="true">▶</span>' : ''}</span></button>`;
     return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="open"`, `<span class="status-att-ext">${esc(kind.slice(0, 4).toUpperCase())}</span>`, label, a.target || label)}</button>`;
   }).join('');
-  return `<div class="status-att" data-status-att="${esc(item.id)}" role="group" aria-label="Attachments">${chips}</div><pre class="raw hidden status-att-out"></pre>`;
+  return `<div class="status-att${cls ? ` ${cls}` : ''}" data-status-att="${esc(item.id)}" role="group" aria-label="Attachments">${chips}</div><pre class="raw hidden status-att-out"></pre>`;
 }
 // The paperclip on an item's row: how many it has; a click opens its files.
-function statusAttachClip(item) {
-  const n = item.attachments?.length || 0;
+function statusAttachClip(item, v = null) {
+  const list = statusItemAttachments(v, item);
+  const n = list.length;
   if (!n) return '';
-  const tip = n === 1 ? (item.attachments[0].label || '1 attachment') : `${n} attachments`;
+  const tip = commandHint(n === 1 ? (list[0].label || '1 attachment') : `${n} attachments`, 'status.attachments');
   return `<button type="button" class="status-att-clip" data-status-att-open="${esc(item.id)}" title="${esc(tip)}" aria-label="${esc(`Attachments: ${item.title}`)}">${ICON.attach}${n > 1 ? `<span>${n}</span>` : ''}</button>`;
 }
 // Open an item's attachments from its paperclip: its files in the viewer (← → through them);
@@ -23194,10 +23416,11 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   const by = todoByline(item);
   const muted = todoIsDerived(item) && item.mayDecide === false;
   const struck = statusStruck(item);
+  const evidence = !!v && askShowsEvidence(v, item);
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
-    <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${statusAttachClip(item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
+    <button type="button" class="todo-text" data-todo-open="${esc(item.id)}" aria-label="${esc(statusItemLabel(item))}">${esc(item.title)}</button>
+    ${evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${evidence ? statusAttachmentsHtml(v, item, 'ask-evidence') : ''}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
   </li>`;
 }
 // A request decided in one click (Allow/Deny, Approve/Deny) carries its
@@ -23229,13 +23452,68 @@ function toggleStatusFold(v, key) {
   if (open.has(key)) open.delete(key); else open.add(key);
 }
 
+// ── Artifacts (wiki features/task-status § Artifacts) ──
+// The task's review info (create_review_info: caption, files, pages, commands)
+// at the top of its card, above Needs you. Each is a read-only item of the
+// card (`artifact:<key>`, section `artifacts`, its review action in `action`
+// with its `index` there), so it is seen, marked and counted as any item is:
+// a seen artifact folds away and comes back only when the agent changes that
+// one (new bytes, label, target or command). Opened and run as the Review's
+// actions are (reviewActionSource).
+const isArtifact = (item) => itemSection(item) === 'artifacts';
+function statusArtifacts(items, held = null) {
+  // In the Review's order (the card's list sorts by time, and a changed one is newer).
+  const mine = items.filter(isArtifact).sort((a, b) => (a.action?.index ?? 0) - (b.action?.index ?? 0));
+  // Seen two weeks ago is still seen here: artifacts have no Archive.
+  const seen = (item) => item.id !== held && (statusSeen(item) || item.archived);
+  return { live: mine.filter((item) => !seen(item)), seen: mine.filter(seen) };
+}
+// A strip of artifacts as attachments (the card's small thumbnails, For you): `which` names them for their source.
+function artifactStripHtml(v, list, which, cls) {
+  return list.length ? statusAttachmentsHtml(v, { id: `artifacts:${which}`, attachments: list.map((item) => item.action) }, cls) : '';
+}
+// The card holds one row: what fits, then +N (the Status tab has them all). A chip is about two thumbnails wide.
+const ARTIFACT_ROW_UNITS = 5;
+function artifactRow(list) {
+  let units = 0;
+  const shown = [];
+  for (const item of list) {
+    const cost = isReviewTile(item.action) && ['image', 'video'].includes(reviewTileKind(item.action.target)) ? 1 : 2;
+    if (units + cost > ARTIFACT_ROW_UNITS - (shown.length < list.length - 1 ? 1 : 0)) break;
+    units += cost;
+    shown.push(item);
+  }
+  return { shown, more: list.length - shown.length };
+}
+function statusArtifactsCardHtml(v, items, held) {
+  const { live, seen } = statusArtifacts(items, held);
+  if (!live.length && !seen.length) return '';
+  const caption = reviewInfoCaption(v.reviewInfo);
+  const open = statusFoldOpen(v, 'seen:artifacts');
+  const fold = seen.length ? `<button type="button" class="todo-done-toggle status-art-fold" data-status-fold="seen:artifacts" aria-expanded="${open}">${seen.length} seen</button>` : '';
+  const row = artifactRow(live);
+  const more = row.more ? `<button type="button" class="status-att-chip status-art-more" data-status-art-more title="${row.more} more">+${row.more}</button>` : '';
+  return `<div class="status-sec status-artifacts" data-section="artifacts">
+      <div class="status-sh"><span title="${esc(caption || 'What the agent made for you to look at: files, pages, and commands to run')}">Artifacts</span>${live.length ? '' : fold}${live.some((item) => item.unseen)
+        ? `<button type="button" class="status-seen-all" data-status-seen-all="artifacts" title="Mark all as seen" aria-label="Mark all artifacts as seen">✓ all</button>` : ''}</div>
+      ${live.length ? artifactStripHtml(v, row.shown, 'live', 'ask-evidence status-art-strip').replace('</div><pre', `${more}</div><pre`) : ''}
+      ${live.length ? fold : ''}${seen.length && open ? artifactStripHtml(v, seen, 'seen', 'ask-evidence status-art-strip seen') : ''}
+    </div>`;
+}
+// A Review under Needs you points at the artifacts above it rather than repeating them.
+function reviewArtifactsRef(v, item) {
+  if (!todoIsReview(item) || item.requestId !== v?.taskId) return '';
+  const n = (v.todos?.items || []).filter(isArtifact).length;
+  return n ? `<button type="button" class="status-art-ref" data-status-art-ref title="Above, under Artifacts">↑ ${n} artifact${n === 1 ? '' : 's'}</button>` : '';
+}
+
 function statusSection(v) {
   const { items, targets, allDone } = todoView(v);
   const now = statusNow(v);
   if (!items.length && !allDone && !(now.own && now.text)) return '';
   const unseen = items.filter((item) => item.unseen).length;
   const held = statusReplyHeld(v);
-  const archived = items.filter((item) => item.archived && item.id !== held);
+  const archived = items.filter((item) => item.archived && item.id !== held && !isArtifact(item));
   const reply = statusReplyState(v);
   const row = (item) => todoItemHtml(item, reply, v);
   const sections = STATUS_SECTIONS.map(([key, label]) => {
@@ -23245,7 +23523,7 @@ function statusSection(v) {
     const open = statusFoldOpen(v, fold);
     const seeAll = key !== 'you' && live.some((item) => item.unseen && statusSeeable(item));
     return `<div class="status-sec" data-section="${key}">
-      <div class="status-sh"><span title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${seeAll
+      <div class="status-sh"><span role="heading" aria-level="3" title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${seeAll
         ? `<button type="button" class="status-seen-all" data-status-seen-all="${key}" title="Mark all as seen" aria-label="Mark all ${esc(label)} as seen">✓ all</button>` : ''}</div>
       ${live.length ? `<ul class="todo-list">${live.map(row).join('')}</ul>` : ''}
       ${seen.length ? `<button type="button" class="todo-done-toggle" data-status-fold="${fold}" aria-expanded="${open}">${seen.length} ${key === 'you' ? 'done' : 'seen'}</button>
@@ -23258,11 +23536,12 @@ function statusSection(v) {
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments, statusFailure(v.taskId, item.id)?.message,
     (item.actions || []).map((action) => [action.label, !!action.disabled, action.href])]),
-    targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
-  return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
+    targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v),
+    items.filter(isArtifact).map((item) => item.action), reviewInfoCaption(v.reviewInfo)]);
+  return `<section class="rail-sec todo-card status-card" id="task-status" aria-label="Status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button>${S.publicView ? '' : '<button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button>'}</span></div>
     ${statusNowHtml(v, 'card')}
-    ${sections}${archive}
+    ${statusArtifactsCardHtml(v, items, held)}${sections}${archive}
     ${allDone ? todoAllDoneHtml(v, targets) : ''}
   </section>`;
 }
@@ -23303,8 +23582,11 @@ function statusBackLink(v, messageId) {
 // The agent reads the text as sent (src/agent/history.ts); the conversation
 // draws the quote as a link to the item (statusQuoteHtml). One box is open at
 // a time (S.statusReply); its text is a message draft (messageDraft), kept if
-// it is closed; once sent the item says "Sent · Show" for a moment
-// (S.statusReplySent), and keeps its place meanwhile, even once the reply
+// it is closed. Pictures and files go with it as with the message box: pasted,
+// dropped or picked with its paperclip, through the composer's own wiring
+// (wireComposer: chips, progress, ✕, limits), kept in the same draft, so they
+// too survive closing the box and a reload (wireStatusReplyBoxes); once sent
+// the item says "Sent · Show" for a moment (S.statusReplySent), and keeps its place meanwhile, even once the reply
 // marked it seen or answered it (statusReplyHeld). Replies live in the conversation only, never under the
 // item. (wiki features/task-status § Reply)
 const STATUS_QUOTE_EXCERPT_MAX = 160;
@@ -23338,7 +23620,8 @@ function statusQuoteText(quote) {
 }
 /** A message's text with its quote at the head, as the agent reads it. */
 function withStatusQuote(text, quote) {
-  return quote ? `${statusQuoteText(quote)}\n\n${text}` : text;
+  if (!quote) return text;
+  return text ? `${statusQuoteText(quote)}\n\n${text}` : statusQuoteText(quote);
 }
 /** A message that replies to a Status item: `{ quote, rest }`, else null. */
 function parseStatusQuote(text) {
@@ -23373,7 +23656,7 @@ function statusReplyButton(item, reply, where) {
   if (reply === 'hidden' || String(item.id).startsWith('pending-')) return '';
   const open = S.statusReply?.itemId === item.id && S.statusReply.where === where;
   const full = where === 'tab';
-  return `<button type="button" class="${full ? 'btn sm status-reply-btn' : 'status-reply'}${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${full ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${full ? 'Reply' : ICON.reply}</button>`;
+  return `<button type="button" class="${full ? 'btn sm status-reply-btn' : 'status-reply'}${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${esc(commandHint('Reply', 'status.reply'))}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${full ? 'Reply' : ICON.reply}</button>`;
 }
 const statusReplyScope = (where) => document.getElementById(where === 'tab' ? 'status-tab' : 'task-status');
 // Where the keyboard goes when a box closes or sends: the item's Reply, else
@@ -23381,9 +23664,10 @@ const statusReplyScope = (where) => document.getElementById(where === 'tab' ? 's
 function focusStatusReplyOrigin(where, itemId) {
   const scope = statusReplyScope(where);
   (scope?.querySelector(`[data-status-reply="${CSS.escape(itemId)}"]:not([disabled])`)
-    || (where === 'tab' ? scope?.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(itemId)}"]`) : null))?.focus({ preventScroll: true });
+    || statusStopByKey(where === 'tab' ? scope?.querySelector('#todo-ov-list') : scope, itemId))?.focus({ preventScroll: true });
 }
 const statusReplyDraftKey = (taskId, itemId) => `${taskId}/status:${itemId}`;
+const STATUS_REPLY_ATTACH_TIP = 'Attach files, or drop or paste them here (25 MB each, 50 MB per message)';
 // The item's reply box when it is open here, else its "Sent" moment.
 function statusReplyHtml(v, item, where) {
   const open = S.statusReply;
@@ -23391,8 +23675,10 @@ function statusReplyHtml(v, item, where) {
     const text = messageDraft(statusReplyDraftKey(v.taskId, item.id)).text;
     return `<div class="status-reply-box" data-reply-to="${esc(item.id)}" data-where="${where}">
       <textarea class="status-reply-input" data-fit-key="status-reply:${esc(statusReplyDraftKey(v.taskId, item.id))}" rows="1" placeholder="Reply" aria-label="${esc(`Reply to: ${item.title}`)}">${esc(text)}</textarea>
+      <label class="status-reply-attach" role="button" tabindex="0" title="${esc(STATUS_REPLY_ATTACH_TIP)}" aria-label="Attach files">${ICON.attach}<input class="composer-files" type="file" multiple hidden></label>
       <button type="button" class="status-reply-send" data-status-reply-send="${esc(item.id)}" title="Send (${esc(fmtKeys(SEND_KEYS))})" aria-label="Send reply">${ICON.send}</button>
       <button type="button" class="status-reply-close" data-status-reply-close="${esc(item.id)}" title="Close (Esc)" aria-label="Close reply">${ICON.close}</button>
+      <div class="img-chips attachment-chips composer-chips" style="display:none"></div>
     </div>`;
   }
   const sent = S.statusReplySent;
@@ -23441,13 +23727,23 @@ function closeStatusReply() {
 }
 async function sendStatusReply(v, item, box) {
   const field = box?.querySelector('textarea');
-  const text = field?.value.trim();
-  if (!v || !item || !text || box.getAttribute('aria-busy') === 'true') return;
-  box.setAttribute('aria-busy', 'true');
-  box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = true; });
+  if (!v || !item || !field || box.getAttribute('aria-busy') === 'true') return;
+  const text = field.value.trim();
   const key = statusReplyDraftKey(v.taskId, item.id);
+  const { images, files } = messageDraft(key);
+  // Attachments alone are a reply too, as in the message box; ones still uploading go with it.
+  const uploading = pendingAttachments(images).length > 0;
+  if (!text && !images.length && !files.length && !uploading) return;
+  box.setAttribute('aria-busy', 'true');
+  box.querySelectorAll('textarea, button, input').forEach((el) => { el.disabled = true; });
+  const waiting = uploading ? beginActionFeedback(box.querySelector('.status-reply-send')) : null;
+  let sent = false;
   try {
-    const result = await postReply(v, 'do', { text: withStatusQuote(text, statusQuoteOf(item)), to: [defaultRecipientFor(v)] });
+    const message = await composedMessage(text, images, files);
+    // Every upload failed (each said why) and nothing was written: nothing to send.
+    if (!text && !message.images && !message.files) throw Object.assign(new Error(''), { quiet: true });
+    const result = await postReply(v, 'do', { ...message, text: withStatusQuote(text, statusQuoteOf(item)), to: [defaultRecipientFor(v)] });
+    sent = true;
     clearMessageDraft(key);
     KarmaxMarkdown.forgetTextBoxes(`status-reply:${key}`);
     S.statusReply = null;
@@ -23466,12 +23762,14 @@ async function sendStatusReply(v, item, box) {
     setTimeout(refreshTasks, 400);
     setTimeout(() => { if (S.statusReplySent?.at === at) { S.statusReplySent = null; repaintStatusReply(); } }, STATUS_REPLY_SENT_MS);
   } catch (e) {
-    toast(e.message, true);
+    if (!e.quiet) toast(e.message, true);
     if (box.isConnected) {
       box.removeAttribute('aria-busy');
-      box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = false; });
+      box.querySelectorAll('textarea, button, input').forEach((el) => { el.disabled = false; });
       field.focus();
     }
+  } finally {
+    if (waiting) finishActionFeedback(waiting, sent);
   }
 }
 // One handler for the card and the Status tab: Reply, the box's Send and ✕, Show.
@@ -23493,7 +23791,8 @@ function wireStatusReplyField(scope) {
   scope.statusReplyWired = true;
   scope.addEventListener('input', (event) => {
     const box = event.target.closest?.('.status-reply-box');
-    if (!box || !S.view) return;
+    // Its text only: the paperclip's file input says `input` too.
+    if (!box || !S.view || !event.target.matches('textarea')) return;
     setMessageDraft(statusReplyDraftKey(S.view.taskId, box.dataset.replyTo), event.target.value);
   });
   scope.addEventListener('keydown', (event) => {
@@ -23518,6 +23817,29 @@ function takeStatusReplyBox(root) {
     slot.replaceWith(box);
     if (focused) { field.focus({ preventScroll: true }); field.setSelectionRange(start, end); }
   };
+}
+
+// An open reply box takes pictures and files as the message box does: the
+// composer's wiring on the draft's own lists, so chips, uploads and their
+// limits are the same, and an upload that lands after the box closed is in the
+// draft when it opens again (here or in the other view of the card).
+function wireStatusReplyBoxes(scope) {
+  const v = S.view;
+  if (!scope || !v) return;
+  for (const box of scope.querySelectorAll('.status-reply-box')) {
+    if (box.statusAttachWired) continue;
+    box.statusAttachWired = true;
+    const { taskId } = v;
+    const itemId = box.dataset.replyTo;
+    const key = statusReplyDraftKey(taskId, itemId);
+    const draft = messageDraft(key);
+    const projectId = taskRecord(taskId)?.projectId || S.projectId;
+    wireComposer(box, { images: draft.images, files: draft.files, project: () => projectId, wiki: false,
+      changed: () => { draft.projectId = projectId; saveMessageDraft(key); },
+      // The box on the page now, which closing and opening again replaces.
+      chips: () => (box.isConnected ? box : S.view?.taskId === taskId
+        ? document.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(itemId)}"]`) : null)?.querySelector('.composer-chips') });
+  }
 }
 
 // The moment an item came from: its message's time.
@@ -23902,6 +24224,9 @@ function wireTodos() {
     plus.addEventListener('click', () => openStatusTab(view(), null, { add: true }));
   }
   wireStatusReplyField(card);
+  if (card && S.view) wireStatusAttachments(S.view, card);
+  wireStatusReplyBoxes(card);
+  wireStatusKeys(card);
   // Always ▾ on a browser ask: its own listeners (the menu's buttons are wired once each).
   wireAskShortcuts(card, () => refreshTask('todos'));
   if (!card || card.todoWired) return;
@@ -23934,6 +24259,12 @@ function wireTodos() {
       openStatusTab(view(), target.dataset.todoOpen);
     } else if (target.dataset.statusAttOpen) {
       await openStatusAttachments(view(), target.dataset.statusAttOpen);
+    } else if (target.dataset.statusArtMore !== undefined) {
+      openStatusTab(view());
+    } else if (target.dataset.statusArtRef !== undefined) {
+      const strip = card.querySelector('.status-artifacts');
+      strip?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      strip?.classList.remove('flash'); void strip?.offsetWidth; strip?.classList.add('flash');
     } else if (target.id === 'todo-expand') {
       openStatusTab(view());
     } else if (target.id === 'todo-confirm') {
@@ -23944,8 +24275,8 @@ function wireTodos() {
   });
 }
 
-// Kept for the page's render loop: the card no longer has a field of its own.
-function restoreTodoFocus() {}
+// After the page is drawn: the card's one Tab stop (roving), as the person left it.
+function restoreTodoFocus() { roveStatusAll(document.getElementById('task-status')); }
 
 // ── Status tab ──
 // The whole card as a view of the task beside Chat and Parameters (/status in
@@ -24005,7 +24336,7 @@ function statusTabHtml(v) {
   return `<section class="status-tab" id="status-tab" data-task-id="${esc(v.taskId)}" data-live-key="${esc(v.taskId)}" aria-label="Status">
     <div class="status-tab-head"><div class="status-tab-now" id="status-tab-now-slot"></div>
       ${S.publicView ? '' : `<button type="button" class="btn sm ghost status-tab-add" id="todo-ov-add" title="Add work for the agent, a note, or a step of your own" aria-label="Add to Status">${ICON.plus}<span>Add</span></button>`}</div>
-    <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-label="Status"></ul>
+    <ul class="todo-ov-list" id="todo-ov-list" role="none"></ul>
     <div class="status-foot" id="status-foot" hidden></div>
   </section>`;
 }
@@ -24076,6 +24407,7 @@ function statusTabItemHtml(v, item, state) {
   const section = itemSection(item);
   const muted = derived && item.mayDecide === false;
   const struck = statusStruck(item);
+  const evidence = askShowsEvidence(v, item);
   // A public view reads the card: nothing on it moves, closes, ticks or replies.
   const readOnly = !!S.publicView;
   const draggable = !derived && !struck && !readOnly;
@@ -24083,12 +24415,11 @@ function statusTabItemHtml(v, item, state) {
   const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
     : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. It stays there when the agent edits it.';
-  const mayDismiss = !readOnly && (derived ? item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
-    : section === 'you' ? !todoClosed(item) : !item.putAway && statusSeeable(item));
+  const mayDismiss = !readOnly && statusMayDismiss(item);
   const dismiss = mayDismiss
-    ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(dismissTip)}" aria-label="${esc(derived && item.dismiss === 'ignore' ? 'Ignore' : section === 'you' ? 'Not now' : 'Put away')}">✕</button>` : '';
+    ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(String(dismissTip || '').replace(/^([^:]+):/, (_, word) => `${commandHint(word, 'status.putAway')}:`))}" aria-label="${esc(derived && item.dismiss === 'ignore' ? 'Ignore' : section === 'you' ? 'Not now' : 'Put away')}">✕</button>` : '';
   let detail = '';
-  if (expanded && editing) detail = todoEditorHtml('edit', state.edit);
+  if (expanded && editing) detail = `<div class="todo-detail-edit" id="${esc(statusDetailId(item.id))}" role="group" aria-label="${esc(item.title)}">${todoEditorHtml('edit', state.edit)}</div>`;
   else if (expanded) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
@@ -24116,28 +24447,28 @@ function statusTabItemHtml(v, item, state) {
     const replyAndSeenHtml = replyAndSeen.length > 1 ? `<span class="status-foot-pair">${replyAndSeen.join('')}</span>` : replyAndSeen.join('');
     const note = item.note && ['blocked', 'dropped'].includes(item.status) ? `<div class="status-detail-note" data-status="${esc(item.status)}">${esc(item.note)}</div>` : '';
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
-    detail = `<div class="todo-detail">
+    detail = `<div class="todo-detail" id="${esc(statusDetailId(item.id))}" role="group" aria-label="${esc(item.title)}">
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? statusItemBodyHtml(v, item) : ''}${statusAttachmentsHtml(v, item)}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
       <div class="todo-detail-foot">${picker}${askAct}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
     statusFailure(v.taskId, item.id)?.message]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
-      data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
+      data-key="${esc(key)}"${draggable ? ' data-draggable' : ''}>
     <div class="todo-ov-row">
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
-      <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${expanded ? '' : statusAttachClip(item)}${statusTagsHtml(item, 'tab')}${dismiss}
+      <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1" aria-expanded="${expanded}"${expanded ? ` aria-controls="${esc(statusDetailId(item.id))}"` : ''} aria-label="${esc(statusItemLabel(item))}"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
+      ${expanded || evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
-    ${statusFailedHtml(v, item)}${detail}${statusReplyHtml(v, item, 'tab')}
+    ${evidence && !expanded ? `<div class="todo-ov-evidence">${statusAttachmentsHtml(v, item, 'ask-evidence')}</div>` : ''}${statusFailedHtml(v, item)}${detail}${statusReplyHtml(v, item, 'tab')}
   </li>`;
 }
 
@@ -24147,13 +24478,13 @@ function statusTabItemHtml(v, item, state) {
 function statusTabRows(v, state) {
   const { items } = todoView(v);
   const held = statusReplyHeld(v);
-  const rows = [];
+  const rows = [statusArtifactsTabHtml(v, items, held, state)].filter(Boolean);
   for (const [key, label] of STATUS_SECTIONS) {
     const { live, seen } = statusParts(items, key, held);
     if (!live.length && !seen.length) continue;
     const seeAll = key !== 'you' && live.some((item) => item.unseen && statusSeeable(item));
     const count = key === 'you' ? live.filter((item) => item.mayDecide !== false).length : live.filter((item) => item.unseen).length;
-    rows.push(`<li class="todo-ov-gh" data-key="${esc(`gh:${key}:${count}:${seeAll}`)}" data-section="${key}" role="presentation"><span title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${count
+    rows.push(`<li class="todo-ov-gh" data-key="${esc(`gh:${key}:${count}:${seeAll}`)}" data-section="${key}" role="presentation"><span role="heading" aria-level="2" title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${count
       ? `<span class="status-gh-count" title="${key === 'you' ? 'Open' : 'New to you'}">${count}</span>` : ''}<span class="q-spacer"></span>${seeAll
       ? `<button type="button" class="btn sm ghost" data-status-seen-all="${key}">Mark all as seen</button>` : ''}</li>`);
     // Info's own sub-sections, under their names, after the items without one.
@@ -24162,7 +24493,7 @@ function statusTabRows(v, state) {
     for (const item of ordered) {
       if (key === 'info' && item.group && item.group !== group) {
         group = item.group;
-        rows.push(`<li class="todo-ov-sub" data-key="${esc(`sub:${group}`)}" role="presentation">${esc(group)}</li>`);
+        rows.push(`<li class="todo-ov-sub" data-key="${esc(`sub:${group}`)}" role="heading" aria-level="3">${esc(group)}</li>`);
       }
       rows.push(statusTabItemHtml(v, item, state));
     }
@@ -24173,7 +24504,7 @@ function statusTabRows(v, state) {
       if (open) rows.push(...seen.map((item) => statusTabItemHtml(v, item, state)));
     }
   }
-  const archived = items.filter((item) => item.archived && item.id !== held);
+  const archived = items.filter((item) => item.archived && item.id !== held && !isArtifact(item));
   if (archived.length) {
     const open = state.folds.has('archive');
     rows.push(`<li class="todo-ov-fold" data-key="${esc(`fold:archive:${archived.length}:${open}`)}" role="presentation"><button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${open}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button></li>`);
@@ -24184,18 +24515,55 @@ function statusTabRows(v, state) {
   return rows.join('');
 }
 
+// The tab's Artifacts, at its top: a heading with its count of new ones and
+// Mark all as seen, the caption, then large tiles (pictures first) and the
+// other actions, each with its ✓; seen ones fold under "N seen". One row of
+// the tab's list (keyed by what it shows), wired by paintStatusTab.
+function statusArtifactsTabHtml(v, items, held, state) {
+  const { live, seen } = statusArtifacts(items, held);
+  if (!live.length && !seen.length) return '';
+  const info = v.reviewInfo || {};
+  const caption = reviewInfoCaption(info);
+  const open = state.folds.has('seen:artifacts');
+  const unseen = live.filter((item) => item.unseen).length;
+  const tiles = (list) => {
+    const one = (item) => {
+      const a = item.action;
+      const body = isReviewTile(a) ? reviewTile(a, a.index) : reviewActionBtn(a, a.index, v);
+      const mark = item.unseen || item.updated
+        ? `<button type="button" class="status-art-seen" data-status-seen="${esc(item.id)}" title="Mark as seen" aria-label="${esc(`Mark as seen: ${a.label || 'artifact'}`)}">✓</button>` : '';
+      return `<div class="status-art${isReviewTile(a) ? ' tile' : ''}${item.updated ? ' updated' : ''}" data-artifact="${esc(item.id)}">${body}${mark}</div>`;
+    };
+    return `<div class="review-actions status-review-actions status-art-tiles">${list.map(one).join('')}</div>`;
+  };
+  // Keyed without each file's saved copy (its tile's HTML does not show it): a file attached
+  // again keeps the row, and loadReviewThumbnails reloads that tile's thumbnail alone.
+  const shown = (item) => [item.id, { ...item.action, artifact: undefined }];
+  const key = JSON.stringify(['artifacts', live.map((item) => [...shown(item), item.unseen, item.updated]), seen.map(shown), caption, open, !!info.html]);
+  return `<li class="todo-ov-artifacts" data-key="${esc(key)}" data-section="artifacts" role="presentation">
+    <div class="todo-ov-gh"><span title="What the agent made for you to look at: files, pages, and commands to run">Artifacts</span>${unseen
+      ? `<span class="status-gh-count" title="New to you">${unseen}</span>` : ''}<span class="q-spacer"></span>${unseen
+      ? '<button type="button" class="btn sm ghost" data-status-seen-all="artifacts">Mark all as seen</button>' : ''}</div>
+    ${caption ? `<div class="status-art-caption">${esc(caption)}</div>` : ''}
+    ${live.length ? tiles(live) : ''}${reviewInfoFrameHtml(v, info)}
+    ${seen.length ? `<button type="button" class="todo-done-toggle" data-status-fold="seen:artifacts" aria-expanded="${open}">${seen.length} seen</button>${open ? tiles(seen) : ''}` : ''}
+    <pre class="raw hidden review-action-out"></pre>
+  </li>`;
+}
+
 // The tab's foot: what else waits on the person, otherwise at the end of the
 // conversation — the Review's caption and actions, its pull requests
 // with All done → Confirm, the changed files, and the resources to include.
 function statusFootHtml(v) {
   const { targets, allDone } = todoView(v);
-  const info = v.reviewInfo || {};
   const atReview = v.stage === 'review' && !['done', 'cancelled', 'failed'].includes(v.status);
-  // The caption, actions (picture tiles first) and the agent's Artifacts:
-  // the one place review info shows outside Review, finished tasks included.
+  // The review info itself is the tab's Artifacts, at its top (statusArtifactsTabHtml);
+  // a task from before artifacts were items of the card still shows it here.
+  const legacy = !(v.todos?.items || []).some(isArtifact);
+  const info = legacy ? v.reviewInfo || {} : {};
   const actionsHtml = reviewInfoActionsHtml(v, info).replace('class="review-actions"', 'class="review-actions status-review-actions"');
-  const frame = reviewInfoFrameHtml(v, info);
-  const caption = reviewInfoCaption(info);
+  const frame = legacy ? reviewInfoFrameHtml(v, info) : '';
+  const caption = legacy ? reviewInfoCaption(info) : '';
   const review = caption || actionsHtml || frame
     ? `<div class="status-foot-review review-info">
       ${caption ? `<div class="status-foot-caption">${esc(caption)}</div>` : ''}
@@ -24230,12 +24598,14 @@ function paintStatusTab() {
   const template = document.createElement('template');
   template.innerHTML = statusTabRows(v, state);
   const carryReply = takeStatusReplyBox(list);
+  const taken = statusFocusTake(list);
   const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
   const next = [...template.content.children].map((row) => old.get(row.dataset.key) || row);
   const active = document.activeElement;
   next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
   while (list.children.length > next.length) list.lastElementChild.remove();
   carryReply();
+  wireStatusReplyBoxes(list);
   wireAskShortcuts(list, () => refreshTask('todos'));
   // The foot is drawn again only when what it shows changed (its resource rows load on their own).
   const foot = host.querySelector('#status-foot');
@@ -24253,18 +24623,22 @@ function paintStatusTab() {
   // A tile loads again on every paint once its file was attached again (same HTML, new copy).
   const tiles = foot.querySelector('.status-review-actions');
   if (tiles) loadReviewThumbnails(v, tiles);
-  // One row is reached by Tab (roving): the focused one, else the first.
-  const rowEls = [...list.querySelectorAll('.todo-ov-item')];
-  const current = rowEls.find((row) => row.dataset.todoId === state.focus) || rowEls[0];
-  rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
+  // One stop is reached by Tab (roving): the remembered one, else the first; the focus stays where it was.
+  roveStatusAll(list);
   if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
+  statusFocusGive(list, taken);
   wireMessageForms(list, v);
   wireStatusAttachments(v, list);
+  const artifacts = list.querySelector('.todo-ov-artifacts .status-art-tiles');
+  if (artifacts) {
+    list.querySelectorAll('.todo-ov-artifacts .status-art-tiles').forEach((wrap) => wireReviewActions(v, wrap, list.querySelector('.todo-ov-artifacts .review-action-out')));
+    list.querySelectorAll('.todo-ov-artifacts .status-art-tiles').forEach((wrap) => loadReviewThumbnails(v, wrap));
+  }
   typesetMath(list);
   if (state.scrollTo) {
     const row = state.scrollTo === 'add' ? list.querySelector('.todo-ov-add') : list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
     state.scrollTo = null;
-    if (row) { row.scrollIntoView({ block: 'nearest' }); if (row.matches('.todo-ov-item')) row.focus({ preventScroll: true }); }
+    if (row) { row.scrollIntoView({ block: 'nearest' }); if (row.matches('.todo-ov-item')) focusStatusStop(row.querySelector('.todo-ov-title')); }
   }
   if (state.focusField) {
     const field = list.querySelector(`[data-todo-editor="${state.focusField}"] [data-todo-field="${state.focusFieldName || 'title'}"]`);
@@ -24282,9 +24656,7 @@ function wireStatusTab(host) {
   wireStatusReplyField(list);
   const state = () => statusTabState(S.view);
   const v = () => S.view;
-  const rows = () => [...list.querySelectorAll('.todo-ov-item')];
   const repaint = () => paintStatusTab();
-  const focusRow = (row) => { if (!row) return; state().focus = row.dataset.todoId; row.focus(); row.scrollIntoView({ block: 'nearest' }); };
   const toggle = (id) => {
     const expanded = state().expanded;
     if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
@@ -24302,17 +24674,6 @@ function wireStatusTab(host) {
     state().statusDraft = null;
     await patchStatusItem(v(), id, { status, done: status === 'done', ...(note !== undefined ? { note } : {}) },
       { status, ...(note !== undefined ? { note } : {}) }, (now) => now.status === status);
-  };
-  const listOrder = () => sortedTodos((v().todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id);
-  // Move one item next to another of its section (by drag or Alt+↑/↓).
-  const moveItem = (id, beforeId, after) => {
-    const moving = statusTabItem(id);
-    const target = statusTabItem(beforeId);
-    if (!moving || !target || moving === target || todoIsDerived(target) || itemSection(target) !== itemSection(moving)) return;
-    const order = listOrder().filter((candidate) => candidate !== id);
-    order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
-    state().focus = id;
-    reorderTodos(v(), order);
   };
   const saveEditor = async (which) => {
     const st = state();
@@ -24340,8 +24701,7 @@ function wireStatusTab(host) {
   const cancelEditor = (which) => {
     if (which === 'add') state().add = null; else state().edit = null;
     repaint();
-    const row = state().focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state().focus)}"]`);
-    (row || host.querySelector('#todo-ov-add')).focus();
+    (statusStopByKey(list, state().focus) || host.querySelector('#todo-ov-add')).focus();
   };
 
   host.addEventListener('click', async (event) => {
@@ -24354,6 +24714,9 @@ function wireStatusTab(host) {
     // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
     if (button.closest('.status-att')) return;
+    // An artifact opens or runs as wired where it is drawn; only its ✓ is the tab's.
+    if (button.closest('.status-art-tiles') && !button.dataset.statusSeen) return;
+    if (button.dataset.statusArtRef !== undefined) { list.querySelector('.todo-ov-artifacts')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); return; }
     if (button.dataset.statusAttOpen) { await openStatusAttachments(v(), button.dataset.statusAttOpen); return; }
     const st = state();
     if (await statusReplyClick(v(), button, 'tab')) return;
@@ -24455,76 +24818,415 @@ function wireStatusTab(host) {
     if (!dragging || !row) return;
     event.preventDefault();
     const after = row.classList.contains('drop-after');
-    moveItem(dragging, row.dataset.todoId, after);
+    moveStatusItem(v(), dragging, row.dataset.todoId, after);
   });
   list.addEventListener('dragend', () => {
     list.querySelectorAll('.dragging, .drop-before, .drop-after').forEach((el) => el.classList.remove('dragging', 'drop-before', 'drop-after'));
     list.querySelectorAll('[draggable="true"]').forEach((el) => { el.draggable = false; });
     dragging = null;
   });
-  // The rows' own keys; the page's shortcuts ([ ], j/k, Esc, …) get every other.
+  // The editors' own keys; the rows' are registry commands (statusMoveCommands, HOST_COMMANDS status.*) and Esc is statusEscape.
   host.addEventListener('keydown', async (event) => {
     if (event.defaultPrevented || event.isComposing) return;
-    const typing = event.target.matches?.('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]');
     const editor = event.target.closest?.('[data-todo-editor]');
     if (event.key === 'Escape') {
-      // Esc puts down what is half done here (an edit, a status's reason); else it is the page's.
+      // Esc puts down what is half done here (an edit, a status's reason); else it is the list's, then the page's.
       if (!editor && !state().statusDraft) return;
       event.preventDefault();
       event.stopPropagation();
+      const draft = state().statusDraft;
       if (editor) cancelEditor(editor.dataset.todoEditor);
-      else { state().statusDraft = null; repaint(); }
+      else { state().statusDraft = null; repaint(); statusStopByKey(list, draft.id)?.focus(); }
       return;
     }
-    if (editor && event.key === 'Enter' && (event.metaKey || event.ctrlKey || (event.target.dataset.todoField === 'title' && !event.isComposing))) {
+    if (editor && event.key === 'Enter' && (event.metaKey || event.ctrlKey) || (editor && event.key === 'Enter' && event.target.dataset.todoField === 'title')) {
       event.preventDefault();
       await saveEditor(editor.dataset.todoEditor);
       return;
     }
-    if (event.target.dataset?.statusNote && event.key === 'Enter' && !event.isComposing) {
+    if (event.target.dataset?.statusNote && event.key === 'Enter') {
       event.preventDefault();
       host.querySelector(`[data-status-note-save="${CSS.escape(event.target.dataset.statusNote)}"]`)?.click();
-      return;
     }
-    if (typing || event.target.closest?.('form')) return;
-    const row = event.target.closest?.('.todo-ov-item');
-    // Away from the rows (the Add button, the foot) the keys scroll the page as anywhere else.
-    if (!row || event.metaKey || event.ctrlKey) return;
-    const all = rows();
-    const at = all.indexOf(row);
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      const down = event.key === 'ArrowDown';
-      if (event.altKey && row?.hasAttribute('data-draggable')) {
-        const group = all.filter((candidate) => candidate.dataset.section === row.dataset.section && candidate.hasAttribute('data-draggable'));
-        const neighbour = group[group.indexOf(row) + (down ? 1 : -1)];
-        if (neighbour) moveItem(row.dataset.todoId, neighbour.dataset.todoId, down);
-        return;
-      }
-      focusRow(all[at < 0 ? 0 : Math.max(0, Math.min(all.length - 1, at + (down ? 1 : -1)))]);
-    } else if (event.key === 'Home' || event.key === 'End') {
-      event.preventDefault();
-      focusRow(event.key === 'Home' ? all[0] : all.at(-1));
-    } else if (event.target === row && (event.key === 'r' || event.key === 'R') && !event.altKey) {
-      event.preventDefault();
-      openStatusReply(v(), statusTabItem(row.dataset.todoId), 'tab');
-    } else if (event.target === row && event.key === 'Enter') {
-      event.preventDefault();
-      toggle(row.dataset.todoId);
-    } else if (event.target === row && event.key === ' ') {
-      event.preventDefault();
-      const item = statusTabItem(row.dataset.todoId);
-      if (item && !todoIsDerived(item) && itemSection(item) === 'you') tick(item.id);
-      else if (item?.unseen && statusSeeable(item)) await markStatusSeen(v(), [item.id]);
-      else toggle(row.dataset.todoId);
-    }
+  });
+  wireStatusKeys(list);
+}
+
+// ── Status: the keyboard (wiki features/task-status § Keyboard) ──
+// One keymap for the Status tab (#todo-ov-list) and the rail's card
+// (#task-status). Each list is one Tab stop: its stops are the items' titles
+// and the "N seen" / Archive folds, and only the current one is tabbable
+// (roving tabindex), with the small controls on its own line (tick, ✓, ✕,
+// paperclip, Reply, Allow/Deny), so Tab from an item reaches what it offers
+// and then leaves the list. An item opened in the tab keeps its body, forms
+// and buttons in the Tab order. The keys are registry commands (HOST_COMMANDS
+// `status.*` and statusMoveCommands), so ? and the tooltips name them; Esc is
+// the list's own (statusEscape). A redraw — a live update, a tick, a fold —
+// never drops the focus: statusFocusTake/statusFocusGive put it back on the
+// same control, else the same item, else the stop that took its place.
+const STATUS_STOPS = '.todo-text, .todo-ov-title, .todo-done-toggle[data-status-fold]';
+const STATUS_HEADS = '.todo-ov-gh, .status-sh';
+// A row's own controls, beside its title (not its opened body, nor an open reply box).
+const STATUS_ROW_CONTROLS = 'button, input, select, a[href], summary';
+const statusDetailId = (id) => `status-detail-${id}`;
+
+// What a screen reader hears for an item: its title, then what its mark and tags show.
+function statusItemLabel(item) {
+  const section = itemSection(item);
+  const states = [];
+  if (todoIsDerived(item)) states.push((TODO_KINDS[item.kind] || ['', 'Request'])[1]);
+  else if (section === 'work') states.push((ITEM_STATUS[item.status || 'todo'] || ITEM_STATUS.todo)[1]);
+  else if (section === 'you' && item.done) states.push('Done');
+  if (todoIsDerived(item) && todoClosed(item)) states.push(statusClosedTag(item) || 'Done');
+  else if (section === 'you' && statusClosedTag(item)) states.push(statusClosedTag(item));
+  if (item.updated) states.push('Updated');
+  else if (item.unseen) states.push('New');
+  const files = item.attachments?.length || 0;
+  if (files) states.push(files === 1 ? '1 attachment' : `${files} attachments`);
+  if (todoIsDerived(item) && item.mayDecide === false && item.waitingOn) states.push(`Waiting on ${item.waitingOn}`);
+  return [item.title, ...states].join(', ');
+}
+
+// What x does to an item: tick a step of yours, else mark it seen (or new again).
+function statusCheckAction(item) {
+  if (S.publicView || !item || String(item.id).startsWith('pending-')) return null;
+  if (!todoIsDerived(item) && itemSection(item) === 'you') return item.status === 'dropped' ? null : 'tick';
+  if (statusSeeable(item)) return item.unseen || item.updated ? 'seen' : 'new';
+  return null;
+}
+// Whether e (its ✕) can put it away: Ignore or Not now for a request, Not now for a step, else Put away.
+function statusMayDismiss(item) {
+  if (S.publicView || !item) return false;
+  if (todoIsDerived(item)) return !!(item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false);
+  return itemSection(item) === 'you' ? !todoClosed(item) : !item.putAway && statusSeeable(item);
+}
+
+function statusListOf(el) { return el?.closest?.('#todo-ov-list, #task-status') || null; }
+const statusWhere = (list) => (list?.id === 'todo-ov-list' ? 'tab' : 'card');
+// The key a stop is remembered by: its item's id, or its fold's.
+function statusStopKey(stop) {
+  if (!stop) return null;
+  return stop.dataset.statusFold ? `#fold:${stop.dataset.statusFold}` : stop.closest('[data-todo-id]')?.dataset.todoId ?? null;
+}
+function statusStopByKey(list, key) {
+  if (!list || !key) return null;
+  if (key.startsWith('#fold:')) return list.querySelector(`.todo-done-toggle[data-status-fold="${CSS.escape(key.slice(6))}"]`);
+  return list.querySelector(`[data-todo-id="${CSS.escape(key)}"]`)?.querySelector('.todo-text, .todo-ov-title') || null;
+}
+// The stop an element belongs to: itself, or its row's title.
+function statusStopOf(el) {
+  if (!el?.closest) return null;
+  if (el.matches(STATUS_STOPS)) return el;
+  return el.closest('[data-todo-id]')?.querySelector('.todo-text, .todo-ov-title') || null;
+}
+// The controls on a stop's own line: a card row's, or the tab row's top line.
+function statusRowControls(stop) {
+  const row = stop?.closest('[data-todo-id]');
+  if (!row) return [];
+  const line = row.querySelector(':scope > .todo-ov-row') || row;
+  return [...line.querySelectorAll(STATUS_ROW_CONTROLS)].filter((el) => el !== stop
+    && !el.closest('.status-reply-box, .status-reply-sent, .todo-detail, .todo-detail-edit'));
+}
+// The remembered stop of a list (S.statusTab.focus, S.statusCardFocus).
+function statusRememberedKey(list) {
+  const v = S.view;
+  if (!v) return null;
+  if (statusWhere(list) === 'tab') return S.statusTab?.taskId === v.taskId ? S.statusTab.focus || null : null;
+  return S.statusCardFocus?.taskId === v.taskId ? S.statusCardFocus.key : null;
+}
+function rememberStatusStop(list, stop) {
+  const v = S.view;
+  const key = statusStopKey(stop);
+  if (!v || !key) return;
+  if (statusWhere(list) === 'tab') statusTabState(v).focus = key;
+  else S.statusCardFocus = { taskId: v.taskId, key };
+}
+// Make `stop` the list's one Tab stop, with its line's controls; every other stop and control leaves the Tab order.
+function roveStatus(list, stop) {
+  if (!list) return;
+  const previous = list.statusCurrent;
+  if (previous && previous !== stop) {
+    previous.tabIndex = -1;
+    for (const el of statusRowControls(previous)) el.tabIndex = -1;
+  }
+  list.statusCurrent = stop || null;
+  if (!stop) return;
+  stop.tabIndex = 0;
+  for (const el of statusRowControls(stop)) el.tabIndex = 0;
+}
+// After a draw: every stop and row control out of the Tab order but the remembered one's (else the first's).
+function roveStatusAll(list) {
+  if (!list) return;
+  // One pass, writing only what changes: a redraw of 130 items stays cheap.
+  const current = statusStopByKey(list, statusRememberedKey(list)) || list.querySelector(STATUS_STOPS);
+  const own = new Set(current ? statusRowControls(current) : []);
+  for (const el of list.querySelectorAll(`${STATUS_STOPS}, [data-todo-id] :is(${STATUS_ROW_CONTROLS})`)) {
+    if (el === current || own.has(el)) continue;
+    if (!el.matches(STATUS_STOPS) && el.closest('.status-reply-box, .status-reply-sent, .todo-detail, .todo-detail-edit')) continue;
+    if (el.tabIndex !== -1) el.tabIndex = -1;
+  }
+  list.statusCurrent = null;
+  roveStatus(list, current);
+}
+
+// Before a list is drawn again: what in it has the focus — or had it a moment ago,
+// when the focus fell out of it by itself (a button it pressed went disabled).
+function statusFocusTake(list, el = document.activeElement) {
+  if (list && STATUS_LOST.taken && STATUS_LOST.list === list && Date.now() - STATUS_LOST.at < 10_000
+    && (!el || el === document.body || el.id === 'tp-body')) {
+    const { taken } = STATUS_LOST;
+    STATUS_LOST.taken = null;
+    return taken;
+  }
+  if (!list || !el || el === document.body || !list.contains(el)) return null;
+  const stop = statusStopOf(el);
+  const stops = [...list.querySelectorAll(STATUS_STOPS)];
+  const attrs = el === stop ? '' : [...el.attributes]
+    .filter((a) => (a.name.startsWith('data-') && !['data-key', 'data-wired'].includes(a.name)) || a.name === 'name' || (a.name === 'value' && el.matches('input[type=radio], input[type=checkbox]')))
+    .map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join('');
+  return { key: statusStopKey(stop), index: Math.max(0, stops.indexOf(stop)), control: attrs ? `${el.tagName.toLowerCase()}${attrs}` : '',
+    rowId: el.closest('[data-todo-id]')?.dataset.todoId || null, where: statusWhere(list) };
+}
+// After it: the focus back where it was (a redraw replaced its node), else on
+// the same item, else on the stop now at its place (the item went: ticked, seen,
+// put away). Never when the focus already went somewhere on purpose.
+function statusFocusGive(list, taken) {
+  if (!taken) return;
+  list = list?.isConnected ? list : document.getElementById(taken.where === 'tab' ? 'todo-ov-list' : 'task-status');
+  if (!list) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active.isConnected && active.id !== 'tp-body') return;
+  const row = taken.rowId ? list.querySelector(`[data-todo-id="${CSS.escape(taken.rowId)}"]`) : null;
+  let target = taken.control && row ? row.querySelector(taken.control) : null;
+  if (target && (target.disabled || !target.getClientRects().length)) target = null;
+  const stops = [...list.querySelectorAll(STATUS_STOPS)];
+  const stop = statusStopByKey(list, taken.key) || stops[Math.min(taken.index, stops.length - 1)] || null;
+  target ||= stop;
+  if (!target) return;
+  rememberStatusStop(list, statusStopOf(target));
+  roveStatus(list, statusStopOf(target));
+  target.focus({ preventScroll: true });
+  target.scrollIntoView?.({ block: 'nearest' });
+}
+
+// The focused stop, when the keys are the list's: focus on an item's title or a fold.
+function statusKeyStop() {
+  const el = document.activeElement;
+  if (!S.view || !el?.matches?.(STATUS_STOPS)) return null;
+  return statusListOf(el) ? el : null;
+}
+function statusItemOf(stop) {
+  const id = stop?.dataset.statusFold ? null : stop?.closest('[data-todo-id]')?.dataset.todoId;
+  return id ? (S.view?.todos?.items || []).find((item) => item.id === id) || null : null;
+}
+function focusStatusStop(stop) {
+  const list = statusListOf(stop);
+  if (!stop || !list) return;
+  rememberStatusStop(list, stop);
+  roveStatus(list, stop);
+  stop.focus({ preventScroll: true });
+  stop.scrollIntoView({ block: 'nearest' });
+}
+// The list's stops with their section: a heading, or the Archive, starts the next.
+function statusStopGroups(list) {
+  const out = [];
+  let group = 0;
+  for (const el of list.querySelectorAll(`${STATUS_HEADS}, ${STATUS_STOPS}`)) {
+    if (el.matches(STATUS_HEADS) || el.matches('.status-archive')) group++;
+    if (el.matches(STATUS_STOPS)) out.push({ stop: el, group });
+  }
+  return out;
+}
+// ↑ ↓ j k Home End, { }: to another stop.
+function moveStatusFocus(how) {
+  const stop = statusKeyStop();
+  const list = statusListOf(stop);
+  if (!list) return;
+  const all = statusStopGroups(list);
+  const at = all.findIndex((entry) => entry.stop === stop);
+  const here = all[at];
+  let to = null;
+  if (how === 'next') to = all[at + 1];
+  else if (how === 'prev') to = all[at - 1];
+  else if (how === 'first') to = all[0];
+  else if (how === 'last') to = all.at(-1);
+  else if (how === 'nextSection') to = all.find((entry, i) => i > at && entry.group > here.group);
+  else if (how === 'prevSection') {
+    const first = all.find((entry) => entry.group === here.group);
+    to = first !== here ? first : all.find((entry) => entry.group === all.slice(0, at).at(-1)?.group);
+  }
+  if (to) focusStatusStop(to.stop);
+}
+// The fold an item sits under (its section's "N seen", or the Archive), when that is open.
+function statusParentFold(stop) {
+  const list = statusListOf(stop);
+  const all = statusStopGroups(list);
+  const at = all.findIndex((entry) => entry.stop === stop);
+  for (let i = at - 1; i >= 0 && all[i].group === all[at].group; i--) if (all[i].stop.dataset.statusFold) return all[i].stop;
+  return null;
+}
+// → opens an item (the tab) or a fold; on one already open it goes in: an
+// item's first control, a fold's first item. ← closes, or goes up to the fold.
+function statusOpenKey(stop, open) {
+  if (!stop) return false;
+  const fold = !!stop.dataset.statusFold;
+  const isOpen = fold ? stop.getAttribute('aria-expanded') === 'true' : stop.getAttribute('aria-expanded') === 'true';
+  if (open) {
+    if (fold) return isOpen ? !!statusStopGroups(statusListOf(stop)).find((entry, i, all) => all[i - 1]?.stop === stop) : true;
+    if (!stop.matches('.todo-ov-title')) return false;
+    return isOpen ? !!statusFirstControl(stop) : true;
+  }
+  if (isOpen) return fold || stop.matches('.todo-ov-title');
+  return !!statusParentFold(stop);
+}
+function statusFirstControl(stop) {
+  const detail = stop.closest('[data-todo-id]')?.querySelector('.todo-detail, .todo-detail-edit');
+  if (!detail) return null;
+  const focusable = (el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length > 0;
+  const fields = [...detail.querySelectorAll('.todo-form :is(input, select, textarea, button), input, select, textarea, button, a[href], summary, [tabindex]')];
+  return fields.find(focusable) || null;
+}
+function runStatusOpenKey(open) {
+  const stop = statusKeyStop();
+  if (!stop) return;
+  const fold = !!stop.dataset.statusFold;
+  const isOpen = stop.getAttribute('aria-expanded') === 'true';
+  if (open && !isOpen) stop.click();
+  else if (open && fold) moveStatusFocus('next');
+  else if (open) statusFirstControl(stop)?.focus();
+  else if (isOpen) stop.click();
+  else { const parent = statusParentFold(stop); if (parent) focusStatusStop(parent); }
+}
+
+// The item actions, on the focused item: r x e o.
+function statusKeyItem() {
+  const stop = statusKeyStop();
+  const item = statusItemOf(stop);
+  return item ? { stop, item, where: statusWhere(statusListOf(stop)) } : null;
+}
+function statusKeyReplyable() {
+  const at = statusKeyItem();
+  return !!at && statusReplyState(S.view) === 'enabled' && !String(at.item.id).startsWith('pending-');
+}
+function runStatusReplyKey() {
+  const at = statusKeyItem();
+  if (at) openStatusReply(S.view, at.item, at.where);
+}
+async function runStatusCheckKey() {
+  const at = statusKeyItem();
+  const action = statusCheckAction(at?.item);
+  if (!action) return;
+  if (action === 'tick') await tickStatusStep(S.view, at.item.id, !at.item.done);
+  else await markStatusSeen(S.view, [at.item.id], action === 'seen');
+}
+async function runStatusPutAwayKey() {
+  const at = statusKeyItem();
+  if (at && statusMayDismiss(at.item)) await dismissTodo(S.view, at.item);
+}
+async function runStatusAttachmentsKey() {
+  const at = statusKeyItem();
+  if (at?.item.attachments?.length) await openStatusAttachments(S.view, at.item.id);
+}
+// Alt+↑/↓ in the tab: the focused item one place up or down its section (as a drag would).
+function runStatusMoveItemKey(down) {
+  const stop = statusKeyStop();
+  const row = stop?.closest('.todo-ov-item[data-draggable]');
+  if (!row) return;
+  const list = statusListOf(stop);
+  const group = [...list.querySelectorAll('.todo-ov-item[data-draggable]')].filter((candidate) => candidate.dataset.section === row.dataset.section);
+  const neighbour = group[group.indexOf(row) + (down ? 1 : -1)];
+  if (neighbour) moveStatusItem(S.view, row.dataset.todoId, neighbour.dataset.todoId, down);
+}
+// Move one item next to another of its section (by drag or Alt+↑/↓).
+function moveStatusItem(v, id, beforeId, after) {
+  const find = (key) => (v.todos?.items || []).find((item) => item.id === key);
+  const moving = find(id);
+  const target = find(beforeId);
+  if (!moving || !target || moving === target || todoIsDerived(target) || itemSection(target) !== itemSection(moving)) return;
+  const order = sortedTodos((v.todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id).filter((candidate) => candidate !== id);
+  order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
+  statusTabState(v).focus = id;
+  reorderTodos(v, order);
+}
+// On the Status tab with nothing focused, ↓ or ↑ goes into the list (as in Files).
+function statusEnterAvailable() {
+  if (!S.selected || S.taskTab !== 'status') return false;
+  const el = document.activeElement;
+  return (!el || el === document.body || el.id === 'tp-body') && !!document.querySelector('#todo-ov-list :is(.todo-ov-title, .todo-done-toggle)');
+}
+function enterStatusList() {
+  const list = document.getElementById('todo-ov-list');
+  const stop = statusStopByKey(list, statusRememberedKey(list)) || list?.querySelector(STATUS_STOPS);
+  if (stop) focusStatusStop(stop);
+}
+
+// The moves, in allCommands' grammar (not in ? one by one: its Status section sums them up).
+function statusMoveCommands() {
+  const stop = statusKeyStop();
+  const here = !!stop;
+  const out = [];
+  const add = (id, key, title, available, run) => out.push({ id: `status.${id}`, title, keybinding: key, group: 'Status', palette: false, help: false, echo: false, available, run });
+  add('down', 'ArrowDown', 'Next item', here, () => moveStatusFocus('next'));
+  add('up', 'ArrowUp', 'Previous item', here, () => moveStatusFocus('prev'));
+  add('next', 'j', 'Next item', here, () => moveStatusFocus('next'));
+  add('prev', 'k', 'Previous item', here, () => moveStatusFocus('prev'));
+  add('first', 'Home', 'First item', here, () => moveStatusFocus('first'));
+  add('last', 'End', 'Last item', here, () => moveStatusFocus('last'));
+  add('open', 'ArrowRight', 'Open', here && statusOpenKey(stop, true), () => runStatusOpenKey(true));
+  add('close', 'ArrowLeft', 'Close', here && statusOpenKey(stop, false), () => runStatusOpenKey(false));
+  const draggable = here && !!stop.closest('.todo-ov-item[data-draggable]');
+  add('moveDown', 'alt+ArrowDown', 'Move down', draggable, () => runStatusMoveItemKey(true));
+  add('moveUp', 'alt+ArrowUp', 'Move up', draggable, () => runStatusMoveItemKey(false));
+  const enter = !here && statusEnterAvailable();
+  add('enter.down', 'ArrowDown', 'Into the list', enter, enterStatusList);
+  add('enter.up', 'ArrowUp', 'Into the list', enter, enterStatusList);
+  return out;
+}
+
+// Esc in a list: from inside an item (its body, a form, a control on its line)
+// back to the item; on the item, out of the list (as Files' list), so the next
+// Esc is the page's. An open reply box, an editor and a status's reason take
+// their own Esc first (they stop it).
+function statusEscape(event) {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+  const el = event.target;
+  const list = statusListOf(el);
+  if (!list || el.closest('.status-reply-box, [data-todo-editor], .ask-always[open]') || topSurface()) return;
+  // A work item's half-set status (Blocked: on what?) is put down by the tab's own Esc.
+  if (statusWhere(list) === 'tab' && S.statusTab?.statusDraft) return;
+  const stop = statusStopOf(el);
+  event.preventDefault();
+  event.stopPropagation();
+  if (stop && el !== stop) { focusStatusStop(stop); return; }
+  list.statusLeaving = true;
+  el.blur();
+  list.statusLeaving = false;
+}
+// Where the focus was when it fell out of a list to nowhere (no new focus, no click): a
+// button it pressed was disabled while its answer was on its way. The next draw puts
+// it back; anything the person does meanwhile (a click, a focus elsewhere) forgets it.
+const STATUS_LOST = { list: null, taken: null, at: 0 };
+// Wired once per list element: the roving stop follows the focus (a click, Tab, a key), and Esc.
+function wireStatusKeys(list) {
+  if (!list || list.statusKeysWired) return;
+  list.statusKeysWired = true;
+  if (!document.statusLostWired) {
+    document.statusLostWired = true;
+    const forget = () => { STATUS_LOST.taken = null; };
+    document.addEventListener('focusin', forget);
+    document.addEventListener('pointerdown', forget, true);
+  }
+  list.addEventListener('focusout', (event) => {
+    if (event.relatedTarget || list.statusLeaving || !event.target.isConnected) return;
+    Object.assign(STATUS_LOST, { list, taken: statusFocusTake(list, event.target), at: Date.now() });
   });
   list.addEventListener('focusin', (event) => {
-    const row = event.target.closest?.('.todo-ov-item');
-    if (!row || !state()) return;
-    state().focus = row.dataset.todoId;
-    list.querySelectorAll('.todo-ov-item').forEach((el) => { el.tabIndex = el === row ? 0 : -1; });
+    const stop = statusStopOf(event.target);
+    if (!stop || !list.contains(stop)) return;
+    rememberStatusStop(list, stop);
+    roveStatus(list, stop);
   });
+  list.addEventListener('keydown', statusEscape);
 }
 
 // A waiting card's ✕: the derived Needs-you item the card shows, when it can be put off.
@@ -39563,7 +40265,7 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
           <span class="vm-icon" title="${esc(i.type)}" aria-hidden="true">${VAULT_TYPE_ICON[i.type] || VAULT_TYPE_ICON.login}</span>
           <span class="vm-main">
             <span class="vm-label">${esc(i.label)}${ownerBadge(i)}${sourceBadge(i.provenance?.source)}</span>
-            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
+            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${vaultPlaceChips(i)}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
           </span>
           <span class="vm-cols">
             <select class="vi-pol-use" aria-label="Blind use" title="${esc(POL_USE_TIP)}" ${i.canManage !== true ? 'disabled' : ''}>${['auto', 'ask'].map((v) => `<option ${i.policy?.use === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
@@ -42853,7 +43555,7 @@ function personalItemRow(item) {
   const sites = [...(item.domains || []), item.username].filter(Boolean).join(' · ');
   const attr = `data-pi="${esc(item.id)}"`;
   return `<div class="setting-row personal-row" ${attr}>
-    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span>${sites ? `<span class="personal-sites setting-muted" title="${esc(sites)}">${esc(sites)}</span>` : ''}</span></span>
+    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span><span class="personal-sites setting-muted">${sites ? `<span title="${esc(sites)}">${esc(sites)}</span>` : ''}${vaultPlaceChips(item, { dot: false })}</span></span></span>
     <span class="setting-value">${personalSharingSelects(item.sharing, attr)}${personalPeopleHtml(item.sharing, attr, item.peopleNames)}</span>
     <span class="setting-actions">
       ${item.fields?.length ? `<button type="button" class="btn sm icon-btn" ${attr} data-pi-reveal aria-label="Show ${esc(item.label)}" title="Show the secret">👁</button>` : ''}
@@ -46851,6 +47553,13 @@ const HOST_COMMANDS = [
   { id: 'files.rename', title: 'Rename', key: 'F2', group: 'Files', available: () => filesKeysHere() && !!S.filesNode?.writable, run: () => renameFilesTarget(filesProjectId()) },
   { id: 'files.nextFile', title: 'Next file', key: 'j', group: 'Files', available: () => filesFileShown(), run: () => filesStepFile(1) },
   { id: 'files.prevFile', title: 'Previous file', key: 'k', group: 'Files', available: () => filesFileShown(), run: () => filesStepFile(-1) },
+  // The Status keyboard (wiki features/task-status § Keyboard): on the focused item of the tab or the rail's card; the moves are in allCommands.
+  { id: 'status.reply', title: 'Reply', key: 'r', group: 'Status', palette: false, available: () => statusKeyReplyable(), run: () => runStatusReplyKey() },
+  { id: 'status.check', title: 'Tick, or mark as seen', key: 'x', group: 'Status', palette: false, available: () => !!statusCheckAction(statusKeyItem()?.item), run: () => runStatusCheckKey() },
+  { id: 'status.putAway', title: 'Put away', key: 'e', group: 'Status', palette: false, available: () => statusMayDismiss(statusKeyItem()?.item), run: () => runStatusPutAwayKey() },
+  { id: 'status.attachments', title: 'Open attachments', key: 'o', group: 'Status', palette: false, available: () => !!statusKeyItem()?.item.attachments?.length, run: () => runStatusAttachmentsKey() },
+  { id: 'status.nextSection', title: 'Next section', key: '}', group: 'Status', palette: false, echo: false, available: () => !!statusKeyStop(), run: () => moveStatusFocus('nextSection') },
+  { id: 'status.prevSection', title: 'Previous section', key: '{', group: 'Status', palette: false, echo: false, available: () => !!statusKeyStop(), run: () => moveStatusFocus('prevSection') },
   { id: 'nav.orgfiles', title: 'Go to Files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
   { id: 'nav.orgwiki', title: 'Go to organization Memory', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
   { id: 'nav.global', title: 'Go to organization settings', key: 'g S', ...navCommand(() => tabRoute('global')) },
@@ -46874,7 +47583,7 @@ function allCommands() {
     const d = declared.get(h.id);
     const title = h.id === 'nav.newTabLock' && NEW_TAB.mode === 'locked' ? 'Stop opening in new tabs' : d?.title || h.title;
     add({ id: h.id, title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
-      sub: h.sub, keepsNewTab: h.keepsNewTab, inPlace: h.inPlace,
+      sub: h.sub, keepsNewTab: h.keepsNewTab, inPlace: h.inPlace, ...(h.echo === false ? { echo: false } : {}),
       ...(h.palette === false ? { palette: false } : {}), ...(h.native ? { native: true } : {}), ...(h.available ? { available: h.available() } : {}) });
   }
   // The list's views (`v 1`…`v 9`) and the page's toolbar buttons (`. 1`…`. 9`).
@@ -46882,6 +47591,8 @@ function allCommands() {
   toolbarCommands().forEach(add);
   templateCommands().forEach(add);
   filesMoveCommands().forEach(add);
+  // Before the list's and the task page's: with an item of Status focused, j/k and { } walk Status (as j/k walk the rail).
+  statusMoveCommands().forEach(add);
   // Interaction grammar (host-owned, not server-declared): a list cursor on the
   // tasks/queue views; with a task page open the same keys walk between tasks. When
   // focus sits in the projects rail (g p), the same keys walk the rail instead.
@@ -47670,6 +48381,15 @@ function openHelp() {
       + row(`${key('files.restore')} · ${key('files.deleteForever')}`, 'In Trash: restore · delete forever')
       + row(key('files.edit'), 'Edit a file') + row(fmtKeys('meta+s'), 'Save an edit') + row(key('files.terminal'), 'Terminal')
       + row(`${key('files.nextFile')} / ${key('files.prevFile')}`, 'Next / previous file')],
+    // Status (the tab and the rail's card): the moves are grammar, the item's actions the registry's.
+    ['Status', `<p class="help-note">Tab goes into the list; ↓ too, on the Status tab.</p>`
+      + row('↑ ↓ · j k', 'Previous, next item') + row('Home End', 'First, last')
+      + row(`${key('status.prevSection')} / ${key('status.nextSection')}`, 'Previous / next section')
+      + row('↵ · Space', 'Open or close', 'In the rail: show in the Status tab') + row('→ / ←', 'Open, then into it / close, then up to its fold')
+      + row(key('status.reply'), 'Reply') + row(key('status.check'), 'Tick a step · mark as seen, or new')
+      + row(key('status.putAway'), 'Put away · Not now · Ignore') + row(key('status.attachments'), 'Open attachments')
+      + row(`${fmtKeys('alt+ArrowUp')} ${fmtKeys('alt+ArrowDown')}`, 'Move it up, down') + row('Tab', 'Its buttons, then out of the list')
+      + row('Esc', 'Back to the item, then out of the list')],
     ['Settings', row('{ / }', 'Previous / next section')],
   ];
   root.innerHTML = `<div class="palette-scrim" id="help-scrim"><div class="palette help-panel" role="dialog" aria-label="Keyboard shortcuts">

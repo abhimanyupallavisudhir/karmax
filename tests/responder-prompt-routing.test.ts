@@ -25,7 +25,7 @@ describe('Do-agent input routing instructions', () => {
   // for any decision, and a sub-task asked a person what its parent could.
   it('tells every agent to ask its usual route, and a person only for what only a person can give', () => {
     const prompt = assemblePrompt({ profile, role: 'do', task: task({ kind: 'human', audience: ['@creator'] }), world });
-    expect(prompt).toContain('escalate_to_human(audience, message, urgency?, headline?): ask named people');
+    expect(prompt).toContain('escalate_to_human(audience, message, urgency?, headline?, attachments?): ask named people');
     expect(prompt).toContain('only a person can give');
     expect(prompt).not.toMatch(/If you need a human decision first, use escalate_to_human/);
     expect(GLOBAL_INSTRUCTIONS).toContain('To get an answer, ask explicitly: pause with needs_input');

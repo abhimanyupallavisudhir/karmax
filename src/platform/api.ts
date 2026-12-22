@@ -9,7 +9,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
-import { isWebTarget, releaseReviewArtifacts, snapshotReviewArtifact, withReviewArtifacts } from '../store/review-artifacts.js';
+import { holdAskArtifacts, isWebTarget, readArtifactChanges, releaseReviewArtifacts, snapshotReviewArtifact, withReviewArtifacts } from '../store/review-artifacts.js';
 import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
@@ -117,7 +117,7 @@ import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type Authori
 import { isTaskAutonomy, PRESET_LABELS, TASK_AUTONOMY_FIELD, taskAutonomyTighter, type TaskAutonomy } from '../domain/autonomy.js';
 import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
 import { authorizerNominees, autoApprovalApplies, autoApprovalOf, autoApprovesNow, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
-import { defaultAgentProfile } from './readiness.js';
+import { defaultAgentProfile, projectReadiness } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
 import { setupDataNeed } from '../world/data-disk.js';
@@ -146,7 +146,6 @@ import type { BuildConnections } from '../world/environment-build-start.js';
 import { ProjectEnvironment } from '../store/project-environment.js';
 import { McpElicitations, elicitationAnswers, type McpElicitation } from './mcp-elicitations.js';
 import { AVATAR_CALL_PREFIX, afterAvatarCall, avatarCallKey, subjectKinds, type AvatarCall, type AvatarCallEnd, type AvatarCallSubject } from '../domain/avatar-calls.js';
-import { computerlessModelNeed } from '../agent/computerless.js';
 import { elicitationFields } from '../mcp/elicitation.js';
 import { baseTaskAuthority, endedTaskGrants, previousTaskGrants, taskAuthorityNow, taskGrants, tokenScopeOf } from './task-authority.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from './delegation.js';
@@ -205,7 +204,7 @@ import type { GithubActionsStatus, GithubActionsInspectOptions } from '../integr
 import { BRAND } from '../domain/brand.js';
 import { withPullRequestStates } from '../integrations/github-pr.js';
 import { canMergeAll, mergeCapableUsers } from '../integrations/github-merge-rights.js';
-import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
+import { escalatedQuestion, putTo, throughYouText, viaParent, type Via } from './sub-task-asks.js';
 import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-todos.js';
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
@@ -353,19 +352,13 @@ function principalRefOf(principal: string, kind?: 'agent' | 'human' | 'system'):
  * forks it (reading the conversation it forks). */
 const AVATAR_CALL_CAPABILITIES: Capability[] = ['task:create', 'task:read', 'task:conversation:read', 'task:conversation:fork'];
 
-/**
- * Whether an Authorizer's call to decide `subject` runs without a computer (wiki
- * features/avatars § Calling one in): deciding takes only tavya's platform
- * tools. Not an app connection, whose sign-in it may complete in a browser,
- * nor a model that cannot run without one (computerlessModelNeed: an agent
- * other than Claude, Codex or a host-served OpenCode model). Which login or
- * key a turn gets is known only then; a call that fails is made again on the
- * project's computer (settleAvatarCalls).
- */
-function decidesWithoutComputer(avatar: Pick<Avatar, 'runtime'>, subject: AvatarCallSubject | undefined): boolean {
-  if (!subject || subject.kind === 'connection') return false;
-  const runtime = avatar.runtime;
-  return !runtime?.provider || !computerlessModelNeed({ provider: runtime.provider, ...(runtime.model ? { model: runtime.model } : {}) }, { apiKey: true });
+/** Whether an Authorizer's call to decide `subject` may run without a computer
+ * at all (wiki features/avatars § Calling one in): deciding takes only tavya's
+ * platform tools. Not an app connection, whose sign-in it may complete in a
+ * browser. Whether its agent can is asked of readiness
+ * (KarmaxApi.decidesWithoutComputer). */
+function subjectDecidesWithoutComputer(subject: AvatarCallSubject | undefined): boolean {
+  return !!subject && subject.kind !== 'connection';
 }
 
 function creatorRefOf(caller: ScopedToken): PrincipalRef | undefined {
@@ -5891,7 +5884,8 @@ export class KarmaxApi {
     }
     const closureRecord = await this.askClosureRecord(task.id);
     const answeringTasks = await this.answeringTasks(task);
-    return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id),
+    const artifacts = await this.taskArtifacts(task.id, view);
+    return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id), ...(artifacts ? { artifacts } : {}),
       closures: readAskClosures(closureRecord), ...(readAsksOpenFrom(closureRecord) !== undefined ? { openFrom: readAsksOpenFrom(closureRecord) } : {}),
       answeringTasks, question, review, ...(responderAnswers ? { responderAnswers } : {}),
       ...(reader && reader.taskId !== task.id ? { notNowRoute } : {}) };
@@ -6274,8 +6268,9 @@ export class KarmaxApi {
   /** `POST /api/tasks/:id/status/seen` {ids, seen?}: mark items seen (or new again) for the caller — seen is per person. */
   async markTodosSeen(token: string, taskId: string, ids: unknown, seen = true): Promise<TodoList & { alreadySeen?: string[]; alreadyGone?: string[] }> {
     const { caller } = await this.todoTask(token, taskId, false);
+    const artifacts = await this.taskArtifacts(taskId, (await this.deps.store.taskSnapshotAsync(taskId)) ?? undefined);
     // Idempotent (wiki features/task-status § One click): items already so, or gone meanwhile, are named, not refused.
-    const { alreadySeen, alreadyGone } = await this.todos.markSeen(taskId, caller, ids, seen);
+    const { alreadySeen, alreadyGone } = await this.todos.markSeen(taskId, caller, ids, seen, artifacts);
     return { ...(await this.listTodos(token, taskId)), ...(alreadySeen.length ? { alreadySeen } : {}), ...(alreadyGone.length ? { alreadyGone } : {}) };
   }
 
@@ -6491,14 +6486,70 @@ export class KarmaxApi {
   }
 
   /**
+   * The task's Artifacts (wiki features/task-status § Artifacts): its review
+   * info's actions as its page shows them (pending ones of a running turn, each
+   * open file named by its saved copy), and when each last changed.
+   */
+  private async taskArtifacts(taskId: string, view: TaskView | undefined): Promise<TodoAskContext['artifacts']> {
+    if (!view) return undefined;
+    const shown = await withReviewArtifacts(this.deps.store, taskId, await this.deps.store.withPendingReviewInfoAsync(taskId, view));
+    const actions = shown.reviewInfo?.actions ?? [];
+    return actions.length ? { actions, changes: await readArtifactChanges(this.deps.store, taskId) } : undefined;
+  }
+
+  /**
+   * The evidence an ask carries (wiki features/task-status § Evidence on an
+   * ask), made ready for the message that asks it: checked and saved as a
+   * Status item's attachments are, by the same code and limits. Named none
+   * (`undefined`) and replacing another ask, it carries that ask's evidence
+   * over; `[]` asks without any. Each saved copy is held by the task's asks
+   * for good (holdAskArtifacts): an answered question still shows it.
+   */
+  private async askEvidence(task: TaskRecord, raw: unknown, replaces: unknown): Promise<StatusAttachment[] | undefined> {
+    if (raw === undefined || raw === null) {
+      const carried = typeof replaces === 'string' && replaces ? (await this.askMessage(task.id, replaces))?.attachments : undefined;
+      return carried?.length ? carried : undefined;
+    }
+    if (Array.isArray(raw) && !raw.length) return undefined;
+    const saved = (await this.savedTodoAttachments(task, raw)) ?? [];
+    await holdAskArtifacts(this.deps.store, task.id, savedAttachmentIds({ attachments: saved }));
+    return saved.length ? saved : undefined;
+  }
+
+  /** The message that asked a question of the card (`question:<message>`, `form:<message>:<n>`), in any agent's transcript. */
+  private async askMessage(taskId: string, itemId: string): Promise<Message | undefined> {
+    const messageId = /^(?:form|question):(.+?)(?::\d+)?$/.exec(itemId)?.[1];
+    if (!messageId || messageId === 'wait') return undefined;
+    const view = await this.deps.store.taskSnapshotAsync(taskId).catch(() => undefined);
+    return view?.messages?.find((message) => message.id === messageId)
+      ?? view?.transcripts?.flatMap((transcript) => transcript.messages).find((message) => message.id === messageId);
+  }
+
+  /**
+   * `POST /api/agent/ask-attachments` {attachments?, replaces?}: the evidence
+   * for the question the calling agent is about to ask with pause, saved now
+   * (its tool call holds the task's world), or carried from the one it replaces.
+   */
+  async askAttachments(token: string, input: { attachments?: unknown; replaces?: unknown }): Promise<{ attachments: StatusAttachment[] }> {
+    const caller = await this.require(token, 'escalate_to_human');
+    const task = caller.kind === 'agent' && caller.taskId !== '*' ? await this.deps.store.getTask(caller.taskId) : undefined;
+    if (!task) throw new CapabilityError('only a task\'s own agent attaches evidence to its questions');
+    await this.require(token, 'escalate_to_human', { projectId: task.projectId, taskId: task.id });
+    return { attachments: (await this.askEvidence(task, input.attachments, input.replaces)) ?? [] };
+  }
+
+  /**
    * One attachment of a Status item, for whoever may read the task (`POST
    * /api/tasks/:id/status/:itemId/attachment`): the gateway opens it (a
    * file's saved copy) or, for whoever may run review actions, runs it. By
-   * `target` for a file (what the page shows), else by `index`.
+   * `target` for a file (what the page shows), else by `index`. An ask's
+   * (`question:…`, `form:…`) are its message's, open, answered or not.
    */
   async statusAttachment(token: string, taskId: string, itemId: string, pick: { index?: unknown; target?: unknown }): Promise<{ task: TaskRecord; attachment: StatusAttachment }> {
     const { task, caller } = await this.todoTask(token, taskId, false);
-    const attachments = (await this.todos.item(taskId, itemId, caller)).attachments ?? [];
+    const ask = /^(?:form|question):/.test(itemId);
+    const attachments = ask ? (await this.askMessage(taskId, itemId))?.attachments ?? []
+      : (await this.todos.item(taskId, itemId, caller)).attachments ?? [];
     const attachment = typeof pick.target === 'string'
       ? attachments.find((candidate) => candidate.kind === 'open' && candidate.target === pick.target)
       : attachments[Number(pick.index)];
@@ -8088,14 +8139,22 @@ export class KarmaxApi {
    * last message already says it. The agent has seen what it wrote: a message
    * past `turnsSeen` is one it has not read, and would wake it.
    */
-  private withAgentQuestion(task: TaskRecord, view: TaskView, callerRole: string | undefined, text: string, audience: string[])
-    : { view: TaskView; role: AgentRole; message: Message } | undefined {
+  private withAgentQuestion(task: TaskRecord, view: TaskView, callerRole: string | undefined, text: string, audience: string[],
+    attachments?: Message['attachments']): { view: TaskView; role: AgentRole; message: Message } | undefined {
     const role: AgentRole = callerRole && callerRole !== 'do' && view.transcripts?.some((t) => t.role === callerRole)
       ? callerRole as AgentRole : 'do';
     const said = role === 'do' ? view.messages : view.transcripts?.find((t) => t.role === role)?.messages ?? [];
-    if (said.findLast((m) => m.role === 'agent')?.text.trim() === text.trim()) return undefined;
+    const last = said.findLast((m) => m.role === 'agent');
+    if (last?.text.trim() === text.trim()) {
+      // Already said: its evidence goes on that message, which is the question.
+      if (!attachments?.length) return undefined;
+      const message: Message = { ...last, attachments };
+      const replace = (messages: Message[]) => messages.map((candidate) => (candidate.id === last.id ? message : candidate));
+      return { view: { ...view, messages: replace(view.messages),
+        ...(view.transcripts ? { transcripts: view.transcripts.map((t) => ({ ...t, messages: replace(t.messages) })) } : {}) }, role, message };
+    }
     const message: Message = { id: `ask-${randomUUID()}`, role: 'agent', text, ts: Date.now(), asks: true,
-      ...(this.sharedConversation(task) ? { author: MAIN_AGENT, to: audience } : {}) };
+      ...(this.sharedConversation(task) ? { author: MAIN_AGENT, to: audience } : {}), ...(attachments?.length ? { attachments } : {}) };
     const next = this.withConversationMessage(view, role, message);
     const seen = view.state?.turnsSeen;
     if (role === 'do' && typeof seen === 'number' && seen >= view.messages.length)
@@ -8500,7 +8559,9 @@ export class KarmaxApi {
    */
   async escalateToHuman(
     token: string,
-    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string },
+    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string;
+      /** Evidence to decide on (pause's `attachments`), saved with the question (askEvidence). */
+      attachments?: unknown },
   ): Promise<TaskView> {
     const caller = (await this.require(token, 'escalate_to_human'));
     args = { ...args, audience: canonicalSelectors(args.audience) };
@@ -8535,6 +8596,7 @@ export class KarmaxApi {
     token: string,
     caller: ScopedToken,
     args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; ringAsk?: string;
+      replaces?: string; attachments?: unknown;
       /** Run once the ask is valid, before anything stops the asking turn (and its token). */
       beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
@@ -8548,8 +8610,10 @@ export class KarmaxApi {
       && task.lastView?.waitingFor?.kind !== 'responder') {
       if (!args.audience?.length) throw new ValidationError(unnamedAudienceError(await this.escalationTargets(task), !!task.parentTaskId));
       const audience = args.audience;
+      const evidence = await this.askEvidence(task, args.attachments, args.replaces);
       const posted = await this.postTaskMessage(token, taskId, { text: args.message, to: audience,
-        ...(args.urgency ? { urgency: args.urgency } : {}), ...(args.headline ? { headline: args.headline } : {}) });
+        ...(args.urgency ? { urgency: args.urgency } : {}), ...(args.headline ? { headline: args.headline } : {}),
+        ...(evidence ? { attachments: evidence } : {}) });
       return { ...(task.lastView as TaskView), asked: posted.notified, ...(posted.reached ? { reached: posted.reached } : {}),
         note: `Asked ${posted.notified.join(', ')} in the conversation. End your turn; their reply calls you back.${posted.note ? ` ${posted.note}` : ''}` } as TaskView;
     }
@@ -8563,14 +8627,24 @@ export class KarmaxApi {
       (await this.require(token, 'escalate_to_human', { projectId: task?.projectId, taskId }));
     if (!task) throw new Error(`no task ${taskId}`);
     const view = await this.transitionSourceView(task);
-    // Escalating a request the task is already waiting on redirects it: the
+    const waitingOn = view.waitingFor?.kind;
+    // Another task escalates only what the task put to it (wiki features/collaboration-model
+    // § Escalating): its open requests routed through or to it, which go on to these people
+    // as themselves (their Allow/Deny cards, with its note); a question the task waits on it
+    // for; or a Review it was to decide. It never stops a task at work nor replaces the wait
+    // it has (#1668: a parent's escalate of a request granted a moment before held its
+    // sub-task 19 hours on a question nobody could answer).
+    const own = caller.taskId === '*' || caller.taskId === taskId;
+    const passing = own ? undefined : await this.subTaskAsks(task, caller.taskId);
+    const asksCaller = !own && waitingOn === 'parent' && (view.waitingFor?.reviewerTask ?? task.parentTaskId) === caller.taskId;
+    const reviewing = !own && !asksCaller && view.status === 'waiting' && reviewedBy(view, caller.taskId);
+    if (!own && !passing?.count && !asksCaller && !reviewing)
+      throw new ConflictError(await this.nothingToEscalate(task, view, caller.taskId, passing?.organizationId));
+    // Escalating a question the task is already waiting on redirects it: the
     // same wait, asking other people (software-dev ≥1.27). Anything else is the
     // historical lifecycle move that stops the work and holds for input.
-    const waitingOn = view.waitingFor?.kind;
-    const redirect = this.sharedConversation(task) && (waitingOn === 'human' || waitingOn === 'parent' || waitingOn === 'responder');
-    // A parent adding its note to its sub-task's requests through it: they go
-    // to these people with it, and a sub-task still at work keeps working.
-    const passing = caller.taskId !== '*' && caller.taskId !== taskId ? await this.subTaskAsks(task, caller.taskId) : undefined;
+    const redirect = this.sharedConversation(task)
+      && (own ? waitingOn === 'human' || waitingOn === 'parent' || waitingOn === 'responder' : asksCaller);
     if (!redirect && !passing?.count && !(await this.availableStageTransitions(task, view)).some((move) => move.target === 'human'))
       throw new Error(`cannot request human input from ${stageName(view.stage)}`);
 
@@ -8596,21 +8670,30 @@ export class KarmaxApi {
     const detail = String(args.message ?? '').trim();
     if (!detail) throw new Error('message is required');
     if ([...detail].length > 4_000) throw new Error('message must be at most 4000 characters');
+    // Evidence goes with the question said in the asking task's own conversation.
+    const ownQuestion = caller.taskId === taskId;
+    if (!ownQuestion && args.attachments !== undefined && args.attachments !== null)
+      throw new ValidationError('attachments go with a question about your own task');
+    const evidence = ownQuestion ? await this.askEvidence(task, args.attachments, args.replaces) : undefined;
     await args.beforeAsking?.();
 
     let held: TaskView;
     if (!redirect && passing?.count) {
-      await this.passOnSubTaskAsks(token, task, passing, audience, { taskId: caller.taskId, note: detail, at: Date.now() });
-      return { ...view, note: `Passed ${passing.count === 1 ? 'its request' : `its ${passing.count} requests`} on to ${audience.join(', ')}.` } as TaskView;
+      // Only who is asked changes: the task keeps working, or keeps waiting on its own requests.
+      const passed = await this.passOnSubTaskAsks(token, task, passing, audience, { taskId: caller.taskId, note: detail, at: Date.now() });
+      return { ...view, note: passed.note } as TaskView;
     }
     if (redirect) {
       // The task's own agent rewording the question: its new words are said in
       // the conversation too (once, waking nobody), as the first asking was.
       const message: Message | undefined = caller.taskId === taskId ? { id: `ask-${randomUUID()}`, role: 'agent', text: detail, ts: Date.now(),
-        author: caller.participant && isParticipantKey(caller.participant) ? caller.participant : MAIN_AGENT, to: audience } : undefined;
+        author: caller.participant && isParticipantKey(caller.participant) ? caller.participant : MAIN_AGENT, to: audience,
+        ...(evidence ? { attachments: evidence } : {}) } : undefined;
+      // A task passing on the question asked of it keeps that question: its note is context.
+      const question = own ? detail : escalatedQuestion(view.waitingFor?.detail, await this.taskWords(caller.taskId), detail);
       await (await this.workflowHandle(taskId)).signal('reroute', { audience: audience.filter((selector) => !selector.startsWith('avatar:')).length
-        ? audience : [...audience, '@creator'], detail, ...(message ? { message } : {}) });
-      held = { ...view, waitingFor: { ...view.waitingFor!, kind: 'human', audience, detail } };
+        ? audience : [...audience, '@creator'], detail: question, ...(message ? { message } : {}) });
+      held = { ...view, waitingFor: { ...view.waitingFor!, kind: 'human', audience, detail: question } };
       // A sub-task's question passed on to people no longer waits on its parent,
       // which would otherwise keep being prompted to answer it (#454).
       if (waitingOn === 'parent' && task.parentTaskId) {
@@ -8620,7 +8703,7 @@ export class KarmaxApi {
       }
     } else {
       await this.stopTaskActivity(task, view, `Escalated to ${audience.join(', ')}`);
-      const asked = caller.taskId === taskId ? this.withAgentQuestion(task, view, caller.role, detail, audience) : undefined;
+      const asked = caller.taskId === taskId ? this.withAgentQuestion(task, view, caller.role, detail, audience, evidence) : undefined;
       held = await this.startTransitionReplacement(task, asked?.view ?? view, view.stage, true, { audience, detail });
       if (asked) await this.publishConversationMessage(taskId, asked.role, asked.message);
     }
@@ -8703,7 +8786,7 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
       attempt?: number;
     } = {}): Promise<boolean> {
     const attempt = opts.attempt ?? 1;
-    const computerless = role === 'decide' && attempt === 1 && decidesWithoutComputer(avatar, opts.subject);
+    const computerless = role === 'decide' && attempt === 1 && await this.decidesWithoutComputer(avatar, opts.subject);
     // A decision ends in one sentence the asking task's cards and agent show (task #1205).
     const decides = role === 'decide' ? opts.subject : undefined;
     try {
@@ -8740,6 +8823,48 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
       if (decides) await this.noteAvatarCall({ requestId: decides.id, avatarId: avatar.id, forTaskId: failure.taskId, error: message });
       return false;
     }
+  }
+
+  /**
+   * Whether an Authorizer's call to decide `subject` runs without a computer
+   * (wiki features/avatars § Calling one in): when deciding it needs no
+   * browser (subjectDecidesWithoutComputer) and the agent its fork will run
+   * can run without one on what the organization has: an API key of its own,
+   * the included model, or a login whose CLI has a login sandbox — readiness's
+   * computerless check, the one the task form shows and the turn itself
+   * enforces (computerlessModelNeed in runAgentTurn). A Claude or Codex agent
+   * on a model gateway or the compute credit's OpenRouter rail runs its CLI,
+   * which needs a computer: such a call failed every time without one, and
+   * left a Failed task behind before the call on a computer decided
+   * (tavya-error e30f388ccb4bb74f). Unsure is a computer: the call that works
+   * everywhere, only slower to start.
+   */
+  private async decidesWithoutComputer(avatar: Avatar, subject: AvatarCallSubject | undefined): Promise<boolean> {
+    if (!subjectDecidesWithoutComputer(subject)) return false;
+    try {
+      const agent = await this.avatarForkAgent(avatar);
+      const readiness = await projectReadiness({ store: this.deps.store, hosted: this.deps.hosted === true, broker: this.deps.broker,
+        configHomes: this.deps.configHomes, providerConnections: this.deps.providerConnections },
+      { organizationId: avatar.organizationId, projectId: avatar.projectId }, [agent], { computerless: true });
+      return readiness.agents[0]?.ready === true;
+    } catch (error) {
+      console.warn(`[karmax] could not tell whether Authorizer ${avatar.id} decides without a computer; it gets one:`, error);
+      return false;
+    }
+  }
+
+  /** The agent a fork of Authorizer `avatar` runs, as createTask resolves it:
+   *  its configured agent; naming no model, its source's (inheritForkAgent);
+   *  naming no harness, the project's default. */
+  private async avatarForkAgent(avatar: Avatar): Promise<Pick<AgentSpec, 'provider' | 'model'>> {
+    const spec: Partial<AgentSpec> = { ...avatar.runtime };
+    const agent = spec.model ? spec : inheritForkAgent(spec, await this.forkSourceAgent({ taskId: avatar.id, role: MAIN_AGENT }));
+    if (agent.provider) return { provider: agent.provider, ...(agent.model ? { model: agent.model } : {}) };
+    const project = await this.deps.store.getProject(avatar.projectId);
+    const profile = project ? (await this.defaultAgent('do', project)).profile : undefined;
+    const provider = (profile?.provider ?? this.deps.defaultAgentProvider ?? defaultProvider().provider) as Provider;
+    const model = profile?.model ?? defaultModel(provider);
+    return { provider, ...(model ? { model } : {}) };
   }
 
   private avatarCallSweep?: Promise<number>;
@@ -10078,27 +10203,72 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }
   }
 
-  /** A sub-task's requests through its parent `parentId` that still wait (sub-task-asks.ts). */
+  /** A sub-task's requests that still wait and were put to its parent `parentId`
+   * (sub-task-asks.ts): through it to people, or to it to grant. */
   private async subTaskAsks(task: TaskRecord, parentId: string) {
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId;
     if (!organizationId) return undefined;
     const permissions = (await new PermissionRequests(this.deps.store, organizationId).requests({ taskId: task.id, status: 'pending' }))
-      .filter((request) => request.via?.taskId === parentId);
+      .filter((request) => putTo(request, parentId));
     const credentials = (await new VaultItems(this.deps.store, this.deps.broker, undefined, organizationId).requests({ taskId: task.id, status: 'pending' }))
       .filter((request) => request.via?.taskId === parentId);
     const connections = await connectionRequestsVia(this.deps.store, task.id, parentId);
     return { organizationId, permissions, credentials, connections, count: permissions.length + credentials.length + connections.length };
   }
 
+  /** Why a task's escalate of `task` did nothing: the request it was asked is
+   * already decided ("…was already approved by Task #2's agent at …; nothing to
+   * do"), or `task` asks it nothing now. */
+  private async nothingToEscalate(task: TaskRecord, view: TaskView, parentId: string, organizationId?: string): Promise<string> {
+    const name = `Task #${task.num ?? task.id}`;
+    const decided = organizationId ? await this.decidedSubTaskAsk(task, parentId, organizationId) : undefined;
+    const waits = view.status === 'waiting' ? 'it waits on something else, which stays as it is' : `it is ${view.status === 'active' ? 'working' : view.status}`;
+    return decided
+      ? `${name}'s request ${decided}; nothing to do: nothing was escalated, and ${name} asks you nothing now (${waits}).`
+      : `${name} asks you nothing now (${waits}); nothing was escalated. To tell it something, use message_agent.`;
+  }
+
+  /** The latest of `task`'s requests put to `parentId` that is no longer open, in
+   * words: "preq_… for permission to … was already approved by X at T". */
+  private async decidedSubTaskAsk(task: TaskRecord, parentId: string, organizationId: string): Promise<string | undefined> {
+    const at = (time: number | undefined) => time ? ` at ${new Date(time).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+    const ended = (request: { status: string; resolution?: { at: number }; withdrawn?: { at: number } }) =>
+      request.status !== 'pending' ? request.resolution?.at ?? request.withdrawn?.at ?? 0 : -1;
+    const permission = (await new PermissionRequests(this.deps.store, organizationId).requests({ taskId: task.id }))
+      .filter((request) => putTo(request, parentId) && ended(request) >= 0).sort((a, b) => ended(b) - ended(a))[0];
+    const credential = (await new VaultItems(this.deps.store, this.deps.broker, undefined, organizationId).requests({ taskId: task.id }))
+      .filter((request) => request.via?.taskId === parentId && ended(request) >= 0).sort((a, b) => ended(b) - ended(a))[0];
+    if (!permission && !credential) return undefined;
+    if (permission && (!credential || ended(permission) >= ended(credential)))
+      return `${permission.id} for permission to ${(await this.permissionAskOf(permission, 'its agent', { ids: true })).grant} was already `
+        + `${await decidedText(this.deps.store, permission)}${at(ended(permission))}`;
+    return `${credential!.id} for a credential was already ${await decidedText(this.deps.store, credential!)}${at(ended(credential!))}`;
+  }
+
+  /** "Task #12", or its id. */
+  private async taskWords(taskId: string): Promise<string> {
+    const task = await this.deps.store.getTask(taskId).catch(() => undefined);
+    return `Task #${task?.num ?? taskId}`;
+  }
+
   /** Address a sub-task's requests through its parent to the people (and, for
-   * permissions, Authorizers) the parent named, with its note. */
+   * permissions, Authorizers) the parent named, with its note: the requests
+   * themselves, each checked still open in the transaction that passes it on.
+   * One decided meanwhile is left as it is and said so; none left open is a 409. */
   private async passOnSubTaskAsks(token: string, task: TaskRecord, asks: NonNullable<Awaited<ReturnType<KarmaxApi['subTaskAsks']>>>,
-    audience: string[], via: Via) {
+    audience: string[], via: Via): Promise<{ passed: number; note: string }> {
     const people = audience.filter((selector) => !selector.startsWith('avatar:'));
     const recipients = people.length ? await this.deps.store.humanAudience(task.id, people) : [];
     const avatarIds = audience.filter((selector) => selector.startsWith('avatar:')).map((selector) => selector.slice(7));
     if (!recipients.length && !avatarIds.length && (asks.credentials.length || asks.connections.length))
       throw new ValidationError('Name the people or an Authorizer to pass its requests on to.');
+    let passed = 0;
+    const decided: string[] = [];
+    // Decided between reading it open and passing it on: as it ended, never asked again.
+    const settled = async (error: unknown, words: () => Promise<string | undefined>) => {
+      if (!(error instanceof ConflictError)) throw error;
+      decided.push((await words()) ?? error.message);
+    };
     // An Authorizer named decides its credential and app requests too; one it
     // cannot decide is refused, saying why (the parent then names people).
     if (avatarIds.length) {
@@ -10107,7 +10277,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }
     const service = new PermissionRequests(this.deps.store, asks.organizationId);
     for (const pending of asks.permissions) {
-      const request = await service.passOn(pending.id, { audience, recipients, avatarRecipients: avatarIds, via });
+      let request: PermissionRequest;
+      try {
+        request = await service.passOn(pending.id, { audience, recipients, avatarRecipients: avatarIds, via });
+      } catch (error) {
+        await settled(error, async () => {
+          const now = (await service.requests({ taskId: task.id })).find((request) => request.id === pending.id);
+          return now && `${now.id} was already ${await decidedText(this.deps.store, now)}`;
+        });
+        continue;
+      }
+      passed++;
       const event = { taskId: task.id, type: 'permission.approval-requested', ts: via.at, payload: {
         requestId: request.id, ask: (await this.permissionAskOf(request, 'its agent')).question, role: request.role, capabilities: request.capabilities, projectIds: request.projectIds,
         audience: request.audience, recipients: request.recipients, avatarRecipients: request.avatarRecipients,
@@ -10119,9 +10299,23 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }
     const vault = new VaultItems(this.deps.store, this.deps.broker, undefined, asks.organizationId);
     if (people.length) {
-      for (const pending of asks.credentials) await vault.passOn(pending.id, people, via);
-      for (const pending of asks.connections) await passOnConnectionRequest(this.deps.store, pending.id, people, via);
-    }
+      for (const pending of asks.credentials) {
+        try { await vault.passOn(pending.id, people, via); passed++; } catch (error) {
+          await settled(error, async () => {
+            const now = (await vault.requests({ taskId: task.id })).find((request) => request.id === pending.id);
+            return now && `${now.id} was already ${await decidedText(this.deps.store, now)}`;
+          });
+        }
+      }
+      for (const pending of asks.connections) {
+        if (await passOnConnectionRequest(this.deps.store, pending.id, people, via)) passed++;
+        else decided.push(`${pending.id} was already settled`);
+      }
+    } else passed += asks.credentials.length + asks.connections.length;
+    const name = `Task #${task.num ?? task.id}`;
+    if (!passed && decided.length) throw new ConflictError(`${name}'s request ${decided.join('; ')}; nothing to do: nothing was escalated.`);
+    return { passed, note: `Passed ${passed === 1 ? 'its request' : `its ${passed} requests`} on to ${audience.join(', ')}, with your note; `
+      + `their answer goes to ${name}, which keeps working or waiting as it was.${decided.length ? ` Left as decided: ${decided.join('; ')}.` : ''}` };
   }
 
   /** Tell a sub-task's parent's agent of a request that came through it
@@ -12738,6 +12932,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
      *  wiki planned/assistant §3): the message is attributed to them. Honoured
      *  only for a system caller; never read from a request. */
     onBehalfOf?: string;
+    /** An agent's question's evidence, already saved (escalate_to_human); never read from a request. */
+    attachments?: Message['attachments'];
   }): Promise<{ message?: SentMessage; notified: string[]; continuedIn?: TaskLink; reached?: string[]; note?: string }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
@@ -12832,7 +13028,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       // Own-agent messages are its words, not input to itself; everything else is
       // a follow-up the workflow routes by `to`.
       message = (await this.deliverSignal('message_agent', token, taskId, SIG.followUp, text, undefined, input.images, input.files,
-        undefined, undefined, { ...authorFields, ...(to !== undefined ? { to } : {}) }));
+        undefined, undefined, { ...authorFields, ...(to !== undefined ? { to } : {}),
+          ...(ownAgent && input.attachments?.length ? { attachments: input.attachments } : {}) }));
     }
     const people = (to ?? []).filter((selector) => !selector.startsWith(AGENT_SELECTOR));
     const humans = people.filter((selector) => !selector.startsWith('avatar:'));
@@ -13236,7 +13433,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   private async deliverSignal(tool: 'signal_task' | 'message_agent', token: string, taskId: string, signal: string, text?: string, role?: string, images?: ImageRef[], files?: FileRef[], attemptChoice?: { otherAttempts?: 'keep' | 'cancel'; saveOtherAttemptsDefault?: boolean }, receivedAt?: { monoMs: number; wallMs: number },
     /** Shared-conversation fields of a follow-up: who says it and to whom. */
-    addressed?: Partial<Pick<Message, 'role' | 'author' | 'authorLabel' | 'to'>>): Promise<SentMessage | undefined> {
+    addressed?: Partial<Pick<Message, 'role' | 'author' | 'authorLabel' | 'to' | 'attachments'>>): Promise<SentMessage | undefined> {
     receivedAt ??= (await timingEnabled(this.deps.store)) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
     // Any reference (wiki features/task-references); a missing task is refused after the capability check, as before.
     let scopedTask: TaskRecord | undefined, missing: unknown;
@@ -13516,6 +13713,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         // through a browser or a delegated agent. task:signal was checked above;
         // Review revalidates the selected reviewer before accepting this intent.
         await handle.signal(signal, { userId: caller.humanSubject.userId });
+      } else if (signal === SIG.confirm) {
+        // Who confirmed, named in the conversation when it passes another
+        // task's agent holding the Review (ConfirmLayer.live, #1629).
+        const by = (await this.speaker(caller, scopedTask?.projectId)).authorLabel;
+        await handle.signal(signal, ...(by ? [{ by }] : []));
       } else {
         await handle.signal(signal);
         // Interrupt expensive waiting-world maintenance after Temporal accepts

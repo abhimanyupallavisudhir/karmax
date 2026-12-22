@@ -416,6 +416,9 @@ export interface World {
   /** Start (or reconnect to) the provider's desktop stack and return its
    * authenticated noVNC viewer. Present only for desktop-flavor worlds. */
   desktopSession?(): Promise<WorldDesktopSession>;
+  /** See and control that screen (wiki features/computer-use): the provider's
+   * own controls. Present only for desktop-flavor worlds. */
+  desktop?(): import('./desktop-control.js').DesktopControl;
   /** Add another checkout (another branch, hence another PR) to this world and
    * return the updated handle. The world mutates its own handle too, so a
    * caller holding the live world sees the new checkout immediately. */

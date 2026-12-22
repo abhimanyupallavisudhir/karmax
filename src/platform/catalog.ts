@@ -288,6 +288,7 @@ export const PLATFORM_API_CATALOG = {
     'POST /api/agent/github/request (the github tool: body {method, path, body?}: GitHub\'s REST path, decided by tavya\'s authorization; see the tool for capabilities)',
     'POST|PUT /api/agent/github/release-asset?repository=<owner>/<name>&release=<id>&name=<file name>&label? (raw body streamed to GitHub, Content-Length required, up to 2 GiB; github:releases:write and write reach)',
     'POST /api/agent/resource-candidates (calling task inferred from its token)',
+    'POST /api/agent/ask-attachments (body {attachments}: saves the evidence of an ask from the calling task\'s world; pause does it)',
     'POST /api/agent/environment-changes {setup?, install?: {<repository>: [...]}, boot?, why?, now?} (propose_environment_change; runs each new command in the calling task\'s world first)',
     'POST /api/agent/escalate (calling task inferred from its token, or taskId of a sub-task whose request you redirect; body {taskId?, audience?, message, urgency?: low|normal|high|critical}; on a task already waiting it redirects the request; no audience asks the task\'s Responder route)',
     'POST /api/agent/notify (calling task inferred from its token; body {to: [agent:<key> | person/team/Authorizer selector], message, urgency?}; people are notified now, the task\'s agents are called when your turn ends)',

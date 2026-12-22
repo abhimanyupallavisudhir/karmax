@@ -11,7 +11,7 @@ import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provi
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
   PRIORITY_NAMES, compactSearch, compactOrganizationSearch, compactTags, normalizePlatformPath, normalizeRequestBody,
-  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, TURN_CREDENTIALS, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
+  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, ASK_EVIDENCE, ASK_ATTACHMENTS, TURN_CREDENTIALS, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   type CompactTask,
 } from './platform-request.js';
 import os from 'node:os';
@@ -28,6 +28,15 @@ import { historyTime } from './task-history.js';
 
 /** Which version of a wiki a tool call reads: another task's, as `?task=` names it. */
 type WikiVersion = { task?: string; attempt?: number };
+/** An open or run action as create_review_info takes it: a Status item's attachment, or an ask's evidence. */
+const EVIDENCE_ACTION = z.object({
+  kind: z.enum(['open', 'run']),
+  label: z.string().describe('Short name people see.'),
+  target: z.string().optional().describe('open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.'),
+  command: z.string().optional().describe('run: the shell command executed in your world.'),
+  server: z.boolean().optional().describe('run: a long-lived server (stream logs + Stop).'),
+  openUrls: z.array(z.string()).optional().describe('run: URLs to open once it is up.'),
+});
 const wikiSelector = (version?: WikiVersion) => (version?.task ? { task: version.task, ...(version.attempt ? { attempt: version.attempt } : {}) } : {});
 import { paths } from '../config/paths.js';
 import { continuedReply } from '../domain/forks.js';
@@ -107,7 +116,7 @@ export interface PlatformOps {
   signalTask(taskId: string, signal: string, text?: string, role?: string, otherAttempts?: 'keep' | 'cancel', saveOtherAttemptsDefault?: boolean): Promise<void>;
   messageAgent(taskId: string, text: string, role?: string): Promise<string>;
   stopAgent(taskId: string, agent: string): Promise<unknown>;
-  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string }): Promise<unknown>;
+  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string; attachments?: unknown }): Promise<unknown>;
   withdrawAsk(a: { id: string; reason?: string }): Promise<unknown>;
   notify(a: { to?: string[]; message: string; urgency?: Urgency; headline?: string; agents?: AgentSpec[] }): Promise<unknown>;
   requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency }): Promise<unknown>;
@@ -662,7 +671,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Audience selectors: authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
         'Discover valid choices with platform_request GET /api/agent/escalation-targets. ' +
         'urgency orders the human\'s inbox and decides whether their device alerts them: use high only when the ' +
-        'person is genuinely blocking progress, and critical only for something that goes wrong if it waits. ' + ASK_ONCE,
+        'person is genuinely blocking progress, and critical only for something that goes wrong if it waits. ' + ASK_EVIDENCE + ' ' + ASK_ONCE,
       inputSchema: {
         // Required, but checked by the platform, whose refusal lists who can be asked.
         audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Authorizer selectors; any of them may answer.'),
@@ -670,6 +679,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
         headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
+        attachments: z.array(EVIDENCE_ACTION).max(20).optional().describe(ASK_ATTACHMENTS),
       },
     },
     async (a) => wrap(async () => (await ops.escalateToHuman({ ...a, audience: a.audience ?? [] }))),
@@ -707,10 +717,10 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'escalate',
     {
       description:
-        'Redirect a request you received but cannot answer yourself to people who can — the question you were asked ' +
-        'as a Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app ' +
-        'requests that came through you go to them with your note, the context they lack. The request waits for them instead; ' +
-        'your own work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
+        'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as ' +
+        'a Responder, or a sub-task\'s request routed to you (pass its task_id). Its open requests go to them as ' +
+        'themselves (Allow/Deny), with your note; neither it nor you is stopped. One already decided is answered ' +
+        '"already …; nothing to do". Audience selectors as for notify (people, teams, Authorizers).',
       inputSchema: {
         to: z.array(z.string()).min(1).max(32),
         note: z.string().trim().min(1).max(4_000),
@@ -821,7 +831,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     },
   }, async ({ taskId, trigger }) => wrap(async () => (await ops.addFollowUpTrigger(taskId, trigger))));
   server.registerTool('update_status', {
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world (the evidence for a decision you ask goes on the ask: attachments on pause or escalate_to_human; your finished work's, in Artifacts: create_review_info). now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     inputSchema: {
       taskId: z.string().describe(`Usually your own task. ${TASK_REF}`),
       now: z.string().optional().describe('The line at the top of the card (≤120 characters); "" clears it. It stands until the task\'s state changes.'),
@@ -836,14 +846,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         task: z.string().optional().describe(STATUS_ITEM_TASK),
         group: z.string().optional().describe('info only: a sub-section, e.g. "Trade-offs".'),
         done: z.boolean().optional().describe('you: ticked. work: same as status done.'),
-        attachments: z.array(z.object({
-          kind: z.enum(['open', 'run']),
-          label: z.string().describe('Short name people see.'),
-          target: z.string().optional().describe('open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.'),
-          command: z.string().optional().describe('run: the shell command executed in your world.'),
-          server: z.boolean().optional().describe('run: a long-lived server (stream logs + Stop).'),
-          openUrls: z.array(z.string()).optional().describe('run: URLs to open once it is up.'),
-        })).optional().describe('Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.'),
+        attachments: z.array(EVIDENCE_ACTION).optional().describe('Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.'),
         delete: z.boolean().optional(),
       })).optional(),
     },
