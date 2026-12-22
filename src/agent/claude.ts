@@ -1384,8 +1384,18 @@ export function jsonSchemaToZodShape(zod: any, schema: any): Record<string, any>
  * message, with our uuid, as the harness consumes it. A message sent while the agent
  * works joins the running model turn and is never named in an assistant frame's
  * `user_message_uuids`; without this receipt the turn waited out the whole settle
- * grace after the agent had finished (#438). */
-export const CLAUDE_EXTRA_ARGS: Record<string, string | null> = { 'replay-user-messages': null };
+ * grace after the agent had finished (#438).
+ *
+ * `allow-account-switch`: the login that runs a turn is tavya's choice (the
+ * scheduler's; `carryClaudeSession` brings the session to it), so Claude Code
+ * is told to resume a session another account started instead of refusing it
+ * ("This session was started with another account…"). On 2026-12-22 `claude -p`
+ * refused such a session on 2.1.348 and 2.1.354 alike, a rollout on Anthropic's
+ * side, while the SDK's entrypoint still resumed it; without the flag that
+ * rollout reaching the SDK would stop every carried turn. tavya never runs
+ * Claude Code on a Console API key (the login rail empties `ANTHROPIC_API_KEY`),
+ * the other switch the flag lets through. */
+export const CLAUDE_EXTRA_ARGS: Record<string, string | null> = { 'replay-user-messages': null, 'allow-account-switch': null };
 
 /** How the SDK hands Claude Code the MCP servers. By default (`argv`) a host that
  * spawns Claude Code itself, as karmax does, puts them on its command line, where
