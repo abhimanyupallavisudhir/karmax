@@ -2242,6 +2242,8 @@ export interface ChildTaskSummary {
   /** It is the parent's pull request of this checkout (SPEC §11.1), not a sub-task; `target` is where it lands,
    *  `pr` the provider's pull request it opened. */
   pullRequest?: { checkout: string; target?: string; pr?: Pick<TaskPullRequest, 'number' | 'url'> & Partial<Pick<TaskPullRequest, 'merged' | 'state'>> };
+  /** A pull request of its own in Review: its Confirm as the reader may send it (`TaskView.humanSignals`). */
+  humanSignals?: TaskView['humanSignals'];
 }
 
 /** A task in a fork lineage, as the Agent forks and Forked from panels show it;
@@ -2315,6 +2317,11 @@ export interface TaskView {
    * on: projected by the gateway until the workflow publishes its next view,
    * so the button it answered does not come back meanwhile (pramana#111). */
   acceptedAction?: { name: string; at: number };
+  /** Its Confirm and Open PR while it waits on people, as the reader may send them
+   * (the `confirmation` rule their route asks; projected per reader, never by
+   * workflows): `allow`, whom it waits on, and `asMaintainer` when the reader
+   * may only as a maintainer of its project (#1704). */
+  humanSignals?: Partial<Record<'confirm' | 'openPr', { allow: boolean; waitingOn?: string; asMaintainer?: true }>>;
   /** Messages said while the task could not take them, oldest first: each is
    * delivered when it can (wiki features/queued-messages). Projected by the
    * platform; workflows never see them. */

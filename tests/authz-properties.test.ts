@@ -915,12 +915,14 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
   }, 600_000);
 
   /**
-   * 5d. Shown = works for a task waiting on people (decide-request `confirmation`): for every reader, the to-do
-   * list's question (`mayDecide`) is what Confirm (in Review) or Open PR (a hold) then does, and explain agrees.
+   * 5d. Shown = works for a task waiting on people (decide-request `confirmation`): for every reader, the task
+   * view's Confirm (in Review) or Open PR (a hold) — `humanSignals` — is what the signal then does, and explain
+   * agrees; the to-do list's question (`mayDecide`) is the same Confirm in Review, and in a hold who it asks
+   * (a question stays with them: #1704).
    */
-  it.skipIf(postgres)('5d. "shown" equals "works": a task waiting on people — the question\'s mayDecide is what Confirm or Open PR does', async () => {
+  it.skipIf(postgres)('5d. "shown" equals "works": a task waiting on people — its Confirm or Open PR, and its question, are what the routes do', async () => {
     const s = await services(open);
-    let judged = 0, answered = 0;
+    let judged = 0, answered = 0, asMaintainer = 0;
     await fc.assert(fc.asyncProperty(worldSpec, waitShape, async (spec, shape) => {
       const world = await buildWorld(s, spec);
       const { task, publish, projectId } = await waitingTask(s, world, shape);
@@ -932,21 +934,27 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
         if (!todos) continue; // a task it cannot read
         const question = todos.items.find((item: any) => item.wait && item.kind === 'question') as any;
         expect(question, reader.label).toBeTruthy();
+        const shown = (await s.api.getTaskView(reader.token, task.id))?.humanSignals?.[shape.signal];
+        expect(shown, reader.label).toBeTruthy();
+        const principal = await s.engine.principalOf(record, reader.token);
+        const answers = await s.engine.authorize(principal, { kind: 'decide-request', type: 'confirmation', verb: 'approve',
+          organizationId: world.organizationId, request: { taskId: task.id }, signal: shape.signal === 'confirm' ? 'confirm' : 'answer' } as never);
         const outcome: 'done' | Error = await s.api.signalTask(reader.token, task.id, shape.signal).then(() => 'done' as const, (error: Error) => error);
         if (outcome !== 'done') expect(outcome instanceof CapabilityError, `${reader.label}: ${outcome.message}`).toBe(true);
-        expect(question.mayDecide, `${reader.label} (${JSON.stringify(shape)}): shown ${question.mayDecide}, ${shape.signal} ${outcome === 'done' ? 'done' : outcome.message}`)
+        expect(shown!.allow, `${reader.label} (${JSON.stringify(shape)}): shown ${JSON.stringify(shown)}, ${shape.signal} ${outcome === 'done' ? 'done' : outcome.message}`)
           .toBe(outcome === 'done');
-        if (!question.mayDecide && outcome !== 'done' && /waiting on/i.test(outcome.message)) expect(question.waitingOn).toBeTruthy();
-        const principal = await s.engine.principalOf(record, reader.token);
+        expect(question.mayDecide, `${reader.label} question`).toBe(answers.allow);
+        if (!shown!.allow && outcome !== 'done' && /waits? on/i.test(outcome.message)) expect(shown!.waitingOn).toBeTruthy();
         await publish();
         const explained = await s.engine.authorize(principal, { kind: 'decide-request', type: 'confirmation', verb: 'approve',
           organizationId: world.organizationId, request: { taskId: task.id }, signal: shape.signal } as never);
         expect(explained.allow, `${reader.label} explain`).toBe(outcome === 'done');
         if (outcome === 'done') answered++;
+        if (shown!.asMaintainer) asMaintainer++;
         judged++;
       }
     }), options(name, 20));
-    process.stderr.write(`[authz properties ${name}] 5d: ${judged} readers of waits on people (${answered} answered)\n`);
+    process.stderr.write(`[authz properties ${name}] 5d: ${judged} readers of waits on people (${answered} answered, ${asMaintainer} as maintainers)\n`);
     expect(answered).toBeGreaterThan(0);
   }, 600_000);
 
@@ -1643,26 +1651,68 @@ describe('who decides an app\'s question and a task\'s wait (fixed examples)', (
     } finally { await gateway.close(); }
   }, 120_000);
 
-  it('a maintainer the wait does not name is refused Confirm, told who can', async () => {
+  it('a maintainer the wait does not name confirms it as a maintainer, recorded so; a developer and the maintainer\'s agent are refused', async () => {
     const s = await services(() => storeBackends[0]!.open());
     const world = await buildWorld(s, twoPeople());
     const [maintainer, dev] = [world.people[1]!, world.people[2]!];
     s.store.connectUserNames(() => [{ id: dev, name: 'Dana Dev' }, { id: maintainer, name: 'Max Maintainer' }]);
+    // Waits on the maintainer: the developer is below maintainer, so is told what is missing and who can.
+    const theirs = await waitingTask(s, world, { creator: 1, signal: 'confirm', audience: ['@creator'] });
+    const devSession = await world.session(dev, world.projects[0]);
+    await expect(s.api.signalTask(devSession, theirs.task.id, 'confirm'))
+      .rejects.toThrow(/^It waits on Max Maintainer\. To confirm it for them, you need to be a maintainer of this project; .*Max Maintainer.* can\.$/);
+    const devView = (await s.api.getTaskView(devSession, theirs.task.id))!;
+    expect(devView.humanSignals?.confirm).toEqual({ allow: false, waitingOn: 'Max Maintainer' });
+    // Waits on Dana: her maintainer confirms it in one step, shown as such first.
     const { task, publish } = await waitingTask(s, world, { creator: 2, signal: 'confirm', audience: ['@creator'] });
     const session = await world.session(maintainer, world.projects[0]);
-    await expect(s.api.signalTask(session, task.id, 'confirm')).rejects.toThrow('This is waiting on Dana Dev; only they can answer it.');
-    const question = (await s.api.listTodos(session, task.id)).items.find((item: any) => item.wait) as any;
-    expect(question).toMatchObject({ mayDecide: false, waitingOn: 'Dana Dev' });
+    const view = (await s.api.getTaskView(session, task.id))!;
+    expect(view.humanSignals?.confirm).toEqual({ allow: true, waitingOn: 'Dana Dev', asMaintainer: true });
+    const review = (await s.api.listTodos(session, task.id)).items.find((item: any) => item.kind === 'review') as any;
+    expect(review).toMatchObject({ mayDecide: true, asMaintainer: true, waitingOn: 'Dana Dev' });
     const principal = (await s.engine.principal(session))!;
     const explained = await s.engine.explain(principal, await s.engine.authorize(principal, { kind: 'decide-request', type: 'confirmation', verb: 'approve',
       organizationId: world.organizationId, request: { taskId: task.id } } as never));
-    expect(explained).toMatchObject({ allow: false, whoCanGrant: 'Dana Dev' });
-    expect(explained.text).toMatch(/Task #\d+ doesn't wait on you → refused; Dana Dev can allow it\.$/);
-    // The maintainer's agent stands in for them, so it is refused alike; Dana's own session confirms.
+    expect(explained).toMatchObject({ allow: true });
+    // The maintainer's agent stands in for them only where they are named: never by rank.
     const agent = (await turnToken(s, world, world.tasks.find((t) => t.person === maintainer)!.id)).token;
-    await publish();
     await expect(s.api.signalTask(agent, task.id, 'confirm')).rejects.toThrow('This is waiting on Dana Dev; only they can answer it.');
     await publish();
-    await expect(s.api.signalTask(await world.session(dev, world.projects[0]), task.id, 'confirm')).resolves.toBeUndefined();
+    await expect(s.api.signalTask(session, task.id, 'confirm')).resolves.toBeUndefined();
+    // Recorded as the maintainer's decision for those it waited on; landing still merges as Dana (#1112: github-pr.test.ts).
+    expect((await s.store.eventsSince(task.id, 0)).filter((event) => event.type === 'task.confirmation-voted').at(-1)?.payload)
+      .toMatchObject({ userId: maintainer, audience: ['@creator'], satisfied: true, asMaintainer: true });
+    expect((await s.store.eventsSince(task.id, 0)).filter((event) => event.type === 'task.transition-requested').at(-1)?.payload)
+      .toMatchObject({ signal: 'confirm', by: `user:${maintainer}`, person: `user:${maintainer}` });
+  }, 60_000);
+
+  it('a person whose authority over the project is a site-wide grant, not a membership, confirms as a maintainer would', async () => {
+    const s = await services(() => storeBackends[0]!.open());
+    const world = await buildWorld(s, twoPeople());
+    const dev = world.people[2]!;
+    // The operator: God everywhere, a member of no organization here (the owner on Niṣāda's tasks, #1704).
+    const operator = unique('op');
+    await s.authorization.grant('system:test', { principalId: `user:${operator}`, scopeKey: 'global', profileId: 'god' });
+    expect(await s.store.organizationMembership(world.organizationId, operator)).toBeFalsy();
+    s.store.connectUserNames(() => [{ id: dev, name: 'Dana Dev' }]);
+    const { task } = await waitingTask(s, world, { creator: 2, signal: 'confirm', audience: ['@creator'] });
+    const session = await world.session(operator, world.projects[0]);
+    expect((await s.api.getTaskView(session, task.id))!.humanSignals?.confirm).toEqual({ allow: true, waitingOn: 'Dana Dev', asMaintainer: true });
+    await expect(s.api.signalTask(session, task.id, 'confirm')).resolves.toBeUndefined();
+    expect((await s.store.eventsSince(task.id, 0)).filter((event) => event.type === 'task.confirmation-voted').at(-1)?.payload)
+      .toMatchObject({ userId: operator, asMaintainer: true });
+  }, 60_000);
+
+  it('a question stays with the people it asks: a maintainer may open the held proposal, not answer for them', async () => {
+    const s = await services(() => storeBackends[0]!.open());
+    const world = await buildWorld(s, twoPeople());
+    const [maintainer, dev] = [world.people[1]!, world.people[2]!];
+    s.store.connectUserNames(() => [{ id: dev, name: 'Dana Dev' }, { id: maintainer, name: 'Max Maintainer' }]);
+    const { task } = await waitingTask(s, world, { creator: 2, signal: 'openPr', audience: ['@creator'] });
+    const session = await world.session(maintainer, world.projects[0]);
+    const question = (await s.api.listTodos(session, task.id)).items.find((item: any) => item.wait) as any;
+    expect(question).toMatchObject({ mayDecide: false, waitingOn: 'Dana Dev' });
+    expect((await s.api.getTaskView(session, task.id))!.humanSignals?.openPr).toEqual({ allow: true, waitingOn: 'Dana Dev', asMaintainer: true });
+    await expect(s.api.signalTask(session, task.id, 'openPr')).resolves.toBeUndefined();
   }, 60_000);
 });

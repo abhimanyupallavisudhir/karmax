@@ -1660,6 +1660,8 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 }
 .todo-done-toggle:hover { color: var(--ink); }
 .todo-alldone { display: flex; align-items: center; gap: 8px; }
+/* A Review waiting on others that the reader may confirm as a maintainer (#1704): one muted line, ellipsed on a phone. */
+.confirm-as-maintainer { display: block; align-self: center; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-12); }
 .todo-card .todo-list + .todo-alldone, .todo-card .todo-done-toggle + .todo-alldone, .todo-card .todo-group + .todo-alldone { margin-top: 8px; }
 .todo-alldone-text { color: var(--merged); font-size: var(--fs-13); font-weight: 600; }
 .todo-alldone-text::before { content: '✓ '; }
