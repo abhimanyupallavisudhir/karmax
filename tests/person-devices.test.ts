@@ -739,6 +739,45 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     expect((await devices.stepText('nisada', 'computer-browser', { cause: 'away' })).command).toBe('tavya relay --account nisada@example.com');
   });
 
+  it('tavya’s browser: the step names the desktop app for its people (no command), the CLI’s exact command for CLI users, both when not known', () => {
+    const step = (args: { app?: 'cli' | 'desktop'; appVersion?: string; cliVersion?: string } = {}) => deviceStepText({ kind: 'computer-browser', cause: 'away',
+      selector: 'nisada', name: 'Niṣāda', email: 'nisada@example.com', severalAccounts: true, ...args });
+    const app = step({ app: 'desktop', appVersion: '1.2.0' });
+    expect(app).toEqual({ title: 'Open tavya’s browser on your computer',
+      how: 'In the tavya app, signed in as **Niṣāda** (nisada@example.com), tick **Open tavya’s browser** in its menu (the tavya icon in the menu bar or system tray).\n\n'
+        + 'It opens a Chrome window of its own for your agents (sign in to sites there as you would). Closing it stops it.' });
+    expect(app.how).not.toMatch(/tavya relay|terminal/);
+    // An app from before it could open the browser updates first (it updates itself; the menu says when).
+    expect(step({ app: 'desktop', appVersion: '1.1.0' }).how).toContain('update it first (its menu → **Check for updates…**), then tick **Open tavya’s browser**');
+    expect(step({ app: 'cli', cliVersion: '1.9.0' })).toMatchObject({ command: 'tavya relay --account nisada' });
+    expect(step({ app: 'cli', cliVersion: '1.9.0' }).how).not.toContain('tavya app');
+    const unknown = step();
+    expect(unknown.command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    expect(unknown.how).toMatch(/^In the tavya app, signed in as \*\*Niṣāda\*\* \(nisada@example\.com\), tick \*\*Open tavya’s browser\*\* .* Or in a terminal:\n\n```\nnpm install -g @tavya\/cli@latest && tavya relay --account nisada\n```/s);
+  });
+
+  it('the step follows the program the person opens tavya’s browser with: its sign-in, else their relay’s', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    // The desktop app's relay is all tavya has seen: the step is the app's.
+    await devices.offline(relayDevice({ userId: 'nisada', version: 'desktop 1.1.0', label: 'Laptop' }));
+    let step = await devices.stepText('nisada', 'computer-browser', { cause: 'never' });
+    expect(step.command).toBeUndefined();
+    expect(step.how).toContain('update it first');
+    // Its browser connected from the app 1.2.0 (the app's sign-in says so).
+    await devices.offline({ user: 'nisada', kind: 'computer-browser', version: '1.2.0', app: 'desktop' });
+    step = await devices.stepText('nisada', 'computer-browser', { cause: 'away' });
+    expect(step.command).toBeUndefined();
+    expect(step.how).toContain('tick **Open tavya’s browser**');
+    expect(step.how).not.toContain('update it first');
+    // Then from `tavya relay` (CLI 1.10.0): its exact command, with the account.
+    await devices.offline({ user: 'nisada', kind: 'computer-browser', version: '1.10.0', app: 'cli' });
+    expect((await devices.stepText('nisada', 'computer-browser', { cause: 'away' })).command).toBe('tavya relay --account nisada@example.com');
+    // A browser recorded before the app could open one (no program said) was the CLI's.
+    await devices.offline({ user: 'nisada', kind: 'computer-browser', version: '1.9.0' });
+    expect((await devices.stepText('nisada', 'computer-browser', { cause: 'away' })).command).toBe('tavya relay --account nisada@example.com');
+  });
+
   it('reads the relay hello strings the hub stores: CLI service, CLI in the foreground, the desktop app', () => {
     const seen = (version: string) => relayDevice({ userId: 'nisada', version, label: 'Laptop' });
     expect(seen('cli 1.5.0 service')).toEqual({ user: 'nisada', kind: 'computer', version: '1.5.0', app: 'cli', label: 'Laptop' });

@@ -11,7 +11,9 @@
 // vault fills and receipts are the same code. Unlike the extension it can work on pages Chrome forbids
 // every extension to script (the Chrome Web Store and its developer console).
 //
-// Plain JavaScript, Node built-ins only: bundled into the tavya CLI (scripts/build-cli.mjs).
+// Plain JavaScript, Node built-ins only: bundled into the tavya CLI (scripts/build-cli.mjs) and, the same
+// source, into the desktop app (desktop/scripts/bundle-browser.cjs). Either opens it; only one at a time
+// per account (§ Who holds it), and the other one says so and leaves it to the first.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -66,6 +68,17 @@ export function noDisplay(platform = process.platform, env = process.env) {
   return env.DISPLAY || env.WAYLAND_DISPLAY ? undefined : 'no screen to show it on (no DISPLAY)';
 }
 
+/**
+ * The tavya CLI's config directory (src/cli/config.ts configDir is this): `TAVYA_CONFIG_DIR`, else `tavya` under
+ * %APPDATA% on Windows and `$XDG_CONFIG_HOME` (default ~/.config) elsewhere. The desktop app keeps tavya's browser
+ * here too, so the CLI and the app open the same profile for an account.
+ */
+export function tavyaConfigDir(env = process.env, platform = process.platform, home = os.homedir()) {
+  if (env.TAVYA_CONFIG_DIR) return env.TAVYA_CONFIG_DIR;
+  const base = platform === 'win32' ? env.APPDATA ?? path.join(home, 'AppData', 'Roaming') : env.XDG_CONFIG_HOME ?? path.join(home, '.config');
+  return path.join(base, 'tavya');
+}
+
 /** Its profile: one per tavya server and account, under the CLI's own config directory (never the person's own Chrome profile). */
 export function profileDir(configDir, server, accountId) {
   const host = new URL(server).host.replace(/[^A-Za-z0-9.-]/g, '_');
@@ -80,6 +93,83 @@ export function profileDir(configDir, server, accountId) {
 export function chromeArgs(profile, title) {
   return [`--user-data-dir=${profile}`, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
     '--disable-search-engine-choice-screen', `--window-name=${title}`, 'about:blank'];
+}
+
+// ── who holds it ────────────────────────────────────────────────────────────
+// One program at a time runs an account's browser: `tavya relay` or the desktop app. The first writes
+// `tavya-holder.json` into the profile ({app, pid, host, since}) and keeps it until it stops; another finds it
+// held, says so ("open in the tavya app") and waits, taking over once the first is gone. Chrome's own lock is
+// checked too (a CLI before 1.10 wrote no holder file): starting a second Chrome on a profile in use would only
+// open a window in the first one.
+const HOLDER = 'tavya-holder.json';
+/** How often a browser held elsewhere looks again. */
+export const HELD_RECHECK_MS = 5_000;
+
+/** Whether a process is running here (a process of another user counts: EPERM). */
+function alive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+}
+
+/** Chrome's own singleton lock on the profile: held by a live Chrome (any program's). */
+export function chromeHolds(profile, platform = process.platform) {
+  if (platform === 'win32') {
+    // Chrome keeps `lockfile` open with no sharing while it runs.
+    const file = path.join(profile, 'lockfile');
+    if (!fs.existsSync(file)) return false;
+    try { fs.closeSync(fs.openSync(file, 'r+')); return false; } catch (error) { return ['EBUSY', 'EPERM', 'EACCES'].includes(error?.code); }
+  }
+  let target;
+  try { target = fs.readlinkSync(path.join(profile, 'SingletonLock')); } catch { return false; }
+  // `<host>-<pid>`: another host's (a shared home) is taken as held.
+  const at = target.lastIndexOf('-');
+  const host = target.slice(0, at);
+  return host !== os.hostname() || alive(Number(target.slice(at + 1)));
+}
+
+/** Who holds the profile now, if another live program does ({app, pid, host, since}); undefined when it is free. */
+export function profileHolder(profile, self = process.pid) {
+  let holder;
+  try { holder = JSON.parse(fs.readFileSync(path.join(profile, HOLDER), 'utf8')); } catch { holder = undefined; }
+  if (holder && holder.pid !== self && (holder.host !== os.hostname() || alive(holder.pid))) return holder;
+  if (chromeHolds(profile)) return { app: holder && holder.pid !== self ? holder.app : undefined };
+  return undefined;
+}
+
+/**
+ * Take the profile for this program (`app`: cli | desktop). Returns `{held: holder}` when another live program has
+ * it, else `{release}` (called when it stops). Exclusive create, so two programs starting at once never both win.
+ */
+export function holdProfile(profile, app) {
+  fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
+  const file = path.join(profile, HOLDER);
+  const read = () => { try { return fs.readFileSync(file, 'utf8'); } catch { return undefined; } };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const seen = read();
+    const held = profileHolder(profile);
+    if (held) return { held };
+    // Free: a stale file (its program gone) is removed first, only if it is still the one judged (never one another
+    // program has just written: the exclusive create below then fails and it is read again).
+    if (seen !== undefined && read() === seen) { try { fs.rmSync(file, { force: true }); } catch {} }
+    let fd;
+    try { fd = fs.openSync(file, 'wx', 0o600); } catch (error) { if (error?.code === 'EEXIST') continue; throw error; }
+    const mine = { app, pid: process.pid, host: os.hostname(), since: Date.now() };
+    fs.writeSync(fd, JSON.stringify(mine));
+    fs.closeSync(fd);
+    const release = () => {
+      try { if (JSON.parse(fs.readFileSync(file, 'utf8')).pid === process.pid) fs.rmSync(file, { force: true }); } catch {}
+      process.off('exit', release);
+    };
+    // A program that exits without stopping it (Ctrl-C twice, a crash) frees it too; one killed is judged by its pid.
+    process.on('exit', release);
+    return { release };
+  }
+  return { held: profileHolder(profile) ?? {} };
+}
+
+/** Which program holds it, in the person's words. */
+export function holderName(holder) {
+  return holder?.app === 'desktop' ? 'the tavya app' : holder?.app === 'cli' ? '`tavya relay`' : 'another program';
 }
 
 // ── CDP over the pipe ───────────────────────────────────────────────────────
@@ -212,11 +302,52 @@ export class LocalBrowser {
     this.options.onEvent?.({ type: 'status', status, ...(detail ? { detail } : {}) });
   }
 
-  /** Open Chrome and connect it to tavya. Resolves once Chrome answers (or throws why it cannot open). */
+  /**
+   * Open Chrome and connect it to tavya. Resolves once Chrome answers (or throws why it cannot open). When another
+   * program has this account's browser open (§ Who holds it), it resolves at once with status `elsewhere` and takes
+   * over by itself once that program stops.
+   */
   async start() {
-    const { chrome = findBrowser(), profile, title = 'tavya' } = this.options;
+    const { chrome = findBrowser(), profile } = this.options;
     if (!chrome) throw new Error('no Chrome, Chromium or Edge found (set TAVYA_BROWSER to one)');
-    fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
+    if (this.ended) return;
+    const hold = holdProfile(profile, this.options.app ?? 'cli');
+    if (hold.held) { this.heldElsewhere(hold.held); return; }
+    this.releaseProfile = hold.release;
+    try { await this.launch(chrome); } catch (error) {
+      try { this.child?.kill(); } catch {}
+      this.cdp?.close();
+      this.child = this.cdp = undefined;
+      this.releaseProfile?.();
+      this.releaseProfile = undefined;
+      throw error;
+    }
+  }
+
+  /** Another program has it: said once per change, and looked at again until it is free (then opened here). */
+  heldElsewhere(holder) {
+    const said = `${holder.app ?? ''}:${holder.closed ? 'closed' : 'open'}`;
+    if (this.heldSaid !== said) {
+      this.heldSaid = said;
+      this.holder = holder;
+      this.status('elsewhere', holder.closed ? `closed in ${holderName(holder)}` : `open in ${holderName(holder)}`);
+    }
+    clearTimeout(this.heldTimer);
+    this.heldTimer = setTimeout(() => { this.heldTimer = undefined; void this.recheckHeld(); }, HELD_RECHECK_MS);
+    this.heldTimer.unref?.();
+  }
+
+  async recheckHeld() {
+    if (this.ended || this.child) return;
+    try { await this.start(); } catch (error) {
+      this.status('unavailable', String(error?.message ?? error));
+    }
+  }
+
+  async launch(chrome) {
+    const { profile, title = 'tavya' } = this.options;
+    this.heldSaid = undefined;
+    this.holder = undefined;
     this.deviceId = deviceIdOf(profile);
     this.status('opening');
     const child = spawn(chrome, chromeArgs(profile, title), { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], detached: false });
@@ -238,7 +369,7 @@ export class LocalBrowser {
   }
 
   alreadyOpenText() {
-    return 'Chrome closed at once: tavya’s browser for this account is probably open already (another `tavya relay`?). Close it, then try again.';
+    return 'Chrome closed at once: tavya’s browser for this account is probably open already (another `tavya relay`, or the tavya app). Close it, then try again.';
   }
 
   /** Stop: the socket closes, and Chrome with it. Resolves once Chrome has exited (at most 10 s), so its profile is
@@ -247,6 +378,7 @@ export class LocalBrowser {
     this.ended = true;
     clearInterval(this.timer);
     clearTimeout(this.retryTimer);
+    clearTimeout(this.heldTimer);
     if (this.socket) { try { this.socket.close(1000, 'stopped'); } catch {} this.socket = undefined; }
     const child = this.child;
     const exited = child && child.exitCode === null && child.signalCode === null ? new Promise((resolve) => child.once('exit', resolve)) : undefined;
@@ -257,18 +389,44 @@ export class LocalBrowser {
       const waited = new Promise((resolve) => setTimeout(resolve, 10_000).unref?.());
       if (await Promise.race([exited.then(() => true), waited.then(() => false)]) === false) { try { child.kill('SIGKILL'); } catch {} }
     }
+    this.releaseProfile?.();
+    this.releaseProfile = undefined;
+  }
+
+  /**
+   * The computer woke from sleep or its network came back: look at the connection now instead of at the next
+   * check, and reconnect at once if it is gone (the backoff starts again from 1 s). A browser held elsewhere looks
+   * whether it is free.
+   */
+  nudge() {
+    if (this.ended) return;
+    if (this.heldTimer) { clearTimeout(this.heldTimer); this.heldTimer = undefined; void this.recheckHeld(); return; }
+    if (!this.cdp) return;
+    this.retryMs = 1000;
+    const ws = this.socket;
+    if (!ws) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+      void this.connect();
+      return;
+    }
+    this.check();
+    if (this.socket === ws && ws.readyState === 1) this.send(ws, { type: 'ping' });
   }
 
   /** Chrome went away: the person closed it (or it crashed). Agents can no longer use it until the relay starts it again. */
   closedByChrome() {
     for (const [tabId, tab] of routes) if (tab.browser === this) { routes.delete(tabId); cdp.tabs.delete(tabId); }
-    if (this.ended) return;
+    // A Chrome that never answered: start() says why it could not open.
+    if (this.ended || !this.label) return;
     this.ended = true;
     clearInterval(this.timer);
     clearTimeout(this.retryTimer);
     if (this.socket) { try { this.socket.close(1000, 'closed by the person'); } catch {} this.socket = undefined; }
     this.cdp?.close();
-    this.status('closed', 'You closed tavya’s browser: agents can’t use it until `tavya relay` starts it again.');
+    // Still this program's until it stops (another one would open it again at once): marked closed for it to say.
+    markClosed(this.options.profile);
+    this.status('closed', this.options.closedText ?? 'You closed tavya’s browser: agents can’t use it until `tavya relay` starts it again.');
   }
 
   // ── tabs ──
@@ -479,6 +637,15 @@ export class LocalBrowser {
     if (receipt?.state === 'done') return { receipt: 'done', answer: receipt.answer };
     return { receipt: receipt ? 'interrupted' : 'unknown' };
   }
+}
+
+/** The person closed it: the holder file says so (another program waiting on it says "closed in …"). */
+function markClosed(profile) {
+  const file = path.join(profile, HOLDER);
+  try {
+    const holder = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (holder.pid === process.pid) fs.writeFileSync(file, JSON.stringify({ ...holder, closed: true }), { mode: 0o600 });
+  } catch {}
 }
 
 /** A stable id for this profile (tavya knows a browser that comes back as the same one). */

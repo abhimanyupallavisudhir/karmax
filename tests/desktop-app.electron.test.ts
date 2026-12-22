@@ -97,7 +97,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
     expect(bridge.ua).toMatch(/ tavya-app$/);
     expect(bridge.ua.match(/tavya-app/g)).toHaveLength(1);
     const tray = await app.evaluate(() => (globalThis as any).tavyaDesktop.tray());
-    expect(tray).toEqual({ tooltip: 'tavya', forMe: 0, items: ['Open tavya', 'Ask tavya', 'For me', 'separator', 'Route agents’ browsing through this computer',
+    expect(tray).toEqual({ tooltip: 'tavya', forMe: 0, items: ['Open tavya', 'Ask tavya', 'For me', 'separator', 'Route agents’ browsing through this computer', 'Open tavya’s browser',
       'separator', 'Launch at login', 'separator', 'Quit tavya'] });
   });
 

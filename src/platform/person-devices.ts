@@ -22,7 +22,7 @@
 import type { Store } from '../store/db.js';
 import { randomUUID } from 'node:crypto';
 import {
-  DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_WAIT_KEPT_MS, accountSelector, cliVersionOfRelay, deviceAskedText, deviceAsideText, deviceBackText, deviceCause,
+  DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_WAIT_KEPT_MS, accountSelector, cliVersionOfRelay, parseRelayVersion, deviceAskedText, deviceAsideText, deviceBackText, deviceCause,
   deviceGaveUpText, devicePutAsideText, deviceStepShowAt, deviceStepText, deviceTooOldText, endedBlocked, satisfies, selfHealing, versionAtLeast,
   type DeviceCause, type DeviceKind, type DeviceNeed, type DeviceSeen, type DeviceStepText, type DeviceWaiter, type RelayApp,
 } from '../domain/person-devices.js';
@@ -408,7 +408,7 @@ export class PersonDevices {
     return { done: false, text: any && ask.minVersion
       ? `It is connected, but runs ${any.version || 'an unknown version'}: this needs ${ask.minVersion} or later.`
       : `Not connected to tavya as ${name} yet. ${kind === 'browser' ? 'Open the tavya extension and check it is signed in as you.'
-        : kind === 'computer-browser' ? 'Run the command in the step on your computer.' : 'Run the command in the step, or turn on the tavya app’s switch.'}` };
+        : kind === 'computer-browser' ? 'Open it on your computer as the step says.' : 'Run the command in the step, or turn on the tavya app’s switch.'}` };
   }
 
   /** "Not now": the step closes for every task waiting on it, and each is woken to carry on without the device. */
@@ -469,16 +469,23 @@ export class PersonDevices {
     const linked = await Promise.all(((await store.linkedAccounts?.(user)) ?? []).map(async (id) => (await store.findPerson?.({ id })) ?? { id }));
     const lastSeen = await this.lastSeen(user, kind);
     const online = (this.presence.get(kind)?.(user) ?? [])[0];
-    // tavya's browser says the CLI's own version; before it ever connected, the person's relay tells which CLI they run.
-    const relay = kind === 'computer-browser' && !(online ?? lastSeen)?.version
+    // tavya's browser says its program's own version, and its sign-in which program that is (the CLI's `tavya relay` or
+    // the desktop app; one connected before the app could open it was the CLI's). Before it ever connected, the person's
+    // relay tells which program they use.
+    const browserSeen = kind === 'computer-browser' ? online ?? lastSeen : undefined;
+    const relay = kind === 'computer-browser' && !browserSeen?.version
       ? (this.presence.get('computer')?.(user) ?? [])[0] ?? await this.lastSeen(user, 'computer') : undefined;
+    const app = kind !== 'computer-browser' ? undefined : browserSeen?.version ? browserSeen.app ?? 'cli' : relay?.app;
     const cliVersion = kind === 'computer' ? cliVersionOfRelay(online ?? lastSeen)
-      : kind === 'computer-browser' ? (online ?? lastSeen)?.version || cliVersionOfRelay(relay) : undefined;
+      : kind === 'computer-browser' ? (app === 'cli' && browserSeen?.version) || cliVersionOfRelay(relay) || undefined : undefined;
+    const appVersion = kind !== 'computer-browser' || app !== 'desktop' ? undefined
+      : browserSeen?.version || (relay ? parseRelayVersion(relay.version).version : '') || undefined;
     const version = online?.version ?? lastSeen?.version;
     return deviceStepText({ kind, cause: ask.cause, selector: accountSelector({ id: self.id, ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}) },
       linked.map((a) => ({ id: a.id, ...('name' in a && a.name ? { name: a.name } : {}), ...('email' in a && a.email ? { email: a.email } : {}) }))),
       ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}), severalAccounts: linked.length > 0,
-      ...(cliVersion ? { cliVersion } : {}), ...(version ? { version } : {}), ...(ask.minVersion ? { minVersion: ask.minVersion } : {}) });
+      ...(cliVersion ? { cliVersion } : {}), ...(version ? { version } : {}), ...(ask.minVersion ? { minVersion: ask.minVersion } : {}),
+      ...(app ? { app } : {}), ...(appVersion ? { appVersion } : {}) });
   }
 
   /** Show the step: its one row for the person (rung once, when it is first shown). Whether it was newly shown. */

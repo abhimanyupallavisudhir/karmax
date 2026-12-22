@@ -874,7 +874,7 @@ export class PersonBrowser {
     // Every task waiting on this person's browser (theirs: another account's never wakes them) is woken once,
     // by the one mechanism (wiki features/person-devices): durable, and only from there.
     await this.deps.devices.online({ user: connection.userId, kind: deviceKindOf(connection.kind), version: connection.device.version,
-      ...(connection.device.browser ? { label: connection.device.browser } : {}) });
+      ...(connection.device.browser ? { label: connection.device.browser } : {}), ...(connection.app ? { app: connection.app } : {}) });
   }
 
   /** A browser's socket closed: logged and kept, with when it was last heard (its "Last seen"). */
@@ -888,7 +888,7 @@ export class PersonBrowser {
     if (close.endedBy !== 'replaced') await this.deps.store.kvSet(deviceKey(connection.grantId), JSON.stringify({ ...connection.device, lastSeenAt: connection.lastHeard }));
     if (close.endedBy !== 'replaced' && !this.deps.hub.online(connection.userId, connection.kind).length)
       await this.deps.devices.offline({ user: connection.userId, kind: deviceKindOf(connection.kind), version: connection.device.version,
-        ...(connection.device.browser ? { label: connection.device.browser } : {}) }, connection.lastHeard);
+        ...(connection.device.browser ? { label: connection.device.browser } : {}), ...(connection.app ? { app: connection.app } : {}) }, connection.lastHeard);
   }
 
   /** A person's browser history (connects and drops), newest first: Profile → Browser. */

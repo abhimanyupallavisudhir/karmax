@@ -649,8 +649,8 @@ describe('tavya’s browser on the person’s computer', () => {
   it('only the person’s own whole sign-in of the CLI or the desktop app connects as it; the extension’s stays the extension; nothing else', () => {
     const whole = { createdBy: { kind: 'user' as const } };
     expect(browserAdmission({ kind: 'browser', clientId: 'tavya-browser' })).toEqual({ kind: 'extension' });
-    expect(browserAdmission({ kind: 'cli', clientId: 'tavya-cli', ...whole })).toEqual({ kind: 'computer' });
-    expect(browserAdmission({ kind: 'app', clientId: 'tavya-desktop' })).toEqual({ kind: 'computer' });
+    expect(browserAdmission({ kind: 'cli', clientId: 'tavya-cli', ...whole })).toEqual({ kind: 'computer', app: 'cli' });
+    expect(browserAdmission({ kind: 'app', clientId: 'tavya-desktop' })).toEqual({ kind: 'computer', app: 'desktop' });
     // Held back or approved by an agent: refused with why (the relay stops trying and says it).
     expect(browserAdmission({ kind: 'cli', clientId: 'tavya-cli', ceiling: { projectIds: ['p1'] } }).refused).toMatch(/limited/);
     expect(browserAdmission({ kind: 'cli', clientId: 'tavya-cli', ceiling: { files: true } }).refused).toMatch(/limited/);
@@ -688,7 +688,7 @@ describe('tavya’s browser on the person’s computer', () => {
     const own = await f.task('ada');
     const answer = await f.run(own.id, 'new_page', { url: 'https://chromewebstore.google.com/', browser: 'computer' }) as any;
     expect(answer).toMatchObject({ status: 'refused', code: 'offline' });
-    expect(answer.reason).toMatch(/^Ada’s tavya browser \(a Chrome of its own that their tavya relay opens on their computer, CLI 1\.9\.0 or later\) hasn’t connected to tavya/);
+    expect(answer.reason).toMatch(/^Ada’s tavya browser \(a Chrome of its own that the tavya app or their tavya relay opens on their computer: app 1\.2\.0, CLI 1\.9\.0 or later\) hasn’t connected to tavya/);
     expect(answer.reason).toContain('person_browser {action: "ask_person", browser: "computer", why: "…"}');
     // Never a bare relay command in what an agent reads: it copies the step's.
     expect(answer.reason).not.toMatch(/tavya relay(?! opens)/);
@@ -727,7 +727,7 @@ describe('tavya’s browser on the person’s computer', () => {
     expect(answer.reason).toMatch(/^Ada’s tavya browser \(Chrome 143 on macOS\) has been offline since .*: Ada closed it\./);
     // Offline long: what usually causes it, never the extension's words.
     await f.service.disconnected(computer(f, 50 * MIN) as any, { code: 1006, reason: '' });
-    expect(((await f.run(own.id, 'list_pages')) as any).reason).toMatch(/Sleep, a network change or a stopped relay usually causes this/);
+    expect(((await f.run(own.id, 'list_pages')) as any).reason).toMatch(/Sleep, a network change, or the tavya app or relay that opened it stopping usually causes this/);
     // It opens again: the waiting task is woken, once.
     f.online.add('ada');
     await f.service.connected(computer(f) as any);

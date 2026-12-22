@@ -56,9 +56,9 @@ on:
   push:
     # Branches are covered by their pull request run.
     branches: [master]
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/classify.js', 'browser-extension/lib/sites.json']
   pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/classify.js', 'browser-extension/lib/sites.json']
 
 permissions:
   contents: read
@@ -103,6 +103,9 @@ jobs:
               - 'desktop/sync/**'
               - 'desktop/scripts/finder.cjs'
               - 'desktop/src/plugins/finder.cjs'
+              # tavya's browser: the launcher drives the Mac's own Chrome (desktop/test/tavya-browser.test.cjs runs it there).
+              - 'src/relay/local-browser.mjs'
+              - 'desktop/src/plugins/tavya-browser.cjs'
               - 'desktop/build/entitlements.mac.plist'
               - 'desktop/build/icon-mac.png'
               - 'desktop/electron-builder.config.cjs'
@@ -173,13 +176,22 @@ jobs:
       - uses: ./.github/actions/apt-sources
       - name: Display
         run: |
-          .github/actions/apt-sources/retry.sh bash -c 'sudo apt-get update -q && sudo apt-get install -y -q xvfb xdotool'
+          .github/actions/apt-sources/retry.sh bash -c 'sudo apt-get update -q && sudo apt-get install -y -q xvfb xdotool dbus-x11 gnome-keyring'
           sudo apt-get install -y -q libfuse2t64 || sudo apt-get install -y -q libfuse2
       - name: The app, end to end (Xvfb, against a local gateway)
         run: xvfb-run -a npx vitest run tests/desktop-app.electron.test.ts tests/desktop-accounts.electron.test.ts tests/offline-files.electron.test.ts tests/stylesheet-heal.electron.test.ts
+      # tavya's browser opened by the app (the runner's Google Chrome, a keychain of its own), driven by an agent, beside `tavya relay`.
+      - name: tavya’s browser from the app, end to end (Xvfb, keychain, Chrome, against a local gateway)
+        run: xvfb-run -a -s '-screen 0 1600x900x24' npx vitest run tests/desktop-browser.electron.test.ts
       - name: Build AppImage and .deb (x64, arm64)
         working-directory: desktop
         run: npm run dist:linux
+      # tavya's browser ships as the launcher's bundle (scripts/bundle-browser.cjs): inside the package, loading on its own.
+      - name: The package carries tavya’s browser
+        working-directory: desktop
+        run: |
+          node -e "require('@electron/asar').extractAll('dist/linux-unpacked/resources/app.asar', process.argv[1])" "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP" && node --input-type=module -e "const m = await import(process.argv[1]); if (typeof m.LocalBrowser !== 'function') throw new Error('no LocalBrowser')" "$RUNNER_TEMP/app/src/relay/local-browser.bundle.mjs"
       # This Ubuntu restricts unprivileged user namespaces (AppArmor), as 24.04+ does
       # for the people who download it: the AppImage must still start.
       - name: The AppImage starts here, and a second launch hands over its link
