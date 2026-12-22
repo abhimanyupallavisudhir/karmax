@@ -113,6 +113,44 @@ describe('app grants', () => {
       .rejects.toThrow(/expiry/);
   });
 
+  it('a personal token made to never expire works until revoked, and lends its access tokens no more than an hour', async () => {
+    vi.useFakeTimers({ now: 5_000_000, toFake: ['Date'] });
+    const grant = await grants.create({ userId: 'u1', kind: 'token', clientId: 'personal', name: 'CI', expiresAt: null });
+    expect(grant.expiresAt).toBeNull();
+    const token = await grants.personalToken(grant);
+    expect(JSON.parse((await store.kvEntries('app-token:'))[0]!.value)).toMatchObject({ type: 'pat', expiresAt: null }); // no Infinity in JSON
+    expect((await grants.authenticate(token))?.id).toBe(grant.id);
+    expect((await grants.list('u1')).map((listed) => listed.expiresAt)).toEqual([null]);
+    // A hundred years on, it still works, and the sweeper keeps its row.
+    vi.setSystemTime(Date.now() + 100 * 366 * 24 * 60 * 60_000);
+    expect((await grants.authenticate(token))?.expiresAt).toBeNull();
+    expect(await grants.sweep()).toBe(0);
+    // An access token minted from it (a token exchange, a refresh) still lasts its normal hour.
+    const { accessToken } = await grants.issue((await grants.get(grant.id))!);
+    const minted = (await store.kvEntries('app-token:')).map(({ value }) => JSON.parse(value)).find((record) => record.type === 'access');
+    expect(minted.expiresAt).toBe(Date.now() + ACCESS_TOKEN_TTL_MS);
+    vi.setSystemTime(Date.now() + ACCESS_TOKEN_TTL_MS);
+    expect(await grants.authenticate(accessToken)).toBeUndefined();
+    expect(await grants.authenticate(token)).toBeDefined();
+    // Revoking it (by its id, or by the token per RFC 7009) ends it.
+    expect(await grants.revoke(grant.id, 'u1')).toBe(true);
+    expect(await grants.authenticate(token)).toBeUndefined();
+    const other = await grants.personalToken(await grants.create({ userId: 'u1', kind: 'token', clientId: 'personal', name: 'CD', expiresAt: null }));
+    await grants.revokeToken(other);
+    expect(await grants.authenticate(other)).toBeUndefined();
+    // So does closing the account.
+    const third = await grants.personalToken(await grants.create({ userId: 'u1', kind: 'token', clientId: 'personal', name: 'CE', expiresAt: null }));
+    expect(await grants.revokeUser('u1')).toBe(1);
+    expect(await grants.authenticate(third)).toBeUndefined();
+  });
+
+  it('never makes a token endless by accident: a personal token must say its expiry, and only it may have none', async () => {
+    await expect(grants.create({ userId: 'u1', kind: 'token', clientId: 'personal', name: 'x' })).rejects.toThrow(/expiry/);
+    await expect(grants.create({ userId: 'u1', kind: 'token', clientId: 'personal', name: 'x', expiresAt: Number.POSITIVE_INFINITY })).rejects.toThrow(/expiry/);
+    // Other grants keep their idle expiry whatever is passed.
+    expect((await grants.create({ userId: 'u1', kind: 'cli', clientId: 'tavya-cli', name: 'laptop', expiresAt: null })).expiresAt).toBeGreaterThan(Date.now());
+  });
+
   it('revokes per RFC 7009: refresh and personal tokens take their grant, access tokens only themselves', async () => {
     const grant = await cli();
     const one = await grants.issue(grant);

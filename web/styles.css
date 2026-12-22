@@ -5427,6 +5427,7 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .grant-msg:empty { display: none; }
 .app-token-form .grant-limit, .app-token-form .form-row { margin: 0; }
 .app-token-once > .btn { justify-self: start; }
+.app-token-never { margin: -4px 0 0; font-size: var(--fs-12); text-align: right; }
 
 /* ── One conversation, several agents (software-dev ≥1.27) ───────────────── */
 .msg-to { font-size: var(--fs-11); color: currentColor; opacity: .72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40ch; }
