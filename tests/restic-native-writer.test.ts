@@ -487,8 +487,11 @@ describe('a version written natively into a repository restic wrote', () => {
     const started = performance.eventLoopUtilization();
     const written = await writeVersion(repository, { snapshot: base.id }, [[{ op: 'write', path: 'video/big.mp4', source: stream }]], { quota: false });
     const busy = performance.eventLoopUtilization(started).utilization;
-    // Inline, the main thread is busy ~100% of the write; here it only reads the index and packs.
-    expect(busy).toBeLessThan(0.5);
+    // Inline, the main thread is busy ~100% of the write; here it only reads the index and packs
+    // (~0.25 alone). Not 0.5: sharing one process (isolate: false) with the files its CI shard runs
+    // first (tests/store.test.ts's retained heap) raises it to 0.4 here and 0.53 on a CI runner,
+    // with no idle load at all, so only the write's own GC and scheduling can account for it.
+    expect(busy).toBeLessThan(0.75);
     f.check();
     expect(sha(fs.readFileSync(path.join(f.restore(written.snapshot!), 'video/big.mp4')))).toBe(sha(big));
   }, 120_000);
