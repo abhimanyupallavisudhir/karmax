@@ -172,7 +172,7 @@ describe('the Authorizer from the Task store', () => {
     expect(await permissionAudience(f)).toEqual([`avatar:${pending.id}`]);
     // Now that it decides, whether it does is for whoever may change the project's settings.
     await expect(f.api.updateArmedParams(dev, pending.id, { judge: { approves: false } }, { keepArmed: false }))
-      .rejects.toThrow(/project:settings:write/);
+      .rejects.toMatchObject({ missing: 'project:settings:write' });
   });
 
   it('on the organization’s CEO project it is the organization’s: Super-administrator across the organization', async () => {

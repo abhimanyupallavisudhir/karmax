@@ -12,8 +12,15 @@ import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
 
 export interface BrowserDevice { id: string; browser: string; version: string }
+/**
+ * Which browser of the person: their own Chrome through the tavya extension (`extension`), or tavya's
+ * browser on their computer, started by `tavya relay` (`computer`; src/relay/local-browser.mjs). Decided
+ * by the sign-in that opened the socket (the extension's grant, or the CLI's), never by what it says.
+ */
+export type BrowserKind = 'extension' | 'computer';
+export const BROWSER_KINDS: readonly BrowserKind[] = ['extension', 'computer'];
 export interface BrowserConnection {
-  id: string; userId: string; grantId: string; device: BrowserDevice; connectedAt: number; ws: WebSocket;
+  id: string; userId: string; grantId: string; kind: BrowserKind; device: BrowserDevice; connectedAt: number; ws: WebSocket;
   /** Pages it holds: `<taskId>:<pageId>`. */
   pages: Set<string>;
   pending: Map<string, { resolve(result: BrowserResult): void; timer: NodeJS.Timeout }>;
@@ -69,8 +76,8 @@ export class BrowserHub {
   constructor(private events: HubEvents) {}
 
   /** A socket the gateway authenticated for this grant's person. */
-  accept(ws: WebSocket, grant: { id: string; userId: string }): void {
-    const connection: BrowserConnection = { id: crypto.randomUUID(), userId: grant.userId, grantId: grant.id, ws, connectedAt: Date.now(),
+  accept(ws: WebSocket, grant: { id: string; userId: string; kind?: BrowserKind }): void {
+    const connection: BrowserConnection = { id: crypto.randomUUID(), userId: grant.userId, grantId: grant.id, kind: grant.kind ?? 'extension', ws, connectedAt: Date.now(),
       device: { id: '', browser: '', version: '' }, pages: new Set(), pending: new Map(), alive: true, lastHeard: Date.now(), decides: false,
       policy: { version: 0, json: '', acked: 0, waiters: [] }, attached: new Map(), learned: new Set() };
     const hello = setTimeout(() => ws.close(4001, 'hello expected'), HELLO_MS);
@@ -92,7 +99,7 @@ export class BrowserHub {
         if (!set) this.connections.set(grant.userId, set = new Set());
         // The same browser profile again (its old socket died silently, a VPN switched): the old one is dead or
         // about to be. It goes now, and the tasks attached to it stay attached here (their strictest policy with them).
-        const replaced = [...set].filter((old) => connection.device.id && old.device.id === connection.device.id && old.grantId === connection.grantId);
+        const replaced = [...set].filter((old) => connection.device.id && old.device.id === connection.device.id && old.grantId === connection.grantId && old.kind === connection.kind);
         set.add(connection);
         for (const old of replaced) {
           for (const [taskId, task] of old.attached) if (!connection.attached.has(taskId)) connection.attached.set(taskId, task);
@@ -102,7 +109,7 @@ export class BrowserHub {
         }
         connection.helloAt = Date.now();
         void this.events.hello(connection, message.stopped === true,
-          message.resumed && typeof message.resumed === 'object' ? { resumed: { of: Number(message.resumed.of) } } : {}).then(() => this.arrived(connection.userId), () => ws.close(1011, 'unavailable'));
+          message.resumed && typeof message.resumed === 'object' ? { resumed: { of: Number(message.resumed.of) } } : {}).then(() => this.arrived(connection.userId, connection.kind), () => ws.close(1011, 'unavailable'));
         this.ensureTimer();
         return;
       }
@@ -211,25 +218,31 @@ export class BrowserHub {
     return held();
   }
 
-  /** The browser a task's command goes to: the one holding its page, else one with its pages, else the newest. */
-  pick(userId: string, taskId: string, pageId?: number): BrowserConnection | undefined {
-    const connections = this.online(userId);
+  /** The browser of this kind a task's command goes to: the one holding its page, else one with its pages, else the newest. */
+  pick(userId: string, taskId: string, pageId?: number, kind: BrowserKind = 'extension'): BrowserConnection | undefined {
+    const connections = this.online(userId, kind);
     const holder = pageId !== undefined ? connections.find((c) => c.pages.has(`${taskId}:${pageId}`)) : undefined;
     const ownPages = connections.find((c) => [...c.pages].some((page) => page.startsWith(`${taskId}:`)));
     return holder ?? ownPages ?? connections[0];
   }
 
-  /** Every connected extension of a person, newest first. */
-  online(userId: string): BrowserConnection[] {
+  /** Every connected browser of a person of this kind (default their extensions; `any`: every kind), newest first. */
+  online(userId: string, kind: BrowserKind | 'any' = 'extension'): BrowserConnection[] {
     // A socket tavya is closing (a close handshake lasts up to 30 s) stays in the set until it ends, but carries
     // nothing: a command or policy sent to it would vanish, and every action after it would ask.
-    return [...(this.connections.get(userId) ?? [])].filter((c) => c.ws.readyState !== 2 && c.ws.readyState !== 3)
+    return [...(this.connections.get(userId) ?? [])].filter((c) => c.ws.readyState !== 2 && c.ws.readyState !== 3 && (kind === 'any' || c.kind === kind))
       .sort((a, b) => b.connectedAt - a.connectedAt);
+  }
+
+  /** The kind of browser holding this task's pages, when only one kind does (a call that names none goes there). */
+  holdingKind(userId: string, taskId: string): BrowserKind | undefined {
+    const kinds = new Set(this.online(userId, 'any').filter((c) => [...c.pages].some((page) => page.startsWith(`${taskId}:`))).map((c) => c.kind));
+    return kinds.size === 1 ? [...kinds][0] : undefined;
   }
 
   /** Every connected extension with a task of this person's attached (a task of theirs in someone else's browser too), or theirs. */
   servingPerson(userId: string): BrowserConnection[] {
-    const out = this.online(userId);
+    const out = this.online(userId, 'any');
     for (const set of this.connections.values()) for (const connection of set)
       if (connection.userId !== userId && [...connection.attached.values()].some((task) => task.person === userId)) out.push(connection);
     return out;
@@ -242,9 +255,9 @@ export class BrowserHub {
     return out;
   }
 
-  /** Tell every extension of a person (a policy change, a stop). */
+  /** Tell every browser of a person (a policy change, a stop). */
   broadcast(userId: string, message: Record<string, unknown>): void {
-    for (const connection of this.online(userId)) this.send(connection, message);
+    for (const connection of this.online(userId, 'any')) this.send(connection, message);
   }
 
   /** Close the sockets of a grant (signed out from Profile, or revoked). */
@@ -259,8 +272,9 @@ export class BrowserHub {
    * Run a command in a person's browser: on the extension holding the task's
    * page when one is named (else the one connected last), answered within `ms`.
    */
-  async command(userId: string, command: { taskId: string; pageId?: number; name: string } & Record<string, unknown>, ms: number): Promise<BrowserResult> {
-    const connection = this.pick(userId, command.taskId, command.pageId);
+  async command(userId: string, command: { taskId: string; pageId?: number; name: string } & Record<string, unknown>, ms: number,
+    kind: BrowserKind = 'extension'): Promise<BrowserResult> {
+    const connection = this.pick(userId, command.taskId, command.pageId, kind);
     if (!connection) return { ok: false, error: 'not connected', code: 'offline' };
     return this.commandOn(connection, command, ms);
   }
@@ -311,16 +325,17 @@ export class BrowserHub {
    * Wait for one of a person's browsers to connect (its hello handled, so it holds its policy's welcome):
    * true when one did within `ms`, false when not (or `signal` aborted).
    */
-  whenOnline(userId: string, ms: number, signal?: AbortSignal): Promise<boolean> {
+  whenOnline(userId: string, ms: number, signal?: AbortSignal, kind: BrowserKind = 'extension'): Promise<boolean> {
     if (ms <= 0 || signal?.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
-      const waiters = this.arrivals.get(userId) ?? new Set();
-      this.arrivals.set(userId, waiters);
+      const key = `${kind}:${userId}`;
+      const waiters = this.arrivals.get(key) ?? new Set();
+      this.arrivals.set(key, waiters);
       const done = (value: boolean) => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', aborted);
         waiters.delete(waiter);
-        if (!waiters.size && this.arrivals.get(userId) === waiters) this.arrivals.delete(userId);
+        if (!waiters.size && this.arrivals.get(key) === waiters) this.arrivals.delete(key);
         resolve(value);
       };
       const waiter = () => done(true);
@@ -332,9 +347,9 @@ export class BrowserHub {
     });
   }
 
-  private arrived(userId: string) {
+  private arrived(userId: string, kind: BrowserKind) {
     // Each waiter removes itself as it runs (deleting the current entry is safe while iterating a Set).
-    for (const waiter of this.arrivals.get(userId) ?? []) waiter();
+    for (const waiter of this.arrivals.get(`${kind}:${userId}`) ?? []) waiter();
   }
 
   /** tavya is stopping: every socket ends (recorded as `restarting`), and the history writes get a moment to land. */

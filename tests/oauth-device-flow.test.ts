@@ -166,7 +166,9 @@ describe('limits (ceilings)', () => {
     // Viewer reads; it cannot create work or change settings, though Ada can.
     const create = await f.call('POST', `/api/projects/${f.site.id}/tasks`, bearer, { title: 'x', prompt: 'y' });
     expect(create.status).toBe(403);
-    expect(create.body.error).toMatch(/task:create/);
+    // In words for Ada (her app was given less than she has); the capability for her client to ask for.
+    expect(create.body.error).toMatch(/^This app \(viewer-site\) can’t start tasks in project Site: it was given less access than you have\./);
+    expect(create.body.missing).toBe('task:create');
     expect((await f.call('PATCH', `/api/projects/${f.site.id}`, bearer, { name: 'Renamed' })).status).toBe(403);
     expect((await f.call('PATCH', `/api/projects/${f.site.id}`, { cookie: f.cookie }, { name: 'Site' })).status).toBe(200);
     // No organization authority from a project-limited grant.

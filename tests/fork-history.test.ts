@@ -22,8 +22,10 @@ async function fixture() {
     (await authorization.grant('system:test', { principalId: 'user:owner', scopeKey: projectScope(project.id), profileId: 'maintainer' }));
   (await authorization.grant('system:test', { principalId: 'user:dev', scopeKey: projectScope(work.id), profileId: 'developer' }));
   const tokens = new TokenAuthority(store);
+  tokens.connectIdentitySessions(async () => true); // every test sign-in is live
+  // A person's sign-in (it names its session), as the console mints it.
   const token = async (userId: string, projectId: string) => (await tokens.mintPrincipal(`user:${userId}`,
-    (await sessionCapabilities(authorization, userId, undefined, { projectId, organizationId: 'org_personal' })), projectId, undefined, 'org_personal')).token;
+    (await sessionCapabilities(authorization, userId, undefined, { projectId, organizationId: 'org_personal' })), projectId, undefined, 'org_personal', `session-${userId}`)).token;
   const client = { workflow: { getHandle: () => ({ query: async () => undefined }), start: async () => ({}) } } as any;
   const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization });
   const T = Date.now() - 60 * 60_000;

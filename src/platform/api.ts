@@ -33,12 +33,14 @@ import { notifyChildSettlement } from './child-settlement.js';
 import { WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, type Client, type WorkflowExecutionDescription } from '@temporalio/client';
 import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
-import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
+import { connectPersonSessions, personSessionUser, TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, PUBLIC_PRINCIPAL, PUBLIC_READ, type Decision } from './authz/index.js';
 import { confirmedAsMaintainer, elicitationDecidersText, type ConfirmationSignal } from './authz/rules/requests.js';
+import { renderText } from './authz/explain.js';
+import { capabilityAction, personPlace } from './authz/refusal-words.js';
 import { ownerAuthority } from './owner-authority.js';
-import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
+import { AppGrants } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
 import { isDelegationStop, isOutOfDiskEscalation, priceMayFreeMachine } from '../domain/escalation.js';
 import { restoreLapsedDelegations } from './delegation-restore.js';
@@ -845,7 +847,8 @@ export class KarmaxApi {
       try { await decide(); return { allow: true, reasons: [{ rule: 'request.decide', ok: true, text: 'may decide it' }] }; }
       catch (error) {
         if (!(error instanceof CapabilityError)) throw error;
-        return { allow: false, reasons: [{ rule: 'request.decide', ok: false, text: error.message }], summary: error.message };
+        return { allow: false, reasons: [{ rule: 'request.decide', ok: false, text: error.message }], summary: error.message,
+          ...(error.missing ? { missing: { capability: error.missing, text: error.missing } } : {}), ...(error.detail ? { detail: error.detail } : {}) };
       }
     };
     engine.registerRequest<{ request: PermissionRequest; task?: TaskRecord; organizationId: string; verb: 'approve' | 'deny' | 'dismiss' }>('permission',
@@ -865,7 +868,10 @@ export class KarmaxApi {
   private async requireDecide(token: string, caller: ScopedToken, action: Record<string, unknown>): Promise<void> {
     const reader = await this.authz.principalOf(caller, token);
     const decision = await this.authz.authorize(reader, { kind: 'decide-request', ...action } as never);
-    if (!decision.allow) throw new CapabilityError(await this.authz.refusal(reader, decision));
+    if (!decision.allow) {
+      const missing = decision.missing?.capability;
+      throw new CapabilityError(await this.authz.refusal(reader, decision), { ...(decision.detail ? { detail: decision.detail } : {}), ...(missing ? { missing } : {}) });
+    }
   }
 
   /** What each task waits on from people, from its requests' records (wiki features/task-status § One label). */
@@ -873,6 +879,8 @@ export class KarmaxApi {
 
   constructor(private deps: KarmaxApiDeps) {
     this.taskNeeds = new TaskNeedsWatch(deps.store);
+    // A person is judged by their own grants in whichever project of their organization they act (tokens.ts personElsewhere).
+    if (deps.authorization) connectPersonSessions(deps.tokens, deps.authorization);
     deps.bus?.onAny((event) => {
       if (this.draining) return; // the new release's app routes and flushes (and keeps task_needs)
       this.taskNeeds.note(event);
@@ -1503,7 +1511,8 @@ export class KarmaxApi {
     const task = options.attempt === undefined ? found : await projectTaskByKey(this.deps.store, found.projectId, found.id, options.attempt);
     if (!task) throw new NotFoundError(`Task ${asked} has no attempt ${options.attempt}`);
     if (!(await sees('read_task_file')))
-      throw new CapabilityError(`Reading task ${asked}'s ${options.reading ?? 'files'} needs the right to read its conversation (task:conversation:read) in its project.`);
+      throw new CapabilityError(`Reading task ${asked}'s ${options.reading ?? 'files'} needs the right to read its conversation in its project.`,
+        { missing: 'task:conversation:read' });
     return { task, data: await sees('project:settings:read') };
   }
 
@@ -1544,7 +1553,7 @@ export class KarmaxApi {
 
   /** Whether the caller of `token` may use `tool` on `task` (a refusal is false; any other failure throws). */
   private sees(token: string, tool: string, task: Pick<TaskRecord, 'id' | 'projectId'>): Promise<boolean> {
-    return this.requireAsPerson(token, tool, { projectId: task.projectId, taskId: task.id })
+    return this.require(token, tool, { projectId: task.projectId, taskId: task.id })
       .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
   }
 
@@ -1595,7 +1604,7 @@ export class KarmaxApi {
       named = caller.taskId;
     }
     const { task } = await this.readableTask(token, named, { ...(projectId ? { projectId } : {}), reading: 'history' });
-    const readable = (other: TaskRecord) => this.requireAsPerson(token, 'get_conversation', { projectId: other.projectId, taskId: other.id })
+    const readable = (other: TaskRecord) => this.require(token, 'get_conversation', { projectId: other.projectId, taskId: other.id })
       .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
     const attempts = task.intentId ? await this.deps.store.attemptsOf(task.id) : [];
     const several = attempts.length > 1;
@@ -1842,10 +1851,23 @@ export class KarmaxApi {
     return retried;
   }
 
+  /** The caller of `token` may use `tool` in `scope`, or a 403 worded for them (a person: plain words; an agent: the precise reason). */
   private async require(token: string, tool: string, scope?: { projectId?: string; taskId?: string; organizationId?: string }) {
-    const r = await this.checkTool(token, tool, scope);
-    if (!r.ok) throw new CapabilityError(r.reason ?? `denied: ${TOOL_CAPABILITY[tool] ?? tool}`);
-    return r.record!;
+    return this.authz.requireCapability(token, TOOL_CAPABILITY[tool] ?? tool, scope);
+  }
+
+  /** A project in words as the caller of `token` may see it: "project tavya", else "a project you can't see" (#1102). */
+  /** The person whose own session `token` is (browser or their app grant), else undefined: an agent, a delegation, any other bearer. */
+  private async personSession(token: string): Promise<string | undefined> {
+    const record = await this.deps.tokens.verify(token).catch(() => undefined);
+    return record ? personSessionUser(record) : undefined;
+  }
+
+  private async placeWords(token: string, projectId: string): Promise<string> {
+    const person = await this.personSession(token);
+    // A person by their own access (their app grant may see less); anyone else by what its token may read.
+    if (person) return (await personPlace(this.authz, person, { projectId })).where;
+    return renderText(this.authz, await this.authz.principal(token).catch(() => undefined), `{project:${projectId}}`);
   }
 
   /** `require`'s check, answered instead of thrown (a flag the console shows a control by). */
@@ -1916,7 +1938,7 @@ export class KarmaxApi {
     const sourceId = createdBy?.kind === 'task-agent' ? createdBy.taskId : createdBy?.kind === 'avatar' ? createdBy.avatarId : undefined;
     let source = sourceId ? await this.deps.store.taskMetadataAsync(sourceId) : undefined;
     if (source && source.projectId !== task.projectId)
-      source = await this.requireAsPerson(token, 'get_task', { projectId: source.projectId, taskId: source.id }).then(() => source, () => undefined);
+      source = await this.require(token, 'get_task', { projectId: source.projectId, taskId: source.id }).then(() => source, () => undefined);
     const sponsoredBy = await this.deps.store.taskSponsoredBy(task);
     return {
       ...(createdBy ? { createdBy } : {}),
@@ -2005,12 +2027,13 @@ export class KarmaxApi {
       const source = (await this.deps.store.getTask(sourceId));
       if (!source) throw new NotFoundError(`no task ${sourceId} to resume from`);
       // Nobody sets up a fork of an agent whose conversation they could not read themselves.
-      (await this.requireAsPerson(token, 'get_conversation', { projectId: source.projectId, taskId: sourceId }).catch(async (error) => {
+      (await this.require(token, 'get_conversation', { projectId: source.projectId, taskId: sourceId }).catch(async (error) => {
         if (!(error instanceof CapabilityError)) throw error;
-        const sourceProject = (await this.deps.store.getProject(source.projectId));
-        const name = JSON.stringify(sourceProject?.name ?? source.projectId);
+        // A person's refusal is already in plain words (its project named only if they may see it, #1102); an agent's is precise.
         const reference = source.num != null ? `#${source.num}` : JSON.stringify(source.title);
-        throw new CapabilityError(`You can’t fork ${reference}: its conversation is in project ${name}, which you can’t read. An administrator of this organization can give you access to ${name} (${error.message})`);
+        const why = error.detail ? error.message.replace(/^(?:You|This)\b/, (first) => first.toLowerCase()) : error.message;
+        throw new CapabilityError(`You can’t fork ${reference}: ${why}`,
+          { ...(error.detail ? { detail: error.detail } : {}), ...(error.missing ? { missing: error.missing } : {}) });
       }));
       const at = (resumeFrom as Record<string, unknown>).at;
       if (at !== undefined && (typeof at !== 'string' || !(await this.sourceCut(resumeFrom as { taskId: string; role?: string; at: string })).cut.last))
@@ -2048,32 +2071,6 @@ export class KarmaxApi {
     const author = messages.find((message) => message.id === from.at)?.author;
     throw author ? new ValidationError(`that is another agent's message; fork ${author} at it`)
       : new NotFoundError(`no message ${from.at} in the ${role} agent's conversation`);
-  }
-
-  /**
-   * `require` for an object in another project of the organization than the
-   * one a person's token is narrowed to: the browser and app-grant tokens are
-   * minted for the route's project, so forking a conversation from project A
-   * into a task in B would otherwise be refused as "token is scoped to project
-   * B". A person is judged by their own current grants there, as their session
-   * may use them. Agents and other bearers stay limited to their token, and so
-   * does any request that leaves the token's organization.
-   */
-  private async requireAsPerson(token: string, tool: string, scope: { projectId: string; taskId?: string }) {
-    const caller = (await this.deps.tokens.verify(token));
-    const person = caller?.kind === 'human' && caller.humanSubject?.presence === 'interactive' ? caller.humanSubject.userId : undefined;
-    const organizationId = (await this.deps.store.projectOrganizationAsync(scope.projectId));
-    if (!caller || !person || !this.deps.authorization || !caller.projectId || caller.projectId === scope.projectId
-      || !organizationId || organizationId !== caller.organizationId)
-      return this.require(token, tool, scope);
-    const grant = caller.identitySessionId ? (await new AppGrants(this.deps.store).get(caller.identitySessionId)) : undefined;
-    if (grant && grant.userId !== person) return this.require(token, tool, scope);
-    const capability = TOOL_CAPABILITY[tool] ?? tool;
-    if (!allows((await sessionCapabilities(this.deps.authorization, person, grant?.ceiling, { projectId: scope.projectId, organizationId })), capability)) {
-      const project = (await this.deps.store.getProject(scope.projectId));
-      throw new CapabilityError(`missing capability ${capability} in project ${project ? `${JSON.stringify(project.name)} (${project.id})` : scope.projectId}`);
-    }
-    return caller;
   }
 
   /** Carry file handles across task-agent forks. A provider session remembers the
@@ -2605,7 +2602,7 @@ export class KarmaxApi {
       if (trigger.kind !== 'dependency') continue;
       for (const id of trigger.tasks ?? []) {
         const dependency = (await this.deps.store.taskMetadata(id));
-        if (dependency) (await this.requireAsPerson(token, 'get_task', { projectId: dependency.projectId, taskId: id }));
+        if (dependency) (await this.require(token, 'get_task', { projectId: dependency.projectId, taskId: id }));
       }
     }
   }
@@ -2848,7 +2845,9 @@ export class KarmaxApi {
     }))];
     for (const capability of permissionGrants) {
       const checked = (await this.authz.check(token, capability, { projectId: project.id, organizationId }));
-      if (!checked.ok) throw new CapabilityError(`you cannot grant ${capability}: ${checked.reason ?? 'permission denied'}`);
+      if (!checked.ok) throw new CapabilityError(personSessionUser(checked.record ?? caller)
+        ? `You can’t give a task the right to ${capabilityAction(capability)} in ${await this.placeWords(token, project.id)}: you don’t hold it there yourself.`
+        : `you cannot grant ${capability}: ${checked.reason ?? 'permission denied'}`, { detail: `you cannot grant ${capability}: ${checked.reason ?? 'permission denied'}`, missing: capability });
     }
 
     this.assertProfilesVisible(args.profiles, project);
@@ -4026,7 +4025,7 @@ export class KarmaxApi {
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     (await this.require(token, 'get_task', { projectId: task.projectId, taskId }));
     const caller = (await this.mayRevokeTaskDelegation(token, task));
-    if (!caller) throw new CapabilityError('only the person this task acts for, or someone who may edit it (task:edit), can revoke its authorization');
+    if (!caller) throw new CapabilityError('Only the person this task acts for, or someone who may edit it, can revoke its authorization.', { missing: 'task:edit' });
     // Who, not their name: the name is read when shown, so it stays current.
     const by: RevokedBy = { principal: caller.principal, at: Date.now() };
     const { disarmed } = (await this.markDelegationWithdrawn(task, by, { main: true, agents: [] }));
@@ -7198,7 +7197,7 @@ export class KarmaxApi {
     const duties = keepsLegacy ? wasJudge!.duties : project ? (await this.assertJudgeSetting(project, base, taskId)) : undefined;
     const mayRoute = (await this.maySetRoutes(token, task.projectId));
     if (wasJudge?.active && !mayRoute && !isDeepStrictEqual(duties ?? null, wasJudge.duties))
-      throw new CapabilityError('Changing what the project’s Authorizer does needs project:settings:write');
+      throw new CapabilityError('Changing what the project’s Authorizer does needs the right to change the project’s settings.', { missing: 'project:settings:write' });
     // Still the platform's role text, or now someone's own (wiki features/coordinator § Role prompt).
     const rolePrompt = !task.parentTaskId ? coordinatorRoleMarker(base, String(base.prompt ?? ''), task.params?.[ROLE_PROMPT_PARAM]) : undefined;
     if (rolePrompt) base[ROLE_PROMPT_PARAM] = rolePrompt; else delete base[ROLE_PROMPT_PARAM];
@@ -9773,7 +9772,7 @@ Read the task (get_task, get_conversation) and judge whether this payment is wor
     if ((await this.checkTool(token, 'manage_payments', { projectId: task.projectId, taskId: task.id })).ok) return { pool };
     const avatar = await store.getAvatar(task.id);
     if (avatar?.ownerUserId && !avatar.duties && caller.kind === 'human' && caller.humanSubject?.userId === avatar.ownerUserId) return { pool };
-    throw new CapabilityError('Topping up an approval budget needs payment authority over it (payment:write).');
+    throw new CapabilityError('Topping up an approval budget needs the right to manage its payments.', { missing: 'payment:write' });
   }
 
   private async verifiedCaller(token: string): Promise<ScopedToken> {
@@ -9844,7 +9843,7 @@ Read the task (get_task, get_conversation) and judge whether this payment is wor
     const own = approvalPool(decidingPrincipal(caller)) === view.pool;
     const projectId = view.pool.startsWith('task:') ? (await store.getTask(view.pool.slice(5)))?.projectId : undefined;
     if (!own && !(await this.checkTool(token, 'list_payments', projectId ? { projectId } : { organizationId })).ok)
-      throw new CapabilityError('Its history needs payment:read.');
+      throw new CapabilityError('Its history needs the right to see payments.', { missing: 'payment:read' });
     const entries = [];
     for (const entry of await this.budgets().poolTrail(organizationId, view.pool)) {
       const task = entry.taskId ? await store.getTask(entry.taskId) : undefined;
@@ -10340,7 +10339,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       if (!askingTaskId) by = (await decisionMaker(this.deps.store, request.askedBy ?? request.requestedBy))?.label;
       else if (source?.num != null && source.projectId === request.projectId) asker = { taskId: source.id, label: `#${source.num}` };
       else if (source?.num != null && options.token
-        && await this.requireAsPerson(options.token, 'get_task', { projectId: source.projectId, taskId: source.id }).then(() => true, () => false))
+        && await this.require(options.token, 'get_task', { projectId: source.projectId, taskId: source.id }).then(() => true, () => false))
         asker = { taskId: source.id, label: `${(await this.deps.store.getProject(source.projectId))?.name ?? ''} #${source.num}`.trim() };
       if (askingTaskId) by = asker ? `${asker.label}'s agent` : 'another task\'s agent';
     }
@@ -11367,7 +11366,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     task: TaskRecord | undefined, organizationId: string, action: 'approve' | 'deny' | 'dismiss'): Promise<void> {
     const who = async () => {
       const names = await decidersText(this.deps.store, await this.permissionDeciders(task, request, organizationId));
-      return names ? ` ${names} can.` : ' Nobody in this organization holds it yet.';
+      return names ? ` ${names.replace(/^./, (first) => first.toUpperCase())} can.` : ' Nobody in this organization holds it yet.';
     };
     if (caller.kind === 'agent' && caller.taskId === request.taskId)
       throw new CapabilityError(`A task's own agents cannot decide its permission requests.${await who()}`);
@@ -11383,9 +11382,11 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       const held = await this.decisionHolds(token, caller, capability, projectId, organizationId,
         { perProject, ...(!scope.expands && projectId === request.projectId ? { taskId: request.taskId } : {}) });
       if (held.ok) continue;
-      const project = (await this.deps.store.getProject(projectId))?.name ?? projectId;
-      throw new CapabilityError(`You cannot ${action === 'approve' ? 'grant' : 'decide'} this: it needs ${capability} in ${project}`
-        + ` (${held.reason ?? 'permission denied'}).${await who()}`);
+      const precise = `it needs ${capability} in ${(await this.deps.store.getProject(projectId))?.name ?? projectId} (${held.reason ?? 'permission denied'})`;
+      // A person reads it in plain words; an agent (which may ask for exactly that capability) the precise reason.
+      if (!(await this.personSession(token))) throw new CapabilityError(`You cannot ${action === 'approve' ? 'grant' : 'decide'} this: ${precise}.${await who()}`, { missing: capability });
+      throw new CapabilityError(`You can’t ${action === 'approve' ? 'grant' : 'decide'} this: you can’t ${capabilityAction(capability)} in ${await this.placeWords(token, projectId)} yourself.${await who()}`,
+        { detail: precise, missing: capability });
     }
     // Approving re-makes the task's permission from the approver's bearer, with
     // the task's own GitHub account (keptGithubAccount): an agent may carry it
@@ -11943,7 +11944,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       if (!source) break;
       // As forking judged it: a person by their own grants in the source's project.
       const readable = await Promise.all((['get_conversation', 'list_events'] as const).map((capability) =>
-        this.requireAsPerson(token, capability, { projectId: source.projectId, taskId: source.id }).then(() => true, (error) => {
+        this.require(token, capability, { projectId: source.projectId, taskId: source.id }).then(() => true, (error) => {
           if (error instanceof CapabilityError) return false;
           throw error;
         })));
@@ -12302,7 +12303,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         .sort((a, b) => Number(b === task.projectId) - Number(a === task.projectId));
       for (const projectId of projectIds) {
         try {
-          (await this.requireAsPerson(token, tool, { projectId }));
+          (await this.require(token, tool, { projectId }));
           allowed.push({ repository, projectId });
           break;
         } catch (error) {
@@ -12310,12 +12311,16 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
           // Another organization's repository is never confirmed to exist, nor
           // one in a project the caller cannot read.
           if (refusal || repository.organizationId !== organizationId) continue;
-          const readable = await this.requireAsPerson(token, 'project:read', { projectId }).then(() => true, (denied) => {
+          const readable = await this.require(token, 'project:read', { projectId }).then(() => true, (denied) => {
             if (denied instanceof CapabilityError) return false;
             throw denied;
           });
-          if (readable) refusal = new CapabilityError(`${TOOL_CAPABILITY[tool]} on ${repository.owner}/${repository.name} is refused in its project `
-            + `${await projectName(projectId)}: ${error.message}.`);
+          if (!readable) continue;
+          const precise = `${TOOL_CAPABILITY[tool]} on ${repository.owner}/${repository.name} is refused in its project `
+            + `${await projectName(projectId)}: ${(error.detail ?? error.message).replace(/\.$/, '')}.`;
+          // A person reads their refusal in plain words, which already name the project; an agent reads the precise one.
+          refusal = error.detail ? new CapabilityError(error.message, { detail: precise, ...(error.missing ? { missing: error.missing } : {}) })
+            : new CapabilityError(precise);
         }
       }
     }
@@ -12483,7 +12488,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     // tasks: inside its own organization, or with installation-wide authority.
     if (!readable.length && !(caller.organizationId === organizationId && allows(caller.caps, 'task:read'))
       && !(await this.authz.check(token, 'task:read', { organizationId })).ok)
-      throw new CapabilityError(`denied: task:read in no project of organization ${organizationId}`);
+      throw new CapabilityError('You can’t see tasks in any project of this organization.', { detail: `denied: task:read in no project of organization ${organizationId}`, missing: 'task:read' });
     return { readable, principal: caller.principal };
   }
 
@@ -13629,7 +13634,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         const decision = await this.confirmationDecision(token, verified, scopedTask, organizationId, signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
         if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(verified, token), decision));
       }
-      throw new CapabilityError(checked.reason ?? `denied: ${TOOL_CAPABILITY[tool] ?? tool}`);
+      // Anything else in the requireCapability words: plain for a person, precise for an agent.
+      const capability = (TOOL_CAPABILITY[tool] ?? tool) as Capability;
+      const words = await this.authz.refusalWords(token, capability, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId }, checked);
+      throw new CapabilityError(words, { detail: checked.reason ?? `denied: ${capability}`, missing: capability });
     }
     const caller = checked.record!;
     // Only a task's own workflow, and only with what a task takes from people
@@ -13705,7 +13713,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // profile), because the workflow parks on the same `confirmed` flag
     // whichever layer is playing and the signal would pre-satisfy the human one.
     if (signal === SIG.confirm && caller.kind === 'agent' && !allows(caller.caps, 'review:approve'))
-      throw new CapabilityError('confirming a Review gate needs review:approve (a maintainer-level authorization); an agent reviewing a task records its verdict with confirm_decision');
+      throw new CapabilityError('confirming a Review gate needs review:approve (a maintainer-level authorization); an agent reviewing a task records its verdict with confirm_decision', { missing: 'review:approve' });
     // A Reviewer agent is deciding: Confirm would approve the step after it
     // unseen. Wait for its verdict, or stop it and decide.
     if (signal === SIG.confirm && heldView?.stage === 'review' && ((heldView.waitingFor?.kind === 'confirm' && !heldView.waitingFor.reviewerTask)
@@ -14536,12 +14544,12 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const mayRoute = caller.kind !== 'agent' || allows(caller.caps, 'review:approve');
     const confirmer = (await this.confirmerFieldOf(task));
     if (confirmer && patch[confirmer.field.name] !== undefined) {
-      if (!mayRoute) throw new CapabilityError('changing who reviews a task needs review:approve (a maintainer-level authorization)');
+      if (!mayRoute) throw new CapabilityError('changing who reviews a task needs review:approve (a maintainer-level authorization)', { missing: 'review:approve' });
       (await this.assertHumanRoutes(task, confirmer.manifest, { [confirmer.field.name]: patch[confirmer.field.name] } as ValueMap));
     }
     const responder = (await this.responderFieldOf(task));
     if (responder && patch[responder.field.name] !== undefined) {
-      if (!mayRoute) throw new CapabilityError('changing who answers a task\'s questions needs review:approve (a maintainer-level authorization)');
+      if (!mayRoute) throw new CapabilityError('changing who answers a task\'s questions needs review:approve (a maintainer-level authorization)', { missing: 'review:approve' });
       (await this.assertHumanRoutes(task, responder.manifest, { [responder.field.name]: patch[responder.field.name] } as ValueMap));
     }
     // The re-routed agents' own authority is attenuated against this caller

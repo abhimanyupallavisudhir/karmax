@@ -1,0 +1,19 @@
+{
+  "at": "2026-12-22T03:31:08.182Z",
+  "host": "8 vCPU, 8 GB",
+  "scale": 0.01,
+  "parts": 165,
+  "filesAtFork": 16252,
+  "filesNow": 17012,
+  "partsWithNewSnapshot": 165,
+  "integrateSeconds": 37.57,
+  "filesPerSecond": 453,
+  "hostComparisons": 165,
+  "hostComparisonSeconds": 36.61,
+  "mergeProgressEvents": 0,
+  "report": {
+    "added": 760,
+    "modified": 137,
+    "deleted": 0
+  }
+}

@@ -5,7 +5,7 @@ import type { ResourceChangeSummary } from '../domain/types.js';
 import type { OtherPlaces } from '../domain/other-places.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type ConflictGroup, type FileMerge } from './resource-file-merge.js';
 import { ROOT_PART, partOf, partsTotals, validPartName, type ChangeSet, type Parts, type PartsCapture, type Repository,
-  type ResticResources, type ResticRunOptions, type SnapshotNode } from './restic-engine.js';
+  type ResticProgress, type ResticResources, type ResticRunOptions, type SnapshotNode } from './restic-engine.js';
 import type { World, WorldHandle } from './types.js';
 import { isRemoteWorldKind, worldRepos } from './types.js';
 
@@ -360,9 +360,11 @@ export interface PartsMerge {
  */
 export async function mergeParts(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
   base: Parts, theirs: Parts, mine: Parts, fetched: Set<string>,
-  options: ResticRunOptions & { quota: boolean; applied?: { added: number; modified: number; deleted: number }; source?: string;
+  options: ResticRunOptions & { quota: boolean; applied?: { added: number; modified: number; deleted: number; unheldParts?: number }; source?: string;
     keepOwn?: boolean; kept?: Set<string>; merged?: Set<string>; label: string; theirsId?: string; others?: OtherPlaces;
-    partial?: Map<string, string[]> }): Promise<PartsMerge> {
+    partial?: Map<string, string[]>;
+    /** How far it has got: the parts that take work in the world, and their bytes. */
+    onMerge?: (progress: ResticProgress) => void }): Promise<PartsMerge> {
   const others = new Set(options.others?.names ?? []);
   const held = new Set([...fetched].filter((name) => !others.has(name)));
   const partial = new Map([...options.partial ?? []].filter(([name]) => !held.has(name) && !others.has(name)));
@@ -404,27 +406,49 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
     for (const file of fileMerge.resolved) options.kept?.add(file);
   } else for (const group of conflicts) for (const file of group.files) options.kept?.add(file.path);
   const mergedIn = (name: string) => [...fileMerge?.merged ?? []].filter(([file]) => partOf(file) === name);
-  for (const name of names) {
+  const onlyTheirs = (name: string) => {
     const b = base[name]?.snapshot; const t = theirs[name]?.snapshot; const o = mine[name]?.snapshot;
-    if (t === b || t === o || o !== b) continue;
+    return t !== b && t !== o && o === b;
+  };
+  // Progress counts the parts that take work in the world; one it does not hold takes none.
+  const busy = [...names.filter((name) => onlyTheirs(name) && (held.has(name) || partial.has(name))), ...plans.map((plan) => plan.name)];
+  const sizeOf = (name: string) => (theirs[name] ?? mine[name] ?? base[name])?.bytes ?? 0;
+  const progress = { files: 0, totalFiles: busy.length, bytes: 0, totalBytes: busy.reduce((sum, name) => sum + sizeOf(name), 0) };
+  const advanced = (name: string) => {
+    progress.files++; progress.bytes += sizeOf(name);
+    options.onMerge?.({ ...progress });
+  };
+  if (busy.length) options.onMerge?.({ ...progress });
+  for (const name of names) {
+    if (!onlyTheirs(name)) continue;
+    const t = theirs[name]?.snapshot; const o = mine[name]?.snapshot;
     // Only theirs changed this part: theirs' snapshot, and its files where the world holds the part.
     await options.checkContinue?.();
-    const change = await partChangeSet(restic, repository, o, t);
-    count(change);
     if (theirs[name]) result[name] = theirs[name]!;
     changed = true;
+    // Not in the world: its new snapshot is all it takes, so it is not compared.
+    // A comparison is a host restic run over every file of the part (pramana#231:
+    // 165 parts, 1.69M files, an hour, to count files that never came in).
+    if (!held.has(name) && !partial.has(name)) {
+      if (options.applied) options.applied.unheldParts = (options.applied.unheldParts ?? 0) + 1;
+      continue;
+    }
     // What the world holds of a part held in part comes from the new snapshot.
     if (partial.has(name)) {
       await refreshPartial(restic, place, repository, t, name, partial.get(name)!, { key: `${options.key}:${name}:refresh`,
         ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
       if (!t) partial.delete(name);
+      if (options.applied) options.applied.unheldParts = (options.applied.unheldParts ?? 0) + 1;
+      advanced(name);
       continue;
     }
-    if (!held.has(name)) continue;
+    const change = await partChangeSet(restic, repository, o, t);
+    count(change);
     if (!t) {
       await removeEntries(place, name === ROOT_PART ? [...change.files.keys()] : [name]);
       held.delete(name);
     } else await applyChange(restic, place, repository, t, change, { ...options, key: `${options.key}:${name}` });
+    advanced(name);
   }
   for (const plan of plans) {
     const { name } = plan;
@@ -436,7 +460,7 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
       (kind === '-' ? deletions : paths).push(file);
     }
     const lineMerged = mergedIn(name);
-    if (!paths.length && !deletions.length && !lineMerged.length) { if (mine[name]) result[name] = mine[name]!; continue; }
+    if (!paths.length && !deletions.length && !lineMerged.length) { if (mine[name]) result[name] = mine[name]!; advanced(name); continue; }
     if (options.applied) for (const file of paths) options.applied[plan.theirs.files.get(file) === '+' ? 'added' : 'modified']++;
     if (options.applied) options.applied.deleted += deletions.length;
     // Merged in the world: it needs this copy's version of the part on its disk.
@@ -455,7 +479,7 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
     }
     const disk = ownEntries(await topLevel(place.world, place.path), options.others);
     const entries = name === ROOT_PART ? disk.loose : disk.folders.includes(name) ? [name] : [];
-    if (!entries.length) { held.delete(name); changed = true; continue; }
+    if (!entries.length) { held.delete(name); changed = true; advanced(name); continue; }
     const exclude = insidePart(options.others, name);
     const saved = await restic.backup({ world: place.world, path: place.path, entries, ...(exclude.length ? { exclude } : {}) }, repository,
       { ...options, key: `${options.key}:${name}:save`, ...(o ? { parent: o } : {}) });
@@ -465,6 +489,7 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
     result[name] = { snapshot: saved.snapshot, files: saved.files, bytes: saved.bytes };
     fresh.push(saved.snapshot);
     changed = true;
+    advanced(name);
   }
   await clearMerge(place.world, repository.attachment.id);
   return { ...(changed ? { merged: { parts: result, ...partsTotals(result), added: 0, fresh } } : {}), fetched: held, partial };

@@ -6,6 +6,16 @@ export class CapabilityError extends Error {
   /** HTTP status the gateway answers with. Kept on the class so one mapping in
    *  `Gateway.fail` covers every route instead of each handler wrapping locally. */
   status = 403;
+  /** The precise reason (capability, scope, ids) when `message` is written for a
+   *  person: kept for the audit log, never shown to them. */
+  readonly detail?: string;
+  /** The capability refused, as an agent requests it (`request_permission`). */
+  readonly missing?: string;
+  constructor(message: string, extra: { detail?: string; missing?: string } = {}) {
+    super(message);
+    if (extra.detail && extra.detail !== message) this.detail = extra.detail;
+    if (extra.missing) this.missing = extra.missing;
+  }
 }
 
 /**

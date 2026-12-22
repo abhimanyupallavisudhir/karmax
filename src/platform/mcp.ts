@@ -53,7 +53,8 @@ function personBrowserShape() {
     type: z.enum(['url', 'back', 'forward', 'reload']).optional(), uid: z.string().optional(), value: z.string().optional(),
     elements: z.array(z.object({ uid: z.string(), value: z.string() })).optional(), text: z.string().optional(), key: z.string().optional(),
     dbl_click: z.boolean().optional(), consequence: z.enum(PERSON_BROWSER_CONSEQUENCES).optional(), file_path: z.string().optional(),
-    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional(), why: z.string().optional() };
+    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional(), why: z.string().optional(),
+    browser: z.enum(['extension', 'computer']).optional() };
 }
 
 // Re-exported so the platform MCP module stays the one place a reader looks for
@@ -175,7 +176,8 @@ export interface PlatformOps {
  * error can say *why* (403 escalate, 404 retry with another id, 5xx back off).
  */
 export class PlatformHttpError extends Error {
-  constructor(public status: number, message: string) {
+  /** A 403's refused capability (the gateway's `missing`), as the caller asks for it. */
+  constructor(public status: number, message: string, readonly missing?: string) {
     super(message);
     this.name = 'PlatformHttpError';
   }
@@ -309,7 +311,11 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     // capability) from 404 (wrong id — retry with a different one) from 5xx
     // (transient — back off). Flattening everything to the message alone made
     // every failure look the same.
-    if (!res.ok) throw new PlatformHttpError(res.status, (body as any)?.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const answer = (body && typeof body === 'object' ? body : {}) as { error?: unknown; missing?: unknown };
+      throw new PlatformHttpError(res.status, typeof answer.error === 'string' && answer.error ? answer.error : `HTTP ${res.status}`,
+        typeof answer.missing === 'string' ? answer.missing : undefined);
+    }
     return body;
   };
   return {
@@ -475,8 +481,12 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         : typeof (e as { status?: unknown })?.status === 'number' ? (e as { status: number }).status : undefined;
       // In plain words: never a failed command line nor one of the server's folders.
       const said = publicErrorMessage(String((e as Error)?.message ?? e), [paths().home, paths().content, os.tmpdir(), process.cwd()]);
+      // An MCP caller is a model (an agent, or a person's AI client): it is told the capability to ask for,
+      // never more of the place than the words already say.
+      const refused = e instanceof CapabilityError || e instanceof PlatformHttpError ? e.missing : undefined;
+      const missing = refused && !said.includes(refused) ? ` (needs ${refused})` : '';
       const msg = e instanceof CapabilityError || status === 403
-        ? `permission denied: ${said}`
+        ? `permission denied: ${said}${missing}`
         : `error${status ? ` (HTTP ${status})` : ''}: ${said}`;
       return { content: [{ type: 'text' as const, text: msg }], isError: true };
     }
@@ -1083,9 +1093,10 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'fill_credential',
     {
       description:
-        `Type a vault credential into a field WITHOUT the secret entering your context — ${BRAND} resolves it and types it after verifying the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page; ${BRAND} types it over CDP, no manual Chrome launch needed); uid (+ page_id, person) → a field in a person's own browser, the uid from person_browser take_snapshot (their tavya extension types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call once per field (username, password, then totp for a one-time code); an API key's secret or an SSH key's privateKey can be typed into a field (e.g. a CI secret form) the same way. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
+        `Type a vault credential into a field WITHOUT the secret entering your context — ${BRAND} resolves it and types it after verifying the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page; ${BRAND} types it over CDP, no manual Chrome launch needed); uid (+ page_id, person, browser) → a field in a person's browser, the uid from person_browser take_snapshot (their tavya extension, or tavya's browser on their computer with browser: "computer", types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call once per field (username, password, then totp for a one-time code); an API key's secret or an SSH key's privateKey can be typed into a field (e.g. a CI secret form) the same way. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
       inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), field: z.enum(['username', 'password', 'totp', 'secret', 'privateKey']).optional(),
-        selector: z.string().optional(), uid: z.string().optional(), page_id: z.number().optional(), person: z.string().optional() },
+        selector: z.string().optional(), uid: z.string().optional(), page_id: z.number().optional(), person: z.string().optional(),
+        browser: z.enum(['extension', 'computer']).optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/fill', a))),
   );

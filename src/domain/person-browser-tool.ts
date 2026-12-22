@@ -14,11 +14,15 @@ export const PERSON_BROWSER_CONSEQUENCES = ['send', 'purchase', 'delete', 'accou
 export const PERSON_BROWSER_DESCRIPTION =
   'Work in a person’s own browser — the one they use every day, signed in to their sites — through their tavya extension, in a tab group of this task’s own. '
   + 'Use it only when the work needs their sign-ins or their browser; otherwise use your own browser (the chrome-devtools tools). '
+  + 'browser: "computer" is tavya’s own browser on their computer instead: a separate Chrome that their `tavya relay` opens there, signed in only to what they (or you, with fill_credential) signed in to there. '
+  + 'Use it for sites that turn cloud computers away (a phone check on a new sign-in, captchas, “this browser may not be secure”), the Chrome Web Store and its developer console '
+  + '(Chrome lets no extension touch those pages), and anything else the extension cannot reach. Name it on new_page; later calls go to the browser holding this task’s pages. '
+  + 'Same actions, same asks: every action is judged by the person’s Autonomy settings exactly as in their own browser. '
   + 'Actions and arguments are the chrome-devtools tools’: list_pages, new_page {url}, navigate_page {url | type: back|forward|reload}, close_page, '
   + 'take_snapshot (an accessibility tree with uids), click {uid, dbl_click?}, fill {uid, value} or {elements: [{uid, value}]}, type_text {text?, key? e.g. "Enter", "Control+A"}, '
   + 'take_screenshot {file_path?, full_page?} (saved as a PNG in your world: look at it with your file reader), list_console_messages, wait_for {text, timeout_ms?}, '
   + 'upload_file {uid, file_path} (a file of your world). page_id picks a page (default: the last one used). '
-  + 'ask_person {why}: their browser is not connected (never set up, too old, closed) and the work needs it: asks them once with one step they see '
+  + 'ask_person {why, browser?}: their browser (or with browser: "computer", tavya’s browser on their computer) is not connected (never set up, too old, closed) and the work needs it: asks them once with one step they see '
   + '(install, update or open it, with the exact account to sign in as), shared by every task waiting on it; it ticks itself and this task resumes by itself, so end your turn then. '
   + 'Ask with it at once when a refusal says the browser is not there and you cannot do the work another way; never ask them in a message, and never give them a generic instruction instead of the step. '
   + 'To type a saved login (username, password, one-time code, key) never use fill: call fill_credential {item_id|domain, field, uid, page_id?} — the value never reaches you. '
@@ -50,6 +54,7 @@ export const PERSON_BROWSER_PARAMETERS = {
     timeout_ms: { type: 'number' },
     person: { type: 'string' },
     why: { type: 'string' },
+    browser: { type: 'string', enum: ['extension', 'computer'], description: 'extension (default): their own browser; computer: tavya’s browser on their computer.' },
   },
   required: ['action'],
 };

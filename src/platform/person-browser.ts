@@ -22,7 +22,7 @@
 import { randomUUID } from 'node:crypto';
 import { getDomain } from 'tldts';
 import type { Store } from '../store/db.js';
-import type { BrowserConnection, BrowserHub, BrowserResult } from '../gateway/browser-hub.js';
+import type { BrowserConnection, BrowserHub, BrowserKind, BrowserResult } from '../gateway/browser-hub.js';
 import type { AutonomyCard, McpElicitation, McpElicitations } from './mcp-elicitations.js';
 import type { ElicitAction } from '../mcp/elicitation.js';
 import { actionRow, siteAccess, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
@@ -46,7 +46,7 @@ import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/de
 import { LooseningRefused, type AutonomyTables } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
 import { legacySettings } from './autonomy/migration.js';
-import { deviceAsideText } from '../domain/person-devices.js';
+import { deviceAsideText, type DeviceKind } from '../domain/person-devices.js';
 import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
   type BrowserEvent } from '../domain/browser-connections.js';
 import { appendBrowserEvents, browserEvents } from './browser-connections.js';
@@ -517,22 +517,31 @@ export class PersonBrowser {
      * decide() for every attached task, strictest wins: allow only if each allows; block if each blocks (one
      * task's block, another's allow: ask, so the extension asks the server, which answers per task); else ask.
      */
+    type Judge = (typeof judges)[number];
+    const verdictOf = async (task: Judge, action: Omit<Action, 'what' | 'outward' | 'surface'>, site?: string): Promise<Verdict['verdict']> => {
+      const full: Action = { surface: 'browser', what: '', outward: false, ...action, owner: { kind: 'user', userId: owner } };
+      const sharing = await this.sharingFor(owner, task.person, stored.sharing);
+      // What decide() would say, as a policy (nothing happens yet: nothing logged or counted).
+      let verdict = await this.deps.autonomy.evaluate(this.actor(task, owner), full, sharing);
+      // A site this task was let use (Allow once): decide()'s intent step.
+      if (verdict.verdict === 'ask' && verdict.cause === 'cell' && site && task.taskId && action.kind === 'open'
+        && await this.deps.store.kvGet(siteOkKey(owner, task.taskId, site)))
+        verdict = await this.deps.autonomy.evaluate(this.actor(task, owner), full, { ...sharing, intent: {} });
+      return verdict.verdict;
+    };
     const strictestFor = async (action: Omit<Action, 'what' | 'outward' | 'surface'>, site?: string): Promise<'allow' | 'ask' | 'block'> => {
       let allowAll = true, blockAll = true;
       for (const task of judges) {
-        const full: Action = { surface: 'browser', what: '', outward: false, ...action, owner: { kind: 'user', userId: owner } };
-        const sharing = await this.sharingFor(owner, task.person, stored.sharing);
-        // What decide() would say, as a policy (nothing happens yet: nothing logged or counted).
-        let verdict = await this.deps.autonomy.evaluate(this.actor(task, owner), full, sharing);
-        // A site this task was let use (Allow once): decide()'s intent step.
-        if (verdict.verdict === 'ask' && verdict.cause === 'cell' && site && task.taskId && action.kind === 'open'
-          && await this.deps.store.kvGet(siteOkKey(owner, task.taskId, site)))
-          verdict = await this.deps.autonomy.evaluate(this.actor(task, owner), full, { ...sharing, intent: {} });
-        if (verdict.verdict !== 'allow') allowAll = false;
-        if (verdict.verdict !== 'block') blockAll = false;
+        const verdict = await verdictOf(task, action, site);
+        if (verdict !== 'allow') allowAll = false;
+        if (verdict !== 'block') blockAll = false;
       }
       return allowAll ? 'allow' : blockAll ? 'block' : 'ask';
     };
+    // What one task alone may use where the browser's shared rule does not open it (its Allow once, its person's
+    // exception): said for that task's own tabs (`tasks`), so another task sharing the browser never holds it back
+    // (the browser judges a tab by its task's rules first; an older one ignores them and asks, as before).
+    const tasks: Record<string, { sites: Record<string, SitePolicyRule> }> = {};
     // Every person whose settings judge a task here: the owner, and each attached task's person (their own table, exceptions and blocks).
     const people = new Set<string>([owner]);
     for (const task of judges) if (task.person) people.add(task.person);
@@ -546,7 +555,13 @@ export class PersonBrowser {
       if (!where.place) continue;
       // Not open to every attached task: said (blocked or ask), so a shorter allowed key does not reach it (the longest key decides a host).
       const open = await strictestFor({ row: where.row, place: where.place, kind: 'open' }, where.site);
-      if (open !== 'allow') { out[key] = { access: open === 'block' ? 'blocked' : 'ask' }; continue; }
+      if (open !== 'allow') {
+        out[key] = { access: open === 'block' ? 'blocked' : 'ask' };
+        if (open === 'ask' && judges.length > 1) for (const task of judges)
+          if (task.taskId && await verdictOf(task, { row: where.row, place: where.place, kind: 'open' }, where.site) === 'allow')
+            (tasks[task.taskId] ??= { sites: {} }).sites[key] = { access: 'allowed' };
+        continue;
+      }
       out[key] = { access: 'allowed', ...(await strictestFor({ row: where.row === 'sensitive' ? 'sensitive' : 'act', place: where.place, kind: 'download' })) === 'allow' ? { downloads: true } : {} };
     }
     // Sites nobody named: open everywhere only if every attached task may, and no one's exception reads stricter somewhere.
@@ -554,7 +569,8 @@ export class PersonBrowser {
     const otherSites = !readTighter && (await strictestFor({ row: 'read', place: UNNAMED_SITE, kind: 'open' })) === 'allow' ? 'allow' : 'ask';
     const downloadTighter = exceptions.some((e) => e.place.key !== '*' && (e.rows === '*' || e.rows.includes('act')) && e.cell !== 'do');
     const downloads = !downloadTighter && (await strictestFor({ row: 'act', place: UNNAMED_SITE, kind: 'download' })) === 'allow';
-    return { sites: out, otherSites, ordinaryActions: 'ask', stopped: !!stored.stopped, ...(stored.stopped ? { stoppedAt: stored.stopped.at } : {}), decide: 1, ...(downloads ? { downloads: 'allow' } : {}) };
+    return { sites: out, otherSites, ordinaryActions: 'ask', stopped: !!stored.stopped, ...(stored.stopped ? { stoppedAt: stored.stopped.at } : {}), decide: 1, ...(downloads ? { downloads: 'allow' } : {}),
+      ...(Object.keys(tasks).length ? { tasks } : {}) };
   }
 
   /** Bring one browser's policy up to date (pushed when it changed); its version. */
@@ -694,9 +710,14 @@ export class PersonBrowser {
     if (!owner) return refused('no_person', 'This task acts for nobody, so no person’s browser is its to use.');
     if (!(await store.hasOrganizationMembershipAsync(organizationId, owner))) return refused('no_person', 'That person is not a member of this organization.');
     const ownerName = (await store.userDisplayName(owner)) ?? 'The person';
-    const label = `${possessive(ownerName)} browser`;
+    // Which of their browsers (wiki features/computer-browser): named, else the one holding this task's pages, else their own (the extension).
+    const asked = input.args.browser;
+    if (asked !== undefined && asked !== null && asked !== '' && !BROWSER_CHOICES.includes(asked as BrowserKind))
+      return refused('bad_request', `browser must be one of ${BROWSER_CHOICES.join(', ')}`);
+    const kind: BrowserKind = renewalPage ? 'extension' : (asked as BrowserKind | undefined) || this.deps.hub.holdingKind(owner, task.id) || 'extension';
+    const label = kind === 'computer' ? `${possessive(ownerName)} tavya browser` : `${possessive(ownerName)} browser`;
     const renewing = renewalPage && renewal!.owner === owner;
-    const context: Context = { task, organizationId, person, owner, ownerName, label, input, ...(renewing ? { renewing } : {}) };
+    const context: Context = { task, organizationId, person, owner, ownerName, label, input, kind, ...(renewing ? { renewing } : {}) };
     try {
       // The renewal's page goes nowhere else: its card covered Claude's consent page only.
       if (renewing && !internal.opensRenewal && action === 'navigate_page' && typeof input.args.url === 'string' && !renewalPageUrl(input.args.url))
@@ -716,8 +737,9 @@ export class PersonBrowser {
       if (action === 'ask_person') {
         const why = typeof input.args.why === 'string' ? input.args.why.trim().slice(0, 500) : '';
         // A version this task already waits for (a refusal said too old) is what the step asks for: "Update", not "Open Chrome".
-        const minVersion = (await this.deps.devices.waitingFor(task.id)).find((row) => row.user === owner && row.kind === 'browser')?.minVersion;
-        const answer = await this.deps.devices.ask({ user: owner, kind: 'browser', feature: 'person_browser', ...(why ? { why } : {}),
+        const device = deviceKindOf(kind);
+        const minVersion = (await this.deps.devices.waitingFor(task.id)).find((row) => row.user === owner && row.kind === device)?.minVersion;
+        const answer = await this.deps.devices.ask({ user: owner, kind: device, feature: 'person_browser', ...(why ? { why } : {}),
           ...(minVersion ? { minVersion } : {}) }, task.id, { explicit: true });
         return answer.status === 'online' ? { status: 'done', online: true, note: answer.text }
           : { status: 'done', asked: answer.status === 'asked', online: false, note: answer.text };
@@ -735,7 +757,7 @@ export class PersonBrowser {
         // An extension that cannot type a vault value would refuse the command as unknown: said truthfully, nothing resolved or sent.
         if (!connection.credentials) {
           // The one mechanism (wiki features/person-devices): this task waits for an extension new enough, and its hello wakes it.
-          await this.deps.devices.wait({ user: owner, kind: 'browser', minVersion: CREDENTIALS_EXTENSION_VERSION, feature: 'fill_credential' }, task.id);
+          await this.deps.devices.wait({ user: owner, kind: deviceKindOf(kind), minVersion: CREDENTIALS_EXTENSION_VERSION, feature: 'fill_credential' }, task.id);
           throw new Refused('update_extension', `${possessive(ownerName)} tavya extension${connection.device.version ? ` (${connection.device.version})` : ''} `
             + `is too old to fill a saved login: it needs version ${CREDENTIALS_EXTENSION_VERSION} or later. Call person_browser {action: "ask_person", why: "Update the tavya extension to fill a saved login"}: `
             + `${ownerName} gets one step to update it, and this task resumes by itself once it is updated. Or fill it in your own browser instead (fill_credential with a selector). `
@@ -869,41 +891,44 @@ export class PersonBrowser {
    */
   private async browserFor(context: Context, pageId: number | undefined, opts: { dropped?: boolean } = {}): Promise<BrowserConnection> {
     const { store, hub } = this.deps;
-    const { owner, task, ownerName, input } = context;
-    const pick = () => hub.pick(owner, task.id, pageId);
+    const { owner, task, ownerName, input, kind } = context;
+    const pick = () => hub.pick(owner, task.id, pageId, kind);
     let connection = pick();
     if (connection) return connection;
-    const drop = lastDrop(await browserEvents(store, owner));
+    const drop = lastDrop(await browserEvents(store, owner), kind);
     connection = pick();
     if (connection) return connection;
-    const recent = !!drop && Date.now() - lastSeenAt(drop) <= RECENT_DROP_MS && !(drop.closer === 'tavya' && drop.reason === 'signed out');
-    if ((opts.dropped || recent) && await hub.whenOnline(owner, this.deps.reconnectWaitMs ?? RECONNECT_WAIT_MS, input.signal)) {
+    // Closed by the person (tavya's browser on their computer) or signed out: not coming back by itself.
+    const ended = !!drop && ((drop.closer === 'tavya' && drop.reason === 'signed out') || (drop.closer === 'browser' && drop.reason === CLOSED_BY_PERSON));
+    const recent = !!drop && Date.now() - lastSeenAt(drop) <= RECENT_DROP_MS && !ended;
+    if ((opts.dropped || recent) && await hub.whenOnline(owner, this.deps.reconnectWaitMs ?? RECONNECT_WAIT_MS, input.signal, kind)) {
       connection = pick();
       if (connection) return connection;
     }
-    throw new Refused('offline', await this.offlineText(owner, ownerName, task.id));
+    throw new Refused('offline', await this.offlineText(owner, ownerName, task.id, {}, kind));
   }
 
   /** Why a person's browser cannot be reached now, from what tavya knows; the task is woken when one of theirs connects. */
-  async offlineText(owner: string, ownerName: string, taskId: string, need: { minVersion?: string; feature?: string } = {}): Promise<string> {
+  async offlineText(owner: string, ownerName: string, taskId: string, need: { minVersion?: string; feature?: string } = {}, kind: BrowserKind = 'extension'): Promise<string> {
     // Written before it is said; a browser that connected meanwhile is said instead.
-    const { online, aside } = await this.deps.devices.wait({ user: owner, kind: 'browser', ...need }, taskId);
-    if (online) return `${possessive(ownerName)} browser${online.label ? ` (${online.label})` : ''} just connected to tavya: repeat your call.`;
-    const drop = lastDrop(await browserEvents(this.deps.store, owner));
-    return browserOfflineText({ ownerName, ...(drop ? { drop } : {}), now: Date.now(),
-      ...(aside ? { aside: deviceAsideText({ kind: 'browser', ownerName, title: aside.title, at: aside.at }) } : {}) });
+    const device = deviceKindOf(kind);
+    const { online, aside } = await this.deps.devices.wait({ user: owner, kind: device, ...need }, taskId);
+    if (online) return `${possessive(ownerName)} ${kind === 'computer' ? 'tavya ' : ''}browser${online.label ? ` (${online.label})` : ''} just connected to tavya: repeat your call.`;
+    const drop = lastDrop(await browserEvents(this.deps.store, owner), kind);
+    return browserOfflineText({ ownerName, kind, ...(drop ? { drop } : {}), now: Date.now(),
+      ...(aside ? { aside: deviceAsideText({ kind: device, ownerName, title: aside.title, at: aside.at }) } : {}) });
   }
 
   // ── connections (wiki features/browser-extension § Connection) ─────────────
   /** A browser said hello: logged and kept, and the tasks refused while it was away are woken. */
   async connected(connection: BrowserConnection): Promise<void> {
     const event: BrowserEvent = { at: connection.helloAt ?? Date.now(), event: 'online', grant: connection.grantId, device: connection.device.id,
-      browser: connection.device.browser, version: connection.device.version };
+      browser: connection.device.browser, version: connection.device.version, ...(connection.kind === 'computer' ? { kind: 'computer' as const } : {}) };
     console.log(browserLogLine(event, connection.userId));
     await appendBrowserEvents(this.deps.store, connection.userId, [event]);
     // Every task waiting on this person's browser (theirs: another account's never wakes them) is woken once,
     // by the one mechanism (wiki features/person-devices): durable, and only from there.
-    await this.deps.devices.online({ user: connection.userId, kind: 'browser', version: connection.device.version,
+    await this.deps.devices.online({ user: connection.userId, kind: deviceKindOf(connection.kind), version: connection.device.version,
       ...(connection.device.browser ? { label: connection.device.browser } : {}) });
   }
 
@@ -911,13 +936,13 @@ export class PersonBrowser {
   async disconnected(connection: BrowserConnection, close: { code: number; reason: string; endedBy?: string }): Promise<void> {
     const now = Date.now();
     const event: BrowserEvent = { at: now, event: 'closed', grant: connection.grantId, device: connection.device.id, browser: connection.device.browser,
-      version: connection.device.version, code: close.code, ...browserCloseOf(close.code, close.reason, close.endedBy),
+      version: connection.device.version, ...(connection.kind === 'computer' ? { kind: 'computer' as const } : {}), code: close.code, ...browserCloseOf(close.code, close.reason, close.endedBy),
       up: Math.round(Math.max(0, now - (connection.helloAt ?? connection.connectedAt)) / 1000), heard: connection.lastHeard };
     console.log(browserLogLine(event, connection.userId));
     await appendBrowserEvents(this.deps.store, connection.userId, [event]);
     if (close.endedBy !== 'replaced') await this.deps.store.kvSet(deviceKey(connection.grantId), JSON.stringify({ ...connection.device, lastSeenAt: connection.lastHeard }));
-    if (close.endedBy !== 'replaced' && !this.deps.hub.online(connection.userId).length)
-      await this.deps.devices.offline({ user: connection.userId, kind: 'browser', version: connection.device.version,
+    if (close.endedBy !== 'replaced' && !this.deps.hub.online(connection.userId, connection.kind).length)
+      await this.deps.devices.offline({ user: connection.userId, kind: deviceKindOf(connection.kind), version: connection.device.version,
         ...(connection.device.browser ? { label: connection.device.browser } : {}) }, connection.lastHeard);
   }
 
@@ -1236,6 +1261,13 @@ export class PersonBrowser {
   }
 }
 
+/** What an agent may name as `browser`: their own (the extension), or tavya's browser on their computer. */
+export const BROWSER_CHOICES: readonly BrowserKind[] = ['extension', 'computer'];
+/** The person-device kind a browser kind waits on (wiki features/person-devices). */
+export const deviceKindOf = (kind: BrowserKind): DeviceKind => kind === 'computer' ? 'computer-browser' : 'browser';
+/** What tavya's browser on a computer says when the person closed its window (src/relay/local-browser.mjs). */
+export const CLOSED_BY_PERSON = 'closed by the person';
+
 /** #1597's `actionRow` (money, security, sensitive, ordinary) as a table row: ordinary is Act. */
 export function actionRowOf(site: string, verdict: { kind: string }): Row {
   const row = actionRow(sites, verdict, site, siteOf);
@@ -1246,6 +1278,8 @@ type RunInput = { taskId: string; role: string; participant?: string; token: str
 
 type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organizationId: string; person?: string; owner: string; ownerName: string; label: string;
   input: RunInput;
+  /** Which of the owner's browsers it runs in: their own (the extension) or tavya's on their computer. */
+  kind: BrowserKind;
   /** A renewal this owner allowed is under way on this command's page (its card covers it). */
   renewing?: boolean;
   /** The browser it runs in (once picked). */

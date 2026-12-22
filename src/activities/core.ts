@@ -7091,7 +7091,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const [held] = await devices.asksFor(taskId);
       if (!held) return null;
       const name = (await store.userDisplayName(held.user)) ?? undefined;
-      return { detail: `${name ? `Waiting for ${name}: ` : ''}${held.ask.title}. This task resumes by itself once ${held.kind === 'browser' ? 'their browser' : 'their computer'} is back.` };
+      return { detail: `${name ? `Waiting for ${name}: ` : ''}${held.ask.title}. This task resumes by itself once ${held.kind === 'browser' ? 'their browser' : held.kind === 'computer-browser' ? 'tavya’s browser on their computer' : 'their computer'} is back.` };
     },
 
     async pendingServiceConnections(taskId: string): Promise<number> {

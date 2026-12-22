@@ -243,6 +243,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
       servingPerson: (userId: string) => online.has(userId) ? [connection(userId)] : [],
       attachedTo: (taskId: string) => [...connections.values()].filter((c) => c.attached.has(taskId)),
       pick: (userId: string) => online.has(userId) ? connection(userId) : undefined,
+      holdingKind: () => undefined,
       command: async (userId: string, command: any) => { sent.push({ userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
       commandOn: async (c: any, command: any) => { sent.push({ userId: c.userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
       pushPolicy: (c: any, policy: any) => { const json = JSON.stringify(policy); if (json !== c.policy.json) { c.policy.version++; c.policy.json = json; } c.policy.acked = c.policy.version; return c.policy.version; },

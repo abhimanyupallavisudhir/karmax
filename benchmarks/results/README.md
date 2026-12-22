@@ -631,3 +631,17 @@ the process's RSS and Node's ArrayBuffer bytes every 25 ms; once with the proces
 - [10x256mib-no-budget.json](restic-native-write-memory-2026-12-17/10x256mib-no-budget.json) — the same without it: peak RSS 2,163 MiB, ArrayBuffers 894 MiB, 1,374 MiB counted, 56 MiB/s.
 - [20x128mib-budget.json](restic-native-write-memory-2026-12-17/20x128mib-budget.json) — 20 × 128 MiB with the budget: peak RSS 1,231 MiB, ArrayBuffers 400 MiB, 54 MiB/s.
 - [20x128mib-no-budget.json](restic-native-write-memory-2026-12-17/20x128mib-no-budget.json) — the same without it: peak RSS 2,393 MiB, ArrayBuffers 1,565 MiB, 54 MiB/s.
+
+## Merging newer data into a copy saved in parts (integrate-parts-*)
+
+`benchmarks/integrate-parts.ts` (task #1706, pramana#231): before Review, newer published data is merged into a world's
+copy of a resource saved in parts (`integratePublished` → `mergeParts`). Shape of the incident: 165 parts with its file
+distribution, every part saved again since the fork (54 with real changes), and a world holding one 13-file part of its
+own; real restic, local worktree worlds, E2B 8 vCPU. File counts scaled by `--scale`; the cost is per part and per file
+(each host comparison walks every tree of the part), not per byte. Before: master `d7e88ae2`, which compared every
+changed part on the host; after: parts the world does not hold take the newer snapshot without a comparison.
+
+| scale | files | before | after |
+|---|---|---|---|
+| 0.1 | 169,450 | [164.7 s, 165 host comparisons](integrate-parts-0.1-before-2026-12-22.json) | [1.79 s, 0](integrate-parts-0.1-after-2026-12-22.json) |
+| 0.01 | 17,012 | [37.6 s, 165 host comparisons](integrate-parts-0.01-before-2026-12-22.json) | [0.87 s, 0](integrate-parts-0.01-after-2026-12-22.json) |

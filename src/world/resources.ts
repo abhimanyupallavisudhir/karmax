@@ -128,7 +128,11 @@ async function failLeases(store: Store, entries: Array<{ lease: { id: string } }
   for (const { lease } of entries) (await store.updateResourceLease(lease.id, 'failed'));
 }
 
-interface ChangeCount { added: number; modified: number; deleted: number }
+interface ChangeCount { added: number; modified: number; deleted: number;
+  /** Parts of a copy saved in parts that its world does not hold (or holds
+   * only in part), whose newer snapshots came in without their files being
+   * compared: their files are not on its disk to count. */
+  unheldParts?: number }
 /** What a sub-task's delivery brought into its parent's world, or the files that conflict. */
 export interface ResourceRefresh extends ChangeCount { attachmentId: string; name: string; path: string; revisionId: string; conflicts?: string[];
   /** How the agent combines the conflicting files. */ guide?: string;
@@ -188,7 +192,7 @@ export interface StagingProgress { path: string; index: number; count: number; f
 /** How far a save of one resource has got. */
 export type ResourceSaveProgress = Omit<StagingProgress, 'index' | 'count'>;
 /** How far bringing data into a world has got: saving its copy, or restoring what comes in. */
-export interface SyncProgress extends ResourceSaveProgress { phase: 'save' | 'restore' }
+export interface SyncProgress extends ResourceSaveProgress { phase: 'save' | 'restore' | 'merge' }
 /** Bringing sub-tasks' or newer published data into a world. `verify`
  * compares contents, never trusting a copy's manifest (wiki
  * features/resource-storage § Fast sync): the escape hatch. */
@@ -2667,9 +2671,11 @@ export class ProjectResourceService {
             const key = `deliver:${lease.id}:${delivery.revisionId}`;
             const work2 = work.checkContinue ? { checkContinue: work.checkContinue } : {};
             const mine = await this.saveWorldParts(world, handle, lease, attachment, baseline, { key, quota: false, ...work2 });
+            const label = attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name;
             const merged = await this.mergeWorldParts({ world, path: target }, attachment, mine.repository, delivery.baseRevisionId,
               delivery.revisionId, mine.capture, mine.fetched, { key: `${key}:merge`, quota: false, applied: report, source: 'a sub-task',
-                keepOwn: work.keepOwn, ...work2 });
+                keepOwn: work.keepOwn, ...work2,
+                ...(work.onProgress ? { onMerge: (done: ResticProgress) => work.onProgress!({ path: label, phase: 'merge', ...done }) } : {}) });
             await this.recordWorld(world, handle, lease, attachment, { ...mine,
               capture: merged.merged && merged.merged !== 'none' ? merged.merged : mine.capture, fetched: merged.fetched });
             await this.store.kvDelete(entry.key);
@@ -3096,7 +3102,8 @@ export class ProjectResourceService {
   private async mergeWorldParts(place: { world: World; path: string }, attachment: ResourceAttachment, repository: Repository,
     baseId: string | undefined, currentId: string | undefined, mine: PartsCapture, held: Set<string>,
     options: { key: string; quota: boolean; checkContinue?: () => Promise<void>; applied?: ChangeCount; source?: string;
-      keepOwn?: boolean; kept?: Set<string>; merged?: Set<string>; ownChangesOnly?: boolean }): Promise<{ merged?: PartsCapture | 'none'; fetched: Set<string> }> {
+      keepOwn?: boolean; kept?: Set<string>; merged?: Set<string>; ownChangesOnly?: boolean;
+      onMerge?: (progress: ResticProgress) => void }): Promise<{ merged?: PartsCapture | 'none'; fetched: Set<string> }> {
     const [base, current] = await Promise.all([baseId ? this.store.getResourceRevision(baseId) : undefined,
       currentId ? this.store.getResourceRevision(currentId) : undefined]);
     const here = (revision: ResourceRevision | undefined) => revision?.engine === RESTIC_ENGINE && this.restic.of(attachment, revision).name === repository.name;
@@ -3690,7 +3697,7 @@ export class ProjectResourceService {
       const progress = work.onProgress && ((phase: SyncProgress['phase']) => (done: ResticProgress) => work.onProgress!({ path: label, phase, ...done }));
       // Nothing of its own: nothing comes in (merged answers `none`).
       const merging = { key: `${key}:merge`, quota: false, applied: report, ownChangesOnly: true, ...going,
-        ...(progress ? { onRestore: progress('restore'), onProgress: progress('save') } : {}) };
+        ...(progress ? { onRestore: progress('restore'), onProgress: progress('save'), onMerge: progress('merge') } : {}) };
       const marked = { checkpoint: true, integrated: currentId };
       try {
         const baseline = await this.worldBase(handle, lease, attachment.id);
