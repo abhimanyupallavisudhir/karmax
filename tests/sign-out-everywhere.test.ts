@@ -192,6 +192,15 @@ describe.each(storeBackends)('signing out everywhere ($name)', ({ open }) => {
     expect(revoked.some((entry) => entry.detail.taskId === bobs.id)).toBe(false);
   });
 
+  it('ends a personal token that never expires as it ends any other', async () => {
+    const forever = await grants.personalToken(await grants.create({ userId: 'alice', kind: 'token', clientId: 'personal-token', name: 'CI', expiresAt: null }));
+    expect(await grants.authenticate(forever)).toBeDefined();
+    const result = await signOut.run({ userId: 'alice', by: 'user:alice' });
+    expect(result.apps).toBe(1);
+    expect(await grants.authenticate(forever)).toBeUndefined();
+    expect(await grants.list('alice')).toEqual([]);
+  });
+
   it('lists each stopped thing once in For me — a series, not each of its runs — and carries the runs on when the series is authorized again', async () => {
     const { series, run, underWay } = await automations();
     // Bob created a series Alice authorized: it is hers to authorize again.

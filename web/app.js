@@ -18634,7 +18634,9 @@ function pullRequestRows(v) {
     const view = rec?.lastView;
     // This page's approval holds until the record has moved on from Review.
     if (view && view.stage !== 'review') delete S.prApprovals?.[lane.childTaskId];
-    const [label, tone, approvable] = branchPullRequestState(view, lane, !!S.prApprovals?.[lane.childTaskId]);
+    const [label, tone, reviewing] = branchPullRequestState(view, lane, !!S.prApprovals?.[lane.childTaskId]);
+    // Approved here only by whom its route allows (the server's `humanSignals` of its record, #1704).
+    const approvable = reviewing && summaries.get(lane.childTaskId)?.humanSignals?.confirm?.allow !== false;
     const detail = view?.waitingFor?.summary || view?.waitingFor?.detail || '';
     return { lane, rec, label, tone, approvable, detail, pr: summaries.get(lane.childTaskId)?.pullRequest?.pr };
   });
@@ -23308,6 +23310,7 @@ function todoByline(item) {
     item.withdrawn && `Withdrawn${item.withdrawn.reason ? `: ${item.withdrawn.reason}` : ''}`,
     item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`,
     todoIsDerived(item) && item.mayDecide === false && item.waitingOn && `Waiting on ${item.waitingOn}`,
+    todoIsDerived(item) && item.asMaintainer && `Waits on ${item.waitingOn || 'someone else'} · you can confirm as maintainer`,
     item.seenAt && !item.unseen && (item.putAway ? `Put away ${fmtWhen(item.seenAt)}` : `Seen ${fmtWhen(item.seenAt)}`),
   ].filter(Boolean).join(' · ');
 }
@@ -23551,7 +23554,7 @@ function statusSection(v) {
 function statusPeekHtml(v) {
   const { items, allDone } = todoView(v);
   if (!items.length && !allDone) return '';
-  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item) && item.mayDecide !== false).length;
+  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item) && item.mayDecide !== false && !item.asMaintainer).length;
   const unseen = items.filter((item) => item.unseen).length;
   const now = statusNow(v);
   return `<button type="button" class="status-peek" id="status-peek" data-tone="${now.tone}" aria-label="Open the Status tab">
@@ -23879,6 +23882,16 @@ function statusByTaskHtml(item) {
   return `<span class="status-waits" title="${tip}">By ${item.taskLink?.path ? `<a data-spa href="${esc(item.taskLink.path)}">${esc(label)}</a>` : esc(label)}</span>`;
 }
 
+// A Review (or a held proposal) that waits on someone else, which this reader
+// may decide as a maintainer of its project (#1704): one short line by its
+// button, the why in its tooltip. Refused, the button gives way to whom it waits on.
+const MAINTAINER_CONFIRM_TIP = 'You are not asked, but a maintainer of this project can decide this. Those it waits on see who did.';
+const WAITING_CONFIRM_TIP = 'Only they, or a maintainer of this project, can decide this.';
+function maintainerConfirmNote(signal, name = 'confirm') {
+  if (!signal?.asMaintainer) return '';
+  return `<span class="task-sub confirm-as-maintainer" title="${esc(MAINTAINER_CONFIRM_TIP)}">Waits on ${esc(signal.waitingOn || 'someone else')} · you can ${name === 'openPr' ? 'open it' : 'confirm'} as maintainer</span>`;
+}
+
 // What the card's Confirm would act on: the task's own proposal in Review and
 // each pull request of its own (several branches) not confirmed yet. `mine`:
 // it waits on this person; `blocked`: it cannot be confirmed now, and why.
@@ -23892,9 +23905,12 @@ function todoConfirmTargets(v) {
     const prs = (v.checkouts || []).filter((c) => !ownBranch.has(c.name) && c.pr && c.pr.state === 'open' && !c.pr.merged)
       .map((c) => ({ ...c.pr, checkout: c.name }));
     const pending = v.acceptedAction?.name === 'confirm';
+    // Whether this reader confirms it: the rule its route asks (a maintainer may for others), else whether it waits on them.
+    const signal = v.humanSignals?.confirm;
+    const own = !!confirm && (signal ? signal.allow : mine.has(v.taskId));
     targets.push({ kind: 'own', id: v.taskId, prs, label: prs.map((pr) => pr.checkout).join(', ') || 'This task',
-      mine: !!confirm && mine.has(v.taskId), pending, other: !pending && (!confirm || !mine.has(v.taskId)),
-      action: confirm, waiting: v.waitingFor?.summary || v.waitingFor?.detail || '' });
+      mine: own, pending, other: !pending && !own, asMaintainer: own && !!signal?.asMaintainer ? signal : undefined,
+      action: confirm, waiting: signal?.waitingOn ? `Waiting on ${signal.waitingOn}` : v.waitingFor?.summary || v.waitingFor?.detail || '' });
   }
   for (const row of rows) {
     if (['Approved', 'Landing', 'Landed', 'Closed'].includes(row.label) || row.lane.state !== 'open') continue;
@@ -23937,8 +23953,9 @@ function todoAllDoneHtml(v, targets) {
       ${target.mine ? `<button type="button" class="btn sm" data-todo-confirm-one="${esc(target.id)}">Confirm</button>`
         : `<span class="chip ${target.blocked ? 'blocked' : 'waiting'}" title="${esc(target.blocked || target.waiting || 'Someone else confirms this')}">${esc(target.blocked ? 'Blocked' : 'Not yours')}</span>`}
     </li>`).join('');
+  const asMaintainer = mine.find((target) => target.asMaintainer)?.asMaintainer;
   return `<div class="todo-alldone" id="todo-alldone">
-      <span class="todo-alldone-text">All done</span>
+      <span class="todo-alldone-text">All done</span>${maintainerConfirmNote(asMaintainer)}
       <span class="todo-confirm-wrap"${blocked.length ? ` title="${esc(`Can't confirm yet:\n${reasons}`)}"` : ''}>
         <button type="button" class="btn sm primary" id="todo-confirm" data-label="Confirm PR" ${blocked.length ? 'disabled' : ''}>${esc(label)}</button>
       </span>
@@ -24432,7 +24449,8 @@ function statusTabItemHtml(v, item, state) {
         : askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const askAct = act && item.actions?.length && statusAskCardAttrs(item) ? `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${act}${statusAskAlways(item)}</span>` : act;
-    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}` : '';
+    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}`
+      : derived && item.asMaintainer ? maintainerConfirmNote(item) : '';
     // The question (or failure) the task waits on now can be passed to someone who can answer it (it was the Input requested card's).
     const escalate = statusEscalatable(v, item) && !readOnly
       ? `<button type="button" class="btn sm ghost" data-status-escalate title="${esc(`Pass this to someone who can answer. ${conceptText('escalation')}`)}">Escalate…</button>` : '';
@@ -24483,7 +24501,7 @@ function statusTabRows(v, state) {
     const { live, seen } = statusParts(items, key, held);
     if (!live.length && !seen.length) continue;
     const seeAll = key !== 'you' && live.some((item) => item.unseen && statusSeeable(item));
-    const count = key === 'you' ? live.filter((item) => item.mayDecide !== false).length : live.filter((item) => item.unseen).length;
+    const count = key === 'you' ? live.filter((item) => item.mayDecide !== false && !item.asMaintainer).length : live.filter((item) => item.unseen).length;
     rows.push(`<li class="todo-ov-gh" data-key="${esc(`gh:${key}:${count}:${seeAll}`)}" data-section="${key}" role="presentation"><span role="heading" aria-level="2" title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${count
       ? `<span class="status-gh-count" title="${key === 'you' ? 'Open' : 'New to you'}">${count}</span>` : ''}<span class="q-spacer"></span>${seeAll
       ? `<button type="button" class="btn sm ghost" data-status-seen-all="${key}">Mark all as seen</button>` : ''}</li>`);
@@ -24884,6 +24902,7 @@ function statusItemLabel(item) {
   const files = item.attachments?.length || 0;
   if (files) states.push(files === 1 ? '1 attachment' : `${files} attachments`);
   if (todoIsDerived(item) && item.mayDecide === false && item.waitingOn) states.push(`Waiting on ${item.waitingOn}`);
+  if (todoIsDerived(item) && item.asMaintainer) states.push(`Waits on ${item.waitingOn || 'someone else'}, you can confirm as maintainer`);
   return [item.title, ...states].join(', ');
 }
 
@@ -25920,7 +25939,15 @@ function taskActions(v) {
     ? '<button class="btn primary" data-change-model="1">Change model</button>' : '';
   let html = `<div class="actions"${refreshing || accepted ? ' role="status" aria-live="polite"' : ''}>${accepted}${refreshing}${biggerDiskButton(v)}${changeModel}`;
   let slot = 0; // digits 1–9 press the Nth ENABLED button (see the command registry)
+  let waitingShown = false;
   for (const a of simple) {
+    // Confirm and Open PR while it waits on people: only for whom their route allows (the server's `humanSignals`).
+    const signal = v.humanSignals?.[a.name];
+    if (signal && !signal.allow) {
+      if (!waitingShown && signal.waitingOn) html += `<span class="task-sub" title="${esc(WAITING_CONFIRM_TIP)}">Waiting on ${esc(signal.waitingOn)}</span>`;
+      waitingShown = true;
+      continue;
+    }
     const cls = a.name === 'confirm' || a.name === 'openPr' ? 'primary' : a.danger ? 'danger' : '';
     const checking = a.name === 'retry' && offersAccountRecheck(v) && !!accountRechecks.get(v.taskId)?.checking;
     const label = checking ? 'Checking…' : taskActionLabel(v, a);
@@ -25931,6 +25958,7 @@ function taskActions(v) {
     // of "Confirmed" on the most-used control in the app.
     const tip = taskActionTip(v, a);
     html += `<button class="btn ${cls}" data-act="${esc(a.name)}" data-label="${esc(label)}"${tip ? ` title="${esc(tip)}"` : ''} ${a.enabled && !checking ? '' : 'disabled'}${checking ? ' aria-busy="true"' : ''}>${esc(label)}${kbd}</button>`;
+    if (signal?.asMaintainer) html += maintainerConfirmNote(signal, a.name);
   }
   // Target-branch editing lives in the Parameters tab (paramsSection), which
   // renders it editable/frozen per the workflow's window — no separate input here.
@@ -49969,50 +49997,79 @@ function wireTiming(v) {
 
 // ─── App sign-ins: /device, OAuth consent, Account → Apps and tokens ────────
 // The gateway side is src/gateway/oauth-routes.ts. A limit only ever narrows
-// the person's own access (level and/or projects); the default is all of it.
+// the person's own access (level, organization and/or projects); the default is all
+// of it, except a new personal token's organization: the one the console is in.
 const GRANT_KIND_LABEL = { cli: 'CLI', mcp: 'App', token: 'Token', app: 'Phone' };
 
+/** The projects and organizations a limit can name. A project's `name` says its organization when there are several;
+ *  `short` never does (shown where one organization is already chosen). */
 async function grantLimitOptions() {
   const [projects, organizations] = await Promise.all([
     api('/api/projects').catch(() => []), api('/api/organizations').catch(() => []),
   ]);
   const orgName = new Map((organizations || []).map((org) => [org.id, org.name]));
   const several = new Set((projects || []).map((project) => project.organizationId)).size > 1;
-  return (projects || []).map((project) => ({ id: project.id,
-    name: several && orgName.get(project.organizationId) ? `${orgName.get(project.organizationId)} · ${project.name}` : project.name }));
+  return { organizations: (organizations || []).map((org) => ({ id: org.id, name: org.name })),
+    projects: (projects || []).map((project) => ({ id: project.id, organizationId: project.organizationId, short: project.name,
+      name: several && orgName.get(project.organizationId) ? `${orgName.get(project.organizationId)} · ${project.name}` : project.name })) };
 }
 
-function grantLimitSummary(levels, projects, limit) {
+/** "Developer · Acme · Site". `organizations` given: the limit's organization is named too. */
+function grantLimitSummary(levels, projects, limit, organizations) {
   const level = levels.find((item) => item.id === limit.level)?.name;
-  const names = (limit.projectIds || []).map((id) => projects.find((project) => project.id === id)?.name || id);
-  if (!level && !names.length) return limit.files ? 'Your Files' : 'Your access';
-  return [limit.files ? 'Files' : '', level, names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
+  const org = organizations && limit.organizationId ? organizations.find((item) => item.id === limit.organizationId)?.name || limit.organizationId : '';
+  const names = (limit.projectIds || []).map((id) => { const project = projects.find((item) => item.id === id); return (org ? project?.short : project?.name) || id; });
+  if (!level && !names.length && !org) return limit.files ? 'Your Files' : 'Your access';
+  return [limit.files ? 'Files' : '', level || (!limit.files && !names.length ? 'Your access' : ''), org,
+    names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
 }
 
-function grantLimitMarkup(levels, projects, requested = {}) {
+/** `organizations`: offer an Organization choice (a new personal token), its projects listed under it. */
+function grantLimitMarkup(levels, projects, requested = {}, organizations) {
   const chosen = new Set(requested.projectIds || []);
+  const org = organizations ? requested.organizationId || '' : '';
+  const shown = org ? projects.filter((project) => project.organizationId === org) : projects;
   return `<details class="grant-limit">
     <summary><span class="grant-limit-label">Access ${policyTip('It never gets more than you have. Limit it to a role, or to some projects.')}</span>
-      <b class="grant-limit-value">${esc(grantLimitSummary(levels, projects, requested))}</b></summary>
+      <b class="grant-limit-value">${esc(grantLimitSummary(levels, projects, requested, organizations))}</b></summary>
     <div class="grant-limit-body">
       <label class="grant-limit-row"><span>Role</span><select data-grant-level>
         <option value="">Your access</option>
         ${levels.map((level) => `<option value="${esc(level.id)}" title="${esc(level.description || '')}"${level.id === requested.level ? ' selected' : ''}>${esc(level.name)}</option>`).join('')}
       </select></label>
-      ${projects.length ? `<fieldset class="grant-limit-projects"><legend>Projects ${policyTip('None selected: every project you can open.')}</legend>
-        ${projects.map((project) => `<label><input type="checkbox" value="${esc(project.id)}"${chosen.has(project.id) ? ' checked' : ''}> ${esc(project.name)}</label>`).join('')}
+      ${organizations ? `<label class="grant-limit-row"><span>Organization</span><select data-grant-org>
+        <option value="">All my organizations</option>
+        ${organizations.map((item) => `<option value="${esc(item.id)}"${item.id === org ? ' selected' : ''}>${esc(item.name)}</option>`).join('')}
+      </select></label>` : ''}
+      ${projects.length ? `<fieldset class="grant-limit-projects"${shown.length ? '' : ' hidden'}><legend>Projects ${policyTip('None selected: every project you can open.')}</legend>
+        ${projects.map((project) => `<label data-org="${esc(project.organizationId || '')}"${shown.includes(project) ? '' : ' hidden'}><input type="checkbox" value="${esc(project.id)}"${chosen.has(project.id) ? ' checked' : ''}> <span>${esc(org ? project.short : project.name)}</span></label>`).join('')}
       </fieldset>` : ''}
     </div></details>`;
 }
 
 function readGrantLimit(root) {
   const level = root.querySelector('[data-grant-level]')?.value || undefined;
-  const projectIds = [...root.querySelectorAll('.grant-limit-projects input:checked')].map((input) => input.value);
-  return { ...(level ? { level } : {}), ...(projectIds.length ? { projectIds } : {}) };
+  const organizationId = root.querySelector('[data-grant-org]')?.value || undefined;
+  const projectIds = [...root.querySelectorAll('.grant-limit-projects label:not([hidden]) input:checked')].map((input) => input.value);
+  return { ...(level ? { level } : {}), ...(organizationId ? { organizationId } : {}), ...(projectIds.length ? { projectIds } : {}) };
 }
 
-function wireGrantLimit(root, levels, projects) {
-  const update = () => { const value = root.querySelector('.grant-limit-value'); if (value) value.textContent = grantLimitSummary(levels, projects, readGrantLimit(root)); };
+function wireGrantLimit(root, levels, projects, organizations) {
+  const orgSelect = root.querySelector('[data-grant-org]');
+  // Projects follow the organization: only its own, by their short names; one left behind is unticked.
+  const follow = () => {
+    const org = orgSelect.value, labels = [...root.querySelectorAll('.grant-limit-projects label')];
+    for (const label of labels) {
+      const project = projects.find((item) => item.id === label.querySelector('input').value);
+      label.hidden = !!org && label.dataset.org !== org;
+      if (label.hidden) label.querySelector('input').checked = false;
+      label.querySelector('span').textContent = org ? project?.short || '' : project?.name || '';
+    }
+    const fieldset = root.querySelector('.grant-limit-projects');
+    if (fieldset) fieldset.hidden = labels.every((label) => label.hidden);
+  };
+  orgSelect?.addEventListener('change', follow);
+  const update = () => { const value = root.querySelector('.grant-limit-value'); if (value) value.textContent = grantLimitSummary(levels, projects, readGrantLimit(root), organizations); };
   root.querySelector('.grant-limit')?.addEventListener('change', update);
 }
 
@@ -50051,7 +50108,7 @@ async function renderDeviceApproval() {
     code = input.value.trim();
     if (!code) { input.focus(); return; }
     try {
-      const [request, options] = await Promise.all([api(`/api/oauth/device?code=${encodeURIComponent(code)}`), grantLimitOptions()]);
+      const [request, { projects: options }] = await Promise.all([api(`/api/oauth/device?code=${encodeURIComponent(code)}`), grantLimitOptions()]);
       levels = request.levels || []; projects = options;
       input.value = request.userCode; input.readOnly = true;
       history.replaceState({ kx: 1 }, '', `/device?code=${encodeURIComponent(request.userCode)}`);
@@ -50111,7 +50168,7 @@ async function renderOAuthConsent() {
   const id = new URLSearchParams(location.search).get('request') || '';
   grantFrame('<p class="task-sub">Loading…</p>');
   let request, projects;
-  try { [request, projects] = await Promise.all([api(`/api/oauth/authorizations/${encodeURIComponent(id)}`), grantLimitOptions()]); }
+  try { [request, { projects }] = await Promise.all([api(`/api/oauth/authorizations/${encodeURIComponent(id)}`), grantLimitOptions()]); }
   catch (error) { return grantDone('Sign-in expired', error.message); }
   const client = request.client || {};
   // The apps are the person's own console: no limit to choose.
@@ -50200,17 +50257,17 @@ function appGrantsCard() {
 async function hydrateAppGrants() {
   const box = $('#profile-app-grants');
   if (!box) return;
-  let result, projects;
-  try { [result, projects] = await Promise.all([api('/api/user/app-grants'), grantLimitOptions()]); }
+  let result, projects, organizations;
+  try { [result, { projects, organizations }] = await Promise.all([api('/api/user/app-grants'), grantLimitOptions()]); }
   catch (error) { box.innerHTML = `<p class="task-sub" role="alert">${inlineErrorHtml(error)}</p>`; return; }
   if ($('#profile-app-grants') !== box) return;
   const levels = result.levels || [];
   const day = (epoch) => new Date(epoch).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
   box.innerHTML = result.grants.length ? result.grants.map((grant) => `<div class="member-row app-grant-row" data-grant="${esc(grant.id)}">
       <div><b>${esc(grant.name)}</b> <span class="chip"${grant.ceiling?.files ? ' title="Opens Files only (a connected drive, a desktop app)"' : ''}>${grant.ceiling?.files ? 'App password' : ((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
-        <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
+        <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}, organizations))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
           · ${grant.lastUsedAt ? `used ${esc(fmtAgo(grant.lastUsedAt))}` : 'never used'}
-          · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}</span></p></div>
+          · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.expiresAt === null ? 'never expires' : `${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}`}</span></p></div>
       <button class="btn sm danger" type="button" data-revoke-grant="${esc(grant.id)}">Revoke</button></div>`).join('')
     : '<p class="task-sub app-grants-empty">Nothing signed in yet. Sign in a terminal with <code>npx @tavya/cli@latest login</code>.</p>';
   box.querySelectorAll('[data-revoke-grant]').forEach((button) => button.addEventListener('click', async () => {
@@ -50226,22 +50283,24 @@ async function hydrateAppGrants() {
     open.hidden = true;
     panel.innerHTML = `<form class="app-token-form">
       <label class="form-row"><span>Name</span><input name="name" required maxlength="100" placeholder="CI deploys" autocomplete="off"></label>
-      ${grantLimitMarkup(levels, projects)}
+      ${grantLimitMarkup(levels, projects, { organizationId: organizations.some((org) => org.id === S.organizationId) ? S.organizationId : undefined }, organizations)}
       <label class="grant-limit-row"><span>Expires in</span><select name="days">
-        ${[[7, '7 days'], [30, '30 days'], [90, '90 days'], [365, '1 year']].map(([days, label]) => `<option value="${days}"${days === 30 ? ' selected' : ''}>${label}</option>`).join('')}
+        ${[[7, '7 days'], [30, '30 days'], [90, '90 days'], [365, '1 year'], ['never', 'Never']].map(([days, label]) => `<option value="${days}"${days === 30 ? ' selected' : ''}>${label}</option>`).join('')}
       </select></label>
+      <p class="setting-muted app-token-never" hidden>Works until you revoke it.</p>
       <div class="profile-edit-actions"><button class="btn primary" type="submit">Create token</button><button class="btn" type="button" data-cancel>Cancel</button></div>
     </form>`;
-    wireGrantLimit(panel, levels, projects);
+    wireGrantLimit(panel, levels, projects, organizations);
     const form = panel.querySelector('form');
     form.name.focus();
+    form.days.onchange = () => { form.querySelector('.app-token-never').hidden = form.days.value !== 'never'; };
     form.querySelector('[data-cancel]').onclick = () => { panel.innerHTML = ''; open.hidden = false; };
     form.onsubmit = async (event) => {
       event.preventDefault();
       const submit = form.querySelector('[type=submit]'); submit.disabled = true;
       try {
         const created = await api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: form.name.value.trim(),
-          expiresInDays: Number(form.days.value), ...readGrantLimit(panel) }) });
+          expiresInDays: form.days.value === 'never' ? null : Number(form.days.value), ...readGrantLimit(panel) }) });
         panel.innerHTML = `<div class="app-token-once"><label class="form-row"><span>New token ${policyTip('Shown only now. Store it where it is used, e.g. TAVYA_TOKEN in CI.')}</span>
           <span class="app-token-value"><input readonly value="${esc(created.token)}" aria-label="New token"><button class="btn sm" type="button" data-copy>Copy</button></span></label>
           <button class="btn sm" type="button" data-done>Done</button></div>`;

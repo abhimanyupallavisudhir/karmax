@@ -104,6 +104,6 @@ Your own 1Password or Bitwarden, read live when a task uses it, and kept (encryp
 tavya token create --name ci --expires 30
 ```
 
-Set the token as `TAVYA_TOKEN` in your CI. `--role` and `--project` limit what it can do. `tavya api <METHOD> <path>` calls any API endpoint; `tavya api --list` prints them all. Every command accepts `--json`. `tavya projects` lists the projects you can open; `tavya open` opens the current one in your browser.
+Set the token as `TAVYA_TOKEN` in your CI. `--role` and `--project` limit what it can do; `--expires` takes days (up to 366), or `never` for a token that works until you revoke it. **Profile → Apps and tokens → New token** makes the same token in the console, limited by default to the organization you are in. `tavya api <METHOD> <path>` calls any API endpoint; `tavya api --list` prints them all. Every command accepts `--json`. `tavya projects` lists the projects you can open; `tavya open` opens the current one in your browser.
 
 Inside a task's world, `tavya` is already signed in as that task.

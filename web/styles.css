@@ -1720,6 +1720,8 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 }
 .todo-done-toggle:hover { color: var(--ink); }
 .todo-alldone { display: flex; align-items: center; gap: 8px; }
+/* A Review waiting on others that the reader may confirm as a maintainer (#1704): one muted line, ellipsed on a phone. */
+.confirm-as-maintainer { display: block; align-self: center; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-12); }
 .todo-card .todo-list + .todo-alldone, .todo-card .todo-done-toggle + .todo-alldone, .todo-card .todo-group + .todo-alldone { margin-top: 8px; }
 .todo-alldone-text { color: var(--merged); font-size: var(--fs-13); font-weight: 600; }
 .todo-alldone-text::before { content: '✓ '; }
@@ -5425,6 +5427,7 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .grant-msg:empty { display: none; }
 .app-token-form .grant-limit, .app-token-form .form-row { margin: 0; }
 .app-token-once > .btn { justify-self: start; }
+.app-token-never { margin: -4px 0 0; font-size: var(--fs-12); text-align: right; }
 
 /* ── One conversation, several agents (software-dev ≥1.27) ───────────────── */
 .msg-to { font-size: var(--fs-11); color: currentColor; opacity: .72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40ch; }

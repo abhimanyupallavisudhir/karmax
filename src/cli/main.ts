@@ -114,7 +114,7 @@ Account
   logout [<account>] [--all]             Sign an account out here (default: the active one)
   whoami                                 Who you are acting as
   logout --everywhere [--yes]            End every session and sign-in of yours, and stop the tasks acting for you
-  token create|list|revoke               Tokens for CI and scripts (--role, --project, --expires <days>)
+  token create|list|revoke               Tokens for CI and scripts (--role, --project, --expires <days|never>)
 ${PERSONAL_HELP.trimEnd()}
 ${RELAY_HELP.trimEnd()}
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
