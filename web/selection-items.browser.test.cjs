@@ -76,6 +76,8 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
+    // The page's today is the day these messages were written: a step's time then shows no date.
+    await page.clock.setFixedTime(at(30));
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await page.goto('https://tavya.io/org/research');
