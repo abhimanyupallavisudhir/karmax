@@ -7,8 +7,9 @@
 //
 //  1. Every ask put up two system notifications on a device with push on: the
 //     page's `new Notification` and the push, which Chrome keeps apart whatever
-//     their tag. On Linux the desktop closed one at once. Now the page shows its
-//     popup through the worker, so the two share a tag and are one.
+//     their tag. On Linux the desktop closed one at once. Since #1673 a page
+//     posts none at all: the push is the only notification, however many tabs
+//     are open, in front or hidden.
 //  2. The ask went to his other account (signed in in another Chrome profile).
 //     Linked accounts: its high and critical asks alert here too, title and
 //     link only, once per ask.
@@ -16,9 +17,10 @@
 //     Now it is a real ask that goes through all three.
 //
 // Each case counts what the browser shows: the worker's notifications
-// (getNotifications) and the page's own (`new Notification`, counted by an
-// init script), per tag — exactly one, wherever the page is: in front, on
-// another tavya page, or in a hidden tab.
+// (getNotifications) and what any page posted itself (`new Notification` or
+// registration.showNotification, counted by an init script: never anything),
+// per tag — exactly one, a push, wherever the page is: in front, on another
+// tavya page, in several tabs, or in a hidden tab.
 //
 // Notifications need full Chromium in its new headless mode (`channel: 'chromium'`).
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -58,15 +60,19 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => { await g?.close(); await browser?.close(); });
 
-/** Counts the page's own notifications (`new Notification`), which getNotifications() never lists. */
+/** Counts what a page posts itself: `new Notification` (which getNotifications() never lists) and registration.showNotification. */
 const COUNT_PAGE_POPUPS = () => {
   const w = globalThis as any;
   const Native = w.Notification;
   if (!Native) return;
   w.__pagePopups = [];
+  w.__pagePosted = 0;
+  const show = w.ServiceWorkerRegistration?.prototype.showNotification;
+  if (show) w.ServiceWorkerRegistration.prototype.showNotification = function (this: unknown, ...args: unknown[]) { w.__pagePosted++; return show.apply(this, args); };
   class Counted extends Native {
     constructor(title: string, options: any = {}) {
       super(title, options);
+      w.__pagePosted++;
       const record = { title, tag: options.tag ?? '', open: true };
       w.__pagePopups.push(record);
       this.addEventListener('close', () => { record.open = false; });
@@ -81,18 +87,20 @@ const COUNT_PAGE_POPUPS = () => {
   }
 };
 
-interface Shown { tag: string; title: string; body?: string; from: 'worker' | 'page' }
+interface Shown { tag: string; title: string; body?: string; from: 'worker' | 'page'; surface?: string }
 /** Every system notification this browser profile shows now: the worker's, and the page's own (one per tag, as the OS keeps them). */
 async function shown(page: Page): Promise<Shown[]> {
   return page.evaluate(async () => {
     const w = globalThis as any;
     const worker = (await (await w.navigator.serviceWorker.ready).getNotifications())
-      .map((n: any) => ({ tag: n.tag, title: n.title, body: n.body, from: 'worker' }));
+      .map((n: any) => ({ tag: n.tag, title: n.title, body: n.body, from: 'worker', surface: n.data?.surface }));
     const own = [...new Map((w.__pagePopups ?? []).filter((p: any) => p.open).map((p: any) => [p.tag, p])).values()]
       .map((p: any) => ({ tag: p.tag, title: p.title, from: 'page' }));
     return [...worker, ...own];
   });
 }
+/** How many notifications a page posted itself (#1673: none, ever). */
+const pagePosted = (page: Page) => page.evaluate(() => (globalThis as any).__pagePosted as number);
 const sounds = (page: Page) => page.evaluate(() => (globalThis as any).__sounds as number);
 const banners = (page: Page) => page.locator('#notification-alerts > .notification-alert');
 
@@ -173,6 +181,9 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
     await page.waitForTimeout(1_500);
     const now = (await shown(page)).filter((n) => n.tag === tag);
     expect(now, JSON.stringify(now)).toHaveLength(1);
+    // The server's push, never the page's own.
+    expect(now[0]).toMatchObject({ from: 'worker', surface: 'push' });
+    for (const tab of page.context().pages()) expect(await pagePosted(tab)).toBe(0);
     return now[0]!;
   };
 
@@ -181,21 +192,28 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
     profiles.push(a);
     const acmeSite = await setup(main, a.context);
 
-    await it_step('another tavya page in front: one notification, the box and the sound', async () => {
-      await a.page.goto(`${g.url}/acme/site`);
-      await a.page.waitForResponse((response) => response.url().includes('/api/inbox?'), { timeout: 10_000 }).catch(() => undefined);
+    await it_step('another tavya page in front, two more tabs open: one notification (the push), the box and the sound', async () => {
+      const tabs = [await a.context.newPage(), await a.context.newPage()];
+      for (const tab of [a.page, ...tabs]) {
+        await tab.goto(`${g.url}/acme/site`);
+        await tab.waitForResponse((response) => response.url().includes('/api/inbox?'), { timeout: 10_000 }).catch(() => undefined);
+      }
       const { task, token } = await agentTask(main, acmeSite.id, 'Rotate the API key');
       await api.notify(token, { to: ['@creator'], message: 'Approve the new key in the console now.', urgency: 'critical', headline: 'Approve the new key' });
       const one = await exactlyOne(a.page, pushTag(task.id));
       expect(one).toMatchObject({ from: 'worker', title: 'Approve the new key' });
       await expect.poll(() => banners(a.page).count()).toBe(1);
-      expect(await sounds(a.page)).toBeGreaterThan(0);
-      // The push was sent (critical rings at once) and replaced the page's popup, or the other way round.
+      await expect.poll(() => sounds(a.page)).toBeGreaterThan(0);
+      // The push was sent once (critical rings at once); no page posted one of its own.
       expect(received.filter((r) => r.message.tag === pushTag(task.id))).toHaveLength(1);
       // What each surface did, from the receipts.
       const row = (await g.store.listInbox(main.user.id, main.organization.id)).find((item) => item.taskId === task.id)!;
       await expect.poll(async () => (await g.store.alertReceiptsFor(main.user.id, row.id)).map((r) => `${r.surface}:${r.outcome}`).sort(), { timeout: 10_000 })
-        .toEqual(expect.arrayContaining(['inbox:asked', 'in-app:shown', 'sound:shown', 'push:shown', 'popup:shown']));
+        .toEqual(expect.arrayContaining(['inbox:asked', 'in-app:shown', 'sound:shown', 'push:shown']));
+      const receipts = await g.store.alertReceiptsFor(main.user.id, row.id);
+      expect(receipts.filter((r) => r.surface === 'push' && r.outcome === 'shown')).toHaveLength(1);
+      expect(receipts.filter((r) => r.surface === 'popup')).toEqual([]);
+      for (const tab of tabs) await tab.close();
       const visible = (await g.store.alertReceiptsFor(main.user.id, row.id)).find((r) => r.surface === 'in-app')!;
       expect(visible).toMatchObject({ visible: true });
       await g.store.markInbox(main.user.id, row.id, false);
@@ -221,7 +239,7 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
       await g.store.markInbox(main.user.id, row.id, false);
     });
 
-    await it_step('on the task\'s own page: the box in place of a popup, never two', async () => {
+    await it_step('on the task\'s own page: the box, and at most the push', async () => {
       const { task, token } = await agentTask(main, acmeSite.id, 'Pay the invoice');
       await a.page.goto(`${g.url}/acme/site/tasks/${task.num}`);
       await a.page.waitForResponse((response) => response.url().includes('/api/inbox?'), { timeout: 10_000 }).catch(() => undefined);
@@ -229,6 +247,7 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
       await expect.poll(() => banners(a.page).count(), { timeout: 10_000 }).toBeGreaterThan(0);
       await a.page.waitForTimeout(1_500);
       expect((await shown(a.page)).filter((n) => n.tag === pushTag(task.id)).length).toBeLessThanOrEqual(1);
+      expect(await pagePosted(a.page)).toBe(0);
     });
 
     // The owner's second account, in a second Chrome profile on the same machine (pramana #292).
@@ -287,7 +306,7 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
       expect((await shown(a.page)).filter((n) => n.tag === pushTag(task.id))).toEqual([]);
     });
 
-    await it_step('Profile\'s Test is a real ask: the arrival path shows it, the push replaces the popup, the toast says what happened', async () => {
+    await it_step('Profile\'s Test is a real ask: the arrival path shows it, the push is its one notification, the toast says what happened', async () => {
       await a.page.goto(`${g.url}/profile#notifications`);
       await a.page.locator('[data-notify-test="critical"]').waitFor();
       if (shots) {
@@ -301,7 +320,7 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
       expect(one.title).toBe('Test critical notification');
       await expect.poll(() => banners(a.page).count(), { timeout: 10_000 }).toBe(1);
       expect(await sounds(a.page)).toBeGreaterThan(soundsBefore);
-      await expect.poll(() => a.page.locator('.toast').last().innerText().catch(() => ''), { timeout: 15_000 }).toMatch(/Shown here: banner, sound, popup; 1 device\./);
+      await expect.poll(() => a.page.locator('.toast').last().innerText().catch(() => ''), { timeout: 15_000 }).toMatch(/Shown here: banner, sound; 1 device\./);
       // It never crosses to the linked account.
       expect(received.filter((r) => r.endpoint === b.endpoint && r.message.tag === tag)).toEqual([]);
       // It ends by itself.
