@@ -241,15 +241,22 @@ export class LocalBrowser {
     return 'Chrome closed at once: tavya’s browser for this account is probably open already (another `tavya relay`?). Close it, then try again.';
   }
 
-  /** Stop: the socket closes, and Chrome with it. */
+  /** Stop: the socket closes, and Chrome with it. Resolves once Chrome has exited (at most 10 s), so its profile is
+   *  written and no longer held: a relay started right after opens it again. */
   async stop() {
     this.ended = true;
     clearInterval(this.timer);
     clearTimeout(this.retryTimer);
     if (this.socket) { try { this.socket.close(1000, 'stopped'); } catch {} this.socket = undefined; }
+    const child = this.child;
+    const exited = child && child.exitCode === null && child.signalCode === null ? new Promise((resolve) => child.once('exit', resolve)) : undefined;
     if (this.cdp && !this.cdp.closed) await Promise.race([this.cdp.send('Browser.close').catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2000))]);
     this.cdp?.close();
     for (const [tabId, tab] of routes) if (tab.browser === this) { routes.delete(tabId); cdp.tabs.delete(tabId); }
+    if (exited) {
+      const waited = new Promise((resolve) => setTimeout(resolve, 10_000).unref?.());
+      if (await Promise.race([exited.then(() => true), waited.then(() => false)]) === false) { try { child.kill('SIGKILL'); } catch {} }
+    }
   }
 
   /** Chrome went away: the person closed it (or it crashed). Agents can no longer use it until the relay starts it again. */

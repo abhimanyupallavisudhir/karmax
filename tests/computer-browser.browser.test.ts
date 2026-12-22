@@ -280,7 +280,7 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     site?.close();
     secure?.close();
     xvfb?.kill();
-    if (directory) fs.rmSync(directory, { recursive: true, force: true });
+    if (directory) fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   });
 
   it('connects as the person’s browser: its own profile under the CLI’s config, its own window, said in the relay', async () => {
