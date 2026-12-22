@@ -55,6 +55,8 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
   const browser = await launch();
   try {
     const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1280, height: 800 }, locale: 'en-US', timezoneId: 'UTC' });
+    // The page's day is the conversation's (times today show without a date), whatever day the test runs.
+    await context.clock.setSystemTime(at(30));
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://tavya.io' });
     const project = { id: 'p', organizationId: 'o', name: 'Research', config: {} };
     const task = { id: 't', projectId: 'p', num: 1682, title: 'Login bug', workflow: 'software-dev', tags: [], lastView: { stage: 'review', status: 'waiting' },
