@@ -270,7 +270,7 @@ describe('the accounts Any can reach', () => {
     let options = await f.router.options(f.organization.id);
     expect(options.find((value) => value.provider === 'gcp')).toMatchObject({ busy: 'out of credits this month',
       outOfCredit: expect.stringMatching(/^Out of credits: tavya's computers come with a paid plan or a \$10 pack\. Choose one/) });
-    expect(options.find((value) => value.provider === 'e2b')).toMatchObject({ doubt: 'its last connection test failed' });
+    expect(options.find((value) => value.provider === 'e2b')).toMatchObject({ doubt: 'its key failed when last checked' });
 
     await f.store.setOrganizationPlan(f.organization.id, 'team');
     await f.router.noteFull(f.organization.id, { provider: 'gcp', funding: 'managed' }, 'quota');
