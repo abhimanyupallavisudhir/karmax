@@ -1213,9 +1213,9 @@ export class WorldLifecycleManager {
     let result: T;
     try { result = await work(); } catch (error) {
       if (organizationId === MANAGED_COMPUTE || !isKeyRefused(error)) throw error;
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
       const connection = await this.store.getWorldProviderConnection(organizationId, provider);
-      if (connection?.status === 'error') return undefined;
-      const message = error instanceof Error ? error.message : String(error);
+      if (connection?.status === 'error' && connection.lastError === message) return undefined;
       console.warn(`[world lifecycle] ${provider} refused ${organizationId}'s key: ${message}`);
       await this.store.setWorldProviderConnectionStatus(organizationId, provider, 'error', message);
       await this.store.appendAudit({ principalId: 'system:lifecycle', action: 'world-provider.key-refused',
