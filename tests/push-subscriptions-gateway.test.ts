@@ -121,7 +121,7 @@ describe('push subscriptions through the gateway', () => {
     for (const [method, route] of [['GET', '/api/user/push-sends'], ['POST', '/api/user/push-test']])
       expect(routeCapability(method!, route!), `${method} ${route}`).toBe('none');
     expect(PLATFORM_API_CATALOG.identityRequirements.humanSubject).toContain('POST /api/user/push-test');
-    expect(await call('alice', 'POST', '/api/user/push-test')).toEqual({ status: 409, body: { error: expect.stringMatching(/No device of yours has push on/) } });
+    expect(await call('alice', 'POST', '/api/user/push-test')).toEqual({ status: 409, body: { error: expect.stringMatching(/No device of yours has notifications on/) } });
     const device = (await call('alice', 'POST', '/api/user/push-subscriptions',
       { endpoint: 'https://fcm.googleapis.com/fcm/send/alice-laptop', keys, label: 'Chrome on Linux' })).body;
     await store.recordPushSends('alice', [{ deviceId: device.id, kind: 'web', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 }],
@@ -193,6 +193,33 @@ describe('push subscriptions through the gateway', () => {
     expect(quiet.body).toMatchObject({ quietHours: false, pushUrgencies: { normal: true } });
     expect((await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { quietHours: 'yes' })).status).toBe(400);
     expect((await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { quietHours: true })).body.quietHours).toBe(true);
+  });
+
+  // #1673: an open page posts no notification of its own; in sight, it shows an in-app banner in place of
+  // the ring the server holds, for the asks at the person's Notify levels, which the server marks.
+  it('marks each unread inbox row at one of the person\'s Notify levels', async () => {
+    const org = (await store.listOrganizations('alice'))[0]!;
+    await store.setOrganizationMembership(org.id, 'erin', 'member');
+    tokenFor.erin = await personToken('erin', org.id);
+    const project = await store.createProject('Notify', {}, org.id);
+    const asks: Record<string, string> = {};
+    for (const urgency of ['low', 'normal', 'high', 'critical']) {
+      const task = await store.createTask({ projectId: project.id, title: `A ${urgency} ask`, workflow: 'software-dev',
+        workflowVersion: '1.0.0', params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'erin' } });
+      await store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: Date.now(),
+        payload: { recipients: ['@creator'], by: 'do', text: `Answer this ${urgency} one`, urgency } });
+      asks[task.id] = urgency;
+    }
+    const notified = async () => Object.fromEntries((await call('erin', 'GET', `/api/inbox?organizationId=${org.id}`)).body
+      .filter((item: any) => asks[item.taskId]).map((item: any) => [asks[item.taskId], item.notify === true]));
+    // The defaults: critical and high.
+    expect(await notified()).toEqual({ low: false, normal: false, high: true, critical: true });
+    await call('erin', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { pushUrgencies: { normal: true, high: false } });
+    expect(await notified()).toEqual({ low: false, normal: true, high: false, critical: true });
+    // Read: nothing more to notify about.
+    const rows = (await call('erin', 'GET', `/api/inbox?organizationId=${org.id}`)).body.filter((item: any) => asks[item.taskId]);
+    await call('erin', 'PATCH', `/api/inbox?organizationId=${org.id}`, { ids: rows.map((item: any) => item.id) });
+    expect(await notified()).toEqual({ low: false, normal: false, high: false, critical: false });
   });
 
   // #1456: a critical ask that could ring nothing is told to the person once,

@@ -3,6 +3,28 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.8.0
+
+**`tavya pull` brings your commits along.** When you have commits GitHub doesn't
+and GitHub has commits you don't, `pull` now puts yours on top of GitHub's
+(`git rebase`), as long as the checkout is clean. If they conflict, nothing is
+changed and `pull` prints the exact commands to resolve it by hand. With
+uncommitted changes it leaves the checkout alone and says how to commit them.
+
+**`tavya push` says what to do when GitHub is ahead:** “GitHub has commits you
+don't have; run `tavya pull`, then `tavya push`.”, instead of git's hints. Its
+warning about uncommitted changes now gives the command to commit them.
+
+**Workspaces from before 1.5.0 act as the right account.** Such a workspace
+recorded no account, so with a second account signed in it acted as whichever
+was active, and `pull` failed with a bare “Not found”. Now the first command in
+it uses the account that can see the project, says so, and records it in
+`.tavya/workspace.json`.
+
+**“Not found” always says what.** A project, task or path that can't be found
+is named, with the account that asked and, if another of your accounts can see
+it, the command to use that one (`tavya pull --account …`).
+
 ## 1.6.0
 
 **Tab completes everything.** Commands and their subcommands (`tavya task l<Tab>`

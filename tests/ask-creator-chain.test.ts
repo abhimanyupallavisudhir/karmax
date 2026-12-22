@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { Harness } from './helpers/harness.js';
 import type { TaskRecord } from '../src/domain/types.js';
@@ -119,4 +122,69 @@ describe('questions go up the creator chain to the nearest working agent (real T
       await b.signal('cancel').catch(() => undefined);
     }
   }, 200_000);
+});
+
+/**
+ * #1531 (2026-12-16): a question put to the agent above whose timed wait ended
+ * before that agent answered, and that agent then stopped (went to Review):
+ * nothing watched it any more, and nobody's For you listed it. The question
+ * names the task it went to (software-dev-ask-route-recorded-v1), so when that
+ * task's agent stops it reaches the person (wiki features/task-status § Every
+ * open ask reaches someone).
+ */
+describe('a timed question to the agent above reaches people once that agent stops (real Temporal + git, mock agent)', () => {
+  let h: Harness;
+  const gates = pipelineGates();
+  let script: string;
+  beforeAll(async () => {
+    h = await bootPipelineHarness(gates);
+    script = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ask-unreached-')), 'script.json');
+    fs.writeFileSync(script, JSON.stringify([
+      // The creator reads the question and keeps working without answering it.
+      { match: 'asks you:', directives: '@pause 30' },
+      // The asker, told nobody has answered in time, works on and waits on a timer (as #1531 did).
+      { match: 'nobody has answered yet', directives: '@pause 30' },
+    ]));
+    process.env.KARMAX_MOCK_SCRIPT = script;
+  }, 60_000);
+  afterAll(async () => {
+    delete process.env.KARMAX_MOCK_SCRIPT;
+    await stopPipelineHarness(h, gates);
+  });
+
+  it('asked of a working creator for a minute; the creator goes to Review without answering: the person has it', async () => {
+    const repo = await h.makeRepo('ask-unreached');
+    const project = await h.store.createProject('ask-unreached', { repos: [repo], defaultBase: 'main', defaultTarget: 'main' });
+    const chat = await h.store.createTask({ projectId: project.id, title: 'Chat', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'x' } });
+    const demo = await h.store.createTask({ projectId: project.id, title: 'Showcase', workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: 'x' }, createdBy: { kind: 'task-agent', taskId: chat.id, role: 'do' } });
+    const creator = await h.client.workflow.start('softwareDev@1.30.0', { taskQueue: TASK_QUEUE, workflowId: chat.id, args: [{
+      ...input({ taskId: chat.id, projectId: project.id, repo, title: 'Chat', prompt: 'Coordinate.\n@pause 30' }), waitMinuteMs: 60_000 }] });
+    await expect.poll(async () => (await h.store.getTask(chat.id))?.lastView?.waitingFor?.kind, { timeout: 20_000 }).toBe('timer');
+    const asker = await h.client.workflow.start('softwareDev@1.30.0', { taskQueue: TASK_QUEUE, workflowId: demo.id, args: [{
+      ...input({ taskId: demo.id, projectId: project.id, repo, title: 'Showcase', prompt: 'Build it.\n@pause 1 :: input -- Which funding?', waitMinuteMs: 1000 }),
+      confirm: { layers: [] }, liveReviewCheckMs: 1_000 }] });
+    const rows = async () => (await h.store.db.prepare("SELECT kind FROM inbox WHERE taskId=? AND actionable=1").all(demo.id)) as Array<{ kind: string }>;
+    try {
+      await expect.poll(async () => (await view(asker)).waitingFor, { timeout: 30_000 }).toMatchObject({ kind: 'parent', reviewerTask: chat.id });
+      // The question names the task it went to.
+      const asked = (await view(asker)).messages.find((m: any) => m.role === 'agent' && m.text === 'Which funding?');
+      expect(asked).toMatchObject({ asks: true, to: [`task:${chat.id}`] });
+      // Its minute passes: told the agent it asked still has it; it waits on a timer, in nobody's For you.
+      await expect.poll(async () => (await view(asker)).waitingFor?.kind, { timeout: 30_000 }).toBe('timer');
+      const told = (await view(asker)).messages.find((m: any) => m.role === 'user' && /nobody has answered yet/.test(m.text));
+      expect(told?.text).toContain('the agent you asked still has it');
+      expect(await rows()).toEqual([]);
+      // The creator goes to Review without answering.
+      await creator.signal('followUp', { id: 'u-done', role: 'user', text: '@say Done.', ts: Date.now() });
+      await expect.poll(async () => (await h.store.getTask(chat.id))?.lastView?.stage, { timeout: 30_000 }).toBe('review');
+      // The question is the person's now: listed in For you, and its agent will be told.
+      await expect.poll(rows, { timeout: 10_000 }).toEqual([{ kind: 'escalated' }]);
+      expect((await h.store.eventsOfType(demo.id, 'ask.unreached')).map((e: any) => e.payload)).toEqual([expect.objectContaining({
+        audience: ['@creator'], item: `question:${asked.id}`, wentTo: chat.id })]);
+    } finally {
+      await asker.signal('cancel').catch(() => undefined);
+      await creator.signal('cancel').catch(() => undefined);
+    }
+  }, 150_000);
 });

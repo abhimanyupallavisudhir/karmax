@@ -110,6 +110,39 @@ describe('post-push deployment to the public instance', () => {
     expect(script).toContain('after $attempt polls');
   });
 
+  // Promote run 50971726801 (2026-12-22): the pre-update backup failed, and the
+  // rollback's image builds that followed filled the 100-line tail the step
+  // printed, so the error itself showed only on the host.
+  it('prints the whole host log of a failed update', () => {
+    const step = (deploy.steps as Array<{ id?: string; run?: string }>).find((candidate) => candidate.id === 'deploy')!;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-failed-'));
+    try {
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin);
+      const log = path.join(root, 'log');
+      fs.writeFileSync(log, ['Error: ENOENT: the backup error', ...Array.from({ length: 300 }, (_, line) => `#${line} rollback build`)].join('\n'));
+      fs.writeFileSync(path.join(bin, 'ssh'), [
+        '#!/bin/sh',
+        'for last; do :; done',
+        'case "$last" in',
+        '  *"karmax-runner start"*) cat >/dev/null; echo "Detached deployment." ;;',
+        "  *\"/status'\"*) echo failed:1 ;;",
+        `  *"/log'"*) sh -c "$(printf '%s' "$last" | sed "s#'/opt/karmax/deploy/.updates/[^']*/log'#'$FAKE_LOG'#")" ;;`,
+        '  *) echo "unexpected ssh: $last" >&2; exit 9 ;;',
+        'esac', ''].join('\n'), { mode: 0o755 });
+      const result = spawnSync('bash', ['-e', '-c', step.run!], {
+        encoding: 'utf8', cwd: root,
+        env: { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}`, DEPLOY_SHA: 'a'.repeat(40), RUN_KEY: '1-1',
+          DEPLOY_ENVIRONMENT: 'production', TARGET: 'deploy@host', SSH_KEY: 'key', KNOWN_HOSTS: 'host', GH_TOKEN: 'token',
+          ACTOR: 'bot', RELEASE_IMAGE: `img@sha256:${'0'.repeat(64)}`, GITHUB_OUTPUT: path.join(root, 'output'),
+          GITHUB_STEP_SUMMARY: path.join(root, 'summary'), FAKE_LOG: log } });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('deployment failed: failed:1');
+      expect(result.stdout).toContain('Error: ENOENT: the backup error');
+      expect(result.stdout).toContain('#299 rollback build');
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   // Run 50443835141 (2026-12-19): a dispatch of 17b0ddd97 reached staging after
   // the newer e3f177f7 was already there. The updater rightly skipped it and
   // reported success, the smoke check then demanded 17b0ddd97 and failed, and

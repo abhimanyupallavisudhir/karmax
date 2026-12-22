@@ -168,8 +168,11 @@ jobs:
                   "tail -n 100 '/opt/karmax/deploy/.updates/$RUN_KEY/log'"
                 break ;;
               failed:*)
+                # All of it: a failed update rolls back, and the rollback's own
+                # output (image builds) pushed the error that stopped it out of
+                # a 100-line tail (Promote run 50971726801).
                 ssh -o StrictHostKeyChecking=yes "$TARGET" \
-                  "tail -n 100 '/opt/karmax/deploy/.updates/$RUN_KEY/log'" || true
+                  "cat '/opt/karmax/deploy/.updates/$RUN_KEY/log'" || true
                 echo "deployment failed: $state" >&2
                 exit 1 ;;
               running) sleep 10 ;;

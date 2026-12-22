@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Api } from '../api.js';
-import { HttpError } from '../api.js';
+import { HttpError, selectorFor } from '../api.js';
+import { accountName, type Account } from '../config.js';
 import { aheadBehind, currentBranch, dirty, git, isRepository } from '../git.js';
 import { resolveTarget } from '../refs.js';
 import { bytes, type Phase } from '../progress.js';
 import { changed, eachLimited, localChanges, pullResources, pushResources, tally } from '../resources.js';
 import { writeSecretFiles } from '../secrets.js';
-import { CliError, EXIT, shellQuote, table, type Output } from '../util.js';
+import { choose, CliError, EXIT, shellQuote, table, type Output } from '../util.js';
 import { fingerprint, Workspace, type Manifest } from '../workspace.js';
 
 /** A repository an adopted checkout leaves no folder for (its place would be inside that checkout). */
@@ -17,6 +18,61 @@ const NOT_HERE = 'not in this folder (tavya clone has the full layout)';
 export async function fetchManifest(api: Api, target: { projectId: string; taskId?: string }): Promise<Manifest> {
   return api.get<Manifest>(target.taskId ? `/api/tasks/${encodeURIComponent(target.taskId)}/workspace`
     : `/api/projects/${encodeURIComponent(target.projectId)}/workspace`);
+}
+
+/**
+ * The workspace's manifest, read as the account it acts as, and why not when it cannot be read
+ * (wiki features/cli-multi-account § Workspaces). A workspace cloned before tavya recorded its account
+ * (CLI ≤ 1.4) acts as whichever account is active, so with a second account signed in it could ask as
+ * the wrong one and get a bare 404: the first command there settles it on the account that can see it,
+ * with reads alone, and records that account, so it never follows the active one again.
+ */
+export async function workspaceManifest(api: Api, workspace: Workspace, command: string): Promise<Manifest> {
+  const known = workspace.manifest;
+  const target = { projectId: known.project.id, ...(known.task ? { taskId: known.task.id } : {}) };
+  // Nothing named the account (no --account, no token) and the workspace recorded none: it may settle.
+  const unsettled = !workspace.account && api.switchable && workspace.server === api.server;
+  try {
+    const manifest = await fetchManifest(api, target);
+    if (unsettled && api.account) workspace.account = api.account.id;
+    return manifest;
+  } catch (error) {
+    if (!(error instanceof HttpError) || error.status !== 404) throw error;
+    const me = api.account;
+    const everyone = api.store.accounts(api.server);
+    const name = (account: Account) => accountName(account, everyone);
+    // Who else here can see it: reads only, and only for an account this command acts as by default.
+    const others = me ? api.store.signedIn(api.server).filter((account) => account.id !== me.id) : [];
+    const readers = (await Promise.all(others.map(async (account) => {
+      try { return { account, manifest: await fetchManifest(api.as(account.id), target) }; } catch { return undefined; }
+    }))).filter((reader) => reader !== undefined);
+    const what = describeTarget(known);
+    if (unsettled && me && readers.length) {
+      let index: number | undefined = 0;
+      if (readers.length > 1) {
+        const labels = readers.map((reader) => name(reader.account));
+        index = await choose(`${name(me)} cannot see ${what}; ${labels.join(' and ')} can. Act as which here? (recorded for this workspace)`, labels);
+        if (index === undefined) throw new CliError(`${what} is not visible as ${name(me)}; ${labels.join(' and ')} can see it: say which, `
+          + readers.map((reader) => `\`tavya ${command} --account ${selectorFor(reader.account, everyone)}\``).join(' or '), EXIT.usage);
+      }
+      const reader = readers[index]!;
+      api.switchTo(reader.account.id, `${name(me)} cannot see this workspace; it acts as this account from now on`);
+      workspace.account = reader.account.id;
+      return reader.manifest;
+    }
+    const as = me ? ` as ${name(me)}` : api.signedIn ? ' with the token in TAVYA_TOKEN' : '';
+    if (readers.length) throw new CliError(`${what} is not visible${as}; ${readers.map((reader) => name(reader.account)).join(' and ')} can see it: `
+      + readers.map((reader) => `\`tavya ${command} --account ${selectorFor(reader.account, everyone)}\``).join(' or '), EXIT.notFound);
+    throw new CliError(`${what} is not visible${as}${others.length ? ` (nor as ${others.map(name).join(' or ')})` : ''}: it was deleted, or `
+      + `${me ? 'this account' : 'you'} lost access. Sign in as an account that can see it (\`tavya login\`), or ask the project's owner for access.`, EXIT.notFound);
+  }
+}
+
+/** "project personal/admin_docs (proj_…)", "task #12 of personal/admin_docs (task_…)". */
+function describeTarget(manifest: Manifest): string {
+  const project = `${manifest.organization?.slug ?? manifest.organization?.name ?? '?'}/${manifest.project.name}`;
+  return manifest.task ? `task ${manifest.task.number != null ? `#${manifest.task.number}` : manifest.task.id} of ${project} (${manifest.task.id})`
+    : `project ${project} (${manifest.project.id})`;
 }
 
 /** Git configuration that sends `origin`'s credentials (github.com's, or a
@@ -180,7 +236,7 @@ async function syncRepositories(workspace: Workspace, out: Output, update: boole
   return results;
 }
 
-/** Fetch the branch and fast-forward to it when it is checked out. */
+/** Fetch the branch and bring the checkout up to it: a fast-forward, or local commits rebased on top (a clean checkout only). */
 async function updateRepository(dir: string, repository: Manifest['repositories'][number], out: Output, tracker: GitPhase): Promise<string> {
   const progress = tracker.start(repository.name);
   const fetch = (branch: string) => git(dir, ['fetch', progress.flag, 'origin', branch], progress.onStderr ? { onStderr: progress.onStderr } : {});
@@ -191,20 +247,73 @@ async function updateRepository(dir: string, repository: Manifest['repositories'
     // Origin has no commits yet: nothing to bring.
     if (fetched.code !== 0 && await emptyRemote(dir, 'origin')) return 'up to date';
     if (fetched.code !== 0) { out.warn(`${repository.name}: fetch failed: ${gitReason(fetched.stderr)}`); return 'failed'; }
+    const cmd = gitIn(dir);
+    const unfinished = await inProgress(dir);
+    if (unfinished) {
+      out.warn(`${repository.name}: a ${unfinished} is in progress; finish it (\`${cmd} ${unfinished} --continue\`) or undo it (\`${cmd} ${unfinished} --abort\`), then \`tavya pull\``);
+      return `${unfinished} in progress`;
+    }
     const current = await currentBranch(dir);
     if (current !== branch) {
       if (current) out.info(`${repository.name}: on ${current}; fetched ${branch} without changing your checkout`);
       return `fetched (on ${current ?? 'a detached HEAD'}, not ${branch})`;
     }
-    const before = (await git(dir, ['rev-parse', 'HEAD'])).stdout.trim();
-    const merged = await git(dir, ['merge', '--ff-only', '--quiet', `origin/${branch}`]);
-    if (merged.code !== 0) {
-      out.warn(`${repository.name}: ${branch} has diverged from origin/${branch}; merge or rebase it yourself`);
+    const upstream = `origin/${branch}`;
+    const counts = await aheadBehind(dir, upstream);
+    if (!counts || counts.behind === 0) return 'up to date';
+    const remote = remoteName(repository);
+    const commitFirst = `commit them, then pull: \`${cmd} add -A && ${cmd} commit && tavya pull\``;
+    if (counts.ahead === 0) {
+      const merged = await git(dir, ['merge', '--ff-only', '--quiet', upstream]);
+      if (merged.code === 0) return 'updated';
+      out.warn(`${repository.name}: uncommitted changes to files ${remote} changed; ${commitFirst}`);
+      return 'not updated (uncommitted changes)';
+    }
+    // Diverged: what a person means by pull is their commits on top of the remote's.
+    if ((await dirty(dir)).length) {
+      out.warn(`${repository.name}: ${remote} has commits you don't have, and you have uncommitted changes; ${commitFirst}`);
       return 'diverged';
     }
-    return (await git(dir, ['rev-parse', 'HEAD'])).stdout.trim() === before ? 'up to date' : 'updated';
+    const rebased = await git(dir, ['rebase', '--quiet', upstream]);
+    if (rebased.code === 0) return `rebased (${plural(counts.ahead, 'local commit')} on top)`;
+    const output = `${rebased.stdout}\n${rebased.stderr}`;
+    if (await inProgress(dir)) await git(dir, ['rebase', '--abort']);
+    if (/CONFLICT|could not apply/i.test(output)) {
+      out.warn(`${repository.name}: your ${plural(counts.ahead, 'commit')} conflict with ${remote}'s; nothing was changed. To resolve by hand:\n`
+        + `  ${cmd} rebase ${upstream}\n  # fix the conflicted files, then: ${cmd} add <files> && ${cmd} rebase --continue\n  tavya push`);
+      return 'conflict';
+    }
+    out.warn(`${repository.name}: could not rebase your ${plural(counts.ahead, 'commit')} onto ${upstream}: ${gitReason(output)}; nothing was changed`);
+    return 'diverged';
   } finally { tracker.end(repository.name); }
 }
+
+/** `git -C <checkout>` as the person would type it from here (`git` inside it). */
+export function gitIn(dir: string, from = process.cwd()): string {
+  const relative = path.relative(from, dir);
+  return relative ? `git -C ${shellQuote(relative.startsWith('..') ? dir : relative)}` : 'git';
+}
+
+/** Where a repository's origin is, in the words a person knows it by. */
+function remoteName(repository: Manifest['repositories'][number]): string {
+  return /github\.com[:/]/.test(repository.sshUrl) ? 'GitHub' : hostedCloneUrl(repository.sshUrl, 'https://x') ? 'tavya' : 'origin';
+}
+
+/** Git refused a push because the remote has commits the local branch lacks. */
+export function behindRemote(stderr: string): boolean {
+  return /\[rejected\][^\n]*\((?:fetch first|non-fast-forward)\)/.test(stderr);
+}
+
+/** A rebase, merge or cherry-pick left half done in a checkout. */
+async function inProgress(dir: string): Promise<string | undefined> {
+  for (const [name, what] of [['rebase-merge', 'rebase'], ['rebase-apply', 'rebase'], ['MERGE_HEAD', 'merge'], ['CHERRY_PICK_HEAD', 'cherry-pick']] as const) {
+    const found = (await git(dir, ['rev-parse', '--git-path', name])).stdout.trim();
+    if (found && fs.existsSync(path.resolve(dir, found))) return what;
+  }
+  return undefined;
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 /** Whether `remote` has no branches at all: a repository nobody has pushed to yet. */
 async function emptyRemote(cwd: string, remote: string, config: string[] = []): Promise<boolean> {
@@ -266,7 +375,6 @@ export async function clone(api: Api, ref: string, directory: string | undefined
 /** "personal/thesis: 15 repositories, 16 data resources (2.2 GB)". */
 function describeManifest(manifest: Manifest): string {
   const data = manifest.resources.reduce((sum, resource) => sum + (resource.bytes ?? 0), 0);
-  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
   return `${manifest.organization.slug ?? manifest.organization.name}/${manifest.project.name}${manifest.task ? ` #${manifest.task.number ?? manifest.task.id}` : ''}: `
     + [plural(manifest.repositories.length, 'repository').replace('repositorys', 'repositories'),
       manifest.resources.length ? `${plural(manifest.resources.length, 'data resource')} (${bytes(data)})` : ''].filter(Boolean).join(', ');
@@ -287,8 +395,7 @@ async function syncData(api: Api, workspace: Workspace, out: Output, options: { 
 
 export async function pull(api: Api, workspace: Workspace, out: Output, options: { force: boolean; resources: boolean; secrets: boolean }) {
   const project = out.progress.phase('Project', { waitingOn: new URL(api.server).host });
-  const manifest = await fetchManifest(api, { projectId: workspace.manifest.project.id,
-    ...(workspace.manifest.task ? { taskId: workspace.manifest.task.id } : {}) });
+  const manifest = await workspaceManifest(api, workspace, 'pull');
   project.finish(describeManifest(manifest));
   workspace.manifest = manifest;
   workspace.save();
@@ -356,7 +463,8 @@ async function pushRepositories(workspace: Workspace, out: Output): Promise<Reco
     const progress = tracker.start(repository.name);
     try {
       const uncommitted = (await dirty(dir)).length;
-      if (uncommitted) out.warn(`${repository.name}: ${uncommitted} uncommitted change${uncommitted === 1 ? '' : 's'} not pushed; commit them first`);
+      const cmd = gitIn(dir);
+      if (uncommitted) out.warn(`${repository.name}: ${plural(uncommitted, 'uncommitted change')} not pushed; to commit them: \`${cmd} add -A && ${cmd} commit\``);
       const branch = await currentBranch(dir);
       if (!branch) { repositories[repository.name] = 'detached HEAD'; return; }
       if (task && branch !== repository.branch) {
@@ -368,21 +476,29 @@ async function pushRepositories(workspace: Workspace, out: Output): Promise<Reco
       if (counts && counts.ahead === 0) { repositories[repository.name] = 'up to date'; return; }
       const pushed = await git(dir, ['push', progress.flag, ...(counts ? [] : ['-u']), 'origin', `${branch}:${branch}`],
         progress.onStderr ? { onStderr: progress.onStderr } : {});
+      if (pushed.code !== 0 && behindRemote(pushed.stderr)) {
+        // The remote moved on (another computer, a task's merge): git's own hints say `git pull`, which is not how a workspace pulls.
+        repositories[repository.name] = 'behind';
+        rejected.push(`${repository.name}: ${remoteName(repository)} has commits you don't have; run \`tavya pull\`, then \`tavya push\`.`);
+        return;
+      }
       if (pushed.code !== 0) throw new CliError(`pushing ${repository.name} failed: ${gitReason(pushed.stderr || pushed.stdout)}`);
       repositories[repository.name] = 'pushed';
       out.progress.detail(`${repository.name}: pushed ${branch}`);
     } finally { tracker.end(repository.name); }
   };
   for (const repository of present) repositories[repository.name] = '';
+  const rejected: string[] = [];
   try { await eachRepository(present, one); } catch (error) { phase.fail((error as Error).message.split('\n')[0]!); throw error; }
+  if (rejected.length) { phase.fail(tally(repositories)); throw new CliError(rejected.join('\n'), EXIT.conflict); }
   phase.finish(tally(repositories));
   return repositories;
 }
 
 export async function status(api: Api | undefined, workspace: Workspace, out: Output) {
   let manifest = workspace.manifest;
-  if (api) try { manifest = await fetchManifest(api, { projectId: manifest.project.id, ...(manifest.task ? { taskId: manifest.task.id } : {}) }); }
-  catch (error) { out.warn(`could not reach ${workspace.server}: ${(error as Error).message}`); }
+  if (api) try { manifest = await workspaceManifest(api, workspace, 'status'); }
+  catch (error) { out.warn((error as Error).message); }
   const rows: string[][] = [];
   const result: Record<string, unknown> = { project: manifest.project, ...(manifest.task ? { task: manifest.task } : {}), repositories: {}, resources: {} };
   for (const repository of manifest.repositories) {

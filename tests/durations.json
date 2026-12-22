@@ -813,6 +813,8 @@
   "tests/personal-cards.test.ts": 16.7,
   "tests/personal-connections-profile.test.ts": 2.2,
   "tests/personal-connections.test.ts": 5.9,
+  "tests/personal-token-form.browser.test.ts": 3,
+  "tests/personal-token-organization.test.ts": 3.9,
   "tests/personal-vault-http.test.ts": 2.3,
   "tests/personal-vault-profile.test.ts": 3.6,
   "tests/personal-vault.test.ts": 1.6,

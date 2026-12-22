@@ -54,11 +54,15 @@ export function markAsked(msgs: Message[], question: string, attachments?: Messa
 }
 
 /** What an agent whose ask nobody answered in time is told: it is still open, so never ask it again. */
-export function unansweredAskNote(minutes: number | undefined, items: readonly string[], head?: string): string {
+export function unansweredAskNote(minutes: number | undefined, items: readonly string[], head?: string, toAgent?: boolean): string {
   const id = items.length === 1 ? `"${items[0]}"` : items.length ? items.map((item) => `"${item}"`).join(', ') : '';
   const named = id ? ` (${id})` : '';
+  // Where it is now (wiki features/task-status § Every open ask reaches someone): it stays listed for whoever has it.
+  const where = toAgent
+    ? 'the agent you asked still has it, and if that agent stops before answering, it goes to people, in their For you. '
+    : 'it stays in For you for the people you asked until they answer it. ';
   return `${head ?? `(Resumed: nobody has answered yet within your ${minutes}-minute limit.`} Your question${named} is still open: `
-    + 'the people you asked see it on this task and can answer it at any time, and their answer will reach you as a message. '
+    + where + 'Their answer will reach you as a message. '
     + 'Do not ask it again. Carry on with what you can without it'
     + (id ? `; if it has changed, ask the new version with replaces: ${items.length === 1 ? id : 'its id'}; if you no longer need it, withdraw it with withdraw_ask.)`
       : '; if it has changed, ask the new version with replaces: its id; if you no longer need it, withdraw it with withdraw_ask.)');
@@ -127,7 +131,7 @@ export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Prom
       await hooks.serve!();
     }
     if (interrupted) { if (untilMs !== undefined) hooks.goesOn?.(untilMs); return undefined; }
-    return hooks.ask ? unansweredAskNote(wait.minutes, askItems) : `(Resumed: your ${wait.minutes}-minute pause is over.)`;
+    return hooks.ask ? unansweredAskNote(wait.minutes, askItems, undefined, hooks.ask.kind === 'parent') : `(Resumed: your ${wait.minutes}-minute pause is over.)`;
   }
   const world = hooks.world;
   if (!world) return '(Resumed: the task has no world to check the jobs in.)';
@@ -164,6 +168,6 @@ export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Prom
     ? `(Resumed: ${jobs.length > 1 ? 'your jobs have' : 'your job has'} finished.)`
     : `(Resumed: your ${wait.minutes}-minute limit passed before ${jobs.length > 1 ? 'every job finished' : 'the job finished'}${hooks.ask ? ' or anyone answered' : ''}. Call pause again to keep waiting${hooks.ask ? ' for the job' : ''}.)`;
   // An ask nobody answered stays open whatever the jobs did: never asked again.
-  const unanswered = hooks.ask && !outcome.disk ? `\n\n${unansweredAskNote(wait.minutes, askItems, '(Nobody has answered yet.')}` : '';
+  const unanswered = hooks.ask && !outcome.disk ? `\n\n${unansweredAskNote(wait.minutes, askItems, '(Nobody has answered yet.', hooks.ask.kind === 'parent')}` : '';
   return `${head}${unanswered}\n\n${outcome.summary}`;
 }

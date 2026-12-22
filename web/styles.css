@@ -913,10 +913,16 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .notify-row .urgency-chip { justify-self:start; font-family:var(--font-ui); font-size:var(--fs-11); text-transform:none; letter-spacing:0; }
 .notify-off { display:inline-flex; align-items:center; gap:4px; }
 /* Per-urgency behaviour: one row per level, one column per behaviour. */
-.notify-grid { overflow-x:auto; display:grid; gap:2px; margin:6px 0 12px; }
-.notify-row { display:grid; grid-template-columns:90px repeat(var(--notify-columns, 4),minmax(62px,1fr)) auto; gap:12px; align-items:center; padding:7px 0; border-bottom:1px solid var(--line); }
+/* One grid for every row (subgrid), so each header sits exactly over its column's boxes
+   whatever the last column holds (the head row has no Test button). */
+.notify-grid { overflow-x:auto; display:grid; grid-template-columns:90px repeat(var(--notify-columns, 4),minmax(62px,1fr)) auto; column-gap:12px; row-gap:2px; margin:6px 0 12px; }
+.notify-row { display:grid; grid-template-columns:subgrid; grid-column:1 / -1; align-items:center; padding:7px 0; border-bottom:1px solid var(--line); }
+.notify-row > span:not(:first-child) { justify-self:center; text-align:center; }
 .notify-row:last-child { border-bottom:0; }
 .notify-head { color:var(--ink-2); font-size:var(--fs-12); font-weight:600; border-bottom:1px solid var(--line); }
+/* Which columns are yours everywhere, which this device's: a caption over each pair. */
+.notify-scope { padding:0; border-bottom:0; color:var(--ink-3); font-size:var(--fs-11); }
+.notify-scope > span:nth-child(2), .notify-scope > span:nth-child(3) { grid-column:span 2; justify-self:stretch; border-top:1px solid var(--line-strong); padding-top:3px; }
 .settings-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px 14px; }
 .organization-settings { max-width:1080px; margin:0 auto; }
 .main-inner:has(> .organization-settings) { max-width:1160px; }
@@ -4141,6 +4147,13 @@ html[data-theme="dark"] .github-signin-btn:active,
 @media (pointer: coarse) { .mic-button { width: 40px; height: 40px; } }
 .setting-label.nowrap { width: auto; white-space: nowrap; }
 #push-devices:empty { border: 0; }
+/* "Notify this device" and the other devices: one grid (subgrid rows), so every value starts at the
+   same x, on a phone too (beside its name, never wrapped under it). */
+#push-devices { display: grid; grid-template-columns: fit-content(50%) minmax(0, 1fr) auto; column-gap: 12px; }
+#push-devices > .setting-row { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }
+#push-devices > .setting-row > .setting-label { width: auto; }
+#push-devices > .setting-row > .setting-value:empty { display: flex; }
+#push-devices > .setting-row > .setting-actions { justify-self: end; }
 .push-last-send.warn { color: var(--danger); }
 .attach-file-button:focus,
 .attach-file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
@@ -4555,8 +4568,10 @@ html[data-theme="dark"] .github-signin-btn:active,
   :is(.installation-settings, .profile-page) .setting-row:has(> .setting-value:empty) > .setting-label { width: auto; flex: 1; }
   :is(.installation-settings, .profile-page) .setting-row > .setting-value:empty { display: none; }
   /* The urgency grid fits a phone instead of scrolling sideways with no hint. */
-  .profile-page .notify-row { grid-template-columns: 58px repeat(4, minmax(38px, 1fr)) auto; gap: 6px; }
+  .profile-page .notify-grid { grid-template-columns: 58px repeat(var(--notify-columns, 4), minmax(38px, 1fr)) auto; column-gap: 6px; }
   .profile-page .notify-head { font-size: 9.5px; letter-spacing: 0; }
+  /* One light Test per row: a text control (same tap height), not a pill crowding the edge. */
+  .profile-page .notify-row .btn.sm { padding: 3px 2px; border-color: transparent; background: none; box-shadow: none; color: var(--accent); font-size: var(--fs-12); }
 }
 
 /* ── wiki (org/project skills, memories, prompts) ─────────────────────────── */
@@ -5427,6 +5442,7 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .grant-msg:empty { display: none; }
 .app-token-form .grant-limit, .app-token-form .form-row { margin: 0; }
 .app-token-once > .btn { justify-self: start; }
+.app-token-never { margin: -4px 0 0; font-size: var(--fs-12); text-align: right; }
 
 /* ── One conversation, several agents (software-dev ≥1.27) ───────────────── */
 .msg-to { font-size: var(--fs-11); color: currentColor; opacity: .72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40ch; }
@@ -5832,8 +5848,6 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .notify-grid input[type="checkbox"]:disabled { cursor:not-allowed; }
 .notify-head span[title] { cursor:help; }
 .notify-sound-options { gap:8px; }
-.notify-note { margin:10px 0 0; color:var(--ink-3); font-size:var(--fs-12); }
-#notifications > #notify-permission { margin-top:12px; }
 .section-h-action { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .section-h-action .btn { text-transform:none; letter-spacing:0; }
 .app-grants-empty { margin:0; }
