@@ -230,7 +230,7 @@ import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesCha
 import { ChangeNoticeRelay } from './notice-relay.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
-import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader, previewShareOrigin,
+import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewAppCookie, previewAppSetCookie, previewCookieHeader, previewShareOrigin,
   previewCookieValue, previewLeaseUrl, previewOrigins, previewTokenMatches } from './previews.js';
 import type { RemoteAccessController } from '../remote/access.js';
 import { GithubEvents } from '../integrations/github-events.js';
@@ -11882,8 +11882,10 @@ export class Gateway {
               : await vault.resolveField(item, field as any, { taskId: callerTaskId, principal, mode: 'use' });
           };
           try {
+            // A username is not secret, and a one-time code is spent within the minute: redacting
+            // either from the browser's answers would hide ordinary text and protect nothing.
             const origin = await this.fillCredential(callerTaskId, {
-              selector: String(b.selector ?? ''), expectDomains: item.domains, resolveText,
+              selector: String(b.selector ?? ''), expectDomains: item.domains, resolveText, secret: field !== 'username' && field !== 'totp',
             });
             return this.json(res, 200, { status: 'granted', itemId: item.id, filled: true, origin });
           } catch (e) {
@@ -14188,8 +14190,8 @@ export class Gateway {
   }
 
   /** Reverse proxy for services inside a remote world. Provider traffic tokens
-   * stay server-side. Request credentials are deliberately not forwarded: the
-   * repository application receives only a small HTTP header allowlist. */
+   * stay server-side. The repository application receives a small HTTP header
+   * allowlist and, on a task's own lease host, its own cookies (never tavya's). */
   private async servePreview(req: http.IncomingMessage, res: http.ServerResponse, taskId: string,
     port: number, requestPath: string, proxyBase: string, extraHeaders: Record<string, string> = {},
     sharedLease?: import('../domain/types.js').PreviewLease) {
@@ -14224,6 +14226,14 @@ export class Gateway {
         if (typeof value === 'string') forwarded[name] = value;
         else if (Array.isArray(value)) forwarded[name] = value.join(', ');
       }
+      // On a host of its own the application's cookies are its own, as on any
+      // site: a sign-in, a cart or a CSRF token works. Sharing the console's
+      // origin, they would be the console's, so none pass either way; nor on a
+      // public preview link, whose anonymous visitors get none (wiki features/share-review-info).
+      const ownHost = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
+      const appCookies = ownHost && !sharedLease;
+      const cookie = appCookies ? previewAppCookie(req.headers.cookie) : undefined;
+      if (cookie) forwarded.cookie = cookie;
       const response = await world.fetchPort(port, requestPath, { method, headers: forwarded, body });
       const headers: Record<string, string> = {};
       for (const name of ['content-type', 'cache-control', 'etag', 'last-modified', 'location',
@@ -14235,9 +14245,11 @@ export class Gateway {
       headers['content-length'] = String(response.body.length);
       headers['referrer-policy'] = 'no-referrer';
       headers['x-content-type-options'] = 'nosniff';
-      if (!configuredPreviewOrigin() || !this.requestIsPreviewOrigin(req))
-        headers['content-security-policy'] = 'sandbox allow-scripts allow-forms allow-downloads';
+      if (!ownHost) headers['content-security-policy'] = 'sandbox allow-scripts allow-forms allow-downloads';
       Object.assign(headers, extraHeaders);
+      const setCookies = appCookies ? (response.setCookies ?? []).flatMap((value) => previewAppSetCookie(value) ?? []) : [];
+      // Beside, never instead of, the lease's own cookie set before the proxying.
+      for (const value of setCookies) res.appendHeader('set-cookie', value);
       res.writeHead(response.status, headers);
       res.end(method === 'HEAD' ? undefined : response.body);
     } catch (error) {
@@ -14527,7 +14539,9 @@ export class Gateway {
     catch { lifetime.close(); browser.close(1011, 'preview upstream unavailable'); return; }
     if (lifetime.closed) return;
     const protocols = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((value) => value.trim()).filter(Boolean);
-    const upstream = new WebSocketClient(target.url, protocols, { headers: target.headers });
+    // The application's own cookies, as its pages send them (servePreview).
+    const cookie = onPreviewOrigin && !sharedLink ? previewAppCookie(req.headers.cookie) : undefined;
+    const upstream = new WebSocketClient(target.url, protocols, { headers: { ...target.headers, ...(cookie ? { cookie } : {}) } });
     const pending: Array<{ data: import('ws').RawData; binary: boolean }> = [];
     browser.on('message', (data, binary) => {
       if (browser.readyState !== WebSocketClient.OPEN) return;
@@ -15846,6 +15860,8 @@ export class Gateway {
 
   private async fillCredential(callerTaskId: string | undefined, args: {
     selector: string; expectDomains?: string[]; resolveText: () => string | Promise<string>;
+    /** No browser tool answer may carry the value (browser-secrets.mjs). */
+    secret?: boolean;
   }): Promise<string> {
     const handle = await this.taskWorldHandle(callerTaskId);
     if (handle && this.agentRunsInWorld(handle)) {
@@ -15854,13 +15870,15 @@ export class Gateway {
         access = this.deps.worldAccess ? await this.deps.worldAccess.open(callerTaskId!, handle) : undefined;
         const world = access?.world ?? await this.deps.worlds.open(handle);
         const { fillInWorld } = await import('../autonomy/world-fill.js');
-        return (await fillInWorld(world, { selector: args.selector, expectDomains: args.expectDomains, cdpUrl: WORLD_CDP_URL, resolveText: args.resolveText })).origin;
+        return (await fillInWorld(world, { selector: args.selector, expectDomains: args.expectDomains, cdpUrl: WORLD_CDP_URL, resolveText: args.resolveText,
+          secret: args.secret })).origin;
       } finally {
         await access?.release();
       }
     }
     const { fillViaCdp } = await import('../autonomy/fill.js');
-    return (await fillViaCdp({ cdpUrl: localTaskBrowserUrl(callerTaskId), selector: args.selector, resolveText: args.resolveText, expectDomains: args.expectDomains })).origin;
+    return (await fillViaCdp({ cdpUrl: localTaskBrowserUrl(callerTaskId), selector: args.selector, resolveText: args.resolveText, expectDomains: args.expectDomains,
+      secret: args.secret })).origin;
   }
 
   /** A page session in the task world's browser, holding the world open until it closes. */

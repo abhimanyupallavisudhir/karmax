@@ -211,3 +211,19 @@ describe.each([
     expect((await check(frame)).values.number).toBe('');
   });
 });
+
+// tavya-error c8c5f5dc052d5e08: whatever the checkout then does with the card
+// (its POST body, a log line), the agent's browser tools never show the number.
+describe.each(Object.keys(paths) as Array<keyof typeof paths>)('the %s card fill path', (name) => {
+  it('tells the browser\'s tool launcher the number before typing it', async () => {
+    const { BrowserSecrets } = await import('../src/autonomy/browser-secrets.mjs');
+    const launcher = new BrowserSecrets();
+    const close = await launcher.listen(new URL(devtools).port);
+    try {
+      const page = await open(`https://shop.example.test:${port}/form?advance=0`);
+      await page.focus('#number');
+      await paths[name]({ number: '@focused', expMonth: '@tab', expYear: '@tab', cvc: '@tab' });
+      expect(launcher.scrub(`number=${card.number}&cvc=${card.cvc}`)).toBe(`number=[redacted]&cvc=${card.cvc}`);
+    } finally { close?.(); }
+  });
+});
