@@ -5804,8 +5804,9 @@ function composerHtml(options) {
 // row, which a repaint may have replaced. `send()`: what ⌘/Ctrl+Enter does.
 // `wiki: false` leaves [[ alone (a shell command's field).
 // Kept fields (retainedComposer) are wired once; a call again repaints the chips.
+// A box of its own shape (a Status reply's) is `root` itself: its text, chips and file input inside.
 function wireComposer(root, { images, files, project, changed = () => {}, chips, send, wiki = true }) {
-  const box = root.matches('.prompt-field') ? root : root.querySelector('.prompt-field');
+  const box = root.matches('.prompt-field') ? root : root.querySelector('.prompt-field') || root;
   const field = box.querySelector(':scope > textarea, :scope > .wiki-ref-editor > textarea');
   const chipRow = () => chips?.() || root.querySelector('.composer-chips');
   const known = () => { const id = project(); return typeof id === 'string' ? id : S.projectId; };
@@ -23581,8 +23582,11 @@ function statusBackLink(v, messageId) {
 // The agent reads the text as sent (src/agent/history.ts); the conversation
 // draws the quote as a link to the item (statusQuoteHtml). One box is open at
 // a time (S.statusReply); its text is a message draft (messageDraft), kept if
-// it is closed; once sent the item says "Sent · Show" for a moment
-// (S.statusReplySent), and keeps its place meanwhile, even once the reply
+// it is closed. Pictures and files go with it as with the message box: pasted,
+// dropped or picked with its paperclip, through the composer's own wiring
+// (wireComposer: chips, progress, ✕, limits), kept in the same draft, so they
+// too survive closing the box and a reload (wireStatusReplyBoxes); once sent
+// the item says "Sent · Show" for a moment (S.statusReplySent), and keeps its place meanwhile, even once the reply
 // marked it seen or answered it (statusReplyHeld). Replies live in the conversation only, never under the
 // item. (wiki features/task-status § Reply)
 const STATUS_QUOTE_EXCERPT_MAX = 160;
@@ -23616,7 +23620,8 @@ function statusQuoteText(quote) {
 }
 /** A message's text with its quote at the head, as the agent reads it. */
 function withStatusQuote(text, quote) {
-  return quote ? `${statusQuoteText(quote)}\n\n${text}` : text;
+  if (!quote) return text;
+  return text ? `${statusQuoteText(quote)}\n\n${text}` : statusQuoteText(quote);
 }
 /** A message that replies to a Status item: `{ quote, rest }`, else null. */
 function parseStatusQuote(text) {
@@ -23662,6 +23667,7 @@ function focusStatusReplyOrigin(where, itemId) {
     || statusStopByKey(where === 'tab' ? scope?.querySelector('#todo-ov-list') : scope, itemId))?.focus({ preventScroll: true });
 }
 const statusReplyDraftKey = (taskId, itemId) => `${taskId}/status:${itemId}`;
+const STATUS_REPLY_ATTACH_TIP = 'Attach files, or drop or paste them here (25 MB each, 50 MB per message)';
 // The item's reply box when it is open here, else its "Sent" moment.
 function statusReplyHtml(v, item, where) {
   const open = S.statusReply;
@@ -23669,8 +23675,10 @@ function statusReplyHtml(v, item, where) {
     const text = messageDraft(statusReplyDraftKey(v.taskId, item.id)).text;
     return `<div class="status-reply-box" data-reply-to="${esc(item.id)}" data-where="${where}">
       <textarea class="status-reply-input" data-fit-key="status-reply:${esc(statusReplyDraftKey(v.taskId, item.id))}" rows="1" placeholder="Reply" aria-label="${esc(`Reply to: ${item.title}`)}">${esc(text)}</textarea>
+      <label class="status-reply-attach" role="button" tabindex="0" title="${esc(STATUS_REPLY_ATTACH_TIP)}" aria-label="Attach files">${ICON.attach}<input class="composer-files" type="file" multiple hidden></label>
       <button type="button" class="status-reply-send" data-status-reply-send="${esc(item.id)}" title="Send (${esc(fmtKeys(SEND_KEYS))})" aria-label="Send reply">${ICON.send}</button>
       <button type="button" class="status-reply-close" data-status-reply-close="${esc(item.id)}" title="Close (Esc)" aria-label="Close reply">${ICON.close}</button>
+      <div class="img-chips attachment-chips composer-chips" style="display:none"></div>
     </div>`;
   }
   const sent = S.statusReplySent;
@@ -23719,13 +23727,23 @@ function closeStatusReply() {
 }
 async function sendStatusReply(v, item, box) {
   const field = box?.querySelector('textarea');
-  const text = field?.value.trim();
-  if (!v || !item || !text || box.getAttribute('aria-busy') === 'true') return;
-  box.setAttribute('aria-busy', 'true');
-  box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = true; });
+  if (!v || !item || !field || box.getAttribute('aria-busy') === 'true') return;
+  const text = field.value.trim();
   const key = statusReplyDraftKey(v.taskId, item.id);
+  const { images, files } = messageDraft(key);
+  // Attachments alone are a reply too, as in the message box; ones still uploading go with it.
+  const uploading = pendingAttachments(images).length > 0;
+  if (!text && !images.length && !files.length && !uploading) return;
+  box.setAttribute('aria-busy', 'true');
+  box.querySelectorAll('textarea, button, input').forEach((el) => { el.disabled = true; });
+  const waiting = uploading ? beginActionFeedback(box.querySelector('.status-reply-send')) : null;
+  let sent = false;
   try {
-    const result = await postReply(v, 'do', { text: withStatusQuote(text, statusQuoteOf(item)), to: [defaultRecipientFor(v)] });
+    const message = await composedMessage(text, images, files);
+    // Every upload failed (each said why) and nothing was written: nothing to send.
+    if (!text && !message.images && !message.files) throw Object.assign(new Error(''), { quiet: true });
+    const result = await postReply(v, 'do', { ...message, text: withStatusQuote(text, statusQuoteOf(item)), to: [defaultRecipientFor(v)] });
+    sent = true;
     clearMessageDraft(key);
     KarmaxMarkdown.forgetTextBoxes(`status-reply:${key}`);
     S.statusReply = null;
@@ -23744,12 +23762,14 @@ async function sendStatusReply(v, item, box) {
     setTimeout(refreshTasks, 400);
     setTimeout(() => { if (S.statusReplySent?.at === at) { S.statusReplySent = null; repaintStatusReply(); } }, STATUS_REPLY_SENT_MS);
   } catch (e) {
-    toast(e.message, true);
+    if (!e.quiet) toast(e.message, true);
     if (box.isConnected) {
       box.removeAttribute('aria-busy');
-      box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = false; });
+      box.querySelectorAll('textarea, button, input').forEach((el) => { el.disabled = false; });
       field.focus();
     }
+  } finally {
+    if (waiting) finishActionFeedback(waiting, sent);
   }
 }
 // One handler for the card and the Status tab: Reply, the box's Send and ✕, Show.
@@ -23771,7 +23791,8 @@ function wireStatusReplyField(scope) {
   scope.statusReplyWired = true;
   scope.addEventListener('input', (event) => {
     const box = event.target.closest?.('.status-reply-box');
-    if (!box || !S.view) return;
+    // Its text only: the paperclip's file input says `input` too.
+    if (!box || !S.view || !event.target.matches('textarea')) return;
     setMessageDraft(statusReplyDraftKey(S.view.taskId, box.dataset.replyTo), event.target.value);
   });
   scope.addEventListener('keydown', (event) => {
@@ -23796,6 +23817,29 @@ function takeStatusReplyBox(root) {
     slot.replaceWith(box);
     if (focused) { field.focus({ preventScroll: true }); field.setSelectionRange(start, end); }
   };
+}
+
+// An open reply box takes pictures and files as the message box does: the
+// composer's wiring on the draft's own lists, so chips, uploads and their
+// limits are the same, and an upload that lands after the box closed is in the
+// draft when it opens again (here or in the other view of the card).
+function wireStatusReplyBoxes(scope) {
+  const v = S.view;
+  if (!scope || !v) return;
+  for (const box of scope.querySelectorAll('.status-reply-box')) {
+    if (box.statusAttachWired) continue;
+    box.statusAttachWired = true;
+    const { taskId } = v;
+    const itemId = box.dataset.replyTo;
+    const key = statusReplyDraftKey(taskId, itemId);
+    const draft = messageDraft(key);
+    const projectId = taskRecord(taskId)?.projectId || S.projectId;
+    wireComposer(box, { images: draft.images, files: draft.files, project: () => projectId, wiki: false,
+      changed: () => { draft.projectId = projectId; saveMessageDraft(key); },
+      // The box on the page now, which closing and opening again replaces.
+      chips: () => (box.isConnected ? box : S.view?.taskId === taskId
+        ? document.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(itemId)}"]`) : null)?.querySelector('.composer-chips') });
+  }
 }
 
 // The moment an item came from: its message's time.
@@ -24181,6 +24225,7 @@ function wireTodos() {
   }
   wireStatusReplyField(card);
   if (card && S.view) wireStatusAttachments(S.view, card);
+  wireStatusReplyBoxes(card);
   wireStatusKeys(card);
   // Always ▾ on a browser ask: its own listeners (the menu's buttons are wired once each).
   wireAskShortcuts(card, () => refreshTask('todos'));
@@ -24560,6 +24605,7 @@ function paintStatusTab() {
   next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
   while (list.children.length > next.length) list.lastElementChild.remove();
   carryReply();
+  wireStatusReplyBoxes(list);
   wireAskShortcuts(list, () => refreshTask('todos'));
   // The foot is drawn again only when what it shows changed (its resource rows load on their own).
   const foot = host.querySelector('#status-foot');
