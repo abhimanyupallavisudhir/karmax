@@ -19,7 +19,7 @@ import { ITEM_FIELDS, VaultItems, VaultItemType, VaultFieldName, VaultItemPolicy
 import { ConflictError, ValidationError } from '../platform/errors.js';
 import { unlockAgeIdentity, validateNativeAgeIdentity } from './age-identity.js';
 import { hostOf, passEntryMetadata } from './pass-path.js';
-import { passSecrets, updatePassSecret, createPassItem, parsePassItem } from './pass-format.js';
+import { passSecrets, updatePassSecret, createPassItem, parsePassItem, withUsername } from './pass-format.js';
 import { BRAND } from '../domain/brand.js';
 export { passSecrets } from './pass-format.js';
 
@@ -2014,6 +2014,15 @@ export class Connectors {
     return write;
       });
   }
+  /** What a store gets for one of an item's fields. A pass entry is only text,
+   * and tavya keeps a login's username apart from its note: the note it writes
+   * to a pass store for a login it keeps says the username too (as gopass reads
+   * it). An entry mirrored in from that store is its own text, written as is. */
+  private storeValue(item: VaultItem, connector: string, field: VaultFieldName, value: string): string {
+    return field === 'note' && item.type === 'login' && (connector === 'pass' || connector === 'pass-git')
+      && item.provenance.source !== `connector:${connector}` ? withUsername(value, item.username) : value;
+  }
+
   private async executeWrite(write: PendingConnectorWrite): Promise<{ externalId: string } | undefined> {
     return serializeGitPass(`vault-outbox:${this.organizationId}:${write.connector}:${write.itemId}`, async () => {
       if (!(await this.pendingWrites()).some((entry) => entry.id === write.id)) return undefined;
@@ -2038,7 +2047,7 @@ export class Connectors {
             throw new Error('The item binding changed; the pending write requires review');
           if (!connector.updateSecret) throw new Error('Connector cannot update existing items');
           const value = await this.items.readSecret(item, write.field);
-          if (value !== undefined) await connector.updateSecret(externalId, write.field, value);
+          if (value !== undefined) await connector.updateSecret(externalId, write.field, this.storeValue(item, write.connector, write.field, value));
         } else {
           if (!connector.push) throw new Error('Connector cannot create external items');
           if (item.provenance.source.startsWith('connector:') || item.provenance.source.startsWith('import:'))
@@ -2048,7 +2057,7 @@ export class Connectors {
             if (!connector.updateSecret) throw new Error('Connector cannot update an existing export');
             for (const field of item.fields) {
               const value = await this.items.readSecret(item, field);
-              if (value !== undefined) await connector.updateSecret(bound, field, value);
+              if (value !== undefined) await connector.updateSecret(bound, field, this.storeValue(item, write.connector, field, value));
             }
             (await this.saveWrite(write, true));
             return { externalId: bound };
@@ -2068,7 +2077,7 @@ export class Connectors {
             const value = await this.items.readSecret(current, field);
             if (value !== undefined && value !== snapshot.secrets[field]) {
               if (!connector.updateSecret) throw new Error('Connector cannot update an existing export');
-              await connector.updateSecret(externalId, field, value);
+              await connector.updateSecret(externalId, field, this.storeValue(current, write.connector, field, value));
             }
           }
         }
@@ -2275,7 +2284,7 @@ export class Connectors {
       for (const field of new Set([...Object.keys(pending.fields) as VaultFieldName[], ...fields])) {
         if (item.fields.includes(field)) {
           const value = await this.items.readSecret(item, field);
-          if (value !== undefined) values[field] = value;
+          if (value !== undefined) values[field] = this.storeValue(item, name, field, value);
         }
       }
       if (!Object.keys(values).length) return [];
