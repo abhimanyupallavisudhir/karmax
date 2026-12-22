@@ -368,7 +368,7 @@ export class ComputeRouter {
           organizationId, { ...size, ...look }, this.now());
         if (full) return { ...option, busy: full.reason };
       } else {
-        if (view.status === 'error') option.doubt = 'its last connection test failed';
+        if (view.status === 'error') option.doubt = 'its key failed when last checked';
         // An own account's budget (Google Cloud's quotas, Daytona's tier, or
         // entered) and its queue. Machines outside tavya on the same account
         // are not counted; the provider's own refusal still falls over.

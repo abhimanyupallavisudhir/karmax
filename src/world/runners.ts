@@ -27,6 +27,7 @@ import { taskProvider } from './task-provider.js';
 import { sizedTaskConfig } from './auto-size.js';
 import { assertComputeCredit, assertManagedRoom } from './managed-compute.js';
 import { MANAGED_COMPUTE, worldAccountLimits } from './connections.js';
+import { isKeyRefused } from './provider-errors.js';
 import { clearSaveFailure, growForSave, saveFailure, stopAfterFailedSave, type SaveFailureDeps } from './save-failure.js';
 import { WAKE_RELOCATE_AFTER_MS, wakeFullKey } from './compute-queue.js';
 import { MACHINE_WAIT_EVENT, MachineQueued, forgetPlace, keepPlace, keptPlace, machineWaits, type MachineWait } from './machine-wait.js';
@@ -1039,7 +1040,10 @@ export class WorldLifecycleManager {
           const fullScan = pending ? pending.since === undefined : !lastFullScanAt || now - lastFullScanAt >= 24 * 60 * 60_000;
           const cursor = Number(previous.lastSuccessfulAt);
           const since = pending ? pending.since : !fullScan && Number.isFinite(cursor) ? cursor - 60 * 60_000 : undefined;
-          const { events, resumeAt } = await provider.listUsageEvents!(organization.id, since, pending?.resumeAt);
+          const page = await this.keyCheck(organization.id, provider.kind, () => provider.listUsageEvents!(organization.id, since, pending?.resumeAt));
+          // The organization's key was refused: recorded on its connection; its feed is read once a key works.
+          if (!page) continue;
+          const { events, resumeAt } = page;
           // Providers return a rolling history. Check immutable execution IDs
           // in batches before doing attribution or writes, including after a
           // restart. A timestamp cursor would lose late-arriving executions.
@@ -1189,9 +1193,38 @@ export class WorldLifecycleManager {
     for (const provider of this.worlds.housekept()) {
       for (const organization of [{ id: MANAGED_COMPUTE }, ...(await this.store.listOrganizations())]) {
         if (!(await this.store.getWorldProviderConnection(organization.id, provider.kind))?.enabled) continue;
-        await this.step(`upkeep ${provider.kind} ${organization.id}`, () => provider.housekeep!(organization.id));
+        await this.step(`upkeep ${provider.kind} ${organization.id}`, () => this.keyCheck(organization.id, provider.kind,
+          () => provider.housekeep!(organization.id)));
       }
     }
+  }
+
+  /**
+   * `work` with an organization's own provider key, its outcome kept on the
+   * connection: a key the provider no longer accepts (revoked, expired,
+   * deleted with its project) is the organization's to replace, so it marks
+   * the connection failing, with the provider's words (Settings → Computers
+   * shows it, Any ranks it last), once, instead of failing the sweep step and
+   * reporting a bug of tavya's (tavya-error 75a4ffded305f588). A call that
+   * works again marks it working. The installation's managed account is
+   * tavya's own key: its refusal is thrown, and reported.
+   */
+  private async keyCheck<T>(organizationId: string, provider: string, work: () => Promise<T>): Promise<T | undefined> {
+    let result: T;
+    try { result = await work(); } catch (error) {
+      if (organizationId === MANAGED_COMPUTE || !isKeyRefused(error)) throw error;
+      const connection = await this.store.getWorldProviderConnection(organizationId, provider);
+      if (connection?.status === 'error') return undefined;
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[world lifecycle] ${provider} refused ${organizationId}'s key: ${message}`);
+      await this.store.setWorldProviderConnectionStatus(organizationId, provider, 'error', message);
+      await this.store.appendAudit({ principalId: 'system:lifecycle', action: 'world-provider.key-refused',
+        scopeKey: organizationId, detail: { organizationId, provider, error: message.slice(0, 500) } });
+      return undefined;
+    }
+    if (organizationId !== MANAGED_COMPUTE && (await this.store.getWorldProviderConnection(organizationId, provider))?.status === 'error')
+      await this.store.setWorldProviderConnectionStatus(organizationId, provider, 'ready');
+    return result;
   }
 
   /** What a failed save of `handle` needs (save-failure.ts). */
