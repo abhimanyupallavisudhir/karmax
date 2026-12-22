@@ -1224,10 +1224,10 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'escalate',
     description:
-      'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as a ' +
-      'Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app requests ' +
-      'that came through you go to them with your note, the context they lack. The request waits for them instead; your own ' +
-      'work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
+      'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as ' +
+      'a Responder, or a sub-task\'s request routed to you (pass its task_id). Its open requests go to them as ' +
+      'themselves (Allow/Deny), with your note; neither it nor you is stopped. One already decided is answered ' +
+      '"already …; nothing to do". Audience selectors as for notify (people, teams, Authorizers).',
     parameters: {
       type: 'object',
       properties: {
@@ -1734,7 +1734,8 @@ export function platformToolHandlers(
         // Only this task's own children, and tasks waiting for it to review them, receive it
         // (ownSubTaskResponses drops the rest after the turn): say so now.
         if (child?.stage && child.parentTaskId !== self && !reviewedBy(child, self))
-          return `${named} is not one of this task's sub-tasks and is not waiting for this task's review, so nothing was sent. To tell another task something, use message_agent.`;
+          // Also a task whose Review it held but a person (or its fork) decided first.
+          return `${named} is not waiting for this task's review now${child.stage === 'review' ? '' : ` (${['done', 'cancelled', 'failed'].includes(child.status ?? '') ? `it is ${child.status}` : `it has moved on to ${child.stage === 'do' ? 'Do' : child.stage === 'merge' || child.stage === 'pr' ? 'Landing' : child.stage}`})`} and is not one of this task's sub-tasks, so nothing was sent. To tell another task something, use message_agent.`;
         const applicable = child?.stage ? applicableSubTaskActions(child) : undefined;
         if (applicable && !applicable.includes(action as SubTaskAction))
           return `"${action}" does not apply now: that sub-task is at ${child!.stage === 'escalated' || child!.status === 'blocked' ? 'a failed step' : child!.stage === 'review' ? 'Review' : 'the end of a turn'}. Answer with ${applicable.join(' | ')}.`;
