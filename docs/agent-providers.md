@@ -176,7 +176,7 @@ answer `initialize` and 10 s in all, then runs without them. All of tavya's 78
 sandbox tools took 91 KB of that budget, so the model lost `create_review_info`
 in CI, and a browser-sized task server (chrome-devtools-mcp: 29 tools, 20 KB)
 cost it `open_pr`, `pause`, `create_sub_task` and more. So Antigravity gets
-every turn-local control, then the essential platform tools, up to 36 KB of
+every turn-local control, then the essential platform tools, up to 37.5 KB of
 tavya's own declarations (`harnessTools`, `ANTIGRAVITY_TOOL_BYTES`); every
 other operation goes through `platform_request`. That leaves room for the
 browser and a small server more; a task with several large servers can still
