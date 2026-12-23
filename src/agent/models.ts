@@ -38,9 +38,11 @@ export type ModelCatalog = Record<Provider, AvailableModel[]>;
 export const CLAUDE_MODEL_PRESETS: AvailableModel[] = [
   { id: 'default' },
   { id: 'opus[1m]' },
+  { id: 'claude-opus-5-6', displayName: 'Opus 5.6' },
   { id: 'claude-opus-5-5', displayName: 'Opus 5.5' },
   { id: 'claude-fable-5-2', displayName: 'Fable 5.2' },
   { id: 'claude-fable-5-1', displayName: 'Fable 5.1' },
+  { id: 'claude-sonnet-5-6', displayName: 'Sonnet 5.6' },
   { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' },
   { id: 'claude-haiku-5-5', displayName: 'Haiku 5.5' },
   { id: 'sonnet' },

@@ -325,6 +325,16 @@ describe('what the scheduler learns', () => {
       'claude-opus-5-5': { inputTokens: 0, outputTokens: 1e6 }, 'claude-sonnet-5': { inputTokens: 0, outputTokens: 1e6 } } })).toBeCloseTo(30, 6);
   });
 
+  // Claude Code 2.1.354: Opus 5.6 lists at Opus 5.5's rates, not the older Opus row's;
+  // Sonnet 5.6, like Sonnet 5.5, reads its cache at $0.10, half of Sonnet 5's.
+  it('prices Opus 5.6 and Sonnet 5.6 at their own rates', () => {
+    const million = { inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 };
+    expect(usageCostUsd(million, 'claude-opus-5-6')).toBeCloseTo(4 + 20 + 0.2 + 5, 6);
+    expect(usageCostUsd(million, 'claude-sonnet-5-6')).toBeCloseTo(2 + 10 + 0.1 + 2.5, 6);
+    expect(usageCostUsd(million, 'claude-sonnet-5-5')).toBeCloseTo(2 + 10 + 0.1 + 2.5, 6);
+    expect(usageCostUsd(million, 'claude-sonnet-5')).toBeCloseTo(2 + 10 + 0.2 + 2.5, 6);
+  });
+
   // Claude Code 2.1.321: Fable 5.2 lists below Fable 5.1 ($8/$40, cache reads $0.20).
   it('prices Fable 5.2 at its own rates, not Fable 5.1\'s', () => {
     expect(usageCostUsd({ inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 }, 'claude-fable-5-2')).toBeCloseTo(8 + 40 + 0.2 + 10, 6);

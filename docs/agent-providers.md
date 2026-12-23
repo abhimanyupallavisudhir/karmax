@@ -299,6 +299,92 @@ OpenCode. Profiles and task parameters do not have a second “Credential
 provider” setting.
 
 
+## December 22, 2026 Claude Code upgrade audit
+
+Claude Agent SDK is now **0.3.356** (Claude Code **2.1.356**, from 0.3.348 /
+2.1.348): 2.1.349 through 2.1.356, eight releases (2.1.350, 2.1.351, 2.1.355 and
+2.1.356 are "bug fixes" only). The watcher started this run for 2.1.354's two
+new models, and 2.1.356 arrived on December 23 while its pull request was in
+review. Both changelogs were read over the whole range. npm's `next` tag already
+named 0.3.357 / 2.1.357, which has no GitHub release yet and was not taken.
+
+- **2.1.355 and 2.1.356 change nothing tavya can see.** Their notes say only
+  "bug fixes". Against 0.3.354, `sdk.d.ts` differs only in comments, and the
+  `CLAUDE_SDK_*` warning codes, message types and model ids are the same. The
+  account-switch check gave 2.1.354's result again: `-p` refuses, and the SDK
+  resumes with or without the flag. The live turns, the two 5.6 models,
+  `/usage` and the session record types (nine 2.1.356 sessions, none with a
+  warning) all matched 2.1.354.
+
+- **New models: Claude Opus 5.6 (`claude-opus-5-6`) and Sonnet 5.6
+  (`claude-sonnet-5-6`)**, Claude Code's new default Opus and Sonnet. They are
+  now in `CLAUDE_MODEL_PRESETS` and the console's offline list, and priced from
+  the release's own `/claude-api` skill: Opus 5.6 at Opus 5.5's $4 / $20 (cache
+  reads $0.20, 5-minute writes $5; before this change the older Opus row priced
+  it at $5 / $25), Sonnet 5.6 at $2 / $10 with cache reads at $0.10. Sonnet 5.5
+  also reads its cache at $0.10, and it had been priced at Sonnet 5's $0.20, so it
+  now shares the 5.6 row. Those are the only two model ids that the 2.1.354
+  binary has and 2.1.348 lacks. Effort levels follow
+  `effort.ts`'s generation rule (all five on both). Both models start at effort
+  `medium`. tavya sends an effort only when a profile sets one, and its forms
+  already show `medium`.
+  `CLAUDE_DEFAULT_MODEL` stays `claude-opus-5-5`: Opus 5.6 requires 30-day data
+  retention, and on Enterprise plans both models are off until an admin allows
+  them. An exact id stamped on every role would refuse those logins. A profile
+  on `default`, `opus` or `sonnet` follows Claude Code's own choice per account.
+  A real subscription turn ran on each model (effort `high`).
+- **Adapter change: `--allow-account-switch` on every turn.** Today
+  `claude -p --resume` refuses a session whose `session-owner` records name
+  another account ("This session was started with another account…"), on
+  2.1.348 as well as 2.1.354. On 2026-12-16 both resumed it, so the refusal was
+  switched on from Anthropic's side. The SDK path tavya uses still resumed it,
+  with the same id, and recalled turn 1. tavya carries sessions between logins
+  (`carryClaudeSession`), so it now says so up front (`CLAUDE_EXTRA_ARGS`,
+  `tests/claude-account-switch.test.ts`). Both paths accept the flag, and
+  `harness-compatibility` runs every turn with it on the real binary.
+- **Changes tavya does not hit, or that only help it.** On resume, headless and
+  SDK sessions no longer lose their earlier conversation (2.1.352). A resumed
+  session is told that a call interrupted by a crash may have run (2.1.349;
+  2.1.354 adds the `call-started` record below). `claude -p` no longer exits 1
+  with "No messages returned from query" when a usage-limit update arrives
+  after the result. A stale `.oauth_refresh.lock` no longer fails every prompt
+  with a 401 (2.1.354). With `ANTHROPIC_AUTH_TOKEN` and a custom
+  `ANTHROPIC_BASE_URL`, Claude Code no longer sends `x-api-key` (2.1.353). The
+  model gateway proxy reads the bearer first
+  (`src/gateway/model-gateway-proxy.ts`). Sonnet 5.6 refuses
+  `CLAUDE_CODE_EXTRA_BODY` thinking `disabled`/`between_tools`, and tavya
+  sets neither. In 2.1.349, git reads "ask first" outside auto mode: a bypass
+  `-p` turn ran `git -C child status` and `log` with no denial. Subscription
+  requests behind a custom CA may go to paths under `/v1/messages/` (2.1.352).
+  The gateway proxy accepts any `/v1/…` path.
+- **SDK surface.** `sdk.d.ts` adds fork-copy helpers and remote-control types.
+  `TerminalReason` gains `conversation_ended`, which tavya only displays. The
+  `SDKMessage` `type`/`subtype` set, the `…Delivery` options, the
+  `CLAUDE_SDK_*` warning codes and the peer `@modelcontextprotocol/sdk ^1.29.0`
+  are unchanged. 0.3.349 copies the options a session is sent, and tavya does
+  not change them after `query()`. The disk-full wording is unchanged (the one
+  new "check disk space" string is advice on removing a worktree).
+- **Session records.** 2.1.354 writes `call-started`
+  (`{toolUseId, name, input, promptUuid, lastRowUuid}`) before each tool call
+  runs, ahead of the assistant record that holds the call. panagent (and the
+  vendored copy) is silent when the transcript holds that call. When it does
+  not, the call was interrupted with its outcome unknown, and panagent warns
+  `claude_interrupted_call_not_represented`. Every other record type in the 12
+  real 2.1.354 sessions was already known.
+- Verified on 2.1.354, and again on 2.1.356: typecheck (every chunk,
+  `TYPECHECK_HEAP_MB=3000`) and the agent suites. On 2.1.354 that was 33
+  files: 455 passed, 2 skipped (the live `claude-permission`). It includes
+  `harness-compatibility` on the real binary with the new flag. On 2.1.356,
+  with `model-field.browser` added, it was 35 files: 460 passed, 2 skipped. The
+  live Claude turns matched master's 2.1.348 run exactly on both. With
+  `ANTHROPIC_API_KEY`: 6 passed, with native fork failing only on the
+  documented Messages-API fallback, and `live-agent` passed. On the
+  subscription: 5 passed, native fork included. No SDK warning other than
+  `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED`. `probeClaudeUsage` parses 2.1.354's
+  `/usage` (week and per-model). panagent's tests passed, with its native
+  Claude tests on 2.1.354. The watcher's `--dry-run` reports Claude Code
+  current.
+
 ## December 16, 2026 Claude Code upgrade audit
 
 Claude Agent SDK is now **0.3.348** (Claude Code **2.1.348**, from 0.3.347 /
