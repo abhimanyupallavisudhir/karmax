@@ -33,8 +33,11 @@ export class NotNeeded extends Error {
 /** The provider was slow, down or unreachable, even when asked again:
  * usually passes by itself. */
 export class ProbeUnavailable extends Error {}
-/** The provider refused the credential: someone has to replace it. */
-export class ProbeRefused extends Error {}
+/** The provider refused the credential: someone has to replace it. `fix`,
+ * when the probe knows better than "replace it", says what to save instead. */
+export class ProbeRefused extends Error {
+  constructor(message: string, readonly fix?: string) { super(message); }
+}
 
 const GIB = 1024 ** 3;
 
@@ -205,23 +208,52 @@ export async function openRouterUsage(input: { fetch: typeof fetch; apiKey: stri
 export function prepaidBalanceReading(balance: number, spent: number): ProbeReading {
   const left = Math.max(0, balance);
   const used = left > 0 ? spent : Math.max(spent, 0.01);
-  return { used, limit: used + left, detail: `$${left.toFixed(2)} left` };
+  return { used, limit: used + left, detail: left > 0 ? `$${left.toFixed(2)} left` : 'balance empty' };
+}
+
+/** What a provider's refusal says: fal's Platform APIs answer
+ * `{error: {type, message}}`, its model APIs `{detail}`. */
+function refusalMessage(text: string): string {
+  try {
+    const body = JSON.parse(text) as { error?: { message?: unknown } | string; detail?: unknown; message?: unknown };
+    const said = typeof body.error === 'object' ? body.error?.message : body.error ?? body.detail ?? body.message;
+    if (typeof said === 'string' && said.trim()) return said.trim();
+  } catch { /* plain text */ }
+  return text.trim();
 }
 
 /** The answer's body, or `empty` when the provider refused because the
- * account has no money left (fal.ai locks the key with a 403). */
-async function balanceAnswer(response: Response, provider: string): Promise<any> {
+ * account has no money left (fal.ai locks the key with a 403). `scope`, when
+ * given, is what a 403 that is not about money means: the key works, but may
+ * not read this (fal: a key made for generation, without billing access). */
+async function balanceAnswer(response: Response, provider: string, scope?: { message: string; fix: string }): Promise<any> {
   if (!response.ok && response.status < 500 && response.status !== 429) {
     const text = await response.clone().text().catch(() => '');
     if (balanceExhausted(response.status, text)) return { empty: true };
+    if (response.status === 403 && scope) {
+      const said = refusalMessage(text).slice(0, 120);
+      throw new ProbeRefused(`${scope.message} (403${said ? ` ${said}` : ''})`, scope.fix);
+    }
   }
   return json(response, provider);
 }
 
+/** fal.ai's balance (GET /v1/account/billing?expand=credits) needs a key with
+ * the permission `billing:usage:read` (presets BILLING, READONLY, FULL); the
+ * key tavya generates with usually has the API preset, which lacks it, and
+ * fal answers 403 `{"error":{"type":"authorization_error","message":"Access
+ * denied"}}`. A wrong or revoked key is a 401. An empty balance locks the key:
+ * 403 "User is locked. Reason: Exhausted balance". */
+export const FAL_BILLING_SCOPE = {
+  message: 'fal.ai’s key can generate but may not read the balance',
+  fix: 'Save a fal.ai key that may also read billing (fal’s FULL preset, or a custom key that adds billing:usage:read) '
+    + 'under Installation → Managed compute → Generation.',
+};
+
 export async function falUsage(input: { fetch: typeof fetch; apiKey: string; spent: number; base?: string }): Promise<ProbeResult> {
   const base = (input.base ?? 'https://api.fal.ai/v1').replace(/\/$/, '');
   const body = await balanceAnswer(await input.fetch(`${base}/account/billing?expand=credits`,
-    { headers: { authorization: `Key ${input.apiKey}` } }), 'fal.ai');
+    { headers: { authorization: `Key ${input.apiKey}` } }), 'fal.ai', FAL_BILLING_SCOPE);
   const balance = body?.empty ? 0 : Number(body?.credits?.current_balance);
   if (!Number.isFinite(balance)) throw new Error('fal.ai sent no balance');
   return { readings: { 'fal.balance': prepaidBalanceReading(balance, input.spent) } };

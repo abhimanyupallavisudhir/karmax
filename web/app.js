@@ -45269,7 +45269,7 @@ function serviceLimitNameMarkup(service, withPlan = false) {
   const plan = withPlan && service.plan ? `<span class="limits-plan" title="${esc(service.planSource === 'entered' ? 'Your plan, as you entered it'
     : service.planSource === 'api' ? `Reported by ${service.name}` : 'Assumed until you enter yours')}">${esc(service.plan)}</span>` : '';
   const failed = service.status === 'failed'
-    ? `<span class="limits-failed">Can’t read ${policyTip(`${service.error || 'No answer'}. The last reading is shown.`)}</span>` : '';
+    ? `<span class="limits-failed">Can’t read ${policyTip(`${service.error || 'No answer'}. ${service.fix ? `${service.fix} ` : ''}The last reading is shown.`)}</span>` : '';
   return `<button type="button" class="info-dot limits-label limits-name" title="${esc(service.tip)}">${esc(service.name)}</button>${plan}${failed}`;
 }
 function serviceLimitActionsMarkup(service) {
