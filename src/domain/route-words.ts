@@ -63,5 +63,5 @@ export const ROUTE_WORDS: ReadonlySet<string> = new Set([
   'undo', 'upload', 'uploads', 'usage', 'usage-policy', 'use', 'user', 'users', 'v1', 'v10', 'v2', 'v3.1', 'values',
   'vault', 'verify', 'versions', 'video', 'view', 'views', 'web', 'webhook', 'webhooks', 'widgets', 'wiki',
   'withdraw', 'workflow', 'workflow-pins', 'workflows', 'working-memory', 'workspace', 'world-providers',
-  'write-back',
+  'write-back', 'zero-data-retention',
 ]);
