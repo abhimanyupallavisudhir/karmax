@@ -2310,7 +2310,8 @@ export interface TaskView {
   taskId: string;
   /** Only on a `view` query asked without its conversation: the stored
    * conversation publication (`view-conversation:<task>:<ref>`) that holds
-   * exactly this run's conversation. Absent while a newer one is still saving. */
+   * exactly this run's conversation. Absent when the conversation has changed
+   * since (live-view.ts `LiveView.conversationPatch` then says how). */
   conversationRef?: string;
   /**
    * Human-facing sequential id (SPEC §10.6), mirrored onto the view from the task

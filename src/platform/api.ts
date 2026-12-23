@@ -102,7 +102,7 @@ import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSettin
   readRolePromptMarker, ROLE_PROMPT_PARAM, type RolePromptMarker } from '../domain/coordinator.js';
 import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, applyRepoBranches, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor, repositoryBranchDefaults, targetChosen } from './branch-defaults.js';
 import { withTimeout } from '../util/timeout.js';
-import { liveViewFailure, queryLiveView, withoutConversation } from './live-view.js';
+import { liveConversation, liveViewFailure, queryLiveView, withoutConversation } from './live-view.js';
 import { firstRunInput } from './task-start.js';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -7530,11 +7530,13 @@ export class KarmaxApi {
       q.catch(() => undefined); // swallow the late rejection if we time out first
       const live = await withTimeout(q, QUERY_TIMEOUT_MS);
       if (!live) return enrich(await snapshot());
-      // Its lifecycle from the run, its conversation from the store (live-view.ts).
-      const { conversationRef: _reference, ...view } = live;
-      const stored = view.messages ? undefined : await snapshot();
-      return enrich({ ...view, messages: view.messages ?? stored?.messages ?? [],
-        ...(view.messages ? {} : stored?.transcripts ? { transcripts: stored.transcripts } : {}) } as TaskView);
+      // Its lifecycle from the run, its conversation from the store (live-view.ts):
+      // exactly the run's, else the latest stored one.
+      const { conversationRef: _reference, conversationPatch: _patch, ...view } = live;
+      const conversation = (await liveConversation(live, (reference) => this.deps.store.conversationSnapshot(taskId, reference)))
+        ?? (await snapshot());
+      return enrich({ ...view, messages: conversation?.messages ?? [],
+        ...(conversation?.transcripts ? { transcripts: conversation.transcripts } : {}) } as TaskView);
     } catch {
       return enrich(await snapshot());
     }
@@ -7559,9 +7561,10 @@ export class KarmaxApi {
   }
 
   /** The run's live view with its exact conversation: the lifecycle from the
-   * run (`queryLiveView`), the conversation from the publication the run names
-   * as holding exactly it. While a newer publication is still being saved the
-   * run names none, so ask again until it has, within the query's bound. */
+   * run (`queryLiveView`), the conversation from the publication the run names,
+   * with what the run added since (`liveConversation`). A run that names none
+   * (it is loading its conversation) or one a newer publication has just
+   * replaced is asked again, within the query's bound. */
   private async liveViewWithConversation(taskId: string): Promise<TaskView> {
     const deadline = Date.now() + QUERY_TIMEOUT_MS;
     for (;;) {
@@ -7570,12 +7573,13 @@ export class KarmaxApi {
       const live = await withTimeout(query, Math.max(1, deadline - Date.now()));
       if (!live || typeof live !== 'object' || !live.stage || !live.status)
         throw new Error('the workflow returned no lifecycle view');
-      const { conversationRef: reference, ...view } = live;
-      if (view.messages) return view as TaskView;
-      const conversation = reference ? await this.deps.store.conversationSnapshot(taskId, reference) : undefined;
+      const { conversationRef: _reference, conversationPatch: _patch, ...view } = live;
+      const conversation = await liveConversation(live, (reference) => this.deps.store.conversationSnapshot(taskId, reference));
       if (conversation) return { ...view, messages: conversation.messages,
-        ...(conversation.transcripts ? { transcripts: conversation.transcripts } : {}) };
-      if (Date.now() >= deadline) throw new Error('its newest messages are still being saved');
+        ...(conversation.transcripts ? { transcripts: conversation.transcripts } : {}) } as TaskView;
+      // Said as what it is: asking again with the little time left would only
+      // time out, which reads as an unhealthy worker.
+      if (Date.now() + 100 >= deadline) throw new Error('its newest messages are still being saved');
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
