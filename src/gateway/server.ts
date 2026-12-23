@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import { Readable as NodeReadable } from 'node:stream';
 import { pipeline as streamPipeline } from 'node:stream/promises';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
+import { setZeroDataRetention, zeroDataRetention } from '../agent/openrouter-routing.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { coordinatorRoleKind, ensureCeo, projectCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
@@ -528,6 +529,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // co-ordinator project, made on first use by whoever may create tasks there.
   if (/^\/api\/organizations\/[^/]+\/ask$/.test(p) && !read) return 'task:create';
   if (/^\/api\/organizations\/[^/]+\/ask-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  if (/^\/api\/organizations\/[^/]+\/zero-data-retention$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/projects/.test(p)) return read ? 'project:read' : 'project:create';
   if (/^\/api\/organizations\/[^/]+\/runner-pools/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/world-providers/.test(p)) return read ? 'organization:read' : 'organization:edit';
@@ -6585,6 +6587,22 @@ export class Gateway {
             scopeKey: `organization:${organizationId}`, detail: { enabled: b.enabled !== false } }));
           return this.json(res, 200, { enabled: b.enabled !== false });
         }
+      }
+      // Zero data retention (wiki features/included-model § Routing): the
+      // organization's model calls go only to providers that keep nothing.
+      const zdrSettings = p.match(/^\/api\/organizations\/([^/]+)\/zero-data-retention$/);
+      if (zdrSettings) {
+        const organizationId = zdrSettings[1]!;
+        if (!(await store.getOrganization(organizationId))) return this.json(res, 404, { error: 'organization not found' });
+        if (method === 'PUT') {
+          const b = await this.body(req);
+          if (typeof b.enabled !== 'boolean') return this.json(res, 400, { error: 'enabled must be a boolean' });
+          await setZeroDataRetention(store, organizationId, b.enabled);
+          (await store.appendAudit({ principalId: actorPrincipal(callerIdentity.actor), action: 'organization.zero-data-retention.changed',
+            scopeKey: `organization:${organizationId}`, detail: { enabled: b.enabled } }));
+        } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        return this.json(res, 200, { enabled: await zeroDataRetention(store, organizationId),
+          canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok });
       }
       const projectAvatarSettings = p.match(/^\/api\/projects\/([^/]+)\/avatar-settings$/);
       if (projectAvatarSettings) {

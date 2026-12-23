@@ -13,6 +13,7 @@ import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { organizationScope } from '../src/autonomy/vault-keys.js';
 import { saveIncludedModel } from '../src/agent/included-model.js';
+import { setZeroDataRetention } from '../src/agent/openrouter-routing.js';
 import { GenerationUnavailable } from '../src/agent/generation.js';
 import { ComputeCreditExhausted, computeCredit, startComputeTrial } from '../src/world/managed-compute.js';
 import { TRANSCRIPTION_FALLBACK_MODEL, TRANSCRIPTION_KEYTERMS, TRANSCRIPTION_MODEL, TranscriptionAdmission, checkAudio,
@@ -143,7 +144,9 @@ describe('transcription', () => {
     const call = calls[0]!;
     expect(call.auth).toBe('Bearer sk-or-hash1');
     expect(call.body).toMatchObject({ model: TRANSCRIPTION_MODEL, language: 'en', input_audio: { format: 'webm', data: phrase('Open a PR on rocket-shop.').toString('base64') },
-      provider: { zdr: true, data_collection: 'deny' } });
+      provider: { data_collection: 'deny' } });
+    // Zero data retention only where the organization asked for it (Settings → Agents).
+    expect(call.body.provider.zdr).toBeUndefined();
     // tavya's jargon, then the organization's own names.
     expect(call.body.keyterms.slice(0, TRANSCRIPTION_KEYTERMS.length)).toEqual([...TRANSCRIPTION_KEYTERMS]);
     expect(call.body.keyterms).toEqual(expect.arrayContaining(['rocket-shop', 'Lunar Lander']));
@@ -165,7 +168,20 @@ describe('transcription', () => {
     const result = await transcribe(f.deps, f.organization.id, { audio: phrase('Hello.'), contentType: 'audio/webm' });
     expect(result).toMatchObject({ text: 'Hello.', funding: 'own' });
     expect(calls[0]!.auth).toBe('Bearer sk-or-own');
+    // Its OpenRouter account's own settings apply.
+    expect(calls[0]!.body.provider).toBeUndefined();
     expect(keys.size).toBe(0);
+  });
+
+  it('asks for zero data retention where the organization requires it, and says so when no provider of the model offers it', async () => {
+    const f = await fixture();
+    await setZeroDataRetention(f.store, f.organization.id, true);
+    await transcribe(f.deps, f.organization.id, { audio: phrase('Hello.'), contentType: 'audio/webm' });
+    expect(calls[0]!.body.provider).toEqual({ data_collection: 'deny', zdr: true });
+    refusals.push({ status: 404, message: 'No endpoints found matching your data policy (Zero data retention). Configure: https://openrouter.ai/settings/privacy' });
+    await expect(transcribe(f.deps, f.organization.id, { audio: phrase('Hello.'), contentType: 'audio/webm' }))
+      .rejects.toThrow(`No provider of ${TRANSCRIPTION_MODEL} offers zero data retention, which this organization requires (Settings → Agents → Zero data retention)`);
+    expect((await settled(f.store, f.organization.id)).heldMicros).toBe(0);
   });
 
   it('refuses as Out of credits before sending anything when the credit is spent, and says what is missing when nothing can pay', async () => {

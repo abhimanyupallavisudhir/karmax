@@ -24,13 +24,14 @@ import type { Store } from '../store/db.js';
 import { ComputeCreditExhausted, computeCredit, modelRequestUnaffordable, outOfCompute } from '../world/managed-compute.js';
 import { type ModelPrice, openRouterApiBase, openRouterPrices, resetModelPrices } from './model-prices.js';
 import { openCodeKeyModel } from './models.js';
+import { NO_FOUR_BIT, openRouterProvider } from './openrouter-routing.js';
 
 export { openRouterApiBase };
 
 /** DeepSeek V4.1 Flash at max effort (2026-11-07). On tavya's model
  * evaluation (wiki features/included-model: OpenCode as tavya runs it, three
  * real karmax fixes and six new-user tasks, each graded by a hidden test, two
- * runs each) it passed 17 of 18 on INCLUDED_MODEL_OPTIONS' providers (the
+ * runs each) it passed 17 of 18 on zero-data-retention providers without 4-bit builds (the
  * miss: OpenCode's output cap, now raised: OPENCODE_OUTPUT_TOKEN_MAX) for $0.021 a
  * task at OpenRouter's prices. GPT-6.1 Terra (medium) and Sol (medium) passed
  * all 18 for 2.8× and 5.1× that: they spend 2–3× fewer tokens, at 7–20× the
@@ -41,11 +42,13 @@ export const INCLUDED_MODEL_DEFAULT = 'deepseek/deepseek-v4.1-flash-1017';
 export const INCLUDED_MODEL_DEFAULT_EFFORT = 'max';
 
 /** OpenRouter routing every turn on tavya's key asks for, whichever model the
- * organization picked: only providers that keep no prompts (zero data
- * retention), and no 4-bit build of an open model (closed models' providers
- * report no quantization, "unknown"). An open model is served by dozens of
- * providers, and OpenRouter otherwise picks the cheapest. */
-export const INCLUDED_MODEL_OPTIONS = { provider: { zdr: true, quantizations: ['fp8', 'bf16', 'fp16', 'fp32', 'unknown'] } };
+ * organization picked: the organization's (openRouterProvider: no provider
+ * that trains on prompts; with Zero data retention on, only those that keep
+ * nothing), and no 4-bit build of an open model. An open model is served by
+ * dozens of providers, and OpenRouter otherwise picks the cheapest. */
+export async function includedModelOptions(store: Store, organizationId: string): Promise<{ provider: Record<string, unknown> }> {
+  return { provider: { ...await openRouterProvider(store, organizationId, 'credit'), ...NO_FOUR_BIT } };
+}
 
 /** Below this much credit (at tavya's prices) a turn on the included model
  * does not start. */

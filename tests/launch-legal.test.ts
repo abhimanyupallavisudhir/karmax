@@ -302,7 +302,7 @@ describe('paid-launch policies', () => {
     expect(phones).toContain('read your photos only for Camera backup');
     // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped; master shipped
     // 2026-12-17.1 (the browser extension's open sites) without them, so they need a version of their own.
-    expect(POLICY_VERSION).toBe('2026-12-20.1');
+    expect(POLICY_VERSION).toBe('2026-12-23.1');
   });
 
   it('says the extension types a saved login only on its own site, keeps nothing of it, and only logins you could see yourself (2026-12-20.1)', () => {
@@ -313,7 +313,19 @@ describe('paid-launch policies', () => {
     expect(text).toContain('only if the field’s own page is on that login’s site, and keeps nothing of it');
     expect(text).toContain('Only logins you could see yourself are typed into your browser');
     expect(text).toContain('The agent never sees the value');
-    expect(privacy.version).toBe('2026-12-20.1');
+    expect(privacy.version).toBe('2026-12-23.1');
+  });
+
+  // The owner, 2026-12-23: tavya must not require zero data retention; an organization may (Settings → Agents).
+  it('says tavya\'s key avoids providers that train on prompts, and only an organization that turns on Zero data retention gets providers that keep nothing (2026-12-23.1)', () => {
+    const openRouter = policyDocument('subprocessors')!.sections.flatMap((entry) => [...entry.paragraphs, ...(entry.bullets ?? [])])
+      .find((text) => text.startsWith('OpenRouter —'))!;
+    expect(openRouter).toContain('only to providers that OpenRouter lists as not training on prompts');
+    expect(openRouter).toContain('An organization that turns on Zero data retention (Settings → Agents) limits every OpenRouter request made for it');
+    expect(openRouter).not.toContain('On tavya’s key (the included model, or another OpenRouter model run on an organization’s compute), only to providers that OpenRouter lists as retaining no prompts');
+    const dictation = policyDocument('privacy')!.sections.find((entry) => entry.heading === 'Dictation')!.paragraphs.join(' ');
+    expect(dictation).toContain('asking for providers that train on none of it (and, where the organization turned on Zero data retention, that keep none of it)');
+    expect(policyDocument('subprocessors')!.version).toBe('2026-12-23.1');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {

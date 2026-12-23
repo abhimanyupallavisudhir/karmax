@@ -23,16 +23,19 @@
  * `/chat/completions` with `modalities: [audio, text]`, streamed (OpenRouter
  * sends audio only that way), each chunk's base64 decoded on its own.
  *
- * Every request asks OpenRouter for providers that do not train on prompts
- * (`data_collection: deny`); text also asks for zero data retention and no
- * 4-bit builds, as the included model does. Video and music have no ZDR route
- * (Lyria's one provider, Google AI Studio, has none), and few image models do.
+ * Every request carries the organization's routing (openRouterProvider): on
+ * tavya's key no provider that trains on prompts (`data_collection: deny`),
+ * and with Zero data retention on only providers that keep nothing (`zdr`),
+ * on any key; text also asks for no 4-bit builds, as the included model does.
+ * Video and music have no ZDR route (Lyria's one provider, Google AI Studio,
+ * has none), and few image models do: with the setting on they are refused.
  */
 import crypto from 'node:crypto';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ConfigHomeManager } from '../autonomy/config-homes.js';
 import type { Store } from '../store/db.js';
-import { INCLUDED_MODEL_DEFAULT, INCLUDED_MODEL_MIN_MICROS, INCLUDED_MODEL_OPTIONS, includedModel, includedModelKey, openRouterApiBase, syncIncludedModelUsage } from './included-model.js';
+import { NO_FOUR_BIT, type OpenRouterProvider, dataPolicyRefusalMessage, isDataPolicyRefusal, openRouterProvider } from './openrouter-routing.js';
+import { INCLUDED_MODEL_DEFAULT, INCLUDED_MODEL_MIN_MICROS, includedModel, includedModelKey, openRouterApiBase, syncIncludedModelUsage } from './included-model.js';
 import { computeCredit, holdGeneration, outOfCompute } from '../world/managed-compute.js';
 import { BRAND } from '../domain/brand.js';
 import { quote, type Quote } from './generation-price.js';
@@ -54,9 +57,6 @@ export const GENERATION_DEFAULT_MODELS: Readonly<Record<GenerationKind, string>>
   // Google's newest music model, a whole song for $0.10 (2026-12-23).
   music: 'google/lyria-4',
 };
-
-/** OpenRouter routing every media request carries: no provider that trains on it. */
-export const MEDIA_PROVIDER_OPTIONS = { data_collection: 'deny' } as const;
 
 /** How long a hold lasts if its generation is never collected: a video's
  * cost is then booked by the usage sweep and the hold lapses. */
@@ -332,12 +332,13 @@ export async function generate(deps: GenerationDeps, organizationId: string, req
     costMicros: Math.ceil(quoted.usd * 1e6), until: Date.now() + HOLD_MS[kind], what: describe(request, model) }) : false;
   const hold = held ? holdId : undefined;
   const base = { kind, model, funding, quoteUsd: Math.round(quoted.usd * 1e6) / 1e6, quoteBasis: quoted.basis };
+  const provider = await openRouterProvider(deps.store, organizationId, funding);
   try {
-    if (kind === 'text') return { ...base, ...(await generateText(deps, organizationId, funding, key, model, request)) };
-    if (kind === 'image') return { ...base, ...(await generateImage(deps, organizationId, funding, key, model, request)) };
-    if (kind === 'speech') return { ...base, ...(await generateSpeech(deps, organizationId, funding, key, model, request)) };
-    if (kind === 'music') return { ...base, ...(await generateMusic(deps, organizationId, funding, key, model, request)) };
-    const job = await startVideo(deps, organizationId, funding, key, model, request);
+    if (kind === 'text') return { ...base, ...(await generateText(deps, organizationId, funding, key, model, request, provider)) };
+    if (kind === 'image') return { ...base, ...(await generateImage(deps, organizationId, funding, key, model, request, provider)) };
+    if (kind === 'speech') return { ...base, ...(await generateSpeech(deps, organizationId, funding, key, model, request, provider)) };
+    if (kind === 'music') return { ...base, ...(await generateMusic(deps, organizationId, funding, key, model, request, provider)) };
+    const job = await startVideo(deps, organizationId, funding, key, model, request, provider);
     await deps.store.kvSet(jobKey(job.id), JSON.stringify({ organizationId, model, funding, at: Date.now(), quoteUsd: base.quoteUsd,
       ...(hold ? { holdId: hold } : {}), ...(task?.taskId ? { taskId: task.taskId } : {}), ...(task?.projectId ? { projectId: task.projectId } : {}) } satisfies JobRecord));
     return { ...base, status: job.status, jobId: job.id };
@@ -354,13 +355,13 @@ export async function generate(deps: GenerationDeps, organizationId: string, req
 type Partial_ = Pick<GenerationResult, 'status' | 'costUsd' | 'text' | 'files' | 'output'>;
 
 async function generateText(deps: GenerationDeps, organizationId: string, funding: GenerationResult['funding'], key: string, model: string,
-  request: GenerationRequest): Promise<Partial_> {
+  request: GenerationRequest, provider: OpenRouterProvider): Promise<Partial_> {
   const content = request.references?.length
     ? [{ type: 'text', text: request.prompt }, ...request.references.map((ref) => imageRef(ref.url))] : request.prompt;
-  const response = await call(key, 'POST', '/chat/completions', { model, ...INCLUDED_MODEL_OPTIONS,
+  const response = await call(key, 'POST', '/chat/completions', { model, provider: { ...provider, ...NO_FOUR_BIT },
     messages: [...(request.system ? [{ role: 'system', content: request.system }] : []), { role: 'user', content }],
     max_tokens: request.maxTokens ?? 8192, ...(request.effort ? { reasoning: { effort: request.effort } } : {}) }, 600_000);
-  if (!response.ok) throw await textFailure(deps, organizationId, funding, response, model);
+  if (!response.ok) throw await routedFailure(deps, organizationId, funding, response, model, provider, 'text');
   const body = (await response.json()) as { choices?: Array<{ message?: { content?: string | null }; finish_reason?: string }>; usage?: { cost?: number } };
   const choice = body.choices?.[0];
   return { status: 'completed', text: choice?.message?.content ?? '',
@@ -369,13 +370,13 @@ async function generateText(deps: GenerationDeps, organizationId: string, fundin
 }
 
 async function generateImage(deps: GenerationDeps, organizationId: string, funding: GenerationResult['funding'], key: string, model: string,
-  request: GenerationRequest): Promise<Partial_> {
-  const response = await call(key, 'POST', '/images', { model, prompt: request.prompt, provider: MEDIA_PROVIDER_OPTIONS,
+  request: GenerationRequest, provider: OpenRouterProvider): Promise<Partial_> {
+  const response = await call(key, 'POST', '/images', { model, prompt: request.prompt, ...routing(provider),
     ...(request.aspectRatio ? { aspect_ratio: request.aspectRatio } : {}), ...(request.resolution ? { resolution: request.resolution } : {}),
     ...(request.size ? { size: request.size } : {}), ...(request.count ? { n: request.count } : {}),
     ...(request.seed !== undefined ? { seed: request.seed } : {}),
     ...(request.references?.length ? { input_references: request.references.map((ref) => imageRef(ref.url)) } : {}) });
-  if (!response.ok) throw await failure(deps, organizationId, funding, response);
+  if (!response.ok) throw await routedFailure(deps, organizationId, funding, response, model, provider, 'image');
   const body = (await response.json()) as { data?: Array<{ b64_json?: string; media_type?: string }>; usage?: { cost?: number } };
   const files = (body.data ?? []).filter((item) => item.b64_json).map((item) => ({ mediaType: item.media_type ?? 'image/png', base64: item.b64_json! }));
   if (!files.length) throw new Error('OpenRouter returned no image');
@@ -383,27 +384,34 @@ async function generateImage(deps: GenerationDeps, organizationId: string, fundi
 }
 
 async function generateSpeech(deps: GenerationDeps, organizationId: string, funding: GenerationResult['funding'], key: string, model: string,
-  request: GenerationRequest): Promise<Partial_> {
+  request: GenerationRequest, provider: OpenRouterProvider): Promise<Partial_> {
   const voice = request.voice ?? await defaultVoice(model);
-  const response = await call(key, 'POST', '/audio/speech', { model, input: request.prompt, provider: MEDIA_PROVIDER_OPTIONS,
+  const response = await call(key, 'POST', '/audio/speech', { model, input: request.prompt, ...routing(provider),
     response_format: request.format ?? 'mp3', ...(voice ? { voice } : {}),
     ...(request.instructions ? { instructions: request.instructions } : {}), ...(request.speed !== undefined ? { speed: request.speed } : {}),
     ...(request.references?.length ? { input_references: request.references.map((ref) => imageRef(ref.url)) } : {}) });
-  if (!response.ok) throw await failure(deps, organizationId, funding, response);
+  if (!response.ok) throw await routedFailure(deps, organizationId, funding, response, model, provider, 'speech');
   const bytes = Buffer.from(await response.arrayBuffer());
   const mediaType = response.headers.get('content-type')?.split(';')[0] || (request.format === 'pcm' ? 'audio/pcm' : 'audio/mpeg');
   return { status: 'completed', files: [{ mediaType, base64: bytes.toString('base64') }] };
 }
 
-/** Text asked of a model no zero-data-retention provider serves: say so, and
- * where the model makes audio (Lyria: music), that kind music reaches it. */
-async function textFailure(deps: GenerationDeps, organizationId: string, funding: GenerationResult['funding'], response: Response, model: string): Promise<Error> {
+/** The routing as a request's field: none when it asks for nothing. */
+const routing = (provider: OpenRouterProvider) => Object.keys(provider).length ? { provider } : {};
+
+/** An OpenRouter failure of a generation, as failure() reads it: a model no
+ * provider serves under the organization's routing (a 404 about the data
+ * policy) says which rule and where it is set; text asked of a model that
+ * makes audio (Lyria) says that kind music reaches it. */
+async function routedFailure(deps: GenerationDeps, organizationId: string, funding: GenerationResult['funding'], response: Response, model: string,
+  provider: OpenRouterProvider, kind: GenerationKind): Promise<Error> {
   const error = await failure(deps, organizationId, funding, response);
-  if (!(error instanceof GenerationRequestError) || error.upstreamStatus !== 404 || !/data policy/i.test(error.message)) return error;
-  const audio = (await audioModels().catch(() => [])).some((entry) => entry.id === model);
-  return new GenerationRequestError(audio
-    ? `${model} makes audio: use kind music (text asks for zero data retention, which none of its providers offers)`
-    : `no provider of ${model} offers zero data retention, which kind text requires: choose another model (${error.message})`, 400, 404);
+  if (!(error instanceof GenerationRequestError) || ![400, 404].includes(error.upstreamStatus ?? 0)) return error;
+  const policy = isDataPolicyRefusal(error.upstreamStatus!, error.message);
+  // With zero data retention asked for, kind music would be refused too.
+  if (kind === 'text' && !(policy && provider.zdr) && (await audioModels().catch(() => [])).some((entry) => entry.id === model))
+    return new GenerationRequestError(`${model} makes audio: use kind music`, 400, error.upstreamStatus);
+  return policy ? new GenerationRequestError(`${dataPolicyRefusalMessage(model, provider)} (${error.message})`, 400, 404) : error;
 }
 
 /** What a file of audio is, from its first bytes (Lyria answers MP3). */
@@ -420,13 +428,13 @@ export function audioMediaType(bytes: Buffer): string {
 /** Music (or other audio) from a chat model that answers in audio: OpenRouter
  * sends audio only as a stream of `delta.audio.data` chunks. */
 async function generateMusic(deps: GenerationDeps, organizationId: string, funding: GenerationResult['funding'], key: string, model: string,
-  request: GenerationRequest): Promise<Partial_> {
+  request: GenerationRequest, provider: OpenRouterProvider): Promise<Partial_> {
   const content = request.references?.length
     ? [{ type: 'text', text: request.prompt }, ...request.references.map((ref) => imageRef(ref.url))] : request.prompt;
-  const response = await call(key, 'POST', '/chat/completions', { model, modalities: ['audio', 'text'], stream: true, provider: MEDIA_PROVIDER_OPTIONS,
+  const response = await call(key, 'POST', '/chat/completions', { model, modalities: ['audio', 'text'], stream: true, ...routing(provider),
     messages: [...(request.system ? [{ role: 'system', content: request.system }] : []), { role: 'user', content }],
     ...(request.seed !== undefined ? { seed: request.seed } : {}) }, 600_000);
-  if (!response.ok) throw await failure(deps, organizationId, funding, response);
+  if (!response.ok) throw await routedFailure(deps, organizationId, funding, response, model, provider, 'music');
   const audio: Buffer[] = [];
   let text = '', costUsd: number | undefined;
   for await (const data of serverSentEvents(response)) {
@@ -467,16 +475,16 @@ async function* serverSentEvents(response: Response): AsyncGenerator<string> {
 }
 
 async function startVideo(deps: GenerationDeps, organizationId: string, funding: GenerationResult['funding'], key: string, model: string,
-  request: GenerationRequest): Promise<{ id: string; status: GenerationResult['status'] }> {
+  request: GenerationRequest, provider: OpenRouterProvider): Promise<{ id: string; status: GenerationResult['status'] }> {
   const frames = request.references?.filter((ref) => ref.role === 'first_frame' || ref.role === 'last_frame') ?? [];
   const references = request.references?.filter((ref) => !ref.role || ref.role === 'reference') ?? [];
-  const response = await call(key, 'POST', '/videos', { model, prompt: request.prompt, provider: MEDIA_PROVIDER_OPTIONS,
+  const response = await call(key, 'POST', '/videos', { model, prompt: request.prompt, ...routing(provider),
     ...(request.duration !== undefined ? { duration: request.duration } : {}), ...(request.resolution ? { resolution: request.resolution } : {}),
     ...(request.aspectRatio ? { aspect_ratio: request.aspectRatio } : {}), ...(request.size ? { size: request.size } : {}),
     ...(request.audio !== undefined ? { generate_audio: request.audio } : {}), ...(request.seed !== undefined ? { seed: request.seed } : {}),
     ...(frames.length ? { frame_images: frames.map((ref) => ({ ...imageRef(ref.url), frame_type: ref.role })) } : {}),
     ...(references.length ? { input_references: references.map((ref) => imageRef(ref.url)) } : {}) }, 60_000);
-  if (!response.ok) throw await failure(deps, organizationId, funding, response);
+  if (!response.ok) throw await routedFailure(deps, organizationId, funding, response, model, provider, 'video');
   const job = (await response.json()) as { id?: string; status?: string };
   if (!job.id) throw new Error('OpenRouter did not return a video job');
   return { id: job.id, status: (job.status as GenerationResult['status']) ?? 'pending' };

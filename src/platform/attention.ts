@@ -488,7 +488,8 @@ const judgeStatusKey = (organizationId: string) => `attention:judge:${organizati
 export type JudgeModel = (organizationId: string, prompt: string, input: string) => Promise<string>;
 
 /** The model that judges touches no rule could: cheap, fast, and served by
- * providers that keep no prompts (INCLUDED_MODEL_OPTIONS routes only to them). */
+ * providers that keep no prompts, so it runs whatever the organization's Zero
+ * data retention setting (generate routes by it: openRouterProvider). */
 export const JUDGE_MODEL = 'google/gemini-3.6-flash';
 
 /**

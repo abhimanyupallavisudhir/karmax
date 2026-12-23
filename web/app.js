@@ -36190,6 +36190,31 @@ async function hydrateAskTarget(organizationId) {
   } catch (error) { paneError(box, error, () => hydrateAskTarget(organizationId)); }
 }
 
+// Zero data retention (wiki features/included-model § Routing): the
+// organization's model calls go only to providers that keep nothing. Off by default.
+const ZDR_TIP = 'Only use AI providers that keep no prompts or outputs. Some models (e.g. Lyria music, some image and video models) then aren’t available.';
+async function hydrateZeroDataRetention(organizationId) {
+  const row = $('#organization-zdr');
+  if (!row) return;
+  const url = `/api/organizations/${encodeURIComponent(organizationId)}/zero-data-retention`;
+  try {
+    const setting = await api(url);
+    if (!row.isConnected) return;
+    row.innerHTML = `<span class="setting-label">Zero data retention ${policyTip(ZDR_TIP)}</span>
+      <span class="setting-value"><input type="checkbox" class="toggle" id="zero-data-retention" aria-label="Zero data retention"${setting.enabled ? ' checked' : ''}${setting.canManage ? '' : ' disabled'}></span><span class="setting-actions"></span>`;
+    row.hidden = false;
+    $('#zero-data-retention').addEventListener('change', async (event) => {
+      const toggle = event.currentTarget;
+      toggle.disabled = true;
+      try {
+        await api(url, { method: 'PUT', body: JSON.stringify({ enabled: toggle.checked }) });
+        toast(toggle.checked ? 'Only providers that keep no data' : 'Zero data retention is off');
+      } catch (error) { toggle.checked = !toggle.checked; toast(plainError(error.message), true); }
+      finally { toggle.disabled = false; }
+    });
+  } catch (error) { row.hidden = false; paneError(row, error, () => hydrateZeroDataRetention(organizationId)); }
+}
+
 async function hydrateAvatarAvailability(scope, id) {
   const box = scope === 'project' ? $('#project-avatar-settings') : $('#organization-avatar-settings');
   if (!box) return;
@@ -37652,8 +37677,8 @@ function globalSettingsView(embedded = false) {
     ${vaultRequestsCard()}
     ${agentMailCard()}
     ${paymentsCard('global')}
-    <div class="settings-section-title" id="settings-agents"><div>Agents ${conceptTip('agent-account')}</div></div>
-    ${embedded ? '<div class="card"><div class="setting-rows" id="organization-ask"><div class="setting-row setting-muted">Loading…</div></div></div>' : ''}
+    <div class="settings-section-title" id="settings-agents" data-search="privacy zero data retention zdr"><div>Agents ${conceptTip('agent-account')}</div></div>
+    ${embedded ? '<div class="card"><div class="setting-rows"><div id="organization-ask"><div class="setting-row setting-muted">Loading…</div></div><div class="setting-row" id="organization-zdr" hidden></div></div></div>' : ''}
     ${agentAccountsCard()}
     <div class="settings-section-title" id="settings-installation"><div>Workflows ${policyTip(`The recipes tasks run on. Built-ins ship with ${siteName()} and change only with platform releases; each task keeps the version it started on.${S.meta?.hosted ? ` Installing your own isn’t available on hosted ${siteName()}.` : ''}`)}</div></div>
     <div class="card" id="workflows-card">
@@ -47059,6 +47084,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
     hydrateOrganizationRelays(organizationId);
     hydrateScopeAutonomy('organization', organizationId);
     hydrateAskTarget(organizationId);
+    void hydrateZeroDataRetention(organizationId);
     hydrateAvatarAvailability('organization', organizationId);
     void hydrateBrowserAvailability(organizationId);
     setEventHandler($('#export-organization'), 'click', () => location.assign(`/api/organizations/${encodeURIComponent(S.organizationId)}/export`));

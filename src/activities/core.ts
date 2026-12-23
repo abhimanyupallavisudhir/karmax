@@ -74,7 +74,8 @@ import { ProcessAnchorUnavailable, thisProcessOwner } from '../util/process-live
 import { World, WorldHandle, WorldKind, WorldSpec, type WorldRepo, worldWorkingDirectory, type WorldDiagnosis } from '../world/types.js';
 import { finalizeMerge, MergeResult } from '../world/merge.js';
 import { applyAgentSpec, defaultModel, ProfileResolver } from '../agent/profiles.js';
-import { INCLUDED_MODEL_MIN_MICROS, INCLUDED_MODEL_OPTIONS, includedModelKey, includedModelOutOfCredit, offeredIncludedModelName, syncIncludedModelUsage } from '../agent/included-model.js';
+import { ZERO_DATA_RETENTION_WHERE, zeroDataRetention } from '../agent/openrouter-routing.js';
+import { INCLUDED_MODEL_MIN_MICROS, includedModelKey, includedModelOptions, includedModelOutOfCredit, offeredIncludedModelName, syncIncludedModelUsage } from '../agent/included-model.js';
 import { creditRail, issueGatewayToken, openRouterTurnAuth, proxyRoot, proxyTurnAuth, revokeGatewayToken, type CreditRail } from '../agent/model-gateways.js';
 import {
   apiKeyEnv,
@@ -4263,6 +4264,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? await creditRail(store, deps.broker, profile) : undefined;
       // A task without a computer runs no CLI, so only the included model's key serves it (computerlessApiKey).
       const rail = computerless && offered?.kind !== 'included' ? undefined : offered;
+      // Claude Code and Codex send OpenRouter (or a gateway) no routing of ours, so
+      // where the organization asked for zero data retention they do not run on the
+      // credit: nothing would keep their prompts to providers that retain none.
+      if ((rail?.kind === 'openrouter' || rail?.kind === 'gateway') && await zeroDataRetention(store, organizationId))
+        throw ApplicationFailure.create({ nonRetryable: true, type: 'agent-error',
+          message: `${profile.provider === 'claude' ? 'Claude Code' : 'Codex'} on ${BRAND}'s credit can't be limited to providers that keep no data, which this organization requires (${ZERO_DATA_RETENTION_WHERE}): `
+            + `choose an OpenRouter model (OpenCode), connect a ${profile.provider === 'claude' ? 'Claude' : 'ChatGPT'} login or API key of your own in Settings → Agents, or turn the setting off.` });
       // Spend read back from the organization's OpenRouter key (included model, OpenRouter rail).
       const included = rail?.kind === 'included' || rail?.kind === 'openrouter';
       // A token for tavya's proxy in front of an operator gateway, good for this turn.
@@ -4270,7 +4278,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const gatewayHome = (provider: Provider) => (deps.configHomes ?? new ConfigHomeManager()).gatewayHome(provider as 'claude' | 'codex', organizationId);
       try {
         if (rail?.kind === 'included')
-          resolvedAuth = { apiKey: await includedModelKey(store, deps.broker!, organizationId), modelOptions: INCLUDED_MODEL_OPTIONS };
+          resolvedAuth = { apiKey: await includedModelKey(store, deps.broker!, organizationId), modelOptions: await includedModelOptions(store, organizationId) };
         else if (rail?.kind === 'openrouter')
           resolvedAuth = { configHome: gatewayHome(profile.provider), gateway: openRouterTurnAuth(profile.provider as 'claude' | 'codex', rail.model,
             await includedModelKey(store, deps.broker!, organizationId)) };

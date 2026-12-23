@@ -14,6 +14,7 @@ import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { organizationScope } from '../src/autonomy/vault-keys.js';
 import { saveIncludedModel } from '../src/agent/included-model.js';
+import { setZeroDataRetention } from '../src/agent/openrouter-routing.js';
 import { ComputeCreditExhausted, computeCredit, startComputeTrial } from '../src/world/managed-compute.js';
 import { GENERATION_DEFAULT_MODELS as MEDIA_DEFAULT_MODELS, GenerationRequestError as MediaRequestError, GenerationUnavailable as MediaUnavailable,
   generate as generateMedia, generationJob as mediaJob, generationJobContent as mediaJobContent, generationModels as mediaModels,
@@ -100,7 +101,7 @@ beforeAll(async () => {
           usage: { cost: 0.04 * (body.n ?? 1) } });
       }
       if (req.method === 'POST' && url === '/chat/completions' && /lyria/.test(body.model)) {
-        // As OpenRouter answers: no endpoint matches zero data retention; audio comes only streamed.
+        // As OpenRouter answers: no endpoint matches zero data retention (Lyria's one provider has none); audio comes only streamed.
         if (body.provider?.zdr) return send(404, { error: { code: 404, message: 'No endpoints found matching your data policy (Zero data retention). Configure: https://openrouter.ai/settings/privacy' } });
         if (!body.stream || !body.modalities?.includes('audio')) return send(400, { error: { message: 'audio output requires stream and modalities' } });
         res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -236,7 +237,13 @@ describe('media generation', () => {
     const result = await generateMedia(f.deps, f.organization.id, { kind: 'image', prompt: 'x' });
     expect(result.funding).toBe('own');
     expect(mediaCalls()[0]!.auth).toBe('Bearer sk-or-own');
+    // Its own OpenRouter account's settings apply: tavya adds no routing of its own…
+    expect(mediaCalls()[0]!.body.provider).toBeUndefined();
     expect(keys.size).toBe(0);
+    // …except zero data retention, when the organization asked for it.
+    await setZeroDataRetention(f.store, f.organization.id, true);
+    await generateMedia(f.deps, f.organization.id, { kind: 'image', prompt: 'x' });
+    expect(mediaCalls()[1]!.body.provider).toEqual({ zdr: true });
     const self = await fixture({ hosted: false, included: false, credit: false, ownKey: true });
     expect((await generateMedia(self.deps, self.organization.id, { kind: 'image', prompt: 'x' })).funding).toBe('own');
   });
@@ -593,6 +600,21 @@ describe('music', () => {
     expect(credit.heldMicros).toBe(0);
   });
 
+  // The owner, 2026-12-23: tavya itself must not require zero data retention;
+  // an organization may ask for it (Settings → Agents), and then Lyria is refused, saying why.
+  it('is refused, naming the setting, where the organization asked for zero data retention', async () => {
+    const f = await fixture();
+    await setZeroDataRetention(f.store, f.organization.id, true);
+    const refused = await generateMedia(f.deps, f.organization.id, { kind: 'music', prompt: 'a calm piano loop' }).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(MediaRequestError);
+    expect((refused as Error).message).toMatch(/^No provider of google\/lyria-4 offers zero data retention, which this organization requires \(Settings → Agents → Zero data retention\): choose another model, or turn the setting off \(OpenRouter: No endpoints found matching your data policy/);
+    expect(mediaCalls()[0]!.body.provider).toEqual({ data_collection: 'deny', zdr: true });
+    // Asked as text it says the same, not "use kind music".
+    await expect(generateMedia(f.deps, f.organization.id, { kind: 'text', prompt: 'a song', model: 'google/lyria-4' }))
+      .rejects.toThrow(/No provider of google\/lyria-4 offers zero data retention/);
+    expect((await computeCredit(f.store, f.organization.id)).heldMicros).toBe(0);
+  });
+
   it('fails a stream that breaks off, releasing the hold', async () => {
     const f = await fixture();
     musicFails = true;
@@ -601,7 +623,7 @@ describe('music', () => {
     expect((await computeCredit(f.store, f.organization.id)).heldMicros).toBe(0);
   });
 
-  it('lists the audio models, and says to use kind music when text is asked of one that has no private route', async () => {
+  it('lists the audio models, and says to use kind music when text is asked of one', async () => {
     expect((await mediaModels('music')).map((model) => [model.id, model.default ?? false]))
       .toEqual([['google/lyria-4', true], ['google/lyria-3-pro-preview', false]]);
     const f = await fixture();
@@ -622,15 +644,20 @@ describe('music', () => {
 });
 
 describe('text', () => {
-  it('asks any OpenRouter model, defaulting to the included model, with private routing, and books what it cost', async () => {
+  it('asks any OpenRouter model, defaulting to the included model, with the organization\'s routing, and books what it cost', async () => {
     const f = await fixture();
     const result = await generateMedia(f.deps, f.organization.id, { kind: 'text', prompt: 'What is 2 + 2?', system: 'Be brief.', maxTokens: 100, effort: 'low' },
       { taskId: 'task_t' });
     expect(result).toMatchObject({ kind: 'text', model: 'deepseek/deepseek-v4.1-flash-1017', status: 'completed', text: 'Four.', costUsd: 0.0001, funding: 'credit' });
     expect(mediaCalls()[0]).toMatchObject({ path: '/chat/completions', body: { model: 'deepseek/deepseek-v4.1-flash-1017', max_tokens: 100,
-      reasoning: { effort: 'low' }, provider: { zdr: true },
+      reasoning: { effort: 'low' }, provider: { data_collection: 'deny', quantizations: ['fp8', 'bf16', 'fp16', 'fp32', 'unknown'] },
       messages: [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'What is 2 + 2?' }] } });
     expect((await computeCredit(f.store, f.organization.id)).byProvider).toEqual([{ provider: 'openrouter', usedMicros: 200, seconds: 0 }]);
+    // Zero data retention is not tavya's requirement, only the organization's choice.
+    expect(mediaCalls()[0]!.body.provider.zdr).toBeUndefined();
+    await setZeroDataRetention(f.store, f.organization.id, true);
+    await generateMedia(f.deps, f.organization.id, { kind: 'text', prompt: 'Again?' });
+    expect(mediaCalls()[1]!.body.provider).toEqual({ data_collection: 'deny', zdr: true, quantizations: ['fp8', 'bf16', 'fp16', 'fp32', 'unknown'] });
   });
 
   it('answers in the tool result, and saves to path when one is given', async () => {
@@ -662,14 +689,14 @@ describe('the attention judge', () => {
   }
   const touches = async (f: Awaited<ReturnType<typeof fixture>>) => touchesBetween(f.store.db, f.organization.id, 0, Number.MAX_SAFE_INTEGER);
 
-  it('judges on the organization\'s key on tavya\'s account, with private routing, booked to its credit', async () => {
+  it('judges on the organization\'s key on tavya\'s account, with the organization\'s routing, booked to its credit', async () => {
     const f = await fixture();
     const ledger = await touch(f);
     chatReply = '1 taste 0.7';
     expect(await ledger.judge(attentionJudge(f.deps))).toBe(1);
     expect((await touches(f)).map((t) => [t.cause, t.judgedBy])).toEqual([['taste', 'model']]);
     expect(mediaCalls()[0]).toMatchObject({ path: '/chat/completions', auth: 'Bearer sk-or-hash1',
-      body: { model: JUDGE_MODEL, provider: { zdr: true }, messages: [{ role: 'system' }, { role: 'user', content: expect.stringMatching(/Use the blue logo/) }] } });
+      body: { model: JUDGE_MODEL, provider: { data_collection: 'deny' }, messages: [{ role: 'system' }, { role: 'user', content: expect.stringMatching(/Use the blue logo/) }] } });
     expect((await computeCredit(f.store, f.organization.id)).byProvider).toEqual([{ provider: 'openrouter', usedMicros: 200, seconds: 0 }]);
     expect(await ledger.judgeStatus(f.organization.id)).toMatchObject({ okAt: expect.any(Number) });
   });
