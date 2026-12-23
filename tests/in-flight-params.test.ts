@@ -297,7 +297,7 @@ describe('in-flight param edits (SPEC §4.5/§5.5)', () => {
     expect((await handle.result()).stage).toBe('done');
   });
 
-  it('a re-route through the api validates the audience and re-shares it with every attempt', async () => {
+  it('a re-route through the api validates the audience and keeps the only attempt\'s snapshot in step', async () => {
     const repo = await h.makeRepo('reroute-api');
     // assertHumanRoutes only bites once the organization actually has people.
     const organization = (await h.store.createOrganization({ name: 'Acme reroute', ownerUserId: 'owner' }));
@@ -324,7 +324,7 @@ describe('in-flight param edits (SPEC §4.5/§5.5)', () => {
 
     const applied = await h.api.updateParams(token, task.id, { confirm: { layers: [] } });
     expect(applied.applied).toEqual(['confirm']);
-    // The route belongs to the logical task, so the shared snapshot moved with it.
+    // Each attempt has its own route (SPEC §13.1); with one attempt the group's snapshot follows it.
     expect((await h.store.attemptGroup(task.id))?.confirmer).toEqual({ layers: [] });
 
     expect((await handle.result()).stage).toBe('done');

@@ -91,7 +91,7 @@ import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import { coarseNeeds } from '../platform/task-needs.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
-import { isTaskReference } from '../platform/task-ref.js';
+import { isTaskReference, namesNoAttempt } from '../platform/task-ref.js';
 import { autoApproveWiderThan, listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
 import type { AgentRole, ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
@@ -9176,7 +9176,7 @@ export class Gateway {
         if (t.params?.draft) {
           try {
             // Use the same full-form replacement path as armed tasks. Besides
-            // preserving platform metadata, it keeps the shared confirmer snapshot
+            // preserving platform metadata, it keeps this attempt's Review route
             // in sync when a reset removes the sparse task-level override.
             const updated = await api.updateArmedParams(token, id, b.params ?? {}, {
               replace: b.replace === true,
@@ -9302,7 +9302,9 @@ export class Gateway {
         }
         // A landing step (publishing data, merging) is never stopped halfway: a cancel waits for it to end.
         const landing = b.signal === 'cancel' && !!(await store.getTask(signalMatch[1]!))?.lastView?.state?.lifecycleTransitionBlocked;
-        const message = await api.signalTask(token, signalMatch[1]!, b.signal, b.text, b.role, b.images, b.files, { otherAttempts: b.otherAttempts, saveOtherAttemptsDefault: b.saveOtherAttemptsDefault }, receivedAt);
+        // A Confirm lands the attempt it is sent to: one named by number is the one in Review, never a guess.
+        const target = b.signal === 'confirm' && this.attemptUnnamed.has(req) ? await api.attemptToConfirm(signalMatch[1]!) : signalMatch[1]!;
+        const message = await api.signalTask(token, target, b.signal, b.text, b.role, b.images, b.files, { otherAttempts: b.otherAttempts, saveOtherAttemptsDefault: b.saveOtherAttemptsDefault }, receivedAt);
         if (landing) return this.json(res, 202, { ok: true, cancelPending: true,
           note: 'Cancels when the step it is running (publishing its data or merging) ends, unless that step lands it.' });
         return this.json(res, 200, { ok: true, ...(message ? { message, role: b.role ?? 'do' } : {}) });
@@ -17928,6 +17930,9 @@ export class Gateway {
    * (or `?projectId=`'s). Unauthenticated requests are left alone (answered 401
    * as before); a reference that names no task answers where it looked.
    */
+  /** Requests whose task was named by number, without saying which attempt (`taskRouteRef`). */
+  private readonly attemptUnnamed = new WeakSet<http.IncomingMessage>();
+
   private async taskRouteRef(req: http.IncomingMessage, url: URL): Promise<{ status: number; error: string } | undefined> {
     const match = url.pathname.match(/^\/api\/tasks\/([^/]+)(.*)$/);
     if (!match) return undefined;
@@ -17941,8 +17946,12 @@ export class Gateway {
     try {
       // A task the caller may not see answers as a missing one, never with the route's own refusal (#1102).
       const projectId = url.searchParams.get('projectId') ?? undefined;
-      const task = await this.deps.api.visibleTaskByRef(session!.apiToken, named, projectId ? { projectId } : {});
+      // `?attempt=<n>` names one of its attempts, as in the console's own addresses.
+      const attempt = Number(url.searchParams.get('attempt') ?? '') || undefined;
+      const task = await this.deps.api.visibleTaskByRef(session!.apiToken, named, { ...(projectId ? { projectId } : {}), ...(attempt ? { attempt } : {}) });
       url.pathname = `/api/tasks/${encodeURIComponent(task.id)}${match[2]}`;
+      // A number names the task, not one of its attempts: a Confirm must not guess which (SPEC §13.1).
+      if (!attempt && namesNoAttempt(named)) this.attemptUnnamed.add(req);
       return undefined;
     } catch (error) {
       if (error instanceof NotFoundError || error instanceof ValidationError) return { status: error.status, error: error.message };
