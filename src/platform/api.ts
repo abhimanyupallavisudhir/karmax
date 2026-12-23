@@ -13721,6 +13721,25 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       throw new ValidationError('a Reviewer agent is reviewing this proposal; wait for its verdict, or stop it to decide yourself');
     if (signal === SIG.openPr && heldOrigin && heldOrigin !== 'do')
       throw new Error(`this is a hold on ${stageName(heldOrigin)}, not a proposal waiting to be opened`);
+    // A task working in Do, or waiting there on something other than people,
+    // has nothing in Review: its Review drops a Confirm sent before it
+    // (software-dev ≥ 1.10, clearsConfirmOnGate). It used to be taken and
+    // recorded all the same, so a task waiting for its pull request to land
+    // showed as confirmed while the pull request still waited for its own
+    // Review (tavya-error 418ba394d9ba31f1, News Platform #6). A pull request
+    // is confirmed as the task it is.
+    if (signal === SIG.confirm && !heldOrigin && scopedTask?.workflow === 'software-dev' && heldView?.stage === 'do'
+      && (heldView.status === 'active' || (heldView.status === 'waiting' && heldView.waitingFor?.kind !== 'human'))
+      && Number(String(scopedTask.workflowVersion ?? '').split('.')[1] ?? 0) >= 10) {
+      const open = (heldView.shipments ?? []).filter((shipment) => shipment.state === 'open');
+      const names = await Promise.all(open.map(async (shipment) => {
+        const pull = await this.deps.store.taskMetadata(shipment.childTaskId).catch(() => undefined);
+        return pull?.num != null ? `#${pull.num}` : shipment.childTaskId;
+      }));
+      throw new ValidationError(names.length
+        ? `nothing of this task is in Review: it waits for its pull request${names.length === 1 ? '' : 's'} to land, each reviewed as its own task. Confirm ${names.join(', ')} instead`
+        : 'nothing of this task is in Review: it is in Do. Confirm it once it reaches Review');
+    }
     const attemptGroup = scopedTask && (await this.deps.store.attemptGroup(taskId));
     const confirmsProposal = signal === SIG.confirm || (signal === SIG.openPr && !!caller.humanSubject);
     const needsAttemptChoice = confirmsProposal && scopedTask && (await this.attemptsReachMerge(scopedTask)) && attemptGroup && !attemptGroup.committedAttemptId

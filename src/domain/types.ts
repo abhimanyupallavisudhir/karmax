@@ -2732,6 +2732,9 @@ export interface TaskContinuation {
   /** v1.30, a pull request: the commit its agent opened it at again that its
    * worktree has not moved to yet (the move happens in the next run). */
   pullRequest?: { pendingHead?: string };
+  /** The Do turn's wait for room or credit this run continued from: when it
+   * began (its day is wall-clock time) and how many rounds it has waited. */
+  capacityWait?: { since: number; rounds: number };
   collaborations: { pending: string[]; settled: string[] };
   consumed: string[];
   checkoutHeads: Record<string, string>;

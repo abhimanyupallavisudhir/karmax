@@ -536,6 +536,48 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     await handle.result();
   }, 120_000);
 
+  // Two CEO tasks out of credits (2026-11-25 to 2026-12-17): their Do turn was
+  // tried every 5 minutes for a day, and a Retry began another day in the same
+  // stage. At some 60 events a round the run never reached the top of Do, where
+  // it would continue as new, and Temporal ended it at 51,200 events seven times.
+  it('continues as new while its Do turn waits for credit, keeping its day of waiting', async () => {
+    const repo = await h.makeRepo('app-credit-continues');
+    const taskId = newId('task');
+    const limitMs = 20_000;
+    await h.client.workflow.start('softwareDev@1.30.0', {
+      taskQueue: TASK_QUEUE,
+      workflowId: taskId,
+      args: [{ ...input({ taskId, repo, title: 'Credit wait', resolveAgentEnabled: false,
+        prompt: '@capacityfull 999 Out of credits: your $5.00 free trial is used up.\n@review done' }),
+        capacityWaitLimitMs: limitMs, continueAfterEvents: 80 }],
+    });
+    const current = () => h.client.workflow.getHandle(taskId);
+    const began = Date.now();
+    const runs = new Set<string>();
+    let blocked: any;
+    // Retry ends each round at once, as the compute waker's does.
+    while (!blocked && Date.now() - began < 90_000) {
+      runs.add((await current().describe()).runId);
+      const v = await view(current()).catch(() => undefined);
+      if (v?.status === 'blocked') blocked = v;
+      else {
+        if (v?.waitingFor?.summary === 'Out of credits') await current().signal('retry');
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+    // It continued as new while it waited...
+    expect(runs.size).toBeGreaterThanOrEqual(3);
+    // ...and still asked once its day (here 20 s) was spent, not before, and not
+    // never: every new run went on with the day the first one began.
+    expect(blocked?.error).toMatch(/^No machine for a day: Out of credits/);
+    expect(Date.now() - began).toBeGreaterThanOrEqual(limitMs);
+    const { historyChain } = await import('./helpers/stub-task-worker.js');
+    const chain = await historyChain(h.client, taskId);
+    expect(Math.max(...chain.map((run) => run.events))).toBeLessThan(80 + 150);
+    await current().signal('cancel');
+    await current().result();
+  }, 150_000);
+
   // pramana (2026-11-09, task_mw7ofs473f32255012): after its day of waiting for
   // room, a full Hetzner CPU limit was waited out again as an outage (five
   // more tries) and asked as "infrastructure: … (still failing after 5 waits)".
