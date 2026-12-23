@@ -887,7 +887,7 @@ export class ProjectFiles {
    * checkout with Git (what it ignores left out) and walks the rest. */
   private async searchLive(projectId: string, live: LiveWorld, segments: string[], options: FileSearchOptions,
     secrets: Set<string>, result: FileSearchResult): Promise<void> {
-    const project = await this.deps.workspaces.project(projectId);
+    const project = await this.deps.workspaces.project(projectId, { files: true });
     const mounts = project.resources.flatMap((resource) => rootedPlaces(project, resource.path)).map((place) => splitPath(place))
       .filter((mount) => mount.length > 0);
     const overlaps = (other: string[]) => startsWith(segments, other) || startsWith(other, segments);
@@ -916,7 +916,7 @@ export class ProjectFiles {
   /** The project's secret files and `.env` lines' files, by their place in a
    * world (each also as it is in a world whose root is its one checkout). */
   private async secretPlaces(projectId: string): Promise<Set<string>> {
-    const project = await this.deps.workspaces.project(projectId);
+    const project = await this.deps.workspaces.project(projectId, { files: true });
     return new Set(project.secrets.flatMap((secret) => [secret.file, secret.dotenv].filter((place): place is string => Boolean(place))
       .flatMap((place) => rootedPlaces(project, place))));
   }
@@ -936,7 +936,7 @@ export class ProjectFiles {
 
   /** The project's layout: each repository at its base (or `view`'s branch, or a pin). */
   private async projectLayout(projectId: string, options: Pick<FileReadOptions, 'pins' | 'view'>): Promise<Layout> {
-    const manifest = await this.deps.workspaces.project(projectId);
+    const manifest = await this.deps.workspaces.project(projectId, { files: true });
     const pins = options.pins;
     const branch = options.view?.kind === 'branch' ? options.view.name : undefined;
     const checkouts: Checkout[] = manifest.repositories
@@ -960,7 +960,7 @@ export class ProjectFiles {
     const info = { kind: 'task' as const, id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title };
     if (options.live && this.deps.openWorld && await worldRunning(this.deps.store, handle))
       return { live: true, handle, taskId, view: { ...info, mode: 'live' } };
-    const project = await this.deps.workspaces.project(projectId);
+    const project = await this.deps.workspaces.project(projectId, { files: true });
     const checkpoint = await this.deps.store.latestWorldCheckpoint(handle.id);
     if (checkpoint && checkpoint.filesystemDelta?.format === 2 && this.deps.checkpoints) {
       const saved = await this.savedFiles(checkpoint);
@@ -1195,7 +1195,7 @@ export class ProjectFiles {
   private async locateLive(projectId: string, live: LiveWorld, segments: string[], options: FileReadOptions): Promise<Located> {
     const display = segments.join('/');
     if (segments.some((segment) => HIDDEN_NAMES.has(segment))) throw new FileNotFoundError(`Nothing at ${display}`);
-    const project = await this.deps.workspaces.project(projectId);
+    const project = await this.deps.workspaces.project(projectId, { files: true });
     const hidden = await this.hiddenInWorld(projectId);
     if (hidden(display)) throw new FileNotFoundError(`Nothing at ${display}`);
     // A world whose root is the project's one checkout has its data there too.

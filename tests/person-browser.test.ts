@@ -18,6 +18,8 @@ import { setRolloutStage } from '../src/platform/early-access.js';
 import { actionAsks, actionRow, approxSite, siteAccess, siteRule } from '../browser-extension/lib/policy.js';
 import { classifyAction, judgeReported, reportedWhy, ROWS, RULES } from '../browser-extension/lib/classify.js';
 import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
+import * as oldExtension from './fixtures/browser-extension-1.0.0/policy.js';
+import oldSites from './fixtures/browser-extension-1.0.0/sites.json' with { type: 'json' };
 import { extensionIdFromKey, bundledExtensionId, browserRedirectUris, STORE_EXTENSION_IDS } from '../src/auth/browser-extension-ids.js';
 import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-download.js';
 import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_SERVER_ACTIONS } from '../src/domain/person-browser-tool.js';
@@ -317,7 +319,8 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   const broadcasts: Array<{ userId: string; message: any }> = [];
   let respond: (command: { name: string; args: Record<string, unknown>; approved?: any }) => Reply = () => ({ ok: true, data: { page_id: 1, url: 'https://shop.example.com/', title: 'Shop', site: 'example.com' } });
   // One browser of Ada's, speaking the decide protocol: it acknowledges each policy at once (`acks`), unless a test says not to.
-  const browser: any = { userId: 'ada', grantId: 'g1', kind, device: { id: 'd', browser: 'Chrome', version: '1.2.0' }, pages: new Set<string>(), attached: new Map(),
+  // It is this repository's extension (its version), as the stand-ins below decide with its policy.js.
+  const browser: any = { userId: 'ada', grantId: 'g1', kind, device: { id: 'd', browser: 'Chrome', version: manifest.version }, pages: new Set<string>(), attached: new Map(),
     learned: new Set<string>(), decides: true, policy: { version: 0, json: '', acked: 0, waiters: [] } };
   const control = { acks: true };
   // Commands waiting for Ada's browser to come back (whenOnline), and what agents were told when it did.
@@ -1721,5 +1724,91 @@ describe.each(storeBackends)('phase 3 review: lending is logged once per grant, 
     expect(logged.map((a) => a.what)).toEqual(['Send']);
     // Not a breach: the table allowed it; the brake pauses what follows.
     expect(await f.store.kvGet(pausedKey('ada', own.id))).toBeUndefined();
+  });
+});
+
+/**
+ * One task's Allow once while another task shares an older browser (tavya-error 0021d4809ec23835, 2026-12-23):
+ * the Chrome Web Store's extension (1.0.0) reads no per-task rules (`policy.tasks`, 1.3.2) and takes a site's
+ * `ask` for blocked, so admin-docs #13's bill.com (allowed on its card) was refused four times while #12 shopped
+ * on Amazon in the same browser: "The browser kept asking; try again." The stand-in below decides exactly as
+ * that extension does (its own policy.js and sites.json, on the policy tavya last sent it).
+ */
+describe.each(storeBackends)('one task’s Allow once in a browser that reads no per-task rules ($name)', ({ open }) => {
+  async function shared(version: string) {
+    const f = await fixture({ open, fresh: true });
+    f.browser.device.version = version;
+    const old = version === '1.0.0';
+    if (old) f.browser.decides = false;
+    const tabs = new Map<string, string>();
+    // As the extension judges a tab: 1.0.0 by the shared rules only; a current one by its task's own first (commands.js access()).
+    const verdict = (url: string, taskId: string) => {
+      const policy = f.broadcasts.at(-1)?.message.policy;
+      const own = policy?.tasks?.[taskId]?.sites;
+      return old ? oldExtension.siteAccess(oldSites, policy, url, { consoleHosts: ['tavya.io'] })
+        : siteAccess(sites, own ? { ...policy, sites: { ...policy.sites, ...own } } : policy, url, { consoleHosts: ['tavya.io'], siteOf: approxSite });
+    };
+    /** Each task's one tab: a navigation goes where its policy lets it; a click on `Pay bills` follows a link to bill.com. */
+    f.respondWith(((command: { name: string; args: Record<string, unknown>; task?: { id: string } }) => {
+      const taskId = String((command as any).taskId ?? '');
+      const here = tabs.get(taskId) ?? 'about:blank';
+      const target = command.name === 'new_page' || command.name === 'navigate_page' ? String(command.args.url) : command.name === 'click' ? 'https://app.bill.com/Home' : here;
+      const v = verdict(target, taskId);
+      if (v.access !== 'allowed') return { ok: false, error: `${v.site} isn't allowed yet.`, code: old ? 'blocked' : 'needs_site', site: v.site, url: target, ...(v.category ? { category: v.category } : {}) };
+      tabs.set(taskId, target);
+      return { ok: true, data: { page_id: 1, url: target, site: v.site, ...(command.name === 'take_snapshot' ? { snapshot: `the page at ${target}` } : {}) } };
+    }) as any);
+    const shopping = await f.task('ada');
+    const receipts = await f.task('ada');
+    expect(await f.run(shopping.id, 'new_page', { url: 'https://www.amazon.com/cart' })).toMatchObject({ status: 'done' });
+    return { ...f, shopping, receipts, tabs };
+  }
+
+  it.each(['1.0.0', manifest.version])('the task allowed on its card uses the site at once (extension %s)', async (version) => {
+    const f = await shared(version);
+    const first = f.run(f.receipts.id, 'new_page', { url: 'https://spend.bill.com/' });
+    const shown = await f.card(f.receipts.id);
+    expect(shown.request.message).toMatch(/^Let agents use \*\*bill\.com\*\* in your browser\?/);
+    await f.elicitations.answer(f.receipts.id, shown.id, 'ada', 'accept');
+    expect(await first).toMatchObject({ status: 'done', url: 'https://spend.bill.com/' });
+    expect(await f.run(f.receipts.id, 'navigate_page', { type: 'url', url: 'https://login.us.bill.com/neo/login' })).toMatchObject({ status: 'done' });
+    // The other task was not let in: its own call asks Ada, on a card of its own.
+    const theirs = f.run(f.shopping.id, 'navigate_page', { type: 'url', url: 'https://spend.bill.com/' });
+    expect((await f.card(f.shopping.id)).request.message).toMatch(/^Let agents use \*\*bill\.com\*\*/);
+    expect(await theirs).toMatchObject({ status: 'waiting' });
+  });
+
+  it('the other task’s tab that a link takes there gives its agent nothing from the page until Ada allows it', async () => {
+    const f = await shared('1.0.0');
+    const first = f.run(f.receipts.id, 'new_page', { url: 'https://spend.bill.com/' });
+    await f.elicitations.answer(f.receipts.id, (await f.card(f.receipts.id)).id, 'ada', 'accept');
+    expect(await first).toMatchObject({ status: 'done' });
+    // That browser's own check now opens bill.com for every tab (it cannot tell tabs apart): tavya checks the page instead.
+    const clicked = f.run(f.shopping.id, 'click', { uid: '7' });
+    const shown = await f.card(f.shopping.id);
+    expect(shown.request.message).toMatch(/^Let agents use \*\*bill\.com\*\*/);
+    expect(await clicked).toMatchObject({ status: 'waiting' });
+    expect(f.tabs.get(f.shopping.id)).toBe('https://app.bill.com/Home');
+    // Read there, it still asks, and nothing of the page reaches the agent.
+    const read = await f.run(f.shopping.id, 'take_snapshot');
+    expect(read).toMatchObject({ status: 'waiting' });
+    expect(JSON.stringify(read)).not.toContain('the page at');
+    // Declined: refused, and the agent is told so.
+    await f.elicitations.answer(f.shopping.id, shown.id, 'ada', 'decline');
+    expect(await f.run(f.shopping.id, 'take_snapshot')).toMatchObject({ status: 'refused', code: 'declined' });
+  });
+
+  it('a browser that still disagrees after tavya allowed the site says which site and which browser, not “try again”', async () => {
+    const f = await shared('1.0.0');
+    // A browser that refuses bill.com whatever tavya sends it.
+    f.respondWith(((command: any) => command.name === 'new_page' && String(command.args.url).includes('bill.com')
+      ? { ok: false, error: 'no', code: 'needs_site', site: 'bill.com', url: command.args.url } : { ok: true, data: { page_id: 1, url: 'about:blank', site: '' } }) as any);
+    const first = f.run(f.receipts.id, 'new_page', { url: 'https://spend.bill.com/' });
+    await f.elicitations.answer(f.receipts.id, (await f.card(f.receipts.id)).id, 'ada', 'accept');
+    const answer: any = await first;
+    expect(answer).toMatchObject({ status: 'refused', code: 'failed' });
+    expect(answer.reason).toContain('bill.com');
+    expect(answer.reason).toContain('1.0.0');
+    expect(answer.reason).not.toMatch(/try again/i);
   });
 });

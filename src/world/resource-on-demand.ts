@@ -26,7 +26,7 @@ import { isRemoteWorldKind, worldRepos } from './types.js';
 /** Where a world keeps what `tavya-data` needs, per resource. */
 export const DATA_ROOT = '.karmax-injection/data';
 export const DATA_TOOL = '.karmax-injection/bin/tavya-data';
-const TOOL_SOURCE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tavya-data.mjs');
+export const TOOL_SOURCE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tavya-data.mjs');
 
 export interface DataManifest {
   version: 1;

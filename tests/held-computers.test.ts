@@ -25,8 +25,8 @@ it('lists what each task holds at its providers and frees one on request', async
     await make(other.id, 'Elsewhere', 'waiting', 'parked');
     const tokens = new TokenAuthority(store);
     const token = (await tokens.mintPrincipal('user:dev', ['task:read', 'task:edit'], project.id, undefined, project.organizationId)).token;
-    const release = vi.fn(async () => ({ state: 'hibernated' as const }));
-    const api = new KarmaxApi({ store, client: {} as any, taskQueue: 'test', tokens, worldLifecycle: { release } });
+    const release = vi.fn(async (): Promise<{ state: 'hibernated' | 'released' | 'freeing' }> => ({ state: 'hibernated' }));
+    const api = new KarmaxApi({ store, client: {} as any, taskQueue: 'test', tokens, worldLifecycle: { requestRelease: release } });
 
     const { computers } = await api.listComputers(token, project.organizationId!);
     expect(computers.map((computer) => computer.title).sort()).toEqual(['Cancelled', 'Running']);
@@ -37,6 +37,14 @@ it('lists what each task holds at its providers and frees one on request', async
 
     expect(await api.releaseComputer(token, cancelled.id)).toEqual({ state: 'hibernated' });
     expect(release).toHaveBeenCalledWith(cancelled.id);
+    // Its save outlasts the request: freed in the background, and the list says so.
+    release.mockImplementationOnce(async () => {
+      await store.kvSet(`world-release:${cancelled.id}`, JSON.stringify({ generation: 1, at: 1_000 }));
+      return { state: 'freeing' };
+    });
+    expect(await api.releaseComputer(token, cancelled.id)).toEqual({ state: 'freeing' });
+    expect((await api.listComputers(token, project.organizationId!)).computers.find((computer) => computer.taskId === cancelled.id))
+      .toMatchObject({ freeing: 1_000 });
     release.mockRejectedValueOnce(new Error('the task is working; stop it or wait until it pauses'));
     await expect(api.releaseComputer(token, running.id)).rejects.toThrow(/working/);
     const reader = (await tokens.mintPrincipal('user:viewer', ['task:read'], project.id, undefined, project.organizationId)).token;

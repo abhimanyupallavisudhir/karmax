@@ -46,7 +46,7 @@ import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/de
 import { LooseningRefused, type AutonomyTables } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
 import { legacySettings } from './autonomy/migration.js';
-import { deviceAsideText, type DeviceKind } from '../domain/person-devices.js';
+import { deviceAsideText, versionAtLeast, type DeviceKind } from '../domain/person-devices.js';
 import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
   type BrowserEvent } from '../domain/browser-connections.js';
 import { appendBrowserEvents, browserEvents } from './browser-connections.js';
@@ -502,9 +502,11 @@ export class PersonBrowser {
    * decide() says for every task attached to it, in the old shape every extension reads, and
    * `ask` wherever that shape cannot say what the table does. Every consequential action asks the
    * server (`ordinaryActions: 'ask'`, no uploads), so its verdict is decide()'s; sites open and
-   * downloads run locally only where decide() allows them for every attached task.
+   * downloads run locally only where decide() allows them for every attached task. One task's own site
+   * goes in `tasks`, or, for a browser that reads no per-task rules, opens there for all its tabs (the
+   * server then checks each page it returns: runCommand).
    */
-  async policyFor(connection: Pick<BrowserConnection, 'userId' | 'attached' | 'learned' | 'pages'>): Promise<Record<string, unknown>> {
+  async policyFor(connection: Pick<BrowserConnection, 'userId' | 'attached' | 'learned' | 'pages' | 'kind' | 'device'>): Promise<Record<string, unknown>> {
     const owner = connection.userId;
     const stored = await this.stored(owner);
     const settings = await this.tables.get({ kind: 'user', id: owner });
@@ -540,7 +542,10 @@ export class PersonBrowser {
     };
     // What one task alone may use where the browser's shared rule does not open it (its Allow once, its person's
     // exception): said for that task's own tabs (`tasks`), so another task sharing the browser never holds it back
-    // (the browser judges a tab by its task's rules first; an older one ignores them and asks, as before).
+    // (the browser judges a tab by its task's rules first). A browser that reads no per-task rules (readsTaskRules)
+    // holds one rule for all its tabs: there the site is open, so the task allowed it is never refused by its own
+    // browser, and runCommand checks every page such a browser returns against the task that asked.
+    const perTask = readsTaskRules(connection);
     const tasks: Record<string, { sites: Record<string, SitePolicyRule> }> = {};
     // Every person whose settings judge a task here: the owner, and each attached task's person (their own table, exceptions and blocks).
     const people = new Set<string>([owner]);
@@ -558,8 +563,10 @@ export class PersonBrowser {
       if (open !== 'allow') {
         out[key] = { access: open === 'block' ? 'blocked' : 'ask' };
         if (open === 'ask' && judges.length > 1) for (const task of judges)
-          if (task.taskId && await verdictOf(task, { row: where.row, place: where.place, kind: 'open' }, where.site) === 'allow')
-            (tasks[task.taskId] ??= { sites: {} }).sites[key] = { access: 'allowed' };
+          if (task.taskId && await verdictOf(task, { row: where.row, place: where.place, kind: 'open' }, where.site) === 'allow') {
+            if (perTask) (tasks[task.taskId] ??= { sites: {} }).sites[key] = { access: 'allowed' };
+            else out[key] = { access: 'allowed' };
+          }
         continue;
       }
       out[key] = { access: 'allowed', ...(await strictestFor({ row: where.row === 'sensitive' ? 'sensitive' : 'act', place: where.place, kind: 'download' })) === 'allow' ? { downloads: true } : {} };
@@ -779,6 +786,8 @@ export class PersonBrowser {
       let went: string | undefined;
       // The person (or their Authorizer) let this command go on while the browser held an older policy: what it does is theirs.
       let letGoOn = false;
+      // What the browser asked about last (a site, an action), allowed each time: said if it never stops asking.
+      let lastAsked: { site?: string; label?: string } = {};
       for (let round = 0; round < (credential ? 6 : 4); round++) {
         // The browser holds this task's policy before it acts: a stricter one it has not confirmed makes this ask (a stale policy is never looser).
         await this.syncPolicy(connection);
@@ -819,6 +828,9 @@ export class PersonBrowser {
           continue;
         }
         if (result.ok) {
+          // A browser that reads no per-task rules opens what any of its tasks may use (policyFor): the page it
+          // returns is checked here for the task that asked, before anything of it reaches that task's agent.
+          if (!readsTaskRules(connection) && typeof result.data.url === 'string' && /^https?:/i.test(result.data.url)) await this.siteAllowed(context, result.data.url);
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
           const breach = !approved && !unasked && !letGoOn ? await this.audit(context, command, result.data, where) : undefined;
           if (breach) return answer({ ...result.data, note: breach }, ownerName);
@@ -832,6 +844,7 @@ export class PersonBrowser {
         if (code === 'blocked' && typeof result.url === 'string' && (await this.siteVerdict(context, result.url)).verdict.verdict !== 'block') code = 'needs_site';
         if (code === 'needs_site') {
           const url = String(result.url ?? '');
+          lastAsked = { site: String(result.site ?? '') || siteFromUrl(url) };
           await this.siteAllowed(context, url);
           // Refused before anything happened (opening a page, or acting on one that was on its way
           // there): sent again, it happens now.
@@ -848,6 +861,7 @@ export class PersonBrowser {
             : `${String(result.site)} is allowed now. Repeat your last call if it did not happen.`, { site: String(result.site) });
         }
         if (code === 'needs_approval') {
+          lastAsked = { site: String(result.site ?? ''), label: String(result.label ?? '') };
           const reported = { kind: String(result.kind) as Consequence, label: String(result.label ?? ''), site: String(result.site ?? '') };
           // On the renewal's own consent page, its Authorize is what the card allowed (never a purchase).
           const judged = renewing && RENEWAL_SITES.includes(siteOf(reported.site)) && reported.kind !== 'purchase'
@@ -872,7 +886,14 @@ export class PersonBrowser {
           rule: blocked.verdict.verdict === 'block' ? blocked.verdict.reason.replace(/^blocked /, '') : undefined }, ownerName)
           : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes', 'origin']));
       }
-      throw new Refused('failed', 'The browser kept asking; try again.');
+      // tavya allowed it every time and the browser kept refusing: they disagree, and a retry meets the same refusal.
+      const browser = `${context.kind === 'computer' ? 'tavya browser' : 'tavya extension'} ${connection.device.version || '(version unknown)'}`;
+      console.error(`[browser] disagreement: user ${owner} task ${task.id} ${command.name} ${lastAsked.label ? `"${lastAsked.label}" on ` : ''}${lastAsked.site || '?'}: `
+        + `allowed by tavya, refused by ${connection.kind} ${connection.device.version} (policy ${connection.policy.acked}/${connection.policy.version}, attached ${connection.attached.size})`);
+      await this.record(context, lastAsked.site ?? '', 'failed');
+      throw new Refused('failed', `${context.label} (${browser}) kept refusing ${lastAsked.label ? `“${lastAsked.label}” on ` : ''}${lastAsked.site || 'this page'} `
+        + 'although tavya allowed it for this task: tavya and that browser disagree, so retrying meets the same refusal. '
+        + `Report it as a tavya bug, and tell ${ownerName} what you could not do.`, lastAsked.site ? { site: lastAsked.site } : undefined);
     } catch (error) {
       if (error instanceof Waiting) return { status: 'waiting', card: error.card, reason: error.message };
       if (error instanceof Answered) return error.answer as BrowserAnswer;
@@ -1291,6 +1312,18 @@ class Answered extends Error { constructor(readonly answer: Record<string, unkno
 
 /** The extension that types vault values (its hello says `capabilities: {credentials: 1}`). */
 export const CREDENTIALS_EXTENSION_VERSION = '1.3.0';
+
+/** The first extension that judges a tab by its own task's rules first (`policy.tasks`, commands.js access()). */
+export const TASK_RULES_EXTENSION_VERSION = '1.3.2';
+
+/**
+ * Whether a browser reads per-task rules (`policy.tasks`): tavya's browser on a computer always has (it came with
+ * them); an extension from 1.3.2. Older ones, the Chrome Web Store's 1.0.0 among them, hold one rule per site for
+ * all their tabs, and take a site's `ask` for blocked (tavya-error 0021d4809ec23835).
+ */
+export function readsTaskRules(connection: Pick<BrowserConnection, 'kind' | 'device'>): boolean {
+  return connection.kind === 'computer' || versionAtLeast(connection.device?.version, TASK_RULES_EXTENSION_VERSION);
+}
 
 /** A vault value to type into a person's browser: fill_credential with a uid (the gateway's /api/vault/fill). */
 export interface CredentialFill {
