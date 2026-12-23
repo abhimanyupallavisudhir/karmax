@@ -765,9 +765,10 @@ async function main() {
   startupJobs.push(async () => { void stepCountTimer.run(); });
   // People's attention (wiki features/attention): events become touches as they
   // are written, a few seconds behind, and the first run backfills 30 days.
-  // The cheap model then judges what no rule could, with the organization's key.
-  const { AttentionLedger, ATTENTION_EVENT_TYPES } = await import('./platform/attention.js');
+  // The cheap model then judges what no rule could, paid as the organization's other model calls are.
+  const { AttentionLedger, ATTENTION_EVENT_TYPES, attentionJudge } = await import('./platform/attention.js');
   const attention = new AttentionLedger(store);
+  const judgeModel = attentionJudge({ store, broker, configHomes });
   const attentionStop = new AbortController();
   const attentionTimer = new AsyncInterval(async () => {
     try {
@@ -775,7 +776,7 @@ async function main() {
       if (projected.touches && !projected.caughtUp) console.log(`  • Attention: recorded ${projected.touches} touch(es), catching up (event ${projected.seq})`);
     } finally {
       // Touches already recorded are judged whether or not the record is caught up (#1627).
-      if (!attentionStop.signal.aborted) await attention.judge((organizationId, prompt, input) => gateway.judgeAttention(organizationId, prompt, input));
+      if (!attentionStop.signal.aborted) await attention.judge(judgeModel);
     }
   }, 30_000, (error) => console.warn('  • Attention record failed (the next pass retries):', error instanceof Error ? error.message : String(error)));
   attentionTimer.unref();

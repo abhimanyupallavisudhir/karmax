@@ -128,12 +128,14 @@ export interface GenerationResult {
 
 /** Nothing can pay: no OpenRouter key of the organization's own and no included model here. */
 export class GenerationUnavailable extends Error {
-  constructor(message: string) { super(message); this.name = 'GenerationUnavailable'; }
+  /** no-key: nothing here to pay with; balance: tavya's own OpenRouter balance ran out (the operator's to top up). */
+  constructor(message: string, readonly reason: 'no-key' | 'balance' = 'no-key') { super(message); this.name = 'GenerationUnavailable'; }
 }
 
 /** The request as given cannot run (an unknown model, an unsupported duration, a quote above maxCostUsd, …). */
 export class GenerationRequestError extends Error {
-  constructor(message: string, readonly status = 400) { super(message); this.name = 'GenerationRequestError'; }
+  /** `upstreamStatus`: what OpenRouter answered, when it refused (a 401 or 429 is no fault of the request's). */
+  constructor(message: string, readonly status = 400, readonly upstreamStatus?: number) { super(message); this.name = 'GenerationRequestError'; }
 }
 
 export interface GenerationDeps {
@@ -253,9 +255,10 @@ async function failure(deps: GenerationDeps, organizationId: string, funding: Ge
     const credit = await computeCredit(deps.store, organizationId).catch(() => undefined);
     if (credit?.availableMicros != null && credit.availableMicros < INCLUDED_MODEL_MIN_MICROS) return outOfCompute(deps.store, organizationId, 'openrouter');
     return new GenerationUnavailable(`${BRAND}'s OpenRouter balance has run out, not your credit: nothing was charged. `
-      + 'Try again once the operator has topped it up, or connect your own OpenRouter API key in Settings → Agents.');
+      + 'Try again once the operator has topped it up, or connect your own OpenRouter API key in Settings → Agents.', 'balance');
   }
-  if (response.status >= 400 && response.status < 500) return new GenerationRequestError(`OpenRouter: ${message || response.statusText}`, response.status === 404 ? 404 : 400);
+  if (response.status >= 400 && response.status < 500)
+    return new GenerationRequestError(`OpenRouter: ${message || response.statusText}`, response.status === 404 ? 404 : 400, response.status);
   return new Error(`OpenRouter failed (${response.status}): ${message}`);
 }
 
@@ -478,7 +481,7 @@ export async function generationModels(kind: GenerationKind): Promise<Generation
 const unavailable = (error: unknown) => error instanceof TaskProviderUnavailable ? new GenerationUnavailable(error.message) : error;
 const providerFailure = (provider: TaskProviderId, error: unknown) => error instanceof TaskProviderError
   ? error.status === 402
-    ? new GenerationUnavailable(`${BRAND}'s ${TASK_PROVIDER_INFO[provider].name} balance has run out, not your credit: nothing was charged. Try again once the operator has topped it up.`)
+    ? new GenerationUnavailable(`${BRAND}'s ${TASK_PROVIDER_INFO[provider].name} balance has run out, not your credit: nothing was charged. Try again once the operator has topped it up.`, 'balance')
     : new GenerationRequestError(error.message, error.status)
   : error;
 

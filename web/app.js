@@ -28916,12 +28916,12 @@ function attentionHtml(att) {
   // The model judge failing is said, never left to look like a calm "not yet" (#1627).
   const stalled = judged.none && att.judge?.failedAt && (!att.judge.okAt || att.judge.failedAt > att.judge.okAt) ? att.judge : null;
   const notYet = !judged.none ? '' : stalled?.noKey
-    ? ` · <span class="att-nokey" title="Add an OpenRouter API key in Settings → Agents to judge them">not judged: no Explain key</span>`
+    ? ` · <span class="att-nokey" title="${esc(stalled.error || 'Nothing to pay the model with')}">not judged ${attPct(judged.none, all)}%</span>`
     : stalled
       ? ` · <span class="att-stalled" title="${esc(`The model could not judge them: ${stalled.error || 'it failed'} (${new Date(stalled.failedAt).toLocaleString()})`)}">not judged ${attPct(judged.none, all)}% ⚠</span>`
       : ` · not yet ${attPct(judged.none, all)}%`;
   const foot = `<div class="att-foot"><span>Judged by rules ${attPct(judged.rule, all)}%${judged.model ? ` · by a model ${attPct(judged.model, all)}%` : ''}${notYet}</span>${
-    policyTip('Rules read what tavya recorded: a crash, a question asked twice, a request approved before, a reviewer that did not decide. A small model, on your Explain settings and key, judges the rest; its word never counts as sure.')}</div>`;
+    policyTip('Rules read what tavya recorded: a crash, a question asked twice, a request approved before, a reviewer that did not decide. A small model judges the rest, on your OpenRouter key or else your credit (a fraction of a cent); its word never counts as sure.')}</div>`;
   return `<section class="card att" aria-label="Your attention">${head}
     <div class="att-hero">
       <div class="att-lead">
