@@ -48,6 +48,7 @@ describe('remote subscription agents', () => {
   let localHome: string | undefined;
   afterEach(() => {
     delete process.env.KARMAX_REMOTE_GATEWAY_URL;
+    delete process.env.KARMAX_REMOTE_HISTORY_MAX_BYTES;
     delete process.env.KARMAX_CODEX_USAGE_CMD;
     if (localHome) fs.rmSync(localHome, { recursive: true, force: true });
     localHome = undefined;
@@ -789,8 +790,78 @@ describe('remote subscription agents', () => {
     const before = new Map(world.files);
     await expect(reconcileRemoteCodexSessionCopies(world, { relative, absolute: `/workspace/${relative}` }, 'leaf-session'))
       .rejects.toThrow('histories diverge');
+    world.files.delete(`${relative}/.karmax-history-publish.sqlite`);
     expect(world.files).toEqual(before);
     expect(world.commands.some((command) => command.startsWith('rm '))).toBe(false);
+  });
+
+  // tavya-error eb9924d765011385: a turn's start-up read every sandbox copy of
+  // the session's lineage to the host to settle aliases, so once those passed
+  // the host's bound every turn of the task failed before the agent started.
+  const sizedRollout = (world: ReturnType<typeof fakeWorld>, id: string, records: number) => {
+    const lines = [JSON.stringify({ ordinal: 0, type: 'session_meta', payload: { id, timestamp: '2026-12-23T09:49:16Z',
+      history_mode: 'paginated', dynamic_tools: forWorld(world, codexDynamicTools(true)) } })];
+    for (let ordinal = 1; ordinal <= records; ordinal++) lines.push(JSON.stringify({ ordinal, type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'x'.repeat(1000) }] } }));
+    return Buffer.from(lines.join('\n') + '\n');
+  };
+
+  it('resumes a Codex session whose sandbox history passes what the host keeps', async () => {
+    process.env.KARMAX_REMOTE_HISTORY_MAX_BYTES = '4096';
+    localHome = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-remote-large-history-'));
+    fs.writeFileSync(path.join(localHome, 'auth.json'), freshCodexAuth());
+    const world = fakeWorld(true);
+    const relative = remoteAgentHomeRelative('codex', localHome);
+    const id = '44444444-4444-4444-8444-444444444444';
+    const history = sizedRollout(world, id, 6);
+    const older = Buffer.from(history.subarray(0, history.indexOf(10, history.indexOf(10) + 1) + 1));
+    // The host never kept a copy (its export failed for size), and Codex left an alias.
+    world.files.set(`${relative}/sessions/forked/rollout-2026-12-23T09-49-16-${id}.jsonl`, history);
+    world.files.set(`${relative}/sessions/2026/12/23/rollout-2026-12-23T09-49-16-${id}.jsonl`, older);
+    const activities: any[] = [];
+    const result = await new CodexAdapter().runTurn({
+      profile: { id: 'p', name: 'codex', provider: 'codex', role: 'do', capabilities: [] }, world, session: id, fork: false,
+      messages: [{ id: 'm', role: 'user', text: 'go on', ts: 0 }], systemPrompt: 'Do the task.', role: 'do',
+      resolvedAuth: { configHome: localHome },
+    } as any, { emit() {}, emitActivity: (activity: any) => activities.push(activity), platformRequest: async () => [] } as any);
+    expect(result.termination).toMatchObject({ kind: 'success', status: 'completed' });
+    expect(world.requests.find((request) => request.method === 'thread/resume')?.params.threadId).toBe(id);
+    // The alias was settled in the sandbox: one discoverable copy, the longest.
+    expect([...world.files.keys()].filter((file) => file.startsWith(`${relative}/sessions/`) && file.endsWith(`${id}.jsonl`)))
+      .toEqual([`${relative}/sessions/forked/rollout-2026-12-23T09-49-16-${id}.jsonl`]);
+    expect(world.files.get(`${relative}/sessions/forked/rollout-2026-12-23T09-49-16-${id}.jsonl`)).toEqual(history);
+    // No history byte crossed to the host before the agent started.
+    const started = world.commands.findIndex((command) => command.includes('launch-'));
+    expect(world.commands.slice(0, started).some((command) => command.includes('head -c'))).toBe(false);
+    expect(activities).toContainEqual(expect.objectContaining({ id: 'codex-session-tools', phase: 'failed',
+      detail: expect.stringContaining('more than the 1 MiB the host keeps') }));
+    // Keeping no host copy is said, never a failed turn.
+    expect(activities).toContainEqual(expect.objectContaining({ kind: 'error', phase: 'failed',
+      detail: expect.stringContaining('remote history byte limit exceeded') }));
+  });
+
+  it('settles a lineage larger than the host keeps without reading it to the host', async () => {
+    process.env.KARMAX_REMOTE_HISTORY_MAX_BYTES = '1024';
+    localHome = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-remote-aliases-'));
+    const world = fakeWorld();
+    const relative = remoteAgentHomeRelative('codex', localHome);
+    const meta = (base?: string) => JSON.stringify({ type: 'session_meta', payload: {
+      ...(base ? { history_base: { thread_id: base } } : {}), padding: 'p'.repeat(2000),
+    } }) + '\n';
+    const leaf = meta('root-session'), root = meta();
+    world.files.set(`${relative}/sessions/forked/rollout-leaf-session.jsonl`, Buffer.from(leaf + '{}\n'));
+    world.files.set(`${relative}/sessions/dated/rollout-leaf-session.jsonl`, Buffer.from(leaf));
+    world.files.set(`${relative}/archived_sessions/rollout-root-session.jsonl`, Buffer.from(root + '{}\n'));
+    world.files.set(`${relative}/sessions/dated/rollout-root-session.jsonl`, Buffer.from(root + '{}\n'));
+    await reconcileRemoteCodexSessionCopies(world, { relative, absolute: `/workspace/${relative}` }, 'leaf-session');
+    expect([...world.files.keys()].filter((file) => /\/(archived_)?sessions\//.test(file)).sort()).toEqual([
+      `${relative}/archived_sessions/rollout-root-session.jsonl`,
+      `${relative}/sessions/forked/rollout-leaf-session.jsonl`,
+    ]);
+    expect(world.files.get(`${relative}/sessions/forked/rollout-leaf-session.jsonl`)?.toString()).toBe(leaf + '{}\n');
+    // The shorter alias is kept outside discovery, never lost.
+    expect([...world.files].some(([file, content]) => file.includes('.karmax-history-backups') && content.toString() === leaf)).toBe(true);
+    expect(world.commands.some((command) => command.includes('head -c') || command.includes('wc -c'))).toBe(false);
   });
 
   it('runs Codex app-server inside the remote PTY with the seeded subscription', async () => {
@@ -1161,6 +1232,10 @@ function fakeWorld(appServer = false, browserReady = false, expiredTurns: boolea
       }
       if (command === 'bash' && args[1]?.includes('-type f -print')) {
         return { stdout: [...files.keys()].map((file) => `/workspace/${file}`).join('\n'), stderr: '', code: 0 };
+      }
+      if (command === 'bash' && args[1]?.startsWith("wc -c < '")) {
+        const content = files.get(args[1]!.match(/^wc -c < '([^']+)'/)![1]!.replace('/workspace/', ''));
+        return content ? { stdout: `${content.length}\n`, stderr: '', code: 0 } : { stdout: '', stderr: 'No such file', code: 1 };
       }
       if (command === 'rm' && args[0] === '-f' && args[1] === '--') {
         for (const file of args.slice(2)) files.delete(file.replace('/workspace/', ''));

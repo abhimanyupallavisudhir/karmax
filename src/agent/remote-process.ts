@@ -14,7 +14,7 @@ import { CODEX_PACKAGE as PINNED_CODEX_PACKAGE, CodexHistoryError, codexHistoryM
   selectCodexHistoryCopy, validCodexSessionId, type CodexHistoryFile } from './codex-history.js';
 import { codexConfigMcpServers } from './codex-config.js';
 import { atomicPrivateWrite, localCodexCopies, publishLocalCodexHistory } from './codex-history-files.js';
-import { publishRemoteCodexHistory } from './codex-history-remote.js';
+import { publishRemoteCodexHistory, reconcileRemoteCodexLineage } from './codex-history-remote.js';
 import { codexHistoryBase, codexSessionFiles } from './fork.js';
 import { CHROME_DEVTOOLS_MCP_VERSION, PLAYWRIGHT_MCP_VERSION, PLAYWRIGHT_VERSION, KARMAX_TOKEN_FILE } from '../autonomy/config-homes.js';
 import { DEFAULT_CDP_PORT } from '../autonomy/cdp-endpoint.js';
@@ -154,7 +154,10 @@ export async function seedRemoteAgentHome(world: World, provider: Provider, loca
       // host cache still has an older dated copy. Never seed a second identity.
       // Rollout publication reconciles shared session identity: keep it serialized.
       : synced ? undefined : timed('bootstrap.history', async () => {
-        for (const file of history)
+        // A rollout the sandbox holds already, or has extended, is not sent
+        // again: the reconciliation below settles its aliases in place.
+        for (const file of history.filter(file => !inventory?.some(copy => copy.id === codexFileIdentity(file.relative)
+          && copy.size >= file.content.length && copy.prefix === sha256(file.content))))
           await publishRemoteCodexHistory(world, home, { file: file.relative, content: file.content }, codexFileIdentity(file.relative));
         // Retries may restore exclusively from the host after the source world has
         // been deleted. Repair prior duplicate copies here too, before Codex opens its
@@ -688,12 +691,29 @@ export async function prepareRemoteAcpHome(world: World, provider: Provider, rel
 /** The most one verified terminal read carries; longer reads are split. */
 const HISTORY_READ_BYTES = 16 * 1024 * 1024;
 /** The largest history file the host takes from a sandbox, and the most one
- * sync transfers. Native histories of long tasks reach 177 MiB on tavya.io
- * (2026-09-30), and the host already holds a whole history when it seeds one. */
-const HISTORY_FILE_BYTES = 512 * 1024 * 1024;
-const HISTORY_TOTAL_BYTES = 512 * 1024 * 1024;
+ * sync transfers (`KARMAX_REMOTE_HISTORY_MAX_BYTES`, default 512 MiB). Native
+ * histories of long tasks reach 177 MiB on tavya.io (2026-09-30) and passed
+ * 512 MiB by 2026-12-23; the host holds a whole history in memory when it
+ * seeds or prepares one, so it keeps none larger. A larger one is the
+ * sandbox's alone: the host keeps no copy of it, and no turn may fail for it
+ * (tavya-error eb9924d765011385). */
+const historyLimit = (): number => {
+  const configured = Number(process.env.KARMAX_REMOTE_HISTORY_MAX_BYTES);
+  return Number.isSafeInteger(configured) && configured > 0 ? configured : 512 * 1024 * 1024;
+};
 const HISTORY_FILE_COUNT = 64;
 type HistoryBudget = { bytes: number; files: number };
+
+/** A sandbox history larger than the host takes: nothing of it was kept. */
+export class RemoteHistoryTooLarge extends Error {
+  constructor(file: string, bytes: number, total = false) {
+    const mib = (value: number) => `${Math.ceil(value / 1024 / 1024)} MiB`;
+    super(total
+      ? `remote history byte limit exceeded: the histories to copy pass the ${mib(historyLimit())} the host takes (at ${path.posix.basename(file)})`
+      : `remote history byte limit exceeded: ${path.posix.basename(file)} is ${mib(bytes)}, more than the ${mib(historyLimit())} the host keeps`);
+    this.name = 'RemoteHistoryTooLarge';
+  }
+}
 
 const VERIFIED_READ_ATTEMPTS = 3;
 
@@ -737,8 +757,9 @@ async function readRemoteHistory(world: World, file: string, budget: HistoryBudg
   const absolute = quote(path.posix.join(world.handle.root, file));
   // Refuse an oversized history before any of it crosses.
   const size = Number((await verifiedRemoteOutput(world, `wc -c < ${absolute}`, 1024, 'measure remote history')).toString().trim());
-  if (!Number.isSafeInteger(size) || size > HISTORY_FILE_BYTES || budget.bytes + size > HISTORY_TOTAL_BYTES)
-    throw new Error('remote history byte limit exceeded');
+  if (!Number.isSafeInteger(size)) throw new Error(`could not measure remote history ${path.posix.basename(file)}`);
+  if (size > historyLimit()) throw new RemoteHistoryTooLarge(file, size);
+  if (budget.bytes + size > historyLimit()) throw new RemoteHistoryTooLarge(file, size, true);
   const chunks: Buffer[] = [];
   let read = 0;
   for (;;) {
@@ -746,7 +767,8 @@ async function readRemoteHistory(world: World, file: string, budget: HistoryBudg
     chunks.push(chunk);
     read += chunk.length;
     budget.bytes += chunk.length;
-    if (read > HISTORY_FILE_BYTES || budget.bytes > HISTORY_TOTAL_BYTES) throw new Error('remote history byte limit exceeded');
+    if (read > historyLimit()) throw new RemoteHistoryTooLarge(file, read);
+    if (budget.bytes > historyLimit()) throw new RemoteHistoryTooLarge(file, read, true);
     if (chunk.length < HISTORY_READ_BYTES) return Buffer.concat(chunks);
   }
 }
@@ -759,9 +781,10 @@ export async function syncRemoteAgentHome(world: World, provider: Provider, remo
   try {
     if (await exportHistoryTails(world, provider, remoteHome, localHome, session, { bytes: 0, files: 0 })) return;
   } catch (error) {
-    // A refused history publishes nothing either way; anything else (a lost
-    // read, a shell that printed too much) is retried by whole verified reads.
-    if (error instanceof CodexHistoryError) throw error;
+    // A refused history publishes nothing either way, and one too large for
+    // the host is no smaller read whole; anything else (a lost read, a shell
+    // that printed too much) is retried by whole verified reads.
+    if (error instanceof CodexHistoryError || error instanceof RemoteHistoryTooLarge) throw error;
   }
   const budget: HistoryBudget = { bytes: 0, files: 0 };
   const homePrefix = `${remoteHome.relative}/`;
@@ -841,7 +864,8 @@ async function exportHistoryTails(world: World, provider: Provider, remoteHome: 
     const offset = host && copy.size > host.length && copy.prefix === sha256(host) ? host.length : 0;
     // Only the bytes the host lacks cross, so only they count against a sync.
     budget.bytes += copy.size - offset;
-    if (copy.size > HISTORY_FILE_BYTES || budget.bytes > HISTORY_TOTAL_BYTES) throw new Error('remote history byte limit exceeded');
+    if (copy.size > historyLimit()) throw new RemoteHistoryTooLarge(copy.file, copy.size);
+    if (budget.bytes > historyLimit()) throw new RemoteHistoryTooLarge(copy.file, copy.size, true);
     const file = `${remoteHome.relative}/${copy.file}`;
     const tail = await readRemoteHistoryRange(world, file, offset, copy.size - offset);
     const content = offset ? Buffer.concat([host!, tail]) : tail;
@@ -873,9 +897,12 @@ async function exportHistoryTails(world: World, provider: Provider, remoteHome: 
     const host = hostCopy(id);
     let content = host;
     if (matches.length !== 1 || !host || matches[0]!.size !== host.length || matches[0]!.sha256 !== sha256(host)) {
-      const candidates = [];
-      for (const copy of matches) candidates.push({ file: copy.file, content: await fetch(copy, host) });
-      const kept = selectCodexHistoryCopy(candidates, id);
+      // Only the longest copy crosses; every other must be a prefix of it, as
+      // its digest proves (an alias Codex left is often the same bytes again).
+      const [longest, ...others] = [...matches].sort((a, b) => b.size - a.size || a.file.localeCompare(b.file));
+      const kept = { file: longest!.file, content: await fetch(longest!, host) };
+      if (others.some((other) => sha256(kept.content.subarray(0, other.size)) !== other.sha256))
+        throw new CodexHistoryError(`conflicting copies for ${id}: histories diverge; preserving both`);
       // A new host copy is named after its identity, never after the sandbox's path.
       let name: string;
       try { name = codexRolloutFilename(codexHistoryMetadata(kept.content).timestamp, id); }
@@ -1594,32 +1621,11 @@ export async function readRemoteImport(world: World, provider: 'claude' | 'codex
   return selectCodexHistoryCopy(copies, session).content;
 }
 
-/** Repair stale aliases left by earlier seeding, including on host-only retries.
- * Rollouts are append-only: remove a shorter copy only after verifying it is an
- * exact byte prefix of the retained copy. Never guess between divergent histories.
- * Validate the whole selected lineage before removing anything; leave unrelated
- * sessions and Codex's derived SQLite indexes alone. */
+/** Repair stale aliases left by earlier seeding, including on host-only retries,
+ * in the sandbox itself (reconcileRemoteCodexLineage): no history byte crosses. */
 export async function reconcileRemoteCodexSessionCopies(world: World, home: RemoteAgentHome,
   session: string): Promise<void> {
-  const budget: HistoryBudget = { bytes: 0, files: 0 };
-  const prefix = `${home.relative}/`;
-  const files = [...await remoteHomeFiles(world, home.absolute)]
-    .filter((file) => file.startsWith(prefix) && codexRolloutIdentity(file.slice(prefix.length)));
-  const seen = new Set<string>();
-  const publications: Array<{ session: string; file: string; content: Buffer }> = [];
-  let current: string | undefined = session;
-  while (current) {
-    if (seen.has(current)) throw new CodexHistoryError(`cyclic lineage for ${session}`);
-    seen.add(current);
-    const candidates: { file: string; content: Buffer }[] = [];
-    for (const file of files.filter((candidate) => path.posix.basename(candidate).endsWith(`${current}.jsonl`)))
-      candidates.push({ file, content: await readRemoteHistory(world, file, budget) });
-    if (!candidates.length && current === session) break;
-    const kept = selectCodexHistoryCopy(candidates, current);
-    publications.push({ session: current, ...kept });
-    current = codexHistoryBase(kept.content);
-  }
-  for (const entry of publications) await publishRemoteCodexHistory(world, home, entry, entry.session);
+  await reconcileRemoteCodexLineage(world, home, session);
 }
 
 /** Prepare tools on a new rollout identity; never rewrite source bytes. */
