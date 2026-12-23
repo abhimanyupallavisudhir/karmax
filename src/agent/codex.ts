@@ -46,7 +46,7 @@ import { CodexAppServerClient } from './codex-app-server-client.js';
 import { activityDetail, codexItemActivity, toolActivityDetail, toolTitle } from './activity.js';
 import { forWorld } from './desktop-tool.js';
 import { codexContentItems, isToolOutput, responsesToolOutput, type ToolHandlers } from './tool-output.js';
-import { ensureRemoteCodexSessionTools, isRemoteAgentWorld, remoteAgentEnv, seedRemoteAgentHome,
+import { ensureRemoteCodexSessionTools, isRemoteAgentWorld, RemoteHistoryTooLarge, remoteAgentEnv, seedRemoteAgentHome,
   spawnRemoteAgentProcess, syncRemoteAgentHomeBestEffort, turnAgent } from './remote-process.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import { prepareCodexHistory } from './codex-history.js';
@@ -568,7 +568,15 @@ export class CodexAdapter implements AgentAdapter {
     // identity instead of changing bytes referenced by existing descendants.
     let preparedSession = input.session;
     if (remoteHome && input.session)
-      preparedSession = await timed('bootstrap.session-tools', () => ensureRemoteCodexSessionTools(runtimeWorld, remoteHome, input.session!, dynamicTools)) ?? input.session;
+      preparedSession = await timed('bootstrap.session-tools', () => ensureRemoteCodexSessionTools(runtimeWorld, remoteHome, input.session!, dynamicTools)
+        .catch((error: unknown) => {
+          // A history too large for the host to check is resumed as Codex wrote
+          // it: its tools stay those it started with (tavya-error eb9924d765011385).
+          if (!(error instanceof RemoteHistoryTooLarge)) throw error;
+          ctx.emitActivity({ id: 'codex-session-tools', kind: 'status', phase: 'failed',
+            title: 'Resuming the Codex session as it is', detail: activityDetail(error.message) ?? error.message });
+          return undefined;
+        })) ?? input.session;
     else if (!remote && input.session && input.resolvedAuth?.configHome)
       preparedSession = await ensureLocalCodexSessionTools(input.resolvedAuth.configHome, input.session, dynamicTools) ?? input.session;
     let env = scrubbedEnv({ provider: 'codex', configHome: input.resolvedAuth?.configHome,
