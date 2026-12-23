@@ -13,6 +13,12 @@
 // its files and the folders leading to them cannot be written, and a save
 // keeps the part as it was, so the files not fetched cannot be lost. Getting
 // the whole part makes it writable.
+//
+// A large file attached to a message (wiki features/message-attachments) is
+// kept in the project's Files, not copied here: its reference is in
+// .karmax-injection/attachments/<id>.ref.json, and `get <its Files path>`
+// downloads it through Files, as this task, to the path the message names
+// (resumed where a cut-off download stopped).
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -22,11 +28,13 @@ import { fileURLToPath } from 'node:url';
 const ROOT_PART = '.';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dataRoot = path.resolve(here, '../data');
+const attachedRoot = path.resolve(here, '../attachments');
 
 const HELP = `tavya-data: this task's on-demand project data
 
   tavya-data ls [path]            what there is, its sizes, and what is on this disk
-  tavya-data get <path>...        fetch a top-level folder, any folder or file inside one, or all of it
+  tavya-data get <path>...        fetch a top-level folder, any folder or file inside one, or all of it;
+                                  or a file attached to a message (its path in Files)
   tavya-data drop <path>...       free their disk space again
   tavya-data drop --discard <path>...   ... also when they have unsaved changes
 
@@ -249,6 +257,15 @@ function shown(resource, name) { return name === ROOT_PART ? './ (top-level file
 
 async function list(argument) {
   const all = resources();
+  const attached = attachedFiles();
+  if (!argument && attached.size) {
+    console.log('Files attached to messages (kept in the project\'s Files)');
+    for (const ref of [...attached.values()].sort((a, b) => a.data.path.localeCompare(b.data.path))) {
+      const here = fs.statSync(attachedTarget(ref), { throwIfNoEntry: false })?.size === ref.bytes;
+      console.log(`  ${ref.data.path}  ${size(ref.bytes)}${here ? `  here: ${attachedTarget(ref)}` : ''}`);
+    }
+    if (!all.length) return;
+  }
   if (!all.length) { console.log('This world has no on-demand data.'); return; }
   const chosen = argument ? [resolve(argument, all)] : all.map((resource) => ({ resource, relative: '' }));
   for (const { resource, relative, part, whole } of chosen) {
@@ -334,9 +351,84 @@ function scratchFor(resource, name) {
   return scratch;
 }
 
+/** Files attached to this task's messages and kept in Files, by their Files path. */
+function attachedFiles() {
+  const found = new Map();
+  let names = [];
+  try { names = fs.readdirSync(attachedRoot).filter((name) => name.endsWith('.ref.json')); } catch { return found; }
+  for (const name of names) {
+    try {
+      const ref = JSON.parse(fs.readFileSync(path.join(attachedRoot, name), 'utf8'));
+      if (ref?.data?.path && /^[a-f0-9]{64}$/.test(ref.id)) found.set(ref.data.path, ref);
+    } catch { /* not one */ }
+  }
+  return found;
+}
+
+/** The attached file an argument names: its Files path, or where it is downloaded to. */
+function attachedFor(argument, attached) {
+  const plain = argument.replace(/^\/+/, '').replace(/\/+$/, '');
+  if (attached.has(plain)) return attached.get(plain);
+  const absolute = path.resolve(process.cwd(), argument);
+  return [...attached.values()].find((ref) => attachedTarget(ref) === absolute);
+}
+
+function attachedTarget(ref) { return path.join(attachedRoot, `${ref.id}-${ref.name}`); }
+
+/** Download an attached file through Files, as this task (its token), resuming a cut-off download. */
+async function getAttached(ref) {
+  const target = attachedTarget(ref);
+  const existing = fs.statSync(target, { throwIfNoEntry: false });
+  if (existing && existing.size === ref.bytes) { console.log(`${ref.data.path} is already here: ${target}`); return; }
+  const gateway = process.env.KARMAX_GATEWAY_URL, token = process.env.KARMAX_TOKEN;
+  if (!gateway || !token) throw new Refusal(`${ref.data.path} is fetched through tavya, which this shell can't reach (KARMAX_GATEWAY_URL and KARMAX_TOKEN are unset). Read it with read_project_files instead.`);
+  const partial = `${target}.part`;
+  let have = fs.statSync(partial, { throwIfNoEntry: false })?.size ?? 0;
+  if (have > ref.bytes) { fs.rmSync(partial, { force: true }); have = 0; }
+  const free = freeBytes(attachedRoot);
+  if (ref.bytes - have > free - 256 * 1024 * 1024)
+    throw new Refusal(`${ref.data.path} needs ${size(ref.bytes - have)}; this disk has ${size(free)} free. Free some space, or get a bigger disk.`);
+  const url = `${gateway.replace(/\/+$/, '')}/api/projects/${encodeURIComponent(ref.data.projectId)}/files/raw?path=${encodeURIComponent(ref.data.path)}`;
+  console.log(`fetching ${ref.data.path} (${size(ref.bytes)})…`);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(url, { headers: { authorization: `Bearer ${token}`, ...(have ? { range: `bytes=${have}-` } : {}) } });
+      if (response.status === 404) throw new Refusal(`${ref.data.path} is no longer in the project's Files (moved or deleted)`);
+      if (response.status === 401 || response.status === 403) throw new Refusal(`this task may not read ${ref.data.path} (${response.status})`);
+      if (response.status !== 200 && response.status !== 206) throw new Error(`HTTP ${response.status}`);
+      // A server that sends the whole file again (no ranges): start over.
+      if (response.status === 200) have = 0;
+      const out = fs.createWriteStream(partial, { flags: have ? 'a' : 'w' });
+      let shown = Date.now();
+      try {
+        for await (const chunk of response.body) {
+          if (!out.write(chunk)) await new Promise((resolve) => out.once('drain', resolve));
+          have += chunk.length;
+          if (Date.now() - shown > 10_000) { shown = Date.now(); console.log(`  ${size(have)} of ${size(ref.bytes)}`); }
+        }
+      } finally { await new Promise((resolve) => out.end(resolve)); }
+      if (have !== ref.bytes) throw new Error(`got ${have} of ${ref.bytes} bytes`);
+      fs.renameSync(partial, target);
+      fs.chmodSync(target, 0o444);
+      console.log(`fetched ${ref.data.path}: ${target}`);
+      return;
+    } catch (error) {
+      if (error instanceof Refusal || attempt >= 5) throw error instanceof Refusal ? error
+        : new Error(`${ref.data.path}: ${error instanceof Error ? error.message : String(error)}; run it again to go on from ${size(have)}`);
+      have = fs.statSync(partial, { throwIfNoEntry: false })?.size ?? 0;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
+    }
+  }
+}
+
 async function get(argumentsList) {
-  const all = resources();
   if (!argumentsList.length) throw new Refusal('usage: tavya-data get <path>...');
+  const attached = attachedFiles();
+  const named = argumentsList.map((argument) => attachedFor(argument, attached));
+  for (const ref of named) if (ref) await getAttached(ref);
+  argumentsList = argumentsList.filter((_, at) => !named[at]);
+  if (!argumentsList.length) return;
+  const all = resources();
   const wanted = new Map();
   for (const argument of argumentsList) {
     const { resource, relative, part, whole } = resolve(argument, all);
