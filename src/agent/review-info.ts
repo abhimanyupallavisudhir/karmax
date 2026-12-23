@@ -1,4 +1,5 @@
 import type { ReviewAction, ReviewInfo } from '../domain/types.js';
+import { loopbackPorts } from '../domain/loopback.js';
 
 /**
  * Validation for agent-authored review info (`create_review_info`). The console
@@ -145,4 +146,17 @@ export function assertReviewInfoTotal(info: ReviewInfo): void {
   if ((info.actions?.length ?? 0) > MAX_ACTIONS) reject(`at most ${MAX_ACTIONS} actions per Review; attach only the most useful ones`);
   const bytes = Buffer.byteLength(JSON.stringify(info));
   if (bytes > MAX_TOTAL_BYTES) reject(`review info is ${bytes} bytes; the maximum is ${MAX_TOTAL_BYTES}`);
+}
+
+/**
+ * What an agent should fix in the server actions it attached, though they are
+ * kept: a `server: true` action whose `openUrls` name no address on the
+ * world's loopback gives tavya no port to open through a preview or to free
+ * before a restart, so a leftover listener makes the next click fail with
+ * EADDRINUSE (xatra #18).
+ */
+export function serverActionWarnings(actions: readonly ReviewAction[] | undefined): string[] {
+  return (actions ?? []).filter((action) => action.kind === 'run' && action.server && !loopbackPorts(action.openUrls).length)
+    .map((action) => `"${action.label}" is a server but its openUrls name no http://localhost:<port>/ address: `
+      + 'tavya can neither open it through a preview nor free its port before a restart. Add the address it serves.');
 }

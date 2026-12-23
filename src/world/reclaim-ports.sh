@@ -7,9 +7,13 @@
 # it declares, so the stale listener is stopped: SIGTERM, then SIGKILL if the
 # port is still bound after five seconds.
 #
-# Runs only inside an isolated task world (never on a host someone else uses).
-# Needs nothing but /proc, awk and ls, which every sandbox image has. Prints one
-# line per stopped process: "<port> <pid> <command line>".
+# Runs only inside an isolated task world (never on a host someone else uses),
+# as root where the world allows it (reclaim-ports.ts), so a listener of another
+# user (a root service, a container's proxy) is seen and stopped too. Needs
+# nothing but /proc, awk and ls, which every sandbox image has. Prints one line
+# per stopped process, "<port> <pid> <command line>", and one per port it could
+# not free, "busy <port> <pid> <command line>" ("busy <port> -" when the holder
+# cannot be seen).
 #
 #   sh reclaim-ports.sh 4173 [5173 ...]
 set -u
@@ -37,24 +41,43 @@ holders() {
     }'
 }
 
+describe() {
+  tr '\0\n\t' '   ' < "$PROC/$1/cmdline" 2>/dev/null | cut -c1-200 | sed 's/  */ /g; s/ *$//'
+}
+
+# Whether the port still has a listener after up to $1 tenths of a second.
+still_listening() {
+  tries=0
+  while [ -n "$(listening_inodes "$port")" ]; do
+    [ "$tries" -lt "$1" ] || return 0
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  return 1
+}
+
 for port in "$@"; do
   case $port in ''|*[!0-9]*) continue ;; esac
   inodes=$(listening_inodes "$port")
   [ -n "$inodes" ] || continue
   # shellcheck disable=SC2086
   pids=$(holders $inodes)
-  [ -n "$pids" ] || continue
+  if [ -z "$pids" ]; then
+    printf 'busy %s -\n' "$port"
+    continue
+  fi
   for pid in $pids; do
-    printf '%s %s %s\n' "$port" "$pid" "$(tr '\0\n\t' '   ' < "$PROC/$pid/cmdline" 2>/dev/null | cut -c1-200 | sed 's/  */ /g; s/ *$//')"
+    printf '%s %s %s\n' "$port" "$pid" "$(describe "$pid")"
   done
   # shellcheck disable=SC2086
   kill -TERM $pids 2>/dev/null
-  tries=0
-  while [ -n "$(listening_inodes "$port")" ] && [ "$tries" -lt 50 ]; do
-    sleep 0.1
-    tries=$((tries + 1))
-  done
+  still_listening 50 || continue
   # shellcheck disable=SC2086
-  [ -z "$(listening_inodes "$port")" ] || kill -KILL $pids 2>/dev/null
+  kill -KILL $pids 2>/dev/null
+  still_listening 20 || continue
+  # shellcheck disable=SC2086
+  left=$(holders $(listening_inodes "$port"))
+  [ -n "$left" ] || printf 'busy %s -\n' "$port"
+  for pid in $left; do printf 'busy %s %s %s\n' "$port" "$pid" "$(describe "$pid")"; done
 done
 exit 0

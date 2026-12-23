@@ -36,7 +36,7 @@ const EVIDENCE_ACTION = z.object({
   target: z.string().optional().describe('open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.'),
   command: z.string().optional().describe('run: the shell command executed in your world.'),
   server: z.boolean().optional().describe('run: a long-lived server (stream logs + Stop).'),
-  openUrls: z.array(z.string()).optional().describe('run: URLs to open once it is up.'),
+  openUrls: z.array(z.string()).optional().describe('run: URLs to open once it is up. A server names the address it serves, http://localhost:<port>/…: tavya opens it through a preview and frees that port before each start.'),
 });
 const wikiSelector = (version?: WikiVersion) => (version?.task ? { task: version.task, ...(version.attempt ? { attempt: version.attempt } : {}) } : {});
 import { paths } from '../config/paths.js';
