@@ -81,7 +81,7 @@ export const OPEN_PR_WITHDRAWN = 'This replaces your open_pr from earlier in thi
 /** generate: how often a waiting video is polled (tests shorten it). */
 const mediaPollMs = () => Number(process.env.KARMAX_MEDIA_POLL_MS) || 15_000;
 const MEDIA_EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
-  'image/svg+xml': 'svg', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/pcm': 'pcm', 'audio/wav': 'wav', 'video/mp4': 'mp4', 'video/webm': 'webm' };
+  'image/svg+xml': 'svg', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/pcm': 'pcm', 'audio/wav': 'wav', 'audio/ogg': 'ogg', 'audio/flac': 'flac', 'video/mp4': 'mp4', 'video/webm': 'webm' };
 const mediaTypeOf = (file: string) => Object.entries(MEDIA_EXTENSIONS)
   .find(([, extension]) => file.toLowerCase().endsWith(`.${extension}`) || (extension === 'jpg' && /\.jpeg$/i.test(file)))?.[0] ?? 'application/octet-stream';
 /** Where generate saves file `index` of `count`: the path asked for,
@@ -699,16 +699,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'generate',
     description:
-      'Use any model OpenRouter serves (or fal.ai / Unifically, below), paid from your organization\'s credit (or its own OpenRouter key), with no account at the lab: text (ask another model: GPT, Gemini, DeepSeek, …; bulk work on a cheap one), an image (gpt-image, Nano Banana, Flux…), a video (Seedance, Veo, Kling…) or speech (ElevenLabs…). Before it runs, what it can cost at most is worked out from the model\'s price list and held on the credit; it is refused when the credit cannot cover that (Out of credits: give your people the Plan & billing link it names), or when it is above max_cost_usd. Text comes back in the result (and is saved at path if given); media is saved into this world at path. A video waits up to wait_minutes, else returns its job_id: call again with job_id and path to collect it. Models, prices, durations and voices: platform_request GET /api/generation-models?kind=text|image|video|speech.',
+      'Use any model OpenRouter serves (or fal.ai / Unifically, below), paid from your organization\'s credit (or its own OpenRouter key), with no account at the lab: text (ask another model: GPT, Gemini, DeepSeek, …; bulk work on a cheap one), an image (gpt-image, Nano Banana, Flux…), a video (Seedance, Veo, Kling…), speech (ElevenLabs…) or music (Lyria). Before it runs, what it can cost at most is worked out from the model\'s price list and held on the credit; it is refused when the credit cannot cover that (Out of credits: give your people the Plan & billing link it names), or when it is above max_cost_usd. Text comes back in the result (and is saved at path if given); media is saved into this world at path. A video waits up to wait_minutes, else returns its job_id: call again with job_id and path to collect it. Models, prices, durations and voices: platform_request GET /api/generation-models?kind=text|image|video|speech|music.',
     parameters: {
       type: 'object',
       properties: {
         organization_id: { type: 'string', description: 'Your organization id (named in your prompt).' },
-        kind: { type: 'string', enum: ['text', 'image', 'video', 'speech'] },
+        kind: { type: 'string', enum: ['text', 'image', 'video', 'speech', 'music'] },
         provider: { type: 'string', enum: ['openrouter', 'fal', 'unifically'], description: 'Default openrouter. fal: ~1,500 models OpenRouter lacks (music, sound effects, 3D, upscaling, lip-sync, background removal…); unifically: Suno and others. Each only where the operator turned it on. With these, pass model and input; kind is optional.' },
         input: { type: 'object', description: 'fal/unifically: the model\'s own input object, as its docs give it (find models with platform_request GET /api/generation-models?provider=fal&q=music).' },
-        prompt: { type: 'string', description: 'The question or what to make; for speech, the text to say.' },
-        path: { type: 'string', description: 'Where to save it in this world, e.g. assets/hero.png (several images get -2, -3, … before the extension). Required for image, video and speech.' },
+        prompt: { type: 'string', description: 'The question or what to make; for speech, the text to say; music: style, mood, lyrics.' },
+        path: { type: 'string', description: 'Where to save it in this world, e.g. assets/hero.png (several images get -2, -3, … before the extension). Required for image, video, speech and music.' },
         model: { type: 'string', description: 'OpenRouter model id; default: a good, cheap one for the kind.' },
         max_cost_usd: { type: 'number', description: 'Refuse unless it can cost at most this much (USD at OpenRouter\'s prices).' },
         system: { type: 'string', description: 'Text: instructions for the model.' },

@@ -44,6 +44,8 @@ let refuse: { status: number; message: string } | undefined;
 let imageBytes = PNG, videoBytes = MP4;
 /** What /chat/completions answers. */
 let chatReply = 'Four.';
+/** Make the next music stream fail part-way. */
+let musicFails = false;
 let server: http.Server;
 beforeAll(async () => {
   server = http.createServer((req, res) => {
@@ -57,6 +59,10 @@ beforeAll(async () => {
       // Public catalogues.
       if (url === '/models?output_modalities=speech') return send(200, { data: [
         { id: 'elevenlabs/eleven-flash-v2.5', name: 'Eleven Flash', pricing: { prompt: '0.00004' }, supported_voices: ['george', 'sarah'] }] });
+      // Chat models that answer in audio (Lyria: music), served by one provider with no zero-data-retention route.
+      if (url === '/models?output_modalities=audio') return send(200, { data: [
+        { id: 'google/lyria-4', name: 'Lyria 4', pricing: { prompt: '0', completion: '0', request: '0.1' }, architecture: { output_modalities: ['text', 'audio'] } },
+        { id: 'google/lyria-3-pro-preview', name: 'Lyria 3 Pro', pricing: { prompt: '0', completion: '0', request: '0.08' } }] });
       if (url === '/videos/models') return send(200, { data: [
         { id: 'bytedance/seedance-2.0-fast', supported_durations: [4, 5], supported_resolutions: ['480p'], pricing_skus: { video_tokens: '0.0000042' } },
         // $0.40 a second, 8 s: $3.20 at OpenRouter's prices, $6.40 of credit.
@@ -93,6 +99,22 @@ beforeAll(async () => {
         return send(200, { created: 0, data: Array.from({ length: body.n ?? 1 }, () => ({ b64_json: imageBytes.toString('base64'), media_type: 'image/png' })),
           usage: { cost: 0.04 * (body.n ?? 1) } });
       }
+      if (req.method === 'POST' && url === '/chat/completions' && /lyria/.test(body.model)) {
+        // As OpenRouter answers: no endpoint matches zero data retention; audio comes only streamed.
+        if (body.provider?.zdr) return send(404, { error: { code: 404, message: 'No endpoints found matching your data policy (Zero data retention). Configure: https://openrouter.ai/settings/privacy' } });
+        if (!body.stream || !body.modalities?.includes('audio')) return send(400, { error: { message: 'audio output requires stream and modalities' } });
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const chunk = (value: unknown) => res.write(`data: ${JSON.stringify(value)}\n\n`);
+        chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: '<instrumental>' } }] });
+        res.write(': OPENROUTER PROCESSING\n\n');
+        if (musicFails) { chunk({ error: { message: 'The model produced no audio' }, choices: [{ index: 0, delta: {}, finish_reason: 'error' }] }); return res.end(); }
+        // Each chunk is its own base64 (decoding the joined text would corrupt it at a chunk's padding).
+        for (const part of [MP3.subarray(0, 4), MP3.subarray(4)]) chunk({ choices: [{ index: 0, delta: { audio: { data: part.toString('base64') } } }] });
+        if (spender) spender.usage += 0.1;
+        chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { cost: 0.1 } });
+        res.write('data: [DONE]\n\n');
+        return res.end();
+      }
       if (req.method === 'POST' && url === '/chat/completions') {
         if (spender) spender.usage += 0.0001;
         return send(200, { choices: [{ message: { content: chatReply }, finish_reason: 'stop' }], usage: { cost: 0.0001 } });
@@ -128,7 +150,7 @@ afterAll(async () => { delete process.env.KARMAX_OPENROUTER_API_URL; await new P
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-  keys.clear(); jobs.clear(); calls.length = 0; refuse = undefined; imageBytes = PNG; videoBytes = MP4; chatReply = 'Four.'; resetMediaCaches(); resetQuoteCache();
+  keys.clear(); jobs.clear(); calls.length = 0; refuse = undefined; imageBytes = PNG; videoBytes = MP4; chatReply = 'Four.'; musicFails = false; resetMediaCaches(); resetQuoteCache();
 });
 
 const T = Date.now();
@@ -150,7 +172,7 @@ const mediaCalls = () => calls.filter((call) => !call.path.startsWith('/keys') &
 
 describe('media requests', () => {
   it('are checked before anything is spent', () => {
-    expect(() => parseMediaRequest({ kind: 'sculpture', prompt: 'x' })).toThrow(/kind must be one of text, image, video, speech/);
+    expect(() => parseMediaRequest({ kind: 'sculpture', prompt: 'x' })).toThrow(/kind must be one of text, image, video, speech, music/);
     expect(() => parseMediaRequest({ kind: 'text', prompt: 'x', effort: 'max' })).toThrow(/effort must be/);
     expect(() => parseMediaRequest({ kind: 'image', prompt: '  ' })).toThrow(/prompt is required/);
     expect(() => parseMediaRequest({ kind: 'image', prompt: 'x', model: 'not a model' })).toThrow(/OpenRouter model id/);
@@ -548,6 +570,54 @@ describe('holding the quote on the credit', () => {
     const f = await fixture({ ownKey: true, credit: false });
     expect(await generateMedia(f.deps, f.organization.id, { kind: 'video', model: 'google/veo-3.1', prompt: 'x' })).toMatchObject({ funding: 'own', quoteUsd: 3.2 });
     await expect(generateMedia(f.deps, f.organization.id, { kind: 'video', model: 'google/veo-3.1', prompt: 'x', maxCostUsd: 1 })).rejects.toThrow(/above maxCostUsd/);
+  });
+});
+
+// tavya-error 4df2b63d71525784 (2026-12-23): with fal.ai and Unifically empty,
+// an agent tried OpenRouter's music models (Lyria) and got "No endpoints found
+// matching your data policy (Zero data retention)": its only way to them was
+// kind text, which asks for ZDR (Lyria's one provider has none) and keeps only
+// the reply's text, never its audio.
+describe('music', () => {
+  it('makes music on an audio model, streamed through chat completions with no training on it, and books what it cost', async () => {
+    const f = await fixture();
+    const result = await generateMedia(f.deps, f.organization.id, { kind: 'music', prompt: 'a calm piano loop' }, { taskId: 'task_m' });
+    expect(result).toMatchObject({ kind: 'music', model: MEDIA_DEFAULT_MODELS.music, status: 'completed', funding: 'credit', costUsd: 0.1,
+      quoteUsd: 0.1, quoteBasis: 'price-list', output: { text: '<instrumental>' }, files: [{ mediaType: 'audio/mpeg', base64: MP3.toString('base64') }] });
+    expect(result.text).toBeUndefined();
+    expect(mediaCalls()[0]).toMatchObject({ path: '/chat/completions', body: { model: 'google/lyria-4', stream: true, modalities: ['audio', 'text'],
+      provider: { data_collection: 'deny' }, messages: [{ role: 'user', content: 'a calm piano loop' }] } });
+    expect(mediaCalls()[0]!.body.provider.zdr).toBeUndefined();
+    const credit = await computeCredit(f.store, f.organization.id);
+    expect(credit.byProvider).toEqual([{ provider: 'openrouter', usedMicros: 200_000, seconds: 0 }]);
+    expect(credit.heldMicros).toBe(0);
+  });
+
+  it('fails a stream that breaks off, releasing the hold', async () => {
+    const f = await fixture();
+    musicFails = true;
+    await expect(generateMedia(f.deps, f.organization.id, { kind: 'music', prompt: 'x', model: 'google/lyria-3-pro-preview' }))
+      .rejects.toThrow(/The model produced no audio/);
+    expect((await computeCredit(f.store, f.organization.id)).heldMicros).toBe(0);
+  });
+
+  it('lists the audio models, and says to use kind music when text is asked of one that has no private route', async () => {
+    expect((await mediaModels('music')).map((model) => [model.id, model.default ?? false]))
+      .toEqual([['google/lyria-4', true], ['google/lyria-3-pro-preview', false]]);
+    const f = await fixture();
+    await expect(generateMedia(f.deps, f.organization.id, { kind: 'text', prompt: 'a song', model: 'google/lyria-4' }))
+      .rejects.toThrow(/google\/lyria-4 makes audio: use kind music/);
+  });
+
+  it('is saved into the world by the tool, with what the model said beside it', async () => {
+    const world = await new MemoryWorldProvider().create({ taskId: 'generate-music', base: 'main' });
+    const handler = platformToolHandlers(world as any, { platformRequest: async () => ({ status: 'completed', kind: 'music', model: 'google/lyria-4',
+      costUsd: 0.1, funding: 'credit', output: { text: '[Verse] …' }, files: [{ mediaType: 'audio/mpeg', base64: MP3.toString('base64') }] }), emit: () => {} } as any).generate!;
+    expect(JSON.parse(await handler({ organization_id: 'org_1', kind: 'music', prompt: 'a song', path: 'audio/theme' })))
+      .toMatchObject({ status: 'completed', saved: ['audio/theme.mp3'], output: { text: '[Verse] …' } });
+    expect(await world.readFileBuffer('audio/theme.mp3')).toEqual(MP3);
+    const schema = TOOL_SCHEMAS.find((entry) => entry.name === 'generate')!;
+    expect((schema.parameters.properties as Record<string, { enum?: string[] }>).kind!.enum).toContain('music');
   });
 });
 
