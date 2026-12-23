@@ -2,6 +2,7 @@ import type { AgentActivity } from '../domain/types.js';
 import { desktopActionTitle, isDesktopTool } from './desktop-tool.js';
 import { isToolOutput } from './tool-output.js';
 import { MIN_SECRET_CHARS, secretForms } from '../autonomy/browser-secrets.mjs';
+import { publicAddress } from '../domain/loopback.js';
 
 const LIMIT = 1600;
 /**
@@ -77,7 +78,8 @@ function redactString(text: string): string {
  * see `echo $DATABASE_URL` or a `.env` printed in full, so wherever the task's
  * text is archived or served these values are replaced outright, in each form
  * `secretForms` lists. Short values are skipped: scrubbing "1" or "true" would
- * mangle ordinary text and protect nothing.
+ * mangle ordinary text and protect nothing; so are loopback addresses and
+ * `localhost` (`publicAddress`), which every machine shares.
  */
 export class SecretScrubber {
   private values: string[] = [];
@@ -87,7 +89,8 @@ export class SecretScrubber {
 
   add(...values: Array<string | undefined>): void {
     const next = new Set(this.values);
-    for (const value of values) if (value && value.length >= MIN_SECRET_CHARS) for (const form of secretForms(value)) next.add(form);
+    for (const value of values) if (value && value.length >= MIN_SECRET_CHARS && !publicAddress(value))
+      for (const form of secretForms(value)) next.add(form);
     if (next.size !== this.values.length) this.values = [...next].sort((a, b) => b.length - a.length);
   }
 

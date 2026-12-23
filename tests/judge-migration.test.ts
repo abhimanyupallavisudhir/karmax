@@ -160,7 +160,7 @@ describe('the store Authorizer approves only: the boot migration', () => {
     // A draft made while it answered and reviewed carries the routes; a finished task keeps its history.
     for (const task of [draft, done]) {
       await f.store.patchTaskParams(task.id, { responder: set.responder });
-      await f.store.setIntentConfirmer(task.intentId ?? task.id, 'confirm', set.confirm);
+      await f.store.setAttemptConfirmer(task.id, 'confirm', set.confirm);
     }
     await f.store.saveView(done.id, { taskId: done.id, title: done.title, workflow: done.workflow, stage: 'done', status: 'done',
       messages: [], actions: [], state: {} } as any);

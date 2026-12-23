@@ -109,6 +109,7 @@ import fs from 'node:fs';
 import { paths } from '../config/paths.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { MAX_FILE_BYTES, MAX_FILES_BYTES_PER_MESSAGE, MAX_FILES_PER_MESSAGE, sanitizeAttachmentName } from '../store/attachments.js';
+import { isDataFileRef, messageAttachmentsData, validDataFileRef } from '../domain/message-attachments.js';
 import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX, WikiConflict } from '../wiki/wiki.js';
 import { NOTES_MAX_CHARS, longRunningOn, longRunningSwitchedText, notesAgent, notesPageAgent, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
 import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
@@ -129,6 +130,7 @@ import { capacityCause, type RoutePreview, type RouterConnections } from '../wor
 import { setupDataNeed } from '../world/data-disk.js';
 import { outgrownDiskGb } from '../domain/disk-growth.js';
 import { saveFailure } from '../world/save-failure.js';
+import { releaseRequested } from '../world/release-request.js';
 import { looksLikeConversationUrl, PanagentError, publicConversationShare } from '../agent/panagent.js';
 import { stepWindow } from './step-window.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
@@ -187,7 +189,7 @@ import { principalName, TaskHistoryService, type HistoryScope, type HistoryScope
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { slug } from '../cli/ref-syntax.js';
-import { isTaskReference, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
+import { isTaskReference, namesNoAttempt, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { DECIDER_RULES, requestDecider, routeWhy, type RequestDecider } from './request-decider.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
@@ -624,7 +626,7 @@ export interface KarmaxApiDeps {
    * unit harnesses may omit it and still get direct store-level release. */
   runners?: RunnerPoolService;
   /** The world lifecycle sweep, which frees a task's computer on request. */
-  worldLifecycle?: Pick<import('../world/runners.js').WorldLifecycleManager, 'release'>;
+  worldLifecycle?: Pick<import('../world/runners.js').WorldLifecycleManager, 'requestRelease'>;
   /** Each project's ready image (wiki features/ready-images). */
   readyImages?: Pick<import('../world/ready-images.js').ReadyImages, 'status' | 'requestRebuild'>;
   resources?: ProjectResourceService;
@@ -1530,16 +1532,35 @@ export class KarmaxApi {
   }
 
   /** taskByRef for an id too: a task the caller may not see (get_task) is refused exactly as a missing one. */
-  async visibleTaskByRef(token: string, ref: string, options: { projectId?: string } = {}): Promise<TaskRecord> {
+  async visibleTaskByRef(token: string, ref: string, options: { projectId?: string; attempt?: number } = {}): Promise<TaskRecord> {
     return this.resolveVisible(token, ref, options, true);
+  }
+
+  /**
+   * The attempt a Confirm is for when it named its task by number alone
+   * (SPEC §13.1). A number reads as the principal attempt, which need not be
+   * the one in Review: with exactly one attempt in Review it is that one; with
+   * several, the principal would be a guess that may land an attempt nobody
+   * looked at, so they are named and nothing is sent.
+   */
+  async attemptToConfirm(taskId: string): Promise<string> {
+    const task = (await this.deps.store.getTask(taskId));
+    if (!task?.intentId) return taskId;
+    const attempts = (await this.deps.store.attemptsOf(task.intentId));
+    const inReview = attempts.filter((attempt) => attempt.lastView?.stage === 'review'
+      && !['cancelled', 'done', 'failed'].includes(attempt.lastView?.status ?? ''));
+    if (inReview.length === 1) return inReview[0]!.id;
+    if (inReview.length < 2) return taskId;
+    throw new ConflictError(`#${task.num} has ${inReview.length} attempts in Review: ${inReview
+      .map((attempt) => `attempt ${attempt.attemptNumber ?? 1} (${attempt.id})`).join(', ')}. Name the one to confirm: its id, or #${task.num} with ?attempt=<n>.`);
   }
 
   /** A number or `<project>#n` naming a task the caller may not see answers as a
    * missing one (#1102): otherwise the tool's or route's own refusal would tell a
    * stranger that the numbered task exists. */
-  private async resolveVisible(token: string, ref: string, options: { projectId?: string }, check: boolean): Promise<TaskRecord> {
+  private async resolveVisible(token: string, ref: string, options: { projectId?: string; attempt?: number }, check: boolean): Promise<TaskRecord> {
     const place = await this.taskRefPlace(token, options.projectId);
-    const task = await resolveTaskRef(this.deps.store, ref, place);
+    const task = await resolveTaskRef(this.deps.store, ref, place, options.attempt);
     if (check && !(await this.sees(token, 'get_task', task))) throw await taskRefMissing(this.deps.store, ref, place);
     return task;
   }
@@ -2109,7 +2130,7 @@ export class KarmaxApi {
     const inherited = (await this.inheritedResumeFiles(params));
     // Resume authorization grants conversation-read authority on the source:
     // extend each inherited content hash into the destination project.
-    for (const file of inherited) (await this.deps.store.grantAttachment(file.id, projectId));
+    for (const file of inherited) if (!isDataFileRef(file)) (await this.deps.store.grantAttachment(file.id, projectId));
     const carried = new Set(inherited.map((file) => `${file.id}\0${file.name}`));
     const attached = uniqueFileRefs((params.files as FileRef[] | undefined) ?? []);
     (await this.validatePromptFiles(projectId, attached.filter((file) => !carried.has(`${file?.id}\0${file?.name}`))));
@@ -2118,17 +2139,33 @@ export class KarmaxApi {
     return files;
   }
 
+  /** What a sender attached in one send. The limits bind only the files that travel with the message: one kept in
+   * the project's Files (`FileRef.data`, wiki features/message-attachments) is any size, and as many as are sent. */
   private async validatePromptFiles(projectId: string, files: FileRef[]): Promise<void> {
-    if (files.length > MAX_FILES_PER_MESSAGE) throw new Error(`a prompt can attach at most ${MAX_FILES_PER_MESSAGE} files`);
-    const total = files.reduce((sum, file) => sum + Number(file.bytes || 0), 0);
+    const inline = files.filter((file) => !isDataFileRef(file));
+    if (inline.length > MAX_FILES_PER_MESSAGE) throw new Error(`a prompt can attach at most ${MAX_FILES_PER_MESSAGE} files`);
+    const total = inline.reduce((sum, file) => sum + Number(file.bytes || 0), 0);
     if (total > MAX_FILES_BYTES_PER_MESSAGE)
       throw new Error(`attached files exceed the ${MAX_FILES_BYTES_PER_MESSAGE / 1024 / 1024} MiB prompt limit`);
+    // A new reference names a file of this project's Attachments only: what its sender uploaded there (a reference
+    // grants nothing — the agent reads it through Files as its task — but never points an agent anywhere else in the project).
+    for (const file of files.filter(isDataFileRef)) {
+      const place = validDataFileRef(file) && file.data.projectId === projectId ? await this.deps.store.getResourceAttachment(file.data.place) : undefined;
+      if (!place || place.projectId !== projectId || !messageAttachmentsData(place) || place.target.kind !== 'path'
+        || !file.data.path.startsWith(`${place.target.path}/`))
+        throw new Error(`file attachment is not in this project's Attachments: ${file.name}`);
+    }
     (await this.validateFileRefs(projectId, files));
   }
 
   /** Each reference well-formed, and its file readable in the project. */
   private async validateFileRefs(projectId: string, files: FileRef[]): Promise<void> {
     for (const file of files) {
+      // Kept in Files: well-formed (its id the hash of where it is); read through Files as the task, so nothing to grant.
+      if (isDataFileRef(file)) {
+        if (!validDataFileRef(file)) throw new Error('invalid file attachment reference');
+        continue;
+      }
       if (!file || !/^[a-f0-9]{64}$/.test(String(file.id)) || typeof file.name !== 'string'
         || sanitizeAttachmentName(file.name) !== file.name || typeof file.mediaType !== 'string'
         || !/^[a-z0-9][a-z0-9!#$&^_.+\-]*\/[a-z0-9][a-z0-9!#$&^_.+\-]*$/.test(file.mediaType)
@@ -3620,11 +3657,11 @@ export class KarmaxApi {
       [REPOSITORY_BRANCHES_RESOLVED_PARAM]: true,
       [TARGET_CHOSEN_PARAM]: resolved[TARGET_CHOSEN_PARAM] === true,
     }));
-    // The confirmer belongs to the logical task, not an attempt. Snapshotting it
-    // once prevents attempts queued days apart from inheriting different reviewers.
-    const group = (await this.deps.store.attemptGroup(task.id));
+    // Each attempt plays its own Review route (SPEC §13.1), copied when it was
+    // made, so one queued days later does not inherit today's default.
     const confirmerField = manifest.params.find((f) => f.type === 'confirmer');
-    if (confirmerField && group?.confirmer !== undefined) resolved[confirmerField.name] = group.confirmer;
+    const route = confirmerField && (await this.deps.store.attemptConfirmer(task.id, confirmerField.name));
+    if (confirmerField && route !== undefined) resolved[confirmerField.name] = route;
     (await this.assertHumanRoutes(task, manifest, resolved));
     // Same guard as createTask, on the resolved effective repos, before we clear the draft.
     (await this.assertRepositoriesValid(manifest, project, resolved));
@@ -5186,8 +5223,8 @@ export class KarmaxApi {
     const overrides = stripPlatformMetadata({ ...task.params }) as ValueMap;
     const resolved = await this.resolveTaskParams(start.manifest, project, overrides);
     const confirmer = start.manifest.params.find((f) => f.type === 'confirmer');
-    const group = (await this.deps.store.attemptGroup(task.id));
-    if (confirmer && group?.confirmer !== undefined) resolved[confirmer.name] = group.confirmer;
+    const route = confirmer && (await this.deps.store.attemptConfirmer(task.id, confirmer.name));
+    if (confirmer && route !== undefined) resolved[confirmer.name] = route;
     return { ...this.agentSpecsOf(start.manifest, { ...resolved, ...calledAgentFields(overrides) }, overrides), resolvable: true };
   }
 
@@ -7230,14 +7267,14 @@ export class KarmaxApi {
         ? params[confirmerField.name]
         : undefined;
       // Full-form replacement is sparse: a field reset to its inherited default
-      // is intentionally omitted. The logical task also owns an effective confirmer
-      // snapshot shared by all attempts, so refresh that snapshot from the current
-      // defaults instead of leaving a previously autosaved partial value behind.
+      // is intentionally omitted. The attempt keeps an effective route of its
+      // own, so refresh it from the current defaults instead of leaving a
+      // previously autosaved partial value behind.
       if (confirmer === undefined && opts.replace && start) {
         if (project) confirmer = (await this.resolveTaskField(start.manifest, project, params as ValueMap, confirmerField.name));
       }
       if (confirmer !== undefined) {
-        (await this.deps.store.setIntentConfirmer(task.intentId ?? task.id, confirmerField.name, confirmer));
+        (await this.deps.store.setAttemptConfirmer(task.id, confirmerField.name, confirmer));
       }
     }
     (await this.prepareForkWorld(task.projectId, base, task.params));
@@ -7259,8 +7296,8 @@ export class KarmaxApi {
     if (project && start) {
       const { _agentAuthorization: _prior, ...overrides } = base;
       const resolved = await this.resolveTaskParams(start.manifest, project, stripPlatformMetadata({ ...overrides }) as ValueMap);
-      const group = (await this.deps.store.attemptGroup(taskId));
-      if (confirmerField && group?.confirmer !== undefined) resolved[confirmerField.name] = group.confirmer;
+      const route = confirmerField && (await this.deps.store.attemptConfirmer(taskId, confirmerField.name));
+      if (confirmerField && route !== undefined) resolved[confirmerField.name] = route;
       const { specs, fromDefaults } = this.agentSpecsOf(start.manifest, { ...resolved, ...calledAgentFields(base) }, base);
       const staysDraft = !keepArmed || !(base.repeatable || hasActiveTriggers(base));
       base._agentAuthorization = (await this.nextAgentAuthorizations(token, caller, { ...task, params: { ...task.params, ...base } as any }, specs, {
@@ -7379,9 +7416,11 @@ export class KarmaxApi {
             ...(autoReason(world.meta) ? { auto: autoReason(world.meta) } : {}) } };
           // Stopped because its last save failed (world/save-failure.ts): why, for its Free computer.
           const failed = await saveFailure(this.deps.store, world).catch(() => undefined);
+          const freeing = await releaseRequested(this.deps.store, taskId);
           if (view.status !== 'active')
             view = { ...view, heldComputer: { provider: world.kind, state: held.state as 'ready' | 'parked' | 'degraded',
-              ...(failed ? { saveFailed: { error: failed.error, at: failed.at } } : {}) } };
+              ...(failed ? { saveFailed: { error: failed.error, at: failed.at } } : {}),
+              ...(freeing ? { freeing: freeing.at } : {}) } };
         }
       }
       if (await this.deps.store.kvGet(`project-transfer-history:${taskId}`)) {
@@ -7809,8 +7848,10 @@ export class KarmaxApi {
     if (fork) (await this.forkAttemptParams(token, source.projectId, workflowParams, fork));
     const start = this.resolveStart(source.workflow, source.workflowVersion,
       (await this.deps.store.getProject(source.projectId))?.organizationId);
+    // It starts with the Review route of the attempt it is made from (SPEC §13.1).
     const confirmerField = start?.manifest.params.find((f) => f.type === 'confirmer');
-    if (confirmerField && group.confirmer !== undefined) workflowParams[confirmerField.name] = group.confirmer;
+    const route = confirmerField && (await this.deps.store.attemptConfirmer(source.id, confirmerField.name));
+    if (confirmerField && route !== undefined) workflowParams[confirmerField.name] = route;
     let attempt = (await this.deps.store.createTask({
       projectId: source.projectId,
       listId: source.listId,
@@ -13623,7 +13664,17 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // Any reference (wiki features/task-references); a missing task is refused after the capability check, as before.
     let scopedTask: TaskRecord | undefined, missing: unknown;
     try { scopedTask = await this.taskByRef(token, taskId); } catch (error) { if (!(error instanceof NotFoundError)) throw error; missing = error; }
+    // A Confirm naming its task by number alone is for the attempt in Review, never the
+    // principal by default (SPEC §13.1); with several in Review it names them, after the check.
+    let unnamedAttempt: ConflictError | undefined;
+    if (scopedTask && signal === SIG.confirm && namesNoAttempt(taskId)) {
+      try {
+        const chosen = await this.attemptToConfirm(scopedTask.id);
+        if (chosen !== scopedTask.id) scopedTask = (await this.deps.store.getTask(chosen)) ?? scopedTask;
+      } catch (error) { if (!(error instanceof ConflictError)) throw error; unnamedAttempt = error; }
+    }
     const checked = await this.checkTool(token, tool, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId });
+    if (checked.ok && unnamedAttempt) throw unnamedAttempt;
     if (!checked.ok) {
       // Confirm or Open PR on a wait on people, refused: what is missing and who can, in plain words (the
       // `confirmation` rule's refusal, which checks task:signal too), never the bare capability (#1704).
@@ -14677,8 +14728,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const persisted = applied.filter((name) => name !== routeFields.confirm);
       if (persisted.length) (await this.deps.store.patchTaskParams(taskId,
         Object.fromEntries(persisted.map((name) => [name, patch[name]]))));
+      // The route is this attempt's own: its other attempts keep theirs (SPEC §13.1).
       if (confirmer && result.applied.includes(confirmer.field.name))
-        await this.shareConfirmerAcrossAttempts(task!, confirmer.field.name, patch[confirmer.field.name]);
+        (await this.deps.store.setAttemptConfirmer(taskId, confirmer.field.name, patch[confirmer.field.name], { inFlight: true }));
       return result;
     } catch (e) {
       if (e instanceof EndedRunError) throw e;
@@ -14846,12 +14898,13 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     return { providers };
   }
 
-  async releaseComputer(token: string, taskId: string): Promise<{ state: 'hibernated' | 'released' }> {
+  async releaseComputer(token: string, taskId: string): Promise<{ state: 'hibernated' | 'released' | 'freeing' }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     (await this.require(token, 'edit_task', { projectId: task.projectId, taskId }));
     if (!this.deps.worldLifecycle) throw new ValidationError('this installation cannot free computers');
-    try { return await this.deps.worldLifecycle.release(taskId); }
+    // `freeing`: it goes on in the background until the computer is freed (src/world/release-request.ts).
+    try { return await this.deps.worldLifecycle.requestRelease(taskId); }
     catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
   }
 
@@ -14895,6 +14948,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (!editable.has(held.task.projectId))
         editable.set(held.task.projectId, (await this.authz.check(token, 'task:edit', { projectId: held.task.projectId, taskId: held.task.id })).ok);
       const machine = held.handle.meta?.computer as MachineShape | undefined;
+      const freeing = await releaseRequested(this.deps.store, held.task.id);
       computers.push({
         taskId: held.task.id, ...(held.task.num != null ? { num: held.task.num } : {}),
         ...(held.task.attempt ? { attempt: held.task.attempt } : {}), title: held.task.title,
@@ -14903,6 +14957,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         provider: held.handle.kind, state: held.state as HeldComputer['state'], since: held.updatedAt,
         ...(machine ? { machine } : {}),
         releasable: held.task.status !== 'active' && (editable.get(held.task.projectId) ?? false),
+        ...(freeing ? { freeing: freeing.at } : {}),
       });
     }
     return { computers };
@@ -14960,23 +15015,6 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const start = this.resolveStart(task.workflow, task.workflowVersion, organizationId);
     const field = start?.manifest.params.find((f) => f.type === 'responder');
     return start && field ? { field, manifest: start.manifest } : undefined;
-  }
-
-  /**
-   * A confirmer belongs to the LOGICAL task, not one attempt (activities/core.ts) —
-   * sibling attempts must never review against divergent routes. So an accepted
-   * in-flight re-route is written through to the shared intent snapshot and pushed
-   * into every other live attempt. A sibling that rejects it has already passed its
-   * own gate (or its point of no return); it keeps the route it actually used.
-   */
-  private async shareConfirmerAcrossAttempts(task: TaskRecord, field: string, confirmer: unknown): Promise<void> {
-    (await this.deps.store.setIntentConfirmer(task.intentId ?? task.id, field, confirmer, { inFlight: true }));
-    for (const sibling of (await this.deps.store.attemptGroup(task.intentId ?? task.id))?.attempts ?? []) {
-      if (sibling.id === task.id || sibling.params?.draft) continue;
-      try {
-        await this.deps.client.workflow.getHandle(sibling.id).executeUpdate('updateParams', { args: [{ [field]: confirmer }] });
-      } catch { /* already past its gate — it keeps the route it played */ }
-    }
   }
 
   /**
@@ -16344,6 +16382,8 @@ export interface HeldComputer {
   machine?: MachineShape;
   /** Whether the caller can free it now (POST /api/tasks/:taskId/release-computer). */
   releasable: boolean;
+  /** Someone asked to free it then; it is being freed (saved first when it runs). */
+  freeing?: number;
 }
 
 /** The person a caller speaks as in a conversation. An agent's token names the

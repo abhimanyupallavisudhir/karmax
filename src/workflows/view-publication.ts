@@ -3,8 +3,13 @@ import { ActivityCancellationType } from '@temporalio/common';
 import type { coreActivities } from '../activities/core.js';
 import { hadLiveWorldWork, hasLiveWorldWork, lifecyclePublication, type PublishedView } from '../domain/view-publication.js';
 
+// A park saves the world first, which takes as long as its files take to
+// read (88 minutes for 9.2 GB on Agent37): its heartbeat, kept only while the
+// save makes progress (PARK_STALL_MS in activities/core.ts), says whether it
+// is alive. The wall-clock bound is a backstop; 30 minutes killed every such
+// save, so the world never parked (tavya-error 9b2585d1a9b1b931).
 const lifecycle = proxyActivities<Pick<coreActivities, 'parkWaitingWorld'>>({
-  startToCloseTimeout: '30 minutes', heartbeatTimeout: '30 seconds',
+  startToCloseTimeout: '24 hours', heartbeatTimeout: '30 seconds',
   cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
   retry: { maximumAttempts: 3 },
 });
