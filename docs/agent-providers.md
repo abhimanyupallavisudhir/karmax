@@ -384,6 +384,46 @@ named 0.3.357 / 2.1.357, which has no GitHub release yet and was not taken.
   `/usage` (week and per-model). panagent's tests passed, with its native
   Claude tests on 2.1.354. The watcher's `--dry-run` reports Claude Code
   current.
+- Live check after landing (the merge fc3e8552 deployed 08:15 UTC on
+  December 23 by Promote #1736): nothing the upgrade touched fails. Promote
+  #1727 (03:48) took 5cf8f4b0, the commit before the merge, and the
+  240-minute interval held the merge until #1736. That run promoted the merge
+  itself (canary 14/14 on staging at 04:26) and logged `Update complete at
+  fc3e8552…`. Its smoke check passed, including a real Claude task, and
+  `/api/health/ready` reports revision fc3e8552. Live `claude` #49
+  (`claude-permission`, 2 passed, no SDK warning other than
+  `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED`) and `agent` #50 (1 passed) matched
+  #45–#46. `e2b` #51 failed `resource-on-demand-live` with
+  `SandboxNotFoundError: Paused sandbox … not found`, a race this upgrade
+  cannot cause (the suite runs the mock agent). The test opens a task's second
+  world right after destroying its first. E2B still listed the killed sandbox,
+  and `findProvisioningSandbox` tried to adopt it. A candidate E2B reports
+  missing is now nothing to adopt, so a new sandbox is allocated
+  (`tests/e2b-lifecycle.test.ts`). The next dispatch, #52, passed 10 with 1
+  skipped, plus `ready-image-live` 1. That is #47's 9 plus `desktop-live`,
+  added since. This task paused through the deploy. Its first turn after it,
+  on the stale E2B template, ran SDK 0.3.356 and Claude Code 2.1.356 from a new
+  `~/.npm/_npx/…/claude-code` folder, while the template's Codex stayed at
+  0.153.4. The argv has `--allow-account-switch` and
+  `--await-initialize --initialize-fields=settings`, and has neither
+  `--settings` nor `--mcp-config`. It resumed the same session with
+  `--resume`. Bash saw project secrets that Claude Code's own environment
+  lacks. `karmax_control` (`my_authorization`, `platform_request`,
+  `update_status`, the Actions calls) and the browser MCP (`new_page`,
+  `evaluate_script` on tavya.io) worked. `/api/models` lists
+  `claude-opus-5-6` and `claude-sonnet-5-6`, and the `opus`, `sonnet` and
+  `default` entries now describe Opus 5.6 and Sonnet 5.6. tavya.io's `app.js`
+  equals master's except `CONSOLE_BUILD`, so its offline list offers both. The
+  session converted without a warning in panagent and in the vendored copy
+  (their `readers.py` are identical). It holds 705 records from 2.1.348 and 81
+  from 2.1.356, and the only type 2.1.356 added is `call-started`: nine, each
+  matched by the assistant record holding its call. Its `api-request-route`
+  records read `{provider: "anthropic", credential: "login"}`. Converting the
+  live file from inside a Bash call once warned
+  `claude_interrupted_call_not_represented` for that very call. Its
+  `call-started` is written before the call's assistant record, so a copy read
+  a moment later converted silently. That is the warning doing its job on a
+  call still in flight, not a new record.
 
 ## December 16, 2026 Claude Code upgrade audit
 
