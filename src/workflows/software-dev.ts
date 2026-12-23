@@ -2706,11 +2706,14 @@ async function softwareDevImpl(
     // Without its conversation (the platform's lifecycle reads): a long
     // conversation is larger than any query answer may be (gRPC's 4 MB), and
     // the store holds it already. `conversationRef` names the publication
-    // that holds exactly this conversation; none while one is still saving.
+    // that holds exactly this conversation; `conversationPatch` says what it
+    // adds to the last one, as a message that arrived mid-turn does until the
+    // turn ends (tavya-error afc5c00300b75c52). Neither while loading it.
+    // A query commands nothing, so running histories read it as they replay.
     if (options?.conversation === false) {
       const { messages, transcripts, ...lifecycle } = buildView();
-      const reference = loadingConversation ? undefined : publishConversation.acknowledges({ messages, transcripts });
-      return { ...lifecycle, ...(reference ? { conversationRef: reference } : {}) } as TaskView;
+      const reading = loadingConversation ? undefined : publishConversation.reading({ messages, transcripts });
+      return { ...lifecycle, ...reading } as TaskView;
     }
     if (loadingConversation) throw new Error('The task is loading its conversation after continuing as new; try again.');
     return buildView();
