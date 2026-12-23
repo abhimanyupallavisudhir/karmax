@@ -301,10 +301,20 @@ provider” setting.
 
 ## December 22, 2026 Claude Code upgrade audit
 
-Claude Agent SDK is now **0.3.354** (Claude Code **2.1.354**, from 0.3.348 /
-2.1.348): 2.1.349 through 2.1.354, six releases (2.1.350 and 2.1.351 are "bug
-fixes" only). The watcher started this run for 2.1.354's two new models. Both
-changelogs were read over the whole range.
+Claude Agent SDK is now **0.3.356** (Claude Code **2.1.356**, from 0.3.348 /
+2.1.348): 2.1.349 through 2.1.356, eight releases (2.1.350, 2.1.351, 2.1.355 and
+2.1.356 are "bug fixes" only). The watcher started this run for 2.1.354's two
+new models, and 2.1.356 arrived on December 23 while its pull request was in
+review. Both changelogs were read over the whole range. npm's `next` tag already
+named 0.3.357 / 2.1.357, which has no GitHub release yet and was not taken.
+
+- **2.1.355 and 2.1.356 change nothing tavya can see.** Their notes say only
+  "bug fixes". Against 0.3.354, `sdk.d.ts` differs only in comments, and the
+  `CLAUDE_SDK_*` warning codes, message types and model ids are the same. The
+  account-switch check gave 2.1.354's result again: `-p` refuses, and the SDK
+  resumes with or without the flag. The live turns, the two 5.6 models,
+  `/usage` and the session record types (nine 2.1.356 sessions, none with a
+  warning) all matched 2.1.354.
 
 - **New models: Claude Opus 5.6 (`claude-opus-5-6`) and Sonnet 5.6
   (`claude-sonnet-5-6`)**, Claude Code's new default Opus and Sonnet. They are
@@ -361,10 +371,12 @@ changelogs were read over the whole range.
   not, the call was interrupted with its outcome unknown, and panagent warns
   `claude_interrupted_call_not_represented`. Every other record type in the 12
   real 2.1.354 sessions was already known.
-- Verified: typecheck (every chunk, `TYPECHECK_HEAP_MB=3000`) and the agent
-  suites, 33 files: 455 passed, 2 skipped (the live `claude-permission`). That
-  includes `harness-compatibility` on the real 2.1.354 binary, re-run with the
-  new flag. The live Claude turns matched master's 2.1.348 run exactly. With
+- Verified on 2.1.354, and again on 2.1.356: typecheck (every chunk,
+  `TYPECHECK_HEAP_MB=3000`) and the agent suites. On 2.1.354 that was 33
+  files: 455 passed, 2 skipped (the live `claude-permission`). It includes
+  `harness-compatibility` on the real binary with the new flag. On 2.1.356,
+  with `model-field.browser` added, it was 35 files: 460 passed, 2 skipped. The
+  live Claude turns matched master's 2.1.348 run exactly on both. With
   `ANTHROPIC_API_KEY`: 6 passed, with native fork failing only on the
   documented Messages-API fallback, and `live-agent` passed. On the
   subscription: 5 passed, native fork included. No SDK warning other than
