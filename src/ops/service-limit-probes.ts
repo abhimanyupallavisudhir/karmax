@@ -6,6 +6,7 @@
 import type { GitConnection } from '../domain/types.js';
 import type { WorkerHeap } from '../temporal/worker-process.js';
 import { formatBytes, type StorageReconciliation } from '../store/object-reconciliation.js';
+import { balanceExhausted } from '../agent/generation-providers.js';
 
 export interface ProbeReading {
   used: number;
@@ -190,6 +191,49 @@ export async function openRouterUsage(input: { fetch: typeof fetch; apiKey: stri
   const bought = Number(body?.data?.total_credits), spent = Number(body?.data?.total_usage);
   if (!Number.isFinite(bought) || !Number.isFinite(spent)) throw new Error('OpenRouter sent no credit balance');
   return { readings: { 'openrouter.credits': { used: spent, limit: bought, detail: `$${Math.max(0, bought - spent).toFixed(2)} left` } } };
+}
+
+// ─── Prepaid generation providers: the balance left against recent spend ──────
+
+/**
+ * A prepaid account that reports only what is left (fal.ai, Unifically) is
+ * read as what tavya spent there in the last 30 days against that plus the
+ * balance: the alerts at 80% and 95% then fire when the balance lasts about a
+ * week, and about a day and a half, at that rate. An empty balance is always
+ * full, even when tavya spent nothing there (an account never funded).
+ */
+export function prepaidBalanceReading(balance: number, spent: number): ProbeReading {
+  const left = Math.max(0, balance);
+  const used = left > 0 ? spent : Math.max(spent, 0.01);
+  return { used, limit: used + left, detail: `$${left.toFixed(2)} left` };
+}
+
+/** The answer's body, or `empty` when the provider refused because the
+ * account has no money left (fal.ai locks the key with a 403). */
+async function balanceAnswer(response: Response, provider: string): Promise<any> {
+  if (!response.ok && response.status < 500 && response.status !== 429) {
+    const text = await response.clone().text().catch(() => '');
+    if (balanceExhausted(response.status, text)) return { empty: true };
+  }
+  return json(response, provider);
+}
+
+export async function falUsage(input: { fetch: typeof fetch; apiKey: string; spent: number; base?: string }): Promise<ProbeResult> {
+  const base = (input.base ?? 'https://api.fal.ai/v1').replace(/\/$/, '');
+  const body = await balanceAnswer(await input.fetch(`${base}/account/billing?expand=credits`,
+    { headers: { authorization: `Key ${input.apiKey}` } }), 'fal.ai');
+  const balance = body?.empty ? 0 : Number(body?.credits?.current_balance);
+  if (!Number.isFinite(balance)) throw new Error('fal.ai sent no balance');
+  return { readings: { 'fal.balance': prepaidBalanceReading(balance, input.spent) } };
+}
+
+export async function unificallyUsage(input: { fetch: typeof fetch; apiKey: string; spent: number; base?: string }): Promise<ProbeResult> {
+  const base = (input.base ?? 'https://api.unifically.com').replace(/\/$/, '');
+  const body = await balanceAnswer(await input.fetch(`${base}/v1/account`,
+    { headers: { authorization: `Bearer ${input.apiKey}` } }), 'Unifically');
+  const balance = body?.empty ? 0 : Number(body?.data?.balance_usd);
+  if (!Number.isFinite(balance)) throw new Error('Unifically sent no balance');
+  return { readings: { 'unifically.balance': prepaidBalanceReading(balance, input.spent) } };
 }
 
 // ─── E2B: running sandboxes on the account; hours are metered by tavya ────────

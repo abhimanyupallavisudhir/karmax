@@ -20,9 +20,10 @@ import type { WorkerHeap } from '../temporal/worker-process.js';
 import { readReconciliation } from '../store/object-reconciliation.js';
 import { DIRECT_SAVES_METER } from '../world/resource-edge.js';
 import { INCLUDED_MODEL_MANAGEMENT_HANDLE } from '../agent/included-model.js';
+import { taskProviderEnabled, taskProviderKeyHandle, type TaskProviderId } from '../agent/generation-providers.js';
 import { GITHUB_CALLS_METER, GITHUB_SAVED_METER, githubCallLabel } from '../integrations/github-http.js';
 import {
-  agentMailUsage, openRouterUsage, cloudflareR2Usage, cloudflareWorkersUsage, composioUsage, daytonaUsage, e2bUsage, githubUsage,
+  agentMailUsage, openRouterUsage, falUsage, unificallyUsage, cloudflareR2Usage, cloudflareWorkersUsage, composioUsage, daytonaUsage, e2bUsage, githubUsage,
   hostUsage, managedStorageUsage, NotConnected, NotNeeded, ProbeRefused, ProbeUnavailable, retryingFetch, type ProbeReading, type ProbeResult,
 } from './service-limit-probes.js';
 
@@ -95,6 +96,18 @@ export const SERVICE_CATALOG: ServiceSpec[] = [
     connect: 'Save the OpenRouter management key under Installation → Managed compute → Included model.',
     meters: [{ id: 'openrouter.credits', label: 'Credits spent', unit: 'usd', window: 'now', source: 'api',
       tip: 'Spent of all the credits bought on the account. A top-up raises the limit.' }] },
+  { id: 'fal', name: 'fal.ai', plan: 'Prepaid',
+    link: { url: 'https://fal.ai/dashboard/billing', label: 'Add credits' },
+    tip: 'generate’s fal.ai models (music, sound, 3D, upscaling…) are paid from this fal.ai balance. When it runs out fal locks the key and they stop for every organization. Turn on auto top-up at fal.ai to refill it from a card.',
+    connect: 'Save the fal.ai key under Installation → Managed compute → Generation.',
+    meters: [{ id: 'fal.balance', label: 'Spent, 30 days', unit: 'usd', window: 'now', source: 'api',
+      tip: 'What tavya spent on fal.ai in the last 30 days, of that plus the balance left. At 80% the balance lasts about a week at that rate; an empty balance is 100%.' }] },
+  { id: 'unifically', name: 'Unifically', plan: 'Prepaid',
+    link: { url: 'https://unifically.com', label: 'Add credits' },
+    tip: 'generate’s Unifically models (Suno and others) are paid from this Unifically balance. When it runs out they stop for every organization.',
+    connect: 'Save the Unifically key under Installation → Managed compute → Generation.',
+    meters: [{ id: 'unifically.balance', label: 'Spent, 30 days', unit: 'usd', window: 'now', source: 'api',
+      tip: 'What tavya spent on Unifically in the last 30 days, of that plus the balance left. At 80% the balance lasts about a week at that rate; an empty balance is 100%.' }] },
   { id: 'e2b', name: 'E2B', plan: 'Hobby',
     link: { url: 'https://console.e2b.dev/?tab=billing', label: 'Upgrade' },
     tip: 'Task sandboxes run on this E2B account. Hobby runs 20 at once and pauses each after an hour; Pro runs 100 for 24 hours.',
@@ -249,6 +262,8 @@ export interface AlertInput {
   serviceId: string; serviceName: string;
   meterId?: string; label?: string; window?: MeterWindow;
   used?: number; limit?: number; unit?: MeterUnit;
+  /** What the reading adds in words, e.g. "$3.20 left". */
+  detail?: string;
   /** A probe that kept failing: the alert is about not being able to read it. */
   error?: string;
   failure?: ProbeFailure;
@@ -400,6 +415,7 @@ const DAY = 24 * HOUR;
 /** History: one point per hour for 7 days, at most 168 per meter. */
 const HISTORY_MS = 7 * DAY;
 const HEAP_FRESH_MS = 2 * 60_000;
+const CHECK_SOON_MS = 60_000;
 
 export class ServiceLimitsService {
   private running?: Promise<ServiceLimitsView>;
@@ -445,6 +461,16 @@ export class ServiceLimitsService {
     return this.running ??= this.sample().finally(() => { this.running = undefined; });
   }
 
+  /** Something just met an operator account's limit (a generation refused
+   * for tavya's balance): check now rather than at the next sample, so the
+   * operators hear of it at once. At most one check a minute. */
+  async checkSoon(): Promise<void> {
+    if (this.running) return void await this.running.catch(() => undefined);
+    const { checkedAt } = await this.state();
+    if (checkedAt !== undefined && this.now() - checkedAt < CHECK_SOON_MS) return;
+    await this.run().catch((error) => console.warn(`[karmax] service limits: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
   private async secret(handle: string | undefined, used?: Set<string>): Promise<string | undefined> {
     if (!handle || !await this.deps.broker?.hasHandle(handle)) return undefined;
     const value = await this.deps.broker!.resolve(handle, { caps: [`use-credential:${handle}`] });
@@ -485,6 +511,16 @@ export class ServiceLimitsService {
       secrets.add(resolved.apiKey);
       return resolved;
     };
+    // What tavya spent with a prepaid generation provider in the last 30 days.
+    let costs: ReturnType<Store['managedComputeCosts']> | undefined;
+    const spent = async (provider: TaskProviderId) => (await (costs ??= store.managedComputeCosts(now - 30 * DAY, now)))
+      .filter((row) => row.provider === provider).reduce((total, row) => total + row.costMicros, 0) / 1e6;
+    const generationProvider = async (provider: TaskProviderId) => {
+      const apiKey = await secret(taskProviderKeyHandle(provider));
+      if (!apiKey) throw new NotConnected();
+      if (!await taskProviderEnabled(store, provider)) throw new NotNeeded('Switched off under Managed compute, so nothing is paid from it.');
+      return { apiKey, spent: await spent(provider) };
+    };
     return {
       'cloudflare-workers': async (fetcher) => {
         const usage = await cloudflareWorkersUsage({ fetch: fetcher, now, ...await cloudflare() });
@@ -510,6 +546,10 @@ export class ServiceLimitsService {
         if (!apiKey) throw new NotConnected();
         return openRouterUsage({ fetch: fetcher, apiKey, base: this.env.KARMAX_OPENROUTER_API_URL });
       },
+      fal: async (fetcher) => falUsage({ fetch: fetcher, ...await generationProvider('fal'),
+        base: this.env.KARMAX_FAL_API_URL }),
+      unifically: async (fetcher) => unificallyUsage({ fetch: fetcher, ...await generationProvider('unifically'),
+        base: this.env.KARMAX_UNIFICALLY_API_URL }),
       e2b: async (fetcher) => {
         if (!this.deps.providerConnections) throw new NotConnected();
         const { apiKey } = await connection('e2b');
@@ -734,7 +774,7 @@ function alertInputs(view: ServiceLimitsView, state: ServiceLimitState): AlertIn
     // A failed probe keeps its last readings: an alert it raised stands until a
     // reading shows usage has dropped.
     return [...probe, ...service.meters.map((meter) => ({ ...base, key: meter.id, meterId: meter.id, label: meter.label,
-      window: meter.window, used: meter.used, limit: meter.limit, unit: meter.unit }))];
+      window: meter.window, used: meter.used, limit: meter.limit, unit: meter.unit, ...(meter.detail ? { detail: meter.detail } : {}) }))];
   });
 }
 

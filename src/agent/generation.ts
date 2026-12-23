@@ -126,9 +126,14 @@ export interface GenerationResult {
   error?: string;
 }
 
+/** Service limits watches every balance generation is paid from, and a
+ * refusal for one checks it at once (the gateway's checkSoon), so the
+ * operators hear of it without anyone reporting it. */
+const OPERATORS_ALERTED = `${BRAND}'s operators are alerted to top it up, so there is no need to report it.`;
+
 /** Nothing can pay: no OpenRouter key of the organization's own and no included model here. */
 export class GenerationUnavailable extends Error {
-  /** no-key: nothing here to pay with; balance: tavya's own OpenRouter balance ran out (the operator's to top up). */
+  /** no-key: nothing here to pay with; balance: an operator account's balance ran out (tavya's OpenRouter, fal.ai or Unifically: the operator's to top up). */
   constructor(message: string, readonly reason: 'no-key' | 'balance' = 'no-key') { super(message); this.name = 'GenerationUnavailable'; }
 }
 
@@ -254,8 +259,8 @@ async function failure(deps: GenerationDeps, organizationId: string, funding: Ge
     // at 80% and 95% of it), not the customer's.
     const credit = await computeCredit(deps.store, organizationId).catch(() => undefined);
     if (credit?.availableMicros != null && credit.availableMicros < INCLUDED_MODEL_MIN_MICROS) return outOfCompute(deps.store, organizationId, 'openrouter');
-    return new GenerationUnavailable(`${BRAND}'s OpenRouter balance has run out, not your credit: nothing was charged. `
-      + 'Try again once the operator has topped it up, or connect your own OpenRouter API key in Settings → Agents.', 'balance');
+    return new GenerationUnavailable(`${BRAND}'s OpenRouter balance has run out, not your credit: nothing was charged. ${OPERATORS_ALERTED} `
+      + 'Try again later, or connect your own OpenRouter API key in Settings → Agents.', 'balance');
   }
   if (response.status >= 400 && response.status < 500)
     return new GenerationRequestError(`OpenRouter: ${message || response.statusText}`, response.status === 404 ? 404 : 400, response.status);
@@ -481,7 +486,8 @@ export async function generationModels(kind: GenerationKind): Promise<Generation
 const unavailable = (error: unknown) => error instanceof TaskProviderUnavailable ? new GenerationUnavailable(error.message) : error;
 const providerFailure = (provider: TaskProviderId, error: unknown) => error instanceof TaskProviderError
   ? error.status === 402
-    ? new GenerationUnavailable(`${BRAND}'s ${TASK_PROVIDER_INFO[provider].name} balance has run out, not your credit: nothing was charged. Try again once the operator has topped it up.`, 'balance')
+    ? new GenerationUnavailable(`${BRAND}'s ${TASK_PROVIDER_INFO[provider].name} balance has run out, not your credit: nothing was charged. ${OPERATORS_ALERTED} `
+      + 'Try again later, or use another provider.', 'balance')
     : new GenerationRequestError(error.message, error.status)
   : error;
 
