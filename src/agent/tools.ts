@@ -144,7 +144,7 @@ const ATTACHMENT_SCHEMA = {
     target: { type: 'string', description: 'open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.' },
     command: { type: 'string', description: 'run: the shell command executed in your world.' },
     server: { type: 'boolean', description: 'run: a long-lived server (stream logs + Stop).' },
-    openUrls: { type: 'array', items: { type: 'string' }, description: 'run: URLs to open once it is up. A server names the address it serves, http://localhost:<port>/…: tavya opens it through a preview and frees that port before each start.' },
+    openUrls: { type: 'array', items: { type: 'string' }, description: 'run: URLs to open once it is up.' },
   },
   required: ['kind', 'label'],
 };
@@ -223,7 +223,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
               label: { type: 'string', description: 'Short button label.' },
               command: { type: 'string', description: 'run: the shell command executed in the world.' },
               server: { type: 'boolean', description: 'run: command is a long-lived server/watcher (stream logs + Stop).' },
-              openUrls: { type: 'array', items: { type: 'string' }, description: 'run: URLs to open once it is up. A server names the address it serves, http://localhost:<port>/…: tavya opens it through a preview and frees that port before each start.' },
+              openUrls: { type: 'array', items: { type: 'string' }, description: 'run: URLs to open once it is up.' },
               target: { type: 'string', description: 'open: a human-readable output (not source code), as a world-relative path or absolute URL.' },
             },
             required: ['kind', 'label'],
