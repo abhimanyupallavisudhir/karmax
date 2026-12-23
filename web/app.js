@@ -2907,7 +2907,7 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
       // with the default [[proj:tag:default]] / [[org:tag:default]]), so the user
       // sees (and can remove) what's inlined by default; [[ adds more.
       return `<div class="form-row" data-row="${esc(f.name)}">${label}${composerHtml({ field: ta, id: 'tf', mic: 'prompt',
-        tip: 'Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a Memory page.',
+        tip: COMPOSER_TIP,
         // Files picked in Files (Start a task with it…): the task is about them.
         inner: '<div class="img-chips attachment-chips file-ref-chips" id="tf-project-files" role="list" aria-label="Files this task is about" hidden></div>',
         after: `<div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Memory pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add Memory context" placeholder="type [[ to attach a Memory page, label, or folder"></textarea></div>` })}</div>`;
@@ -5594,13 +5594,51 @@ function formatAttachmentBytes(bytes) {
   return n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(n >= 10 * 1024 * 1024 ? 0 : 1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
 }
 
-function assertCanAttachFile(file, current) {
-  const maxFile = 25 * 1024 * 1024;
-  const maxPrompt = 50 * 1024 * 1024;
-  if (file.size > maxFile) throw new Error(`${file.name} is larger than the 25 MB file limit`);
-  if (current.length >= 8) throw new Error('A prompt can attach at most 8 files');
-  if (current.reduce((sum, ref) => sum + Number(ref.bytes || 0), 0) + file.size > maxPrompt)
-    throw new Error('Attached files would exceed the 50 MB prompt limit');
+// Where an attached file goes (wiki features/message-attachments). Nobody meets
+// a cap: a file that fits the message's limits travels with it, as always; one
+// over them (25 MB, or the 9th file, or past 50 MB in all) is uploaded into the
+// project's Files in resumable parts, and the message carries a reference.
+const INLINE_FILE_LIMITS = { bytes: 25 * 1024 * 1024, files: 8, total: 50 * 1024 * 1024 }; // src/store/attachments.ts
+const INLINE_IMAGES_MAX = 8; // MAX_IMAGES_PER_MESSAGE
+// `inline`: the files travelling with the message already (FileRefs, or uploads with `bytes`).
+function attachmentRoute(size, inline) {
+  const bytes = inline.reduce((sum, ref) => sum + Number(ref.bytes || 0), 0);
+  return size <= INLINE_FILE_LIMITS.bytes && inline.length < INLINE_FILE_LIMITS.files && bytes + size <= INLINE_FILE_LIMITS.total ? 'inline' : 'data';
+}
+// A file kept in Files: its chip opens it there.
+function keptInFiles(ref) { return !!ref?.data?.path; }
+function keptFileHref(ref) { return filesRoute(ref.data.projectId, ref.data.path, ''); }
+
+// A large file into the project's Attachments, in resumable parts (web/resumable-upload.js:
+// progress, a dropped connection resumed, ✕ gives it up); the reference the message carries.
+// Choosing the same file again after a reload goes on from what the server has.
+const ATTACHMENT_UPLOADS_STORE = 'tavya.attachmentUploads.v1';
+async function postAttachmentToData(file, projectId, upload) {
+  const R = resumableEngine();
+  const records = R.records(ATTACHMENT_UPLOADS_STORE);
+  const key = [projectId, file.name, file.size, file.lastModified].join('\n');
+  const controller = new AbortController();
+  upload.abort = () => {
+    controller.abort();
+    records.forget(key);
+    if (upload.location) dropFileUpload(projectId, upload.location.split('/').pop());
+  };
+  const id = await R.send({ file, request: tusRequest, signal: controller.signal, isReadable: fileReadable,
+    location: upload.location = records.all().find((record) => record.key === key)?.location || null,
+    gone: () => { records.forget(key); upload.location = null; },
+    onProgress: (at) => paintUploadProgress(upload, file.size ? at / file.size : 1),
+    onState: (state) => paintUploadState(upload, state),
+    create: async (abort) => {
+      const made = await tusRequest('POST', `/api/projects/${encodeURIComponent(projectId)}/attachments/uploads`, { headers: { 'upload-length': String(file.size),
+        'upload-metadata': R.metadataHeader({ filename: file.name || 'attachment', type: file.type }) }, signal: abort });
+      if (made.status !== 201) throw R.refused(made);
+      upload.location = made.header('location');
+      records.remember({ key, location: upload.location, at: Date.now() });
+      return { location: upload.location, answer: made };
+    } });
+  const ref = await api(`/api/projects/${encodeURIComponent(projectId)}/attachments`, { method: 'POST', body: JSON.stringify({ upload: id }) });
+  records.forget(key);
+  return ref;
 }
 
 // Uploads in flight, per attachment list (a form's `images`, or a follow-up
@@ -5621,9 +5659,19 @@ function paintUploadProgress(upload, fraction) {
     chip.querySelector('[role="progressbar"]')?.setAttribute('aria-valuenow', String(Math.round(fraction * 100)));
   });
 }
+// A resumable upload waiting on its connection: its chip says so (its tooltip), and goes on by itself.
+const UPLOAD_STATE_TITLE = { retrying: 'Reconnecting…', offline: 'Offline: goes on when you’re back', waiting: 'Waiting to go on…', paused: 'Paused' };
+function paintUploadState(upload, state) {
+  upload.waiting = UPLOAD_STATE_TITLE[state] || '';
+  document.querySelectorAll(`[data-upload="${upload.key}"]`).forEach((chip) => {
+    if (upload.waiting) chip.title = upload.waiting; else chip.removeAttribute('title');
+    chip.classList.toggle('upload-waiting', !!upload.waiting);
+  });
+}
 
 function pendingAttachmentChip(upload) {
-  const attrs = `data-upload="${upload.key}" data-state="${upload.progress == null ? 'preparing' : 'uploading'}" style="--progress:${upload.progress ?? 0}"`;
+  const attrs = `data-upload="${upload.key}" data-state="${upload.progress == null ? 'preparing' : 'uploading'}" style="--progress:${upload.progress ?? 0}"${
+    upload.waiting ? ` title="${esc(upload.waiting)}"` : ''}`;
   const ring = `<span class="upload-ring" role="progressbar" aria-label="Uploading ${esc(upload.name)}" aria-valuemin="0" aria-valuemax="100"${
     upload.progress == null ? '' : ` aria-valuenow="${Math.round(upload.progress * 100)}"`}></span>`;
   const cancel = (cls) => `<button class="${cls}" data-cancel="${upload.key}" title="Cancel upload">✕</button>`;
@@ -5640,9 +5688,11 @@ function renderAttachmentChips(container, images = [], files = [], onChange, pro
       (ref, i) =>
         `<span class="img-chip" title="${esc(ref.mediaType)} · ${formatAttachmentBytes(ref.bytes)}"><img src="${esc(attachmentPreviews.get(ref.id) || attachmentUrl(ref.id, undefined, projectId))}" alt="attachment"/><button class="img-chip-x" data-i="${i}" title="Remove">✕</button></span>`,
     )
-    .join('') + files.map((ref, i) =>
-      `<span class="file-chip" title="${esc(ref.mediaType)} · ${formatAttachmentBytes(ref.bytes)}"><span class="file-chip-icon" aria-hidden="true">${ICON.form}</span><span class="file-chip-name">${esc(ref.name)}</span><span class="file-chip-size">${formatAttachmentBytes(ref.bytes)}</span><button class="file-chip-x" data-file-i="${i}" title="Remove ${esc(ref.name)}">✕</button></span>`,
-    ).join('') + pending.map(pendingAttachmentChip).join('');
+    .join('') + files.map((ref, i) => {
+      const name = keptInFiles(ref) ? `<a class="file-chip-name" href="${esc(keptFileHref(ref))}" target="_blank" rel="noopener">${esc(ref.name)}</a>`
+        : `<span class="file-chip-name">${esc(ref.name)}</span>`;
+      return `<span class="file-chip" title="${esc(keptInFiles(ref) ? `In Files: ${ref.data.path}` : ref.mediaType)} · ${formatAttachmentBytes(ref.bytes)}"><span class="file-chip-icon" aria-hidden="true">${ICON.form}</span>${name}<span class="file-chip-size">${formatAttachmentBytes(ref.bytes)}</span><button class="file-chip-x" data-file-i="${i}" title="Remove ${esc(ref.name)}">✕</button></span>`;
+    }).join('') + pending.map(pendingAttachmentChip).join('');
   container.style.display = images.length || files.length || pending.length ? 'flex' : 'none';
   container.querySelectorAll('.img-chip-x[data-i]').forEach((b) =>
     b.addEventListener('click', () => {
@@ -5688,15 +5738,10 @@ if (typeof window !== 'undefined') window.addEventListener('beforeunload', (even
 // go one at a time, so they arrive in the order given. `projectId` may be a
 // promise (Ask's project, still being read).
 function attachToPrompt(file, { images, files, onChange, projectId, fromClipboard }) {
-  const image = !!file.type?.startsWith('image/');
-  try {
-    if (!image) assertCanAttachFile(file, [...files, ...pendingAttachments(images).filter((upload) => !upload.image)]);
-  } catch (error) {
-    toast(error.message, true);
-    return;
-  }
   const list = attachmentUploads.get(images) || [];
   attachmentUploads.set(images, list);
+  // An image goes as one while the message has room for it (8); else as a file.
+  const image = !!file.type?.startsWith('image/') && images.length + list.filter((entry) => entry.image).length < INLINE_IMAGES_MAX;
   const upload = { key: `upload-${++attachmentUploadSeq}`, image, name: file.name || (image ? 'image' : 'attachment'),
     bytes: file.size, progress: null, preview: image ? URL.createObjectURL(file) : null };
   const previous = list.at(-1)?.done ?? Promise.resolve();
@@ -5705,18 +5750,25 @@ function attachToPrompt(file, { images, files, onChange, projectId, fromClipboar
     let kept = null;
     try {
       if (upload.cancelled) return;
-      const body = image ? await compactImage(file, fromClipboard) : file;
+      let body = image ? await compactImage(file, fromClipboard) : file;
       const project = await projectId;
       if (upload.cancelled) return;
+      // A picture still over the image limit goes as an ordinary file, with the original bytes.
+      const asImage = image && body.size <= IMAGE_LIMIT_BYTES;
+      if (!asImage) body = file;
+      // One at a time, so what travels with the message is known exactly here.
+      const route = asImage ? 'image' : attachmentRoute(body.size, files.filter((ref) => !keptInFiles(ref)));
       upload.bytes = body.size;
+      upload.route = route;
       paintUploadProgress(upload, 0);
-      const ref = await postAttachment(image ? 'attachments' : 'files', body, project, upload);
+      const ref = route === 'data' ? await postAttachmentToData(body, project, upload)
+        : await postAttachment(route === 'image' ? 'attachments' : 'files', body, project, upload);
       if (upload.cancelled) return;
-      if (image) {
+      if (route === 'image') {
         kept = body === file ? upload.preview : URL.createObjectURL(body);
         attachmentPreviews.set(ref.id, kept);
       }
-      (image ? images : files).push(ref);
+      (route === 'image' ? images : files).push(ref);
     } catch (error) {
       if (!upload.cancelled) toast(error.message, true);
     } finally {
@@ -5786,7 +5838,7 @@ function wireAttachmentPicker(input, getImages, getFiles, onChange, projectOf = 
 // chosen with Attach files, as chips (a preview, progress while uploading, ✕);
 // the mic; Enter is a new line and ⌘/Ctrl+Enter sends. One markup and one
 // wiring, so the three cannot drift apart again.
-const COMPOSER_TIP = 'Drop or paste files here (25 MB each, 50 MB per message). Type [[ to add a Memory page.';
+const COMPOSER_TIP = 'Drop or paste files of any size here: large ones are kept in the project’s Files. Type [[ to add a Memory page.';
 // `field`: its textarea's HTML; `id`: ids for the chips and file input (`<id>-chips`,
 // `<id>-files`); `mic`: the dictation key; `buttons`: the end of its bottom row
 // (Send); `inner`: between the text and the chips; `after`: below the bottom row.
@@ -5842,10 +5894,11 @@ function renderMessageImages(images) {
     .join('')}</div>`;
 }
 
+// A file kept in Files (too big to travel with the message) opens there; the rest download.
 function renderMessageFiles(files) {
   if (!files?.length) return '';
   return `<div class="msg-files">${files.map((ref) =>
-    `<a class="msg-file" href="${attachmentUrl(ref.id, ref.name)}"><span aria-hidden="true">${ICON.form}</span><span>${esc(ref.name)}</span><small>${formatAttachmentBytes(ref.bytes)}</small></a>`,
+    `<a class="msg-file" href="${esc(keptInFiles(ref) ? keptFileHref(ref) : attachmentUrl(ref.id, ref.name))}"${keptInFiles(ref) ? ` title="In Files: ${esc(ref.data.path)}"` : ''}><span aria-hidden="true">${ICON.form}</span><span>${esc(ref.name)}</span><small>${formatAttachmentBytes(ref.bytes)}</small></a>`,
   ).join('')}</div>`;
 }
 
@@ -13781,7 +13834,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             ${promptField ? '' : `<div class="form-row" data-row="__images">
               <div class="label-row"><label>Attachments</label></div>
               <div class="img-chips attachment-chips" id="tf-chips" style="display:none"></div>
-              <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input id="tf-files" type="file" multiple hidden></label>${policyTip('Drop files into a field above, or choose up to 8 (25 MB each, 50 MB in all).')}</div>
+              <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input id="tf-files" type="file" multiple hidden></label>${policyTip('Drop files of any size into a field above, or choose them: large ones are kept in the project’s Files.')}</div>
             </div>`}
             ${judgeForm ? '' : `<section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>`}
             ${templateEdit || judgeForm ? '' : avatarSectionTag}
@@ -20036,7 +20089,7 @@ function conversationPane(v, t) {
     ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
         field: `<textarea class="followup-input" data-fit-key="followup:${esc(v.taskId)}/${esc(t.role)}"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
-        tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files here (25 MB each, 50 MB per message).`,
+        tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files of any size here: large ones are kept in the project’s Files.`,
         mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
         buttons: `${t.shared ? composerStopHtml(v, draft.text, `${v.taskId}/${t.role}`) : ''}
               <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a fork (a new task that remembers this one).` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
@@ -23692,7 +23745,7 @@ function focusStatusReplyOrigin(where, itemId) {
     || statusStopByKey(where === 'tab' ? scope?.querySelector('#todo-ov-list') : scope, itemId))?.focus({ preventScroll: true });
 }
 const statusReplyDraftKey = (taskId, itemId) => `${taskId}/status:${itemId}`;
-const STATUS_REPLY_ATTACH_TIP = 'Attach files, or drop or paste them here (25 MB each, 50 MB per message)';
+const STATUS_REPLY_ATTACH_TIP = 'Attach files of any size, or drop or paste them here';
 // The item's reply box when it is open here, else its "Sent" moment.
 function statusReplyHtml(v, item, where) {
   const open = S.statusReply;

@@ -164,8 +164,10 @@ import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projec
 import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileChangeVia, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { RESUMABLE_OFF, ResumableUploads, UploadError } from '../world/resumable-uploads.js';
 import { LinkUploads, linkActor } from './link-uploads.js';
+import { MAY_NOT_ATTACH, MessageAttachments, NO_DATA_HERE } from '../platform/message-attachments.js';
 import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength, uploadMetadataHeader } from './tus.js';
-import type { FileUploadRow } from '../store/file-uploads.js';
+import { getFileUpload, type FileUploadRow } from '../store/file-uploads.js';
+import { messageAttachmentsData } from '../domain/message-attachments.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { nativeReads } from '../world/restic-native/index.js';
 import { FILE_LINKS_OFF, LinkUnavailable, createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
@@ -708,6 +710,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // Changing Files: who may write where (a task's world, a branch) is decided there.
   if (/^\/api\/projects\/[^/]+\/files\/(?:changes|uploads(?:\/[^/]+)?|plan)$/.test(p)) return 'repository:read';
   if (/^\/api\/tasks\/[^/]+\/file-location$/.test(p)) return 'task:read';
+  // A message's large file kept in the project's Attachments (wiki features/message-attachments): whoever may
+  // write a message or a task there, decided in the handler (mayAttachToData).
+  if (/^\/api\/projects\/[^/]+\/attachments(?:\/uploads)?$/.test(p)) return 'task:read';
   // Another task's files: whoever may read its conversation, decided in the service (a task it cannot see answers as none).
   if (/^\/api\/tasks\/[^/]+\/files(?:\/read|\/search)?$/.test(p) && read) return 'none';
   // A task's Notes: a page of its project's wiki, read and written by the wiki's own rule in the service.
@@ -7904,8 +7909,33 @@ export class Gateway {
           return void res.end();
         }
         // A part is a data write: whoever may no longer change the project's data is answered as a stranger is.
-        const writes = uploadMethod === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok : true;
+        // A message's large attachment: whoever may still attach one (it adds a file, never changes one).
+        const writes = uploadMethod === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok
+          || (await this.attachmentUpload(id, projectId) && await this.mayAttachToData(session.apiToken, projectId)) : true;
         return this.resumableUploadRequest(req, res, uploadMethod, projectId, id, writes ? principal : '');
+      }
+      // A large file for a message (wiki features/message-attachments): uploaded resumably into the project's
+      // Attachments, then made the reference the message carries.
+      const attachmentUploads = p.match(/^\/api\/projects\/([^/]+)\/attachments\/uploads$/);
+      if (attachmentUploads && (method === 'POST' || method === 'OPTIONS')) {
+        if (method === 'OPTIONS') { res.writeHead(204, TUS_OPTIONS); return void res.end(); }
+        return this.createAttachmentUpload(req, res, attachmentUploads[1]!, session, callerIdentity);
+      }
+      const attachmentFinish = p.match(/^\/api\/projects\/([^/]+)\/attachments$/);
+      if (attachmentFinish && method === 'POST') {
+        const projectId = attachmentFinish[1]!;
+        if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        if (!(await this.mayAttachToData(session.apiToken, projectId))) return this.json(res, 403, { error: MAY_NOT_ATTACH });
+        const body = await this.body(req);
+        if (typeof body.upload !== 'string' || !body.upload) return this.json(res, 400, { error: 'upload must name a finished upload' });
+        const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
+        try {
+          return this.json(res, 200, await this.messageAttachments().finish(body.upload, principal, projectId, actorPrincipal(callerIdentity.actor)));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, error instanceof UploadError ? error.status : error instanceof StorageQuotaError ? 507 : error instanceof FileNotFoundError ? 404
+            : error instanceof FileAccessError ? 403 : 502, { error: message });
+        }
       }
       // Where uploads are best kept: Git, data or a secret (the upload dialog's recommendation).
       const filePlan = p.match(/^\/api\/projects\/([^/]+)\/files\/plan$/);
@@ -17204,6 +17234,81 @@ export class Gateway {
       // Nothing about the project's own layout or failures beyond this link: data its creator no longer reads is as nothing.
       return this.json(res, error instanceof FileNotFoundError || error instanceof FileAccessError ? 404 : 502,
         { error: error instanceof FileNotFoundError || error instanceof FileAccessError ? 'Nothing there' : 'Couldn’t read this file right now.' });
+    }
+  }
+
+  /** Large files attached to messages, kept in the project's Files (src/platform/message-attachments.ts). */
+  private messageAttachmentsService?: MessageAttachments;
+  private messageAttachments(): MessageAttachments {
+    const view = { kind: 'default' } as const;
+    return this.messageAttachmentsService ??= new MessageAttachments({
+      store: this.deps.store,
+      uploads: () => this.resumableUploads(),
+      storageLocationFor: async (organizationId) => this.deps.resources?.storageLocationFor(organizationId),
+      exists: async (projectId, where) => Boolean(await this.projectFiles().stat(projectId, where, { data: true, view }).catch(() => undefined)),
+      names: async (projectId, folder) => {
+        const node = await this.projectFiles().stat(projectId, folder, { data: true, view }).catch(() => undefined);
+        return new Set(node?.kind === 'directory' ? (node.entries ?? []).map((entry) => entry.name) : []);
+      },
+      identity: async (projectId, where) => {
+        const node = await this.projectFiles().stat(projectId, where, { data: true, view }).catch(() => undefined);
+        return node?.kind === 'file' ? node.version : undefined;
+      },
+      write: async (projectId, where, stored, actor) => {
+        const result = await this.fileChanges(() => actor, 'files').apply(projectId, view, [{ op: 'write', path: where, source: '', stored, expect: null }],
+          { name: BRAND, email: `${BRAND}@localhost` }, { data: true, mayCommit: async () => false, mayKeep: async () => true });
+        this.filesActivity().forgetLayout(projectId);
+        await this.filesChanged([projectId]);
+        return result.revisions?.[stored.attachmentId];
+      },
+      used: async (upload) => { await this.deps.resources?.usedUpload(upload); },
+    });
+  }
+
+  /** Whether the caller may attach a large file in this project: who may message its tasks or start one, or change its data. */
+  private async mayAttachToData(token: string, projectId: string): Promise<boolean> {
+    for (const capability of ['task:conversation:message', 'task:signal', 'task:create', 'project:settings:write'] as const)
+      if ((await this.authz.check(token, capability, { projectId })).ok) return true;
+    return false;
+  }
+
+  /** Whether a resumable upload goes into the project's Attachments (a message's large file). */
+  private async attachmentUpload(id: string, projectId: string): Promise<boolean> {
+    const upload = await getFileUpload(this.deps.store.db, id);
+    if (!upload || upload.projectId !== projectId) return false;
+    return messageAttachmentsData(await this.deps.store.getResourceAttachment(upload.attachmentId));
+  }
+
+  /** `POST /api/projects/:id/attachments/uploads` with `Tus-Resumable`: a large file for a message, uploaded resumably into the
+   * project's Attachments (`Upload-Metadata: filename, type?`); its parts go to the `Location` answered, as Files' uploads do. */
+  private async createAttachmentUpload(req: http.IncomingMessage, res: http.ServerResponse, projectId: string, session: Session,
+    callerIdentity: { actor: Parameters<typeof actorPrincipal>[0] }): Promise<void> {
+    const tus = { 'tus-resumable': '1.0.0', 'cache-control': 'no-store' };
+    const refuse = (status: number, error: string) => { res.writeHead(status, { ...tus, 'content-type': 'application/json' }); res.end(JSON.stringify({ error })); };
+    if (req.headers['tus-resumable'] !== '1.0.0') { res.writeHead(412, { ...tus, 'tus-version': '1.0.0' }); return void res.end(); }
+    req.resume();
+    const length = uploadLength(req.headers['upload-length']);
+    if (length === undefined) return refuse(400, 'Upload-Length must say the file’s size in bytes.');
+    const metadata = parseUploadMetadata(req.headers['upload-metadata']);
+    if (!metadata) return refuse(400, 'Upload-Metadata must be key base64value pairs, separated by commas.');
+    if (!metadata.filename?.trim()) return refuse(400, 'Upload-Metadata must name the file: filename.');
+    const project = await this.deps.store.getProject(projectId);
+    if (!project?.organizationId) return refuse(404, 'project not found');
+    if (!(await this.mayAttachToData(session.apiToken, projectId))) return refuse(403, MAY_NOT_ATTACH);
+    if (!this.deps.resources) return refuse(501, NO_DATA_HERE);
+    if (!nativeReads()) return refuse(503, RESUMABLE_OFF);
+    const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
+    try {
+      const upload = await this.messageAttachments().create({ organizationId: project.organizationId, projectId, principal,
+        name: metadata.filename, ...(metadata.type ? { mediaType: metadata.type } : {}), size: Number(length) });
+      await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.upload.create', `project:${projectId}`,
+        { upload: upload.id, path: upload.path, size: upload.size, attachment: true });
+      res.writeHead(201, { ...tus, location: `/api/projects/${encodeURIComponent(projectId)}/files/uploads/${upload.id}`, 'upload-offset': '0',
+        'upload-expires': new Date(upload.expiresAt).toUTCString(), 'content-type': 'application/json' });
+      res.end(JSON.stringify({ upload: upload.id, offset: 0, size: upload.size, expiresAt: upload.expiresAt, path: upload.path }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      refuse(error instanceof UploadError ? error.status : error instanceof StorageQuotaError ? 507 : 502, message);
     }
   }
 

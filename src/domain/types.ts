@@ -1732,12 +1732,18 @@ export interface ImageRef {
  * humans while the hash keeps storage deduplicated and immutable.
  */
 export interface FileRef {
-  /** Content hash (sha256, hex) — also the storage filename stem. */
+  /** Content hash (sha256, hex) — also the storage filename stem. A file kept in Files (`data`): a hash of where it is. */
   id: string;
   /** Sanitized basename supplied by the uploader. */
   name: string;
   mediaType: string;
   bytes: number;
+  /**
+   * A file too big to travel with a message, kept in the project's Files instead
+   * (src/domain/message-attachments.ts): where it is. Its bytes are never copied
+   * into a world by themselves; the agent fetches it with `tavya-data get <path>`.
+   */
+  data?: import('./message-attachments.js').DataFileLocation;
 }
 
 export interface Message {
