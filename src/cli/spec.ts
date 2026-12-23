@@ -183,7 +183,7 @@ export const COMMANDS: CommandSpec[] = [
     { name: 'open', about: 'Open it in the browser', args: [task()] },
     { name: 'logs', aliases: ['events'], about: 'Its events', args: [task()], flags: [{ name: 'follow', short: 'f', about: 'Keep following' }] },
     { name: 'say', aliases: ['message'], about: 'Send its agent a message', args: [task(), { name: 'message', value: 'text', rest: true }], flags: [agent, role] },
-    { name: 'confirm', about: 'Confirm its Review (it lands)', args: [task()] },
+    { name: 'confirm', about: 'Confirm its Review (it lands)', args: [task()], flags: [attempt] },
     { name: 'cancel', about: 'Cancel it', args: [task()] },
     { name: 'retry', about: 'Retry a failed step', args: [task()] },
     { name: 'rename', about: 'Rename it', args: [task(), { name: 'title', value: 'text', rest: true }], flags: [{ name: 'title', value: 'text', about: 'Its title' }] },

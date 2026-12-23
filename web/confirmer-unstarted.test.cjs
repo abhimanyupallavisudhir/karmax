@@ -1,7 +1,7 @@
 // Who reviews a task can be changed in its form until it has started: a draft,
 // a task waiting for its trigger, or a series (only its runs work, each with
-// its own copy of the route). Once any attempt runs, the shared route is
-// changed on the running attempt's page instead (#976).
+// its own copy of the route). Each attempt has its own route: once it runs,
+// it is changed on its page instead (#976, xatra #17).
 // Run: node web/confirmer-unstarted.test.cjs
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -19,5 +19,6 @@ assert.equal(taskUnstarted({ triggerState: 'armed' }), true); // waiting for its
 assert.equal(taskUnstarted({ triggerState: 'fired' }), false);
 assert.equal(taskUnstarted({}), false); // queued or running
 assert.equal(taskUnstarted(undefined), false);
-assert.match(src, /confirmerFrozen = !!draft\?\.id\s*&& !!formAttemptGroup\?\.attempts\?\.some\(\(a\) => !taskUnstarted\(a\.params\)\)/);
+// Its own route (SPEC §13.1): another attempt running never freezes it (xatra #17).
+assert.match(src, /confirmerFrozen = !!draft\?\.id && !taskUnstarted\(draft\.params\);/);
 console.log('confirmer of an unstarted task: ok');

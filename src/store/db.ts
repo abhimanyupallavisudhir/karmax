@@ -291,6 +291,15 @@ function conversationSupersedes(stored: string, reference: string): boolean {
 const LIFECYCLE_CONVERSATION = 'lifecycle-';
 const isLifecycleConversation = (reference: string) => reference.startsWith(LIFECYCLE_CONVERSATION);
 
+/** Whether an attempt merged any of its pull requests or landing participants
+ * (a cancel after a partial landing keeps what landed). */
+function landedAnything(view: TaskView | undefined): boolean {
+  if (!view) return false;
+  if (view.pr?.merged || view.prs?.some((pr) => pr?.merged)) return true;
+  const participants = (view as { landing?: { participants?: Record<string, { state?: string }> } }).landing?.participants;
+  return Object.values(participants ?? {}).some((participant) => participant?.state === 'merged');
+}
+
 /** A task's accepted publication position plus the runs it has moved past. */
 interface ViewOrderState { runId: string; seq: number; revision: number; retired: string[] }
 /** Runs a task replaces are few; remember enough to outlast a straggler. */
@@ -5755,7 +5764,7 @@ export class Store {
     (await this.lockIntent(t.intentId));
     (await this.db.exec('BEGIN IMMEDIATE'));
     try {
-      let group = (await this.attemptGroup(t.intentId))!;
+      let group = (await this.releaseCancelledCommitment(t.intentId))!;
       if (!group.committedAttemptId) {
         const choice = (await this.kvGet(`attempt-choice:${taskId}`)) ?? (await this.otherAttemptsDefault(taskId));
         const policy = choice === 'cancel' ? 'cancel' : 'keep';
@@ -5776,6 +5785,25 @@ export class Store {
     }
   
     });
+  }
+
+  /**
+   * The Merge commitment belongs to an attempt that may still land. One cancelled
+   * before it landed anything holds it for nothing: under Cancel every other
+   * attempt was refused for good, and no attempt could be added (SPEC §13.1). So
+   * it is released, with its Keep/Cancel choice, and the next attempt to reach
+   * Merge commits. A failed attempt keeps it: Retry may still land it.
+   * Call under the intent's lock; returns the group as it now is.
+   */
+  private async releaseCancelledCommitment(intentId: string) {
+    const group = (await this.attemptGroup(intentId));
+    const committed = group?.committedAttemptId ? group.attempts.find((a) => a.id === group.committedAttemptId) : undefined;
+    if (!group?.committedAttemptId || (committed && (committed.lastView?.status !== 'cancelled' || landedAnything(committed.lastView))))
+      return group;
+    (await this.db.prepare('UPDATE task_intents SET committedAttemptId=NULL WHERE id=? AND committedAttemptId=?')
+      .run(intentId, group.committedAttemptId));
+    (await this.kvDelete(`attempt-policy:${intentId}`));
+    return (await this.attemptGroup(intentId));
   }
 
   async markDraftSuperseded(taskId: string, winnerId: string) {
@@ -5818,7 +5846,7 @@ export class Store {
     return this.db.transaction(async () => {
     (await this.lockIntent(intentId));
 
-    const g = (await this.attemptGroup(intentId));
+    const g = (await this.releaseCancelledCommitment(intentId));
     if (!g || (g.committedAttemptId && g.otherAttempts !== 'keep')) return;
     // Preserve manual selection while healthy. Kept alternatives may also take
     // over from a failed/cancelled principal after admission, without changing policy.
@@ -5831,32 +5859,51 @@ export class Store {
   }
 
   /**
-   * Write the shared Review route of a logical task. It is shared across attempts
-   * (activities/core.ts) — never per-attempt — so this is the only writer.
-   *
-   * The unstarted-only guard exists because the *task form* has no idea whether a live
-   * attempt's gate has already played; one that has not started (a draft, a task
-   * waiting for its trigger, a series, whose runs each copy the route) has none. `inFlight` is the caller (KarmaxApi.updateParams)
-   * saying the live workflow itself accepted the edit, which means it authoritatively
-   * had not consumed the route yet: the route is `untilUsed`, not `queue` (SPEC §4.5/§5.5).
+   * The Review route an attempt plays: its own (`params[field]`), else the
+   * route its task was created with (`task_intents.confirmer`) — SPEC §13.1.
    */
-  async setIntentConfirmer(intentId: string, field: string, confirmer: unknown, opts?: { inFlight?: boolean }) {
-    return this.db.transaction(async () => {
-    // Whether every attempt is still unstarted is decided under their rows.
-    if (this.db.dialect === 'postgres') (await this.db.prepare('SELECT id FROM tasks WHERE intentId = ? ORDER BY id FOR UPDATE').all(intentId));
-    (await this.lockIntent(intentId));
+  async attemptConfirmer(taskId: string, field: string): Promise<unknown> {
+    const task = (await this.getTask(taskId));
+    if (task && task.params?.[field] !== undefined) return task.params[field];
+    return (await this.attemptGroup(taskId))?.confirmer;
+  }
 
-    const attempts = (await this.attemptsOf(intentId));
+  /**
+   * Write ONE attempt's Review route; the only writer. A route is a decision
+   * about the attempt it is set on (SPEC §13.1): removing the steps of attempt 2
+   * must land attempt 2 and nothing else. It was shared and pushed into every
+   * live attempt, so attempt 1, waiting at its Review gate, found no step left,
+   * auto-confirmed and took the task's Merge commitment (xatra #17, 2026-12-23).
+   * A new attempt copies the route of the attempt it is made from; the task's
+   * snapshot (`task_intents.confirmer`) follows its only attempt and is what an
+   * attempt without a route of its own plays.
+   *
+   * The unstarted-only guard exists because the *task form* has no idea whether
+   * this attempt's gate has already played; one that has not started (a draft, a
+   * task waiting for its trigger, a series, whose runs each copy the route) has
+   * none. `inFlight` is the caller (KarmaxApi.updateParams) saying the attempt's
+   * live workflow itself accepted the edit, which means it authoritatively had
+   * not consumed the route yet: the route is `untilUsed`, not `queue` (SPEC §4.5/§5.5).
+   */
+  async setAttemptConfirmer(taskId: string, field: string, confirmer: unknown, opts?: { inFlight?: boolean }) {
+    return this.db.transaction(async () => {
+    const found = (await this.getTask(taskId));
+    if (!found) throw new Error(`no task ${taskId}`);
+    (await this.lockTask(taskId));
+    const intentId = found.intentId ?? found.id;
+    (await this.lockIntent(intentId));
+    const task = (await this.getTask(taskId))!;
     const group = (await this.attemptGroup(intentId));
-    if (!opts?.inFlight && attempts.some((a) => !taskUnstarted(a.params))) {
+    if (!opts?.inFlight && !taskUnstarted(task.params)) {
       // Full-form replacement includes disabled controls too. Re-sending the
-      // existing shared value is harmless; only an actual divergence is locked.
-      if (JSON.stringify(group?.confirmer) === JSON.stringify(confirmer)) return;
-      throw new Error('the confirmer is shared; edit it on the task page while its Review gate is still open');
+      // route it already has is harmless; only an actual change is locked.
+      const current = task.params?.[field] !== undefined ? task.params[field] : group?.confirmer;
+      if (JSON.stringify(current) === JSON.stringify(confirmer)) return;
+      throw new Error('this attempt has started: change its Review route on its page while its Review is still open');
     }
-    (await this.db.prepare('UPDATE task_intents SET confirmer=? WHERE id=?').run(JSON.stringify(confirmer), intentId));
-    for (const a of attempts) (await this.patchTaskParams(a.id, { [field]: confirmer }));
-  
+    (await this.patchTaskParams(taskId, { [field]: confirmer }));
+    if (!group || group.attempts.every((attempt) => attempt.id === taskId))
+      (await this.db.prepare('UPDATE task_intents SET confirmer=? WHERE id=?').run(JSON.stringify(confirmer), intentId));
     });
   }
 
