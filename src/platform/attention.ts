@@ -2,7 +2,7 @@ import type { Store } from '../store/db.js';
 import { asksAnAuthorizer } from '../domain/authorizer-hold.js';
 import {
   agentReviews, askSignature, CAUSES, conversationalTask, failureCause, judged, JUDGE_HOLD_MS, JUDGE_MAX_TRIES, JUDGE_PROMPT, judgeInput,
-  judgeOutage, parseJudgment, sameAsk, saysAgentWasWrong, TOUCH_KINDS, TOUCH_KIND_NAMES, TOUCH_MERGE_MS, touchDetail, UNJUDGED, verdictOf,
+  judgeOutage, JudgeUnpaid, parseJudgment, sameAsk, saysAgentWasWrong, TOUCH_KINDS, TOUCH_KIND_NAMES, TOUCH_MERGE_MS, touchDetail, UNJUDGED, verdictOf,
   type Cause, type JudgeStatus, type Judgment, type TouchKind, type Verdict,
 } from '../domain/attention.js';
 import {
@@ -13,6 +13,8 @@ import { taskRequests } from './task-asks.js';
 import { readOutcomes } from '../store/metrics.js';
 import { CONNECTION_PREFIX } from '../integrations/connection-requests.js';
 import type { RequestRecord } from '../domain/task-asks.js';
+import { ComputeCreditExhausted } from '../world/managed-compute.js';
+import { generate, GenerationUnavailable, type GenerationDeps } from '../agent/generation.js';
 
 /**
  * People's attention (wiki features/attention): the projector that turns the
@@ -427,7 +429,7 @@ export class AttentionLedger {
    * hour. Each organization's last success and failure are kept for the page
    * and the CEO's alerts: a judge that stops judging is never silent (#1627).
    */
-  async judge(ask: (organizationId: string, prompt: string, input: string) => Promise<string | undefined>,
+  async judge(ask: JudgeModel,
     { perOrganization = 40, batch = 20 }: { perOrganization?: number; batch?: number } = {}): Promise<number> {
     const since = this.now() - 90 * DAY;
     let judgedCount = 0;
@@ -445,10 +447,10 @@ export class AttentionLedger {
         let answer: string | undefined;
         try {
           answer = await ask(organizationId, JUDGE_PROMPT, judgeInput(items));
-          if (answer === undefined) { failure = 'The organization has no API key for its Explain model'; outage = true; noKey = true; }
         } catch (error) {
           failure = (error instanceof Error ? error.message : String(error)).slice(0, 300);
-          outage = judgeOutage(error);
+          noKey = error instanceof JudgeUnpaid;
+          outage = noKey || judgeOutage(error);
         }
         if (outage) break;
         const judgments = answer === undefined ? [] : parseJudgment(answer, items.length);
@@ -481,6 +483,36 @@ export class AttentionLedger {
 }
 
 const judgeStatusKey = (organizationId: string) => `attention:judge:${organizationId}`;
+
+/** One answer of the judge's model: `prompt` its instructions, `input` the touches. Throws JudgeUnpaid when nothing can pay. */
+export type JudgeModel = (organizationId: string, prompt: string, input: string) => Promise<string>;
+
+/** The model that judges touches no rule could: cheap, fast, and served by
+ * providers that keep no prompts (INCLUDED_MODEL_OPTIONS routes only to them). */
+export const JUDGE_MODEL = 'google/gemini-3.6-flash';
+
+/**
+ * The judge's model, paid as every other model call of an organization's
+ * own is (generate, the trigger gate): its own OpenRouter key, else its key
+ * on tavya's account, on its compute credit (a fraction of a cent a batch).
+ * Until tavya-error 51e958ea22ef12ab it read the retired Explain settings and
+ * agent account keys only, so every organization whose OpenRouter key was
+ * tavya's (13 of the 14 judged) stayed "no key" for good.
+ */
+export function attentionJudge(deps: GenerationDeps): JudgeModel {
+  return async (organizationId, prompt, input) => {
+    try {
+      const result = await generate(deps, organizationId, { kind: 'text', model: JUDGE_MODEL, system: prompt, prompt: input,
+        effort: 'low', maxTokens: 4000 });
+      return result.text ?? '';
+    } catch (error) {
+      if (error instanceof GenerationUnavailable && error.reason === 'no-key')
+        throw new JudgeUnpaid('Judging needs an OpenRouter API key: add one in Settings → Agents');
+      if (error instanceof ComputeCreditExhausted) throw new JudgeUnpaid(error.message);
+      throw error;
+    }
+  };
+}
 
 function parse(payload: string): Record<string, any> {
   try { return JSON.parse(payload) ?? {}; } catch { return {}; }

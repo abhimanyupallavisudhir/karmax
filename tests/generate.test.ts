@@ -26,6 +26,8 @@ import { TOOL_CAPABILITY } from '../src/platform/capabilities.js';
 import { createPlatformMcpServer, type PlatformOps } from '../src/platform/mcp.js';
 import { REMOTE_MCP_TOOLS } from '../src/platform/remote-mcp.js';
 import { MemoryWorldProvider } from '../src/world/memory.js';
+import { AttentionLedger, attentionJudge, JUDGE_MODEL } from '../src/platform/attention.js';
+import { touchesBetween } from '../src/store/attention.js';
 import type { World } from '../src/world/types.js';
 
 const PNG = Buffer.from('89504e470d0a1a0a-not-really-a-png');
@@ -40,6 +42,8 @@ const jobs = new Map<string, { status: string; polls: number; cost: number }>();
 let refuse: { status: number; message: string } | undefined;
 /** What the media APIs answer with (a test may make them large). */
 let imageBytes = PNG, videoBytes = MP4;
+/** What /chat/completions answers. */
+let chatReply = 'Four.';
 let server: http.Server;
 beforeAll(async () => {
   server = http.createServer((req, res) => {
@@ -91,7 +95,7 @@ beforeAll(async () => {
       }
       if (req.method === 'POST' && url === '/chat/completions') {
         if (spender) spender.usage += 0.0001;
-        return send(200, { choices: [{ message: { content: 'Four.' }, finish_reason: 'stop' }], usage: { cost: 0.0001 } });
+        return send(200, { choices: [{ message: { content: chatReply }, finish_reason: 'stop' }], usage: { cost: 0.0001 } });
       }
       if (req.method === 'POST' && url === '/audio/speech') {
         if (spender) spender.usage += 0.001;
@@ -124,7 +128,7 @@ afterAll(async () => { delete process.env.KARMAX_OPENROUTER_API_URL; await new P
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-  keys.clear(); jobs.clear(); calls.length = 0; refuse = undefined; imageBytes = PNG; videoBytes = MP4; resetMediaCaches(); resetQuoteCache();
+  keys.clear(); jobs.clear(); calls.length = 0; refuse = undefined; imageBytes = PNG; videoBytes = MP4; chatReply = 'Four.'; resetMediaCaches(); resetQuoteCache();
 });
 
 const T = Date.now();
@@ -567,5 +571,74 @@ describe('text', () => {
     expect(JSON.parse(await handler({ organization_id: 'org_1', kind: 'text', prompt: '2+2?', path: 'answer.md' })).saved).toEqual(['answer.md']);
     expect(await world.readFile('answer.md')).toBe('Four.');
     await expect(handler({ organization_id: 'org_1', kind: 'image', prompt: 'x' })).rejects.toThrow(/path is required/);
+  });
+});
+
+// tavya-error 51e958ea22ef12ab (2026-12-23): 13 of the 14 organizations the
+// attention judge ran for stayed "no API key for its Explain model" — every one
+// of them had tavya's OpenRouter key on its credit, which the judge, reading the
+// retired Explain settings and agent account keys only, never considered.
+describe('the attention judge', () => {
+  /** A follow-up no rule can judge, recorded as a touch. */
+  async function touch(f: Awaited<ReturnType<typeof fixture>>) {
+    const project = await f.store.createProject('Web', {}, f.organization.id);
+    const task = await f.store.createTask({ projectId: project.id, title: 'Copy', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'Copy' } as any });
+    const ts = Date.now() - 86_400_000;
+    await f.store.appendEvent({ taskId: task.id, type: 'conversation.message', ts, payload: {
+      role: 'do', message: { id: 'u1', role: 'user', text: 'Use the blue logo', ts, author: 'user:owner', authorLabel: 'Owner' } } });
+    const ledger = new AttentionLedger(f.store);
+    await ledger.project();
+    return ledger;
+  }
+  const touches = async (f: Awaited<ReturnType<typeof fixture>>) => touchesBetween(f.store.db, f.organization.id, 0, Number.MAX_SAFE_INTEGER);
+
+  it('judges on the organization\'s key on tavya\'s account, with private routing, booked to its credit', async () => {
+    const f = await fixture();
+    const ledger = await touch(f);
+    chatReply = '1 taste 0.7';
+    expect(await ledger.judge(attentionJudge(f.deps))).toBe(1);
+    expect((await touches(f)).map((t) => [t.cause, t.judgedBy])).toEqual([['taste', 'model']]);
+    expect(mediaCalls()[0]).toMatchObject({ path: '/chat/completions', auth: 'Bearer sk-or-hash1',
+      body: { model: JUDGE_MODEL, provider: { zdr: true }, messages: [{ role: 'system' }, { role: 'user', content: expect.stringMatching(/Use the blue logo/) }] } });
+    expect((await computeCredit(f.store, f.organization.id)).byProvider).toEqual([{ provider: 'openrouter', usedMicros: 200, seconds: 0 }]);
+    expect(await ledger.judgeStatus(f.organization.id)).toMatchObject({ okAt: expect.any(Number) });
+  });
+
+  it('prefers the organization\'s own OpenRouter key, spending no credit', async () => {
+    const f = await fixture({ ownKey: true });
+    const ledger = await touch(f);
+    chatReply = '1 direction 0.6';
+    expect(await ledger.judge(attentionJudge(f.deps))).toBe(1);
+    expect(mediaCalls()[0]).toMatchObject({ path: '/chat/completions', auth: 'Bearer sk-or-own' });
+    expect((await computeCredit(f.store, f.organization.id)).byProvider).toEqual([]);
+  });
+
+  it('says calmly when nothing can pay, and holds the organization without a strike against its touches', async () => {
+    const f = await fixture({ included: false, credit: false });
+    const ledger = await touch(f);
+    expect(await ledger.judge(attentionJudge(f.deps))).toBe(0);
+    expect(await ledger.judgeStatus(f.organization.id)).toMatchObject({ noKey: true, heldUntil: expect.any(Number),
+      error: expect.stringMatching(/OpenRouter API key/) });
+    expect((await touches(f)).map((t) => t.judgeTries ?? 0)).toEqual([0]);
+    expect(mediaCalls()).toEqual([]);
+  });
+
+  it('reads a key OpenRouter refuses, or tavya\'s own balance running out, as an outage of the judge, not of the touches', async () => {
+    const f = await fixture({ ownKey: true });
+    const ledger = await touch(f);
+    refuse = { status: 401, message: 'User not found.' };
+    expect(await ledger.judge(attentionJudge(f.deps))).toBe(0);
+    const refused = await ledger.judgeStatus(f.organization.id);
+    expect(refused).toMatchObject({ error: expect.stringMatching(/User not found/), heldUntil: expect.any(Number) });
+    expect(refused.noKey).toBeUndefined();
+    expect((await touches(f)).map((t) => t.judgeTries ?? 0)).toEqual([0]);
+    // tavya's OpenRouter balance (not the customer's credit) ran out: the operator's to fix, so it is no "no key".
+    const g = await fixture();
+    const other = await touch(g);
+    refuse = { status: 402, message: 'Insufficient credits' };
+    expect(await other.judge(attentionJudge(g.deps))).toBe(0);
+    const broke = await other.judgeStatus(g.organization.id);
+    expect(broke).toMatchObject({ error: expect.stringMatching(/OpenRouter balance has run out/), heldUntil: expect.any(Number) });
+    expect(broke.noKey).toBeUndefined();
   });
 });

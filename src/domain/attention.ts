@@ -205,6 +205,13 @@ export const JUDGE_MAX_TRIES = 3;
 /** How long an organization's judge rests after a failure that is not the touches' own. */
 export const JUDGE_HOLD_MS = 3600_000;
 
+/** Nothing can pay for judging this organization's touches: no OpenRouter key
+ * of its own and no included model on this installation, or its credit spent.
+ * Not the touches' fault and not tavya's: the judge rests and says so. */
+export class JudgeUnpaid extends Error {
+  constructor(message: string) { super(message); this.name = 'JudgeUnpaid'; }
+}
+
 /** How the judge of one organization fares (kv `attention:judge:<org>`): what people and the CEO's alert read. */
 export interface JudgeStatus {
   /** The last call that judged something. */
@@ -212,8 +219,9 @@ export interface JudgeStatus {
   /** The last call that judged nothing, and why. */
   failedAt?: number;
   error?: string;
-  /** That failure was that the organization has no Explain key at all: nothing to fix in tavya, nothing to alert on
-   * unless judging worked before (wiki features/attention § Avoidable or necessary). */
+  /** That failure was that nothing can pay for judging (JudgeUnpaid): no OpenRouter key of the organization's
+   * own and no included model here, or its credit spent. Nothing to fix in tavya, nothing to alert on unless
+   * judging worked before (wiki features/attention § Avoidable or necessary). */
   noKey?: boolean;
   /** No call before this (no key, the provider refusing the organization). */
   heldUntil?: number;
@@ -230,7 +238,10 @@ export interface JudgeStatus {
  * starved 64 touches for five days).
  */
 export function judgeOutage(error: unknown): boolean {
-  const status = Number((error as { status?: unknown } | null)?.status);
+  // What the provider answered, when the caller's own status says something else
+  // (a generation answers any 4xx of OpenRouter as its caller's 400).
+  const value = error as { status?: unknown; upstreamStatus?: unknown } | null;
+  const status = Number(value?.upstreamStatus ?? value?.status);
   if (Number.isFinite(status) && status > 0) return status !== 400 && status !== 413 && status !== 422;
   const message = error instanceof Error ? error.message : String(error ?? '');
   return !/returned no text|unreadable/i.test(message);
@@ -238,7 +249,7 @@ export function judgeOutage(error: unknown): boolean {
 
 /** Whether touches left unjudged should wake the CEO: the judge's last call failed, and either the
  * organization has a key that is failing or judging worked before (a key removed). An organization
- * that never had an Explain key is told on its page, not alerted on every check. */
+ * with nothing to pay the judge with (JudgeUnpaid) is told on its page, not alerted on every check. */
 export function judgeAlarming(judge: JudgeStatus, workedBefore: boolean): boolean {
   if (!judge.failedAt || (judge.okAt != null && judge.okAt > judge.failedAt)) return false;
   return !judge.noKey || workedBefore;

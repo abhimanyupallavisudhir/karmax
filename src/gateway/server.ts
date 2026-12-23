@@ -279,7 +279,7 @@ import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
   resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
 import { DEFAULT_EXPLANATION_SETTINGS, explanationProvider, knownProviderEndpoint, normalizeExplanationSettings,
-  requestExplanation, requestModelText, type ExplanationSettings } from '../agent/explanation.js';
+  requestExplanation, type ExplanationSettings } from '../agent/explanation.js';
 import { avatarAllows, avatarCallableBy } from '../platform/avatars.js';
 import { AccountErasureService, ErasureError } from '../privacy/account-erasure.js';
 import { hostedOnboardingKey, hostedOnboardingRequired, hostedOnboardingStatus, parseHostedOnboardingRecord,
@@ -2227,20 +2227,6 @@ export class Gateway {
       throw new ValidationError(error instanceof Error ? error.message : String(error));
     }
     return own;
-  }
-
-  /** People's attention (wiki features/attention): the organization's Explain
-   * model, with the organization's own key, judges touches no rule could.
-   * Both are the organization's, never one project's or task's: those
-   * switches are about agent sessions, and reading them from whichever touch
-   * led a batch turned the key off for every batch a tavya touch led (#1627).
-   * Without a key nothing is sent, and the touches stay "not judged". */
-  async judgeAttention(organizationId: string, prompt: string, input: string): Promise<string | undefined> {
-    const settings = { ...(await this.explanationSettings(undefined, organizationId)).effective, prompt };
-    const provider = explanationProvider(settings.endpoint);
-    const apiKey = await this.explanationApiKey(provider, { organizationId });
-    if (!apiKey) return undefined;
-    return requestModelText({ settings, apiKey, input, ...(this.deps.hosted ? { fetchImpl: publicModelFetch } : {}) });
   }
 
   private async explanationApiKey(provider: string, scope: PolicyScope & { organizationId: string }): Promise<string | undefined> {

@@ -6,7 +6,7 @@ import { askSignature, failureCause, parseJudgment, sameAsk, saysAgentWasWrong }
 import { insertTouch, touchesBetween } from '../src/store/attention.js';
 import { rejudgeStillCorrections } from '../src/platform/attention-still-migration.js';
 import { ModelTextError } from '../src/agent/explanation.js';
-import { judgeOutage, JUDGE_MAX_TRIES } from '../src/domain/attention.js';
+import { judgeOutage, JudgeUnpaid, JUDGE_MAX_TRIES } from '../src/domain/attention.js';
 import { DEFAULT_THRESHOLDS } from '../src/domain/metrics.js';
 import { evaluateThresholds, MetricsLedger, metricsReport } from '../src/platform/metrics.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
@@ -437,7 +437,7 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.say(u.id, OWNER, 'Use the blue logo', f.at(NOW - 3 * MIN));
       await f.ledger.project();
       let calls = 0;
-      await f.ledger.judge(async () => { calls++; return undefined; });
+      await f.ledger.judge(async () => { calls++; throw new JudgeUnpaid('Judging needs an OpenRouter API key'); });
       await f.ledger.judge(async () => { calls++; return '1 taste 0.5'; });
       expect(calls).toBe(1);
       await f.store.close();
@@ -508,8 +508,8 @@ describe.each(BACKENDS)('%s', (name) => {
       expect((await f.touches()).map((touch) => touch.judgeTries ?? 0)).toEqual([0, 0]);
       // No key: the same, and said.
       clock += 3600_001;
-      expect(await ledger.judge(async () => undefined)).toBe(0);
-      expect(await ledger.judgeStatus(f.organization.id)).toMatchObject({ error: 'The organization has no API key for its Explain model', noKey: true });
+      expect(await ledger.judge(async () => { throw new JudgeUnpaid('Judging needs an OpenRouter API key'); })).toBe(0);
+      expect(await ledger.judgeStatus(f.organization.id)).toMatchObject({ error: 'Judging needs an OpenRouter API key', noKey: true });
       // The hour over and the key back: everything is judged, and the hold is gone.
       clock += 3600_001;
       expect(await ledger.judge(async () => '1 direction 0.6\n2 taste 0.5')).toBe(2);
@@ -588,7 +588,7 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.store.close();
     });
 
-    it('never alerts an organization that has no Explain key and never had judging, but does once judging worked (#1627)', async () => {
+    it('never alerts an organization with nothing to pay the judge that never had judging, but does once judging worked (#1627)', async () => {
       const f = await seed();
       const ledger = new AttentionLedger(f.store, { now: () => NOW });
       const t = await f.task(f.web.id, 'Chatty');
@@ -598,7 +598,7 @@ describe.each(BACKENDS)('%s', (name) => {
       // Before the judge has tried: nothing to say yet.
       expect((await finding()).firing).toBe(false);
       // No key, and never judged: told on the page, not alerted.
-      await ledger.judge(async () => undefined);
+      await ledger.judge(async () => { throw new JudgeUnpaid('Judging needs an OpenRouter API key'); });
       expect(await finding()).toMatchObject({ firing: false, value: 6 });
       expect((await attentionReport(f.store, f.organization.id, { days: 7, now: NOW })).judge).toMatchObject({ noKey: true, gaveUp: 0 });
       // Judging worked before (a touch the model judged), then the key went: alerted.
