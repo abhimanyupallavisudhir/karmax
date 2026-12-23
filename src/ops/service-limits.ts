@@ -267,6 +267,10 @@ export interface AlertInput {
   /** A probe that kept failing: the alert is about not being able to read it. */
   error?: string;
   failure?: ProbeFailure;
+  /** What to do about a refused credential, when the probe knows (ProbeRefused's `fix`). */
+  fix?: string;
+  /** Where the service's credential is saved (its catalog entry's `connect`). */
+  connect?: string;
   /** When the probe started failing. However long it lasts, one failure is
    * one incident, announced once. */
   since?: number;
@@ -353,7 +357,7 @@ interface StoredReading { used: number; limit?: number; label?: string; unit?: M
 interface StoredService {
   status: 'ok' | 'not-connected' | 'not-needed' | 'failed'; checkedAt: number; plan?: string; note?: string;
   /** While failing: why, how many runs in a row, and since when. */
-  error?: string; failure?: ProbeFailure; failures?: number; failingSince?: number;
+  error?: string; failure?: ProbeFailure; fix?: string; failures?: number; failingSince?: number;
 }
 export interface ServiceLimitState {
   checkedAt?: number;
@@ -380,6 +384,8 @@ export interface ServiceLimitServiceView {
   linkSource?: LimitSource;
   status: 'ok' | 'not-connected' | 'not-needed' | 'failed' | 'unchecked';
   error?: string; connect?: string;
+  /** A failed probe that knows what to do about it (ProbeRefused's `fix`). */
+  fix?: string;
   /** Why the limit doesn't apply here (`not-needed`). */
   note?: string;
   checkedAt?: number;
@@ -668,8 +674,10 @@ export class ServiceLimitsService {
       }
       if (error || !result) {
         const failing = previous?.status === 'failed';
-        state.services[spec.id] = { ...previous, status: 'failed', checkedAt: now, error: probeError(error, secrets),
-          failure: probeFailure(error), failures: (failing ? previous.failures ?? 1 : 0) + 1,
+        const { fix: _fix, ...rest } = previous ?? {};
+        const fix = error instanceof ProbeRefused ? error.fix : undefined;
+        state.services[spec.id] = { ...rest, status: 'failed', checkedAt: now, error: probeError(error, secrets),
+          failure: probeFailure(error), ...(fix ? { fix } : {}), failures: (failing ? previous.failures ?? 1 : 0) + 1,
           failingSince: failing ? previous.failingSince ?? now : now };
         continue;
       }
@@ -737,7 +745,7 @@ export class ServiceLimitsService {
           ...(plan ? { plan, planSource: entered?.plan ? 'entered' as const : stored?.plan ? 'api' as const : 'published' as const } : {}),
           ...(link ? { link, linkSource: entered?.link ? 'entered' as const : 'published' as const } : {}),
           status: stored?.status ?? 'unchecked',
-          ...(stored?.status === 'failed' ? { error: stored.error } : {}),
+          ...(stored?.status === 'failed' ? { error: stored.error, ...(stored.fix ? { fix: stored.fix } : {}) } : {}),
           ...(stored?.status === 'not-connected' && spec.connect ? { connect: spec.connect } : {}),
           ...(stored?.status === 'not-needed' && stored.note ? { note: stored.note } : {}),
           checkedAt: stored?.checkedAt,
@@ -769,6 +777,7 @@ function alertInputs(view: ServiceLimitsView, state: ServiceLimitState): AlertIn
     const stored = state.services[service.id];
     const probe = service.status === 'failed' && (stored?.failures ?? 0) >= FAILURES_BEFORE_ALERT
       ? [{ ...base, key: `${service.id}:probe`, error: service.error ?? 'no answer', failure: stored?.failure ?? 'error',
+        ...(stored?.fix ? { fix: stored.fix } : {}), ...(SPECS.get(service.id)?.connect ? { connect: SPECS.get(service.id)!.connect } : {}),
         ...(stored?.failingSince ? { since: stored.failingSince } : {}) }]
       : service.status === 'ok' ? [{ ...base, key: `${service.id}:probe`, readable: true }] : [];
     // A failed probe keeps its last readings: an alert it raised stands until a
