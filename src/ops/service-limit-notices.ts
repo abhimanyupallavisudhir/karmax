@@ -20,7 +20,9 @@ function duration(ms: number): string {
 function failureAdvice(alert: ServiceLimitAlert): string {
   if (alert.failure === 'unavailable')
     return `This is usually ${alert.serviceName.split(' ')[0]} being slow or down for a while${alert.statusPage ? ` (${alert.statusPage})` : ''}: nothing to do. You'll get a note when it reads again; if none comes within a day, check its credential under Service limits.`;
-  if (alert.failure === 'refused') return `Its credential was refused: replace it under Service limits (✎ on ${alert.serviceName}).`;
+  // The probe knows what is wrong with the credential (fal: a key without billing access).
+  if (alert.failure === 'refused' && alert.fix) return alert.fix;
+  if (alert.failure === 'refused') return `Its credential was refused: replace it${alert.connect ? `. ${alert.connect}` : ` under Service limits (✎ on ${alert.serviceName}).`}`;
   return `Check its credential under Service limits (✎ on ${alert.serviceName}). You'll get a note when it reads again.`;
 }
 
