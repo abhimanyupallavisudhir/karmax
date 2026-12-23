@@ -136,6 +136,28 @@ describe('E2B provider lifecycle', () => {
     expect(sdk.create).not.toHaveBeenCalled();
   });
 
+  it('allocates a new sandbox when the listed candidate was killed moments ago (E2B lists it, connect says not found)', async () => {
+    // Live e2b #51: a task's next world, opened right after its last was destroyed.
+    const box = sandbox('fresh');
+    const gone = Object.assign(new Error('Paused sandbox just-killed not found'), { name: 'SandboxNotFoundError' });
+    const sdk = factory(box, {
+      list: vi.fn(async ({ metadata }: any) => [{ sandboxId: 'just-killed', metadata: { ...metadata, karmaxGeneration: '1' } }]),
+      connect: vi.fn(async () => { throw gone; }),
+    });
+    const world = await new E2BWorldProvider(sdk).create({ taskId: 'again', base: 'main' });
+    expect(sdk.connect).toHaveBeenCalledWith('just-killed', expect.anything());
+    expect(sdk.create).toHaveBeenCalledTimes(1);
+    expect((world as any).sandbox).toBe(box);
+
+    // Any other failure to reach the candidate still fails the create.
+    const refused = factory(sandbox(), {
+      list: vi.fn(async ({ metadata }: any) => [{ sandboxId: 'busy', metadata: { ...metadata, karmaxGeneration: '1' } }]),
+      connect: vi.fn(async () => { throw new Error('request timed out'); }),
+    });
+    await expect(new E2BWorldProvider(refused).create({ taskId: 'busy', base: 'main' })).rejects.toThrow('request timed out');
+    expect(refused.create).not.toHaveBeenCalled();
+  });
+
   it('adopts a legacy sandbox created before generations were recorded', async () => {
     const box = sandbox('legacy');
     const sdk = factory(box, { list: vi.fn(async () => [{ sandboxId: 'legacy', metadata: { karmaxTaskId: 'old' } }]) });
