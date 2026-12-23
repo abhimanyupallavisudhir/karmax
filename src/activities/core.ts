@@ -988,6 +988,15 @@ export function prCheckoutPhrase(handle: WorldHandle, pr: Pick<TaskPullRequest, 
  * tavya#1599 such a park gave up at once and silently, and nothing parked the
  * world later. */
 export const PARK_IN_USE_WAIT = { ms: 60_000, roundMs: 1_000 };
+/** A waiting world's park (parkWaitingWorld) heartbeats while it makes
+ * progress: each check of its save (every file or chunk read, every step) is
+ * progress. With none for this long it stops heartbeating, and Temporal ends
+ * the attempt as hung. Its wall-clock bound is only a backstop
+ * (src/workflows/view-publication.ts): a save takes as long as the world's
+ * files take to read, and a fixed 30 minutes killed every save of a world
+ * holding 9.2 GB, so it never parked and kept running for hours, its Free
+ * computer refused as busy (tavya-error 9b2585d1a9b1b931). */
+export const PARK_STALL_MS = 15 * 60_000;
 
 /** A park the lifecycle sweep started for a wait whose own park missed it
  * (tavya#1599): run by the `parkWaitingTaskWorld` workflow, not the task's. */
@@ -2630,7 +2639,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   }
 
   async function maintainWaitingWorld(taskId: string, view: LifecyclePublication, fence: string, retryFailure = true,
-    swept?: SweptPark): Promise<void> {
+    swept?: SweptPark, progress?: () => void): Promise<void> {
     const recorded = (view.world ?? view.state.recoveryWorld) as WorldHandle | undefined;
     const waitingWorld = recorded && await ownWorld(recorded);
     // A job wait needs the world running: parking would freeze the job.
@@ -2658,6 +2667,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     let accessWait: { waitedMs: number; holders: string[] } | undefined;
     const valid = async () => {
       inUse = false;
+      progress?.();
       ctx?.cancellationSignal.throwIfAborted();
       const superseding = Number.isSafeInteger(publicationSeq)
         ? (await store.eventsSince(taskId, publicationSeq, undefined, true)).find(event =>
@@ -9775,8 +9785,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let ctx: ReturnType<typeof activityContext.current> | undefined;
       try { ctx = activityContext.current(); } catch { /* direct tests */ }
       ctx?.heartbeat({ phase: 'waiting-world' });
-      const timer = ctx ? setInterval(() => ctx!.heartbeat({ phase: 'waiting-world' }), 5_000) : undefined;
-      try { await maintainWaitingWorld(taskId, view, fence, true, swept); }
+      // Alive while it makes progress, however long its save takes (PARK_STALL_MS).
+      let progressAt = Date.now();
+      const timer = ctx ? setInterval(() => {
+        if (Date.now() - progressAt < PARK_STALL_MS) ctx!.heartbeat({ phase: 'waiting-world' });
+      }, 5_000) : undefined;
+      try { await maintainWaitingWorld(taskId, view, fence, true, swept, () => { progressAt = Date.now(); }); }
       finally { if (timer) clearInterval(timer); }
     },
 
