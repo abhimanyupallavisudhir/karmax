@@ -1602,6 +1602,36 @@ describe('task stage transitions', () => {
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(2);
   });
 
+  // tavya-error 418ba394d9ba31f1 (News Platform #6, 2026-12-19): a Confirm sent
+  // to a task waiting in Do for its pull request to land was taken and recorded,
+  // so the task showed as confirmed, while its Review dropped it and the pull
+  // request still waited for its own Review.
+  it('refuses a Confirm on a task in Do, naming the pull request to confirm instead', async () => {
+    const f = (await fixture());
+    try {
+      const make = (title: string) => f.store.createTask({ projectId: f.project.id, title, workflow: 'software-dev',
+        workflowVersion: '1.30.0', createdBy: { kind: 'user', userId: 'test' }, params: { prompt: 'x', base: 'main', target: 'main' } });
+      const task = (await make('Newsroom'));
+      const pull = (await make('Newsroom: news-platform'));
+      (await f.store.saveView(task.id, { ...f.view, taskId: task.id, stage: 'do', status: 'waiting',
+        waitingFor: { kind: 'subtask', detail: 'Waiting for the pull request for "news-platform" to land' },
+        shipments: [{ checkout: 'news-platform', childTaskId: pull.id, branch: `tavya/${pull.id}`, fromBranch: `tavya/${task.id}`,
+          head: 'abc', target: 'main', state: 'open', requestId: 'finish-1:news-platform' }] }));
+      await expect(f.api.signalTask(f.token, task.id, 'confirm')).rejects.toThrow(`Confirm #${pull.num} instead`);
+      // Working in Do, it has nothing in Review either.
+      (await f.store.saveView(task.id, { ...f.view, taskId: task.id, stage: 'do', status: 'active' }));
+      await expect(f.api.signalTask(f.token, task.id, 'confirm')).rejects.toThrow('it is in Do');
+      expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(0);
+      expect(await f.store.eventsOfType(task.id, 'task.transition-requested')).toHaveLength(0);
+      // The pull request in Review is confirmed as itself.
+      (await f.store.saveView(pull.id, { ...f.view, taskId: pull.id, stage: 'review', status: 'waiting',
+        waitingFor: { kind: 'human', audience: ['@creator'] },
+        actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }] }));
+      await f.api.signalTask(f.token, pull.id, 'confirm');
+      expect(f.signalled.filter((s) => s.signal === 'confirm').map((s) => s.id)).toEqual([pull.id]);
+    } finally { await f.store.close(); }
+  });
+
   it('lets an agent confirm a Review gate only with review:approve (maintainer and above)', async () => {
     const f = (await fixture());
     (await f.store.saveView(f.task.id, {

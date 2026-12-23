@@ -627,6 +627,68 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     }
   }, 150_000);
 
+  // tavya-error 418ba394d9ba31f1 (News Platform #6, 2026-12-22): the agent had
+  // finished and its pull request waited 4.4 days in Review. Every 5 minutes the
+  // task reread it, republished its whole view and parked its world again: 19 MB
+  // of history a day, until Temporal ended the run at its 50 MB limit and the
+  // task failed with "Workflow history size exceeds limit".
+  it('v1.30 waits for its pull request in Review without recording the time passing', async () => {
+    const repo = await repoWithOrigin('branches-quiet');
+    const project = (await h.store.createProject('Branches quiet', { repos: [repo], remote: 'pr', multiPr: true }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'branches-quiet-installation', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'branches-quiet-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    const task = (await h.store.createTask({ projectId: project.id, title: 'Quiet wait', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'x', multiPr: true, _githubAccountId: 'a-github' },
+      createdBy: { kind: 'user', userId: 'a' } }));
+    const handle = await h.client.workflow.start('softwareDev@1.30.0', {
+      taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+        taskId: task.id, projectId: project.id, title: task.title,
+        // The agent's only work is its branch's pull request, and it finishes.
+        prompt: "@branch docs\n@run cd ../docs && echo '# docs' > DOCS.md && git add -A && git commit -qm docs\n@ship docs\n",
+        base: 'main', target: 'main',
+        project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr', multiPr: true }, githubPollMs: 10,
+        // A reread of the pull request every 50 ms stands for one every 5 minutes.
+        pullRequestRecheckMs: 50,
+      }],
+    });
+    const scheduled = async () => {
+      const counts: Record<string, number> = {};
+      for (const event of (await handle.fetchHistory()).events ?? []) {
+        const name = event.activityTaskScheduledEventAttributes?.activityType?.name;
+        if (name) counts[name] = (counts[name] ?? 0) + 1;
+      }
+      return counts;
+    };
+    try {
+      await expect.poll(async () => (await view(handle)).subTasks?.length ?? 0, { timeout: 30_000 }).toBe(1);
+      const docs = h.client.workflow.getHandle((await view(handle)).subTasks[0] as string);
+      await expect.poll(async () => { const v = await view(docs); return `${v.stage}/${v.waitingFor?.kind}`; }, { timeout: 30_000 }).toBe('review/human');
+      await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 30_000 })
+        .toBe('Waiting for the pull request for "docs" to land');
+      const before = await scheduled();
+      // Sixty rereads' worth of waiting at the old fixed interval.
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      const after = await scheduled();
+      const added = (name: string) => (after[name] ?? 0) - (before[name] ?? 0);
+      // Nothing it shows changed, so nothing is published or parked again...
+      expect(added('publishView')).toBe(0);
+      expect(added('parkWaitingWorld')).toBe(0);
+      // ...and it still rereads its pull request, ever less often (50, 100, 200 … ms).
+      expect(added('settledChildTasks')).toBeGreaterThanOrEqual(2);
+      expect(added('settledChildTasks')).toBeLessThanOrEqual(7);
+      // The pull request landing still ends the wait, and the task with it.
+      await docs.signal('confirm');
+      expect((await docs.result()).stage).toBe('done');
+      expect((await handle.result()).stage).toBe('done');
+    } finally {
+      await handle.signal('cancel').catch(() => undefined);
+    }
+  }, 150_000);
+
   // tavya-error ebc162504b2ad0c5 (#1342): an agent opened a branch's pull
   // request with a placeholder description, then again at the same commit with
   // the real one. The second call answered as a repeat of the first and the
