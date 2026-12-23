@@ -1,3 +1,4 @@
+import { loopbackPorts } from '../domain/loopback.js';
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
 import { routeLabel, withAccessCaller } from '../world/access-holders.js';
 import type { HistoryArchive } from '../agent/history-archive.js';
@@ -18827,16 +18828,7 @@ function previewAccessTtlMs(): number {
 
 function reviewPorts(view: import('../domain/types.js').TaskView | undefined): Set<number> {
   const ports = new Set<number>();
-  for (const action of view?.reviewInfo?.actions ?? []) {
-    for (const value of action.openUrls ?? []) {
-      try {
-        const url = new URL(value);
-        if (!['localhost', '127.0.0.1', '0.0.0.0', '::1'].includes(url.hostname)) continue;
-        const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
-        if (Number.isInteger(port) && port > 0 && port <= 65_535) ports.add(port);
-      } catch { /* non-URL review text is not a preview declaration */ }
-    }
-  }
+  for (const action of view?.reviewInfo?.actions ?? []) for (const port of loopbackPorts(action.openUrls)) ports.add(port);
   return ports;
 }
 
