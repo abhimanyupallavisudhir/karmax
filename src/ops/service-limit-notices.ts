@@ -37,7 +37,7 @@ export function serviceLimitAlertText(alert: ServiceLimitAlert): { title: string
   const percent = Math.floor(((alert.used ?? 0) / (alert.limit || 1)) * 100);
   return {
     title: `${alert.serviceName} is at ${percent}% of its limit`,
-    line: `${alert.serviceName}: ${alert.label} ${amount(alert.used ?? 0, alert.unit)} of ${amount(alert.limit ?? 0, alert.unit)} (${percent}%).${alert.link ? ` Upgrade: ${alert.link}` : ''}`,
+    line: `${alert.serviceName}: ${alert.label} ${amount(alert.used ?? 0, alert.unit)} of ${amount(alert.limit ?? 0, alert.unit)} (${percent}%${alert.detail ? `, ${alert.detail}` : ''}).${alert.link ? ` Upgrade: ${alert.link}` : ''}`,
   };
 }
 

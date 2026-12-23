@@ -12356,7 +12356,10 @@ export class Gateway {
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (error instanceof ComputeCreditExhausted) return this.json(res, 402, { error: message });
-          if (error instanceof GenerationUnavailable) return this.json(res, 409, { error: message });
+          if (error instanceof GenerationUnavailable) {
+            if (error.reason === 'balance') void this.deps.serviceLimits?.checkSoon().catch(() => undefined);
+            return this.json(res, 409, { error: message });
+          }
           if (error instanceof GenerationRequestError) return this.json(res, error.status, { error: message });
           throw error;
         }
@@ -12397,7 +12400,11 @@ export class Gateway {
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (error instanceof ComputeCreditExhausted) return this.json(res, 402, { error: message });
-          if (error instanceof generation.GenerationUnavailable) return this.json(res, 409, { error: message });
+          if (error instanceof generation.GenerationUnavailable) {
+            // tavya's own balance ran out: the operators hear of it now, not at the next sample.
+            if (error.reason === 'balance') void this.deps.serviceLimits?.checkSoon().catch(() => undefined);
+            return this.json(res, 409, { error: message });
+          }
           if (error instanceof AttachmentError) return this.json(res, 413, { error: `this request is larger than ${GENERATION_REQUEST_MAX_BYTES / 1024 / 1024} MiB: send fewer or smaller reference images, or https URLs to them` });
           if (error instanceof generation.GenerationRequestError) return this.json(res, error.status, { error: message });
           throw error;
