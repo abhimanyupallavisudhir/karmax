@@ -14012,14 +14012,15 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   wireAgentFields($('#tf-body'), { projectId, organizationId: projectOrganizationId, projects: authorizationProjects,
     inheritedAuthority: mainAuthority });
   wireFieldResets($('#tf-body'), fields);
-  const confirmerFrozen = !!draft?.id
-    && !!formAttemptGroup?.attempts?.some((a) => !taskUnstarted(a.params));
+  // Each attempt has its own Review route (SPEC §13.1): the form changes it
+  // until this attempt starts; then its page does, while its Review is open.
+  const confirmerFrozen = !!draft?.id && !taskUnstarted(draft.params);
   if (confirmerFrozen) {
     const confirmer = fields.find((f) => f.type === 'confirmer');
     const row = confirmer && $('#tf-body')?.querySelector(`[data-row="${CSS.escape(confirmer.name)}"]`);
     if (row) {
       row.querySelectorAll('input,select,textarea,button').forEach((el) => { el.disabled = true; });
-      row.insertAdjacentHTML('beforeend', '<span style="color:var(--ink-3);font-size:12px">Shared with every attempt — change it on the running attempt\'s page, which re-routes them all.</span>');
+      row.insertAdjacentHTML('beforeend', '<span style="color:var(--ink-3);font-size:12px">Change it on this attempt\'s page.</span>');
     }
   }
   // Prompt attachments are form-local handles; their bytes are already durable.
@@ -25712,9 +25713,9 @@ function paramCurrentValue(f, v, rec) {
       return shared;
     }
   }
-  // The Review route belongs to the logical task: the intent's shared snapshot is
-  // the route actually in play, even when this attempt stored no override of its own.
-  if (f.type === 'confirmer' && S.attemptGroup?.confirmer !== undefined) return S.attemptGroup.confirmer;
+  // Each attempt plays its own Review route (SPEC §13.1); one that stored none
+  // plays the route its task was created with.
+  if (f.type === 'confirmer' && own[f.name] === undefined && S.attemptGroup?.confirmer !== undefined) return S.attemptGroup.confirmer;
   return own[f.name];
 }
 // A frozen parameter's value as words: names, not ids or enum keys; audiences
@@ -25882,8 +25883,10 @@ function wireParams(v) {
       Object.assign(draft.saved, patch);
       const currentRecord = taskRecord(v.taskId);
       if (currentRecord) currentRecord.params = { ...currentRecord.params, ...patch };
+      // The edit is this attempt's own route; the task's snapshot follows only an only attempt.
       const confirmer = fields.find((field) => field.type === 'confirmer' && names.includes(field.name));
-      if (confirmer && S.selected === v.taskId && S.attemptGroup) S.attemptGroup.confirmer = patch[confirmer.name];
+      if (confirmer && S.selected === v.taskId && S.attemptGroup && (S.attemptGroup.attempts?.length ?? 1) <= 1)
+        S.attemptGroup.confirmer = patch[confirmer.name];
       // The reply's view leaves out the conversation: keep the one shown.
       if (updated?.view && S.selected === v.taskId && S.view?.taskId === v.taskId) {
         const { messageCount: _count, lastMessage: _last, transcriptRoles: _roles, reviewInfo: _info, ...fresh } = updated.view;

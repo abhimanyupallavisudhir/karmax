@@ -6,7 +6,7 @@ import { boundedExec } from '../world/bounded-exec.js';
 import { currentTiming, timed, withTiming } from '../timing/index.js';
 import { PlatformToolContext } from './types.js';
 import { parseTransition } from '../resolve/transitions.js';
-import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, validateReviewInfoCall } from './review-info.js';
+import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, serverActionWarnings, validateReviewInfoCall } from './review-info.js';
 import { World, worldWorkingDirectory } from '../world/types.js';
 import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopHandler, worldHasDesktop } from './desktop-tool.js';
 import type { ToolHandlers } from './tool-output.js';
@@ -1694,8 +1694,9 @@ export function platformToolHandlers(
         return `review info rejected: ${NO_COMPUTER_MESSAGE} Attach only open actions with an https:// URL, or a caption.`;
       // The runtime re-checks the accumulated total; either rejection goes back
       // to the agent as a correctable tool result, never a lost attachment.
+      let warnings: string[] = [];
       try {
-        await ctx.createReviewInfo(validateReviewInfoCall({
+        const call = validateReviewInfoCall({
           caption: args?.caption,
           actions: args?.actions,
           remove: args?.remove,
@@ -1703,13 +1704,15 @@ export function platformToolHandlers(
           links: args?.links,
           diff: args?.diff,
           html: args?.html,
-        }));
+        });
+        await ctx.createReviewInfo(call);
+        warnings = serverActionWarnings(call.actions);
       } catch (error) {
         if (error instanceof ReviewInfoRejected || (error as Error)?.name === 'ReviewInfoRejected')
           return `review info rejected: ${(error as Error).message}`;
         throw error;
       }
-      return 'review info recorded';
+      return ['review info recorded', ...warnings.map((warning) => `Warning: ${warning}`)].join('\n');
     },
     async create_sub_task(args) {
       const draft = args?.draft === true;

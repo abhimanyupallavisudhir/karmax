@@ -52,6 +52,12 @@ export function isTaskReference(value: string): boolean {
   return /^#?\d+$/.test(named) || named.includes('#') || /^https?:\/\//.test(named) || /(^|\/)tasks\/[^/]+$/.test(named);
 }
 
+/** Whether `value` names a task without saying which of its attempts: a number,
+ * `<project>#n` or a link without `?attempt=`. An id is always one attempt. */
+export function namesNoAttempt(value: string): boolean {
+  return isTaskReference(value) && !/[?&]attempt=[1-9]/.test(value);
+}
+
 /** The reference form `projectFor` resolves (its number in its project). */
 export const TASK_REF_FORMS = 'its id (task_…), its number in your project (#12), or another project\'s number as <project>#12';
 
@@ -147,10 +153,12 @@ function parse(value: string): { id: string } | { num: number; organization?: st
  * project's; `<project>#<n>` is that project's. A refusal says where it
  * looked and how to name a task elsewhere.
  */
-export async function resolveTaskRef(store: Store, ref: string, place: TaskRefPlace): Promise<TaskRecord> {
+export async function resolveTaskRef(store: Store, ref: string, place: TaskRefPlace, attemptAsked?: number): Promise<TaskRecord> {
   const value = String(ref ?? '').trim();
   if (!value) throw new ValidationError(`Name the task: ${TASK_REF_FORMS}.`);
-  const parsed = isTaskReference(value) ? parse(value) : { id: value };
+  const named = isTaskReference(value) ? parse(value) : { id: value };
+  // An attempt asked for beside the reference (`?attempt=` of an API address).
+  const parsed = 'num' in named && attemptAsked ? { ...named, attempt: attemptAsked } : named;
   if ('id' in parsed) {
     const task = await store.getTask(parsed.id);
     if (!task) throw new NotFoundError(`There is no task ${parsed.id}.`);

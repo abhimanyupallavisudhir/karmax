@@ -257,7 +257,18 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
     }
     case 'confirm': case 'cancel': case 'retry': {
       const target = await resolveTask(api, rest[0], workspace);
-      await api.post(`/api/tasks/${encodeURIComponent(target.taskId)}/signal`, { signal: action });
+      // A Confirm lands one attempt. A number names the task, so it goes as
+      // the number: the server confirms the attempt in Review, or names them
+      // when several are (SPEC §13.1); --attempt picks one.
+      const attempt = flags.attempt ? Number(flags.attempt) : undefined;
+      if (attempt !== undefined && !(Number.isInteger(attempt) && attempt > 0)) throw new CliError('--attempt takes an attempt number', EXIT.usage);
+      if (attempt && target.taskNumber == null) throw new CliError('--attempt needs the task by its number (#<number>)', EXIT.usage);
+      // An id, a link with ?attempt= or the workspace's own task is one attempt already.
+      const numbered = attempt !== undefined || (action === 'confirm' && target.taskNumber != null && !target.taskAttempt
+        && rest[0] !== undefined && !/^task[_-]/.test(rest[0]));
+      const query = new URLSearchParams({ projectId: target.project.id, ...(attempt ? { attempt: String(attempt) } : {}) });
+      await api.post(numbered ? `/api/tasks/${target.taskNumber}/signal?${query}`
+        : `/api/tasks/${encodeURIComponent(target.taskId)}/signal`, { signal: action });
       out.result({ signal: action }, `${action[0]!.toUpperCase()}${action.slice(1)} sent.`);
       return 0;
     }

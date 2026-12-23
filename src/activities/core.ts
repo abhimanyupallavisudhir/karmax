@@ -4875,8 +4875,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             + (args.role === 'responder' ? ` Here you are not that agent: you are the RESPONDER of task #${preparationTask?.num ?? args.taskId}. Answer the question you are asked by your reply; it goes straight back to the agent that asked.` : '')
           : '\n\nYour earlier conversation was imported from outside this task; that work did not happen in this world. Check the files, branches and processes it mentions before relying on them.';
       const attemptGroup = (await store.attemptSummary(args.taskId));
+      // A Reviewer decides one attempt (SPEC §13.1): the one this turn reviews, named.
+      const reviewedAttempt = attemptGroup && attemptGroup.attempts > 1 && args.role === 'confirm'
+        ? `You are reviewing attempt ${preparationTask?.attemptNumber ?? 1} (${args.taskId}): your decision lands or returns this attempt only; each other attempt is decided at its own Review. `
+        : '';
       const attemptContext = attemptGroup && attemptGroup.attempts > 1
-        ? `\n\nThis task has ${attemptGroup.attempts} attempts. Other attempts: ${attemptGroup.otherAttempts ?? (await store.otherAttemptsDefault(args.taskId))}. `
+        ? `\n\nThis task has ${attemptGroup.attempts} attempts. Other attempts: ${attemptGroup.otherAttempts ?? (await store.otherAttemptsDefault(args.taskId))}. ${reviewedAttempt}`
           + (args.role === 'confirm' && !attemptGroup.committedAttemptId
             ? 'When accepting, set otherAttempts in confirm_decision to keep or cancel. Keep allows complementary proposals to continue and merge; cancel stops the alternatives. Follow an explicit project default; otherwise decide based on the value of the alternatives.'
               + (sharedConversation ? await siblingAttemptsContext(args.taskId) : '')
@@ -5063,6 +5067,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const releaseConfirm = args.role === 'confirm'
         ? await acquireConfirmLock(sharedConversation ? (args.task.intentId ?? args.taskId) : conversationTaskId, signal) : () => {};
       let confirmTranscript: Message[] | undefined;
+      // The transcript holds every attempt's reviews: with several, each entry says which attempt
+      // it is about, on its own line, so the request itself reads as it was written.
+      const reviewedAttemptLabel = args.role === 'confirm' && !sharedConversation && (attemptGroup?.attempts ?? 1) > 1
+        ? `[Attempt ${preparationTask?.attemptNumber ?? 1}]` : '';
       if (args.role === 'confirm' && !sharedConversation) {
         let shared: Message[];
         try { shared = JSON.parse((await store.kvGet(`confirm-transcript:${conversationTaskId}`)) ?? '[]'); }
@@ -5071,7 +5079,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const request = [...args.messages].reverse().find((m) => m.role === 'user');
         if (request) {
           const id = `${args.taskId}:${request.id}`;
-          if (!shared.some((m) => m.id === id)) shared.push({ ...request, id, ts: request.ts || Date.now() });
+          if (!shared.some((m) => m.id === id)) shared.push({ ...request, id, text: reviewedAttemptLabel ? `${reviewedAttemptLabel}\n${request.text}` : request.text, ts: request.ts || Date.now() });
         }
         // Sibling task attempts deliberately start a fresh provider session and replay
         // the intent-wide transcript. A retry of THIS SAME Temporal activity is
@@ -5866,7 +5874,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (result.confirmDecision) {
             const d = result.confirmDecision;
             const decisionId = timingTurnId ? `${timingTurnId}:decision` : `${args.taskId}:decision:${confirmTranscript.length}`;
-            if (!confirmTranscript.some(m => m.id === decisionId)) confirmTranscript.push({ id: decisionId, role: 'system', text: `confirm_decision: ${d.action}${d.otherAttempts ? `; other attempts: ${d.otherAttempts}` : ''}${d.text ? ` — ${d.text}` : ''}`, ts: Date.now() });
+            if (!confirmTranscript.some(m => m.id === decisionId)) confirmTranscript.push({ id: decisionId, role: 'system', text: `${reviewedAttemptLabel ? `${reviewedAttemptLabel} ` : ''}confirm_decision: ${d.action}${d.otherAttempts ? `; other attempts: ${d.otherAttempts}` : ''}${d.text ? ` — ${d.text}` : ''}`, ts: Date.now() });
           }
           (await store.kvSet(`confirm-transcript:${conversationTaskId}`, JSON.stringify(confirmTranscript)));
         }
