@@ -1,5 +1,6 @@
 import { setupWait } from './setup-log.js';
 import { WorldBusy } from './shared-coordination.js';
+import { ComputerInUse, RELEASE_REQUEST_PREFIX, ReleaseNotApplicable, releaseRequestKey, releaseRequested } from './release-request.js';
 import { reportError } from '../platform/error-reports.js';
 import { branchUnpublished, checkpointStale } from './checkpoint-staleness.js';
 import { leavesWorldIdle, lifecyclePublication } from '../domain/view-publication.js';
@@ -60,6 +61,9 @@ const DEFAULT_CAPACITY = { activeWorlds: 20, cpu: 40, memoryMb: 81_920, gpu: 0 }
 const STALE_PARKED_LEASE_MS = 2 * 60_000;
 /** The disk size a world's own account refused (WorldLifecycleManager.noteRefused). */
 const refusedKey = (worldId: string) => `disk-refused:${worldId}`;
+/** How long Free computer waits to answer with its result before it answers `freeing`. */
+export const RELEASE_ANSWER_MS = 15_000;
+type ReleaseOutcome = { state: 'hibernated' | 'released' } | { pending: string } | { error: string };
 /** Providers whose own control plane reports billable time (`listUsageEvents`):
  * a runner lease there only reserves capacity, and billing it too would charge twice. */
 export const PROVIDER_METERED = new Set(['e2b', 'fly', 'hetzner', 'aws', 'gcp', 'agent37']);
@@ -512,6 +516,7 @@ export class WorldLifecycleManager {
     for (const [key, probedAt] of this.probedAt)
       if (probedAt < now - Math.max(2 * reconcileAfter, 60_000)) { this.probedAt.delete(key); this.strayRunning.delete(key); }
     await this.step('missed parks', () => this.parkMissedWaits(now));
+    await this.step('requested releases', () => this.resumeReleases());
     if (this.loginSandboxes) await this.step('login sandboxes', async () => { await this.loginSandboxes!.housekeep(); });
     await this.step('orphan sandboxes', () => this.reapOrphanSandboxes());
     if (this.readyImages) await this.step('ready images', () => this.readyImages!.housekeep());
@@ -714,13 +719,7 @@ export class WorldLifecycleManager {
    * the task works or something uses its world.
    */
   async release(taskId: string): Promise<{ state: 'hibernated' | 'released' }> {
-    const task = await this.store.taskMetadata(taskId);
-    if (!task) throw new Error(`no task ${taskId}`);
-    if (task.lastView?.status === 'active') throw new Error('the task is working; stop it or wait until it pauses');
-    const handle = await this.store.currentWorld(taskId);
-    const snapshot = await this.store.worldStateSnapshot(taskId);
-    if (!handle || !snapshot || !['ready', 'parked', 'degraded'].includes(snapshot.state))
-      throw new Error('this task holds no computer');
+    const { handle, snapshot } = await this.releasable(taskId);
     const lost = async () => {
       // Already lost at its provider; whatever is left is deleted.
       const world = handle as WorldHandle;
@@ -736,7 +735,7 @@ export class WorldLifecycleManager {
     const failed = await saveFailure(this.store, handle);
     if (failed && snapshot.state === 'parked') return this.worlds.withOperation(taskId, async () => {
       if (await this.worlds.hasActiveAccess(taskId) || (await this.store.activeWorldLeaseCount(taskId)) > 0)
-        throw new Error('something is using this computer (a terminal, a preview or a job); try again when it is idle');
+        throw new ComputerInUse();
       const world = handle as WorldHandle;
       const provider = this.worlds.get(world.kind);
       if (provider.destroy) await provider.destroy(world);
@@ -753,9 +752,115 @@ export class WorldLifecycleManager {
     const freed = await this.hibernate({ handle, updatedAt: snapshot.updatedAt },
       { expect: snapshot.state as 'ready' | 'parked', released: true, onFailure: async (error) => { failure = error; } });
     if (!freed && (await this.store.worldState(taskId)) === 'degraded') return lost();
-    if (!freed) throw new Error(failure instanceof Error ? `could not free it: ${failure.message}`
-      : 'something is using this computer (a terminal, a preview or a job); try again when it is idle');
+    if (!freed && failure instanceof WorldBusy) throw failure;
+    if (!freed && failure !== undefined) throw new Error(`could not free it: ${failure instanceof Error ? failure.message : String(failure)}`);
+    if (!freed) {
+      // Its state moved under the save (the task woke, or something else freed it) or something holds it.
+      await this.releasable(taskId);
+      throw new ComputerInUse();
+    }
     return { state: (await this.store.worldState(taskId)) === 'released' ? 'released' : 'hibernated' };
+  }
+
+  /** The task and the world Free computer would free, or why it does not apply. */
+  private async releasable(taskId: string) {
+    const task = await this.store.taskMetadata(taskId);
+    if (!task) throw new ReleaseNotApplicable(`no task ${taskId}`);
+    if (task.lastView?.status === 'active') throw new ReleaseNotApplicable('the task is working; stop it or wait until it pauses');
+    const handle = await this.store.currentWorld(taskId);
+    const snapshot = await this.store.worldStateSnapshot(taskId);
+    if (!handle || !snapshot || !['ready', 'parked', 'degraded'].includes(snapshot.state))
+      throw new ReleaseNotApplicable('this task holds no computer');
+    return { task, handle, snapshot };
+  }
+
+  /** Releases running in this process, one per task. */
+  private releasing = new Map<string, Promise<ReleaseOutcome>>();
+
+  /**
+   * Free computer (POST /api/tasks/:id/release-computer) as a standing
+   * request (src/world/release-request.ts): recorded, then carried out in the
+   * background — now, and by every sweep after — until the computer is freed.
+   * Answers with the result when it comes within `answerWithinMs`, else
+   * `freeing`: a running world's save may take an hour, and another
+   * operation (the task's own park saving it) may hold the world meanwhile.
+   * Refused at once only when it does not apply (no computer, task working)
+   * or its first try failed for good.
+   */
+  async requestRelease(taskId: string, options: { answerWithinMs?: number } = {}): Promise<{ state: 'hibernated' | 'released' | 'freeing' }> {
+    let handle: WorldHandleRef;
+    try { ({ handle } = await this.releasable(taskId)); }
+    catch (error) {
+      // Asked again after it lapsed: nothing stands.
+      await this.store.kvDelete(releaseRequestKey(taskId));
+      throw error;
+    }
+    const generation = handle.generation ?? 1;
+    if ((await releaseRequested(this.store, taskId))?.generation !== generation) {
+      await this.store.kvSet(releaseRequestKey(taskId), JSON.stringify({ generation, at: Date.now() }));
+      await this.recordLifecycle(handle, 'world.release-requested', {});
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([this.releaseNow(taskId),
+      new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), options.answerWithinMs ?? RELEASE_ANSWER_MS); })])
+      .finally(() => clearTimeout(timer));
+    if (outcome && 'state' in outcome) return { state: outcome.state };
+    if (outcome && 'error' in outcome) throw new Error(outcome.error);
+    return { state: 'freeing' };
+  }
+
+  /** The standing release of a task, started here unless one runs already. */
+  private releaseNow(taskId: string): Promise<ReleaseOutcome> {
+    let running = this.releasing.get(taskId);
+    if (!running) {
+      running = this.tryRelease(taskId).finally(() => this.releasing.delete(taskId));
+      this.releasing.set(taskId, running);
+    }
+    return running;
+  }
+
+  private async tryRelease(taskId: string): Promise<ReleaseOutcome> {
+    const request = await releaseRequested(this.store, taskId);
+    if (!request) return { error: 'nobody asked to free this computer' };
+    const handle = await this.store.currentWorld(taskId);
+    const lapse = async (why: string) => {
+      await this.store.kvDelete(releaseRequestKey(taskId));
+      if (handle) await this.recordLifecycle(handle, 'world.release-lapsed', { why });
+      return { error: why };
+    };
+    // Restored since (the task woke): a computer it uses again, not the one freed.
+    if (!handle || (handle.generation ?? 1) !== request.generation) return lapse('its computer was replaced since');
+    try {
+      const freed = await this.release(taskId);
+      await this.store.kvDelete(releaseRequestKey(taskId));
+      return freed;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof ReleaseNotApplicable) return lapse(message);
+      // Another operation holds the world (its park saving it) or something uses it: the next sweep tries again.
+      if (error instanceof WorldBusy || error instanceof ComputerInUse) return { pending: message };
+      await this.store.kvDelete(releaseRequestKey(taskId));
+      await this.recordLifecycle(handle, 'world.release-failed', { error: message.slice(0, 500) });
+      return { error: message };
+    }
+  }
+
+  /** Carry on every standing Free computer of this installation that no
+   * release in this process works on: started, never awaited, so a long save
+   * holds up no other step of the sweep. */
+  private async resumeReleases(): Promise<void> {
+    for (const { key } of await this.store.kvEntries(RELEASE_REQUEST_PREFIX)) {
+      const taskId = key.slice(RELEASE_REQUEST_PREFIX.length);
+      if (this.releasing.has(taskId)) continue;
+      void this.releaseNow(taskId).then((outcome) => {
+        if ('error' in outcome) console.warn(`[world lifecycle] free computer ${taskId}: ${outcome.error}`);
+      }, (error) => console.warn(`[world lifecycle] free computer ${taskId}: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  /** Settle the releases running in this process (tests; a stop does not wait for them). */
+  async releasesSettled(): Promise<void> {
+    await Promise.allSettled(this.releasing.values());
   }
 
   /**

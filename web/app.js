@@ -2615,6 +2615,9 @@ function runsOnChip(v) {
 }
 // Free computer: a task that is not working gives back the machine and disk
 // it holds at its provider, which count against that account's limits.
+const FREEING_TIP = 'Its files are being saved, then its machine and disk deleted. A large computer can take a while.';
+// What Free answered: freed now, or still going on in the background.
+const freedToast = (result) => result?.state === 'freeing' ? 'Freeing computer…' : 'Computer freed';
 function freeComputerButton(v) {
   const held = v?.heldComputer;
   if (!held) return '';
@@ -2627,6 +2630,8 @@ function freeComputerButton(v) {
     ? `Delete this task's computer at ${label} now.`
     : `Delete this task's computer at ${label} now. Its files are saved and come back if it runs again; installed packages and running programs do not.`;
   const badge = failed ? `<span class="chip warn save-failed" title="${esc(tip)}" aria-label="${esc(tip)}">Not saved</span>` : '';
+  // Asked already: it is saved, then deleted, in the background.
+  if (held.freeing) return `<button type="button" class="chip free-computer" id="free-computer" disabled title="${esc(FREEING_TIP)}" aria-label="${esc(FREEING_TIP)}">Freeing…</button>`;
   return `${badge}<button type="button" class="chip free-computer" id="free-computer" title="${esc(tip)}" aria-label="${esc(tip)}">Free computer</button>`;
 }
 // Bigger disk: the Out of disk fix, to what the task needs, within the account's ceiling.
@@ -18931,8 +18936,7 @@ function wireTaskRail(v) {
     if (v.heldComputer?.saveFailed && !confirm('Free this computer? What changed since its last save is lost.')) return;
     btn.disabled = true;
     try {
-      await api(`/api/tasks/${v.taskId}/release-computer`, { method: 'POST', body: JSON.stringify({}) });
-      toast('Computer freed');
+      toast(freedToast(await api(`/api/tasks/${v.taskId}/release-computer`, { method: 'POST', body: JSON.stringify({}) })));
       setTimeout(refreshTask, 250);
     } catch (e) {
       toast(e.message, true);
@@ -46721,7 +46725,8 @@ function heldComputerRow(held) {
     <span class="chip" title="${esc(since)}">${esc(HELD_STATE_LABELS[held.state] || held.state)}</span>
     ${size ? `<span class="setting-muted">${esc(size)}</span>` : ''}
     <span class="label-row-fill"></span>
-    ${held.releasable ? '<button class="btn sm computer-free" type="button" title="Delete its machine and disk now. Its files are saved and come back if it runs again; installed packages and running programs do not.">Free</button>' : ''}
+    ${held.freeing ? `<button class="btn sm" type="button" disabled title="${esc(FREEING_TIP)}">Freeing…</button>`
+      : held.releasable ? '<button class="btn sm computer-free" type="button" title="Delete its machine and disk now. Its files are saved and come back if it runs again; installed packages and running programs do not.">Free</button>' : ''}
   </div>`;
 }
 // The first row: what provider "Any" (the default) can choose among.
@@ -46789,7 +46794,7 @@ async function hydrateComputers(box, organizationId) {
   box.querySelectorAll('.computer-free').forEach((button) => button.addEventListener('click', async () => {
     const taskId = button.closest('[data-held-task]').dataset.heldTask;
     button.disabled = true;
-    try { await api(`/api/tasks/${encodeURIComponent(taskId)}/release-computer`, { method: 'POST', body: '{}' }); toast('Computer freed'); }
+    try { toast(freedToast(await api(`/api/tasks/${encodeURIComponent(taskId)}/release-computer`, { method: 'POST', body: '{}' }))); }
     catch (error) { toast(error.message, true); }
     await reload();
   }));

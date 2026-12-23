@@ -130,6 +130,7 @@ import { capacityCause, type RoutePreview, type RouterConnections } from '../wor
 import { setupDataNeed } from '../world/data-disk.js';
 import { outgrownDiskGb } from '../domain/disk-growth.js';
 import { saveFailure } from '../world/save-failure.js';
+import { releaseRequested } from '../world/release-request.js';
 import { looksLikeConversationUrl, PanagentError, publicConversationShare } from '../agent/panagent.js';
 import { stepWindow } from './step-window.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
@@ -625,7 +626,7 @@ export interface KarmaxApiDeps {
    * unit harnesses may omit it and still get direct store-level release. */
   runners?: RunnerPoolService;
   /** The world lifecycle sweep, which frees a task's computer on request. */
-  worldLifecycle?: Pick<import('../world/runners.js').WorldLifecycleManager, 'release'>;
+  worldLifecycle?: Pick<import('../world/runners.js').WorldLifecycleManager, 'requestRelease'>;
   /** Each project's ready image (wiki features/ready-images). */
   readyImages?: Pick<import('../world/ready-images.js').ReadyImages, 'status' | 'requestRebuild'>;
   resources?: ProjectResourceService;
@@ -7396,9 +7397,11 @@ export class KarmaxApi {
             ...(autoReason(world.meta) ? { auto: autoReason(world.meta) } : {}) } };
           // Stopped because its last save failed (world/save-failure.ts): why, for its Free computer.
           const failed = await saveFailure(this.deps.store, world).catch(() => undefined);
+          const freeing = await releaseRequested(this.deps.store, taskId);
           if (view.status !== 'active')
             view = { ...view, heldComputer: { provider: world.kind, state: held.state as 'ready' | 'parked' | 'degraded',
-              ...(failed ? { saveFailed: { error: failed.error, at: failed.at } } : {}) } };
+              ...(failed ? { saveFailed: { error: failed.error, at: failed.at } } : {}),
+              ...(freeing ? { freeing: freeing.at } : {}) } };
         }
       }
       if (await this.deps.store.kvGet(`project-transfer-history:${taskId}`)) {
@@ -14863,12 +14866,13 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     return { providers };
   }
 
-  async releaseComputer(token: string, taskId: string): Promise<{ state: 'hibernated' | 'released' }> {
+  async releaseComputer(token: string, taskId: string): Promise<{ state: 'hibernated' | 'released' | 'freeing' }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     (await this.require(token, 'edit_task', { projectId: task.projectId, taskId }));
     if (!this.deps.worldLifecycle) throw new ValidationError('this installation cannot free computers');
-    try { return await this.deps.worldLifecycle.release(taskId); }
+    // `freeing`: it goes on in the background until the computer is freed (src/world/release-request.ts).
+    try { return await this.deps.worldLifecycle.requestRelease(taskId); }
     catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
   }
 
@@ -14912,6 +14916,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (!editable.has(held.task.projectId))
         editable.set(held.task.projectId, (await this.authz.check(token, 'task:edit', { projectId: held.task.projectId, taskId: held.task.id })).ok);
       const machine = held.handle.meta?.computer as MachineShape | undefined;
+      const freeing = await releaseRequested(this.deps.store, held.task.id);
       computers.push({
         taskId: held.task.id, ...(held.task.num != null ? { num: held.task.num } : {}),
         ...(held.task.attempt ? { attempt: held.task.attempt } : {}), title: held.task.title,
@@ -14920,6 +14925,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         provider: held.handle.kind, state: held.state as HeldComputer['state'], since: held.updatedAt,
         ...(machine ? { machine } : {}),
         releasable: held.task.status !== 'active' && (editable.get(held.task.projectId) ?? false),
+        ...(freeing ? { freeing: freeing.at } : {}),
       });
     }
     return { computers };
@@ -16361,6 +16367,8 @@ export interface HeldComputer {
   machine?: MachineShape;
   /** Whether the caller can free it now (POST /api/tasks/:taskId/release-computer). */
   releasable: boolean;
+  /** Someone asked to free it then; it is being freed (saved first when it runs). */
+  freeing?: number;
 }
 
 /** The person a caller speaks as in a conversation. An agent's token names the
