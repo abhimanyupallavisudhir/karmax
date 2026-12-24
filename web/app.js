@@ -5323,9 +5323,8 @@ function api(path, opts = {}) {
   const defaults = api.defaults ||= new Map();
   const method = String(opts.method || 'GET').toUpperCase();
   if (S.publicView) {
-    // A public view reads /api/public only, and writes nothing (fail-closed: never sent).
-    const mapped = method === 'GET' ? publicApiPath(path) : null;
-    if (!mapped) return Promise.reject(Object.assign(new Error(method === 'GET' ? 'Not found' : 'This is read-only.'), { status: 404 }));
+    const mapped = publicRequestPath(path, method);
+    if (mapped instanceof Error) return Promise.reject(mapped);
     path = mapped;
   }
   if (method !== 'GET') {
@@ -5489,7 +5488,19 @@ function sessionUnsure() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) now(); }, { once: true });
 }
 
+// A public view reads /api/public only, and writes nothing (fail-closed: never sent).
+// Checked here, where every request passes, not only in api(): a refused member
+// route would read as signed out, and signedOut() reloads the page, for ever.
+function publicRequestPath(path, method) {
+  const mapped = method === 'GET' ? publicApiPath(path) : null;
+  return mapped || Object.assign(new Error(method === 'GET' ? 'Not found' : 'This is read-only.'), { status: 404 });
+}
 async function fetchApi(path, { timeoutMs, retried, ...opts } = {}) {
+  if (S.publicView) {
+    const mapped = publicRequestPath(path, String(opts.method || 'GET').toUpperCase());
+    if (mapped instanceof Error) throw mapped;
+    path = mapped;
+  }
   const res = await feedbackFetch(path, {
     ...opts,
     ...(timeoutMs && !opts.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
@@ -7020,7 +7031,7 @@ function siteView(render) {
 // would read, which never look at a session), sends nothing else (api() refuses
 // any other request before it leaves the page), and draws no control that
 // writes. One mode per page load: leaving the organization loads the page anew.
-const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|runs|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
+const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|runs|file-location|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
 const PUBLIC_PROJECT_TABS = ['tasks', 'files', 'wiki'];
 function publicApiPath(path) {
   const value = String(path);
@@ -16233,8 +16244,10 @@ async function openCitedFile(taskId, target, routeIsCurrent = () => true) {
   try {
     const found = await api(`/api/tasks/${encodeURIComponent(taskId)}/file-location?path=${encodeURIComponent(target.path)}`);
     if (!routeIsCurrent()) return;
-    // On the task's branch until it lands, then the default branch (a `from` view).
-    return go(`${filesRoute(found.projectId, found.path, `from:${found.key ?? found.num ?? found.taskId}`)}${target.line ? `#L${target.line}` : ''}`, { replace: true });
+    // On the task's branch until it lands, then the default branch (a `from` view); a public
+    // reader sees the default branches only, so there it is what the task landed.
+    const view = S.publicView ? '' : `from:${found.key ?? found.num ?? found.taskId}`;
+    return go(`${filesRoute(found.projectId, found.path, view)}${target.line ? `#L${target.line}` : ''}`, { replace: true });
   } catch (error) {
     if (!routeIsCurrent()) return;
     toast(plainError(error.message), true);
@@ -16348,8 +16361,13 @@ function captureConversationScroll(thread) {
 // draft kept (toggleComposerPin). Scrolled down to where it belongs, it is there
 // already: sticky lets go of it in its own place, and the pin ends (wiki
 // features/task-page).
+//
+// The Status tab ends with the same box and Reply here (statusComposerHtml):
+// there `thread` is the tab (#status-tab, which keeps the pin and its state)
+// and what scrolls is the page body around it (endScroller).
 function wireConversationEnd(thread, arrived) {
-  if (!thread.querySelector(':scope > .ck-latest-dock > .ck-latest')) return;
+  if (!thread.querySelector(':scope > .ck-latest-dock')) return;
+  const scroller = endScroller(thread);
   if (!thread.endWired) {
     thread.endWired = true;
     // Away: no part of the end shows above the thread's last 24px.
@@ -16358,22 +16376,24 @@ function wireConversationEnd(thread, arrived) {
       if (!entry) return;
       thread.endAway = !entry.isIntersecting;
       paintConversationEnd(thread);
-    }, { root: thread, rootMargin: '0px 0px -24px 0px' });
+    }, { root: scroller, rootMargin: '0px 0px -24px 0px' });
     // The thread shrinks as a phone's keyboard opens (the page resized, or fit
     // to the visual viewport): the caret of the box being written in stays
     // above it — a pinned box is above it already, the thread fit to what shows.
     if (typeof ResizeObserver === 'function') {
       new ResizeObserver(() => {
+        if (!thread.isConnected) return;
         const active = document.activeElement;
         if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
         if (composerPinned(thread)) measurePinnedComposer(thread);
-      }).observe(thread);
+        else if (scroller !== thread) measureEndGutter(thread);
+      }).observe(scroller);
       // The pinned box grows as it is written in: ↓ Latest stays above it.
       thread.composeObserver = new ResizeObserver(() => { if (composerPinned(thread)) measurePinnedComposer(thread); });
     }
     let frame = 0;
-    thread.addEventListener('scroll', () => {
-      if (composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
+    scroller.addEventListener('scroll', () => {
+      if (thread.isConnected && composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
     }, { passive: true });
     thread.addEventListener('click', (event) => {
       if (event.target.closest('.ck-reply')) toggleComposerPin(thread);
@@ -16396,31 +16416,51 @@ function wireConversationEnd(thread, arrived) {
   if (composerPinned(thread)) {
     if (!conversationComposer(thread)) unpinComposer(thread, false);
     else { measurePinnedComposer(thread); mergePinnedComposer(thread); }
-  }
+  } else if (scroller !== thread) measureEndGutter(thread);
   paintConversationEnd(thread, arrived);
+}
+// What scrolls a page's end: the conversation's thread itself; the page body
+// around the Status tab.
+function endScroller(thread) {
+  return thread?.id === 'status-tab' ? thread.closest('.tp-body') || thread : thread;
+}
+// The page's end holding this node (the box, its field), and the one on the page now.
+function endHostOf(node) { return node?.closest?.('#ck-thread, #status-tab') || null; }
+function pageEndHost() { return document.getElementById('ck-thread') || document.getElementById('status-tab'); }
+// The Status tab is narrower than the body it scrolls in: how much room the body
+// leaves beside it, so its buttons sit beside its column as the thread's sit beside the reading column.
+function measureEndGutter(thread) {
+  const scroller = endScroller(thread);
+  if (scroller === thread) return;
+  const room = Math.max(0, Math.round(scroller.getBoundingClientRect().left + scroller.clientWidth - thread.getBoundingClientRect().right));
+  if (thread.style.getPropertyValue('--end-gutter') !== `${room}px`) thread.style.setProperty('--end-gutter', `${room}px`);
 }
 function conversationEndAway(thread) {
   if (thread.endObserver && thread.endTarget) return thread.endAway ?? false;
   const end = thread.querySelector(':scope > .ck-end');
-  return end?.offsetHeight ? end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24
-    : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
+  const scroller = endScroller(thread);
+  return end?.offsetHeight ? end.getBoundingClientRect().top > scroller.getBoundingClientRect().bottom - 24
+    : scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 80;
 }
 function conversationComposer(thread) {
   return thread?.querySelector(':scope > .ck-end .followup-input:not([disabled])');
 }
 function paintConversationEnd(thread, arrived = false) {
+  // The Status tab has no ↓ Latest: only Reply here.
   const latest = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
-  if (!latest) return;
   const reply = thread.querySelector(':scope > .ck-latest-dock > .ck-reply');
+  if (!latest && !reply) return;
   const pinned = composerPinned(thread);
   // Pinned, the box shows but its place, the end, does not.
   const away = pinned || conversationEndAway(thread);
   if (!away) thread.unseenOutput = false;
   else if (arrived) thread.unseenOutput = true;
-  if (latest.hidden !== !away) latest.hidden = !away;
-  latest.classList.toggle('unread', !!thread.unseenOutput);
-  const label = thread.unseenOutput ? 'New messages · Jump to latest' : 'Jump to latest';
-  if (latest.title !== label) { latest.title = label; latest.setAttribute('aria-label', label); }
+  if (latest) {
+    if (latest.hidden !== !away) latest.hidden = !away;
+    latest.classList.toggle('unread', !!thread.unseenOutput);
+    const label = thread.unseenOutput ? 'New messages · Jump to latest' : 'Jump to latest';
+    if (latest.title !== label) { latest.title = label; latest.setAttribute('aria-label', label); }
+  }
   if (reply) {
     // Pinned, Reply here is ✕ in its place: the same button closes the box again.
     const offered = pinned || (away && !!conversationComposer(thread));
@@ -16463,6 +16503,8 @@ function pinComposer(thread) {
   input.quietFocus = false;
   if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
   keepCaretInBox(input);
+  // Its place showed after all (the observer had not said so yet): it is home, the pin ends unseen.
+  mergePinnedComposer(thread);
   paintConversationEnd(thread);
   return true;
 }
@@ -16473,14 +16515,17 @@ function unpinComposer(thread, refocus = true) {
   if (!composerPinned(thread)) return;
   thread.classList.remove('pinned', 'pin-beside');
   const end = thread.querySelector(':scope > .ck-end');
-  // Back in its place, the end is away or not now, not when the observer next reports.
-  if (end) thread.endAway = end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24;
+  const scroller = endScroller(thread);
+  // Back in its place, the end is away or not now, not when the observer next reports —
+  // and the observer reports afresh: a scroll home within the same frame would otherwise go unreported.
+  if (end) thread.endAway = end.getBoundingClientRect().top > scroller.getBoundingClientRect().bottom - 24;
+  if (end && thread.endObserver && thread.endTarget === end) { thread.endObserver.unobserve(end); thread.endObserver.observe(end); }
   paintConversationEnd(thread);
   // Out of sight now: the box, or ✕ if its place happened to be in view (the button then goes).
   const active = document.activeElement;
   if (refocus && (end?.contains(active) || (active?.classList.contains('ck-reply') && active.hidden))) {
     active.blur();
-    thread.focus({ preventScroll: true });
+    scroller.focus({ preventScroll: true });
   }
 }
 // Reply here, and ✕ while the box is pinned; f too (focusFollowup).
@@ -16491,7 +16536,7 @@ function toggleComposerPin(thread) {
 // Esc: an empty pinned box goes away. One being written stays (Esc only leaves
 // it) until ✕ or f closes it, it is sent, or scrolled home.
 function unpinEmptyComposer() {
-  const thread = document.getElementById('ck-thread');
+  const thread = pageEndHost();
   if (!composerPinned(thread) || !pinnedComposerEmpty(thread)) return false;
   unpinComposer(thread);
   return true;
@@ -16505,7 +16550,9 @@ function pinnedComposerEmpty(thread) {
 // thread above it ends), so it is in its place, and the pin ends unseen.
 function mergePinnedComposer(thread) {
   const end = thread.querySelector(':scope > .ck-end');
-  const above = end?.previousElementSibling;
+  // What ends above it on the page (the Status tab's foot may be hidden).
+  let above = end?.previousElementSibling;
+  while (above && !above.getClientRects().length) above = above.previousElementSibling;
   if (!above) return;
   const place = above.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(end).marginTop) || 0);
   if (end.getBoundingClientRect().top >= place - 1) unpinComposer(thread, false);
@@ -16527,10 +16574,12 @@ function measurePinnedComposer(thread) {
     thread.classList.toggle('pin-beside', left >= compose.getBoundingClientRect().right + 4);
   }
   const set = (name, px) => { const value = `${Math.round(px)}px`; if (thread.style.getPropertyValue(name) !== value) thread.style.setProperty(name, value); };
+  const scroller = endScroller(thread);
+  measureEndGutter(thread);
   set('--pin-below', end.getBoundingClientRect().bottom - compose.getBoundingClientRect().bottom);
-  set('--pin-pad', parseFloat(getComputedStyle(thread).paddingBottom) || 0);
+  set('--pin-pad', parseFloat(getComputedStyle(scroller).paddingBottom) || 0);
   set('--pin-box', compose.offsetHeight);
-  set('--pin-room', thread.clientHeight);
+  set('--pin-room', scroller.clientHeight);
 }
 // The pinned box scrolls inside once it is as tall as it may be: its caret stays in it.
 function keepCaretInBox(ta) {
@@ -16745,6 +16794,8 @@ function retainedComposer(main, fragment) {
   if (!fresh) return null;
   const sel = (value) => (window.CSS && CSS.escape ? CSS.escape(value) : value);
   const oldBox = main.querySelector(`.followup-box[data-task-id="${sel(freshBox.dataset.taskId)}"][data-role="${sel(freshBox.dataset.role)}"]`);
+  // The Status tab's box is the tab's own (paintStatusComposer): never moved into the conversation.
+  if (oldBox?.closest('#status-tab')) return null;
   const field = oldBox?.querySelector('.followup-input');
   if (!field) return null;
   const live = field.parentNode.classList.contains('wiki-ref-editor') ? field.parentNode : field;
@@ -20111,6 +20162,32 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
   }).join('');
 }
 
+// The followUp action when it lets a person message this conversation now, else null.
+function followUpFor(v, t) {
+  const followUp = (v.actions || []).find((a) => a.name === 'followUp');
+  return followUp && (!followUp.roles?.length || followUp.roles.includes(t.role)) ? followUp : null;
+}
+// A conversation's message box: the end of its thread, and of the Status tab for
+// the main conversation (statusComposerHtml). One markup, one draft per
+// (task, conversation): the two are the same box shown in two places.
+function followupComposerHtml(v, t) {
+  const followUp = followUpFor(v, t);
+  if (!followUp) return '';
+  // After Confirm the approved PR lands as it is: a message to the agent
+  // carries the work on in a new task (wiki features/continue-after-confirm):
+  // the main agent's while it lands, any agent's once it is done.
+  const continues = followUp.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
+  const draft = messageDraft(`${v.taskId}/${t.role}`);
+  return `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
+        field: `<textarea class="followup-input" data-fit-key="followup:${esc(v.taskId)}/${esc(t.role)}"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
+        inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
+        tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files of any size here: large ones are kept in the project’s Files.`,
+        mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
+        buttons: `${t.shared ? composerStopHtml(v, draft.text, `${v.taskId}/${t.role}`) : ''}
+              <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a fork (a new task that remembers this one).` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
+      })}</div></div>`;
+}
+
 function conversationPane(v, t) {
   if (!t) return '<div class="empty"><div class="big">No conversations yet</div>Agents appear here once the workflow starts one.</div>';
   const entries = conversationEntries({ ...t, gaps: conversationGaps(v, t.role), messages: withRolePrompt(t, t.messages || []) });
@@ -20125,12 +20202,8 @@ function conversationPane(v, t) {
   // The follow-up affordance (SPEC §5.6) lives inside each agent's conversation,
   // so a human can address any agent — Do, Merge, or Confirm — not just Do. It
   // appears only when the workflow currently allows follow-ups.
-  const followUp = (v.actions || []).find((a) => a.name === 'followUp');
-  // After Confirm the approved PR lands as it is: a message to the agent
-  // carries the work on in a new task (wiki features/continue-after-confirm):
-  // the main agent's while it lands, any agent's once it is done.
-  const continues = followUp?.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
-  const canFollowUp = followUp && (!followUp.roles?.length || followUp.roles.includes(t.role));
+  const followUp = followUpFor(v, t);
+  const canFollowUp = !!followUp;
   // What the task waits on from people is said once: in the agent's message (with its form) and on the
   // Status card's Needs-you item (wiki features/task-status § One place). No card repeats it here.
   // Every form nobody has answered yet stays live while the person may reply.
@@ -20154,18 +20227,8 @@ function conversationPane(v, t) {
     ? conversationFoldHtml(item, item.key, opened, row)
     : row(item.entry, item === land ? ' data-land' : item === question ? ' data-land-question' : '')).join('')
     || (historyStatus || inherited ? '' : '<div class="msg system">No messages yet</div>'));
-  const draft = messageDraft(`${v.taskId}/${t.role}`);
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
-  const fu = canFollowUp
-    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
-        field: `<textarea class="followup-input" data-fit-key="followup:${esc(v.taskId)}/${esc(t.role)}"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
-        inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
-        tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files of any size here: large ones are kept in the project’s Files.`,
-        mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
-        buttons: `${t.shared ? composerStopHtml(v, draft.text, `${v.taskId}/${t.role}`) : ''}
-              <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a fork (a new task that remembers this one).` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
-      })}</div></div>`
-    : '';
+  const fu = followupComposerHtml(v, t);
   // The message box and the task's actions end the thread, as an answer form
   // ends a forum thread: they scroll with it, so reading back gives the thread
   // the whole height. Read back, Reply here opens the box where you are, and
@@ -20854,7 +20917,7 @@ function messageOrigin(m) {
   if (m.role === 'system') return 'platform';
   if (m.author) return 'person';
   if (/^u[0-9a-f]{8}-/.test(m.id || '') && /^\[[^\]\n]+ (credential|permission) decision\]/.test(m.text || '')) return 'platform';
-  return /^n[0-9a-f]{8}-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate|branch-warning)-?\d+$/.test(m.id || '')
+  return /^n[0-9a-f]{8}-|^collab-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate|branch-warning)-?\d+$/.test(m.id || '')
     ? 'platform' : 'person';
 }
 
@@ -24501,7 +24564,46 @@ function statusTabHtml(v) {
       ${S.publicView ? '' : `<button type="button" class="btn sm ghost status-tab-add" id="todo-ov-add" title="Add work for the agent, a note, or a step of your own" aria-label="Add to Status">${ICON.plus}<span>Add</span></button>`}</div>
     <ul class="todo-ov-list" id="todo-ov-list" role="none"></ul>
     <div class="status-foot" id="status-foot" hidden></div>
+    <div class="ck-end"></div><div class="ck-latest-dock"><button type="button" class="ck-fab ck-reply" hidden title="Reply here" aria-label="Reply here">${ICON.compose}</button></div>
   </section>`;
+}
+
+// The main conversation's message box ends the Status tab, as it ends the
+// conversation, and Reply here opens it where you read (wireConversationEnd).
+// It is that very box — its markup, draft, recipient, attachments, dictation
+// and Send (followupComposerHtml, wireFollowupBox) — so what is written here
+// is in Chat's box and back, and Send sends what Chat's would.
+function statusComposerHtml(v) {
+  if (S.publicView) return '';
+  const t = taskTranscripts(v).find((transcript) => transcript.role === 'do');
+  return t ? followupComposerHtml(v, t) : '';
+}
+// Drawn again only when what it shows changes (who it addresses, whether it
+// can send), never for its text, which is the field's own while it is written
+// in: the field itself is kept, with its text, caret and wiring.
+function paintStatusComposer(v, host) {
+  const end = host.querySelector(':scope > .ck-end');
+  const html = statusComposerHtml(v);
+  const key = contentKey(html.replace(/(<textarea class="followup-input"[^>]*>)[\s\S]*?(<\/textarea>)/, '$1$2'));
+  if (end.dataset.key === key) return;
+  end.dataset.key = key;
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const field = end.querySelector('.followup-input');
+  const live = field && (field.parentNode.classList.contains('wiki-ref-editor') ? field.parentNode : field);
+  const fresh = template.content.querySelector('.prompt-field > textarea.followup-input');
+  const focused = !!field && document.activeElement === field;
+  const caret = focused ? [field.selectionStart, field.selectionEnd] : null;
+  if (live && fresh) { adoptComposerState(live, fresh); fresh.replaceWith(live); }
+  end.replaceChildren(template.content);
+  const box = end.querySelector('.followup-box');
+  if (box) wireFollowupBox(v, box);
+  if (focused && field.isConnected) {
+    field.quietFocus = true;
+    field.focus({ preventScroll: true });
+    field.quietFocus = false;
+    field.setSelectionRange(...caret);
+  }
 }
 
 // A markdown body, through the console's renderer and its sanitising.
@@ -24787,6 +24889,8 @@ function paintStatusTab() {
   // A tile loads again on every paint once its file was attached again (same HTML, new copy).
   const tiles = foot.querySelector('.status-review-actions');
   if (tiles) loadReviewThumbnails(v, tiles);
+  paintStatusComposer(v, host);
+  wireConversationEnd(host, false);
   // One stop is reached by Tab (roving): the remembered one, else the first; the focus stays where it was.
   roveStatusAll(list);
   if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
@@ -24875,8 +24979,10 @@ function wireStatusTab(host) {
       if (row && !event.target.closest('.todo-detail, .status-reply-box, .status-reply-sent, input, textarea, select, form')) toggle(row.dataset.todoId);
       return;
     }
-    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments.
+    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments,
+    // the message box and Reply here.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
+    if (button.closest('#status-tab > :is(.ck-end, .ck-latest-dock)')) return;
     if (button.closest('.status-att')) return;
     // An artifact opens or runs as wired where it is drawn; only its ✓ is the tab's.
     if (button.closest('.status-art-tiles') && !button.dataset.statusSeen) return;
@@ -24992,6 +25098,8 @@ function wireStatusTab(host) {
   // The editors' own keys; the rows' are registry commands (statusMoveCommands, HOST_COMMANDS status.*) and Esc is statusEscape.
   host.addEventListener('keydown', async (event) => {
     if (event.defaultPrevented || event.isComposing) return;
+    // The message box's keys are its own (wireFollowupBox, the page's Esc).
+    if (event.target.closest?.('#status-tab > .ck-end')) return;
     const editor = event.target.closest?.('[data-todo-editor]');
     if (event.key === 'Escape') {
       // Esc puts down what is half done here (an edit, a status's reason); else it is the list's, then the page's.
@@ -26286,10 +26394,11 @@ function wireFollowupSizing(ta) {
 // as it takes; at the end of the draft, down to the end of the thread (Send, the
 // actions), so a person writing there follows what arrives as one at the end does.
 function revealCaret(ta) {
-  const thread = ta.closest('#ck-thread');
-  if (!thread) return;
+  const host = endHostOf(ta);
+  if (!host) return;
   // A pinned box is on screen wherever the thread is: the reader's place stays.
-  if (composerPinned(thread)) { keepCaretInBox(ta); return; }
+  if (composerPinned(host)) { keepCaretInBox(ta); return; }
+  const thread = endScroller(host);
   const view = thread.getBoundingClientRect();
   // iOS Safari keeps the page under its keyboard; the console fits the rest (fitToVisualViewport).
   const bottom = Math.min(view.bottom, window.visualViewport?.height ?? Infinity, window.innerHeight);
@@ -26954,125 +27063,131 @@ function showSentReply(v, role, result, repaint = true, stay = false) {
 
 function wireFollowups(v) {
   $('#main').querySelectorAll('.unsend-pending').forEach((btn) => btn.addEventListener('click', () => unsendPending(v, btn)));
-  $('#main').querySelectorAll('.followup-box').forEach((box) => {
-    const role = box.dataset.role;
-    const ta = box.querySelector('.followup-input');
-    const btn = box.querySelector('.followup-send');
-    if (!ta || !btn) return;
-    // The draft — half-typed text and attachments — is kept per (task, role), so
-    // it survives the page's frequent re-renders, switching conversations and a reload.
-    const key = `${v.taskId}/${role}`;
-    const draft = messageDraft(key);
-    const { images, files } = draft;
-    // The field outlives repaints (retainedComposer): what is wired on it is wired once.
-    if (!ta.followupWired) ta.addEventListener('input', () => {
-      setMessageDraft(key, ta.value);
-      syncComposerStop(ta, key);
-      // An agent's name typed at the start takes the chip's place (and gives it back when deleted).
-      if (S.view?.taskId && key === `${S.view.taskId}/do` && sharedConversation(S.view)) syncRecipientChip(ta, S.view, key);
-    });
-    ta.followupWired = true;
-    const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
-    // An upload outlives this render: paint whichever box is on the page when it lands.
-    const roleSelector = window.CSS && CSS.escape ? CSS.escape(role) : role;
-    const chips = box.querySelector('.composer-chips');
-    const { paint } = wireComposer(box, { images, files, project: () => projectId,
-      chips: () => (chips.isConnected ? chips : $('#main').querySelector(`.followup-box[data-role="${roleSelector}"] .composer-chips`)),
-      changed: () => { draft.projectId = projectId; saveMessageDraft(key); },
-      // Through the Send on the page now, which a repaint may have replaced.
-      send: () => ta.closest('.followup-box')?.querySelector('.followup-send')?.click() });
+  $('#main').querySelectorAll('.followup-box').forEach((box) => wireFollowupBox(v, box));
+}
+// One message box: the conversation's, or the same box at the end of the Status tab.
+function wireFollowupBox(view, box) {
+  const v = view;
+  const role = box.dataset.role;
+  const ta = box.querySelector('.followup-input');
+  const btn = box.querySelector('.followup-send');
+  if (!ta || !btn) return;
+  // The draft — half-typed text and attachments — is kept per (task, role), so
+  // it survives the page's frequent re-renders, switching conversations and a reload.
+  const key = `${v.taskId}/${role}`;
+  const draft = messageDraft(key);
+  const { images, files } = draft;
+  // The field outlives repaints (retainedComposer): what is wired on it is wired once.
+  if (!ta.followupWired) ta.addEventListener('input', () => {
+    setMessageDraft(key, ta.value);
+    syncComposerStop(ta, key);
+    // An agent's name typed at the start takes the chip's place (and gives it back when deleted).
+    if (S.view?.taskId && key === `${S.view.taskId}/do` && sharedConversation(S.view)) syncRecipientChip(ta, S.view, key);
+  });
+  ta.followupWired = true;
+  const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
+  // An upload outlives this render: paint whichever box is on the page when it lands.
+  const roleSelector = window.CSS && CSS.escape ? CSS.escape(role) : role;
+  const chips = box.querySelector('.composer-chips');
+  const { paint } = wireComposer(box, { images, files, project: () => projectId,
+    chips: () => (chips.isConnected ? chips : $('#main').querySelector(`.followup-box[data-role="${roleSelector}"] .composer-chips`)),
+    changed: () => { draft.projectId = projectId; saveMessageDraft(key); },
+    // Through the Send on the page now, which a repaint may have replaced.
+    send: () => ta.closest('.followup-box')?.querySelector('.followup-send')?.click() });
+  const shared = sharedConversation(v) && role === 'do';
+  if (shared) {
+    wireAgentMention(ta, box, v, key);
+    wireNewAgentForms(box, v, key);
+  }
+  syncRecipientChip(ta, shared ? v : null, key);
+  wireFollowupSizing(ta);
+  const send = async () => {
+    // The box may outlive many repaints (the Status tab keeps it): it sends as the task is now.
+    const v = S.view?.taskId === view.taskId ? S.view : view;
     const shared = sharedConversation(v) && role === 'do';
-    if (shared) {
-      wireAgentMention(ta, box, v, key);
-      wireNewAgentForms(box, v, key);
-    }
-    syncRecipientChip(ta, shared ? v : null, key);
-    wireFollowupSizing(ta);
-    const send = async () => {
-      // What is sent is what the box shows: the mic stops here, not into an emptied box.
-      if (S.dictation?.key === `followup:${key}`) stopDictation();
-      const text = ta.value.trim();
-      const uploading = pendingAttachments(images).length > 0;
-      if (!text && !images.length && !files.length && !uploading) return;
-      if (btn.disabled) return;
-      btn.disabled = true;
-      box.setAttribute('aria-busy', 'true');
-      // Sent from the box pinned where the reader is: they stay where they are.
-      const pinnedThread = () => { const thread = box.closest('#ck-thread') || document.getElementById('ck-thread'); return composerPinned(thread) ? thread : null; };
-      const stay = !!pinnedThread();
-      // Attachments still uploading go with this message: Send shows it is waiting for them.
-      const waiting = uploading ? beginActionFeedback(btn) : null;
-      let sent = false;
-      try {
-        // The recipient chip is the message's first mention, sent as if typed —
-        // but after Confirm the message starts a new task (Continue), whose
-        // prompt names no agent of this one: there it only picks who carries on.
-        const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
-        const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
-        const message = await composedMessage(sealed ? text : said.text, images, files);
-        if (!text && !images.length && !files.length) return;
-        // A shared conversation addresses whoever was mentioned, in order;
-        // new agents travel with the message that calls them.
-        const mentions = shared ? boxMentions(v, said, key) : [];
-        const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
-          .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
-        const to = shared ? composeRecipients(said.text, mentions, defaultRecipientFor(v)) : undefined;
-        const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
-          ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
-        sent = true;
-        if (shared) {
-          countMentions(to);
-          delete S.followupMentions[key];
-          delete S.followupNewAgents[key];
-          // Sent: the chip names the new default again.
-          delete S.recipientChips?.[key];
-        }
-        if (result?.continuedIn) {
-          clearMessageDraft(key);
-          KarmaxMarkdown.forgetTextBoxes(`followup:${key}`);
-          followContinuation(v, result);
-          return;
-        }
-        const queued = !!result?.message?.queued;
-        if (queued) {
-          const { queued: _queued, ...message } = result.message;
-          S.view.pendingMessages = [...(S.view.pendingMessages || []).filter((p) => p.message.id !== message.id),
-            { message, role, mine: true }];
-        } else showSentReply(v, role, result, false);
-        // Clear the persisted draft (text and attachments) FIRST, so neither the
-        // re-render below nor a background refresh can repopulate the box from it.
-        // The box content is sourced from messageDraft() on every render, so this —
-        // not touching the DOM — is what actually empties it.
+    // What is sent is what the box shows: the mic stops here, not into an emptied box.
+    if (S.dictation?.key === `followup:${key}`) stopDictation();
+    const text = ta.value.trim();
+    const uploading = pendingAttachments(images).length > 0;
+    if (!text && !images.length && !files.length && !uploading) return;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    box.setAttribute('aria-busy', 'true');
+    // Sent from the box pinned where the reader is: they stay where they are.
+    const pinnedThread = () => { const host = endHostOf(box) || pageEndHost(); return composerPinned(host) ? host : null; };
+    const stay = !!pinnedThread();
+    // Attachments still uploading go with this message: Send shows it is waiting for them.
+    const waiting = uploading ? beginActionFeedback(btn) : null;
+    let sent = false;
+    try {
+      // The recipient chip is the message's first mention, sent as if typed —
+      // but after Confirm the message starts a new task (Continue), whose
+      // prompt names no agent of this one: there it only picks who carries on.
+      const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
+      const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
+      const message = await composedMessage(sealed ? text : said.text, images, files);
+      if (!text && !images.length && !files.length) return;
+      // A shared conversation addresses whoever was mentioned, in order;
+      // new agents travel with the message that calls them.
+      const mentions = shared ? boxMentions(v, said, key) : [];
+      const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
+        .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
+      const to = shared ? composeRecipients(said.text, mentions, defaultRecipientFor(v)) : undefined;
+      const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
+        ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
+      sent = true;
+      if (shared) {
+        countMentions(to);
+        delete S.followupMentions[key];
+        delete S.followupNewAgents[key];
+        // Sent: the chip names the new default again.
+        delete S.recipientChips?.[key];
+      }
+      if (result?.continuedIn) {
         clearMessageDraft(key);
         KarmaxMarkdown.forgetTextBoxes(`followup:${key}`);
-        // The captured `ta`/`chips` may be detached if a background WS refresh
-        // swapped the page during the await above, in which case clearing `ta`
-        // would leave the *live* box untouched. Clear the current DOM textarea by
-        // a fresh lookup so the box is cleared even in that race.
-        const sel = window.CSS && CSS.escape ? CSS.escape(role) : role;
-        const liveTa = $('#main').querySelector(`.followup-box[data-role="${sel}"] .followup-input`) || ta;
-        liveTa.value = '';
-        // The box is kept across repaints (retainedComposer): it shrinks back as if the text were deleted.
-        liveTa.dispatchEvent(new Event('input', { bubbles: true }));
-        paint();
-        // Sent: hand the keyboard back to the page (u, j/k, …), as Gmail does
-        // after a reply; f composes again. The repaint then focuses the thread.
-        const active = document.activeElement;
-        if (active?.closest?.('.followup-box')?.dataset.role === role) active.blur();
-        toast(queued ? 'Queued' : shared && to && (to.length > 1 || to[0] !== 'agent:do')
-          ? `Sent to ${to.map((selector) => recipientLabel(selector, v)).join(', ')}` : 'Follow-up sent');
-        const pinned = pinnedThread();
-        if (pinned) unpinComposer(pinned);
-        showSentReply(v, role, null, true, stay);
-      } catch (e) { toast(e.message, true); }
-      finally {
-        if (waiting) finishActionFeedback(waiting, sent);
-        if (btn.isConnected) btn.disabled = false;
-        if (box.isConnected) box.removeAttribute('aria-busy');
+        followContinuation(v, result);
+        return;
       }
-    };
-    btn.addEventListener('click', send);
-  });
+      const queued = !!result?.message?.queued;
+      if (queued) {
+        const { queued: _queued, ...message } = result.message;
+        S.view.pendingMessages = [...(S.view.pendingMessages || []).filter((p) => p.message.id !== message.id),
+          { message, role, mine: true }];
+      } else showSentReply(v, role, result, false);
+      // Clear the persisted draft (text and attachments) FIRST, so neither the
+      // re-render below nor a background refresh can repopulate the box from it.
+      // The box content is sourced from messageDraft() on every render, so this —
+      // not touching the DOM — is what actually empties it.
+      clearMessageDraft(key);
+      KarmaxMarkdown.forgetTextBoxes(`followup:${key}`);
+      // The captured `ta`/`chips` may be detached if a background WS refresh
+      // swapped the page during the await above, in which case clearing `ta`
+      // would leave the *live* box untouched. Clear the current DOM textarea by
+      // a fresh lookup so the box is cleared even in that race.
+      const sel = window.CSS && CSS.escape ? CSS.escape(role) : role;
+      const liveTa = $('#main').querySelector(`.followup-box[data-role="${sel}"] .followup-input`) || ta;
+      liveTa.value = '';
+      // The box is kept across repaints (retainedComposer): it shrinks back as if the text were deleted.
+      liveTa.dispatchEvent(new Event('input', { bubbles: true }));
+      paint();
+      // Sent: hand the keyboard back to the page (u, j/k, …), as Gmail does
+      // after a reply; f composes again. The repaint then focuses the thread.
+      const active = document.activeElement;
+      if (active?.closest?.('.followup-box')?.dataset.role === role) active.blur();
+      toast(queued ? 'Queued' : shared && to && (to.length > 1 || to[0] !== 'agent:do')
+        ? `Sent to ${to.map((selector) => recipientLabel(selector, v)).join(', ')}` : 'Follow-up sent');
+      const pinned = pinnedThread();
+      if (pinned) unpinComposer(pinned);
+      showSentReply(v, role, null, true, stay);
+    } catch (e) { toast(e.message, true); }
+    finally {
+      if (waiting) finishActionFeedback(waiting, sent);
+      if (btn.isConnected) btn.disabled = false;
+      if (box.isConnected) box.removeAttribute('aria-busy');
+    }
+  };
+  btn.addEventListener('click', send);
 }
 
 // Take a queued message back into its box: its text and attachments, ahead of
@@ -30001,12 +30116,12 @@ function filesView(proj) {
   const view = S.filesView || '';
   const scope = S.tab === 'orgfiles' ? 'org' : 'project';
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
-    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
+    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view && !S.publicView, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share with people or by link" aria-label="Share"${sharing?.canShare && !view && !proj.sharedEntry ? '' : ' hidden'}>${FV.ICONS.share}</button>
       ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${view || proj.sharedEntry ? '' : connectDriveButtonHtml()}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
-    ${!parts.length && !view && !proj.sharedEntry ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
+    ${!parts.length && !view && !proj.sharedEntry ? (S.publicView ? '' : filesRecentShellHtml()) + artifactGalleryShellHtml() : ''}
   </div>`;
 }
 
@@ -31637,7 +31752,7 @@ function wireFileManager(pid, node) {
     openFilesMenu(more, filesItemMenu(pid));
   });
   body.addEventListener('contextmenu', (event) => {
-    if (event.target.closest('input, textarea')) return;
+    if (S.publicView || event.target.closest('input, textarea')) return;
     event.preventDefault();
     const row = event.target.closest('.files-row');
     if (row) {
@@ -31665,8 +31780,9 @@ function wireFileManager(pid, node) {
   });
 }
 
-// Each row's (or tile's) ⋯.
+// Each row's (or tile's) ⋯. A public reader has none: a row opens with a click, and the rest of its menu writes or needs an account.
 function wireFilesRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  if (S.publicView) return;
   rows.forEach((row) => {
     if (row.querySelector('.files-more')) return;
     row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
@@ -34409,6 +34525,8 @@ const DRIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" 
 const DRIVE_STEPS = 'Mac: Finder → Go → Connect to Server…, paste the address. Windows: rclone (recommended), or This PC → Map network drive. '
   + 'Linux: rclone mount, or Files → Other Locations (davs://…). Any user name; the password is the app password.';
 function connectDriveButtonHtml() {
+  // A public reader has no account to connect a drive with (wiki features/public-projects).
+  if (S.publicView) return '';
   return `<button type="button" class="btn sm icon files-drive" id="files-drive" title="Connect a drive" aria-label="Connect a drive">${DRIVE_ICON}</button>`;
 }
 // A project: its own folder. The organization's page: the whole drive (every organization, and Shared with me, which sits once at the top).
@@ -48111,11 +48229,13 @@ function openActionForm(a) {
 }
 
 // Focus the selected conversation's follow-up box — the box lives per-agent on
-// the Check-in tab, so switch there first if another tab is showing.
-// f: into the message box — read back up the conversation, opened where you are (Reply here).
+// the Check-in tab, so switch there first if another tab is showing; the
+// Status tab has the main conversation's box at its end, so there it is that one.
+// f: into the message box — read back up the page, opened where you are (Reply here).
 function focusFollowup() {
-  if (S.taskTab !== 'checkin') setTaskTab('checkin');
-  const thread = document.getElementById('ck-thread');
+  const statusBox = S.taskTab === 'status' && document.querySelector('#status-tab > .ck-end .followup-input');
+  if (!statusBox && S.taskTab !== 'checkin') setTaskTab('checkin');
+  const thread = pageEndHost();
   const input = conversationComposer(thread);
   // Read back, it toggles as Reply here does: opens the box where you are, or
   // closes the open one (its draft kept).
@@ -48123,7 +48243,7 @@ function focusFollowup() {
     toggleComposerPin(thread);
     return;
   }
-  document.querySelector('.followup-input:not([disabled])')?.focus();
+  (input || document.querySelector('.followup-input:not([disabled])'))?.focus();
 }
 
 // -- list cursor (roving selection on the tasks / merge-queue views) ----------
@@ -49318,7 +49438,7 @@ function renderLanding() {
         <h2 id="lp-end-title">${esc(landing.close)}</h2>
         <div class="lp-actions">
           <a class="landing-start lp-large" id="landing-final-start" href="/signup">Start free</a>
-          <a class="lp-ghost lp-large" href="/pricing">See pricing</a>
+          <a class="lp-ghost lp-large" id="landing-final-explore" href="${esc(exploreHref)}"${PUBLIC_PATH.test(exploreHref) ? ' data-public' : ''}>${esc(exploreLabel)}</a>
           <a class="lp-ghost lp-large" href="${source}">GitHub ↗</a>
         </div>
       </section>

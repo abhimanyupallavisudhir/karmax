@@ -201,6 +201,10 @@ describe('grant ceilings', () => {
     expect(grantCapabilities({ projectIds: ['p1'] }, user, { organizationId: 'o' }, undefined)).toEqual([]);
     expect(grantCapabilities({ organizationId: 'o1' }, user, { projectId: 'p', organizationId: 'o2' }, undefined)).toEqual([]);
     expect(grantCapabilities({ organizationId: 'o1' }, user, { organizationId: 'o1' }, undefined)).toEqual(user);
+    // Neither carries site-wide authority to a route naming no scope.
+    expect(grantCapabilities({ organizationId: 'o1' }, user, {}, undefined)).toEqual([]);
+    expect(grantCapabilities({ projectIds: ['p1'] }, user, {}, undefined)).toEqual([]);
+    expect(grantCapabilities({ level: 'viewer' }, user, {}, ['task:read'])).toEqual(['task:read']);
   });
 
   it('describes ceilings as OAuth scope words and back', () => {

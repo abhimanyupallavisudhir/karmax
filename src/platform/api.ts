@@ -222,7 +222,7 @@ import { TaskNeedsWatch, coarseNeeds } from './task-needs.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
-import type { TodoRoute } from '../domain/todos.js';
+import type { TodoAction, TodoRoute } from '../domain/todos.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
 import { headlineOf } from '../domain/alert-text.js';
@@ -368,6 +368,24 @@ const AVATAR_CALL_CAPABILITIES: Capability[] = ['task:create', 'task:read', 'tas
  * (KarmaxApi.decidesWithoutComputer). */
 function subjectDecidesWithoutComputer(subject: AvatarCallSubject | undefined): boolean {
   return !!subject && subject.kind !== 'connection';
+}
+
+/**
+ * A request decided in one click, on its Status item (wiki features/task-status
+ * § Answers on the item): its approve and deny through the request's own
+ * resolve route, which judges the decision again, with the words its For you
+ * row and conversation card use. Only what the reader may do: Deny alone for
+ * one who may only decline it, nothing for one who may do neither.
+ */
+function oneClickAnswers(base: string, id: string, organizationId: string, view: { mayApprove?: boolean; mayDeny?: boolean },
+  approve: { label: string; tip?: string }): { actions?: TodoAction[] } {
+  const route = (action: 'approve' | 'deny'): TodoRoute => ({ method: 'POST',
+    path: `${base}/${encodeURIComponent(id)}/resolve?organizationId=${encodeURIComponent(organizationId)}`, body: { action } });
+  const actions: TodoAction[] = [
+    ...(view.mayApprove ? [{ label: approve.label, primary: true, ...(approve.tip ? { tip: approve.tip } : {}), route: route('approve') }] : []),
+    ...(view.mayApprove || view.mayDeny ? [{ label: 'Deny', route: route('deny') }] : []),
+  ];
+  return actions.length ? { actions } : {};
 }
 
 function creatorRefOf(caller: ScopedToken): PrincipalRef | undefined {
@@ -5902,7 +5920,10 @@ export class KarmaxApi {
     const project = task && await this.deps.store.getProject(task.projectId).catch(() => undefined);
     if (!task || !project) return undefined;
     const organization = project.organizationId ? await this.deps.store.getOrganization(project.organizationId).catch(() => undefined) : undefined;
-    return taskPath({ id: task.id, ...(task.num != null ? { num: task.num } : {}) }, project, organization);
+    // An attempt that is not its task's principal shares its task's number: its address needs
+    // `?attempt=N` too, as the number alone opens the principal (xatra #20's Open went to attempt 1).
+    const pointer = await this.deps.store.taskPointerAsync(task.id).catch(() => undefined);
+    return taskPath(pointer ?? { id: task.id, ...(task.num != null ? { num: task.num } : {}) }, project, organization);
   }
 
   /** A caller as the list names it: a person, the task's own agents (one
@@ -5945,7 +5966,8 @@ export class KarmaxApi {
     const notNowRoute = (itemId: string): TodoRoute => ({ method: 'POST', path: `/api/tasks/${encodeURIComponent(task.id)}/todos/${encodeURIComponent(itemId)}/dismiss` });
     const requests = await taskRequests(this.deps.store, organizationId, task.id,
       reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined,
-      async (request) => (await this.authorizationAskOf(request, task, { token })).question).catch(() => []);
+      { authorization: async (request) => (await this.authorizationAskOf(request, task, { token })).question,
+        permission: async (request) => (await this.permissionAskOf(request, taskAgent(task))).question }).catch(() => []);
     const names = async (users: string[]) => (await decidersText(this.deps.store, users.map((id) => `user:${id}`))) || undefined;
     let question: TodoAskContext['question'];
     const wait = view?.status === 'waiting' ? view.waitingFor : undefined;
@@ -6153,13 +6175,21 @@ export class KarmaxApi {
     switch (raw.kind) {
       case 'permission': {
         const view = await this.permissionDecisionView(token, reader, raw.request, task, organizationId);
-        return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(view.waitingOn ? { waitingOn: view.waitingOn } : {}),
-          ...(view.mayDeny ? { dismissRoute: resolve('/api/permission-requests', raw.request.id) } : {}) };
+        // One who may not decide it reads who can, in words, never a bare Open: its deciders by name, else its rule's.
+        const waitingOn = view.waitingOn ?? (view.mayApprove ? undefined : 'someone who holds this access');
+        return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(waitingOn ? { waitingOn } : {}),
+          ...(view.mayDeny ? { dismissRoute: resolve('/api/permission-requests', raw.request.id) } : {}),
+          ...oneClickAnswers('/api/permission-requests', raw.request.id, organizationId, view, { label: 'Allow', tip: 'Only this task’s agent gets it' }) };
       }
       case 'authorization': {
         const view = await this.authorizationDecisionView(token, reader, raw.request);
-        return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(view.waitingOn ? { waitingOn: view.waitingOn } : {}),
-          ...(view.mayDeny ? { dismissRoute: resolve('/api/authorization-requests', raw.request.id) } : {}) };
+        // Approving a task waiting for approval also starts it (web/app.js authorizationApproveLabel).
+        const starts = !!raw.request.target.queueAfterApproval;
+        const waitingOn = view.waitingOn ?? (view.mayApprove ? undefined : 'someone who holds this role');
+        return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(waitingOn ? { waitingOn } : {}),
+          ...(view.mayDeny ? { dismissRoute: resolve('/api/authorization-requests', raw.request.id) } : {}),
+          ...oneClickAnswers('/api/authorization-requests', raw.request.id, organizationId, view,
+            starts ? { label: 'Approve', tip: 'Grant it and run the task' } : { label: 'Allow', tip: 'Give this task the access shown' }) };
       }
       case 'credential': {
         const view = await this.credentialDecisionView(token, reader, raw.request, organizationId);
@@ -6188,7 +6218,9 @@ export class KarmaxApi {
         const decision = await this.authz.authorize(asker, { kind: 'decide-request',
           type: 'repository-access', verb: 'approve', organizationId, request: raw.request } as never);
         return { mayDecide: decision.allow, ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}),
-          ...(decision.allow ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
+          ...(decision.allow ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}),
+          ...oneClickAnswers('/api/repository-access-requests', raw.request.id, organizationId,
+            { mayApprove: decision.allow, mayDeny: decision.allow }, { label: 'Give access' }) };
       }
       case 'elicitation': {
         // The person whose connection it is; a project's or a Tools connection's: who keeps it — the rule its
@@ -13894,17 +13926,23 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // repairs already-running pre-fix workflow versions after deployment.
     if (signal === SIG.cancel && scopedTask && heldView?.stage === 'setup'
       && !['done', 'cancelled', 'failed'].includes(heldView.status)) {
+      const by = speakingUser(caller);
       await this.stopTaskActivity(scopedTask, heldView, 'Setup cancellation did not stop', 'cancel', 5_000);
       (await this.releaseTaskRunnerLeases(taskId));
+      (await this.deps.store.appendEvent({ taskId, type: 'task.cancel-requested', ts: Date.now(), payload: by ? { by } : {} }));
       const latest = (await this.deps.store.getTask(taskId))?.lastView ?? heldView;
-      if (!['done', 'cancelled', 'failed'].includes(latest.status)) {
+      // A cancel is final: a Setup that failed while it stopped (xatra#21:
+      // "provisioning … failed: CANCELLED") failed because of the cancel.
+      if (!['done', 'cancelled'].includes(latest.status)) {
+        const { failedFrom: _failedFrom, ...state } = latest.state ?? {};
         (await this.saveSettledView(taskId, {
           ...latest,
           stage: 'cancelled',
           status: 'cancelled',
           waitingFor: undefined,
           actions: [],
-          state: { ...latest.state, cancelled: true, cancelledFrom: 'setup' },
+          ...(latest.status === 'failed' ? { error: undefined } : {}),
+          state: { ...state, cancelled: true, cancelledFrom: 'setup' },
         }));
       }
       return;

@@ -363,13 +363,14 @@ export class ProjectFiles {
   /** Where a path a task's agent cited sits in the task's view of Files: the
    * first of its readings (`worldFilesPaths`) that is there, else the most
    * literal one, so Files names what is missing. */
-  async citedPath(projectId: string, taskId: string, cited: string, data: boolean): Promise<string> {
+  async citedPath(projectId: string, taskId: string, cited: string, data: boolean, options: { landed?: boolean } = {}): Promise<string> {
     const task = await this.deps.store.getTask(taskId);
     if (!task || task.projectId !== projectId) throw new FileNotFoundError('No such task in this project.');
     const readings = worldFilesPaths(((await this.deps.store.currentWorld(taskId)) ?? task.lastView?.world) as WorldHandle | undefined, cited);
     if (readings.length === 1) return readings[0]!;
     for (const reading of readings) {
-      try { await this.stat(projectId, reading, { data, view: { kind: 'task', taskId } }); return reading; }
+      // `landed`: placed in the default branches and current data (a public reader's Files), never the task's world.
+      try { await this.stat(projectId, reading, { data, ...(options.landed ? {} : { view: { kind: 'task', taskId } as const }) }); return reading; }
       catch (error) { if (!(error instanceof FileNotFoundError)) return reading; }
     }
     return readings[0]!;

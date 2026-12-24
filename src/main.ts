@@ -303,6 +303,12 @@ async function main() {
     const still = await (await import('./platform/attention-still-migration.js')).rejudgeStillCorrections(store);
     if (still) console.log(`  • Attention "still …" rule: of ${still.judged} touch(es) judged "Agent got it wrong", ${still.unjudged.length} given back to the model, ${still.removed.length} chat follow-up(s) dropped${still.unjudged.length + still.removed.length ? ` (${[...still.unjudged, ...still.removed].join(', ')})` : ''}${still.failures.length ? `; ${still.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • Attention "still …" rule migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // A cancel is final (karmax#1737): tasks whose run had accepted a cancel but ended failed (a stopped Setup's
+  // plain error, a clean-up that timed out after it) are settled cancelled, as the fixed run ends them (once).
+  try {
+    const cancels = await (await import('./platform/cancel-final-migration.js')).settleCancelledFailures(store);
+    if (cancels) console.log(`  • Cancel is final: ${cancels.settled.length} task(s) that failed after their cancel settled as cancelled${cancels.settled.length ? ` (${cancels.settled.join(', ')})` : ''}${cancels.failures.length ? `; ${cancels.failures.length} failed (retried at the next boot): ${cancels.failures.join('; ')}` : ''}`);
+  } catch (error) { console.error(`  • Cancel-is-final migration failed (retried at the next boot): ${(error as Error).message}`); }
   // The store Authorizer approves requests only (wiki features/avatars § The judge): routes that forked it for
   // its Responder/Reviewer duties become plain agents, before any task is made against them (once).
   try {

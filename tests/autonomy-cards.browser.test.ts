@@ -138,9 +138,9 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
         await one.locator('summary', { hasText: 'Always' }).waitFor({ state: 'visible' });
         return one;
       };
-      // One card per intent: each ask once.
+      // One card per intent: each ask once (a permission in its own words, as For you asks it).
       const titles = await items.allInnerTexts();
-      for (const asked of ['Let task #1 send email to events@venue.example in Gmail?', 'Publish “Offsite”', 'needs your password', 'Venue portal', 'pay 49.00 USD', 'review:approve'])
+      for (const asked of ['Let task #1 send email to events@venue.example in Gmail?', 'Publish “Offsite”', 'needs your password', 'Venue portal', 'pay 49.00 USD', 'approve Review gates'])
         expect(titles.filter((text) => text.includes(asked)), asked).toHaveLength(1);
       // Gmail's Always ▾: Always allow this in Gmail · Sensitive places · Delegated needs an Authorizer.
       const send = await opened('in Gmail');
@@ -152,7 +152,7 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
       await closeMenus(page);
       // Only the person can answer the password question: no Always ▾ on it.
       expect(await items.filter({ hasText: 'needs your password' }).locator('summary', { hasText: 'Always' }).count()).toBe(0);
-      for (const [hasText, name] of [['Venue portal', 'vault'], ['pay 49.00 USD', 'spend'], ['review:approve', 'permission'], ['Publish “Offsite”', 'app-question']] as const) {
+      for (const [hasText, name] of [['Venue portal', 'vault'], ['pay 49.00 USD', 'spend'], ['approve Review gates', 'permission'], ['Publish “Offsite”', 'app-question']] as const) {
         const one = await opened(hasText);
         await one.locator('summary', { hasText: 'Always' }).click();
         await one.getByRole('menuitem').first().waitFor({ state: 'visible' });

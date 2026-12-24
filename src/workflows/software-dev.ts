@@ -788,6 +788,11 @@ const CONTINUE_SOONER = 'software-dev-continue-sooner-v1';
  * closes: the reconciler used to settle it a minute later as "workflow
  * failed", with the cause left in Temporal's history (pramana#13, #137). */
 const FAILURE_NAMES_CAUSE = 'software-dev-failure-names-cause-v1';
+/** A cancel is final (karmax#1737, xatra#21): once a run has accepted one,
+ * whatever fails after it, the cancelled Setup's own provisioning ("… failed:
+ * CANCELLED") or the cleanup after it (pramana#276: a world's suspension
+ * timing out), ends the run cancelled, never failed. */
+const CANCEL_IS_FINAL = 'software-dev-cancel-is-final-v1';
 /** The snapshot before sub-tasks heartbeats instead of a 5-minute limit, and
  * a failure goes to the asking agent as a failed create_sub_task (pramana#137). */
 const SUBTASK_SNAPSHOT_TO_AGENT = 'software-dev-subtask-snapshot-to-agent-v1';
@@ -3400,6 +3405,17 @@ async function softwareDevImpl(
               + 'Retry tries again; Parameters → Computer chooses another.';
             error = lastError;
             outOfDisk = true;
+            break;
+          }
+          // World setup failed the same way twice in a row, each time on a fresh
+          // computer (src/world/setup-repeats.ts): a third would too. Stop for a
+          // person with the activity's one plain line — no outage waits, no
+          // Resolve turn (pramana #316: 18 setups of 30 minutes, 9 hours). A new
+          // type: no history holds it, so no patch marker is needed.
+          if (failureHasType(err, 'world-setup-repeated')) {
+            cause = 'infrastructure';
+            lastError = innermostMessage(err);
+            error = lastError;
             break;
           }
           // A full disk is the computer's, not the code's: no Resolve turn and no
@@ -9435,6 +9451,12 @@ Inspect the complete current diff and specifically compare its delta from the re
   }
   return { stage, sha };
   } catch (e) {
+    // A cancel the run accepted is final: what fails after it (the Setup it
+    // stopped, the clean-up of abort itself) does not turn it into a failure.
+    // Finish and a lifecycle replacement set `cancelled` too, and keep their own ending.
+    if (cancelled && !finishing && !lifecycleReplacement
+      && (e instanceof Cancelled || e instanceof TemporalFailure) && patched(CANCEL_IS_FINAL))
+      return await endCancelled(e);
     if (e instanceof Cancelled || (isCancellation(e) && cancelled)) return await abort();
     // Only a Temporal failure fails the run; anything else (a bug) fails the
     // workflow task, which Temporal retries, so the run is not over.
@@ -9452,6 +9474,25 @@ Inspect the complete current diff and specifically compare its delta from the re
     waitingFor = undefined;
     error = `workflow failed: ${innermostMessage(e)}`;
     await publish().catch(() => undefined);
+  }
+
+  /** End a cancelled run as cancelled, whatever failed after the cancel. A
+   * failure of abort's own clean-up (closing pull requests, parking the world)
+   * is logged and the run still ends cancelled: the lifecycle sweep reclaims a
+   * world left behind, as it does for any task that ended. */
+  async function endCancelled(cause: unknown): Promise<{ stage: Stage }> {
+    if (stage !== 'cancelled') {
+      try { return await abort(); } catch (cleanup) {
+        if (!(cleanup instanceof TemporalFailure)) throw cleanup;
+        cause = cleanup;
+      }
+    }
+    log.warn('cancelled run: a step after the cancel failed', { taskId, error: innermostMessage(cause) });
+    stage = 'cancelled';
+    status = 'cancelled';
+    waitingFor = undefined;
+    await publish().catch(() => undefined);
+    return { stage };
   }
 
   async function abort() {

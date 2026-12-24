@@ -58,6 +58,7 @@ import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queu
 import { forgetCeiling, noteCeiling } from '../world/account-room.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
+import { SAME_SETUP_FAILURE_LIMIT, SETUP_REPEATED, clearSetupFailures, countsAsRepeatable, noteSetupFailure, repeatedSetupLine } from '../world/setup-repeats.js';
 import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
 import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
@@ -3443,15 +3444,20 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // The project's ready image (wiki features/ready-images): what this
         // world will look like is the plan of the next one; whether it may
         // start from the current one, or why not, is recorded either way.
-        const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
-          [source, repositoryBranches[source]?.base ?? args.base])), ...(nested ? { nested: true } : {}),
-          ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
-        if (remote && projectId && deps.readyImages && !forkSource && !childStack)
-          await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
-        const readyChoice = remote && projectId && project && deps.readyImages ? await deps.readyImages.choose({ projectId,
-          organizationId, provider: kind, shape: machineShape(sized), flavor: executionConfig?.environment?.flavor,
-          environment: environmentSelection.spec ?? undefined, plan: readyPlan, fork: Boolean(forkSource) })
-          .catch(() => undefined) : undefined;
+        // Asked under the task's operation, as all that follows the lease: a
+        // lease admitted to no world and no operation is a setup cut short,
+        // which the lifecycle sweep gives back (runners.ts, pramana #316).
+        const chooseReady = async () => {
+          const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
+            [source, repositoryBranches[source]?.base ?? args.base])), ...(nested ? { nested: true } : {}),
+            ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
+          if (remote && projectId && deps.readyImages && !forkSource && !childStack)
+            await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
+          return remote && projectId && project && deps.readyImages ? await deps.readyImages.choose({ projectId,
+            organizationId, provider: kind, shape: machineShape(sized), flavor: executionConfig?.environment?.flavor,
+            environment: environmentSelection.spec ?? undefined, plan: readyPlan, fork: Boolean(forkSource) })
+            .catch(() => undefined) : undefined;
+        };
         // Keep provisioning and durable registration in the same transition as
         // allocation. The orphan reaper must not mistake an in-flight replacement
         // for a duplicate of the previously registered sandbox. With a ready
@@ -3613,8 +3619,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           stopCancellationHeartbeat();
           return world.handle;
         };
+        /** Whether the task's operation was entered: until then, the lease is all this attempt holds. */
+        let entered = false;
         /** From the ready image if it may; anything that goes wrong there makes the world as always. */
         const provisionReady = async (): Promise<WorldHandle> => {
+          entered = true;
+          const readyChoice = await chooseReady();
           const image = readyChoice?.image;
           if (!image) {
             if (readyChoice?.reason) (await record(args.taskId, 'world.ready-image', { used: false, reason: readyChoice.reason }));
@@ -3636,6 +3646,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         };
         try {
           return await (worlds.withOperation ? worlds.withOperation(args.taskId, provisionReady) : provisionReady());
+        } catch (error) {
+          // Never in the operation (busy past its wait, cancelled waiting): the lease ran nothing.
+          if (acquired && !entered) await deps.runners?.release(acquired.leaseId, kind).catch(() => undefined);
+          throw error;
         } finally { stopCancellationHeartbeat(); }
       };
       if (!routed) {
@@ -3684,6 +3698,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       }))));
       await finishSetupLog(store, args.taskId, setup);
+      await clearSetupFailures(store, args.taskId).catch(() => undefined);
       return made;
       } catch (error) {
         // Waiting for room (a full provider, every machine in use): the next
@@ -3691,6 +3706,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // it stopped; anything else, running out of time too, failed.
         await finishSetupLog(store, args.taskId, setup, { error, waits: waitsForRoom(error), room: capacityCause(error)?.message,
           stopped: Boolean(ctx?.cancellationSignal?.aborted) && !clock.expired });
+        // The same failure of setup's own work again, on a fresh computer: it
+        // will fail the same way every time, so the task stops for a person now
+        // with one plain line, not after 18 attempts (setup-repeats.ts, pramana #316).
+        const failed = setup.failed;
+        if (countsAsRepeatable(failed) && !unfitFailure(error)) {
+          const times = await noteSetupFailure(store, args.taskId, failed).catch(() => 0);
+          if (times >= SAME_SETUP_FAILURE_LIMIT)
+            throw ApplicationFailure.create({ message: repeatedSetupLine(failed, times), type: SETUP_REPEATED, nonRetryable: true });
+        }
         const expired = clock.expired;
         if (expired) throw ApplicationFailure.create({ message: expired.message, type: 'world-infra', nonRetryable: false, cause: expired });
         // A computer that can never hold the project's data (the router found
