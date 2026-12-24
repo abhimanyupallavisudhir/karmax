@@ -13865,17 +13865,23 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // repairs already-running pre-fix workflow versions after deployment.
     if (signal === SIG.cancel && scopedTask && heldView?.stage === 'setup'
       && !['done', 'cancelled', 'failed'].includes(heldView.status)) {
+      const by = speakingUser(caller);
       await this.stopTaskActivity(scopedTask, heldView, 'Setup cancellation did not stop', 'cancel', 5_000);
       (await this.releaseTaskRunnerLeases(taskId));
+      (await this.deps.store.appendEvent({ taskId, type: 'task.cancel-requested', ts: Date.now(), payload: by ? { by } : {} }));
       const latest = (await this.deps.store.getTask(taskId))?.lastView ?? heldView;
-      if (!['done', 'cancelled', 'failed'].includes(latest.status)) {
+      // A cancel is final: a Setup that failed while it stopped (xatra#21:
+      // "provisioning … failed: CANCELLED") failed because of the cancel.
+      if (!['done', 'cancelled'].includes(latest.status)) {
+        const { failedFrom: _failedFrom, ...state } = latest.state ?? {};
         (await this.saveSettledView(taskId, {
           ...latest,
           stage: 'cancelled',
           status: 'cancelled',
           waitingFor: undefined,
           actions: [],
-          state: { ...latest.state, cancelled: true, cancelledFrom: 'setup' },
+          ...(latest.status === 'failed' ? { error: undefined } : {}),
+          state: { ...state, cancelled: true, cancelledFrom: 'setup' },
         }));
       }
       return;
