@@ -83,6 +83,15 @@ the DOM and the requests made. (Chromium comes from `npx playwright install
 chromium`, as in CI.) Do not assert on the text of `web/` or `src/` files:
 `tests/source-text-ratchet.test.ts` fails on any such assertion.
 
+On a phone: `tests/mobile-layout.browser.test.ts` fails on page-level sideways
+scroll and on cut-off model names at 360 px, and on menus that slip under other
+controls when the keyboard opens. Two opt-in modes help with layout work:
+
+```bash
+KARMAX_MOBILE_AUDIT=/tmp/audit npx vitest run tests/mobile-layout.browser.test.ts -t audits      # ~30 views at 360/390 px, light and dark: screenshots + report.md
+KARMAX_DESKTOP_COMPARE=/tmp/desk npx vitest run tests/mobile-layout.browser.test.ts -t computer  # each view at 1280 px, as HEAD (KARMAX_DESKTOP_BASE) and as now, to diff
+```
+
 ## CI
 
 CI (`.github/workflows/ci.yml`) splits the suite across parallel runners with
