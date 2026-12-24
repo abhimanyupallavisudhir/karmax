@@ -6543,6 +6543,12 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 /* Images in rendered Markdown (wiki pages, READMEs, agents' messages) fit their column. */
 .md img { max-width: 100%; height: auto; border-radius: 6px; }
 @media (max-width: 720px) { .files-view-button { max-width: 40vw; } .files-view-state { display: none; } .files-view-menu { left: 0; } }
+/* Touch: the 40 px buttons take most of the gaps between them, so the tools and the meter stay on one line. */
+@media (max-width: 720px) and (pointer: coarse) {
+  .files-bar { column-gap: 4px; }
+  .files-actions, .files-source { gap: 4px; }
+  .files-source:not(:has(> :not(.files-chip))) { display: none; }
+}
 
 /* Labels and status words read in sentence case, never tracked capitals:
    the first letter of a lowercase value ("high", "open", "running") is raised. */
