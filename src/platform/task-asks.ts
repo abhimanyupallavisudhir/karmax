@@ -50,7 +50,7 @@ export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'ma
  * (KarmaxApi.authorizationAskOf).
  */
 export async function taskRequests(store: Store, organizationId: string, taskId: string, decide?: DecideRequest,
-  authorizationTitle?: (request: AuthorizationRequest) => Promise<string>, options: TaskRequestsOptions = {}): Promise<RequestRecord[]> {
+  titles: RequestTitles = {}, options: TaskRequestsOptions = {}): Promise<RequestRecord[]> {
   const records: RequestRecord[] = [];
   const { strict = false, lean = false } = options;
   const actor = (by?: string) => !by ? undefined : by.includes(':') ? by : `user:${by}`;
@@ -75,7 +75,9 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   };
 
   for (const request of await read(() => new PermissionRequests(store, organizationId).requests({ taskId }))) {
-    await push({ kind: 'permission', id: request.id, title: `Allow ${capabilityWords(request.capabilities)}`, why: request.reason,
+    // The words every other place shows it in ("Let its agent work in indike.org too (as Developer)?").
+    const title = (lean ? undefined : await titles.permission?.(request).catch(() => undefined)) ?? `Allow ${capabilityWords(request.capabilities, request.projectIds)}`;
+    await push({ kind: 'permission', id: request.id, title, why: request.reason,
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'permission', request });
   }
@@ -94,7 +96,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   for (const request of await read(() => new AuthorizationRequests(store, organizationId).requests({ taskId }))) {
     if (request.target.kind !== 'task') continue;
     const fallback = `Authorize this task as ${request.authorization.level}`;
-    const title = (lean ? undefined : await authorizationTitle?.(request).catch(() => undefined)) ?? fallback;
+    const title = (lean ? undefined : await titles.authorization?.(request).catch(() => undefined)) ?? fallback;
     await push({ kind: 'authorization', id: request.id, title, why: request.reason,
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'authorization', request });
@@ -203,6 +205,12 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   return records.sort((a, b) => a.createdAt - b.createdAt);
 }
 
+/** A request's title as everywhere else words it (KarmaxApi.permissionAskOf / authorizationAskOf); without one, a few words of its own. */
+export interface RequestTitles {
+  permission?: (request: PermissionRequest) => Promise<string>;
+  authorization?: (request: AuthorizationRequest) => Promise<string>;
+}
+
 /** How taskRequests reads: `strict` fails on a failed read instead of reading it as none; `lean` skips the words and chips only a reader needs. */
 export interface TaskRequestsOptions { strict?: boolean; lean?: boolean }
 
@@ -273,10 +281,11 @@ function money(amount: number, currency: string): string {
   } catch { return `${formatMinorUnits(amount, currency)} ${currency.toUpperCase()}`; }
 }
 
-/** What a permission request asks for, in a few words. */
-function capabilityWords(capabilities: readonly string[]): string {
+/** What a permission request asks for, in a few words (its projects when it adds only those). */
+function capabilityWords(capabilities: readonly string[], projectIds: readonly string[] = []): string {
   const shown = capabilities.slice(0, 2).join(', ');
-  return capabilities.length > 2 ? `${shown} and ${capabilities.length - 2} more` : shown || 'a permission';
+  return capabilities.length > 2 ? `${shown} and ${capabilities.length - 2} more`
+    : shown || (projectIds.length ? `access to ${projectIds.length === 1 ? 'another project' : `${projectIds.length} more projects`}` : 'a permission');
 }
 
 /** "Let Jane's task #42 use Abhimanyu's GitHub login?" (wiki features/personal-items). */
