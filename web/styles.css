@@ -6522,7 +6522,7 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 .files-to-default { flex: none; height: 28px; border-radius: 999px; }
 /* Images in rendered Markdown (wiki pages, READMEs, agents' messages) fit their column. */
 .md img { max-width: 100%; height: auto; border-radius: 6px; }
-@media (max-width: 720px) { .files-view-button { flex: 0 1 auto; min-width: 0; max-width: 100%; } .files-view-state { display: none; } .files-view-menu { left: 0; } }
+@media (max-width: 720px) { .files-view-button { max-width: 40vw; } .files-view-state { display: none; } .files-view-menu { left: 0; } }
 
 /* Labels and status words read in sentence case, never tracked capitals:
    the first letter of a lowercase value ("high", "open", "running") is raised. */

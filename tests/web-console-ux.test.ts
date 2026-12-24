@@ -259,7 +259,8 @@ describe('wiki-mention wiring', () => {
     expect(fn).toContain('new AbortController()');
     // The window-level listener is the one that retained detached textareas.
     expect(fn).not.toContain("window.addEventListener('resize', close)");
-    expect(fn).toMatch(/window\.addEventListener\('resize',[\s\S]*?\}, \{ signal \}\);/);
+    expect(fn).toMatch(/window\.addEventListener\('resize', follow, \{ signal \}\);/);
+    expect(fn).toMatch(/document\.addEventListener\('scroll', follow, \{ capture: true, signal \}\);/);
     // Every textarea listener rides the signal too, so aborting unwires it fully.
     expect([...fn.matchAll(/ta\.addEventListener\(/g)].length)
       .toBe([...fn.matchAll(/, \{ signal \}\);/g)].length - 1);
