@@ -4142,10 +4142,19 @@ function wireOrganizationCombo(root, selectedId, onSelect, discover = false, hre
   let query = '';
   let busy = false;
   const sync = () => { input.value = organizationById(selectedId())?.name || ''; };
-  const dismissOnScroll = (event) => { if (!menu.contains(event.target)) hide(); };
+  // An open menu follows its field as the page scrolls or resizes, and closes once
+  // the field is off the screen: on a phone, focusing the field opens the keyboard,
+  // which resizes the window and scrolls it, and closing on that shut the menu a
+  // second after it opened, leaving the links beneath under the next tap.
+  const follow = (event) => {
+    if (menu.hidden || (event?.target instanceof Node && menu.contains(event.target))) return;
+    const at = root.getBoundingClientRect();
+    if (!root.isConnected || !at.width || at.bottom < 0 || at.top > window.innerHeight) hide();
+    else place();
+  };
   const hide = () => {
-    document.removeEventListener('scroll', dismissOnScroll, true);
-    window.removeEventListener('resize', hide);
+    document.removeEventListener('scroll', follow, true);
+    window.removeEventListener('resize', follow);
     menu.hidden = true;
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
@@ -4177,6 +4186,10 @@ function wireOrganizationCombo(root, selectedId, onSelect, discover = false, hre
     </${tag}>`;
     }).join('') : '<div class="combo-empty" role="status">No matching organizations</div>';
     paint();
+    place();
+  };
+  // Under the field (above it when there is more room there), inside the window.
+  const place = () => {
     const rect = root.getBoundingClientRect();
     const width = Math.min(Math.max(rect.width, 320), window.innerWidth - 16);
     menu.style.width = `${width}px`;
@@ -4186,13 +4199,17 @@ function wireOrganizationCombo(root, selectedId, onSelect, discover = false, hre
     const upwards = below < Math.min(220, menu.scrollHeight) && above > below;
     menu.style.maxHeight = `${Math.max(0, Math.min(220, upwards ? above : below))}px`;
     menu.style.top = `${upwards ? rect.top - menu.getBoundingClientRect().height - 3 : rect.bottom + 3}px`;
+    // A transformed ancestor (the phone's sliding sidebar) is a fixed menu's frame instead of the window.
+    const drawn = menu.getBoundingClientRect();
+    const dx = drawn.left - parseFloat(menu.style.left), dy = drawn.top - parseFloat(menu.style.top);
+    if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) { menu.style.left = `${parseFloat(menu.style.left) - dx}px`; menu.style.top = `${parseFloat(menu.style.top) - dy}px`; }
   };
   const show = () => {
     if (busy) return;
     menu.hidden = false;
     input.setAttribute('aria-expanded', 'true');
-    document.addEventListener('scroll', dismissOnScroll, true);
-    window.addEventListener('resize', hide);
+    document.addEventListener('scroll', follow, true);
+    window.addEventListener('resize', follow);
     draw();
   };
   const choose = async (index) => {
@@ -35527,10 +35544,13 @@ function wireWikiMention(ta, projectId) {
     else if (ev.key === 'Enter' || ev.key === 'Tab') { ev.preventDefault(); ev.stopImmediatePropagation(); choose(items[active]); }
   }, { signal });
   ta.addEventListener('blur', () => setTimeout(close, 150), { signal });
-  window.addEventListener('resize', () => {
+  // A phone's keyboard resizing the window, and the page scrolling the box back into view, move the list: never close it.
+  const follow = (event) => {
     if (!ta.isConnected) return sweepWikiMentionWirings();
-    close();
-  }, { signal });
+    if (menu && token && !(event.target instanceof Node && menu.contains(event.target))) placeCaretMenu(menu, ta, token.start);
+  };
+  window.addEventListener('resize', follow, { signal });
+  document.addEventListener('scroll', follow, { capture: true, signal });
 }
 
 // ── the path-as-title control ────────────────────────────────────────────────
