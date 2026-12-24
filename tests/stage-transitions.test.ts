@@ -440,6 +440,47 @@ describe('task stage transitions', () => {
     expect((await f.store.worldLease(lease.id))?.state).toBe('released');
   });
 
+  // xatra#21 (karmax#1737): the cancelled Setup's run published `failed` (its
+  // provider's stopped provisioning failed with "… CANCELLED") in the seconds
+  // the cancel waited for it, and the task stayed failed. A cancel is final.
+  it('settles a Setup cancel as cancelled when the run failed while it stopped', async () => {
+    const f = (await fixture());
+    (await f.store.setTaskWorkflowVersion(f.task.id, '1.25.0'));
+    const setup = { ...f.view, stage: 'setup' as const, status: 'active' as const, state: {},
+      actions: [{ name: 'cancel', kind: 'signal' as const, label: 'Cancel', enabled: true, danger: true }] };
+    (await f.store.saveView(f.task.id, setup));
+    f.setGracefulResult(async () => {
+      (await f.store.saveView(f.task.id, { ...setup, stage: 'failed', status: 'failed', actions: [],
+        error: 'workflow failed: provisioning the Agent37 machine failed: CANCELLED',
+        state: { cancelled: true, failedFrom: 'setup' } }));
+      throw new Error('Workflow execution failed');
+    });
+
+    await f.api.signalTask(f.token, f.task.id, 'cancel');
+
+    const view = (await f.store.getTask(f.task.id))?.lastView;
+    expect(view).toMatchObject({ stage: 'cancelled', status: 'cancelled', state: { cancelled: true, cancelledFrom: 'setup' } });
+    expect(view?.error).toBeUndefined();
+    expect(view?.state.failedFrom).toBeUndefined();
+    // Who cancelled is recorded, as for a cancel in any other stage.
+    const events = (await f.store.eventsSince(f.task.id, 0)).filter((event) => event.type === 'task.cancel-requested');
+    expect(events).toHaveLength(1);
+  });
+
+  it('keeps a Setup that ended done before the cancel reached it', async () => {
+    const f = (await fixture());
+    (await f.store.setTaskWorkflowVersion(f.task.id, '1.25.0'));
+    const setup = { ...f.view, stage: 'setup' as const, status: 'active' as const, state: {},
+      actions: [{ name: 'cancel', kind: 'signal' as const, label: 'Cancel', enabled: true, danger: true }] };
+    (await f.store.saveView(f.task.id, setup));
+    f.setGracefulResult(async () => {
+      (await f.store.saveView(f.task.id, { ...setup, stage: 'done', status: 'done', actions: [] }));
+      return { stage: 'done' };
+    });
+    await f.api.signalTask(f.token, f.task.id, 'cancel');
+    expect((await f.store.getTask(f.task.id))?.lastView).toMatchObject({ stage: 'done', status: 'done' });
+  });
+
   it('binds restored approval to every multi-repository PR identity and head', () => {
     const reviewed = [
       { slug: 'Acme/App', number: 7, headSha: 'aaa' },

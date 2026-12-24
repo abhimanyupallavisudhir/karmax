@@ -245,6 +245,25 @@ describe('what anyone may read', () => {
       expect((await get(`/api/public/projects/${f.website.id}/files?path=&${query}`)).status, query).toBe(404);
   });
 
+  it('places a file a task cited in the default branch\'s Files, never in its world', async () => {
+    // This world's handle names no folders, so its agent cites paths from the project's root.
+    const root = (await get(`/api/public/projects/${f.website.id}/files?path=`)).json;
+    const readmePath = (root.entries ?? []).some((entry: any) => entry.name === 'site') ? 'site/README.md' : 'README.md';
+    const placed = await get(`/api/public/tasks/${f.task.id}/file-location?path=${encodeURIComponent(readmePath)}`);
+    expect(placed.status, placed.text).toBe(200);
+    expect(placed.json).toEqual({ projectId: f.website.id, taskId: f.task.id, path: readmePath });
+    const readme = await get(`/api/public/projects/${f.website.id}/files/raw?path=${encodeURIComponent(placed.json.path)}`);
+    expect(readme.text).toContain('The public site.');
+    // What Files hides, an empty path, and a task that is not public: the same 404 as a missing one.
+    const missing = await get('/api/public/tasks/task_doesnotexist/file-location?path=README.md');
+    expect(missing.status).toBe(404);
+    for (const path of [`${f.task.id}/file-location?path=.env`, `${f.task.id}/file-location?path=`, `${f.secret.id}/file-location?path=README.md`]) {
+      const reply = await get(`/api/public/tasks/${path}`);
+      expect(reply.status, path).toBe(404);
+      expect(reply.text, path).toBe(missing.text);
+    }
+  });
+
   it('reads the project wiki, and the organization wiki only once it is public too', async () => {
     const toc = await get(`/api/public/projects/${f.website.id}/wiki`);
     expect(toc.status).toBe(200);

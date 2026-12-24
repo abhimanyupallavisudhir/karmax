@@ -4,6 +4,7 @@ import path from 'node:path';
 import { storedRef } from '../src/world/restic-engine.js';
 import { setupDataNeed } from '../src/world/data-disk.js';
 import { RESOURCE, cleanup, fixture, sha } from './helpers/on-demand-fixture.js';
+import { SetupLog, withSetupLog } from '../src/world/setup-log.js';
 
 afterEach(cleanup);
 
@@ -79,6 +80,41 @@ describe('a task chooses its data', () => {
     await lazy.publish(two.task.id, 'all');
     const expected: Record<string, string> = { ...CORPUS }; delete expected['gretil/b.txt'];
     expect(await lazy.version(await lazy.current())).toEqual(lazy.hashed(expected));
+  }, 180_000);
+
+  // pramana #316 (2026-12-23): a task that chose "all" of its 212 GB on-demand
+  // resource restored it inside "Checking out repositories" and on setup's
+  // 30-minute clock, so each of 18 attempts ran out of time near the end of a
+  // ~28-minute restore. It is restoring data, as for any resource: a phase of
+  // its own, off the clock as long as restic says it moves.
+  it('restores an on-demand resource\'s "all" as restoring project data, off setup\'s clock', async () => {
+    const f = await fixture(CORPUS);
+    const record = await f.store.createTask({ projectId: f.project.id, title: 'All of it', workflow: 'software-dev', workflowVersion: '1.0.0',
+      params: { prompt: 'x', data: { [f.data.id]: 'all' } } });
+    const steps: Array<Record<string, unknown>> = [];
+    const log = new SetupLog({ record: async (payload) => { steps.push(payload); } });
+    let offClock = 0; let moves = 0;
+    const clock = { offClock: async <T>(work: (progress: () => void) => Promise<T>) => { offClock++; return work(() => { moves++; }); } };
+    const world = await withSetupLog(log, async () => {
+      await log.begin();
+      await log.phase('checkout', 'Checking out repositories');
+      return f.worldFor(record.id, {}, 1, { clock });
+    });
+    await log.settled();
+    expect(f.inWorld(world)).toEqual(CORPUS);
+    expect(offClock).toBe(1);
+    // Each part's restore said it moved: its status lines and its end.
+    expect(moves).toBeGreaterThanOrEqual(Object.keys(f.parts(f.first)).length);
+    const started = steps.filter((step) => step.phase === 'started' && step.kind === 'status').map((step) => step.title);
+    expect(started).toEqual(['Checking out repositories', 'Restoring project data']);
+    expect(steps.find((step) => step.title === 'Checking out repositories' && step.phase === 'completed')).toBeDefined();
+
+    // Nothing chosen, nothing restored: no phase, and nothing taken off the clock.
+    offClock = 0;
+    const none = await f.store.createTask({ projectId: f.project.id, title: 'None', workflow: 'software-dev', workflowVersion: '1.0.0',
+      params: { prompt: 'x', data: { [f.data.id]: 'none' } } });
+    await f.worldFor(none.id, {}, 1, { clock });
+    expect(offClock).toBe(0);
   }, 180_000);
 
   it('gives a sub-task what it chooses, not what its parent holds, and its changes reach the parent', async () => {

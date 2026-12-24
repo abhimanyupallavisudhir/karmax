@@ -149,9 +149,11 @@ describe('public landing page', () => {
     const ui = await landing();
     const { page } = ui;
     expect(await page.locator('main h2').allInnerTexts()).toEqual(['Built with tavya.io', 'How it compares', 'Where other agents stop', 'Safe to hand over', 'Questions', 'Hand off the whole project.']);
-    // The hero's second button goes to the proof, and that section is there to go to (web/site.js landing.explore).
-    const explore = page.locator('#landing-explore');
-    expect([await explore.innerText(), await explore.getAttribute('href')]).toEqual(['See what’s built with it', '#built-with-tavya']);
+    // The hero's second button and the closing one open the live, public showcase project (web/site.js landing.explore).
+    for (const id of ['#landing-explore', '#landing-final-explore']) {
+      const explore = page.locator(id);
+      expect([await explore.innerText(), await explore.getAttribute('href')]).toEqual(['Explore a live project', '/tavya-demo/showcase']);
+    }
     expect(await page.locator('#built-with-tavya h2').innerText()).toBe('Built with tavya.io');
     // Four real things, each with its picture; those that live elsewhere link there.
     const built = page.locator('.lp-built-card');
@@ -399,7 +401,7 @@ describe('public landing page', () => {
     expect((await mark.boundingBox())!.width).toBeGreaterThanOrEqual(60);
     expect(await ui.page.locator('#lp-end-title').innerText()).toBe('Hand off the whole project.');
     expect(await ui.page.locator('.lp-end .lp-actions a').evaluateAll((links) => links.map((link: any) => [link.textContent, link.getAttribute('href')])))
-      .toEqual([['Start free', '/signup'], ['See pricing', '/pricing'], ['GitHub ↗', 'https://github.com/abhimanyupallavisudhir/karmax']]);
+      .toEqual([['Start free', '/signup'], ['Explore a live project', '/tavya-demo/showcase'], ['GitHub ↗', 'https://github.com/abhimanyupallavisudhir/karmax']]);
     expect(await ui.page.locator('.landing-footer p').innerText()).toBe('-tavya (Sanskrit): that which is to be done.');
     await ui.close();
   });

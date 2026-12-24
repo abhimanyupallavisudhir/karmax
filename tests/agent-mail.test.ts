@@ -7,6 +7,7 @@ import {
   cleanAddress,
   normalizeInbound,
   extractMimeText,
+  htmlToText,
   decodeQuotedPrintable,
   parseMultipart,
   parseRawMail,
@@ -33,6 +34,24 @@ describe('agent mail code/link extraction (§8)', () => {
     expect(extractLink('Click https://site.com/verify?t=abc to confirm')).toBe('https://site.com/verify?t=abc');
     expect(extractLink('visit https://site.com/home or https://site.com/confirm/9')).toBe('https://site.com/confirm/9');
     expect(extractLink('no links')).toBeUndefined();
+  });
+});
+
+describe('HTML-only mail keeps its buttons\' links', () => {
+  // FormSubmit's activation mail is HTML only: its "Activate form" button was
+  // stripped to bare text, so the agent never saw the one link it needed.
+  const html = '<p>You are one step away from making forms on https://portal.example/signin functional.</p>'
+    + '<a class="btn" href="https://formsubmit.co/confirm/9ba6?ref=a&amp;t=1">ACTIVATE FORM</a>'
+    + ' <a href="mailto:help@formsubmit.co">help</a> <a href="#top">top</a> <a href="https://x.example/docs">https://x.example/docs</a>';
+  it('writes each web link\'s target beside its label, once', () => {
+    const text = htmlToText(html);
+    expect(text).toContain('ACTIVATE FORM (https://formsubmit.co/confirm/9ba6?ref=a&t=1)');
+    expect(text).toContain('help top');
+    expect(text.match(/x\.example\/docs/g)).toHaveLength(1);
+  });
+  it('so the button is the extracted link of a raw HTML-only message', () => {
+    const raw = ['From: submissions@formsubmit.co', 'Content-Type: text/html; charset=utf-8', '', html].join('\r\n');
+    expect(extractLink(extractMimeText(raw))).toBe('https://formsubmit.co/confirm/9ba6?ref=a&t=1');
   });
 });
 

@@ -5306,9 +5306,8 @@ function api(path, opts = {}) {
   const defaults = api.defaults ||= new Map();
   const method = String(opts.method || 'GET').toUpperCase();
   if (S.publicView) {
-    // A public view reads /api/public only, and writes nothing (fail-closed: never sent).
-    const mapped = method === 'GET' ? publicApiPath(path) : null;
-    if (!mapped) return Promise.reject(Object.assign(new Error(method === 'GET' ? 'Not found' : 'This is read-only.'), { status: 404 }));
+    const mapped = publicRequestPath(path, method);
+    if (mapped instanceof Error) return Promise.reject(mapped);
     path = mapped;
   }
   if (method !== 'GET') {
@@ -5472,7 +5471,19 @@ function sessionUnsure() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) now(); }, { once: true });
 }
 
+// A public view reads /api/public only, and writes nothing (fail-closed: never sent).
+// Checked here, where every request passes, not only in api(): a refused member
+// route would read as signed out, and signedOut() reloads the page, for ever.
+function publicRequestPath(path, method) {
+  const mapped = method === 'GET' ? publicApiPath(path) : null;
+  return mapped || Object.assign(new Error(method === 'GET' ? 'Not found' : 'This is read-only.'), { status: 404 });
+}
 async function fetchApi(path, { timeoutMs, retried, ...opts } = {}) {
+  if (S.publicView) {
+    const mapped = publicRequestPath(path, String(opts.method || 'GET').toUpperCase());
+    if (mapped instanceof Error) throw mapped;
+    path = mapped;
+  }
   const res = await feedbackFetch(path, {
     ...opts,
     ...(timeoutMs && !opts.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
@@ -7003,7 +7014,7 @@ function siteView(render) {
 // would read, which never look at a session), sends nothing else (api() refuses
 // any other request before it leaves the page), and draws no control that
 // writes. One mode per page load: leaving the organization loads the page anew.
-const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|runs|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
+const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|runs|file-location|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
 const PUBLIC_PROJECT_TABS = ['tasks', 'files', 'wiki'];
 function publicApiPath(path) {
   const value = String(path);
@@ -16216,8 +16227,10 @@ async function openCitedFile(taskId, target, routeIsCurrent = () => true) {
   try {
     const found = await api(`/api/tasks/${encodeURIComponent(taskId)}/file-location?path=${encodeURIComponent(target.path)}`);
     if (!routeIsCurrent()) return;
-    // On the task's branch until it lands, then the default branch (a `from` view).
-    return go(`${filesRoute(found.projectId, found.path, `from:${found.key ?? found.num ?? found.taskId}`)}${target.line ? `#L${target.line}` : ''}`, { replace: true });
+    // On the task's branch until it lands, then the default branch (a `from` view); a public
+    // reader sees the default branches only, so there it is what the task landed.
+    const view = S.publicView ? '' : `from:${found.key ?? found.num ?? found.taskId}`;
+    return go(`${filesRoute(found.projectId, found.path, view)}${target.line ? `#L${target.line}` : ''}`, { replace: true });
   } catch (error) {
     if (!routeIsCurrent()) return;
     toast(plainError(error.message), true);
@@ -20887,7 +20900,7 @@ function messageOrigin(m) {
   if (m.role === 'system') return 'platform';
   if (m.author) return 'person';
   if (/^u[0-9a-f]{8}-/.test(m.id || '') && /^\[[^\]\n]+ (credential|permission) decision\]/.test(m.text || '')) return 'platform';
-  return /^n[0-9a-f]{8}-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate|branch-warning)-?\d+$/.test(m.id || '')
+  return /^n[0-9a-f]{8}-|^collab-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate|branch-warning)-?\d+$/.test(m.id || '')
     ? 'platform' : 'person';
 }
 
@@ -30086,12 +30099,12 @@ function filesView(proj) {
   const view = S.filesView || '';
   const scope = S.tab === 'orgfiles' ? 'org' : 'project';
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
-    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
+    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view && !S.publicView, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share with people or by link" aria-label="Share"${sharing?.canShare && !view && !proj.sharedEntry ? '' : ' hidden'}>${FV.ICONS.share}</button>
       ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${view || proj.sharedEntry ? '' : connectDriveButtonHtml()}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
-    ${!parts.length && !view && !proj.sharedEntry ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
+    ${!parts.length && !view && !proj.sharedEntry ? (S.publicView ? '' : filesRecentShellHtml()) + artifactGalleryShellHtml() : ''}
   </div>`;
 }
 
@@ -31722,7 +31735,7 @@ function wireFileManager(pid, node) {
     openFilesMenu(more, filesItemMenu(pid));
   });
   body.addEventListener('contextmenu', (event) => {
-    if (event.target.closest('input, textarea')) return;
+    if (S.publicView || event.target.closest('input, textarea')) return;
     event.preventDefault();
     const row = event.target.closest('.files-row');
     if (row) {
@@ -31750,8 +31763,9 @@ function wireFileManager(pid, node) {
   });
 }
 
-// Each row's (or tile's) ⋯.
+// Each row's (or tile's) ⋯. A public reader has none: a row opens with a click, and the rest of its menu writes or needs an account.
 function wireFilesRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  if (S.publicView) return;
   rows.forEach((row) => {
     if (row.querySelector('.files-more')) return;
     row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
@@ -34494,6 +34508,8 @@ const DRIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" 
 const DRIVE_STEPS = 'Mac: Finder → Go → Connect to Server…, paste the address. Windows: rclone (recommended), or This PC → Map network drive. '
   + 'Linux: rclone mount, or Files → Other Locations (davs://…). Any user name; the password is the app password.';
 function connectDriveButtonHtml() {
+  // A public reader has no account to connect a drive with (wiki features/public-projects).
+  if (S.publicView) return '';
   return `<button type="button" class="btn sm icon files-drive" id="files-drive" title="Connect a drive" aria-label="Connect a drive">${DRIVE_ICON}</button>`;
 }
 // A project: its own folder. The organization's page: the whole drive (every organization, and Shared with me, which sits once at the top).
@@ -49402,7 +49418,7 @@ function renderLanding() {
         <h2 id="lp-end-title">${esc(landing.close)}</h2>
         <div class="lp-actions">
           <a class="landing-start lp-large" id="landing-final-start" href="/signup">Start free</a>
-          <a class="lp-ghost lp-large" href="/pricing">See pricing</a>
+          <a class="lp-ghost lp-large" id="landing-final-explore" href="${esc(exploreHref)}"${PUBLIC_PATH.test(exploreHref) ? ' data-public' : ''}>${esc(exploreLabel)}</a>
           <a class="lp-ghost lp-large" href="${source}">GitHub ↗</a>
         </div>
       </section>
