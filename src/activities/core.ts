@@ -7660,8 +7660,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // automation is for). Never someone who has left the organization: their
       // GitHub account no longer merges for it.
       const taskFor = (await store.taskCreatorUserId(handle.id));
-      const forLeft = !!taskFor && !(await store.organizationMembership(
-        (await store.getProject(task.projectId))?.organizationId ?? 'org_personal', taskFor));
+      const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+      const forLeft = !!taskFor && !(await store.organizationMembership(organizationId, taskFor));
       const creator = forLeft ? undefined : taskFor;
       const events = await store.eventsOfTypes(handle.id, [
         'task.confirmation-voted', 'github.merge.authorization-revoked', 'github.merge.review-stale',
@@ -7776,10 +7776,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (!(error instanceof GitHubUnreachableError)) throw error;
           return couldNotCheck(error);
         }
+        // For nobody here, it may still act for someone outside the organization
+        // (indike-org #77: an operator who is no member started the attempt its
+        // chain came from, so no creator was recorded): name them, so the wait
+        // says why nobody here asked for it.
+        const actsFor = taskFor ? undefined : (await store.taskPersonUserId(handle.id));
+        const outsider = actsFor && !(await store.organizationMembership(organizationId, actsFor)) ? actsFor : undefined;
         (await record(handle.id, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug),
-          ...(taskFor ? { taskFor } : {}), ...(forLeft ? { taskForLeft: true } : {}) }));
+          ...(taskFor ? { taskFor } : {}), ...(forLeft ? { taskForLeft: true } : {}), ...(outsider ? { outsider } : {}) }));
         // Why nobody it acts for lands it, naming only someone who exists.
-        const why = !taskFor ? 'This task is for nobody who can merge these pull requests.'
+        const why = !taskFor
+          ? outsider
+            ? `${await requesterName(outsider, task.projectId)}, who started this work, is not a member of this organization, so this task is for nobody here.`
+            : 'This task is for nobody who can merge these pull requests.'
           : forLeft ? `${await requesterName(taskFor, task.projectId)}, who this task is for, has left the organization.`
             : sponsor ? `${await requesterName(taskFor, task.projectId)}, who this task is for, cannot merge these pull requests on GitHub.`
               : 'The reviewed pull request changed since it was confirmed.';
