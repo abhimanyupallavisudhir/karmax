@@ -84,13 +84,21 @@ chromium`, as in CI.) Do not assert on the text of `web/` or `src/` files:
 `tests/source-text-ratchet.test.ts` fails on any such assertion.
 
 On a phone: `tests/mobile-layout.browser.test.ts` fails on page-level sideways
-scroll and on cut-off model names at 360 px, and on menus that slip under other
-controls when the keyboard opens. Two opt-in modes help with layout work:
+scroll and on cut-off model names at 360 px, on menus that slip under other
+controls when the keyboard opens, on a task toolbar other than its views, Find
+and ⋯ (each 44 px), on a model list that is not a bottom sheet above the form's
+buttons and the keyboard, and on a tab, small button, drop-down or chip under
+40 px on a touch screen. Two opt-in modes help with layout work:
 
 ```bash
 KARMAX_MOBILE_AUDIT=/tmp/audit npx vitest run tests/mobile-layout.browser.test.ts -t audits      # ~30 views at 360/390 px, light and dark: screenshots + report.md
 KARMAX_DESKTOP_COMPARE=/tmp/desk npx vitest run tests/mobile-layout.browser.test.ts -t computer  # each view at 1280 px, as HEAD (KARMAX_DESKTOP_BASE) and as now, to diff
 ```
+
+`KARMAX_MOBILE_VIEWS=task-form,model-picker` limits either to some views, and
+`KARMAX_COMPARE_PHONE=390` makes the comparison a phone's at that width. The
+comparison draws `now`, `base`, then `now` again: a view whose two `now` shots
+differ (relative times, a pill that loads late) is noise, not a change.
 
 ## CI
 

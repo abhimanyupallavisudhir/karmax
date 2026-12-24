@@ -1959,6 +1959,8 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 /* A toolbar that would wrap shows its tools as icons (fitTaskBar), as a phone does. */
 .tp-bar.tools-compact .ck-tools .tool-label { display: none; }
 .tp-bar.tools-compact .ck-tools .btn.tool:not(.icon) { width: 32px; padding: 0; justify-content: center; }
+/* ⋯ holds a phone's less used tools (openTaskToolsMenu); a computer shows them all. */
+.tp-more { display: none; }
 /* A phone: the tools as icons (each names itself in its tooltip), one line. */
 @media (max-width: 700px) {
   .ck-tools .tool-label, .tp-views .tool-label { display: none; }
@@ -1976,7 +1978,12 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
   .tp-bar .ck-tools { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .tp-bar .ck-tools::-webkit-scrollbar { display: none; }
   .tp-bar .ck-tools > * { flex: none; }
+  /* The views, Find and ⋯, each a thumb wide; Full screen is a computer's, the side panel is in ⋯ (Details). */
+  .tp-bar .in-more, .ck-tools .tool-sep, .ck-tools #conversation-fullscreen:not([aria-pressed="true"]), .tp-rail-sep { display: none; }
+  .tp-bar .tp-more { display: inline-flex; }
+  .tp-bar :is(.ck-tools .btn.tool, .tp-more), .tp-views .tab { width: 44px; }
 }
+@media (max-width: 700px) and (pointer: coarse) { .tp-bar .tp-views .tab { min-height: 44px; } }
 /* min-height:0 lets the thread SHRINK below its content (a flex item's default
    min-height is the content size) — without it a long conversation grows the
    pane instead of scrolling, pushing the compose box off-screen. */
@@ -5770,6 +5777,19 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
   .mf-efforts { grid-column: 1 / -1; grid-auto-columns: minmax(0, 1fr); }
   .mf-effort-chip { min-height: 30px; padding: 0 4px; }
 }
+/* On a phone the open list is a bottom sheet (wireModelField's toSheet): the field
+   above the keyboard, its input the search, the list beneath, over a scrim. */
+@media (max-width: 720px) {
+  .model-field.mf-sheet { position: fixed; left: 0; right: 0; bottom: var(--sheet-bottom, 0px); z-index: 81; display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-rows: auto minmax(0, 1fr); align-items: stretch; max-height: var(--sheet-height, 70dvh); min-width: 0; box-sizing: border-box;
+    padding: 12px 12px max(8px, env(safe-area-inset-bottom)); border-radius: 14px 14px 0 0; background: var(--surface); box-shadow: 0 -8px 28px rgb(0 0 0 / .2); }
+  .model-field.mf-sheet > input { min-height: 40px; padding-right: 10px !important; }
+  .model-field.mf-sheet > .mf-face { display: none; }
+  .model-field.mf-sheet > :is(.mf-chart, .combo-caret) { position: static; width: 40px; height: auto; }
+  .model-field.mf-sheet > .mf-menu { position: static; grid-column: 1 / -1; min-width: 0; max-height: none; margin: 8px -12px 0; padding: 0 6px; border: 0; border-radius: 0; box-shadow: none; overscroll-behavior: contain; }
+  .model-field.mf-sheet .mf-row { min-height: 40px; }
+  .mf-sheet-spacer::before { content: ''; position: fixed; inset: 0; z-index: 80; background: rgb(0 0 0 / .45); }
+}
 .parameter-fields .agent-controls:has(.model-field) { grid-template-columns: minmax(0, 1fr); }
 .parameter-fields .agent-controls:has(.model-field):has(.pf-maxturns) { grid-template-columns: minmax(0, 1fr) 90px; }
 .parameter-fields .agent-field .agent-controls .model-field > input { font-family: var(--font-mono); font-size: var(--fs-12h); }
@@ -6557,25 +6577,18 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
   .todo-ov-row :is(.status-seen-btn, .todo-delete) { width: 32px; height: 40px; margin: -11px 0; }
   .todo-ov-row .todo-delete { margin: -9px 0 -13px; }
   .todo-done-toggle, .rail-sec > summary.rail-h { min-height: 40px; }
-  .pc-chip { line-height: 26px; }
-  .pc-chip-x, .authz-scope-chip button, .mcp-chip button { min-width: 28px; min-height: 28px; }
+  :is(.pf-src, .field-reset, a.tp-crumb, .files-crumb, .plan-info-toggle) { position: relative; }
+  :is(.pf-src, .field-reset, a.tp-crumb, .files-crumb, .plan-info-toggle)::after { content: ''; position: absolute; inset: -8px 0; }
   .authz-scope-chip { padding-top: 0; padding-bottom: 0; }
-  :is(.info-dot, .pf-src, .field-reset, a.tp-crumb, .files-crumb) { position: relative; }
-  :is(.info-dot, .pf-src, .field-reset, a.tp-crumb, .files-crumb)::after { content: ''; position: absolute; inset: -8px 0; }
-  .info-dot:is(.tip-chip, .limits-label, .limits-name)::after { content: none; }
   /* A switch keeps its look; the box a finger hits is padding around it. */
   .switch > input[type="checkbox"] { box-sizing: content-box; padding: 11px; margin: -11px; }
   .switch > input[type="checkbox"], .switch > input[type="checkbox"]:checked { background-clip: content-box; }
   .switch > input[type="checkbox"]::after { top: 13px; left: 13px; }
   .switch > input[type="checkbox"]:focus-visible { outline-offset: -9px; }
-  .segmented button, .ins-seg button, .tp-views .tab { min-height: 40px; }
   .files-more { width: 40px; height: 40px; margin: -7px -7px -7px -13px; }
-  .view-chip { min-height: 40px; }
   .mobile-bar > .brand { padding: 10px; margin: -10px -2px -10px -10px; }
-  .mobile-bar .mobile-ask, .project-pick, .files-col, .tex-toggle, .agent-authority > summary, .tp-follow-ups > summary, .af-resume-toggle { min-height: 40px; }
+  .mobile-bar .mobile-ask, .project-pick, .files-col, .agent-authority > summary, .tp-follow-ups > summary, .af-resume-toggle { min-height: 40px; }
   .af-resume-toggle { margin-top: 0; }
-  :is(.search-box .search-x, .plan-info-toggle) { position: relative; }
-  :is(.search-box .search-x, .plan-info-toggle)::after { content: ''; position: absolute; inset: -8px 0; }
   .files-search-open { height: 34px; }
 }
 
@@ -6596,6 +6609,24 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 .search-box .search-x { min-width: 24px; min-height: 24px; }
 .tp-views .tab { height: 28px; }
 .prompt-attach-row { min-height: 30px; align-items: center; padding-top: 2px; }
+
+/* One touch size (task #1747): on a touch screen every tab, small button,
+   drop-down and chip is at least --tap (40 px) each way; a mouse keeps the
+   sizes above. A mark that stays small (ⓘ, ✕, a chip's ×) is drawn the same
+   inside its bigger box. tests/mobile-layout.browser.test.ts lists the same set. */
+@media (pointer: coarse) {
+  :root { --tap: 40px; }
+  :is(.tab, .segmented button, .ins-seg button, .settings-nav a,
+    .info-dot, .search-box .search-x, .toast-dismiss, .tex-toggle, .mf-chart,
+    select, .combo > input, .files-view-button, .tf-template,
+    :where(button, a[href], summary, label):is(.chip, [class*="-chip"]), .pc-chip-x, .mcp-chip > button, .authz-scope-chip button) { min-width: var(--tap); min-height: var(--tap); }
+  /* Buttons are 44 px tall on a touch screen already (.btn above): a small one gets the width. */
+  :is(.btn.sm, .btn.tool) { min-width: var(--tap); }
+  /* The marks keep their place in the line: the box grows into the space around them. */
+  .info-dot:not(.tip-chip) { margin: calc((15px - var(--tap)) / 2) calc((19px - var(--tap)) / 2); }
+  .search-box .search-x { margin-top: -8px; margin-bottom: -8px; }
+  .pc-chip:has(> .pc-chip-x) { padding-top: 0; padding-bottom: 0; }
+}
 
 /* A phone: a row's text and decisions get the full width; when it was, its
    stage and its archive button follow on one line beneath. */

@@ -153,6 +153,11 @@ const VIEWS: Record<string, (page: Page) => Promise<void>> = {
     const more = page.locator('.tp-head [aria-haspopup="menu"], .tp-head .tp-more, .tp-head button[aria-label="More"]').first();
     if (await more.count()) { await more.click(); await paintedAndStill(page); }
   },
+  'task-tools-menu': async (page) => {
+    await go(page, taskPath('Website', ANALYTICS), '.tp-bar #find-in-conversation');
+    const more = page.locator('#task-tools-more');
+    if (await more.isVisible()) { await more.click(); await page.locator('.tp-more-menu').waitFor(); }
+  },
   'task-form': openTaskForm,
   'model-picker': async (page) => {
     await openTaskForm(page);
@@ -195,7 +200,11 @@ const VIEWS: Record<string, (page: Page) => Promise<void>> = {
   },
   'share-dialog': async (page) => {
     await go(page, taskPath('Website', ANALYTICS), '#share-task-conversation');
-    await page.locator('#share-task-conversation').click();
+    // A phone's Share is in the toolbar's ⋯.
+    if (await page.locator('#task-tools-more').isVisible()) {
+      await page.locator('#task-tools-more').click();
+      await page.locator('.tp-more-menu [role="menuitem"]', { hasText: 'Share' }).click();
+    } else await page.locator('#share-task-conversation').click();
     await page.locator('dialog[open], .modal-overlay').first().waitFor();
   },
   'files-preview-long-path': async (page) => {
@@ -304,7 +313,7 @@ function inspect(): { pageOverflow: number; findings: Finding[] } {
   // The pinned layer an element is drawn in: its nearest fixed or sticky box, or an open dialog or menu.
   const layer = (el: Element) => {
     for (let at = el; at && at !== document.body; at = at.parentElement) {
-      if (at.matches('dialog[open], [role="listbox"], [role="menu"], [role="dialog"], [popover]')) return at;
+      if (at.matches('dialog[open], [role="listbox"], [role="menu"], [role="dialog"], [popover], .mf-sheet-spacer')) return at;
       const position = getComputedStyle(at).position;
       if (position === 'fixed' || position === 'sticky') return at;
     }
@@ -355,6 +364,28 @@ function inspect(): { pageOverflow: number; findings: Finding[] } {
       findings.push({ kind: 'small-target', element: describe(el), text: text(el), detail: `${Math.round(across)}×${Math.round(tall)}px` });
   }
   return { pageOverflow, findings };
+}
+
+/** One touch size (web/styles.css § One touch size): what must be at least 40 px each way on a touch screen. */
+const TOUCH_CONTROLS = ['.tab', '.segmented button', '.ins-seg button', '.settings-nav a', '.btn.sm', '.btn.tool', '.icon-btn',
+  '.info-dot', '.search-box .search-x', '.toast-dismiss', '.tex-toggle', '.mf-chart', 'select', '.combo > input', '.files-view-button',
+  '.tf-template', ':is(button, a[href], summary, label):is(.chip, [class*="-chip"])', '.pc-chip-x', '.mcp-chip > button', '.authz-scope-chip button'].join(', ');
+/** Those on screen a finger cannot hit across 40×40 px (runs in the page): the box, or what of the screen around its centre answers as it. */
+function smallTouchControls(selector: string) {
+  const small: string[] = [];
+  for (const el of document.querySelectorAll(selector)) {
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
+    if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const top = document.elementFromPoint(x, y);
+    if (!top || !(el === top || el.contains(top) || top.closest('label')?.contains(el))) continue; // under something else, or scrolled out of its box
+    const hits = (px: number, py: number) => { const at = document.elementFromPoint(px, py); return !!at && (at === el || el.contains(at)); };
+    const extent = (dx: number, dy: number) => { let n = 0; for (let step = 1; step <= 30; step++) if (hits(x + dx * step, y + dy * step)) n = step; else break; return n; };
+    const across = Math.max(r.width, extent(-1, 0) + extent(1, 0) + 1), tall = Math.max(r.height, extent(0, -1) + extent(0, 1) + 1);
+    if (across < 39.5 || tall < 39.5) small.push(`${el.tagName.toLowerCase()}.${String(el.className).trim().split(/\s+/).join('.')} "${(el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 30)}" ${Math.round(across)}×${Math.round(tall)}`);
+  }
+  return small;
 }
 
 /** Model names the open picker cuts off (runs in the page). */
@@ -425,6 +456,132 @@ describe('the console on a phone', () => {
     } finally { await context.close(); }
   }, 60_000);
 
+  // The approved phone layouts (task #1747): the task toolbar's ⋯, the model list as a bottom sheet.
+  it('keeps a phone task toolbar to its views, Find and ⋯, each 44 px, ⋯ holding the rest', async () => {
+    const { context, page, errors } = await phone(390);
+    try {
+      await go(page, taskPath('Website', ANALYTICS), '.tp-bar #find-in-conversation');
+      await paintedAndStill(page);
+      const shown = await page.evaluate(() => [...document.querySelectorAll('.tp-bar :is(a, button, select)')]
+        .filter((el: Element) => el.getBoundingClientRect().width > 0 && getComputedStyle(el).display !== 'none')
+        .map((el: Element) => { const r = el.getBoundingClientRect(); return { name: el.getAttribute('aria-label') || el.textContent.trim(), width: r.width, height: r.height }; }));
+      expect(shown.map((tool) => tool.name.replace(/,.*/, ''))).toEqual(['Chat', 'Status', 'Parameters', 'Find', 'More']);
+      expect(shown.filter((tool) => tool.width < 44 || tool.height < 44), 'toolbar buttons under 44 px').toEqual([]);
+      await page.locator('#task-tools-more').click();
+      const items = page.locator('.tp-more-menu [role="menuitem"]');
+      expect(await items.allTextContents()).toEqual(['Share', 'Fork', 'Save as template', 'Details']);
+      // Details opens the side panel (attempts, branches, sub-tasks…), which has no other way in on a phone.
+      await items.filter({ hasText: 'Details' }).click();
+      await page.locator('#tp-rail').waitFor({ state: 'visible' });
+      await page.locator('.tp-col').dispatchEvent('pointerdown');
+      await page.locator('#tp-rail').waitFor({ state: 'hidden' });
+      // The other tabs keep ⋯ for Details.
+      await page.locator('.tp-views .tab[data-tasktab="status"]').click();
+      await page.locator('#status-tab').waitFor();
+      await page.locator('#task-tools-more').click();
+      expect(await items.allTextContents()).toEqual(['Details']);
+      await page.keyboard.press('Escape');
+      await page.locator('.tp-views .tab[data-tasktab="checkin"]').click();
+      await page.locator('#find-in-conversation').waitFor();
+      await page.locator('#task-tools-more').click();
+      await items.filter({ hasText: 'Share' }).click();
+      await page.locator('dialog[open], .modal-overlay').first().waitFor();
+      expect(errors).toEqual([]);
+    } finally { await context.close(); }
+    // A computer keeps every tool in the bar, and no ⋯.
+    const desk = await phone(1280, 'light', true);
+    try {
+      await go(desk.page, taskPath('Website', ANALYTICS), '.tp-bar #local-checkout');
+      await paintedAndStill(desk.page);
+      expect(await desk.page.evaluate(() => [...document.querySelectorAll('.tp-bar :is(.ck-tools > :is(a, button), .tp-rail-toggle)')]
+        .filter((el: Element) => getComputedStyle(el).display !== 'none').map((el: Element) => el.getAttribute('aria-label'))))
+        .toEqual(['Find', 'Share', 'Fork', 'Work locally', 'Save as template', 'Full screen', 'Details']);
+    } finally { await desk.context.close(); }
+  }, 60_000);
+
+  it('opens the model list as a bottom sheet above the form\'s buttons and the keyboard', async () => {
+    // iOS keeps the window's height under the keyboard: only visualViewport shrinks. Stand in for it.
+    const { context, page, errors } = await phone(390);
+    await page.addInitScript(() => {
+      // The window's own size until the test raises a keyboard (sets height).
+      const fake: any = new EventTarget();
+      let height: number | undefined;
+      Object.defineProperties(fake, {
+        height: { get: () => height ?? (globalThis as any).innerHeight, set: (value: number) => { height = value; } },
+        width: { get: () => (globalThis as any).innerWidth }, offsetTop: { value: 0 }, scale: { value: 1 } });
+      Object.defineProperty(globalThis, 'visualViewport', { value: fake, configurable: true });
+    });
+    const sheet = () => page.evaluate(() => {
+      const field = document.querySelector('.model-field.mf-sheet');
+      if (!field) return null;
+      const box = field.getBoundingClientRect(), input = field.querySelector('input').getBoundingClientRect();
+      const rows = [...field.querySelectorAll('.mf-row')].filter((row: Element) => { const r = row.getBoundingClientRect(); return r.bottom > box.top && r.top < box.bottom; });
+      const run = document.querySelector('#tf-queue')?.getBoundingClientRect();
+      const onTop = (x: number, y: number) => field.contains(document.elementFromPoint(x, y));
+      return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, height: box.height, inputBottom: input.bottom,
+        firstRowTop: rows[0]?.getBoundingClientRect().top ?? 0, rowsOnTop: rows.every((row: Element) => { const r = row.getBoundingClientRect(); return onTop(r.left + 20, Math.max(r.top, box.top) + 4); }),
+        runCovered: !run || !document.elementFromPoint(run.left + run.width / 2, run.top + run.height / 2)?.closest('.tf-foot'),
+        active: document.activeElement === field.querySelector('input') };
+    });
+    try {
+      await openTaskForm(page);
+      await page.locator('.model-field > input').first().click();
+      await page.locator('.mf-menu:not([hidden])').waitFor();
+      await paintedAndStill(page);
+      const open = await sheet();
+      expect(open, 'not a sheet').toBeTruthy();
+      expect([open!.left, open!.right, open!.bottom]).toEqual([0, 390, HEIGHT]);
+      expect(open!.height).toBeLessThanOrEqual(HEIGHT * 0.7 + 1);
+      expect(open!.inputBottom, 'search on top').toBeLessThanOrEqual(open!.firstRowTop);
+      expect(open!.rowsOnTop && open!.runCovered && open!.active).toBe(true);
+      // The keyboard rises: 340 px of the screen are left above it.
+      await page.evaluate(() => { const vv: any = (globalThis as any).visualViewport; vv.height = 340; vv.dispatchEvent(new Event('resize')); });
+      const typing = await sheet();
+      expect(typing!.bottom).toBe(340);
+      expect(typing!.height).toBeLessThanOrEqual(340 * 0.7 + 1);
+      expect(typing!.rowsOnTop).toBe(true);
+      // The keyboard still drives it: type to search, arrows, Enter picks; Esc closes.
+      const input = page.locator('.model-field > input').first();
+      await input.pressSequentially('sonnet');
+      await input.press('ArrowDown');
+      const picked = await page.locator('.mf-sheet .mf-row.active .mf-row-name').textContent();
+      await input.press('Enter');
+      expect(await sheet()).toBeNull();
+      expect(await input.inputValue()).toMatch(/sonnet/i);
+      expect(picked).toMatch(/sonnet/i);
+      await input.click();
+      await page.locator('.mf-sheet').waitFor();
+      await input.press('Escape');
+      expect(await sheet()).toBeNull();
+      expect(await page.locator('.mf-sheet-spacer').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally { await context.close(); }
+    // A computer keeps the drop-down under its field.
+    const desk = await phone(1280, 'light', true);
+    try {
+      await openTaskForm(desk.page);
+      await desk.page.locator('.model-field > input').first().click();
+      await desk.page.locator('.mf-menu:not([hidden])').waitFor();
+      expect(await desk.page.evaluate(() => [document.querySelectorAll('.mf-sheet, .mf-sheet-spacer').length,
+        getComputedStyle(document.querySelector('.mf-menu:not([hidden])')).position])).toEqual([0, 'absolute']);
+    } finally { await desk.context.close(); }
+  }, 60_000);
+
+  it('gives every tab, small button, drop-down and chip a 40 px touch target on a touch screen', async () => {
+    const { context, page, errors } = await phone(390);
+    try {
+      const small: string[] = [];
+      for (const name of ['for-me', 'task-list', 'task-conversation', 'task-status', 'task-parameters', 'task-form', 'model-picker',
+        'files-preview', 'insights', 'organization-settings', 'profile']) {
+        await VIEWS[name]!(page);
+        await paintedAndStill(page);
+        small.push(...(await page.evaluate(smallTouchControls, TOUCH_CONTROLS)).map((control) => `${name}: ${control}`));
+      }
+      expect(small, 'touch targets under 40 px').toEqual([]);
+      expect(errors).toEqual([]);
+    } finally { await context.close(); }
+  }, 120_000);
+
   // KARMAX_DESKTOP_COMPARE=<dir>: every view on a computer, drawn by the console as committed at
   // KARMAX_DESKTOP_BASE (default HEAD) and as it is now, side by side in <dir>/{base,now}/ to diff.
   it.runIf(!!process.env.KARMAX_DESKTOP_COMPARE)('draws every view on a computer as the base revision does', async () => {
@@ -432,15 +589,19 @@ describe('the console on a phone', () => {
     const { execFileSync } = await import('node:child_process');
     const base = process.env.KARMAX_DESKTOP_BASE || 'HEAD';
     const committed = (file: string) => execFileSync('git', ['show', `${base}:web/${file}`], { maxBuffer: 64 << 20 });
+    // Both served the same way, so only their content differs.
+    const working = { 'app.js': fs.readFileSync(path.resolve('web/app.js')), 'styles.css': fs.readFileSync(path.resolve('web/styles.css')) };
     const now = new Date();
-    for (const theme of ['light', 'dark'] as const) for (const [variant, files] of [['now', null], ['base', { 'app.js': committed('app.js'), 'styles.css': committed('styles.css') }], ['now-again', null]] as const) {
+    for (const theme of ['light', 'dark'] as const) for (const [variant, files] of [['now', working], ['base', { 'app.js': committed('app.js'), 'styles.css': committed('styles.css') }], ['now-again', working]] as const) {
       const desktop = !process.env.KARMAX_COMPARE_PHONE;
-      const { context, page } = await phone(desktop ? 1280 : 360, theme, desktop);
+      const { context, page } = await phone(desktop ? 1280 : Number(process.env.KARMAX_COMPARE_PHONE) || 360, theme, desktop);
       await page.clock.setFixedTime(now);
       if (files) for (const [file, body] of Object.entries(files))
         await context.route(`**/${file}*`, (route) => route.fulfill({ body, contentType: file.endsWith('.css') ? 'text/css' : 'text/javascript' }));
       try {
+        const only = process.env.KARMAX_MOBILE_VIEWS?.split(',');
         for (const [name, open] of Object.entries(VIEWS)) {
+          if (only && !only.includes(name)) continue;
           if (desktop && ['organization-switcher', 'organization-switcher-keyboard', 'toast', 'model-picker', 'tooltip', 'task-composer-typing'].includes(name)) continue; // a caret or a toast's timer
           try { await open(page); await settled(page, name); } catch { continue; }
           await page.mouse.move(0, 0);
