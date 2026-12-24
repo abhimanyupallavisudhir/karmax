@@ -2023,29 +2023,41 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
    paint changes while pinned — a backdrop, a lift — never its size, except
    that a long draft scrolls inside at 40% of the thread. Insets count from
    inside the thread's padding (--pin-pad), so it is taken back out. */
-.ck-thread { --pin-gap: 14px; }
-.ck-thread.pinned > .ck-end {
+.ck-thread { --pin-gap: 14px; --end-bg: var(--surface); }
+:is(.ck-thread, .status-tab).pinned > .ck-end {
   position: sticky; bottom: calc(var(--pin-gap) - var(--pin-pad, 0px) - var(--pin-below, 0px)); z-index: 3;
-  background: var(--surface); box-shadow: 0 0 0 12px var(--surface);
+  background: var(--end-bg); box-shadow: 0 0 0 12px var(--end-bg);
   animation: ck-pin-in .16s ease;
 }
 /* The conversation fades out under the box rather than ending at a hard edge. */
-.ck-thread.pinned > .ck-end::before {
+:is(.ck-thread, .status-tab).pinned > .ck-end::before {
   content: ''; position: absolute; left: -12px; right: -12px; bottom: calc(100% + 12px); height: 28px; pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--surface));
+  background: linear-gradient(to bottom, transparent, var(--end-bg));
 }
 .ck-thread.pinned > .ck-end > .tp-foot { visibility: hidden; }
-.ck-thread.pinned .ck-compose .prompt-field { box-shadow: var(--shadow); }
-.ck-thread.pinned .ck-compose .followup-input { max-height: max(48px, calc(var(--pin-room, 100dvh) * .4 - 56px)); overflow-y: auto; resize: none; }
+:is(.ck-thread, .status-tab).pinned .ck-compose .prompt-field { box-shadow: var(--shadow); }
+:is(.ck-thread, .status-tab).pinned .ck-compose .followup-input { max-height: max(48px, calc(var(--pin-room, 100dvh) * .4 - 56px)); overflow-y: auto; resize: none; }
 /* Reply here is ✕ while the box is pinned. Beside the reading column the
    buttons stay put, beside the box (pin-beside); where they would cover it,
    they rise above it. */
-.ck-thread.pinned:not(.pin-beside) > .ck-latest-dock { bottom: calc(var(--pin-gap) - var(--pin-pad, 0px) + var(--pin-box, 0px) + 12px); }
+:is(.ck-thread, .status-tab).pinned:not(.pin-beside) > .ck-latest-dock { bottom: calc(var(--pin-gap) - var(--pin-pad, 0px) + var(--pin-box, 0px) + 12px); }
 @keyframes ck-pin-in { from { transform: translateY(10px); opacity: .4; } }
 @media (prefers-reduced-motion: reduce) {
   .ck-fab, .ck-fab[hidden], .ck-latest-dock { transition: none; }
-  .ck-thread.pinned > .ck-end { animation: none; }
+  :is(.ck-thread, .status-tab).pinned > .ck-end { animation: none; }
 }
+/* The Status tab ends with the same box, under its rows (statusComposerHtml).
+   Its page body scrolls, with no padding of its own: the buttons float a
+   little above its bottom, Reply here alone where ↓ Latest would be, beside
+   the tab's column where the body leaves room (--end-gutter), as the thread's
+   sit beside its reading column. */
+.status-tab { --pin-gap: 14px; --end-bg: var(--paper); }
+.status-tab > .ck-end { max-width: none; margin: 16px 8px 0; }
+.status-tab > .ck-end:empty { display: none; }
+.status-tab > .ck-latest-dock { bottom: 12px; }
+/* At least 16px in from the body's edge (the thread's padding), at most 56px out beside the column. */
+.status-tab > .ck-latest-dock > .ck-reply { bottom: 0; right: calc(max(16px, var(--end-gutter, 0px) - 56px) - var(--end-gutter, 0px)); }
+.status-tab.pinned > .ck-end { box-shadow: 0 0 0 calc(var(--pin-gap) + 1px) var(--end-bg); }
 .ck-term { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 12px 20px 16px; min-height: 0; }
 .ck-term .term-screen { flex: 1; height: auto; max-height: none; outline: none; }
 .ck-term .empty { margin: auto; }
@@ -3761,6 +3773,10 @@ html[data-theme="dark"] .github-signin-btn:active,
   /* Pinned, the box rests on the thread's padding, above the home indicator. */
   .ck-thread { --pin-gap: var(--pin-pad, 0px); }
   .ck-thread.pinned > .ck-end { box-shadow: 0 0 0 8px var(--surface); }
+  .status-tab { --pin-gap: 8px; }
+  /* Writing in the box opened where you read, the actions step aside, as they hang out of sight under the conversation's. */
+  .tp-col:has(> .tp-body .status-tab.pinned) > .tp-foot { display: none; }
+  .status-tab > .ck-latest-dock { bottom: 8px; }
   .ck-compose .prompt-field textarea.followup-input { resize: none; }
   .btn .kbd { display: none; }
   .tp-body[data-tab="checkin"] + .tp-foot { padding-bottom: 8px; }
