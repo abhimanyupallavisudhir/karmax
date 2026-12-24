@@ -64,3 +64,57 @@ describe('triggerSummary — dependency counts', () => {
     expect(triggerSummary([{ kind: 'event', type: 'github.pr-merged' }])).toBe('on github.pr-merged');
   });
 });
+
+// Dependencies pinned to one attempt (SPEC §3.3; xatra#18): the summary names
+// the attempt, and the form keeps the pin when it saves.
+describe('triggerSummary and the form — dependencies pinned to an attempt', () => {
+  const pinned = vm.createContext({
+    S: { tasks: [] as Record<string, any>[] },
+    records: {} as Record<string, any>,
+    chips: [] as string[],
+    loads: [] as string[],
+  });
+  vm.runInContext(`
+    function taskRecord(id) { return (S.tasks || []).find((t) => t.id === id); }
+    function loadTaskRecord(id) { loads.push(id); return Promise.resolve(records[id] || null); }
+    function bgRenderMain() {}
+    function $() { return null; }
+    function selectedDepIds() { return chips; }
+    function readCronCells() { return ['*', '*', '*', '*', '*']; }
+    function collectEventTrigger() { return undefined; }
+  ` + ['pinnedAttempt', 'attemptRef', 'dependencySatisfied', 'triggerSummary', 'collectTriggers'].map(extractFunction).join('\n'), pinned);
+  const summary = pinned.triggerSummary as (triggers: unknown) => string;
+  const collect = pinned.collectTriggers as (existing: unknown) => unknown[];
+
+  it('names the attempt it waits for ("after #18 attempt 3 lands"), read once when the lists do not hold it', async () => {
+    pinned.records.a3 = { id: 'a3', num: 18, attemptNumber: 3, lastView: { status: 'active' } };
+    const triggers = [{ kind: 'dependency', tasks: ['a3'], exactAttempt: true }];
+    expect(summary(triggers)).toBe('after 1 attempt lands');
+    await Promise.resolve();
+    expect(summary(triggers)).toBe('after #18 attempt 3 lands');
+    expect(summary([{ kind: 'dependency', tasks: ['a3'], exactAttempt: true, on: 'settled' }])).toBe('after #18 attempt 3 ends');
+    expect(pinned.loads).toEqual(['a3']);
+    // The whole task's dependency still counts tasks.
+    expect(summary([{ kind: 'dependency', tasks: ['a3'] }])).toBe('after 1 task');
+  });
+
+  it('is met by that attempt landing, not by another', () => {
+    pinned.S.tasks = [{ id: 'a8', num: 18, attemptNumber: 8, lastView: { status: 'done' } }];
+    pinned.records.a3 = { ...pinned.records.a3, lastView: { status: 'cancelled' } };
+    pinned.S.pinnedAttempts = { a3: pinned.records.a3 };
+    expect(summary([{ kind: 'dependency', tasks: ['a3'], exactAttempt: true }])).toBe('after #18 attempt 3 lands');
+    expect(summary([{ kind: 'dependency', tasks: ['a8'], exactAttempt: true }])).toBe('dependencies met');
+  });
+
+  it('saving the form keeps each dependency trigger as it was, and adds new picks to a plain one', () => {
+    const stored = [{ kind: 'dependency', tasks: ['a3'], exactAttempt: true }, { kind: 'dependency', tasks: ['x'], on: 'failed' }];
+    pinned.chips = ['a3', 'x'];
+    expect(collect(stored)).toEqual(stored);
+    pinned.chips = ['a3', 'y'];
+    expect(collect(stored)).toEqual([{ kind: 'dependency', tasks: ['a3'], exactAttempt: true }, { kind: 'dependency', tasks: ['y'] }]);
+    pinned.chips = ['y', 'z'];
+    expect(collect([{ kind: 'dependency', tasks: ['y'] }])).toEqual([{ kind: 'dependency', tasks: ['y', 'z'] }]);
+    pinned.chips = [];
+    expect(collect(stored)).toEqual([]);
+  });
+});

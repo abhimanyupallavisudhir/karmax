@@ -77,7 +77,7 @@ import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
-  normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
+  normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, pinOwnAttempt, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
 import { CEO_TEMPLATE_ID, RENEW_LOGIN_TEMPLATE_ID, STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
@@ -2629,6 +2629,30 @@ export class KarmaxApi {
   }
 
   /**
+   * An agent that names its own task as a dependency means its own attempt:
+   * "once my changes land" are this attempt's changes, and another attempt
+   * landing instead must not start what it set up (SPEC §3.3; xatra#18).
+   * Rewrites `params.triggers` and `params.followUpTriggers` in place, only
+   * where `pinOwnAttempt` changed one.
+   */
+  private async pinCallerAttempt(caller: ScopedToken, params: Record<string, unknown>): Promise<void> {
+    const creator = creatorRefOf(caller);
+    if (creator?.kind !== 'task-agent') return;
+    for (const field of ['triggers', 'followUpTriggers'] as const) {
+      const raw = params[field];
+      const list = Array.isArray(raw) ? raw : field === 'triggers' && raw ? [raw] : [];
+      if (!list.length || !list.every(isTrigger) || !list.some((t) => (t as TaskTrigger).kind === 'dependency')) continue;
+      const own = (await this.deps.store.taskMetadata(creator.taskId));
+      if (!own) return;
+      const intentId = own.intentId ?? own.id;
+      const sameTask = async (id: string) => id === own.id || id === intentId
+        || (await this.deps.store.taskMetadata(id))?.intentId === intentId;
+      const pinned = (await pinOwnAttempt(list as TaskTrigger[], own.id, intentId, sameTask));
+      if (pinned.some((t, i) => t !== list[i]) || pinned.length !== list.length) params[field] = pinned as unknown as ValueMap[string];
+    }
+  }
+
+  /**
    * The dependency counterpart of `validateAndAuthorizeResumeSources`: a dependency
    * reads another task's outcome, so whoever names one must be able to read
    * that task, judged in its own project. An unknown id is left to the trigger
@@ -2972,6 +2996,7 @@ export class KarmaxApi {
     const dataChoices = (await this.chooseTaskData(project.id, taskOverrides, caller.kind === 'agent'));
     const withData = <T extends object>(record: T): T & { dataChoices?: string[] } => dataChoices.length ? { dataChoices, ...record } : record;
     (await this.validateAndAuthorizeResumeSources(token, taskOverrides, args.projectId));
+    (await this.pinCallerAttempt(caller, taskOverrides));
     (await this.authorizeDependencies(token, taskOverrides));
     (await this.prepareForkWorld(args.projectId, taskOverrides));
     const promptFiles = (await this.taskPromptFiles(args.projectId, taskOverrides));
@@ -5793,10 +5818,13 @@ export class KarmaxApi {
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const caller = (await this.require(token, 'edit_task', { projectId: task.projectId, taskId }));
     (await this.assertMayFollowUp(token, caller, task));
-    const [added] = await this.checkedFollowUpTriggers([trigger], task.projectId, taskId);
-    const list = await this.checkedFollowUpTriggers([...normalizeFollowUpTriggers(task.params), added], task.projectId, taskId);
+    const given = { followUpTriggers: [trigger] };
+    (await this.pinCallerAttempt(caller, given));
+    // One that pinOwnAttempt split in two is added as both; the first answers for it.
+    const added = await this.checkedFollowUpTriggers(given.followUpTriggers, task.projectId, taskId);
+    const list = await this.checkedFollowUpTriggers([...normalizeFollowUpTriggers(task.params), ...added], task.projectId, taskId);
     (await this.saveFollowUpTriggers(taskId, list));
-    return added!;
+    return added[0]!;
   }
 
   async removeFollowUpTrigger(token: string, taskId: string, triggerId: string): Promise<void> {
@@ -7193,6 +7221,7 @@ export class KarmaxApi {
     // the same source-side conversation check as createTask applies here, and
     // edited triggers the same dependency check.
     (await this.validateAndAuthorizeResumeSources(token, params, task.projectId));
+    (await this.pinCallerAttempt(caller, params));
     (await this.authorizeDependencies(token, params));
     // Refused, not authorized, first; then before anything is written.
     if (!unstarted(task)) throw new TaskStartedError('This task has already started');
@@ -14550,6 +14579,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     let followUpTriggers: FollowUpTrigger[] | undefined;
     if (Object.hasOwn(patch, 'followUpTriggers')) {
       (await this.assertMayFollowUp(token, caller, task));
+      (await this.pinCallerAttempt(caller, patch));
       followUpTriggers = await this.checkedFollowUpTriggers(patch.followUpTriggers, task.projectId, taskId);
       delete patch.followUpTriggers;
     }

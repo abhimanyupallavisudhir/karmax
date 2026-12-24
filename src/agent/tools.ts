@@ -830,7 +830,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     description:
       'Create a new task on a project task list. It is queued and started immediately unless `draft` is true. '
       + '`params` carries the full task-form field values for the chosen workflow (including `triggers`, which arm it to start later instead of now: '
-      + '{kind:"schedule", at:"2027-11-18T10:00:00Z"} (an ISO 8601 time with its zone, or epoch ms) once, or cron:"0 9 * * *" (UTC) recurring; {kind:"dependency", tasks:[id]}; {kind:"event", type}); '
+      + '{kind:"schedule", at:"2027-11-18T10:00:00Z"} (an ISO 8601 time with its zone, or epoch ms) once, or cron:"0 9 * * *" (UTC) recurring; {kind:"dependency", tasks:[id]}, which on your own task waits for your attempt (exactAttempt:false: whichever attempt lands); {kind:"event", type}); '
       + 'Its Review comes to you: to you yourself while you still work (answer it with respond_to_sub_task), to a fork of you once you have finished; '
       + '`params.confirm` routes it otherwise, e.g. {"layers": [{"kind": "human", "audience": ["@creator"]}]} for the person you work for, {"layers": []} for none. '
       + '`tags` accepts names or `a/b` paths and creates missing ones. '
