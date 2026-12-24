@@ -3407,6 +3407,17 @@ async function softwareDevImpl(
             outOfDisk = true;
             break;
           }
+          // World setup failed the same way twice in a row, each time on a fresh
+          // computer (src/world/setup-repeats.ts): a third would too. Stop for a
+          // person with the activity's one plain line — no outage waits, no
+          // Resolve turn (pramana #316: 18 setups of 30 minutes, 9 hours). A new
+          // type: no history holds it, so no patch marker is needed.
+          if (failureHasType(err, 'world-setup-repeated')) {
+            cause = 'infrastructure';
+            lastError = innermostMessage(err);
+            error = lastError;
+            break;
+          }
           // A full disk is the computer's, not the code's: no Resolve turn and no
           // blind retry, which would only fail again. Like a policy rejection this
           // type has no historical command sequence, so no patch marker is needed.
