@@ -6378,8 +6378,9 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 .files-lc { white-space: pre; padding-right: 24px; }
 .files-media { display: grid; place-items: center; padding: 20px; }
 .files-media video { max-width: 100%; max-height: min(70vh, max(200px, calc(100dvh - var(--files-above, 250px)))); }
-/* A video's bar shows without scrolling: what the page puts above it (header, path, file head) is left out. */
-@media (max-width: 640px) { .files-media video { --files-above: 340px; } }
+/* A video's bar shows without scrolling: what the page puts above it (header, path, file head) is left out.
+   A phone measures it (watchFilesMedia: the Files bar there takes one line or two). */
+@media (max-width: 640px) { .files-media video { --files-above: calc(var(--files-media-top, 300px) + 40px); } }
 .files-media audio { width: min(520px, 100%); }
 .files-image { background-color: var(--surface-2); background-image: linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%),
   linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
@@ -6551,12 +6552,9 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 @media (max-width: 720px) {
   .files-view-button { max-width: 40vw; } .files-view-state { display: none; } .files-view-menu { left: 0; }
   /* A phone, with the path on a line of its own: the picker names its tree in full (only a name
-     longer than its line ends in "…"); the storage meter takes the rest of the line, its bar
-     giving way before its figure. (Offline, the picker shares the path's line: it stays capped.) */
+     longer than its line ends in "…"); what no longer fits beside it goes to the next line.
+     (Offline, the picker shares the path's line: it stays capped.) */
   .files-page:not(.offline-view) > .files-bar > .files-view-button { flex: 0 1 auto; max-width: 100%; }
-  .files-bar > .files-usage-slot { flex: 1 1 0; min-width: min-content; }
-  .files-usage-slot > .files-usage { flex: 1 1 auto; }
-  .files-usage > .plan-meter { flex: 0 1 44px; width: auto; }
 }
 /* Touch: the 40 px buttons take most of the gaps between them, so the tools and the meter stay on one line. */
 @media (max-width: 720px) and (pointer: coarse) {

@@ -586,7 +586,8 @@ describe('the console on a phone', () => {
     return { pieces: pieces.map((piece: any) => piece.text), cut: pieces.filter((piece: any) => piece.cut).map((piece: any) => piece.text), hidden,
       name: name?.textContent, nameCut: !!name && name.scrollWidth > name.clientWidth + 1,
       tops: { view: top('#files-view'), usage: top('#files-usage .files-usage'), share: top('#files-share:not([hidden])') },
-      usageCut: [...document.querySelectorAll('#files-usage .files-usage-text')].some((el: Element) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > innerWidth) };
+      usageCut: [...document.querySelectorAll('#files-usage .files-usage-text')].some((el: Element) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > innerWidth),
+      usageBar: Math.round(document.querySelector('#files-usage .plan-meter')?.getBoundingClientRect().width ?? 0) };
   });
   const LONG_PATH = 'research/interviews/2026 customer research programme/wholesale and boutique accounts/follow-up calls after the pricing change/summary.md';
 
@@ -641,7 +642,7 @@ describe('the console on a phone', () => {
     } finally { await narrow.context.close(); }
   }, 120_000);
 
-  it('names the default branches in full beside the file\'s tools at 390 px, the storage meter taking the rest', async () => {
+  it('names the default branches in full beside the file\'s tools on a phone; the storage meter keeps its bar and figure', async () => {
     for (const width of [390, 360]) {
       const { context, page, errors } = await phone(width);
       // A meter with a figure as long as a real one.
@@ -653,14 +654,14 @@ describe('the console on a phone', () => {
         const preview = await filesBar(page);
         expect(preview.name).toBe('Default branches');
         expect(preview.nameCut, `${width}: the picker's name cut`).toBe(false);
-        expect(preview.usageCut, `${width}: the meter's figure cut`).toBe(false);
-        // At 390 px the meter stays on the picker's line; at 360 px it is where it fits (see the PR).
-        if (width === 390) expect([preview.tops.usage, preview.tops.share]).toEqual([preview.tops.view, preview.tops.view]);
+        expect(preview.tops.share, `${width}: the file's tools beside the picker`).toBe(preview.tops.view);
+        // The meter, whole, beside them when it fits, else on the next line.
+        expect([preview.usageCut, preview.usageBar], `${width}: the meter`).toEqual([false, 44]);
         await go(page, `/${DEMO.slug}/research/files/research`, '#files-body .files-row');
         await paintedAndStill(page);
         const list = await filesBar(page);
         expect(list.nameCut, `${width}: the picker's name cut in a folder`).toBe(false);
-        expect(list.usageCut).toBe(false);
+        expect([list.usageCut, list.usageBar]).toEqual([false, 44]);
         expect(errors).toEqual([]);
       } finally { await context.close(); }
     }

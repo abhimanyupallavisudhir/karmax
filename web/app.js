@@ -30118,6 +30118,22 @@ function watchFilesCrumbs(bar) {
   });
   fit();
 }
+// Where a file's video starts on the page, for its height on a phone
+// (styles: .files-media video): what sits above it changes with the bar.
+function watchFilesMedia(page) {
+  if (!page || page.mediaWatched) return;
+  page.mediaWatched = true;
+  const measure = () => {
+    if (!page.isConnected) return sizes.disconnect();
+    const media = page.querySelector('.files-media');
+    if (!media) return;
+    let top = media.getBoundingClientRect().top;
+    for (let el = media.parentElement; el; el = el.parentElement) top += el.scrollTop;
+    media.style.setProperty('--files-media-top', `${Math.round(top)}px`);
+  };
+  const sizes = new ResizeObserver(measure);
+  sizes.observe(page);
+}
 function labelFilesCrumbs(pid) {
   const wiki = filesWikiAt(pid);
   if (wiki) document.querySelectorAll(`#files-address .files-crumb[data-path="${CSS.escape(wiki)}"]`).forEach((crumb) => { crumb.textContent = 'Memory'; });
@@ -30402,6 +30418,7 @@ function installFilesKeys() {
 async function wireFilesView(proj) {
   if (!proj) return;
   watchFilesCrumbs($('#files-address'));
+  watchFilesMedia($('#files-page'));
   if (S.filesView === 'offline') return wireOfflineView();
   if (S.filesView === 'trash') return wireTrashView(proj);
   const pid = proj.id;
