@@ -30070,6 +30070,70 @@ function filesShownPath(pid, path) {
   return wiki && (path === wiki || path.startsWith(`${wiki}/`)) ? `Memory${path.slice(wiki.length)}` : path;
 }
 // Put "Memory" on the crumb of the wiki's folder (known once a listing or the file said where it is).
+// A path wider than its box starts on a whole name, after "…" (the folders
+// above it, a tap away): never a sliver of a name scrolled under the search
+// button. A last name too long on its own ends in "…" instead.
+function fitFilesCrumbs(bar) {
+  const nav = bar?.querySelector(':scope > .files-crumbs');
+  if (!nav || bar.classList.contains('editing') || bar.classList.contains('searching')) return;
+  nav.querySelectorAll(':scope > [data-fold]').forEach((el) => el.remove());
+  nav.querySelectorAll(':scope > .files-folded').forEach((el) => el.classList.remove('files-folded'));
+  nav.classList.remove('clipped');
+  const crumbs = [...nav.children].filter((el) => el.classList.contains('files-crumb'));
+  const over = () => nav.scrollWidth > nav.clientWidth + 1;
+  if (!over()) return;
+  if (crumbs.length < 2) return void nav.classList.add('clipped');
+  nav.insertAdjacentHTML('afterbegin', '<button type="button" class="files-crumbs-more" data-fold aria-haspopup="menu">…</button><span class="files-sep" data-fold aria-hidden="true">/</span>');
+  const folded = [];
+  for (const crumb of crumbs.slice(0, -1)) {
+    folded.push(crumb);
+    crumb.classList.add('files-folded');
+    if (crumb.nextElementSibling?.classList.contains('files-sep')) crumb.nextElementSibling.classList.add('files-folded');
+    if (!over()) break;
+  }
+  if (over()) nav.classList.add('clipped');
+  const above = folded.map((crumb) => crumb.textContent.trim()).join(' / ');
+  const more = nav.firstElementChild;
+  more.title = above;
+  more.setAttribute('aria-label', `Folders above: ${above}`);
+}
+// Fits the path again whenever the bar's size or its crumbs change (tools
+// loading beside it, a rotated phone, the path field or search giving way).
+function watchFilesCrumbs(bar) {
+  if (!bar || bar.crumbsWatched) return;
+  bar.crumbsWatched = true;
+  const fit = () => {
+    if (!bar.isConnected) { sizes.disconnect(); changes.disconnect(); return; }
+    fitFilesCrumbs(bar);
+    changes.takeRecords();
+  };
+  const sizes = new ResizeObserver(fit), changes = new MutationObserver(fit);
+  sizes.observe(bar);
+  changes.observe(bar, { childList: true, subtree: true, characterData: true });
+  // "…" lists the folded folders, the top first; each goes where its crumb does.
+  bar.addEventListener('click', (event) => {
+    const more = event.target.closest('.files-crumbs-more');
+    if (more) openFilesMenu(more, [...more.parentElement.querySelectorAll(':scope > .files-crumb.files-folded')]
+      .map((crumb) => ({ label: crumb.textContent.trim(), run: () => crumb.click() })));
+  });
+  fit();
+}
+// Where a file's video starts on the page, for its height on a phone
+// (styles: .files-media video): what sits above it changes with the bar.
+function watchFilesMedia(page) {
+  if (!page || page.mediaWatched) return;
+  page.mediaWatched = true;
+  const measure = () => {
+    if (!page.isConnected) return sizes.disconnect();
+    const media = page.querySelector('.files-media');
+    if (!media) return;
+    let top = media.getBoundingClientRect().top;
+    for (let el = media.parentElement; el; el = el.parentElement) top += el.scrollTop;
+    media.style.setProperty('--files-media-top', `${Math.round(top)}px`);
+  };
+  const sizes = new ResizeObserver(measure);
+  sizes.observe(page);
+}
 function labelFilesCrumbs(pid) {
   const wiki = filesWikiAt(pid);
   if (wiki) document.querySelectorAll(`#files-address .files-crumb[data-path="${CSS.escape(wiki)}"]`).forEach((crumb) => { crumb.textContent = 'Memory'; });
@@ -30220,6 +30284,7 @@ function filesFilterButtonHtml(hidden = true) {
 }
 function wireOrgFilesView() {
   const bar = $('#files-address');
+  watchFilesCrumbs(bar);
   bar?.addEventListener('click', filesAddressClick);
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
   $('#files-drive')?.addEventListener('click', () => openConnectDrive(currentOrg()));
@@ -30352,20 +30417,13 @@ function installFilesKeys() {
 
 async function wireFilesView(proj) {
   if (!proj) return;
+  watchFilesCrumbs($('#files-address'));
+  watchFilesMedia($('#files-page'));
   if (S.filesView === 'offline') return wireOfflineView();
   if (S.filesView === 'trash') return wireTrashView(proj);
   const pid = proj.id;
   const filePath = S.filesPath || '';
   const bar = $('#files-address');
-  // A long path keeps its last names in view, also when the tools beside it load and narrow the bar.
-  if (bar) {
-    bar.scrollLeft = bar.scrollWidth;
-    const keepEnd = new ResizeObserver(() => {
-      if (!bar.isConnected) return keepEnd.disconnect();
-      if (!bar.classList.contains('editing') && !bar.classList.contains('searching')) bar.scrollLeft = bar.scrollWidth;
-    });
-    keepEnd.observe(bar);
-  }
   bar?.addEventListener('click', filesAddressClick);
   $('#files-share')?.addEventListener('click', () => openFilesShare(pid, filePath));
   $('#files-drive')?.addEventListener('click', () => openConnectDrive(organizationById(projectById(pid)?.organizationId) || currentOrg(), projectById(pid)));
@@ -33739,6 +33797,7 @@ function offlineViewHtml({ shell = false, pid = null } = {}) {
   </div>`;
 }
 async function wireOfflineView({ shell = false } = {}) {
+  watchFilesCrumbs($('#files-address'));
   const engine = offlineFiles();
   if (!engine) { $('#files-body').innerHTML = '<div class="files-status muted">Files are kept on your device in the tavya apps.</div>'; return; }
   const pid = $('#files-page')?.dataset.project;

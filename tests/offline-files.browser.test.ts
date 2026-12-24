@@ -329,7 +329,9 @@ it('caches files opened in Files: Recently opened, read offline, checked by vers
       headers: { authorization: `Bearer ${developer}`, 'content-type': 'application/json' },
       body: JSON.stringify({ changes: [{ op: 'write', path: 'site/docs/guide.md', text: '## Guide 2\n' }] }) });
     expect(upload.status).toBe(200);
-    await page.locator('.files-crumb-root').click();
+    // On a phone the path is folded to its last name: "This device" is under "…".
+    await page.locator('.files-crumbs-more').click();
+    await page.locator('.files-menu [role="menuitem"]', { hasText: 'This device' }).click();
     await page.locator('.offline-recent .files-link', { hasText: 'guide.md' }).click();
     await page.locator('.offline-place', { hasText: 'Out of date: newer on tavya' }).waitFor();
     await shoot(page, 'cached-out-of-date');
