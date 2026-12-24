@@ -10659,13 +10659,38 @@ function priorityFlag(t) {
 // not hold (deleted, or not yet loaded) counts as unsatisfied — the honest guess,
 // since the dispatcher is still waiting on it.
 function dependencySatisfied(trigger, taskId) {
-  const status = (S.tasks || []).find((t) => t.id === taskId)?.lastView?.status;
+  // Pinned to one attempt: that attempt's own outcome (SPEC §3.3).
+  const status = trigger.exactAttempt ? pinnedAttempt(taskId)?.lastView?.status
+    : (S.tasks || []).find((t) => t.id === taskId)?.lastView?.status;
   if (!status) return false;
   switch (trigger.on || 'success') {
     case 'failed': return status === 'failed';
     case 'settled': return status === 'done' || status === 'failed' || status === 'cancelled';
     default: return status === 'done'; // 'done' | 'success'
   }
+}
+
+// The record of an attempt a dependency is pinned to: other attempts than a
+// task's principal are not in the lists, so it is read once and the page redrawn.
+function pinnedAttempt(id) {
+  const known = taskRecord(id) || S.pinnedAttempts?.[id];
+  if (known || (S.pinnedAttempts ||= {})[id] === null) return known || null;
+  S.pinnedAttempts[id] = null;
+  loadTaskRecord(id).then((rec) => {
+    if (!rec) return;
+    S.pinnedAttempts[id] = rec;
+    // An open form is never redrawn under its editor: only a waiting task's heading.
+    if (!$('#tf-page')) return bgRenderMain();
+    const heading = $('#tf-page h2');
+    const open = taskRecord(S.selected);
+    if (heading?.querySelector('.task-num') && open?.params?.triggerState === 'armed') heading.innerHTML = taskFormTitle(open);
+  }).catch(() => {});
+  return null;
+}
+
+// "#18 attempt 3" (HTML: not escaped).
+function attemptRef(rec) {
+  return `${rec.num != null ? `#${rec.num} ` : ''}attempt ${rec.attemptNumber || 1}`;
 }
 
 // A one-line human summary of a task's triggers (armed-row subtitle).
@@ -10676,8 +10701,16 @@ function triggerSummary(triggers) {
       if (t.kind === 'dependency') {
         // What's still outstanding, not the whole list: a task declared "after 3
         // tasks" with two of them done is waiting on one.
-        const n = (t.tasks || []).filter((id) => !dependencySatisfied(t, id)).length;
+        const open = (t.tasks || []).filter((id) => !dependencySatisfied(t, id));
+        const n = open.length;
         if (!n) return 'dependencies met';
+        if (t.exactAttempt) {
+          // Pinned to attempts: name them ("after #18 attempt 3 lands").
+          const refs = open.map((id) => pinnedAttempt(id)).map((rec) => (rec ? attemptRef(rec) : null));
+          const named = refs.every(Boolean) ? refs.join(', ') : `${n} attempt${n === 1 ? '' : 's'}`;
+          const verb = { failed: ['fails', 'fail'], settled: ['ends', 'end'] }[t.on] || ['lands', 'land'];
+          return `after ${named} ${verb[n === 1 ? 0 : 1]}`;
+        }
         return `after ${n} task${n === 1 ? '' : 's'}`;
       }
       if (t.kind === 'schedule') return t.cron ? `cron ${t.cron}` : t.at ? `at ${new Date(t.at).toLocaleString()}` : 'schedule';
@@ -13064,7 +13097,19 @@ function selectedDepIds() {
 function collectTriggers(existing) {
   const trigs = [];
   const deps = selectedDepIds();
-  if (deps.length) trigs.push({ kind: 'dependency', tasks: deps });
+  // Each stored dependency trigger keeps its shape (an attempt pinned by
+  // `exactAttempt`, its `on`, its `mode`) for the chips still chosen; chips
+  // added here join a plain one.
+  const placed = new Set();
+  for (const t of (Array.isArray(existing) ? existing : []).filter((x) => x.kind === 'dependency')) {
+    const tasks = (t.tasks || []).filter((id) => deps.includes(id) && !placed.has(id));
+    tasks.forEach((id) => placed.add(id));
+    if (tasks.length) trigs.push({ ...t, tasks });
+  }
+  const fresh = deps.filter((id) => !placed.has(id));
+  const plain = trigs.find((t) => !t.exactAttempt && !t.on && !t.mode);
+  if (fresh.length && plain) plain.tasks.push(...fresh);
+  else if (fresh.length) trigs.push({ kind: 'dependency', tasks: fresh });
   const cron = readCronCells().join(' ');
   if (cron !== '* * * * *') trigs.push({ kind: 'schedule', cron }); // all-* ⇒ no schedule set
   const at = $('#trig-at')?.value;
@@ -13080,9 +13125,11 @@ function collectTriggers(existing) {
   return trigs;
 }
 
-function dependencyChipHtml(task) {
+function dependencyChipHtml(task, exact) {
   const project = task.projectId && task.projectId !== S.projectId ? projectLabel(task) : '';
-  return `<span class="dep-chip" data-depid="${esc(task.id)}">${project}${esc(numberedTaskTitle(task))}<button type="button" class="dep-x" data-depx="${esc(task.id)}" title="Remove">✕</button></span>`;
+  // Pinned to that attempt: it starts only if this very attempt lands.
+  const label = exact && task.num != null ? `${attemptRef(task)} ${task.title || ''}` : numberedTaskTitle(task);
+  return `<span class="dep-chip" data-depid="${esc(task.id)}"${exact ? ' title="Waits for this attempt only"' : ''}>${project}${esc(label)}<button type="button" class="dep-x" data-depx="${esc(task.id)}" title="Remove">✕</button></span>`;
 }
 
 // Wire the dependency chips: ✕ removes; "＋ Add a task…" opens the full task-picker
@@ -13091,6 +13138,9 @@ function dependencyChipHtml(task) {
 // "Also add as dependency?" for it: it is another try at the same task.
 function wireDepPicker(values, selfId, siblings = []) {
   const isSelf = (id) => id === selfId || siblings.includes(id);
+  // Every stored dependency trigger's tasks are chips; those pinned to an attempt say which.
+  const dependencyTriggers = (Array.isArray(values.triggers) ? values.triggers : []).filter((t) => t.kind === 'dependency');
+  const pinned = new Set(dependencyTriggers.filter((t) => t.exactAttempt).flatMap((t) => t.tasks || []));
   const box = $('#dep-chips');
   const btn = $('#dep-add');
   if (!box || !btn) return;
@@ -13127,7 +13177,7 @@ function wireDepPicker(values, selfId, siblings = []) {
       ids.filter((id) => !before.includes(id)).forEach((id) => announce(id, true));
       before.filter((id) => !ids.includes(id)).forEach((id) => announce(id, false));
     }
-    box.innerHTML = ids.map((id) => dependencyChipHtml(taskById(id) || { id, title: id })).join('');
+    box.innerHTML = ids.map((id) => dependencyChipHtml(taskById(id) || { id, title: id }, pinned.has(id))).join('');
     resolve(ids);
     box.querySelectorAll('[data-depx]').forEach((b) => (b.onclick = (e) => { e.preventDefault(); paint(selectedDepIds().filter((x) => x !== b.dataset.depx), true); }));
     if (changed) box.dispatchEvent(new Event('change', { bubbles: true })); // the form's auto-save listens for change
@@ -13165,8 +13215,7 @@ function wireDepPicker(values, selfId, siblings = []) {
       root._syncForkDependencies();
     });
   }
-  const existing = (Array.isArray(values.triggers) ? values.triggers : []).find((t) => t.kind === 'dependency');
-  paint(existing?.tasks || []);
+  paint([...new Set(dependencyTriggers.flatMap((t) => t.tasks || []))]);
   root?._syncForkDependencies();
 }
 

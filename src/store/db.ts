@@ -5823,6 +5823,29 @@ export class Store {
     });
   }
 
+  /**
+   * Close a task waiting for a trigger that can never fire (an attempt it was
+   * pinned to cannot land, SPEC §3.3): cancelled without having started, its
+   * one line saying why. Its triggers stay, as the record of what it waited
+   * for. False when it no longer waits (it fired, or was disarmed).
+   */
+  async cancelArmedTask(taskId: string, reason: string): Promise<boolean> {
+    return this.db.transaction(async () => {
+      (await this.lockTask(taskId));
+      const t = (await this.taskMetadata(taskId));
+      if (!t || t.params?.triggerState !== 'armed') return false;
+      const { triggerState: _s, triggerPending: _p, triggerLastFiredAt: _f, ...params } = t.params as Record<string, unknown>;
+      (await this.updateTaskParams(taskId, params as TaskRecord['params']));
+      const now = Date.now();
+      (await this.saveView(taskId, {
+        taskId, title: t.title, workflow: t.workflow, stage: 'cancelled', status: 'cancelled',
+        messages: [{ id: 'n-not-started', role: 'system', text: reason, ts: now }], actions: [],
+        state: { notStarted: reason }, updatedAt: now,
+      }));
+      return true;
+    });
+  }
+
   /** Select the list representative without changing the Merge commitment. */
   async setPrincipalAttempt(taskId: string) {
     return this.db.transaction(async () => {
