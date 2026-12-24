@@ -193,6 +193,41 @@ describe('limits (ceilings)', () => {
     expect((await f.call('GET', `/api/organizations/${f.organization.id}`, { bearer: tokens.access_token })).status).toBe(200);
   });
 
+  it('acts in its own organization when a request names none, never in another (even for a site-wide administrator)', async () => {
+    // tavya.io 2026-12-22: a token limited to one organization, held by a God,
+    // listed the person's personal organization's vault items and cards from
+    // `GET /api/vault/items` and `GET /api/cards`, which name no organization.
+    // The routes' fallback for a scope naming no organization is the installation's personal one.
+    const home = { id: 'org_personal' };
+    await f.g.authorization.grant('system:test', { principalId: `user:${f.user.id}`, scopeKey: 'global', profileId: 'god' });
+    try {
+      for (const [organizationId, label] of [[home.id, 'home-secret-item'], [f.organization.id, 'acme-item']] as const) {
+        const saved = await f.call('POST', `/api/vault/items?organizationId=${organizationId}`, { cookie: f.cookie },
+          { type: 'login', label, domains: [`${label}.example`], username: 'ada', secrets: { password: 'pw-long-enough-1' } });
+        expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      }
+      const tokens = await f.deviceLogin({ organizationId: f.organization.id }, 'acme-only');
+      const bearer = { bearer: tokens.access_token };
+      const items = await f.call('GET', '/api/vault/items', bearer);
+      expect(items.status, JSON.stringify(items.body)).toBe(200);
+      expect(items.body.map((item: any) => item.label)).toContain('acme-item');
+      expect(JSON.stringify(items.body)).not.toContain('home-secret-item');
+      expect((await f.call('GET', `/api/vault/items?organizationId=${home.id}`, bearer)).status).toBeGreaterThanOrEqual(403);
+      const cards = await f.call('GET', '/api/cards', bearer);
+      expect(cards.status, JSON.stringify(cards.body)).toBe(200);
+      expect((await f.call('GET', '/api/user/me', bearer)).status).toBe(200);
+      // A project-limited token reaches its projects, and nothing at a route naming none.
+      const projectOnly = { bearer: (await f.deviceLogin({ projectIds: [f.site.id] }, 'site-only')).access_token };
+      const unscoped = await f.call('GET', '/api/vault/items', projectOnly);
+      expect(JSON.stringify(unscoped.body)).not.toContain('home-secret-item');
+      expect(JSON.stringify(unscoped.body)).not.toContain('acme-item');
+      expect((await f.call('GET', '/api/projects', projectOnly)).body.map((project: any) => project.id)).toEqual([f.site.id]);
+      expect((await f.call('GET', '/api/user/me', projectOnly)).status).toBe(200);
+    } finally {
+      await f.g.authorization.revoke('system:test', `user:${f.user.id}`, 'global');
+    }
+  });
+
   it('follows the person: a grant never has more than their current authority', async () => {
     const tokens = await f.deviceLogin({ projectIds: [f.docs.id] }, 'follows');
     expect((await f.call('PATCH', `/api/projects/${f.docs.id}`, { bearer: tokens.access_token }, { name: 'Docs' })).status).toBe(200);
