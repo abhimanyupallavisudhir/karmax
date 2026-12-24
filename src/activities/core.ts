@@ -3443,15 +3443,20 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // The project's ready image (wiki features/ready-images): what this
         // world will look like is the plan of the next one; whether it may
         // start from the current one, or why not, is recorded either way.
-        const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
-          [source, repositoryBranches[source]?.base ?? args.base])), ...(nested ? { nested: true } : {}),
-          ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
-        if (remote && projectId && deps.readyImages && !forkSource && !childStack)
-          await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
-        const readyChoice = remote && projectId && project && deps.readyImages ? await deps.readyImages.choose({ projectId,
-          organizationId, provider: kind, shape: machineShape(sized), flavor: executionConfig?.environment?.flavor,
-          environment: environmentSelection.spec ?? undefined, plan: readyPlan, fork: Boolean(forkSource) })
-          .catch(() => undefined) : undefined;
+        // Asked under the task's operation, as all that follows the lease: a
+        // lease admitted to no world and no operation is a setup cut short,
+        // which the lifecycle sweep gives back (runners.ts, pramana #316).
+        const chooseReady = async () => {
+          const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
+            [source, repositoryBranches[source]?.base ?? args.base])), ...(nested ? { nested: true } : {}),
+            ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
+          if (remote && projectId && deps.readyImages && !forkSource && !childStack)
+            await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
+          return remote && projectId && project && deps.readyImages ? await deps.readyImages.choose({ projectId,
+            organizationId, provider: kind, shape: machineShape(sized), flavor: executionConfig?.environment?.flavor,
+            environment: environmentSelection.spec ?? undefined, plan: readyPlan, fork: Boolean(forkSource) })
+            .catch(() => undefined) : undefined;
+        };
         // Keep provisioning and durable registration in the same transition as
         // allocation. The orphan reaper must not mistake an in-flight replacement
         // for a duplicate of the previously registered sandbox. With a ready
@@ -3613,8 +3618,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           stopCancellationHeartbeat();
           return world.handle;
         };
+        /** Whether the task's operation was entered: until then, the lease is all this attempt holds. */
+        let entered = false;
         /** From the ready image if it may; anything that goes wrong there makes the world as always. */
         const provisionReady = async (): Promise<WorldHandle> => {
+          entered = true;
+          const readyChoice = await chooseReady();
           const image = readyChoice?.image;
           if (!image) {
             if (readyChoice?.reason) (await record(args.taskId, 'world.ready-image', { used: false, reason: readyChoice.reason }));
@@ -3636,6 +3645,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         };
         try {
           return await (worlds.withOperation ? worlds.withOperation(args.taskId, provisionReady) : provisionReady());
+        } catch (error) {
+          // Never in the operation (busy past its wait, cancelled waiting): the lease ran nothing.
+          if (acquired && !entered) await deps.runners?.release(acquired.leaseId, kind).catch(() => undefined);
+          throw error;
         } finally { stopCancellationHeartbeat(); }
       };
       if (!routed) {

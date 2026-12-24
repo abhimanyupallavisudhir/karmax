@@ -249,7 +249,9 @@ export class RunnerPoolService {
    * took: a lease taken before that generation existed, which it does not name
    * and nothing borrows, is a setup attempt that died with its worker (a
    * deploy). Left active it reads as another user of the world, which then
-   * never parks, so never moves to a new size (pramana#39).
+   * never parks, so never moves to a new size (pramana#39). A live task's
+   * lease with no world at all, that nothing holds, is a setup cut short
+   * before it registered one (pramana #316).
    *
    * A world's extra lease — one its handle does not name, while the lease it
    * names is live or the world is degraded (a passive world's go by the rule
@@ -288,11 +290,17 @@ export class RunnerPoolService {
         && Number(lease.createdAt) < snapshot.createdAt
         && stale
         && await unheld();
+      // A live task's lease with no world at all: a setup admitted, then cut
+      // short (a deploy, a dead worker) before it registered a world or gave
+      // the lease back (pramana #316: two such leases active for days). A
+      // setup in flight holds its task's operation from just after admission
+      // until it registers or releases (createWorld), so `unheld` spares it.
+      const abandonedSetupLease = lease.state === 'active' && !terminal && !world && stale && await unheld();
       const extraLease = lease.state === 'active' && unnamed && stale
         && (snapshot?.state === 'degraded'
           || (typeof named === 'string' && (await this.store.worldLease(named))?.state === 'active'))
         && await unheld();
-      if (!terminalWorkflowLease && !stalePassiveLease && !deadSetupLease && !extraLease) continue;
+      if (!terminalWorkflowLease && !stalePassiveLease && !deadSetupLease && !abandonedSetupLease && !extraLease) continue;
       // Reconciliation fixes an internal reservation leak; it must not bill the
       // tenant for wall time in which the provider world was already parked.
       (await this.store.releaseWorldLease(String(lease.id)));
@@ -1242,12 +1250,19 @@ export class WorldLifecycleManager {
    * so any sandbox whose task was deleted before `destroyWorld` ran billed
    * forever, with nothing on either side ever collecting it.
    *
-   * A live task with no registered world is still provisioning, so every
-   * matching sandbox remains ambiguous and is preserved. Once a durable handle
-   * exists, however, the provider can compare its sealed id: exactly that object
-   * is live and any sibling carrying the same task label is a timed-out create
-   * duplicate. Providers without the comparison hook retain the conservative
-   * legacy behavior. A reaper must never guess at an opaque provider id.
+   * A setup makes its machine and registers it in one operation on its task
+   * (createWorld, a restore: `WorldRegistry.withOperation`), which every
+   * process of the host sees (`inUse`). So a task anything works on is left
+   * alone, unwaited for (back-to-back setups held it for hours, and each wait
+   * cost the sweep 30 s). Otherwise, under that operation, nothing is making a
+   * machine for it: a live task with no registered world has none of its own,
+   * so any machine labelled with it is one a setup cut short left behind (a
+   * deploy, a dead worker: pramana #316's 16-CPU Google Cloud machine billed
+   * ~8 h while later setups ran on AWS). With a durable handle, the provider
+   * compares its sealed id: exactly that object is live and any sibling with
+   * the same task label is a duplicate, on any provider. A provider without
+   * the comparison hook keeps a registered world's siblings: a reaper must
+   * never guess at an opaque provider id.
    */
   private async reapOrphanSandboxes(): Promise<void> {
     for (const provider of this.worlds.enumerable()) {
@@ -1270,11 +1285,14 @@ export class WorldLifecycleManager {
           // No task id means karmax cannot attribute it — never destroy blind.
           if (!sandbox.taskId) continue;
           const taskId = sandbox.taskId;
+          // A setup, restore or access under way: its machine, or one it may adopt. The next sweep looks again.
+          if (await this.worlds.inUse(taskId)) continue;
           await this.step(`orphan ${sandbox.sandboxId}`, () => this.worlds.withOperation(taskId, async () => {
             const task = (await this.store.taskMetadata(taskId));
             const current = task ? (await this.store.currentWorld(taskId)) : undefined;
             const duplicate = Boolean(task && current && sandbox.matches && sandbox.matches(current) === false);
-            if (task && !duplicate) return;
+            const interrupted = Boolean(task && !current);
+            if (task && !duplicate && !interrupted) return;
             // A task without a computer's login sandbox, or one pooled for the next, is no world of its own (login-sandbox.ts).
             if (await this.loginSandboxes?.protects(taskId, sandbox.matches)) return;
             // A ready image's builder while its build runs (ready-images.ts); a lost build's is reaped.
@@ -1283,7 +1301,7 @@ export class WorldLifecycleManager {
               await sandbox.destroy();
               (await this.store.appendAudit({ principalId: 'system:lifecycle', action: 'world.orphanReaped',
                 detail: { provider: provider.kind, sandboxId: sandbox.sandboxId, taskId: sandbox.taskId,
-                  reason: duplicate ? 'duplicate' : 'task-deleted' } }));
+                  reason: duplicate ? 'duplicate' : interrupted ? 'setup-interrupted' : 'task-deleted' } }));
             } catch {
               // Transient control-plane failure — the next sweep tries again.
             }
