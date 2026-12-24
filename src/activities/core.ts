@@ -58,6 +58,7 @@ import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queu
 import { forgetCeiling, noteCeiling } from '../world/account-room.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
+import { SAME_SETUP_FAILURE_LIMIT, SETUP_REPEATED, clearSetupFailures, countsAsRepeatable, noteSetupFailure, repeatedSetupLine } from '../world/setup-repeats.js';
 import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
 import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
@@ -3684,6 +3685,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       }))));
       await finishSetupLog(store, args.taskId, setup);
+      await clearSetupFailures(store, args.taskId).catch(() => undefined);
       return made;
       } catch (error) {
         // Waiting for room (a full provider, every machine in use): the next
@@ -3691,6 +3693,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // it stopped; anything else, running out of time too, failed.
         await finishSetupLog(store, args.taskId, setup, { error, waits: waitsForRoom(error), room: capacityCause(error)?.message,
           stopped: Boolean(ctx?.cancellationSignal?.aborted) && !clock.expired });
+        // The same failure of setup's own work again, on a fresh computer: it
+        // will fail the same way every time, so the task stops for a person now
+        // with one plain line, not after 18 attempts (setup-repeats.ts, pramana #316).
+        const failed = setup.failed;
+        if (countsAsRepeatable(failed) && !unfitFailure(error)) {
+          const times = await noteSetupFailure(store, args.taskId, failed).catch(() => 0);
+          if (times >= SAME_SETUP_FAILURE_LIMIT)
+            throw ApplicationFailure.create({ message: repeatedSetupLine(failed, times), type: SETUP_REPEATED, nonRetryable: true });
+        }
         const expired = clock.expired;
         if (expired) throw ApplicationFailure.create({ message: expired.message, type: 'world-infra', nonRetryable: false, cause: expired });
         // A computer that can never hold the project's data (the router found
