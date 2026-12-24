@@ -6175,6 +6175,12 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-crumb:hover { background: var(--surface-2); color: var(--ink); }
 .files-crumb[aria-current="page"] { color: var(--ink); font-weight: 600; }
 .files-crumb-root { color: var(--ink-3); }
+/* A path wider than its box (fitFilesCrumbs): the folders above fold into "…"; a last name too long alone ends in "…". */
+.files-address > .files-crumbs { min-width: 0; }
+.files-crumbs.clipped > .files-crumb:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.files-crumbs > .files-folded { display: none !important; }
+.files-crumbs-more { flex: none; padding: 3px 5px; border: 0; border-radius: 5px; background: none; color: var(--ink-2); font: inherit; cursor: pointer; }
+.files-crumbs-more:hover { background: var(--surface-2); color: var(--ink); }
 .files-sep { color: var(--ink-3); opacity: .7; }
 .files-path-input { width: 100%; height: 100%; padding: 0 12px; border: 0; border-radius: var(--r-field); background: transparent; color: var(--ink);
   font-family: var(--font-mono); font-size: var(--fs-12h); outline: none; }
@@ -6542,7 +6548,16 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 .files-to-default { flex: none; height: 28px; border-radius: 999px; }
 /* Images in rendered Markdown (wiki pages, READMEs, agents' messages) fit their column. */
 .md img { max-width: 100%; height: auto; border-radius: 6px; }
-@media (max-width: 720px) { .files-view-button { max-width: 40vw; } .files-view-state { display: none; } .files-view-menu { left: 0; } }
+@media (max-width: 720px) {
+  .files-view-button { max-width: 40vw; } .files-view-state { display: none; } .files-view-menu { left: 0; }
+  /* A phone, with the path on a line of its own: the picker names its tree in full (only a name
+     longer than its line ends in "…"); the storage meter takes the rest of the line, its bar
+     giving way before its figure. (Offline, the picker shares the path's line: it stays capped.) */
+  .files-page:not(.offline-view) > .files-bar > .files-view-button { flex: 0 1 auto; max-width: 100%; }
+  .files-bar > .files-usage-slot { flex: 1 1 0; min-width: min-content; }
+  .files-usage-slot > .files-usage { flex: 1 1 auto; }
+  .files-usage > .plan-meter { flex: 0 1 44px; width: auto; }
+}
 /* Touch: the 40 px buttons take most of the gaps between them, so the tools and the meter stay on one line. */
 @media (max-width: 720px) and (pointer: coarse) {
   .files-bar { column-gap: 4px; }
@@ -6583,8 +6598,8 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
   .todo-ov-row :is(.status-seen-btn, .todo-delete) { width: 32px; height: 40px; margin: -11px 0; }
   .todo-ov-row .todo-delete { margin: -9px 0 -13px; }
   .todo-done-toggle, .rail-sec > summary.rail-h { min-height: 40px; }
-  :is(.pf-src, .field-reset, a.tp-crumb, .files-crumb, .plan-info-toggle) { position: relative; }
-  :is(.pf-src, .field-reset, a.tp-crumb, .files-crumb, .plan-info-toggle)::after { content: ''; position: absolute; inset: -8px 0; }
+  :is(.pf-src, .field-reset, a.tp-crumb, .files-crumb, .files-crumbs-more, .plan-info-toggle) { position: relative; }
+  :is(.pf-src, .field-reset, a.tp-crumb, .files-crumb, .files-crumbs-more, .plan-info-toggle)::after { content: ''; position: absolute; inset: -8px 0; }
   .authz-scope-chip { padding-top: 0; padding-bottom: 0; }
   /* A switch keeps its look; the box a finger hits is padding around it. */
   .switch > input[type="checkbox"] { box-sizing: content-box; padding: 11px; margin: -11px; }

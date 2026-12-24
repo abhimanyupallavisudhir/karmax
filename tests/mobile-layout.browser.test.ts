@@ -567,6 +567,105 @@ describe('the console on a phone', () => {
     } finally { await desk.context.close(); }
   }, 60_000);
 
+  // Task #1748: the Files bar's path starts on a whole name, and the branch picker reads in full.
+  /** What the Files bar draws: the path's pieces as shown, the picker's name, the second line's tools. */
+  const filesBar = (page: Page) => page.evaluate(() => {
+    const address = document.querySelector('#files-address'), glass = document.querySelector('#files-search-open');
+    const box = address.getBoundingClientRect(), pad = parseFloat(getComputedStyle(address).paddingRight);
+    const from = glass ? glass.getBoundingClientRect().right : box.left + parseFloat(getComputedStyle(address).paddingLeft);
+    const pieces = [...document.querySelectorAll('#files-address .files-crumbs > *')]
+      .filter((el: Element) => getComputedStyle(el).display !== 'none')
+      // Each one's text: its padding may sit under the search button, as the first name's always did.
+      .map((el: Element) => { const r = el.getBoundingClientRect(), style = getComputedStyle(el);
+        return { text: el.textContent.trim(), left: r.left + parseFloat(style.paddingLeft), right: r.right - parseFloat(style.paddingRight), cut: el.scrollWidth > el.clientWidth + 1 }; });
+    // A piece the search button or the box's edge covers, in part or in whole.
+    const hidden = pieces.filter((piece: any) => piece.left < from - 0.5 || piece.right > box.right - pad + 0.5).map((piece: any) => piece.text);
+    const name = document.querySelector('#files-view .files-view-name');
+    // The middle of each, to say which line it is on.
+    const top = (selector: string) => { const el = document.querySelector(selector); if (!el || getComputedStyle(el).display === 'none') return null; const r = el.getBoundingClientRect(); return Math.round((r.top + r.bottom) / 2); };
+    return { pieces: pieces.map((piece: any) => piece.text), cut: pieces.filter((piece: any) => piece.cut).map((piece: any) => piece.text), hidden,
+      name: name?.textContent, nameCut: !!name && name.scrollWidth > name.clientWidth + 1,
+      tops: { view: top('#files-view'), usage: top('#files-usage .files-usage'), share: top('#files-share:not([hidden])') },
+      usageCut: [...document.querySelectorAll('#files-usage .files-usage-text')].some((el: Element) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > innerWidth) };
+  });
+  const LONG_PATH = 'research/interviews/2026 customer research programme/wholesale and boutique accounts/follow-up calls after the pricing change/summary.md';
+
+  it('starts a path too long for its box on a whole name, the folders above under "…"', async () => {
+    for (const theme of ['light', 'dark'] as const) for (const width of [360, 390]) {
+      const { context, page, errors } = await phone(width, theme);
+      try {
+        for (const file of ['research/interviews/summary.md', 'research/interviews/2026-11-21 Inês.md']) {
+          await go(page, `/${DEMO.slug}/research/files/${file}`, '#files-address .files-crumbs');
+          await paintedAndStill(page);
+          const bar = await filesBar(page);
+          expect(bar.hidden, `${theme} ${width} ${file}: pieces of the path covered`).toEqual([]);
+          expect(bar.cut, `${theme} ${width} ${file}: names cut`).toEqual([]);
+          expect(bar.pieces[0], `${theme} ${width} ${file}`).toBe('…');
+          expect(bar.pieces.at(-1)).toBe(file.split('/').at(-1));
+        }
+        // "…" lists the folders above, root first; each one goes there.
+        await page.locator('.files-crumbs-more').click();
+        const items = page.locator('.files-menu [role="menuitem"]');
+        expect((await items.allTextContents()).slice(0, 2)).toEqual(['research', 'research']);
+        await items.nth(1).click();
+        await page.waitForURL(/\/research\/files\/research$/);
+        await page.locator('#files-body .files-row').first().waitFor();
+        expect(errors).toEqual([]);
+      } finally { await context.close(); }
+    }
+    // A computer: a path that fits shows whole; one that does not (its box sits between the picker and the tools) folds the same way.
+    const desk = await phone(1280, 'light', true);
+    try {
+      await go(desk.page, `/${DEMO.slug}/research/files/research`, '#files-address .files-crumbs');
+      await paintedAndStill(desk.page);
+      expect((await filesBar(desk.page)).pieces).toEqual(['research', '/', 'research']);
+      for (const file of ['research/interviews/summary.md', LONG_PATH]) {
+        await go(desk.page, `/${DEMO.slug}/research/files/${file}`, '#files-address .files-crumbs');
+        await paintedAndStill(desk.page);
+        const bar = await filesBar(desk.page);
+        expect(bar.hidden, `desktop ${file}: pieces of the path covered`).toEqual([]);
+        expect(bar.cut).toEqual([]);
+        expect(bar.pieces[0]).toBe('…');
+        expect(bar.pieces.at(-1)).toBe('summary.md');
+      }
+    } finally { await desk.context.close(); }
+    // On a phone, a last name too long on its own ends in "…" after it.
+    const narrow = await phone(360);
+    try {
+      await go(narrow.page, `/${DEMO.slug}/research/files/research/${'very-long-file-name-'.repeat(4)}.md`, '#files-address .files-crumbs');
+      await paintedAndStill(narrow.page);
+      const bar = await filesBar(narrow.page);
+      expect(bar.hidden).toEqual([]);
+      expect(bar.pieces).toEqual(['…', '/', `${'very-long-file-name-'.repeat(4)}.md`]);
+      expect(await narrow.page.locator('.files-crumbs.clipped > .files-crumb:last-child').evaluate((el: Element) => getComputedStyle(el).textOverflow)).toBe('ellipsis');
+    } finally { await narrow.context.close(); }
+  }, 120_000);
+
+  it('names the default branches in full beside the file\'s tools at 390 px, the storage meter taking the rest', async () => {
+    for (const width of [390, 360]) {
+      const { context, page, errors } = await phone(width);
+      // A meter with a figure as long as a real one.
+      await context.route('**/storage-usage*', (route) => route.fulfill({ json: { organization: { usedBytes: 1_340_000_000, quotaBytes: 5_000_000_000, state: 'ok' }, projects: [] } }));
+      try {
+        await go(page, `/${DEMO.slug}/research/files/research/interviews/summary.md`, '#files-view .files-view-name');
+        await page.locator('#files-usage .files-usage').waitFor();
+        await paintedAndStill(page);
+        const preview = await filesBar(page);
+        expect(preview.name).toBe('Default branches');
+        expect(preview.nameCut, `${width}: the picker's name cut`).toBe(false);
+        expect(preview.usageCut, `${width}: the meter's figure cut`).toBe(false);
+        // At 390 px the meter stays on the picker's line; at 360 px it is where it fits (see the PR).
+        if (width === 390) expect([preview.tops.usage, preview.tops.share]).toEqual([preview.tops.view, preview.tops.view]);
+        await go(page, `/${DEMO.slug}/research/files/research`, '#files-body .files-row');
+        await paintedAndStill(page);
+        const list = await filesBar(page);
+        expect(list.nameCut, `${width}: the picker's name cut in a folder`).toBe(false);
+        expect(list.usageCut).toBe(false);
+        expect(errors).toEqual([]);
+      } finally { await context.close(); }
+    }
+  }, 60_000);
+
   it('gives every tab, small button, drop-down and chip a 40 px touch target on a touch screen', async () => {
     const { context, page, errors } = await phone(390);
     try {
