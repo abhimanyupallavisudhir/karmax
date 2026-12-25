@@ -31,6 +31,7 @@ import { LooseningRefused, OwnerDoRefused, type ChangeRecord } from '../platform
 import type { Autonomy } from '../platform/autonomy/decide.js';
 import { ElicitationError, type McpElicitations } from '../platform/mcp-elicitations.js';
 import { ValidationError } from '../platform/errors.js';
+import { queryNumber } from './query-params.js';
 
 /**
  * An organization's or a project's table (phase 4, wiki features/autonomy § Organizations and projects):
@@ -211,7 +212,7 @@ export class AutonomyRoutes {
       }
       if (route.rest === 'history') {
         if (method !== 'GET') return json(res, 405, { error: `GET ${url.pathname}` }), true;
-        return json(res, 200, { changes: this.history(await this.tables.history(scope, Math.min(Number(url.searchParams.get('limit')) || 50, 200))) }), true;
+        return json(res, 200, { changes: this.history(await this.tables.history(scope, Math.min(queryNumber(url.searchParams, 'limit') || 50, 200))) }), true;
       }
       if (method !== 'POST') return json(res, 405, { error: `POST ${url.pathname} {version}` }), true;
       const b = (await ctx.body(req)) ?? {};
@@ -351,7 +352,7 @@ export class AutonomyRoutes {
       }
       if (p === '/api/user/autonomy/history') {
         if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/autonomy/history' }), true;
-        return json(res, 200, { changes: this.history(await this.tables.history(scope, Math.min(Number(url.searchParams.get('limit')) || 50, 200))) }), true;
+        return json(res, 200, { changes: this.history(await this.tables.history(scope, Math.min(queryNumber(url.searchParams, 'limit') || 50, 200))) }), true;
       }
       if (p === '/api/user/autonomy/undo') {
         if (method !== 'POST') return json(res, 405, { error: 'POST /api/user/autonomy/undo {version}' }), true;
