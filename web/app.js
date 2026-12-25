@@ -41784,6 +41784,8 @@ function urgencyRank(urgency) {
 function inboxRowLabel(item) {
   // An approval says what it grants (Store.inboxAsks).
   if (item.ask) return item.ask;
+  if (item.subject?.kind === 'service-limit' && item.subject.check && item.subject.level === 'failed')
+    return item.subject.failure === 'refused' ? `${item.subject.serviceName} is broken` : `Can’t check ${item.subject.serviceName}`;
   if (item.subject?.kind === 'service-limit') return item.subject.level === 'failed' ? `Can’t read ${item.subject.serviceName} usage`
     : `${item.subject.serviceName} at ${Math.floor((item.subject.used / item.subject.limit) * 100)}% of its limit${item.subject.level === 95 ? ' — upgrade now' : ''}`;
   if (item.subject?.kind === 'compute') {
@@ -45584,15 +45586,28 @@ function serviceLimitMeterMarkup(service, meter, first) {
 function serviceLimitNameMarkup(service, withPlan = false) {
   const plan = withPlan && service.plan ? `<span class="limits-plan" title="${esc(service.planSource === 'entered' ? 'Your plan, as you entered it'
     : service.planSource === 'api' ? `Reported by ${service.name}` : 'Assumed until you enter yours')}">${esc(service.plan)}</span>` : '';
-  const failed = service.status === 'failed'
+  const failed = service.status === 'failed' && !service.check
     ? `<span class="limits-failed">Can’t read ${policyTip(`${service.error || 'No answer'}. ${service.fix ? `${service.fix} ` : ''}The last reading is shown.`)}</span>` : '';
   return `<button type="button" class="info-dot limits-label limits-name" title="${esc(service.tip)}">${esc(service.name)}</button>${plan}${failed}`;
 }
 function serviceLimitActionsMarkup(service) {
   // One look for every provider page (upgrade, billing or limits): the provider's word is in the title.
   const link = service.link ? `<a class="limits-link" href="${esc(service.link.url)}" target="_blank" rel="noopener noreferrer" title="${esc(`${service.link.label} · ${service.name}`)}" aria-label="${esc(`${service.link.label} · ${service.name}`)}">↗</a>` : '';
-  const edit = S.serviceLimitsCanManage ? `<button type="button" class="limits-edit" data-limits-edit="${esc(service.id)}" aria-label="Edit ${esc(service.name)} plan and limits" title="Edit plan and limits">✎</button>` : '';
+  const edit = S.serviceLimitsCanManage && !service.check ? `<button type="button" class="limits-edit" data-limits-edit="${esc(service.id)}" aria-label="Edit ${esc(service.name)} plan and limits" title="Edit plan and limits">✎</button>` : '';
   return link + edit;
+}
+// A sign-in app is checked, not measured: one row saying whether its provider still accepts it.
+function serviceLimitCheckMarkup(service) {
+  const broken = service.status === 'failed';
+  const state = broken
+    ? `<span class="limits-failed">${service.failure === 'refused' ? 'Broken' : 'Can’t check'} ${policyTip(`${service.error || 'No answer'}.${service.fix ? ` ${service.fix}` : ''}`)}</span>`
+    : `<span class="limits-ok" title="${esc(service.checkedAt ? `Checked ${fmtAgo(service.checkedAt)}` : '')}">Works</span>`;
+  return `<div class="limits-row" role="row" data-service="${esc(service.id)}" data-check="${broken ? 'failed' : 'ok'}">
+    <span class="limits-service" role="rowheader">${serviceLimitNameMarkup(service)}</span>
+    <span class="limits-measure" role="cell"></span>
+    <span class="limits-usage" role="cell">${state}</span>
+    <span class="limits-actions" role="cell">${serviceLimitActionsMarkup(service)}</span>
+  </div>`;
 }
 function serviceLimitsMarkup(view) {
   if (!view) return '';
@@ -45607,14 +45622,16 @@ function serviceLimitsMarkup(view) {
         <span class="limits-actions" role="cell">${serviceLimitActionsMarkup(service)}</span>
       </div>`;
   };
-  const isOff = (service) => ['not-connected', 'not-needed', 'unchecked'].includes(service.status) || !service.meters.length;
+  const isOff = (service) => ['not-connected', 'not-needed', 'unchecked'].includes(service.status) || !service.meters.length && !service.check;
   const unconnected = view.services.filter((service) => isOff(service) && service.status === 'not-connected');
   const rows = view.services.filter((service) => !unconnected.includes(service)).map((service) => isOff(service) ? offRow(service)
+    : service.check ? serviceLimitCheckMarkup(service)
     : service.meters.map((meter, index) => serviceLimitMeterMarkup(service, meter, index === 0)).join('')).join('')
     + (unconnected.length ? `<details class="limits-off-fold"><summary>Not connected <span class="setting-muted">${unconnected.length}</span></summary>${unconnected.map(offRow).join('')}</details>` : '');
   const alerts = view.services.flatMap((service) => service.meters.filter((meter) => meter.level)).length;
-  return `<div class="limits-head"><span class="task-sub">${view.checkedAt ? `Checked ${esc(fmtAgo(view.checkedAt))}` : 'Not checked yet'}${alerts ? ` · <b>${alerts} near ${alerts === 1 ? 'its limit' : 'their limits'}</b>` : ''}
-      ${policyTip('Checked every 15 minutes. At 80% and again at 95% of a limit, installation operators get a For me alert and an email.')}</span>
+  const broken = view.services.filter((service) => service.check && service.status === 'failed' && service.failure === 'refused').length;
+  return `<div class="limits-head"><span class="task-sub">${view.checkedAt ? `Checked ${esc(fmtAgo(view.checkedAt))}` : 'Not checked yet'}${alerts ? ` · <b>${alerts} near ${alerts === 1 ? 'its limit' : 'their limits'}</b>` : ''}${broken ? ` · <b>${broken} broken</b>` : ''}
+      ${policyTip('Checked every 15 minutes. At 80% and again at 95% of a limit, and when a sign-in app stops working, installation operators get a For me alert and an email.')}</span>
     ${S.serviceLimitsCanManage ? '<button type="button" class="btn sm" id="service-limits-check">Check now</button>' : ''}</div>
   <div class="limits" role="table" aria-label="Service limits">${rows}</div>`;
 }

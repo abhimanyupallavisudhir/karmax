@@ -24,7 +24,8 @@ import { taskProviderEnabled, taskProviderKeyHandle, type TaskProviderId } from 
 import { GITHUB_CALLS_METER, GITHUB_SAVED_METER, githubCallLabel } from '../integrations/github-http.js';
 import {
   agentMailUsage, openRouterUsage, falUsage, unificallyUsage, cloudflareR2Usage, cloudflareWorkersUsage, composioUsage, daytonaUsage, e2bUsage, githubUsage,
-  hostUsage, managedStorageUsage, NotConnected, NotNeeded, ProbeRefused, ProbeUnavailable, retryingFetch, type ProbeReading, type ProbeResult,
+  githubSignInCheck, googleSignInCheck, hostUsage, managedStorageUsage, NotConnected, NotNeeded, ProbeRefused, ProbeUnavailable, retryingFetch,
+  type ProbeReading, type ProbeResult, type SignInClient,
 } from './service-limit-probes.js';
 
 export type MeterUnit = 'count' | 'bytes' | 'hours' | 'usd';
@@ -36,6 +37,9 @@ export type LimitSource = 'published' | 'api' | 'entered';
 export interface MeterSpec { id: string; label: string; unit: MeterUnit; window: MeterWindow; source: UsedSource; limit?: number; tip: string }
 export interface ServiceSpec {
   id: string; name: string; tip: string; plan?: string;
+  /** `check`: nothing to measure, only whether it works (a sign-in app). Its
+   *  probe failing is the alert: "broken" when the provider refuses it. */
+  kind?: 'check';
   link?: { url: string; label: string };
   /** What to do when it isn't connected. */
   connect: string;
@@ -48,7 +52,21 @@ export const ALERT_THRESHOLDS = [0.8, 0.95] as const;
 /** Cloudflare's free R2 storage, 10 GB, read as binary gigabytes (the console's unit). */
 const GB = 1024 ** 3;
 
+const GOOGLE_CLIENTS = { url: 'https://console.cloud.google.com/auth/clients', label: 'Google Cloud' };
 export const SERVICE_CATALOG: ServiceSpec[] = [
+  { id: 'google-sign-in', name: 'Sign in with Google', kind: 'check', link: GOOGLE_CLIENTS,
+    tip: 'The Google app people sign in with. Checked by asking Google whether it still accepts the app, its secret and its return address.',
+    connect: 'Set KARMAX_GOOGLE_CLIENT_ID and KARMAX_GOOGLE_CLIENT_SECRET to offer it.',
+    status: 'https://www.google.com/appsstatus/dashboard/', meters: [] },
+  { id: 'github-sign-in', name: 'Sign in with GitHub', kind: 'check',
+    link: { url: 'https://github.com/settings/apps', label: 'GitHub Apps' },
+    tip: 'The GitHub App people sign in with. Checked by asking GitHub whether it still accepts the app and its secret.',
+    connect: 'Set up the GitHub App under Installation → GitHub.',
+    status: 'https://www.githubstatus.com', meters: [] },
+  { id: 'google-agent-app', name: 'Google app for agents', kind: 'check', link: GOOGLE_CLIENTS,
+    tip: 'The Google app people connect Gmail, Drive and Google’s other tools to agents through (Installation → Sign-in apps). Checked like Sign in with Google.',
+    connect: 'Register an app for accounts.google.com under Installation → Sign-in apps.',
+    status: 'https://www.google.com/appsstatus/dashboard/', meters: [] },
   { id: 'cloudflare-workers', name: 'Cloudflare Workers', plan: 'Free',
     link: { url: 'https://dash.cloudflare.com/?to=/:account/workers/plans', label: 'Upgrade' },
     tip: 'Project data is saved through Cloudflare Workers. The Free plan serves 100,000 requests a day; above that, saves go through tavya itself, more slowly, until midnight UTC. Workers Paid is $5/month.',
@@ -279,6 +297,8 @@ export interface AlertInput {
   /** The provider's status page. */
   statusPage?: string;
   link?: string;
+  /** A check (a sign-in app): its failure means it is broken, not unread. */
+  check?: boolean;
 }
 export interface ServiceLimitAlert extends AlertInput {
   level: AlertLevel; period: string;
@@ -378,6 +398,8 @@ export interface ServiceLimitMeterView {
 }
 export interface ServiceLimitServiceView {
   id: string; name: string; tip: string;
+  /** A check, not a meter: its status is all there is (ServiceSpec.kind). */
+  check?: boolean;
   plan?: string; planSource?: LimitSource;
   link?: { url: string; label: string };
   /** `entered`: the operator's own link, shown in the editor so a save keeps it. */
@@ -386,6 +408,8 @@ export interface ServiceLimitServiceView {
   error?: string; connect?: string;
   /** A failed probe that knows what to do about it (ProbeRefused's `fix`). */
   fix?: string;
+  /** Why it failed: for a check, `refused` means broken. */
+  failure?: ProbeFailure;
   /** Why the limit doesn't apply here (`not-needed`). */
   note?: string;
   checkedAt?: number;
@@ -399,6 +423,7 @@ export interface ServiceLimitsView {
   services: ServiceLimitServiceView[];
 }
 
+export interface SignInClients { google?: SignInClient; github?: SignInClient; googleAgents?: SignInClient }
 export interface ServiceLimitsDeps {
   store: Store;
   broker?: CredentialBroker;
@@ -411,6 +436,10 @@ export interface ServiceLimitsDeps {
   /** A directory on the disk that holds tavya's data. */
   dataDir?: string;
   env?: NodeJS.ProcessEnv;
+  /** The OAuth clients people sign in with (and the Google app agents sign in
+   *  through), with their secrets: each is checked for whether its provider
+   *  still accepts it. Absent ones are not connected. */
+  signInClients?: () => Promise<SignInClients>;
   /** Receives every standing alert after each check (an empty list clears them). */
   notify?: (alerts: ServiceLimitAlert[]) => Promise<void>;
   probeTimeoutMs?: number;
@@ -527,7 +556,28 @@ export class ServiceLimitsService {
       if (!await taskProviderEnabled(store, provider)) throw new NotNeeded('Switched off under Managed compute, so nothing is paid from it.');
       return { apiKey, spent: await spent(provider) };
     };
+    // Every sign-in check reads the clients once a run; their secrets are redacted like any other.
+    let clients: Promise<SignInClients> | undefined;
+    const signIn = async (which: keyof SignInClients) => {
+      const client = (await (clients ??= (this.deps.signInClients?.() ?? Promise.resolve<SignInClients>({}))))[which];
+      if (!client?.clientId) throw new NotConnected();
+      if (client.clientSecret) secrets.add(client.clientSecret);
+      return client;
+    };
+    const newGoogleClient = (client: SignInClient, where: string) =>
+      `Restore the Google Cloud project it belongs to, or make a new OAuth client (Web application${client.redirectUri ? `, redirect URI ${client.redirectUri}` : ''}) and ${where}.`;
     return {
+      'google-sign-in': async (fetcher) => {
+        const client = await signIn('google');
+        return googleSignInCheck({ fetch: fetcher, client,
+          fix: newGoogleClient(client, 'set KARMAX_GOOGLE_CLIENT_ID and KARMAX_GOOGLE_CLIENT_SECRET to it') });
+      },
+      'github-sign-in': async (fetcher) => githubSignInCheck({ fetch: fetcher, client: await signIn('github'),
+        fix: 'Check that the GitHub App still exists and that its client secret matches the one saved under Installation → GitHub.' }),
+      'google-agent-app': async (fetcher) => {
+        const client = await signIn('googleAgents');
+        return googleSignInCheck({ fetch: fetcher, client, fix: newGoogleClient(client, 'save it under Installation → Sign-in apps') });
+      },
       'cloudflare-workers': async (fetcher) => {
         const usage = await cloudflareWorkersUsage({ fetch: fetcher, now, ...await cloudflare() });
         const direct = await store.serviceUsageSince(DIRECT_SAVES_METER, day);
@@ -741,11 +791,12 @@ export class ServiceLimitsService {
         });
         const link = entered?.link ? { url: entered.link, label: spec.link?.label ?? 'Upgrade' } : spec.link;
         return {
-          id: spec.id, name: spec.name, tip: spec.tip,
+          id: spec.id, name: spec.name, tip: spec.tip, ...(spec.kind === 'check' ? { check: true } : {}),
           ...(plan ? { plan, planSource: entered?.plan ? 'entered' as const : stored?.plan ? 'api' as const : 'published' as const } : {}),
           ...(link ? { link, linkSource: entered?.link ? 'entered' as const : 'published' as const } : {}),
           status: stored?.status ?? 'unchecked',
-          ...(stored?.status === 'failed' ? { error: stored.error, ...(stored.fix ? { fix: stored.fix } : {}) } : {}),
+          ...(stored?.status === 'failed' ? { error: stored.error, ...(stored.fix ? { fix: stored.fix } : {}),
+            ...(stored.failure ? { failure: stored.failure } : {}) } : {}),
           ...(stored?.status === 'not-connected' && spec.connect ? { connect: spec.connect } : {}),
           ...(stored?.status === 'not-needed' && stored.note ? { note: stored.note } : {}),
           checkedAt: stored?.checkedAt,
@@ -773,7 +824,7 @@ function alertInputs(view: ServiceLimitsView, state: ServiceLimitState): AlertIn
   return view.services.flatMap((service): AlertInput[] => {
     const statusPage = SPECS.get(service.id)?.status;
     const base = { serviceId: service.id, serviceName: service.name, ...(service.link ? { link: service.link.url } : {}),
-      ...(statusPage ? { statusPage } : {}) };
+      ...(statusPage ? { statusPage } : {}), ...(service.check ? { check: true } : {}) };
     const stored = state.services[service.id];
     const probe = service.status === 'failed' && (stored?.failures ?? 0) >= FAILURES_BEFORE_ALERT
       ? [{ ...base, key: `${service.id}:probe`, error: service.error ?? 'no answer', failure: stored?.failure ?? 'error',

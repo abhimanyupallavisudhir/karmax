@@ -36,6 +36,15 @@ const VIEW = {
   checkedAt: NOW - 240_000, thresholds: [0.8, 0.95], operatorOrganizationId: 'org_personal', canManage: true,
   cloudflare: { accountId: '35e42bcea7b0b9f09dce2860d587d418', tokenConfigured: true },
   services: [
+    // Sign-in apps are checked, not measured (#1752: tavya.io's Google client was deleted with its project).
+    { id: 'google-sign-in', name: 'Sign in with Google', tip: 'Sign in with Google: why it matters.', check: true, status: 'failed', failure: 'refused',
+      error: 'Google refuses it: Error 401: deleted_client (The OAuth client was deleted.)', fix: 'Restore the Google Cloud project it belongs to.',
+      link: { url: 'https://console.cloud.google.com/auth/clients', label: 'Google Cloud' }, checkedAt: NOW - 240_000, meters: [] },
+    { id: 'github-sign-in', name: 'Sign in with GitHub', tip: 'Sign in with GitHub: why it matters.', check: true, status: 'ok',
+      link: { url: 'https://github.com/settings/apps', label: 'GitHub Apps' }, checkedAt: NOW - 240_000, meters: [] },
+    { id: 'google-agent-app', name: 'Google app for agents', tip: 'Google app for agents: why it matters.', check: true, status: 'failed', failure: 'unavailable',
+      error: "accounts.google.com didn't answer within 12 s, twice", link: { url: 'https://console.cloud.google.com/auth/clients', label: 'Google Cloud' },
+      checkedAt: NOW - 240_000, meters: [] },
     service('cloudflare-workers', 'Cloudflare Workers', 'Free', [meter('cloudflare-workers.requests', 'Requests today', 'count', 9_121, 100_000,
       { peak: { used: 31_500, at: NOW - 2 * 86_400_000 }, detail: 'tavya-resource-repositories 9,121' })]),
     service('cloudflare-r2', 'Cloudflare R2', 'Free allowance', [
@@ -110,7 +119,7 @@ const PAGE = `<!doctype html><html data-theme="light"><body><main class="main"><
       };
     }, VIEW);
     await page.addScriptTag({ content: ['formatBytes', 'policyTip', 'fmtAgo', 'siteName', 'installationRoute', 'limitSource', 'limitAmount',
-      'serviceLimitMeterMarkup', 'serviceLimitNameMarkup', 'serviceLimitActionsMarkup', 'serviceLimitsMarkup', 'serviceLimitEditorMarkup',
+      'serviceLimitMeterMarkup', 'serviceLimitCheckMarkup', 'serviceLimitNameMarkup', 'serviceLimitActionsMarkup', 'serviceLimitsMarkup', 'serviceLimitEditorMarkup',
       'wireServiceLimitsCard', 'inboxRowLabel', 'inboxTitle'].map(fn).join('\n') });
 
     assert.equal(await page.evaluate(() => serviceLimitsMarkup(null)), '');
@@ -119,8 +128,8 @@ const PAGE = `<!doctype html><html data-theme="light"><body><main class="main"><
 
     // One row per measure; the service, plan and link only on its first row.
     const rows = page.locator('.limits-row');
-    assert.equal(await rows.count(), 21);
-    assert.equal(await page.locator('.limits-row:not(.cont) .limits-service .limits-name').count(), 11);
+    assert.equal(await rows.count(), 24);
+    assert.equal(await page.locator('.limits-row:not(.cont) .limits-service .limits-name').count(), 14);
     const r2 = page.locator('.limits-row[data-service="cloudflare-r2"]');
     assert.equal(await r2.count(), 3);
     assert.equal(await r2.nth(0).locator('.limits-plan').textContent(), 'Free allowance');
@@ -168,7 +177,21 @@ const PAGE = `<!doctype html><html data-theme="light"><body><main class="main"><
     const bar = await page.locator('.limits-row[data-meter="letsencrypt.certificates"] .limits-bar').boundingBox();
     const filled = await page.locator('.limits-row[data-meter="letsencrypt.certificates"] .limits-bar > i').boundingBox();
     assert.ok(Math.abs(filled.width / bar.width - 0.96) < 0.02, 'the fill is the share used');
-    assert.match(await page.locator('.limits-head').textContent(), /Checked 4m ago · 3 near their limits/);
+    assert.match(await page.locator('.limits-head').textContent(), /Checked 4m ago · 3 near their limits · 1 broken/);
+
+    // A sign-in app: one row saying whether it works; why it doesn't, and what to do, on hover or tap.
+    const googleSignIn = page.locator('.limits-row[data-service="google-sign-in"]');
+    assert.equal(await googleSignIn.getAttribute('data-check'), 'failed');
+    assert.equal((await googleSignIn.locator('.limits-usage .limits-failed').textContent()).trim(), 'Broken ⓘ');
+    assert.equal(await googleSignIn.locator('.limits-usage .info-dot').getAttribute('title'),
+      'Google refuses it: Error 401: deleted_client (The OAuth client was deleted.). Restore the Google Cloud project it belongs to.');
+    assert.equal(await googleSignIn.locator('.limits-service .limits-failed').count(), 0, 'said once, in the row');
+    assert.equal(await googleSignIn.locator('[data-limits-edit]').count(), 0, 'nothing to edit on a check');
+    assert.equal(await googleSignIn.locator('.limits-actions a').getAttribute('href'), 'https://console.cloud.google.com/auth/clients');
+    assert.equal((await page.locator('.limits-row[data-service="github-sign-in"] .limits-usage').textContent()).trim(), 'Works');
+    assert.equal((await page.locator('.limits-row[data-service="google-agent-app"] .limits-usage .limits-failed').textContent()).trim(), 'Can’t check ⓘ');
+    assert.notEqual(await googleSignIn.locator('.limits-failed').evaluate((el) => getComputedStyle(el).color),
+      await page.locator('.limits-row[data-service="github-sign-in"] .limits-ok').evaluate((el) => getComputedStyle(el).color));
 
     // Failing and unconnected services say so; explanations are tooltips.
     assert.match(await page.locator('.limits-row[data-service="agentmail"] .limits-failed').textContent(), /Can’t read/);
@@ -182,7 +205,7 @@ const PAGE = `<!doctype html><html data-theme="light"><body><main class="main"><
     await off.locator('summary').click();
     assert.match(await daytona.locator('.limits-off').textContent(), /Compute settings/);
     assert.equal(await page.locator('.limits-row[data-meter="e2b.hours"] .limits-label').getAttribute('title'), 'Hours this month: what it counts. Counted by tavya.');
-    assert.equal(await page.locator('.limits-row .limits-label.info-dot').count(), 20 + 11, 'every service and measure explains itself on hover or tap');
+    assert.equal(await page.locator('.limits-row .limits-label.info-dot').count(), 20 + 14, 'every service and measure explains itself on hover or tap');
     if (process.env.SERVICE_LIMITS_SCREENSHOT) await page.locator('.settings-content').screenshot({ path: process.env.SERVICE_LIMITS_SCREENSHOT });
     for (const text of await page.locator('.limits-row .limits-measure, .limits-row .limits-numbers').all()) {
       const box = await text.boundingBox();
@@ -233,6 +256,11 @@ const PAGE = `<!doctype html><html data-theme="light"><body><main class="main"><
     assert.equal(await page.evaluate((item) => inboxTitle(item), alert({})), 'Let’s Encrypt · Certificates, 7 days 48 of 50');
     assert.equal(await page.evaluate((item) => inboxRowLabel(item), alert({ level: 80, used: 41 })), 'Let’s Encrypt at 82% of its limit');
     assert.equal(await page.evaluate((item) => inboxRowLabel(item), alert({ level: 'failed', error: 'no answer' })), 'Can’t read Let’s Encrypt usage');
+    const broken = { kind: 'escalated', subject: { kind: 'service-limit', service: 'google-sign-in', serviceName: 'Sign in with Google', level: 'failed',
+      check: true, failure: 'refused', error: 'Google refuses it: Error 401: deleted_client (The OAuth client was deleted.)' } };
+    assert.equal(await page.evaluate((item) => inboxRowLabel(item), broken), 'Sign in with Google is broken');
+    assert.equal(await page.evaluate((item) => inboxTitle(item), broken), 'Sign in with Google · Google refuses it: Error 401: deleted_client (The OAuth client was deleted.)');
+    assert.equal(await page.evaluate((item) => inboxRowLabel(item), { ...broken, subject: { ...broken.subject, failure: 'unavailable' } }), 'Can’t check Sign in with Google');
 
     // A phone: nothing overflows the card.
     await page.evaluate((view) => { window.api = async () => view; return wireServiceLimitsCard(); }, VIEW);
