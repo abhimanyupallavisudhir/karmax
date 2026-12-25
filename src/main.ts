@@ -419,8 +419,25 @@ async function main() {
   // host against their plans, with alerts to the operators (sampled below).
   const { ServiceLimitsService } = await import('./ops/service-limits.js');
   const { serviceLimitNotifier } = await import('./ops/service-limit-notices.js');
+  const { OAuthApps } = await import('./mcp/connections/oauth-apps.js');
+  const signInOrigin = (publicUrl ?? '').replace(/\/$/, '');
   const serviceLimits = new ServiceLimitsService({ store, broker, providerConnections, githubApp, dataDir: p.home,
     workerHeap: () => workerManager.heap,
+    // The clients Sign in with Google and GitHub use (as handed to the identity
+    // service above) and the Google app agents sign in through, each checked
+    // for whether its provider still accepts it.
+    signInClients: async () => {
+      const google = process.env.KARMAX_GOOGLE_CLIENT_ID?.trim();
+      const agents = await new OAuthApps(store, broker).client('accounts.google.com');
+      const github = (await githubApp.oauthCredentials()) ?? legacyGithubOauth;
+      return {
+        ...(google ? { google: { clientId: google, clientSecret: process.env.KARMAX_GOOGLE_CLIENT_SECRET?.trim() || undefined,
+          ...(signInOrigin ? { redirectUri: `${signInOrigin}/api/auth/callback/google` } : {}) } } : {}),
+        ...(github ? { github } : {}),
+        ...(agents ? { googleAgents: { clientId: agents.client_id, ...(agents.client_secret ? { clientSecret: agents.client_secret } : {}),
+          ...(signInOrigin ? { redirectUri: `${signInOrigin}/mcp-callback` } : {}) } } : {}),
+      };
+    },
     notify: serviceLimitNotifier({ store, email: emailService, publicUrl: process.env.KARMAX_PUBLIC_URL,
       capabilities: (principalId) => authorization.capabilities(principalId),
       userEmail: async (userId) => (await identity.userById(userId))?.email ?? undefined,

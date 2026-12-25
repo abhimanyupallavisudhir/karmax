@@ -5375,6 +5375,9 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .limits-off .info-dot { vertical-align: -2px; }
 .limits-plan { display: block; color: var(--ink-3); font-size: var(--fs-11h); line-height: 16px; }
 .limits-failed { display: block; color: var(--danger); font-size: var(--fs-11h); line-height: 16px; }
+/* A sign-in app's check: whether it works is all its row says. */
+.limits-usage > .limits-failed { display: inline; font-size: inherit; line-height: inherit; font-weight: 600; }
+.limits-ok { color: var(--ink-2); }
 .limits-measure { color: var(--ink-2); }
 /* The measure's own name opens its explanation (hover, or tap on a phone). */
 .limits-label.info-dot { display: inline; width: auto; height: auto; border-radius: 0; background: none; color: inherit;
