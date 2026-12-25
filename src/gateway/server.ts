@@ -255,6 +255,7 @@ import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/projec
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type World, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, providerKey, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
+import { queryNumber } from './query-params.js';
 import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
 import { avatarDecision, recordAvatarDecision } from '../platform/avatar-decisions.js';
 import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
@@ -5937,8 +5938,8 @@ export class Gateway {
         // offered; each account's budget only for the installation's operators.
         const managed = (await this.deps.providerConnections?.managedConnections()) ?? [];
         return this.json(res, 200, await organizationInsights(store, organizationId, {
-          days: Number(url.searchParams.get('days') ?? 30),
-          utcOffsetMinutes: Number(url.searchParams.get('utcOffset') ?? 0),
+          days: queryNumber(url.searchParams, 'days') ?? 30,
+          utcOffsetMinutes: queryNumber(url.searchParams, 'utcOffset') ?? 0,
           includeSpend: await may('payment:read', { organizationId }),
           includeLogins: await may('credential:read', { organizationId }),
           computeCredit: store.hosted && managed.length > 0,
@@ -5957,8 +5958,8 @@ export class Gateway {
           return this.json(res, 404, { error: 'project not found in this organization' });
         res.setHeader('cache-control', 'private, no-cache');
         return this.json(res, 200, await attentionReport(store, organizationId, {
-          days: Number(url.searchParams.get('days') ?? 30),
-          utcOffsetMinutes: Number(url.searchParams.get('utcOffset') ?? 0),
+          days: queryNumber(url.searchParams, 'days') ?? 30,
+          utcOffsetMinutes: queryNumber(url.searchParams, 'utcOffset') ?? 0,
           ...(projectId ? { projectId } : {}),
           ...(person ? { userId: person.startsWith('user:') ? person : `user:${person}` } : {}),
           coverageFrom: (await new AttentionLedger(store).coverage())?.from,
@@ -5991,7 +5992,7 @@ export class Gateway {
           return this.json(res, 404, { error: 'project not found in this organization' });
         const incidents = url.searchParams.get('incidents');
         const report = await metricsReport(store, organizationId, {
-          days: Number(url.searchParams.get('days') ?? 7),
+          days: queryNumber(url.searchParams, 'days') ?? 7,
           ...(projectId ? { projectId } : {}),
           ...(incidents === 'all' || incidents === 'none' ? { incidents } : {}),
           coverageFrom: (await new MetricsLedger(store).coverage())?.from,
@@ -6014,8 +6015,8 @@ export class Gateway {
         const now = Date.now();
         const date = new Date(now);
         const monthStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
-        const from = Number(url.searchParams.get('from') ?? monthStart);
-        const to = Number(url.searchParams.get('to') ?? now);
+        const from = queryNumber(url.searchParams, 'from') ?? monthStart;
+        const to = queryNumber(url.searchParams, 'to') ?? now;
         const sync = (await __asyncCollections.map((await store.listWorldProviderConnections(usage[1]!)), async (connection) => {
           try { return { provider: connection.provider,
             ...JSON.parse((await store.kvGet(`usage-sync:${usage[1]}:${connection.provider}`)) ?? '{"status":"pending"}') }; }
@@ -6047,7 +6048,7 @@ export class Gateway {
         const subject = requireHumanSubject(callerIdentity);
         if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
         const items = (await store.listInbox(subject.userId, requestedScope.organizationId,
-          { unreadOnly: url.searchParams.get('unread') === '1', limit: Number(url.searchParams.get('limit') ?? 200) }));
+          { unreadOnly: url.searchParams.get('unread') === '1', limit: queryNumber(url.searchParams, 'limit') ?? 200 }));
         const headers = await store.taskHeaders(items.map((item) => item.taskId));
         const asks = await store.inboxAsks(items);
         // What its notification says (a push's words and tag; the console titles a test ask with it).
@@ -6147,7 +6148,7 @@ export class Gateway {
       if (p === '/api/user/push-sends' && method === 'GET') {
         const subject = requireHumanSubject(callerIdentity);
         const device = url.searchParams.get('device') ?? undefined;
-        return this.json(res, 200, await store.listPushSends(subject.userId, { limit: Number(url.searchParams.get('limit') ?? 50) || 50,
+        return this.json(res, 200, await store.listPushSends(subject.userId, { limit: queryNumber(url.searchParams, 'limit') || 50,
           ...(device ? { deviceId: device } : {}) }));
       }
       // Profile → Notifications → Test (#1596): a real ask of the person to themself, through the
@@ -6411,7 +6412,7 @@ export class Gateway {
           profileId: String(b.profileId), ...(Array.isArray(b.capabilities) ? { capabilities: b.capabilities } : {}),
         })));
       }
-      if (p === '/api/audit' && method === 'GET') return this.json(res, 200, (await store.auditSince(Number(url.searchParams.get('since') ?? 0), Number(url.searchParams.get('limit') ?? 500))));
+      if (p === '/api/audit' && method === 'GET') return this.json(res, 200, (await store.auditSince(queryNumber(url.searchParams, 'since') ?? 0, queryNumber(url.searchParams, 'limit') ?? 500)));
 
       // Host diagnostics + agent-turn admission state (SPEC §12): loadavg,
       // free/total memory, and whether either pressure gate is currently holding
@@ -7221,8 +7222,8 @@ export class Gateway {
           return this.json(res, 404, { error: 'resource revision not found' });
         if (stagedResourceCandidate(resource)) return this.json(res, 409,
           { error: 'this staged resource must be adopted or discarded from its task Review' });
-        const offset = Number(url.searchParams.get('offset') ?? 0);
-        const limit = Number(url.searchParams.get('limit') ?? 100);
+        const offset = queryNumber(url.searchParams, 'offset') ?? 0;
+        const limit = queryNumber(url.searchParams, 'limit') ?? 100;
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
           return this.json(res, 400, { error: 'offset must be a nonnegative integer; limit must be 1–1000' });
         res.setHeader('Cache-Control', 'no-store');
@@ -7331,8 +7332,8 @@ export class Gateway {
         }
         if (method === 'PUT') {
           const relative = String(url.searchParams.get('path') ?? '');
-          const part = Number(url.searchParams.get('part'));
-          if (!safeUploadPath(relative) || !Number.isInteger(part) || part < 0) return this.json(res, 400, { error: 'invalid upload path or part' });
+          const part = queryNumber(url.searchParams, 'part', { min: 0 });
+          if (!safeUploadPath(relative) || part === undefined) return this.json(res, 400, { error: 'invalid upload path or part' });
           const data = await this.rawBody(req, RESOURCE_UPLOAD_PART_BYTES);
           // A zero-byte first part represents an empty file.
           if (!data.length && part !== 0) return this.json(res, 400, { error: 'empty upload part' });
@@ -7800,7 +7801,7 @@ export class Gateway {
           const item = await this.fileSharesService(req).sharedItem(userId, decodeURIComponent(sharedOne[1]!));
           return item && await reaches(item) ? this.json(res, 200, item) : this.json(res, 404, { error: 'This is no longer shared with you.' });
         }
-        const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+        const limit = queryNumber(url.searchParams, 'limit') || undefined;
         const page = await this.fileSharesService(req).sharedWithMe(userId, { ...(limit ? { limit } : {}),
           ...(url.searchParams.get('after') ? { after: url.searchParams.get('after')! } : {}) });
         const shown = [];
@@ -8197,7 +8198,7 @@ export class Gateway {
         if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/projects/:id/files/sync?cursor=&limit=' });
         const projectId = filesSync[1]!;
         if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
-        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        const limit = queryNumber(url.searchParams, 'limit');
         if (limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 5_000)) return this.json(res, 400, { error: 'limit must be a whole number from 1 to 5000' });
         try {
           res.setHeader('cache-control', 'private, no-store');
@@ -8243,7 +8244,7 @@ export class Gateway {
             return this.json(res, 405, { error: 'GET|POST|DELETE /api/projects/:id/bookmarks {kind: file, path}' });
           }
           const [, scope, scopeId, what] = filesLog!;
-          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          const limit = queryNumber(url.searchParams, 'limit') || undefined;
           if (what === 'recent' && method === 'GET') {
             const projectIds = scope === 'projects' ? [scopeId!]
               : (await store.listOrganizationProjects(scopeId!)).map((project) => project.id);
@@ -8257,7 +8258,7 @@ export class Gateway {
           if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
           if (what === 'activity' && method === 'GET') {
             res.setHeader('cache-control', 'private, no-cache');
-            const before = Number(url.searchParams.get('before') || 0) || undefined;
+            const before = queryNumber(url.searchParams, 'before') || undefined;
             return this.json(res, 200, await service.history(caller, projectId, { ...(url.searchParams.get('path') ? { path: url.searchParams.get('path')! } : {}),
               ...(before ? { before } : {}), ...(limit ? { limit } : {}) }));
           }
@@ -8298,7 +8299,7 @@ export class Gateway {
           if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/{projects,organizations}/:id/files/search?q=&path=&limit=&after=' });
           const q = url.searchParams.get('q') ?? '';
           if (q.length > 1000) return this.json(res, 400, { error: 'Search is too long' });
-          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          const limit = queryNumber(url.searchParams, 'limit') || undefined;
           const after = url.searchParams.get('after') ?? undefined;
           let organizationId: string, projectIds: string[];
           if (scope === 'projects') {
@@ -8333,7 +8334,7 @@ export class Gateway {
           if (!which && method === 'GET') {
             if (!(await may('project:settings:read'))) return this.json(res, 403, { error: 'Seeing a project’s imports needs project:settings:read.' });
             return this.json(res, 200, { imports: await service.list(projectId!, { active: url.searchParams.get('active') === '1',
-              limit: Math.min(100, Number(url.searchParams.get('limit') || 0) || 20) }, caller.principal) });
+              limit: Math.min(100, queryNumber(url.searchParams, 'limit') || 20) }, caller.principal) });
           }
           if (which && which !== 'accounts' && which !== 'folders' && !verb && method === 'GET') {
             if (!(await may('project:settings:read'))) return this.json(res, 403, { error: 'Seeing a project’s imports needs project:settings:read.' });
@@ -8394,7 +8395,7 @@ export class Gateway {
         const caller = this.filesCaller(session, callerIdentity);
         const read = method === 'GET' || method === 'HEAD';
         try {
-          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          const limit = queryNumber(url.searchParams, 'limit') || undefined;
           const cursor = url.searchParams.get('cursor') ?? undefined;
           if (what === 'versions' && read) {
             const where = url.searchParams.get('path');
@@ -8570,8 +8571,8 @@ export class Gateway {
         const projectId = tasksMatch[1]!;
         if (method === 'GET') {
           if (url.searchParams.get('page') === '1') {
-            const limit = Number(url.searchParams.get('limit') ?? '200');
-            const offset = Number(url.searchParams.get('offset') ?? '0');
+            const limit = queryNumber(url.searchParams, 'limit') ?? 200;
+            const offset = queryNumber(url.searchParams, 'offset') ?? 0;
             if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isSafeInteger(offset) || offset < 0)
               return this.json(res, 400, { error: 'limit must be 1–200 and offset a nonnegative integer' });
             const result = await api.taskSummaryPage(token, projectId, {
@@ -8588,8 +8589,8 @@ export class Gateway {
           const includeArchived = url.searchParams.get('includeArchived') === '1';
           const filtered = includeArchived ? all : all.filter((t) => !t.params?.archived);
           // Optional pagination (?limit=&offset=); returns the page + total count.
-          const limit = Number(url.searchParams.get('limit') ?? '0');
-          const offset = Number(url.searchParams.get('offset') ?? '0');
+          const limit = queryNumber(url.searchParams, 'limit') ?? 0;
+          const offset = queryNumber(url.searchParams, 'offset') ?? 0;
           const page = limit > 0 ? filtered.slice(offset, offset + limit) : filtered;
           // The list only needs each task's chip/queue fields (stage/status/state/
           // waitingFor/mergeQueue/…), never its conversation. Dropping the heavy view
@@ -8668,10 +8669,11 @@ export class Gateway {
       if (projectEventsMatch) {
         const projectId = projectEventsMatch[1]!;
         if (method === 'GET') {
-          const before = url.searchParams.get('before');
+          const limit = queryNumber(url.searchParams, 'limit');
+          const before = queryNumber(url.searchParams, 'before');
           return this.json(res, 200, await api.listProjectEvents(token, projectId, {
-            ...(url.searchParams.get('limit') ? { limit: Number(url.searchParams.get('limit')) } : {}),
-            ...(before ? { before: Number(before) } : {}),
+            ...(limit ? { limit } : {}),
+            ...(before ? { before } : {}),
             ...(url.searchParams.get('type') ? { type: url.searchParams.get('type')! } : {}),
             ...(url.searchParams.get('source') ? { source: url.searchParams.get('source')! } : {}),
           }));
@@ -9087,9 +9089,9 @@ export class Gateway {
       const transcriptMatch = p.match(/^\/api\/tasks\/([^/]+)\/transcript$/);
       if (transcriptMatch && method === 'GET') {
         const around = url.searchParams.get('around');
-        const at = Number(url.searchParams.get(url.searchParams.has('after') ? 'after' : 'before'));
+        const at = queryNumber(url.searchParams, url.searchParams.has('after') ? 'after' : 'before');
         const limit = conversationWindowSize(url.searchParams.get('limit'));
-        if ((around === null && (!Number.isSafeInteger(at) || at < 0)) || (around !== null && !around) || !limit)
+        if ((around === null && (at === undefined || at < 0)) || (around !== null && !around) || !limit)
           return this.json(res, 400, { error: `name a message (around) or an index (before, after), and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
         // Authorized before anything is looked up: a caller who may not read the
         // task learns nothing of it, nor of its messages.
@@ -9100,7 +9102,7 @@ export class Gateway {
           const window = conversationAround(view, role, around, limit);
           return window ? this.json(res, 200, window) : this.json(res, 404, { error: 'That message is not in this conversation.' });
         }
-        return this.json(res, 200, url.searchParams.has('after') ? conversationAfter(view, role, at, limit) : conversationSlice(view, role, at, limit));
+        return this.json(res, 200, url.searchParams.has('after') ? conversationAfter(view, role, at!, limit) : conversationSlice(view, role, at!, limit));
       }
       // Agent-authored review HTML is its own document under the untrusted-content
       // sandbox; as a srcdoc it would inherit the console's policy and lose its script.
@@ -9624,7 +9626,7 @@ export class Gateway {
       if (p === '/api/agent/github/release-asset' && (method === 'POST' || method === 'PUT')) {
         try {
           return this.json(res, 200, await this.githubRest.uploadReleaseAsset(token, { repository: url.searchParams.get('repository') ?? '',
-            release: Number(url.searchParams.get('release')), name: url.searchParams.get('name') ?? '',
+            release: queryNumber(url.searchParams, 'release') ?? 0, name: url.searchParams.get('name') ?? '',
             ...(url.searchParams.get('label') ? { label: url.searchParams.get('label')! } : {}),
             size: Number(req.headers['content-length'] ?? NaN), contentType: String(req.headers['content-type'] ?? ''), body: req }));
         } catch (error) {
@@ -9640,8 +9642,8 @@ export class Gateway {
         try { return this.json(res, 200, await api.listGithubActionsWorkflows(token, {
           taskId: url.searchParams.get('taskId') ?? undefined,
           repository: url.searchParams.get('repository') ?? undefined,
-          page: url.searchParams.has('page') ? Number(url.searchParams.get('page')) : undefined,
-          perPage: url.searchParams.has('perPage') ? Number(url.searchParams.get('perPage')) : undefined,
+          page: queryNumber(url.searchParams, 'page'),
+          perPage: queryNumber(url.searchParams, 'perPage'),
         })); } catch (error) { return this.json(res, errorStatus(error, 409),
           { error: error instanceof Error ? error.message : String(error) }); }
       }
@@ -9654,8 +9656,8 @@ export class Gateway {
             event: url.searchParams.get('event') ?? undefined,
             status: (url.searchParams.get('status') as any) ?? undefined,
             workflow: url.searchParams.get('workflow') ?? undefined,
-            page: url.searchParams.has('page') ? Number(url.searchParams.get('page')) : undefined,
-            perPage: url.searchParams.has('perPage') ? Number(url.searchParams.get('perPage')) : undefined,
+            page: queryNumber(url.searchParams, 'page'),
+            perPage: queryNumber(url.searchParams, 'perPage'),
           }));
         } catch (error) { return this.json(res, errorStatus(error, 409),
           { error: error instanceof Error ? error.message : String(error) }); }
@@ -9666,13 +9668,13 @@ export class Gateway {
           taskId: url.searchParams.get('taskId') ?? undefined,
           repository: url.searchParams.get('repository') ?? undefined, runId: Number(githubActionsRun[1]),
           view: (url.searchParams.get('view') ?? undefined) as any,
-          attempt: url.searchParams.has('attempt') ? Number(url.searchParams.get('attempt')) : undefined,
-          jobId: url.searchParams.has('jobId') ? Number(url.searchParams.get('jobId')) : undefined,
-          page: url.searchParams.has('page') ? Number(url.searchParams.get('page')) : undefined,
-          perPage: url.searchParams.has('perPage') ? Number(url.searchParams.get('perPage')) : undefined,
-          offsetLines: url.searchParams.has('offsetLines') ? Number(url.searchParams.get('offsetLines')) : undefined,
-          tailLines: url.searchParams.has('tailLines') ? Number(url.searchParams.get('tailLines')) : undefined,
-          maxChars: url.searchParams.has('maxChars') ? Number(url.searchParams.get('maxChars')) : undefined,
+          attempt: queryNumber(url.searchParams, 'attempt'),
+          jobId: queryNumber(url.searchParams, 'jobId'),
+          page: queryNumber(url.searchParams, 'page'),
+          perPage: queryNumber(url.searchParams, 'perPage'),
+          offsetLines: queryNumber(url.searchParams, 'offsetLines'),
+          tailLines: queryNumber(url.searchParams, 'tailLines'),
+          maxChars: queryNumber(url.searchParams, 'maxChars'),
         })); }
         catch (error) { return this.json(res, errorStatus(error, 409),
           { error: error instanceof Error ? error.message : String(error) }); }
@@ -10271,22 +10273,22 @@ export class Gateway {
         // `steps=N`: the console's task page reads steps, not events (src/platform/step-window.ts).
         const steps = conversationWindowSize(url.searchParams.get('steps'));
         const turn = url.searchParams.get('turn') ?? undefined;
-        const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
-        if (!steps || (before !== undefined && (!Number.isSafeInteger(before) || before < 0)))
+        const before = queryNumber(url.searchParams, 'before');
+        if (!steps || (before !== undefined && before < 0))
           return this.json(res, 400, { error: `steps must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before an event's seq` });
         return this.json(res, 200, await api.taskSteps(token, eventsMatch[1]!, { limit: steps, turn, before }));
       }
       if (eventsMatch && method === 'GET' && url.searchParams.has('turns')) {
         const turns = conversationWindowSize(url.searchParams.get('turns'));
-        const before = Number(url.searchParams.get('before'));
-        const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined;
-        if (!turns || !Number.isSafeInteger(before) || before <= 0 || (after !== undefined && (!Number.isSafeInteger(after) || after < 0 || after > before)))
+        const before = queryNumber(url.searchParams, 'before');
+        const after = queryNumber(url.searchParams, 'after');
+        if (!turns || before === undefined || before <= 0 || (after !== undefined && (after < 0 || after > before)))
           return this.json(res, 400, { error: `turns must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}, and before (and after) times in milliseconds` });
         return this.json(res, 200, await api.taskTurns(token, eventsMatch[1]!, turns, before, after));
       }
       if (eventsMatch && method === 'GET') {
-        const since = Number(url.searchParams.get('since') ?? '0');
-        const rawLimit = Number(url.searchParams.get('limit') ?? '0');
+        const since = queryNumber(url.searchParams, 'since') ?? 0;
+        const rawLimit = queryNumber(url.searchParams, 'limit') ?? 0;
         const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 1_000) : undefined;
         return this.json(res, 200, await api.taskEvents(token, eventsMatch[1]!, since, limit));
       }
@@ -11680,7 +11682,7 @@ export class Gateway {
           if (refused) return this.json(res, 403, { error: refused });
           if (items) {
             if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/vault/password-managers/:id/items' });
-            return this.json(res, 200, await browseManager(this.deps.broker, link, url.searchParams.get('query') ?? '', Number(url.searchParams.get('limit')) || undefined));
+            return this.json(res, 200, await browseManager(this.deps.broker, link, url.searchParams.get('query') ?? '', queryNumber(url.searchParams, 'limit') || undefined));
           }
           if (method !== 'DELETE') return this.json(res, 405, { error: 'DELETE /api/vault/password-managers/:id' });
           const removedItems = await new VaultItems(store, this.deps.broker, undefined, organizationId).deleteReferencesTo(link.id);
@@ -12437,7 +12439,7 @@ export class Gateway {
           if (jobId && !orgGeneration[3] && method === 'GET')
             return this.json(res, 200, await generation.generationJob(deps, organizationId, jobId, { content: url.searchParams.get('content') === '1' }));
           if (jobId && orgGeneration[3] && method === 'GET') {
-            const index = Math.max(0, Math.floor(Number(url.searchParams.get('index') ?? 0)) || 0);
+            const index = Math.max(0, queryNumber(url.searchParams, 'index') ?? 0);
             const content = await generation.generationJobContent(deps, organizationId, jobId, index);
             res.writeHead(200, { 'content-type': content.headers.get('content-type') ?? 'video/mp4',
               ...(content.headers.get('content-length') ? { 'content-length': content.headers.get('content-length')! } : {}),
@@ -12487,7 +12489,7 @@ export class Gateway {
           );
           return this.json(res, 200, { organizationId, address: (await mail.address(organizationId)), configured: mail.configured(),
             provider: config.provider, domain: (await this.mailboxDomain(organizationId)),
-            messages: (await mail.recent(organizationId, { since: url.searchParams.get('since') ? Number(url.searchParams.get('since')) : undefined, match: url.searchParams.get('match') ?? undefined, limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined })) });
+            messages: (await mail.recent(organizationId, { since: queryNumber(url.searchParams, 'since'), match: url.searchParams.get('match') ?? undefined, limit: queryNumber(url.searchParams, 'limit') })) });
         }
         if (sub === 'providers' && method === 'GET') {
           const { defaultMailboxRegistry } = await import('../autonomy/mailbox.js');
@@ -13534,7 +13536,7 @@ export class Gateway {
 
       // activity feed (all events)
       if (p === '/api/activity' && method === 'GET') {
-        const since = Number(url.searchParams.get('since') ?? '0');
+        const since = queryNumber(url.searchParams, 'since') ?? 0;
         // The event log is installation-wide; scope it to the caller's tenant.
         // A bearer pinned to one project sees that project; an organization- or
         // multi-project-scoped one sees its own organization/projects; a caller
@@ -15870,7 +15872,7 @@ export class Gateway {
     if (!link || link.ownerUserId !== userId) return this.json(res, 404, { error: `no password manager ${managerId} of yours` });
     if (items) {
       if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/user/password-managers/:id/items' });
-      return this.json(res, 200, await browseManager(this.deps.broker, link, url.searchParams.get('query') ?? '', Number(url.searchParams.get('limit')) || undefined));
+      return this.json(res, 200, await browseManager(this.deps.broker, link, url.searchParams.get('query') ?? '', queryNumber(url.searchParams, 'limit') || undefined));
     }
     if (method !== 'DELETE') return this.json(res, 405, { error: 'DELETE /api/user/password-managers/:id' });
     const removedItems = await VaultItems.personal(store, this.deps.broker, userId).deleteReferencesTo(link.id);
@@ -17646,7 +17648,7 @@ export class Gateway {
    *  and paged like an organization's list. */
   private async searchEverywhere(res: http.ServerResponse, session: Session, url: URL) {
     const query = url.searchParams.get('q') ?? '';
-    const page = { limit: Number(url.searchParams.get('limit') ?? 200), offset: Number(url.searchParams.get('offset') ?? 0) };
+    const page = { limit: queryNumber(url.searchParams, 'limit') ?? 200, offset: queryNumber(url.searchParams, 'offset') ?? 0 };
     const projects = await this.searchableProjects(res, session);
     const principal = this.searchMember(session) ? `user:${this.searchMember(session)}`
       : (await this.deps.tokens.verify(session.apiToken))?.principal;
@@ -17662,14 +17664,14 @@ export class Gateway {
   private async searchProject(res: http.ServerResponse, token: string, projectId: string, url: URL) {
     const result = await this.deps.api.searchTasks(token, projectId, url.searchParams.get('q') ?? '');
     if (!url.searchParams.has('limit') && !url.searchParams.has('offset')) return this.json(res, 200, result);
-    return this.json(res, 200, pageOfResult(result, { limit: Number(url.searchParams.get('limit') ?? 200), offset: Number(url.searchParams.get('offset') ?? 0) }));
+    return this.json(res, 200, pageOfResult(result, { limit: queryNumber(url.searchParams, 'limit') ?? 200, offset: queryNumber(url.searchParams, 'offset') ?? 0 }));
   }
 
   /** The organization task list: one query over every project of the
    *  organization the caller can read, sorted together and paged. */
   private async searchOrganization(res: http.ServerResponse, session: Session, organizationId: string, url: URL) {
     const query = url.searchParams.get('q') ?? '';
-    const page = { limit: Number(url.searchParams.get('limit') ?? 200), offset: Number(url.searchParams.get('offset') ?? 0) };
+    const page = { limit: queryNumber(url.searchParams, 'limit') ?? 200, offset: queryNumber(url.searchParams, 'offset') ?? 0 };
     // `countBy=project`: how many rows each project has, not the rows (the sidebar's For me numbers).
     const countOnly = url.searchParams.get('countBy') === 'project';
     if (!(await this.deps.store.getOrganization(organizationId))) return this.json(res, 404, { error: 'organization not found' });
@@ -18084,7 +18086,7 @@ export class Gateway {
       // A task the caller may not see answers as a missing one, never with the route's own refusal (#1102).
       const projectId = url.searchParams.get('projectId') ?? undefined;
       // `?attempt=<n>` names one of its attempts, as in the console's own addresses.
-      const attempt = Number(url.searchParams.get('attempt') ?? '') || undefined;
+      const attempt = queryNumber(url.searchParams, 'attempt') || undefined;
       const task = await this.deps.api.visibleTaskByRef(session!.apiToken, named, { ...(projectId ? { projectId } : {}), ...(attempt ? { attempt } : {}) });
       url.pathname = `/api/tasks/${encodeURIComponent(task.id)}${match[2]}`;
       // A number names the task, not one of its attempts: a Confirm must not guess which (SPEC §13.1).

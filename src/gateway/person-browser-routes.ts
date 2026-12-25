@@ -23,6 +23,7 @@ import { defaultParticipant } from '../platform/agent-authority.js';
 import type { AgentRole } from '../domain/types.js';
 import { normalizeSharing, widensSharing } from '../domain/personal-items.js';
 import { ValidationError } from '../platform/errors.js';
+import { queryNumber } from './query-params.js';
 import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
 import { personalAvatar } from '../platform/personal-owner.js';
 import type { BrowserConnection, BrowserHub, BrowserKind } from './browser-hub.js';
@@ -306,7 +307,7 @@ export class PersonBrowserRoutes {
         return json(res, 200, await this.view(userId)), true;
       }
       if (p === '/api/user/browser/log') {
-        const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 100, 1), 500);
+        const limit = Math.min(Math.max(queryNumber(url.searchParams, 'limit') || 100, 1), 500);
         return json(res, 200, { log: await this.logView(userId, limit) }), true;
       }
       return json(res, 404, { error: 'not found' }), true;
