@@ -72,7 +72,7 @@ import { templateContent, templateName, templateParams, templateAuthorization } 
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
-import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef } from '../domain/types.js';
+import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
@@ -88,6 +88,7 @@ import { isChatPlatform, type ChatPlatform } from '../integrations/chat-platform
 import { chatThreadKey, type ChatReplies } from '../integrations/chat-replies.js';
 import { ChatLinkError, ChatLinks, type ChatLink } from '../integrations/chat-links.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
+import { awaitedPullRequests, pullRequestWaitDetail, reviewWaitsOnPeople, type AwaitedPullRequest } from '../domain/pull-request-wait.js';
 import { evaluateQuery, fieldCatalogue, tagPath, EvalResult, EvalContext, forClauseValues, attentionCandidates, isCeo, pageOfResult, type StatusStep } from '../domain/search.js';
 import { parseQuery } from '../domain/query-language.js';
 import { assertComputerFits, diskGrowsAtStart, providerLabel } from '../domain/computer-limits.js';
@@ -6029,6 +6030,19 @@ export class KarmaxApi {
     return decision;
   }
 
+  /** Each awaited pull request of a task (pull-request-wait.ts) as its record
+   * stands: whether its Review waits on people now, and on whom. */
+  private async awaitedPullRequestStates(awaited: TaskShipment[]): Promise<AwaitedPullRequest[]> {
+    return Promise.all(awaited.map(async (shipment) => {
+      const record = await this.deps.store.getTask(shipment.childTaskId).catch(() => undefined);
+      const wait = record?.lastView;
+      const inReview = reviewWaitsOnPeople(wait);
+      const waitingOn = inReview && record ? await decidersText(this.deps.store,
+        (await this.deps.store.humanAudience(record.id, wait!.waitingFor!.audience)).map((id) => `user:${id}`)).catch(() => undefined) : undefined;
+      return { checkout: shipment.checkout, childTaskId: shipment.childTaskId, inReview, ...(waitingOn ? { waitingOn } : {}) };
+    }));
+  }
+
   /**
    * The reader's part in a task's wait on people, for each of its Confirm and
    * Open PR the view offers (wiki features/permission-engine § Who decides a
@@ -7489,7 +7503,15 @@ export class KarmaxApi {
         view = history;
       }
       view = await this.withLiveWait(taskId, view);
-      const rawAgents = await this.deps.store.kvGetAsync(agentSnapshotKey(taskId));
+      // Waiting for its own pull requests: which wait in Review, and on whom
+      // (its Confirm is theirs; pull-request-wait.ts). The run publishes this
+      // wait once, so it is read from the records each time it is served.
+      const awaited = awaitedPullRequests(view);
+      if (awaited.length && view.waitingFor?.detail) {
+        const detail = pullRequestWaitDetail(view.waitingFor.detail, await this.awaitedPullRequestStates(awaited).catch(() => []));
+        if (detail !== view.waitingFor.detail) view = { ...view, waitingFor: { ...view.waitingFor, detail } };
+      }
+      const rawAgents =await this.deps.store.kvGetAsync(agentSnapshotKey(taskId));
       let agents: Record<string, AgentSpec> | undefined;
       try { const parsed = rawAgents ? JSON.parse(rawAgents) : undefined;
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) agents = parsed;
@@ -13837,6 +13859,25 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       throw new ValidationError('a Reviewer agent is reviewing this proposal; wait for its verdict, or stop it to decide yourself');
     if (signal === SIG.openPr && heldOrigin && heldOrigin !== 'do')
       throw new Error(`this is a hold on ${stageName(heldOrigin)}, not a proposal waiting to be opened`);
+    // A task that finished and waits only for its own pull requests to land
+    // (SPEC §11.1): their Reviews are its only decision, so its Confirm is
+    // theirs, each decided by its own record's rule as if sent there; its Open
+    // PR has nothing left to open (tavya-error 299527cd1d941826: an agent's
+    // Open PR was taken and dropped, and the Review waited eight days unseen).
+    const awaited = !heldOrigin && scopedTask?.workflow === 'software-dev' && (signal === SIG.confirm || signal === SIG.openPr)
+      ? awaitedPullRequests(heldView) : [];
+    if (awaited.length) {
+      const pulls = await this.awaitedPullRequestStates(awaited);
+      const inReview = pulls.filter((pull) => pull.inReview);
+      // A person's Open PR confirms, as at a Review (`confirmsProposal` below).
+      if (inReview.length && (signal === SIG.confirm || caller.humanSubject)) {
+        for (const pull of inReview) await this.deliverSignal(tool, token, pull.childTaskId, SIG.confirm, text, role, images, files, attemptChoice, receivedAt);
+        return undefined;
+      }
+      if (signal === SIG.openPr)
+        throw new ValidationError(`nothing to open: ${pullRequestWaitDetail(heldView!.waitingFor!.detail!, pulls)
+          .replace(/^Waiting/, 'this task waits')}${inReview.length ? '. Confirm this task to approve it' : ''}`);
+    }
     // A task working in Do, or waiting there on something other than people,
     // has nothing in Review: its Review drops a Confirm sent before it
     // (software-dev ≥ 1.10, clearsConfirmOnGate). It used to be taken and

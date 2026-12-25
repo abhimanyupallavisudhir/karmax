@@ -23,13 +23,14 @@ import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME }
 import { ACTIONS_REPOSITORY, GITHUB_TOOL, GITHUB_TOOL_PATH, GITHUB_TOOL_UPLOAD, PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
+import { pullRequestsInReviewNote } from '../domain/pull-request-wait.js';
 import {
   PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, ASK_EVIDENCE, ASK_ATTACHMENTS, TURN_CREDENTIALS,
   QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   compactSearch, compactOrganizationSearch, compactTags, normalizeRequestBody, platformRequestPathError,
   FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView,
 } from '../platform/platform-request.js';
-import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type AskAttachment, type SubTaskAction, type Urgency } from '../domain/types.js';
+import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type AskAttachment, type SubTaskAction, type TaskView, type Urgency } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
 import { TASK_DATA_TOOL_TEXT } from '../domain/task-data.js';
 import { REPLY_ONCE } from './turn-answer.js';
@@ -2617,7 +2618,12 @@ export function platformToolHandlers(
         ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}/status`) as Promise<{ items?: TodoItem[] }>)
           .then((list) => openAgentTodosNote(list.items ?? []), () => undefined)
         : undefined;
-      return `pull request requested;${replaced} ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;
+      // Pull requests of its own still in Review hold the task (SPEC §11.1): said, so its reply does not promise a Confirm here.
+      const reviews = ctx.taskId && ctx.platformRequest
+        ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}`) as Promise<Pick<TaskView, 'shipments' | 'subTaskSummaries'>>)
+          .then(pullRequestsInReviewNote, () => undefined)
+        : undefined;
+      return `pull request requested;${replaced}${reviews ? ` ${reviews}` : ''} ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;
     },
     async resolve_decision(args) {
       const t = parseTransition(args);
