@@ -960,9 +960,6 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .settings-search .settings-search-result { display:flex; flex-direction:column; gap:1px; padding:6px 10px; border-radius:8px; color:var(--ink-2); font-size:var(--fs-13); text-decoration:none; }
 .settings-search .settings-search-result:hover { background:var(--surface-2); }
 .settings-search-result .ssr-label { color:var(--ink); }
-/* A page without a rail (Profile): the field sits in its header, results drop down. */
-.settings-search.floating { position:relative; flex:0 1 240px; margin:0 0 0 auto; }
-.settings-search.floating .settings-search-results { position:absolute; z-index:30; top:calc(100% + 4px); right:0; width:min(360px, 92vw); margin:0; padding:4px; max-height:60vh; background:var(--surface); border:1px solid var(--line); border-radius:10px; box-shadow:0 8px 24px rgba(0,0,0,.12); }
 .settings-search-result .ssr-path { color:var(--ink-3); font-size:var(--fs-12); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .settings-search .settings-search-result[aria-selected="true"] { background:var(--surface-2); }
 .settings-search-empty { padding:8px 10px; color:var(--ink-3); font-size:var(--fs-12); }
@@ -975,8 +972,6 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
   .settings-search { position:sticky; left:0; z-index:1; flex:none; align-self:center; width:38px; margin:0; background:var(--paper); transition:width .15s; }
   .settings-search:focus-within, .settings-search.has-query { width:100%; }
   .settings-nav.searching { flex-wrap:wrap; overflow:visible; }
-  .profile-identity:has(.settings-search.floating) { flex-wrap:wrap; }
-  .settings-search.floating { position:relative; left:auto; flex:1 1 100%; width:auto; background:none; }
   .settings-search-results { max-height:60vh; overflow-y:auto; }
   .settings-search .settings-search-result { white-space:normal; }
 }
@@ -1008,14 +1003,12 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .project-help-callout { display:flex; gap:10px; align-items:flex-start; margin:10px 0 14px; padding:11px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface-2); color:var(--ink-2); font-size:var(--fs-12); line-height:1.5; }
 .project-help-callout b { color:var(--ink); }
 .project-help-callout .callout-mark { color:var(--accent); font-weight:700; }
-.vault-risk { display:flex; gap:10px; align-items:flex-start; margin:0 0 14px; padding:10px 12px; border:1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); border-radius:10px; background:var(--danger-weak); color:var(--ink-2); font-size:var(--fs-12); line-height:1.5; }
+.vault-risk { display:flex; gap:8px; align-items:flex-start; margin:0 0 12px; color:var(--ink-2); font-size:var(--fs-12); line-height:1.5; }
 .vault-risk b { color:var(--ink); }
 .vault-risk ul { margin:4px 0; padding-left:18px; }
 .vault-risk li + li { margin-top:3px; }
-.vault-risk-mark { flex:none; display:grid; place-items:center; width:18px; height:18px; margin-top:1px; border-radius:50%; background:var(--danger); color:#fff; font-weight:800; line-height:1; }
+.vault-risk-mark { flex:none; display:grid; place-items:center; width:16px; height:16px; margin-top:1px; border-radius:50%; background:var(--danger); color:#fff; font-size:var(--fs-11); font-weight:800; line-height:1; }
 .vault-risk .info-dot { vertical-align:-1px; }
-.vault-import-h { display:flex; align-items:center; gap:6px; margin:16px 0 2px; color:var(--ink-2); font-size:var(--fs-12h); font-weight:600; }
-.vault-import-rows { margin-bottom:14px; }
 .vault-import-rows .chip.ok { background:var(--merged-weak); color:var(--merged); border-color:transparent; }
 .vault-import-rows .conn-secret { flex:1; min-width:140px; max-width:260px; }
 .vault-policy-field { display:inline-flex; align-items:center; gap:4px; font-size:var(--fs-12); color:var(--ink-2); }
@@ -1133,7 +1126,7 @@ a.git-repo-name:hover { color:var(--accent); }
 .team-rename-form[hidden] { display:none; }
 .inline-form { display:flex; gap:7px; flex-wrap:wrap; margin-top:12px; }
 .inline-form input, .inline-form select { min-width:0; flex:1; padding:7px 9px; border:1px solid var(--line); background:var(--surface-2); border-radius:7px; }
-@media (max-width: 850px) { .responsibility-editor { grid-template-columns:1fr; } .settings-disclosure > summary span { display:none; } .settings-layout { grid-template-columns:1fr; gap:14px; } .settings-nav { position:sticky; --nav-top:0px; z-index:4; flex-direction:row; overflow-x:auto; padding:8px 0; border:0; border-bottom:1px solid var(--line); background:var(--paper); } .settings-nav > span { display:none; } .settings-nav a { white-space:nowrap; } .settings-nav a::before { display:none; } .tabs ~ * .settings-nav { --nav-top:calc(23px + 1.5 * var(--fs-14) + 1px); } }
+@media (max-width: 850px) { .responsibility-editor { grid-template-columns:1fr; } .settings-disclosure > summary span { display:none; } .settings-layout { grid-template-columns:1fr; gap:14px; } .settings-nav { position:sticky; --nav-top:0px; z-index:4; flex-direction:row; overflow-x:auto; padding:8px 0; border:0; border-bottom:1px solid var(--line); background:var(--paper); } .settings-nav > span { display:none; } .settings-nav a { flex:none; white-space:nowrap; } .settings-nav a::before { display:none; } .tabs ~ * .settings-nav { --nav-top:calc(23px + 1.5 * var(--fs-14) + 1px); } }
 @media (max-width: 560px) { .project-form-grid { grid-template-columns:1fr; } .project-form-grid .form-row.wide { grid-column:auto; } .new-repository-identity { grid-template-columns:1fr; } .new-repository-slash { display:none; } }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
@@ -1161,7 +1154,6 @@ a.git-repo-name:hover { color:var(--accent); }
 /* A chip that takes you where it is fixed (Profile → Browser's “No Authorizer chosen” → My Authorizer). */
 button.chip.chip-link { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
 button.chip.chip-link:hover, button.chip.chip-link:focus-visible { color: var(--accent); border-color: var(--accent); }
-.personal-section.flash { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; transition: outline-color .6s; }
 /* A step under way (a pull request approved, landing): a pulsing dot says it is moving. */
 .chip.live::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 5px; vertical-align: 1px;
   border-radius: 50%; background: currentColor; animation: pulse 1.4s ease-in-out infinite; }
@@ -2528,6 +2520,8 @@ pre.term-screen:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(-
    floating surface only guides the user to the existing first-party controls. */
 body:has(#tf-page, .ck-compose) .hosted-onboarding { display: none; }
 .hosted-onboarding { position: fixed; z-index: 60; right: 22px; bottom: 20px; width: min(390px, calc(100vw - 28px)); }
+/* A short settings pane still scrolls clear of the open guide. */
+body:has(.hosted-onboarding .onboarding-card) .organization-settings { padding-bottom: min(720px, calc(100vh - 82px)); }
 .onboarding-card {
   max-height: min(720px, calc(100vh - 82px)); overflow-y: auto;
   border: 1px solid var(--line-strong); border-radius: 14px; padding: 18px;
@@ -2933,7 +2927,8 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .policy-acceptance .mono { font-size:var(--fs-10); color:var(--ink-3); }
 
 /* profile page */
-.profile-page { max-width: 720px; }
+.profile-page:not(.organization-settings) { max-width: 720px; }
+@media (min-width: 561px) { .profile-page .settings-pane .setting-label { width: 190px; } }
 .data-export-card { display:grid; grid-template-columns:44px minmax(0,1fr) auto; gap:14px; align-items:center; }
 .data-export-mark { width:42px; height:50px; border:1px solid var(--line-strong); border-radius:5px 10px 5px 5px; display:grid; place-items:center; position:relative; color:var(--ink-2); background:var(--surface-2); }
 .data-export-mark span { font:700 var(--fs-11)/1 ui-monospace,SFMono-Regular,Consolas,monospace; letter-spacing:-1px; }
@@ -2941,12 +2936,12 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .data-export-copy .task-sub { margin:4px 0; line-height:1.45; }
 .data-export-note { margin:0; color:var(--ink-3); font-size:var(--fs-11); line-height:1.4; }
 @media (max-width: 620px) { .data-export-card { grid-template-columns:44px 1fr; } .data-export-card > .btn { grid-column:1 / -1; width:100%; } }
-.profile-identity { display: flex; align-items: center; gap: 16px; margin: 4px 0 20px; }
+.profile-identity { display: flex; align-items: center; gap: 12px; margin: 0 0 20px; }
 .profile-identity .page-title { margin: 0; }
 .profile-avatar {
-  width: 56px; height: 56px; border-radius: 50%; flex: none;
+  width: 40px; height: 40px; border-radius: 50%; flex: none;
   background: linear-gradient(135deg, var(--accent), #8a6cf0); color: #fff;
-  display: grid; place-items: center; font-size: 22px; font-weight: 700; overflow: hidden;
+  display: grid; place-items: center; font-size: 17px; font-weight: 700; overflow: hidden;
 }
 .profile-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .profile-name { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
@@ -3004,7 +2999,8 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .git-identity-dialog textarea { width: 100%; resize: vertical; }
 @media (max-width: 560px) {
   /* A phone's Profile uses the screen's width: its cards are ruled sections, not boxes inside the page's margin. */
-  .profile-page > .card { padding: 14px 0; border-width: 1px 0 0; border-radius: 0; background: none; }
+  .profile-page .settings-pane > .card { padding: 14px 0; border-width: 1px 0 0; border-radius: 0; background: none; }
+  .profile-page .settings-pane > .settings-section-title + .card { padding-top: 0; border-top: 0; }
   .profile-row-action { align-items: flex-start; }
   .profile-row-control { flex-wrap: wrap; }
   .profile-row-value { max-width: 100%; }
@@ -4742,13 +4738,10 @@ html[data-theme="dark"] .github-signin-btn:active,
 .vault-grant-policies select { max-width: 120px; font-size: var(--fs-11); }
 .vault-grant-empty { display: block; padding: 18px 4px; color: var(--ink-3); font-size: var(--fs-12); text-align: center; }
 .vault-grant-actions { display: flex; gap: 8px; justify-content: flex-end; }
-.vault-manage-button {
-  width: 100%; justify-content: flex-start; gap: 10px; margin-bottom: 14px; padding: 10px 12px;
-}
-.vault-manage-button > svg:first-child { color: var(--accent); }
-.vault-manage-button > span:first-of-type { flex: 1; text-align: left; }
-.vault-manage-count { color: var(--ink-3); font-size: var(--fs-12); font-weight: 500; }
-.vault-manage-button .vm-chevron { color: var(--ink-3); font-size: 16px; line-height: 1; }
+/* Items opens the whole vault: a row like the ones around it. */
+.vault-manage-button { width: 100%; border: 0; background: none; font: inherit; text-align: left; cursor: pointer; }
+.vault-manage-button:disabled { cursor: default; }
+.vault-manage-count { color: var(--ink-3); font-size: var(--fs-13); }
 
 /* The vault manager: a table whose head is Select all + column names, and the
    bulk bar once something is ticked. One grid template keeps head and rows in line. */
@@ -4844,8 +4837,6 @@ html[data-theme="dark"] .github-signin-btn:active,
    strip the native chrome that would otherwise show through the 15px dot. */
 .info-dot { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; padding: 0; border: 0; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: var(--fs-10); font-family: inherit; line-height: 1; cursor: pointer; user-select: none; }
 .info-dot:hover { color: var(--accent); }
-.vault-custom summary { color: var(--ink-2); font-size: var(--fs-13); }
-.vault-custom summary:hover { color: var(--ink); }
 .totp-secret-control { position: relative; min-width: 0; }
 .totp-secret-control .vi-totp-input { box-sizing: border-box; width: 100%; transition: padding-right .14s ease; }
 .totp-secret-control.has-qr .vi-totp-input { padding-right: 136px; }
@@ -5320,8 +5311,6 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .payment-restrictions summary { font-size: var(--fs-12); color: var(--ink-3); cursor: pointer; margin-bottom: 6px; }
 .task-payments :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-.payment-add-card > summary { cursor: pointer; font-size: var(--fs-13); font-weight: 600; padding: 8px 0; }
-
 /* Resource decisions share one compact list; saving a row never replaces its siblings. */
 .resource-review-heading { display:flex; align-items:baseline; gap:10px; margin:12px 0 4px; }
 .resource-review-list { border-top:1px solid var(--line); }
@@ -5459,6 +5448,7 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .grant-continue[hidden] { display: none; }
 .grant-msg { min-height: 16px; margin: 8px 0 0; color: var(--danger); font-size: var(--fs-12); }
 .app-grant-row .task-sub { margin: 2px 0 0; }
+.app-grant-row > .btn { flex: none; }
 .app-token-new:empty { display: none; }
 .app-token-form, .app-token-once { display: grid; gap: 8px; margin: 10px 0; }
 .app-token-value { display: flex; gap: 6px; }
@@ -5850,12 +5840,66 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .setting-sep { color:var(--ink-3); }
 .setting-warn { color:var(--warn); }
 .setting-actions { flex:none; display:flex; align-items:center; gap:6px; }
+.setting-actions > .icon-btn svg { width:15px; height:15px; }
 /* A password store's items waiting to be written back: their own line under its row, never squeezed beside its actions. */
 .setting-row:has(> .conn-pending) { flex-wrap:wrap; }
 .conn-pending { flex-basis:100%; display:flex; flex-direction:column; gap:6px; padding-left:164px; font-size:var(--fs-13); }
 .conn-pending > span { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
 @media (max-width: 720px) { .conn-pending { padding-left:0; } }
 .setting-row.danger .setting-label { color:var(--danger); }
+/* A row that folds (foldRow): what it is, what matters about it now, › — its details and actions inside. */
+.setting-rows > * + :is(.fold-row, .setting-rows, .vault-manage-button), .setting-rows > .fold-row + * { border-top:1px solid var(--line); }
+.setting-rows > * + .setting-rows:empty { border-top:0; }
+.fold-row > summary { cursor:pointer; list-style:none; }
+.fold-row > summary::-webkit-details-marker { display:none; }
+.fold-row > summary::after, .vault-manage-button::after { content:'›'; flex:none; width:10px; color:var(--ink-3); font-size:18px; line-height:1; text-align:center; transition:transform .15s; }
+.fold-row[open] > summary::after { transform:rotate(90deg); }
+.fold-row > summary:hover > .fold-name, .vault-manage-button:hover:not(:disabled) > .fold-name { color:var(--accent); }
+.fold-name { flex:1 1 auto; min-width:0; display:flex; align-items:center; gap:6px; color:var(--setting-label); font-size:var(--setting-label-size); font-weight:var(--setting-label-weight); }
+.fold-name > svg { flex:none; }
+.fold-value { flex:0 1 auto; min-width:0; display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:2px 10px; font-size:var(--fs-13); text-align:right; }
+.fold-value:empty { display:none; }
+.fold-value > * { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.fold-name > .mono { white-space:nowrap; }
+.fold-note { max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.fold-inside { margin:0 0 10px 5px; padding-left:14px; border-left:2px solid var(--line); }
+.fold-inside > .setting-row, .fold-inside .app-account > .setting-row { min-height:38px; }
+.fold-actions { display:flex; flex-wrap:wrap; gap:6px; padding:6px 0 0; }
+@media (max-width:560px) { .fold-row > summary, .fold-plain, .vault-manage-button { flex-wrap:nowrap; } .fold-note, .card-cap { display:none; } }
+/* A card's own add action sits at the right of its heading; what it opens comes right under it. */
+.card.has-add { position:relative; }
+.card.has-add > .section-h:first-child { display:flex; align-items:center; gap:4px; min-height:30px; margin-right:120px; }
+.card-add > summary, .card-add-link { position:absolute; top:16px; right:16px; }
+.card-add > summary { display:inline-flex; align-items:center; padding:5px 10px; border:1px solid var(--btn-line, var(--line)); border-radius:999px; color:var(--ink); font-size:var(--fs-13); font-weight:600; list-style:none; cursor:pointer; }
+.card-add > summary::-webkit-details-marker { display:none; }
+.card-add > summary:hover { background:var(--surface-2); }
+.card-add[open] > summary { color:var(--ink-3); }
+.card-add[open] { padding:4px 0 14px; }
+@media (max-width:560px) {
+  .profile-page :is(.card-add > summary, .card-add-link) { right:0; }
+  .profile-page .settings-section-title + .card :is(.card-add > summary, .card-add-link) { top:0; }
+}
+@media (pointer:coarse) {
+  .card-add > summary { min-height:var(--tap); }
+  .card.has-add > .section-h:first-child { min-height:var(--tap); }
+}
+.pay-line { min-height:32px; }
+/* Connected apps: the field that connects one more sits beside the heading. */
+.apps-card { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,240px); align-items:center; gap:0 12px; }
+.apps-card > .section-h { margin:0; }
+.apps-card > div:not(.section-h) { display:contents; }
+.apps-card .mcp-picker { margin:0; }
+.apps-card .mcp-menu { left:auto; width:min(340px, 80vw); }
+.apps-card .connected-app-list { grid-column:1 / -1; margin-top:10px; }
+.app-account + .app-account { border-top:1px solid var(--line); }
+.app-account .setting-label { flex-direction:column; align-items:flex-start; gap:0; width:190px; min-width:0; }
+.app-account-note { font-size:var(--fs-12); font-weight:400; }
+.app-account > .fold-row > summary { min-height:32px; }
+.app-uses .fold-name { font-weight:400; color:var(--ink-2); }
+.app-uses .setting-row { min-height:32px; padding:2px 0; }
+.app-use { flex-wrap:nowrap; }
+.app-use-title { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink-2); }
+@media (max-width:560px) { .apps-card { grid-template-columns:minmax(0,1fr); gap:8px; } .app-account .setting-label { width:100%; } }
 .card > .section-h + .setting-rows { margin-top:-4px; }
 @media (max-width:560px) {
   .setting-row { flex-wrap:wrap; gap:4px 12px; padding:8px 0; }
@@ -5883,15 +5927,6 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 :where(.card, .modal-card) :where(input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="file"], [type="hidden"]), select, textarea):focus { border-color:var(--accent); }
 .btn.ghost { border-color:transparent; background:none; }
 .btn.ghost:hover { background:var(--surface-2); border-color:var(--line); }
-/* Profile: GitHub accounts sit inside their setting row, unboxed. */
-.profile-github-row { align-items:flex-start; }
-.profile-github-row > .setting-label { min-height:32px; }
-.profile-github { flex:1; min-width:0; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; }
-.profile-github .github-account-list { flex-basis:100%; gap:0; margin:0; }
-.profile-github .github-account-list:empty { display:none; }
-.profile-github .github-account-row { min-height:36px; padding:2px 0; border:0; border-radius:0; background:none; }
-.profile-github .github-account-row b { font-size:var(--fs-13); }
-.profile-github > .card { flex-basis:100%; }
 .notify-grid input[type="checkbox"] { width:15px; height:15px; margin:0; accent-color:var(--accent); cursor:pointer; }
 .notify-grid input[type="checkbox"]:disabled { cursor:not-allowed; }
 .notify-head span[title] { cursor:help; }
@@ -5941,10 +5976,10 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .workflow-line .setting-value > b { flex:none; white-space:nowrap; }
 #accounts-card .section-h + .account-add { margin-top:0; }
 /* Inline disclosures share one chevron instead of the browser triangle. */
-:is(.payment-add-card, .pay-stripe, .pay-cardholder, .payment-restrictions, .vault-custom, .authorization-role) > summary { display:flex; align-items:center; gap:8px; list-style:none; cursor:pointer; font-weight:600; padding:6px 0; }
-:is(.payment-add-card, .pay-stripe, .pay-cardholder, .payment-restrictions, .vault-custom, .authorization-role) > summary::-webkit-details-marker { display:none; }
-:is(.payment-add-card, .pay-stripe, .pay-cardholder, .payment-restrictions, .vault-custom, .authorization-role) > summary::before { content:'›'; display:inline-block; width:10px; color:var(--ink-3); font-size:17px; line-height:1; transition:transform .15s; }
-:is(.payment-add-card, .pay-stripe, .pay-cardholder, .payment-restrictions, .vault-custom, .authorization-role)[open] > summary::before { transform:rotate(90deg); }
+:is(.pay-cardholder, .payment-restrictions, .authorization-role) > summary { display:flex; align-items:center; gap:8px; list-style:none; cursor:pointer; font-weight:600; padding:6px 0; }
+:is(.pay-cardholder, .payment-restrictions, .authorization-role) > summary::-webkit-details-marker { display:none; }
+:is(.pay-cardholder, .payment-restrictions, .authorization-role) > summary::before { content:'›'; display:inline-block; width:10px; color:var(--ink-3); font-size:17px; line-height:1; transition:transform .15s; }
+:is(.pay-cardholder, .payment-restrictions, .authorization-role)[open] > summary::before { transform:rotate(90deg); }
 
 /* A task's own command: one folded row under the task's settings. */
 .tf-command > summary { cursor:pointer; color:var(--ink-2); font-size:var(--fs-13); padding:4px 0; list-style:none; }
@@ -6802,68 +6837,58 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 .approval-request.elicitation .ask-form { margin-top: 4px; }
 .approval-request-actions .elicitation-policy { display: inline-flex; align-items: center; gap: 2px; }
 
-/* ── Profile → Personal (wiki features/personal-items) ─────────────────── */
-#profile-personal .personal-section + .personal-section { margin-top: 14px; }
-#profile-personal .personal-row .setting-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-#profile-personal .personal-row .setting-label svg { flex: none; }
-#profile-personal .personal-row .setting-label,
-#profile-personal .personal-avatars .setting-label { width: 190px; }
+/* ── Profile → Vault & payments, Browser & computer (wiki features/personal-items) ─────────────────── */
+.profile-page .personal-row .setting-label svg { flex: none; }
+.profile-page .personal-row > .setting-label { width: 190px; }
 /* A browser's row has no value column: its name and detail take the free width (the full detail is also its tooltip). */
-#profile-personal .browser-row .setting-label { width: auto; flex: 1 1 auto; }
-#profile-personal .browser-row .setting-value:empty { display: none; }
-#profile-personal .personal-what { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
-#profile-personal .personal-name,
-#profile-personal .personal-sites > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-#profile-personal .personal-sites { display: flex; flex-wrap: wrap; gap: 2px 4px; font-size: var(--fs-12); font-weight: normal; }
-#profile-personal .personal-row .setting-value { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.profile-page .browser-row .setting-label { width: auto; flex: 1 1 auto; }
+.profile-page .browser-row .setting-value:empty { display: none; }
+.profile-page .personal-what { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+.profile-page .personal-name,
+.profile-page .personal-sites > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.profile-page .personal-sites { display: flex; flex-wrap: wrap; gap: 2px 4px; font-size: var(--fs-12); font-weight: normal; }
+.profile-page .personal-row .setting-value { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 /* A phone: the item's name on its line, who sees it and its buttons on the next. */
 @media (max-width:560px) {
-  #profile-personal .personal-row .setting-label, #profile-personal .personal-avatars .setting-label { width: 100%; }
-  #profile-personal .personal-row { flex-wrap: wrap; }
+  .profile-page .personal-row > .setting-label { width: 100%; }
 }
-#profile-personal .personal-select { font-size: var(--fs-12); padding: 2px 4px; width: auto; max-width: 14rem; }
-#profile-personal .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
-#profile-personal .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }
-#profile-personal .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
-/* A card's note and "Only these merchants" (wiki features/payments § Card notes): one compact line. */
-.card-rules { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; flex-basis: 100%; min-width: 0; }
-.card-rules input { font-size: var(--fs-12); padding: 2px 6px; min-width: 0; }
-.card-rules .card-note-input { flex: 2 1 12rem; max-width: 22rem; }
-.card-rules .card-lock-input { flex: 1 1 9rem; max-width: 16rem; }
-.card-rules.task-sub { gap: 8px; margin-top: 2px; }
+.profile-page .personal-select { font-size: var(--fs-12); padding: 2px 4px; width: auto; max-width: 14rem; }
+.profile-page .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.profile-page .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }
+.profile-page .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
+/* A card's note and "Only these merchants" for someone who may not edit them (wiki features/payments § Card notes). */
+.card-rules { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 2px; min-width: 0; }
 .card-rules .card-note-text { font-style: italic; overflow-wrap: anywhere; }
-/* Profile → Personal → Browser, and the cards a person's browser raises: the agents' gold is their Chrome tab group's. */
-#profile-personal .personal-browser .presence-dot { display: inline-block; margin-right: 8px; flex: none; }
-#profile-personal .personal-browser .presence-dot.on { background: var(--merged); }
-#profile-personal .personal-browser .setting-label:has(.presence-dot) { display: flex; align-items: center; }
-#profile-personal .browser-site .setting-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#profile-personal .browser-toggle { width: 26px; height: 26px; min-width: 26px; min-height: 26px; padding: 0; border-radius: 6px; font-size: var(--fs-12); line-height: 1; color: var(--ink-3); display: inline-grid; place-items: center; }
-#profile-personal .browser-toggle[aria-pressed="true"] { background: color-mix(in srgb, #f9ab00 22%, var(--surface)); border-color: #f9ab00; color: var(--ink); }
-#profile-personal .browser-log summary { cursor: pointer; padding: 8px 0; color: var(--ink-2); }
-#profile-personal .browser-log-row, .scope-autonomy .browser-log-row { display: grid; grid-template-columns: 5.5rem 3rem 1fr auto; gap: 8px; align-items: center; padding: 3px 0; font-size: var(--fs-12); }
+/* Profile → Browser & computer, and the cards a person's browser raises: the agents' gold is their Chrome tab group's. */
+.profile-page .personal-browser .presence-dot { display: inline-block; margin-right: 8px; flex: none; }
+.profile-page .personal-browser .presence-dot.on { background: var(--merged); }
+.profile-page .personal-browser .setting-label:has(.presence-dot) { display: flex; align-items: center; }
+.profile-page .browser-site .setting-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-page .browser-toggle { width: 26px; height: 26px; min-width: 26px; min-height: 26px; padding: 0; border-radius: 6px; font-size: var(--fs-12); line-height: 1; color: var(--ink-3); display: inline-grid; place-items: center; }
+.profile-page .browser-toggle[aria-pressed="true"] { background: color-mix(in srgb, #f9ab00 22%, var(--surface)); border-color: #f9ab00; color: var(--ink); }
+.profile-page .browser-log-row, .scope-autonomy .browser-log-row { display: grid; grid-template-columns: 5.5rem 3rem 1fr auto; gap: 8px; align-items: center; padding: 3px 0; font-size: var(--fs-12); }
 .approval-request.browser-ask { box-shadow: inset 3px 0 0 #f9ab00; }
-#profile-personal .personal-add-row input { flex: 1; min-width: 120px; }
+.profile-page .personal-add-row input { flex: 1; min-width: 120px; }
 /* My computer: the browsing relay (wiki features/browsing-relay) */
 /* This app → Route agents’ browsing through this computer: its label on one line where it fits */
 #app-relay-row > .setting-label { width: auto; flex: 0 1 auto; }
-#profile-personal .relay-dot { flex: none; width: 8px; height: 8px; margin-left: 3px; border-radius: 50%; background: var(--line-strong); }
-#profile-personal .relay-log-table .relay-refused { color: var(--danger); }
-#profile-personal .relay-dot.on { background: var(--merged); box-shadow: 0 0 0 3px var(--merged-weak); }
-#profile-personal :is(.relay-log, .relay-history) { margin-top: 6px; }
-#profile-personal .relay-note { margin: 2px 0 4px; font-size: var(--fs-12); overflow-wrap: anywhere; }
-#profile-personal .relay-update { color: var(--danger); }
-#profile-personal :is(.relay-log, .relay-history) > summary { cursor: pointer; font-size: var(--fs-12); color: var(--ink-2); padding: 4px 0; }
-#profile-personal :is(.relay-log-table, .relay-history-table) { width: 100%; border-collapse: collapse; font-size: var(--fs-12); table-layout: fixed; }
-#profile-personal :is(.relay-log-table, .relay-history-table) th { text-align: left; font-weight: 500; color: var(--ink-3); padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); }
-#profile-personal :is(.relay-log-table, .relay-history-table) td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#profile-personal .relay-log-table th:first-child { width: 46%; }
-#profile-personal .relay-history-table th:first-child { width: 28%; }
-#profile-personal .relay-log-table .relay-host { font-family: var(--mono, ui-monospace, monospace); }
-@media (prefers-reduced-motion: no-preference) { #profile-personal .relay-dot.on { transition: box-shadow .3s; } }
-/* Password managers linked live (Profile → Personal and the Passwords page) */
+.profile-page .relay-dot { flex: none; width: 8px; height: 8px; margin-left: 3px; border-radius: 50%; background: var(--line-strong); }
+.profile-page .relay-log-table .relay-refused { color: var(--danger); }
+.profile-page .relay-dot.on { background: var(--merged); box-shadow: 0 0 0 3px var(--merged-weak); }
+.profile-page .relay-note { margin: 2px 0 4px; font-size: var(--fs-12); overflow-wrap: anywhere; }
+.profile-page .relay-update { color: var(--danger); }
+.profile-page :is(.relay-log-table, .relay-history-table) { width: 100%; border-collapse: collapse; font-size: var(--fs-12); table-layout: fixed; }
+.profile-page :is(.relay-log-table, .relay-history-table) th { text-align: left; font-weight: 500; color: var(--ink-3); padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); }
+.profile-page :is(.relay-log-table, .relay-history-table) td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.profile-page .relay-log-table th:first-child { width: 46%; }
+.profile-page .relay-history-table th:first-child { width: 28%; }
+.profile-page .relay-log-table .relay-host { font-family: var(--mono, ui-monospace, monospace); }
+@media (prefers-reduced-motion: no-preference) { .profile-page .relay-dot.on { transition: box-shadow .3s; } }
+/* Password managers linked live (Profile and Settings → Vault & payments) */
 /* The shared 6px gap: an ⓘ's 24px target reaches 4.5px past its mark (Target sizes, above). */
+.manager-link-row > .setting-label { width: auto; }
 .manager-link-row .setting-actions { display: inline-flex; flex-wrap: wrap; align-items: center; }
-.manager-link-form .manager-form-row { display: flex; gap: 8px; flex-wrap: wrap; padding: 8px 0; }
+.manager-link-form .manager-form-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 0; }
 .manager-link-form .manager-form-row input { flex: 1; min-width: 140px; }
 .manager-picker { width: min(560px, calc(100vw - 28px)); max-height: min(640px, calc(100vh - 28px)); display: grid; grid-template-rows: auto auto 1fr; gap: 10px; }
 .manager-picker .pm-results { overflow: auto; min-height: 0; }
@@ -7387,7 +7412,7 @@ a.ask-always-item { text-decoration: none; }
 .autonomy-pane .setting-value { flex-wrap: wrap; }
 .autonomy-table { display: grid; grid-template-columns: max-content max-content; gap: 4px 16px; align-items: center; padding: 6px 0 2px; }
 .autonomy-table select, .autonomy-exceptions select { padding: 3px 8px; }
-.autonomy-exceptions .setting-row { min-height: 0; }
+.autonomy-exceptions .fold-inside .setting-row { min-height: 0; }
 .autonomy-add-site { width: 100%; min-width: 0; box-sizing: border-box; } /* inside its 152-px label column, never over the selects beside it */
 .autonomy-customized { color: var(--ink-3); font-size: var(--fs-12h); margin-left: 6px; }
 .autonomy-pane details > summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-12h); padding: 4px 0; }
@@ -7395,10 +7420,23 @@ a.ask-always-item { text-decoration: none; }
 .autonomy-pane .autonomy-more > details[open] { flex-basis: 100%; }
 [data-row="autonomy"] select { max-width: 240px; } /* Autonomy [Same as mine ▾]: one short choice */
 /* Stop all: the button at the pane's top; stopped, one line with Resume (and one banner on every page). */
-.autonomy-head { display: flex; align-items: center; gap: 6px; }
+.settings-section-title:has(.autonomy-stop-slot) > div { display: flex; align-items: center; gap: 6px; }
 .autonomy-stop-slot { margin-left: auto; }
+/* Authorizer: one line per organization: who decides for you there, and what you approve. */
+.authorizer-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 4px 14px; align-items: center; min-height: 42px; border-top: 1px solid var(--line); font-size: var(--fs-13); }
+.authorizer-row > * { min-width: 0; overflow-wrap: anywhere; }
+.authorizer-row > b { font-size: var(--setting-label-size); font-weight: var(--setting-label-weight); color: var(--setting-label); }
+.authorizer-head { min-height: 32px; border-top: 0; color: var(--ink-3); font-size: var(--fs-12); }
+.authorizer-row .ab-slot { gap: 6px; margin-left: 0; margin-right: 6px; }
+.personal-authorizers > .auto-approvals { margin-top: 0; border-top: 1px solid var(--line); }
+@media (max-width: 560px) {
+  .authorizer-head { display: none; }
+  .authorizer-row { grid-template-columns: minmax(0, 1fr); padding: 8px 0; }
+  .authorizer-row > [data-column] { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .authorizer-row > [data-column]::before { content: attr(data-column); min-width: 118px; color: var(--ink-3); font-size: var(--fs-12); }
+}
 .autonomy-stop { display: inline-flex; align-items: center; gap: 6px; }
-#profile-personal .autonomy-paused .personal-sites { white-space: normal; overflow: visible; text-overflow: clip; }
+.profile-page .autonomy-paused .personal-sites { white-space: normal; overflow: visible; text-overflow: clip; }
 .autonomy-stopped { display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin: 4px 0 6px; border-radius: 8px; background: var(--danger-weak); color: var(--danger); font-size: var(--fs-13); }
 .autonomy-stopped > span { flex: 1; color: var(--ink-1); }
 .autonomy-stopped .setting-muted { color: var(--ink-2); }

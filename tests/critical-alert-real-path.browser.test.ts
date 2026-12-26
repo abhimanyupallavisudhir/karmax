@@ -311,7 +311,7 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
       await a.page.locator('[data-notify-test="critical"]').waitFor();
       if (shots) {
         await a.page.locator('.account-link').first().waitFor();
-        await a.page.locator('#notifications').screenshot({ path: `${shots}/linked-accounts.png` });
+        await a.page.locator('#notifications-card').screenshot({ path: `${shots}/linked-accounts.png` });
       }
       const soundsBefore = await sounds(a.page);
       await a.page.locator('[data-notify-test="critical"]').click();

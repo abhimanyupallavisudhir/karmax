@@ -154,19 +154,19 @@ it('shows what each approver has left to approve spending, wherever they show', 
 
     await step('Profile: your own row, and your Authorizer', async () => {
       await setPersonalAvatar(g.store, ada.id, org, treasurer.id);
-      await page.goto(`${g.url}/profile`);
-      const mine = page.locator('#profile-personal [data-personal="avatars"]');
+      await page.goto(`${g.url}/profile#autonomy`);
+      const mine = page.locator('.personal-authorizers');
       await expect.poll(() => mine.locator(`.ab-slot[data-ab="avatar:${treasurer.id}"] .ab-pill`).innerText(), { timeout: 10_000 }).toBe('$10.00');
-      const auto = page.locator('#profile-personal [data-personal="auto-approve"]');
-      await expect.poll(() => auto.locator('.ab-pill').innerText()).toBe('+$');
-      await shoot(page, 'profile', '#profile-personal [data-personal="avatars"]');
+      const auto = mine.locator(`.ab-slot[data-ab="user:${ada.id}"]`);
+      await expect.poll(() => auto.innerText()).toMatch(/Any amount\s*\+\$/);
+      await shoot(page, 'profile', '.personal-authorizers');
       // An Owner sets herself a budget: it limits only what is approved automatically.
       await auto.locator('.ab-pill').click();
       await page.locator('.ab-pop .ab-topup-amount').fill('25');
       await page.locator('.ab-pop .ab-topup button[type="submit"]').click();
       await expect.poll(() => auto.locator('.ab-pill').innerText()).toBe('$25.00');
       expect(await auto.locator('.ab-pill').getAttribute('title')).toMatch(/left to approve automatically/);
-      await shoot(page, 'profile-auto', '#profile-personal [data-personal="auto-approve"]');
+      await shoot(page, 'profile-auto', '.personal-authorizers');
     });
     expect(errors).toEqual([]);
   } finally {

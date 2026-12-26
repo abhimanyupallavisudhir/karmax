@@ -101,7 +101,7 @@ const browserView = async () => (await desktop<Record<string, any>>('browsers'))
 
 /** For a recording: the app's Profile → Browser, which lists tavya's browser once it is connected. */
 async function showBrowsers() {
-  await page.goto(`${g.url}/profile`);
+  await page.goto(`${g.url}/profile#browser`);
   const box = page.locator('[data-personal="browser"]');
   await box.locator('.personal-row').first().waitFor({ timeout: 10_000 }).catch(() => {});
   await box.scrollIntoViewIfNeeded().catch(() => {});
@@ -198,7 +198,7 @@ describe.skipIf(!runnable)('tavya’s browser from the desktop app', () => {
     expect(await browserView()).toMatchObject({ enabled: false, checked: false, label: ITEM });
     if (PACE) {
       // The app on Profile, where the person's browsers are listed: tavya's browser appears there once it connects.
-      await page.goto(`${g.url}/profile`);
+      await page.goto(`${g.url}/profile#browser`);
       await page.locator('[data-personal="browser"]').scrollIntoViewIfNeeded().catch(() => {});
       await pause();
     }

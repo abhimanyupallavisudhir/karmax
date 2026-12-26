@@ -18,7 +18,7 @@ const { decodeTotpQrImage, parseTotpQrPayload } = qrContext.globalThis.TotpQr!;
 
 describe('manual TOTP entry', () => {
   it('starts folded and names every accepted TOTP source in the box itself', () => {
-    expect(app).toContain('<details class="vault-custom">');
+    expect(app).toContain('<details class="vault-custom card-add">');
     expect(app).toContain("['totp', 'TOTP seed', 'Base32, an otpauth:// link, or paste an image of the QR code']");
     expect(app).toContain('data-field="totp" type="password" autocomplete="off"${tip ? ` placeholder="${esc(tip)}"` : \'\'}');
   });

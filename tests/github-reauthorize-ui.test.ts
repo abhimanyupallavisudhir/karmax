@@ -71,17 +71,18 @@ describe('GitHub re-authorization affordance', () => {
         accounts: [{ id: 'a1', login: 'octo', active: true }, { id: 'a2', login: 'second', active: false }] };
       if (method === 'POST' && path === '/api/organizations/o/github/authorize') return { url: 'https://github.test/authorize' };
       return undefined;
-    }, '.github-account-row');
+    }, '.profile-github-account');
     // GitHub answers 204, so the browser records the navigation but stays on the page.
     const toGithub: string[] = [];
     await ui.page.route('https://github.test/**', (route) => { toGithub.push(route.request().url()); return route.fulfill({ status: 204 }); });
-    const rows = ui.page.locator('#profile-github .github-account-row');
-    expect(await rows.locator('.github-account-label').allInnerTexts()).toEqual(['octo\nActive', 'second']);
+    const rows = ui.page.locator('#profile-github .profile-github-account');
+    expect((await rows.locator('summary').allInnerTexts()).map((text) => text.split(/\s+/).filter(Boolean).join(' '))).toEqual(['octo Active', 'second']);
+    for (const n of [0, 1]) await rows.nth(n).locator('summary').click();
     // Only an inactive account offers Use; the old single-identity button is gone.
-    expect(await rows.nth(0).locator('button').allInnerTexts()).toEqual(['Reconnect', 'Custom identity', 'Token', '']);
-    expect(await rows.nth(1).locator('button').allInnerTexts()).toEqual(['Use', 'Reconnect', 'Custom identity', 'Token', '']);
+    expect(await rows.nth(0).locator('button').allInnerTexts()).toEqual(['Reconnect', 'Custom identity', 'Token', 'Disconnect']);
+    expect(await rows.nth(1).locator('button').allInnerTexts()).toEqual(['Use', 'Reconnect', 'Custom identity', 'Token', 'Disconnect']);
     expect(await ui.page.locator('#authorize-github, #user-authorize-github').count()).toBe(0);
-    expect(await ui.page.locator('#profile-github .github-add').innerText()).toBe('Add new GitHub account');
+    expect(await ui.page.locator('#profile-github .github-add').innerText()).toBe('Add account');
 
     await rows.nth(1).getByRole('button', { name: 'Reconnect' }).click();
     await expect.poll(() => toGithub).toEqual(['https://github.test/authorize']);

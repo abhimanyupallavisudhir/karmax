@@ -1,7 +1,7 @@
 /**
  * `tavya personal`: your own logins, keys and payment cards, usable in every
  * organization you belong to, and the Authorizer deciding for them (wiki features/personal-items).
- * The same routes as Profile → Personal.
+ * The same routes as Profile → Vault & payments and Browser & computer.
  */
 import type { Api } from '../api.js';
 import { CliError, EXIT, readStdin, table, type Output } from '../util.js';
@@ -217,7 +217,7 @@ export async function personal(api: Api, args: string[], out: Output, flags: Rec
 interface ManagerLink { id: string; kind: string; label: string; createdAt: number; bitwarden?: { organizationId: string; region: string } }
 interface RemoteItem { ref: string; title: string; type: string; vault?: string; websites?: string[] }
 
-/** `tavya personal managers …`: the same routes as Profile → Personal → Password managers. */
+/** `tavya personal managers …`: the same routes as Profile → Vault & payments → password managers. */
 async function managers(api: Api, args: string[], out: Output, flags: Record<string, any>): Promise<void> {
   const [action = 'list', ...rest] = args;
   if (action === 'list' || action === 'ls') {

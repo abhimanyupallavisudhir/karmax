@@ -6,7 +6,7 @@
 // shown on the task's Status card as one ask card: what · where · how much ·
 // why, Allow once · Deny · Always ▾ for the person, never to anyone else.
 // With KARMAX_SHOTS=<dir>: every card at desktop 1280 and phone 390, plus
-// Profile → Autonomy, Profile → Personal and Connections.
+// Profile → Autonomy, Profile → Vault & payments and Connections.
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -81,7 +81,7 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
   const account = (fields: Partial<ServiceConnection>) => ({ status: 'active', organizationId: org, ownerId: ada.id, createdAt: Date.now(), ...fields }) as ServiceConnection;
   const gmail = account({ id: 'conn_gmail', label: 'ada@acme.test', toolkit: 'gmail' });
   const notion = account({ id: 'conn_notion', label: 'Ada’s Notion', toolkit: 'mcp:mcp.notion.example', mcp: { type: 'http', url: 'https://mcp.notion.example/mcp' } as never });
-  // Kept as her accounts are (Profile → Personal lists them).
+  // Kept as her accounts are (Profile → Vault & payments lists them).
   for (const c of [gmail, notion]) await g.store.kvSet(`${CONNECTION_PREFIX}${c.id}`, JSON.stringify({ ...c, projectIds: [], sharing: { visibility: 'organization' } }));
   expect(await apps.call({ ...where, account: gmail, tool: 'GMAIL_SEND_EMAIL',
     args: { recipient_email: 'events@venue.example', subject: 'Booking for 14 March', body: 'Hello' } })).toHaveProperty('waiting');
@@ -187,7 +187,7 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
       expect(status.items.filter((item) => item.shortcuts)).toEqual([]);
       await other.context.close();
     }
-    await step(`Profile → Autonomy, Personal, Connections (${suffix})`, async () => {
+    await step(`Profile → Autonomy and Vault & payments, Connections (${suffix})`, async () => {
       await go(page, `${g.url}/profile#autonomy`);
       await page.locator('[data-autonomy-table], .autonomy-table, #profile-autonomy').first().waitFor();
       // The table and its exceptions open: Lending's row, and items and apps by name.
@@ -195,12 +195,11 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
       await page.getByText('Lending').first().waitFor();
       await page.locator('summary', { hasText: 'Customize table' }).first().scrollIntoViewIfNeeded();
       await shoot(page, `profile-autonomy-${suffix}`);
-      await go(page, `${g.url}/profile#personal`);
-      await page.getByText('Venue portal').first().waitFor();
-      await page.getByText('ada@acme.test').first().waitFor();
-      await page.locator('summary', { hasText: 'Customize table' }).first().evaluate((el) => el.parentElement?.removeAttribute('open'));
-      await page.getByText('Venue portal').first().scrollIntoViewIfNeeded();
-      await shoot(page, `profile-personal-${suffix}`);
+      await go(page, `${g.url}/profile#vault`);
+      await page.locator('.personal-items').getByText('Venue portal').waitFor();
+      await page.locator('.personal-apps .app-row > summary').getByText('ada@acme.test').waitFor(); // one account: its name is on its app's row
+      await page.locator('.personal-items').getByText('Venue portal').scrollIntoViewIfNeeded();
+      await shoot(page, `profile-vault-${suffix}`);
       await go(page, `${g.url}/acme/settings#settings-connections`);
       await page.locator('#settings-connections').waitFor();
       await page.locator('#settings-connections').scrollIntoViewIfNeeded();

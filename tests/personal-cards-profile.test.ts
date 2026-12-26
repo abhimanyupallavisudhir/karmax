@@ -5,7 +5,7 @@ import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { BudgetService, MockPaymentProvider, PaymentRegistry, VaultCardProvider } from '../src/autonomy/payments.js';
 
 /**
- * Profile → Personal → Cards through the gateway with real sessions (wiki
+ * Profile → Vault & payments → Saved cards through the gateway with real sessions (wiki
  * features/personal-items § Cards): a person registers and shares their own
  * cards; an agent acting for them may only narrow; the CLI, signed in as the
  * person, does what the page does, deciding payments asked of their card too.

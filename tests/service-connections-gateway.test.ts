@@ -389,4 +389,17 @@ describe('connection gateway flow', () => {
     expect((await request(`/api/connections/${shared.connection.id}/disconnect?organizationId=${org}`, { method: 'POST', body: {} })).status).toBe(403);
   });
 
+  it('names each account’s app and says which task a use of it is with, to people who may read that task', async () => {
+    const rows = await (await request(`/api/connections?organizationId=${org}`)).json() as any[];
+    const use = rows.find((c) => c.toolkit === 'gmail' && c.grantedConnectionId && c.status === 'active');
+    const account = rows.find((c) => c.id === use.grantedConnectionId);
+    expect(account).toMatchObject({ label: 'gmail', appName: 'Gmail' });
+    expect(account).not.toHaveProperty('task');
+    const task = (await store.getTask(use.taskId))!;
+    expect(use).toMatchObject({ appName: 'Gmail', task: { id: task.id, num: task.num, title: task.title, projectId: task.projectId } });
+    // A task's agent is told neither: they are for a person's page.
+    const own = await (await request('/api/connections', { token: agent })).json() as any[];
+    expect(own.length).toBeGreaterThan(0);
+    for (const c of own) { expect(c).not.toHaveProperty('appName'); expect(c).not.toHaveProperty('task'); }
+  });
 });

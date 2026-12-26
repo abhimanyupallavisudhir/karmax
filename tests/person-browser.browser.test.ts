@@ -531,20 +531,20 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect((await extensionAttached()).filter((id) => mineId.includes(id))).toEqual([]);
   expect(requests.filter((r) => r.includes('mine.example') && !r.includes('favicon'))).toEqual(['GET mine.example/']);
 
-  await consoleShot('profile-browser', '/profile');
+  await consoleShot('profile-browser', '/profile#browser');
 
   // Profile → Autonomy: the preset, its table, the exceptions; and “No Authorizer” one click from choosing one.
   {
     const page = await context.newPage();
     await page.goto(`${url}/profile#autonomy`);
-    const pane = page.locator('#profile-autonomy');
+    const pane = page.locator('.settings-pane[data-pane="autonomy"]');
     const presets = pane.locator('[data-autonomy-preset]');
     await presets.first().waitFor();
     expect(await presets.allInnerTexts()).toEqual(['Careful', 'Balanced', 'Delegated', 'Full']);
-    // Balanced, with Read and browse set to Ask me (above): customized, its table open.
+    // Balanced, with Read and browse set to Ask me (above): it says customized; the table opens below.
     expect(await pane.locator('[data-autonomy-preset][aria-pressed="true"]').innerText()).toBe('Balanced');
     expect(await pane.locator('.autonomy-customized').innerText()).toContain('customized');
-    expect(await pane.locator('details.autonomy-customize').evaluate((d) => (d as unknown as { open: boolean }).open)).toBe(true);
+    await pane.locator('details.autonomy-customize > summary').click();
     expect(await pane.getByLabel('Read and browse', { exact: true }).inputValue()).toBe('ask');
     // The Burst brake's switch, on (wiki features/autonomy § Burst brake), and Stop all at the pane's top.
     expect(await pane.locator('[data-autonomy-brake]').isChecked()).toBe(true);
@@ -567,7 +567,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     }
     await pane.locator('[data-autonomy-preset="balanced"]').click();
     await expect.poll(async () => (await api('GET', '/api/user/autonomy')).preset).toBe('balanced');
-    const mine = page.locator('[data-personal="avatars"]');
+    const mine = page.locator('.personal-authorizers');
     await expect.poll(async () => mine.evaluate((section) => { const r = section.getBoundingClientRect(); return r.height > 0; })).toBe(true);
     await page.close();
   }
@@ -666,9 +666,9 @@ it('a VPN switch silently kills its socket: it notices within a minute, says so,
     expect(history[dropAt - 1]).toMatchObject({ event: 'online' });
     expect(history[dropAt]).toMatchObject({ grant: expect.any(String), device: expect.any(String), browser: expect.any(String), version: manifest.version, code: 1006 });
     expect(history[dropAt].heard).toBeLessThanOrEqual(switched + 1_000);
-    // Profile → Browser shows it.
+    // Profile → Browser & computer shows it.
     const profilePage = await context.newPage();
-    await profilePage.goto(`${url}/profile`);
+    await profilePage.goto(`${url}/profile#browser`);
     const box = profilePage.locator('[data-personal="browser"]');
     await box.locator('details.browser-history > summary').click();
     await expect.poll(() => box.locator('.browser-history tbody').innerText()).toMatch(/Dropped \(network, VPN or sleep\)[\s\S]*Connected/);

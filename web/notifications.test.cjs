@@ -205,7 +205,7 @@ for (const level of URGENCY_LEVELS) {
   ok(card.includes(`data-notify-test="${level}"`), `${level} can be tested`);
 }
 ok(card.indexOf('>Critical<') < card.indexOf('>Low<'), 'levels are listed loudest first, in sentence case');
-ok(card.includes('id="notifications"'), 'the card is linkable from the inbox');
+ok(card.includes('id="notifications-card"'), 'the card can be found from its pane');
 
 // Notify: the person's levels, from the server, first; Sound and In app are this browser's.
 ok(card.indexOf('data-notify="critical:notify"') < card.indexOf('data-notify="critical:email"')

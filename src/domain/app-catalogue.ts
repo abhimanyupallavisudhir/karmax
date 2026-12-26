@@ -69,6 +69,21 @@ export function appOf(account: { toolkit?: string; mcpHost?: string }): Catalogu
   }
   return account.toolkit ? BY_TOOLKIT.get(account.toolkit.toLowerCase()) : undefined;
 }
+/** Apps whose slug says too little, or that share a catalogue entry with others (Google Sheets is of Google Drive). */
+const APP_NAMES: Record<string, string> = { googledocs: 'Google Docs', googlesheets: 'Google Sheets', googleslides: 'Google Slides', jira: 'Jira', confluence: 'Confluence' };
+const titled = (slug: string) => slug.split(/[_\s-]+/).filter(Boolean).map((word) => word[0]!.toUpperCase() + word.slice(1)).join(' ');
+/** What a person reads for an account's app (Settings, Profile): the app's own name, never a slug or an API's host.
+ * An MCP server tavya does not know keeps its registry title, else is named by its domain: whose server it is. */
+export function appDisplayName(account: { toolkit: string; label: string; mcp?: { url: string } }): string {
+  if (!account.mcp) return APP_NAMES[account.toolkit.toLowerCase()] ?? appOf(account)?.name ?? titled(account.toolkit);
+  let host: string;
+  try { host = new URL(account.mcp.url).hostname; } catch { return account.label; }
+  const known = appOf({ mcpHost: host })?.name;
+  if (known) return known;
+  const google = /^([a-z]+?)-?mcp\.googleapis\.com$/.exec(host)?.[1];
+  if (google) return `Google ${titled(google)}`;
+  return account.label && !/^[\w.-]+\.[\w-]+(\/.*)?$/.test(account.label) ? account.label : host.replace(/^(mcp|api|www)\./, '');
+}
 export const appById = (id: string): CatalogueApp | undefined => APPS.find((app) => app.id === id);
 
 /** The sites.json category of an app's sites (the most specific of them), if any. */

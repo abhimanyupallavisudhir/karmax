@@ -67,7 +67,7 @@ it('Profile → Autonomy: Stop all, the burst brake and its card, What agents di
   await autonomy.deps.actions!.flush();
 
   await page.goto(`${g.url}/profile#autonomy`);
-  const pane = page.locator('#profile-autonomy');
+  const pane = page.locator('.settings-pane[data-pane="autonomy"]');
 
   await step('the pane: Stop all at its top, the brake switch on, the paused task, the log', async () => {
     await pane.locator('[data-autonomy-stop="stop"]').waitFor();

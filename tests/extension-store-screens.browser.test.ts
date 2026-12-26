@@ -280,10 +280,10 @@ it('shoots the store screenshots', async () => {
   await api('POST', `/api/tasks/${task.id}/elicitations/${orderCard.id}`, { action: 'accept' });
   await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen);
 
-  // 4. Profile → Personal → Browser: sites, what agents did, Stop.
+  // 4. Profile → Browser & computer: the browser, what agents did, Stop.
   page = await context.newPage();
   await page.setViewportSize(SIZE);
-  await page.goto(`${url}/profile`);
+  await page.goto(`${url}/profile#browser`);
   const log = page.locator('[data-personal="browser"] details.browser-log');
   await log.waitFor();
   await log.locator('summary').click();

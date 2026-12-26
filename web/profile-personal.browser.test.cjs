@@ -1,7 +1,7 @@
-// Profile → Personal (wiki features/personal-items): a person's own logins and
-// keys, each with who sees it (whether tasks ask and who decides are Profile →
-// Autonomy's, wiki features/autonomy), the people answered "Always for …", and the Authorizer deciding for
-// them per organization. One compact row per item; explanations in tooltips.
+// Profile → Vault & payments (wiki features/personal-items): a person's own logins
+// and keys, each a row that folds open to who sees it (whether tasks ask and who
+// decides are Profile → Autonomy's, wiki features/autonomy) and the people answered
+// "Always for …"; and, in Autonomy, the Authorizer deciding for them per organization.
 // Run: node web/profile-personal.browser.test.cjs   (PERSONAL_SCREENSHOTS=<dir> also saves a screenshot)
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -48,14 +48,16 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', (error) => { errors.push(error.message); console.error('page:', error.stack); });
-    await page.goto('http://console.test/profile');
-    const card = page.locator('#profile-personal');
+    await page.goto('http://console.test/profile#vault');
+    const card = page.locator('.profile-page');
     await card.locator('.personal-row').first().waitFor();
 
     // One row per item, its sites and username beside its name; Jane answered "Always".
     assert.deepEqual(await card.locator('.personal-items .personal-row .personal-name').allTextContents(), ['GitHub', 'OpenAI key']);
     const github = card.locator('.personal-row[data-pi="vi1"]');
     assert.match(await github.textContent(), /github\.com · ada/);
+    assert.match(await github.locator('summary').innerText(), /Visible to my organizations/, 'who sees it shows without opening it');
+    await github.locator('summary').click();
     assert.equal(await github.locator('.personal-people .chip').innerText().then((t) => t.replace('×', '').trim()), 'Jane');
     // Each item's sharing is only who sees it (whether tasks ask, and who decides, is Profile → Autonomy's).
     const openai = card.locator('.personal-row[data-pi="vi2"]');
@@ -64,18 +66,22 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     // Explanations live in tooltips, not on the page.
     assert.ok((await github.locator('select[data-sharing="visibility"]').getAttribute('title')).length > 20, 'the visibility select explains itself on hover');
 
-    // The Authorizer per organization; none of one's own yet says so.
-    const avatars = card.locator('.personal-avatars');
+    if (shots) await page.screenshot({ path: path.join(shots, 'profile-vault.png') });
+
+    // Changing a select saves only that part of the sharing, and leaves the item open.
+    await github.locator('select[data-sharing="visibility"]').selectOption('private');
+    await page.waitForFunction(() => document.querySelector('.personal-row[data-pi="vi1"] .fold-value')?.textContent.trim() === 'Only my tasks');
+    assert.deepEqual(posts.at(-1), { id: 'vi1', sharing: { visibility: 'private' } });
+    assert.ok(await github.locator('select[data-sharing="visibility"]').isVisible(), 'still open');
+
+    // Autonomy: the Authorizer per organization; none of one's own yet says so.
+    await page.locator('.settings-nav a[href="#autonomy"]').click();
+    const avatars = card.locator('.personal-authorizers');
     await avatars.locator('select[data-avatar-org="o"]').waitFor();
     assert.equal(await avatars.locator('select[data-avatar-org="o"]').inputValue(), 'tA');
-    assert.match(await avatars.textContent(), /Side project[\s\S]*No Authorizer of yours yet/);
+    assert.match(await avatars.textContent(), /Side project[\s\S]*None yet/);
 
-    if (shots) await card.screenshot({ path: path.join(shots, 'profile-personal.png') });
-
-    // Changing a select saves only that part of the sharing.
-    await github.locator('select[data-sharing="visibility"]').selectOption('private');
-    await page.waitForFunction(() => document.querySelector('.personal-row[data-pi="vi1"] select[data-sharing="visibility"]')?.value === 'private');
-    assert.deepEqual(posts.at(-1), { id: 'vi1', sharing: { visibility: 'private' } });
+    if (shots) await page.screenshot({ path: path.join(shots, 'profile-autonomy.png') });
     // Choosing "None: ask me" clears the Authorizer.
     await avatars.locator('select[data-avatar-org="o"]').selectOption('');
     await page.waitForFunction(() => true);
