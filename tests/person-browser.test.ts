@@ -8,7 +8,7 @@ import { PersonBrowserRoutes, browserAdmission, browserKindOf } from '../src/gat
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
-import { CLOSED_BY_PERSON, PersonBrowser, access, breachKey, deviceKindOf, normalizeSite, forgetTaskLending, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, totalsFit } from '../src/platform/person-browser.js';
+import { CLOSED_BY_PERSON, PersonBrowser, access, breachKey, deviceKindOf, normalizeSite, forgetTaskLending, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, siteRefusedBrowserNote, totalsFit } from '../src/platform/person-browser.js';
 import type { BrowserKind } from '../src/gateway/browser-hub.js';
 import { PRESETS, PRESETS_ORDER, ROWS as AUTONOMY_ROWS } from '../src/domain/autonomy.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
@@ -743,6 +743,59 @@ describe('tavya’s browser on the person’s computer', () => {
     await f.service.connected(computer(f) as any);
     expect(f.woke.map((w) => w.taskId)).toEqual([own.id]);
     expect(f.woke[0]!.text).toMatch(/tavya browser/);
+  });
+
+  // tavya-error 4bfde3fb1a535f1c (#1519, 2026-12-26): Google refused the browser itself after the address, whoever typed.
+  // The agent is told why and the one way on, so it neither retries nor fills a password Google will never take.
+  it('Google refuses the browser itself: an older one is to be updated; a current one, the person signs in by hand', async () => {
+    const rejected = 'https://accounts.google.com/v3/signin/rejected?continue=https%3A%2F%2Fchrome.google.com%2Fwebstore%2Fdevconsole&hl=en';
+    const f = await fixture({ kind: 'computer' });
+    const own = await f.task('ada');
+    f.respondWith(() => ({ ok: true, data: { page_id: 1, url: rejected, title: 'Couldn’t sign you in', site: 'accounts.google.com' } }));
+    // CLI 1.10.0: its hello carried no `ordinary`: navigator.webdriver was true there.
+    Object.assign(f.browser, { app: 'cli', device: { ...f.browser.device, version: '1.10.0' }, ordinary: undefined });
+    let answer = await f.run(own.id, 'click', { uid: '10', page_id: 1 }) as any;
+    expect(answer).toMatchObject({ status: 'done', url: rejected });
+    expect(answer.note).toMatch(/^Google refused to sign in in this browser \(“This browser or app may not be secure”\): retrying here meets the same answer\. /);
+    expect(answer.note).toContain('Ada’s tavya browser (tavya CLI 1.10.0) is an older version that tells sites it is automated');
+    expect(answer.note).toContain('`npm install -g @tavya/cli@latest`, then `tavya relay` again');
+    // The app's own way to update.
+    Object.assign(f.browser, { app: 'desktop', device: { ...f.browser.device, version: '1.2.0' } });
+    answer = await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any;
+    expect(answer.note).toContain('(tavya app 1.2.0)');
+    expect(answer.note).toContain('the tavya app’s menu → Check for updates…');
+    expect(answer.note).not.toContain('npm install');
+    // App 1.2.1 already hides automation (#1759) though its hello says nothing of it.
+    Object.assign(f.browser, { device: { ...f.browser.device, version: '1.2.1' } });
+    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('looks to sites like ordinary Chrome');
+    // A CLI is judged by its hello only: 1.11.0 without `ordinary` is told to update.
+    Object.assign(f.browser, { app: 'cli', device: { ...f.browser.device, version: '1.11.0' } });
+    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('(tavya CLI 1.11.0) is an older version');
+    // A current one (`ordinary`): Google's own judgement of this attempt; the person signs in by hand, else their everyday Chrome.
+    Object.assign(f.browser, { ordinary: true });
+    answer = await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any;
+    expect(answer.note).toContain('looks to sites like ordinary Chrome');
+    expect(answer.note).toContain('Ask Ada to click Try again on that page and sign in there by hand');
+    expect(answer.note).toContain('browser: "extension"');
+    expect(answer.note).not.toMatch(/older version|update/i);
+    // Any other page of Google's sign-in (the address, the password, a challenge) says nothing.
+    for (const url of ['https://accounts.google.com/v3/signin/identifier?hl=en', 'https://accounts.google.com/v3/signin/challenge/pwd?TL=x',
+      'https://accounts.google.com/v3/signin/challenge/recaptcha?TL=x', 'https://example.com/v3/signin/rejected', 'https://accounts.google.com.evil.example/v3/signin/rejected']) {
+      f.respondWith(() => ({ ok: true, data: { page_id: 1, url, title: 'Sign in', site: 'accounts.google.com' } }));
+      expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note, url).toBeUndefined();
+    }
+  });
+});
+
+describe('siteRefusedBrowserNote', () => {
+  it('in the person’s own Chrome (the extension): they sign in by hand outside this task’s tabs', () => {
+    const note = siteRefusedBrowserNote('https://accounts.google.com/signin/rejected', { kind: 'extension', device: { id: 'd', browser: 'Chrome', version: '1.3.2' } } as any, 'Ada');
+    expect(note).toMatch(/^Google refused/);
+    expect(note).toContain('Ask Ada to sign in by hand in their own Chrome, outside this task\'s tabs');
+    // A computer browser whose program tavya does not know: both ways to update.
+    const unknown = siteRefusedBrowserNote('https://accounts.google.com/v3/signin/rejected#x', { kind: 'computer', device: { id: 'd', browser: 'Chrome', version: '' } } as any, 'Ada');
+    expect(unknown).toContain('Ada’s tavya browser is an older version');
+    expect(unknown).toContain('Check for updates…, or `npm install -g @tavya/cli@latest` for `tavya relay`');
   });
 });
 

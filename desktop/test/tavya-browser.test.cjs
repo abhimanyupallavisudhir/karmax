@@ -263,7 +263,7 @@ describe('the real thing: the shipped bundle opens Chrome, an agent drives it, a
       const hello = peer.messages.find((m) => m.type === 'hello');
       assert.equal(hello.device.version, '1.2.0');
       assert.match(hello.device.browser, new RegExp(`^(Chrome|Chromium|Edge) \\d+ on ${{ darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[process.platform]}$`));
-      assert.deepEqual(hello.capabilities, { credentials: 1, receipts: 1 });
+      assert.deepEqual(hello.capabilities, { credentials: 1, receipts: 1, ordinary: 1 });
       // Its profile is the CLI's, for this account (so `tavya relay` opens the same one).
       const profile = path.join(process.env.TAVYA_CONFIG_DIR, 'browser', new URL(origin).host.replace(/[^A-Za-z0-9.-]/g, '_'), 'u_ada');
       assert.ok(fs.existsSync(path.join(profile, 'tavya-holder.json')));
