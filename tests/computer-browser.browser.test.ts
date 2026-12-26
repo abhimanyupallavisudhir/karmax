@@ -291,6 +291,8 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(connection).toMatchObject({ userId: ABHI, kind: 'computer', device: { version: expect.stringMatching(/^\d+\.\d+\.\d+/) } });
     expect(connection.device.browser).toMatch(/^(Chrome|Chromium) \d+ on Linux$/);
     expect(connection.credentials).toBeTruthy();
+    // Its hello says sites see an ordinary Chrome (no navigator.webdriver): tavya then tells an agent Google refused for another reason.
+    expect(connection.ordinary).toBe(true);
     // The extension's place is untouched: an unnamed call still means the person's own browser.
     expect(hub().online(ABHI)).toEqual([]);
     expect(fs.existsSync(path.join(config, 'browser'))).toBe(true);
