@@ -130,7 +130,7 @@ import { projectRepositoryCredential } from '../world/project-files.js';
 import { agentCheckoutEnv, agentCheckoutWorld, agentEnvWorld } from '../world/agent-checkout.js';
 import { turnIsolation } from '../world/turn-isolation.js';
 import { makeAgentCheckoutActivities } from './agent-checkouts.js';
-import { pullRequestHandle, pullRequestView, proposalView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
+import { pullRequestHandle, pullRequestView, proposalView, isPullRequestView, proposalCheckouts, viewHandle } from '../world/pr-view.js';
 import { git as hostGit, isolatedGitEnvironment } from '../world/git.js';
 import { brokerFinalizeMerge, brokerPublishBranch, brokerPushBranches, describeGitPushError, describePublishFailures,
   isBranchContentRejection, isGithubWriteRefusal, isNonFastForwardPush, type GitBrokerAuth } from '../world/git-broker.js';
@@ -2629,21 +2629,32 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return Boolean(runId) && (!pinned || pinned === runId);
   }
 
-  /** The task's world, as the handle its workflow holds names it. A workflow
+  /** The world a task acts on, from the handle its workflow holds. A workflow
    * keeps the handle it created, while a restore (a move to another provider, a
-   * resize, a recovery) registers a newer generation within the same run; that
-   * run may act on it, as destroyWorld does. Anything else gets the handle back
-   * unchanged, for the caller's own checks to refuse. */
-  async function ownWorld(handle: WorldHandle): Promise<WorldHandle> {
+   * resize, a recovery) registers a newer generation within the same run. The
+   * current generation is the caller's when this run owns `taskId`, the task
+   * whose handle it is: the world's own task (as destroyWorld does), or a pull
+   * request that waits in its task's world (SPEC §11.1), which gets its view
+   * laid over the current generation. Or when `fenced`: the lifecycle sweep's
+   * park runs in a workflow of its own, and the fence it checks before acting
+   * (the task's last publication) is what says the wait is the task's latest.
+   * Anything else gets the handle back unchanged, for the caller's own checks
+   * to refuse. Before, only the world's own task's run was given the current
+   * generation: a pull request's park and the sweep's took the handle as
+   * recorded, failed their generation check and returned without a word, so a
+   * world restored even once was never parked by them (DharmaArtha, 2026-12:
+   * a managed Fly machine ran 168 hours through a 7-day timer). */
+  async function ownWorld(handle: WorldHandle, taskId = handle.id, fenced = false): Promise<WorldHandle> {
     const current = (await store.currentWorld(handle.id)) as WorldHandle | undefined;
     if (!current || (current.generation ?? 1) <= (handle.generation ?? 1)) return handle;
-    return (await runOwnsTask(handle.id)) ? current : handle;
+    if (!fenced && !(await runOwnsTask(taskId))) return handle;
+    return isPullRequestView(handle) ? viewHandle(current, handle) : current;
   }
 
   async function maintainWaitingWorld(taskId: string, view: LifecyclePublication, fence: string, retryFailure = true,
     swept?: SweptPark, progress?: () => void): Promise<void> {
     const recorded = (view.world ?? view.state.recoveryWorld) as WorldHandle | undefined;
-    const waitingWorld = recorded && await ownWorld(recorded);
+    const waitingWorld = recorded && await ownWorld(recorded, taskId, !!swept);
     // A job wait needs the world running: parking would freeze the job.
     if (!leavesWorldIdle(view) || !waitingWorld || !worlds.get(waitingWorld.kind).parkable) return;
     // A branch's pull request (SPEC §11.1) waits in its task's world, where the
