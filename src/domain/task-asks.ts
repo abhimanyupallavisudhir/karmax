@@ -16,7 +16,7 @@ import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
   | 'messageId' | 'requestId' | 'line' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
-  | 'attachments'>
+  | 'attachments' | 'fill' | 'fillRoute'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
     asker?: string;
@@ -491,6 +491,9 @@ export interface RequestRecord {
   /** A card decide() asked: its person's “Always ▾” and that no Authorizer was there (wiki features/autonomy § Cards). */
   shortcuts?: AskShortcut[];
   noAuthorizer?: boolean;
+  /** A credential request for an item the vault lacks: its card's fields, and where they save, when the reader may approve it. */
+  fill?: import('./credential-fill.js').CredentialFill;
+  fillRoute?: TodoRoute;
   /** The Authorizer called in to decide it (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
   /** A step its person takes, not a decision (turning their computer's relay on): it reads as a step. */
@@ -531,6 +534,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       ...(open && request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
       ...(!open && request.afterActions?.length ? { actions: request.afterActions } : {}),
       ...(open && request.mayDecide && request.shortcuts?.length ? { shortcuts: request.shortcuts } : {}),
+      ...(open && request.mayDecide && request.fill && request.fillRoute ? { fill: request.fill, fillRoute: request.fillRoute } : {}),
       ...(open && request.noAuthorizer ? { noAuthorizer: true } : {}),
       ...(request.avatarDecision ? { avatarDecision: request.avatarDecision } : {}),
     };

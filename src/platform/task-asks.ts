@@ -10,6 +10,7 @@ import { askDismissalsKey, readAskDismissals } from '../domain/task-asks.js';
 import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_OPEN_FOR_MS, ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
+import { credentialFill } from '../domain/credential-fill.js';
 import { personalSpendAsk } from './personal-owner.js';
 import { fillReportAsk, fillReportKey, type FillReport } from '../domain/fill-reports.js';
 import { avatarDecision } from './avatar-decisions.js';
@@ -35,7 +36,7 @@ export type RawRequest =
   | { kind: 'environment'; request: EnvironmentChange };
 
 /** For an open request: whether the reader may decide it, whom it waits on otherwise, and its Ignore if theirs to use. */
-export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions'>>;
+export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'fillRoute'>>;
 
 /**
  * A task's requests of people, every kind of task #1093's catalogue
@@ -84,13 +85,14 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   }
   const vault = new VaultItems(store, undefined, undefined, organizationId);
   for (const request of await read(() => vault.requests({ taskId }))) {
-    const what = request.name || request.domain || request.itemId || 'a vault item';
+    const what = request.wants?.label || request.name || request.domain || request.itemId || 'a vault item';
     // A person's item says whose it is: "Let Jane's task #42 use Abhimanyu's GitHub login?"
     const personal = !lean && request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
     const title = personal?.ownerUserId ? await personalRequestTitle(store, taskId, request.mode, personal.ownerUserId, personal.label, personal.type)
       : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
+    const fill = credentialFill(request);
     await push({ kind: 'credential', id: request.id, title,
-      ...(request.why ? { why: request.why } : {}),
+      ...(request.why ? { why: request.why } : {}), ...(fill ? { fill } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'credential', request });
   }

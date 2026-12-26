@@ -225,6 +225,7 @@ import { money as askMoney, offeredOwners, personalRequestTitle, taskRequests, t
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoAction, TodoRoute } from '../domain/todos.js';
+import { credentialFill } from '../domain/credential-fill.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
 import { headlineOf } from '../domain/alert-text.js';
@@ -6139,7 +6140,7 @@ export class KarmaxApi {
    * show — else whom it waits on, and its Ignore if they may use it.
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer' | 'fillRoute'>> {
     const decided = await this.decideTaskRequestOnly(token, reader, task, organizationId, raw, notNowRoute);
     if (!decided.mayDecide || decided.shortcuts) return decided;
     const shortcuts = await this.requestShortcuts(speakingUser(reader), raw, task.id, organizationId, token);
@@ -6181,7 +6182,7 @@ export class KarmaxApi {
   }
 
   private async decideTaskRequestOnly(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer' | 'fillRoute'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -6208,8 +6209,19 @@ export class KarmaxApi {
       }
       case 'credential': {
         const view = await this.credentialDecisionView(token, reader, raw.request, organizationId);
+        const route = (body: Record<string, unknown>): TodoRoute => ({ method: 'POST', path: `/api/vault/requests/${encodeURIComponent(raw.request.id)}/resolve${org}`, body });
+        // Not in the vault: filled in on the item itself, saved and granted for this task in one step (src/domain/credential-fill.ts).
+        const fills = view.mayApprove && !!credentialFill(raw.request);
+        // In the vault: its usual answer (for this task) and Deny, as on its conversation card.
+        const actions: TodoAction[] = [
+          ...(view.mayApprove && raw.request.itemId && raw.request.kind !== 'reset'
+            ? [{ label: 'Allow', primary: true, tip: 'For this task, until it ends. Other tasks still ask.', route: route({ action: 'task' }) }] : []),
+          ...(view.mayDeny ? [{ label: 'Deny', tip: 'Refuse; the agent is told.', route: route({ action: 'deny' }) }] : []),
+        ];
         return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(view.waitingOn ? { waitingOn: view.waitingOn } : {}),
-          ...(view.mayDismiss ? { dismissRoute: { method: 'POST', path: `/api/vault/requests/${encodeURIComponent(raw.request.id)}/resolve${org}`, body: { action: 'dismiss' } } } : {}) };
+          ...(view.mayDismiss ? { dismissRoute: route({ action: 'dismiss' }) } : {}),
+          ...(fills ? { fillRoute: route({ action: 'task' }) } : {}),
+          ...(actions.length ? { actions } : {}) };
       }
       case 'connection': case 'account': case 'project-account': {
         const c = raw.request;
@@ -6535,7 +6547,7 @@ export class KarmaxApi {
       if (!record) return undefined;
       // What only an open ask has (who may decide it, its buttons, an Authorizer deciding it) goes with it.
       const { mayDecide: _mayDecide, waitingOn: _waitingOn, linkedDecider: _linked, dismiss: _dismiss, dismissRoute: _dismissRoute,
-        actions: _actions, shortcuts: _shortcuts, noAuthorizer: _noAuthorizer, avatarDecision: _avatar, ...kept } = before
+        actions: _actions, shortcuts: _shortcuts, noAuthorizer: _noAuthorizer, avatarDecision: _avatar, fill: _fill, fillRoute: _fillRoute, ...kept } = before
         ?? { id: itemId, kind: record.kind, requestId: record.id, title: record.title, section: 'you' as const, owner: 'you' as const,
           createdBy: 'system:asks' as const, createdAt: record.createdAt, updatedAt: record.createdAt, changedAt: record.createdAt, done: false } satisfies TodoItemView;
       const at = withdrawn?.at ?? kept.updatedAt;

@@ -24,6 +24,7 @@ import { beaconSource, crawlerOf } from '../domain/site-analytics.js';
 import { routeTemplate } from '../domain/route-template.js';
 import { RouteLatency, routeLatencyReport, ROUTE_LATENCY_MAX_RANGE_MS, timeFirstByte, type RequestTiming } from '../platform/route-latency.js';
 import { checkForm, fillFormTemplate, formValues, messageFormPolicy } from '../domain/message-forms.js';
+import { credentialFill, credentialWants, filledItem, CredentialFillError, type CredentialWants } from '../domain/credential-fill.js';
 import { pageOfResult } from '../domain/search.js';
 import { keepAuthorized, socketLifetime } from './socket-lifetime.js';
 import type { PasskeyCredential } from '../autonomy/passkey.js';
@@ -2201,7 +2202,8 @@ export class Gateway {
     const owner = personal?.ownerUserId ? { owner: { userId: personal.ownerUserId, name: (await this.deps.store.userDisplayName(personal.ownerUserId)) ?? 'a member' },
       ...(requester ? { requester: { userId: requester, name: (await this.deps.store.userDisplayName(requester)) ?? 'a member' } } : {}),
       ask: await personalRequestTitle(this.deps.store, task.id, request.mode, personal.ownerUserId, personal.label, personal.type), label: personal.label } : {};
-    return { ...(await withDecisionMaker(this.deps.store, request)), ...owner, task: { id: task.id, ...(task.num != null ? { num: task.num } : {}),
+    const fill = credentialFill(request);
+    return { ...(await withDecisionMaker(this.deps.store, request)), ...owner, ...(fill ? { fill } : {}), task: { id: task.id, ...(task.num != null ? { num: task.num } : {}),
       title: task.title, projectId: task.projectId } };
   }
 
@@ -12039,6 +12041,8 @@ export class Gateway {
         if (p === '/api/vault/requests' && method === 'POST') {
           const b = await this.body(req);
           if (!callerTaskId) return this.json(res, 400, { error: 'a task-agent token is required to request credential access' });
+          let wants: CredentialWants | undefined;
+          try { wants = credentialWants(b.item); } catch (e) { return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) }); }
           // The vault announces a new request on the task itself.
           const decision = (await this.requestCredential(token, vault, {
             taskId: callerTaskId,
@@ -12052,7 +12056,12 @@ export class Gateway {
             why: b.why ? String(b.why) : undefined,
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
             ...(authRecord?.executionId ? { turn: authRecord.executionId } : {}),
+            ...(wants ? { wants } : {}),
           }));
+          // Not in the vault: its card asks a person to fill it in (src/domain/credential-fill.ts).
+          if (decision.status === 'not_in_vault') return this.json(res, 200, { ...decision,
+            next: wants ? `Its card asks a person for this ${wants.type}${wants.envNames?.length ? ` (${wants.envNames.join(', ')})` : ''}; saving it grants it to this task and resumes you. Do not also describe it in a message.`
+              : 'Its card asks a person to fill it in, choosing its type themselves. To ask for exactly what you need, call request_credential again with item {type, label, env_var | env_names}. Do not describe it in a message.' });
           return this.json(res, 200, decision);
         }
         const vres = p.match(/^\/api\/vault\/requests\/([^/]+)\/resolve$/);
@@ -12076,6 +12085,23 @@ export class Gateway {
           const chosenItemId = b.itemId ? String(b.itemId) : undefined;
           if (!asking) return this.json(res, 404, { error: `no credential request ${vres[1]}` });
           if (!asker) return this.json(res, 401, { error: 'unauthorized' });
+          // Filled in on its card: a new item made from the person's answer, then granted with it.
+          if (b.item !== undefined) {
+            if (verb !== 'approve') return this.json(res, 400, { error: 'item is for an approval (once | task | always)' });
+            const created = await this.fillCredentialRequest(vault, asking, asker, b.item, organizationId,
+              { ownerRefusal, mayManageOrganization: () => ownerPower(undefined, 'manage') });
+            if ('error' in created) return this.json(res, created.status, { error: created.error });
+            try {
+              const { resolved, resume } = await this.applyCredentialDecision(vault, asking.id, action as 'once' | 'task' | 'always',
+                principal, organizationId, { authRecord, reason: b.reason, itemId: created.item.id });
+              return this.json(res, 200, { ...(await this.credentialRequestView(resolved, organizationId)), resume,
+                item: { id: created.item.id, label: created.item.label, type: created.item.type } });
+            } catch (e) {
+              // Not granted (decided meanwhile): the item made for it goes too, so nothing is left half done.
+              await vault.delete(created.item.id).catch(() => undefined);
+              return this.json(res, e instanceof ConflictError ? 409 : 400, { error: e instanceof Error ? e.message : String(e) });
+            }
+          }
           if (verb === 'approve' && !personalOwner && !(asking.itemId ?? chosenItemId))
             return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
           const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request: asking, organizationId, verb,
@@ -15901,6 +15927,37 @@ export class Gateway {
     }
     if (item.ownerProjectId) return { kind: 'project', projectId: item.ownerProjectId, name: (await store.getProject(item.ownerProjectId))?.name ?? item.ownerProjectId };
     return { kind: 'organization' };
+  }
+
+  /**
+   * A credential request for an item the vault lacks, filled in on its card
+   * (src/domain/credential-fill.ts): whoever may approve it (the engine's rule,
+   * as for Allow) and may add an item where it goes makes the item from their
+   * answer. It goes to the organization's vault when they manage it (where
+   * Settings → Vault & payments adds one), else to the asking project's. The
+   * secret goes into the vault only: the answer is never logged or echoed.
+   */
+  private async fillCredentialRequest(vault: VaultItems, request: CredentialAccessRequest, asker: Principal, answer: unknown,
+    organizationId: string, opts: { ownerRefusal: (owner: string | undefined, power: OwnerPower, doing: string) => Promise<string | undefined>; mayManageOrganization: () => Promise<boolean> }):
+    Promise<{ item: VaultItem } | { error: string; status: number }> {
+    const fill = credentialFill(request);
+    if (!fill) return { status: 400, error: request.itemId ? 'this request is for an item already in the vault: allow it instead' : 'this request cannot be filled in' };
+    const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request, organizationId, verb: 'approve' } as never);
+    if (!decision.allow) return { status: 403, error: await this.authz.refusal(asker, decision) };
+    let filled: ReturnType<typeof filledItem>;
+    try { filled = filledItem(fill, answer && typeof answer === 'object' && !Array.isArray(answer) ? answer : {}); }
+    catch (e) { return { status: 400, error: e instanceof CredentialFillError ? e.message : 'the answer could not be read' }; }
+    const owner = (await opts.mayManageOrganization()) ? undefined : (await this.deps.store.taskProjectIdAsync(request.taskId)) ?? undefined;
+    const refused = await opts.ownerRefusal(owner, 'manage', 'add a credential there');
+    if (refused) return { status: 403, error: refused };
+    try {
+      const item = await vault.save({ type: filled.type, label: filled.label, domains: filled.domains,
+        ...(filled.username ? { username: filled.username } : {}), ...(filled.envVar ? { envVar: filled.envVar } : {}),
+        ...(owner ? { ownerProjectId: owner } : {}), secrets: filled.secrets, provenance: { source: 'manual' } });
+      return { item };
+    } catch (e) {
+      return { status: e instanceof ConflictError ? 409 : 400, error: e instanceof Error ? e.message : String(e) };
+    }
   }
 
   /** Decide a credential request (its resolve route, or a person's "Approve all I

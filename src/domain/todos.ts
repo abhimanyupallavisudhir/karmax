@@ -176,6 +176,10 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
    *  POST /api/autonomy/shortcut, and that no Authorizer was there to decide it. */
   shortcuts?: AskShortcut[];
   noAuthorizer?: boolean;
+  /** A credential request for an item the vault lacks, which the reader may approve:
+   *  the fields its card asks for, saved through `fillRoute` (src/domain/credential-fill.ts). */
+  fill?: import('./credential-fill.js').CredentialFill;
+  fillRoute?: TodoRoute;
   /** What its ✕ does for this reader (src/domain/decision-kinds.ts), and the
    *  call that does it: a request's own Ignore, or a question's Not now. */
   dismiss?: 'ignore' | 'not-now';
