@@ -7432,3 +7432,19 @@ a.ask-always-item { text-decoration: none; }
   .scope-autonomy .browser-log-row > :nth-child(3) { grid-area: what; }
   .scope-autonomy .browser-log-row > :nth-child(4) { grid-area: undo; }
 }
+
+/* Show tab (wiki features/browser-extension § Show tab): a task's page open in your own browser, brought to the
+   front in one click, on its ask (conversation, Status card, For you row) and wherever an agent links the page. */
+.btn.show-tab { gap: 5px; white-space: nowrap; }
+.btn.show-tab svg { flex: none; }
+.msg-show-tab { margin-top: 8px; }
+.todo-item > .show-tab, .todo-item > .show-tab-menu, .todo-ov-row > .show-tab, .todo-ov-row > .show-tab-menu { margin-left: 6px; flex: none; }
+.todo-item > .show-tab-menu > summary.btn.sm, .todo-item > .btn.show-tab, .todo-ov-row > .show-tab-menu > summary.btn.sm, .todo-ov-row > .btn.show-tab { padding: 2px 8px; font-size: var(--fs-12); }
+.task-right > .show-tab, .task-right > .show-tab-menu { margin-right: 4px; }
+/* An agent's link to one of its task's pages reads as the same button. */
+.md a[href*="#tab-"], .msg .msg-text.md a[href*="#tab-"] { display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border: 1px solid var(--btn-line); border-radius: var(--r-btn);
+  background: var(--surface); color: var(--ink); font-weight: 550; text-decoration: none; line-height: 1.55; white-space: nowrap; }
+.md a[href*="#tab-"]:hover, .msg .msg-text.md a[href*="#tab-"]:hover { border-color: var(--line-strong); background: var(--surface-2); }
+.md a[href*="#tab-"]::before { content: ''; width: 12px; height: 12px; flex: none; background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='18' height='15' rx='2'/%3E%3Cpath d='M3 10h18M9 5v5'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='18' height='15' rx='2'/%3E%3Cpath d='M3 10h18M9 5v5'/%3E%3C/svg%3E") center / contain no-repeat; }

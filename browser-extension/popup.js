@@ -15,7 +15,7 @@ const showError = (error) => { $('error').textContent = error ? String(error.mes
 
 const ACTIONS = { new_page: 'opened', navigate_page: 'went to', close_page: 'closed a page', take_snapshot: 'read', click: 'clicked', fill: 'filled',
   type_text: 'typed', take_screenshot: 'screenshot', list_console_messages: 'console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages', stop: 'stopped',
-  give_sign_in: 'gave sign-in', take_back_sign_in: 'took back sign-in' };
+  give_sign_in: 'gave sign-in', take_back_sign_in: 'took back sign-in', show_tab: 'showed a tab' };
 
 async function currentTab() {
   // activeTab: the popup may read the address of the tab it was opened over, and nothing else.
@@ -41,10 +41,16 @@ async function render() {
   const groups = $('groups');
   groups.replaceChildren();
   if (state.stopped) groups.append(text('span', 'Agents stopped', 'group stopped'));
-  else if (state.tasks.length && state.tabs) for (const task of state.tasks) {
-    const chip = text('span', `tavya #${task.num ?? '?'}`, 'group');
-    chip.title = task.title ? `Task #${task.num}: ${task.title}` : '';
-    groups.append(chip);
+  else if (state.tasks.length && state.tabs) {
+    // A chip per task, named as its tab group is; two tasks with one number (different projects) say their projects.
+    const shared = (num) => state.tasks.filter((t) => t.num === num).length > 1;
+    for (const task of state.tasks) {
+      const chip = text('button', shared(task.num) && task.project ? `${task.project} #${task.num}` : task.group ?? `tavya #${task.num ?? '?'}`, 'group');
+      chip.type = 'button';
+      chip.title = `Show its tab${task.title ? ` · ${task.project ? `${task.project} ` : ''}#${task.num}: ${task.title}` : ''}`;
+      chip.onclick = () => ask({ type: 'show-task', taskId: task.id }).then(() => window.close(), showError);
+      groups.append(chip);
+    }
   }
   else groups.append(text('span', 'No agent is using this browser.', 'idle'));
   $('stop').hidden = state.stopped;

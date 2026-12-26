@@ -1,0 +1,213 @@
+/**
+ * Show tab (wiki features/browser-extension § Show tab): the pages a task left
+ * open in its person's own browser — their Chrome through the tavya extension,
+ * or tavya's browser on their computer — and bringing one to the front when
+ * that person asks, from the task's ask, its Status card or a For me row.
+ *
+ * Only the person's own browsers, and only for a task that acts for them (its
+ * person, or the person whose browser it was pointed at): nobody else can see
+ * which pages are open there, let alone move them. Gated as every person-browser
+ * action is (the organization's early access, its admins' switch).
+ *
+ * What it knows of a browser that is connected comes from the hub (its pages,
+ * and what each command last saw of them); what it last knew of one that is
+ * not is kept per person and task, so a task waiting on someone whose laptop is
+ * asleep still says where its page is (and that the computer is offline).
+ */
+import type { Store } from '../store/db.js';
+import type { BrowserConnection, BrowserHub, BrowserKind } from '../gateway/browser-hub.js';
+import { featureEnabled } from './early-access.js';
+import { PERSON_BROWSER_FLAG, siteFromUrl, taskOwnerKey } from './person-browser.js';
+
+/** The versions that bring a tab to the front (`capabilities: {reveal: 1}`): older ones are asked to update. */
+export const REVEAL_VERSIONS = { extension: '1.4.0', cli: '1.11.0', desktop: '1.3.0' } as const;
+/** How long a browser has to answer (it focuses a window and a tab: instant when it is there). */
+const REVEAL_MS = 8_000;
+/** What is kept of a browser that is not connected is forgotten after this (its tabs are long gone or forgotten). */
+const KEPT_MS = 14 * 86_400_000;
+const MAX_PAGES = 20;
+
+/** One page as its person sees it: never its address, only its site. */
+export interface ShownPage {
+  /** The task's page number in that browser (person_browser's page_id; a link's `#tab-<page>`). */
+  page: number;
+  kind: BrowserKind;
+  /** The browser it is in, as its person knows it: "Chrome on macOS". */
+  browser: string;
+  title?: string;
+  site?: string;
+  /** Its browser is connected now. */
+  online: boolean;
+  /** When an agent last used it. */
+  at: number;
+}
+
+/** Why a page could not be shown, in one line for the person; `code` for the console. */
+export type ShowAnswer = { shown: true; page: number; browser: string }
+  | { shown: false; code: 'not_found' | 'closed' | 'offline' | 'update' | 'no_answer' | 'unavailable'; reason: string; page?: number; browser?: string };
+
+interface Kept { kind: BrowserKind; device: string; browser: string; page: number; title?: string; site?: string; at: number }
+const keptKey = (userId: string, taskId: string) => `person-browser:pages:${userId}:${taskId}`;
+const keptPrefix = (userId: string) => `person-browser:pages:${userId}:`;
+
+export interface BrowserPagesDeps {
+  store: Store;
+  hub: Pick<BrowserHub, 'online'>;
+  reveal: BrowserHub['reveal'];
+  organizationEnabled(organizationId: string): Promise<boolean>;
+}
+
+export class BrowserPages {
+  /** What was last written per key, so a command that changed nothing writes nothing. */
+  private written = new Map<string, string>();
+  constructor(private deps: BrowserPagesDeps) {}
+
+  /**
+   * A command's answer, a closed tab or a hello changed what a browser holds of a task: kept for when it is not
+   * connected. Only this device's pages of the task are replaced; another browser's stay as they were.
+   */
+  async remember(connection: BrowserConnection, taskId: string): Promise<void> {
+    if (!connection.device.id || taskId.startsWith('tavya-')) return;
+    const key = keptKey(connection.userId, taskId);
+    const kept = (await this.read(key)).filter((page) => page.device !== connection.device.id);
+    const now = Date.now();
+    for (const page of this.livePages(connection, taskId))
+      kept.push({ kind: connection.kind, device: connection.device.id, browser: page.browser, page: page.page, at: page.at || now,
+        ...(page.title ? { title: page.title } : {}), ...(page.site ? { site: page.site } : {}) });
+    const pages = kept.sort((a, b) => b.at - a.at).slice(0, MAX_PAGES);
+    // Written when what it shows changes (a page opened or closed, another title), not on every command's new time.
+    const shows = JSON.stringify(pages.map(({ at: _at, ...page }) => page));
+    if (this.written.get(key) === shows) return;
+    this.written.set(key, shows);
+    const json = JSON.stringify(pages);
+    if (!pages.length) await this.deps.store.kvDelete(key);
+    else await this.deps.store.kvSet(key, json);
+  }
+
+  /** A browser said hello with the pages it holds: what was kept of it that it no longer holds is gone (closed while away). */
+  async reconcile(connection: BrowserConnection): Promise<void> {
+    if (!connection.device.id) return;
+    const tasks = new Set([...connection.pages].map((page) => page.slice(0, page.lastIndexOf(':'))));
+    for (const { key, value } of await this.deps.store.kvEntries(keptPrefix(connection.userId))) {
+      const taskId = key.slice(keptPrefix(connection.userId).length);
+      if (tasks.has(taskId) || parse(value).some((page) => page.device === connection.device.id)) await this.remember(connection, taskId);
+    }
+  }
+
+  /** The pages of each task that acts for `userId`, open in their own browsers, newest first; tasks without any are left out. */
+  async forPerson(userId: string): Promise<Record<string, ShownPage[]>> {
+    const online = this.deps.hub.online(userId, 'any');
+    const out: Record<string, ShownPage[]> = {};
+    const taskIds = new Set<string>();
+    for (const connection of online) for (const page of connection.pages) taskIds.add(page.slice(0, page.lastIndexOf(':')));
+    const kept = new Map<string, Kept[]>();
+    for (const { key, value } of await this.deps.store.kvEntries(keptPrefix(userId))) {
+      const taskId = key.slice(keptPrefix(userId).length);
+      kept.set(taskId, parse(value));
+      taskIds.add(taskId);
+    }
+    for (const taskId of taskIds) {
+      if (taskId.startsWith('tavya-') || !(await this.actsFor(userId, taskId))) continue;
+      const pages = this.pagesOf(online, kept.get(taskId) ?? [], taskId);
+      if (pages.length) out[taskId] = pages;
+    }
+    return out;
+  }
+
+  /** One task's pages in the person's browsers (empty when it does not act for them). */
+  async ofTask(userId: string, taskId: string): Promise<ShownPage[]> {
+    if (!(await this.actsFor(userId, taskId))) return [];
+    return this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId);
+  }
+
+  /**
+   * Bring a page of the task to the front (`page`, else the one its agent used last) in the person's own browser:
+   * its window focused, its tab active, its group expanded. When it cannot be, why — in one line.
+   */
+  async show(userId: string, taskId: string, page?: number): Promise<ShowAnswer> {
+    if (!(await this.actsFor(userId, taskId))) return { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' };
+    const pages = this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId);
+    const wanted = page === undefined ? pages[0] : pages.find((candidate) => candidate.page === page);
+    if (!wanted) return { shown: false, code: 'closed', reason: page === undefined || !pages.length ? 'This task has no tab open in your browser any more.' : 'That tab was closed.' };
+    const said = { page: wanted.page, browser: wanted.browser };
+    if (!wanted.online) return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
+    const connection = this.deps.hub.online(userId, wanted.kind).find((candidate) => candidate.pages.has(`${taskId}:${wanted.page}`));
+    if (!connection) return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
+    if (!connection.reveal) return { shown: false, code: 'update', reason: updateText(connection), ...said };
+    const result = await this.deps.reveal(connection, taskId, wanted.page, REVEAL_MS);
+    if (result.ok) return { shown: true, ...said };
+    if (result.code === 'no_page') {
+      await this.remember(connection, taskId);
+      return { shown: false, code: 'closed', reason: 'That tab was closed.', ...said };
+    }
+    if (result.code === 'offline') return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
+    return { shown: false, code: 'no_answer', reason: `${wanted.browser} didn’t answer. Try again.`, ...said };
+  }
+
+  /**
+   * Whether this task's pages in the person's browser are theirs to see: the task acts for them (its person),
+   * or its agent was pointed at their browser (`person` on person_browser); in an organization where agents
+   * may use people's browsers at all.
+   */
+  private async actsFor(userId: string, taskId: string): Promise<boolean> {
+    const { store } = this.deps;
+    const task = await store.getTask(taskId);
+    if (!task) return false;
+    const person = await store.taskPersonUserId(taskId);
+    const owner = (await store.kvGet(taskOwnerKey(taskId))) ?? person;
+    if (userId !== owner && userId !== person) return false;
+    const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    return await store.hasOrganizationMembershipAsync(organizationId, userId) && await featureEnabled(store, organizationId, PERSON_BROWSER_FLAG)
+      && await this.deps.organizationEnabled(organizationId);
+  }
+
+  /** A connected browser's pages of a task, as the hub knows them. */
+  private livePages(connection: BrowserConnection, taskId: string): ShownPage[] {
+    const out: ShownPage[] = [];
+    for (const key of connection.pages) {
+      if (!key.startsWith(`${taskId}:`)) continue;
+      const page = Number(key.slice(taskId.length + 1));
+      if (!Number.isFinite(page)) continue;
+      const info = connection.pageInfo.get(key);
+      const site = info?.url && /^https?:/i.test(info.url) ? siteFromUrl(info.url) : '';
+      out.push({ page, kind: connection.kind, browser: browserLabel(connection), online: true, at: info?.at ?? connection.connectedAt,
+        ...(info?.title ? { title: info.title } : {}), ...(site ? { site } : {}) });
+    }
+    return out;
+  }
+
+  /** Connected browsers' pages, then what was kept of browsers not connected now (what a connected one held is its own word). */
+  private pagesOf(online: BrowserConnection[], kept: Kept[], taskId: string): ShownPage[] {
+    const live = online.flatMap((connection) => this.livePages(connection, taskId).map((page) => {
+      // What a command saw before tavya restarted (the hub forgets): the kept title, until the next command.
+      const before = kept.find((k) => k.device === connection.device.id && k.page === page.page);
+      return { ...(before?.title ? { title: before.title } : {}), ...(before?.site ? { site: before.site } : {}), ...page,
+        ...(page.at === connection.connectedAt && before ? { at: before.at } : {}) };
+    }));
+    const devices = new Set(online.map((connection) => connection.device.id));
+    const away = kept.filter((page) => !devices.has(page.device) && Date.now() - page.at < KEPT_MS)
+      .map((page): ShownPage => ({ page: page.page, kind: page.kind, browser: page.browser, online: false, at: page.at,
+        ...(page.title ? { title: page.title } : {}), ...(page.site ? { site: page.site } : {}) }));
+    return [...live, ...away].sort((a, b) => b.at - a.at).slice(0, MAX_PAGES);
+  }
+
+  private async read(key: string): Promise<Kept[]> { return parse(await this.deps.store.kvGet(key)); }
+}
+
+function parse(raw: string | undefined): Kept[] {
+  try {
+    const value = raw ? JSON.parse(raw) : [];
+    return Array.isArray(value) ? value.filter((page) => page && typeof page.page === 'number' && typeof page.device === 'string') : [];
+  } catch { return []; }
+}
+
+/** The browser as its person knows it: what it said in its hello ("Chrome on macOS"), else its kind. */
+function browserLabel(connection: Pick<BrowserConnection, 'kind' | 'device'>): string {
+  return connection.device.browser || (connection.kind === 'computer' ? 'tavya’s browser' : 'Your browser');
+}
+
+/** What to update so a browser can show its tabs: the extension, the CLI or the app that runs it. */
+export function updateText(connection: Pick<BrowserConnection, 'kind' | 'app'>): string {
+  if (connection.kind === 'extension') return 'Update the tavya extension to show its tabs.';
+  return connection.app === 'desktop' ? 'Update the tavya app to show its tabs.' : 'Update the tavya CLI to show its tabs.';
+}

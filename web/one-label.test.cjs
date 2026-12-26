@@ -24,6 +24,7 @@ function fn(name) {
 const constant = (name) => src.match(new RegExp(`const ${name} = [^\\n]*`))[0];
 
 const ctx = vm.createContext({
+  showTabHtml: () => '', // Show tab: web/show-tab.browser.test.cjs
   esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'),
   ACCOUNT_PROVIDER_LABELS: { claude: 'Claude' }, S: { searchResult: { needs: {} } },
   setupFixHtml: () => '', setupFixes: () => [], fixesHtml: () => '', addLoginFix: () => ({}), conceptText: () => '',

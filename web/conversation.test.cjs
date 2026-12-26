@@ -18,6 +18,7 @@ function extractFn(name) {
 
 global.esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 global.renderMessageImages = () => '';
+global.messageShowTabHtml = () => ''; // Show tab: web/show-tab.browser.test.cjs
 global.policyTip = (text) => `<button type="button" class="info-dot" title="${global.esc(text)}">ⓘ</button>`;
 // Markdown/copy are exercised by markdown.test.cjs; here we pin the plain path so
 // these assertions stay about the timeline, not the message body renderer.
