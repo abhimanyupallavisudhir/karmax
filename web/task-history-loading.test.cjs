@@ -30,7 +30,7 @@ async function main() {
     renderTaskPage: () => { if (c.S.view) paints.push(c.S.taskEvents.length); },
     pendingCancellationView: v => v, defaultTaskTab: () => 'checkin', taskTabOf: (key) => key,
     scheduleTaskPageRender: () => c.renderTaskPage(),
-    loadParamDefaults: async () => ({}), syncLiveWatch: () => {}, markTaskAsksRead: () => {}, toast: message => { throw new Error(message); },
+    loadParamDefaults: async () => ({}), loadBrowserPages: async () => {}, syncLiveWatch: () => {}, markTaskAsksRead: () => {}, toast: message => { throw new Error(message); },
     api: async url => {
       if (url.endsWith('/events?steps=300')) return history.promise;
       if (url.split('?')[0].endsWith('/sessions')) return sessions.promise;

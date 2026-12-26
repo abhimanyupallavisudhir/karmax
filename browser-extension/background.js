@@ -14,6 +14,8 @@ const DEFAULT_SERVER = 'https://tavya.io';
 const CLIENT_ID = 'tavya-browser';
 const PROTOCOL = 'tavya-browser.v1';
 const GROUP_COLOR = 'yellow';
+/** A tab group's title names the task's project when it fits (Chrome elides a longer one): `admin-docs #12`, else `tavya #12`. */
+const GROUP_TITLE_MAX = 16;
 const IDLE_DETACH_MS = 120_000;
 const LOG_KEPT = 300;
 // The connection's own checks (wiki features/browser-extension § Connection). tavya pings every 20 s:
@@ -45,7 +47,7 @@ const sensitiveSites = () => sitesList ??= fetch(chrome.runtime.getURL('lib/site
 // ── stored state ──────────────────────────────────────────────────────────
 const local = (keys) => chrome.storage.local.get(keys);
 const setLocal = (values) => chrome.storage.local.set(values);
-/** Which tabs are whose: {tabs: {<tabId>: {taskId, pageId}}, tasks: {<taskId>: {num, title, groupId, next, selected, lastAt}}, windowId}. */
+/** Which tabs are whose: {tabs: {<tabId>: {taskId, pageId}}, tasks: {<taskId>: {num, title, project, groupId, next, selected, lastAt}}, windowId}. */
 async function agents() {
   const { agents: value } = await chrome.storage.session.get('agents');
   return value ?? { tabs: {}, tasks: {}, windowId: undefined };
@@ -225,7 +227,8 @@ async function connect(now = false) {
         ...(!stopped && resumed ? { resumed } : {}), policy: { decide: 1 },
         // `credentials`: it types vault values tavya sends (fill_credential), checking the field's own frame first.
         // `receipts`: it keeps what each command did, and says so when asked (`result-of`) after a drop.
-        capabilities: { credentials: 1, receipts: 1 },
+        // `reveal`: it brings a task's tab to the front when its person asks from tavya (Show tab), and says when one closes (`page-closed`).
+        capabilities: { credentials: 1, receipts: 1, reveal: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => {
@@ -292,6 +295,16 @@ async function onMessage(ws, data) {
     // Held from now on: until tavya hears this, it treats every action from this browser as one to ask about.
     if (message.policy?.policyVersion !== undefined) reply(ws, { type: 'policy-ack', version: message.policy.policyVersion });
     return badge();
+  }
+  if (message.type === 'reveal') {
+    // The person's own Show tab in tavya (never an agent's command): no receipt, nothing the policy judges.
+    let answer;
+    try {
+      answer = { type: 'result', id: message.id, ok: true, data: await reveal(String(message.task?.id ?? ''), message.page_id ?? undefined) };
+    } catch (error) {
+      answer = { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra };
+    }
+    return reply(ws, answer);
   }
   if (message.type === 'command') {
     const started = Date.now();
@@ -397,8 +410,14 @@ async function agentWindow() {
   return { windowId: made.id, firstTab: made.tabs?.[0]?.id };
 }
 
+/** A task's tab group title: its project and number when that fits, else `tavya #N` (the popup names the project then). */
+function groupTitle(task) {
+  const named = task?.project && task.num != null ? `${task.project} #${task.num}` : '';
+  return named && named.length <= GROUP_TITLE_MAX ? named : `tavya #${task?.num ?? '?'}`;
+}
+
 async function groupTab(task, tabId, windowId) {
-  const title = `tavya #${task.num ?? '?'}`;
+  const title = groupTitle(task);
   const map = await agents();
   const known = map.tasks[task.id]?.groupId;
   const group = known !== undefined ? await chrome.tabGroups.get(known).catch(() => undefined) : undefined;
@@ -414,7 +433,7 @@ async function openPage(task) {
   const groupId = await groupTab(task, tabId, windowId);
   const pageId = await changeAgents((value) => {
     const entry = value.tasks[task.id] ??= { num: task.num, title: task.title, next: 1 };
-    entry.groupId = groupId; entry.num = task.num; entry.title = task.title;
+    entry.groupId = groupId; entry.num = task.num; entry.title = task.title; entry.project = task.project;
     const id = entry.next++;
     entry.selected = id;
     value.tabs[tabId] = { taskId: task.id, pageId: id };
@@ -443,8 +462,33 @@ async function page(task, pageId) {
 
 async function forget(tabId) {
   cdp.tabs.delete(tabId);
-  await changeAgents((value) => { delete value.tabs[tabId]; });
+  const gone = await changeAgents((value) => { const entry = value.tabs[tabId]; delete value.tabs[tabId]; return entry; });
+  // tavya stops offering to show it (Show tab).
+  if (gone && live()) socket.send(JSON.stringify({ type: 'page-closed', taskId: gone.taskId, pageId: gone.pageId }));
   void badge();
+}
+
+/**
+ * Show tab (wiki features/browser-extension § Show tab): its person asked, from the task's ask or Status card in
+ * tavya (or a chip in this popup), to see a task's page: its window comes to the front, the tab is made active and
+ * its group expanded. `pageId` absent: the page the task used last. Nothing is attached or read.
+ */
+async function reveal(taskId, pageId) {
+  const map = await agents();
+  const task = map.tasks[taskId];
+  const mine = Object.entries(map.tabs).filter(([, entry]) => entry.taskId === taskId);
+  const wanted = pageId ?? task?.selected;
+  const found = mine.find(([, entry]) => entry.pageId === Number(wanted)) ?? (pageId === undefined ? mine[0] : undefined);
+  if (!found) throw refuse('That tab was closed.', { code: 'no_page' });
+  const tabId = Number(found[0]);
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab) { await forget(tabId); throw refuse('That tab was closed.', { code: 'no_page' }); }
+  if (tab.groupId !== undefined && tab.groupId !== -1) await chrome.tabGroups.update(tab.groupId, { collapsed: false }).catch(() => {});
+  await chrome.tabs.update(tabId, { active: true });
+  const shown = await chrome.windows.get(tab.windowId).catch(() => undefined);
+  await chrome.windows.update(tab.windowId, { focused: true, ...(shown?.state === 'minimized' ? { state: 'normal' } : {}) });
+  await record({ taskId, num: task?.num, action: 'show_tab', outcome: 'done' });
+  return { page_id: found[1].pageId };
 }
 /** Give a tab back: detach, forget. */
 async function release(tabId) { await cdp.detach(tabId); await forget(tabId); }
@@ -453,7 +497,7 @@ async function releaseAll(reason) {
   const map = await agents();
   for (const id of Object.keys(map.tabs)) await cdp.detach(Number(id));
   for (const task of Object.values(map.tasks)) if (task.groupId !== undefined)
-    await chrome.tabGroups.update(task.groupId, { title: `tavya #${task.num ?? '?'} · ${reason}` }).catch(() => {});
+    await chrome.tabGroups.update(task.groupId, { title: `${groupTitle(task)} · ${reason}` }).catch(() => {});
 }
 
 async function stopAll(reason, tell = true) {
@@ -471,7 +515,7 @@ async function resume() {
   await setLocal({ stopped: false, ...(live() ? {} : { resumed: { of: policy?.stoppedAt ?? null, at: Date.now() } }) });
   const map = await agents();
   for (const task of Object.values(map.tasks)) if (task.groupId !== undefined)
-    await chrome.tabGroups.update(task.groupId, { title: `tavya #${task.num ?? '?'}` }).catch(() => {});
+    await chrome.tabGroups.update(task.groupId, { title: groupTitle(task) }).catch(() => {});
   if (live()) socket.send(JSON.stringify({ type: 'resume' }));
   await badge();
 }
@@ -664,13 +708,17 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const map = await agents();
         const here = message.url ? await access(message.url) : undefined;
         return { signedIn: !!auth?.refresh, user, server: server ?? DEFAULT_SERVER, online: live(), link: (await chrome.storage.session.get('link')).link ?? null, stopped: !!stopped,
-          tabs: Object.keys(map.tabs).length, tasks: Object.values(map.tasks).map((t) => ({ num: t.num, title: t.title })),
+          tabs: Object.keys(map.tabs).length,
+          // Each task with a tab here: its chip shows it (Show tab), named by its group's title (its project too when two share a number).
+          tasks: Object.entries(map.tasks).filter(([id]) => Object.values(map.tabs).some((tab) => tab.taskId === id))
+            .map(([id, t]) => ({ id, num: t.num, title: t.title, project: t.project, group: groupTitle(t) })),
           policy: policy ?? { sites: {}, otherSites: 'allow' }, here, log: log.slice(0, 30) };
       }
       case 'sign-in': await signIn(message.server); return { ok: true };
       case 'sign-out': await signOut(); return { ok: true };
       case 'stop': await stopAll('stopped in the extension'); return { ok: true };
       case 'resume': await resume(); return { ok: true };
+      case 'show-task': return await reveal(String(message.taskId ?? ''));
       case 'show-window': {
         const { windowId } = await agents();
         if (windowId !== undefined) await chrome.windows.update(windowId, { focused: true }).catch(() => {});

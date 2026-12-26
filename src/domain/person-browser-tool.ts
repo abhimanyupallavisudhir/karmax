@@ -22,6 +22,8 @@ export const PERSON_BROWSER_DESCRIPTION =
   + 'take_snapshot (an accessibility tree with uids), click {uid, dbl_click?}, fill {uid, value} or {elements: [{uid, value}]}, type_text {text?, key? e.g. "Enter", "Control+A"}, '
   + 'take_screenshot {file_path?, full_page?} (saved as a PNG in your world: look at it with your file reader), list_console_messages, wait_for {text, timeout_ms?}, '
   + 'upload_file {uid, file_path} (a file of your world). page_id picks a page (default: the last one used). '
+  + 'Each page comes with its link: to hand a page to the person (finish a sign-up, solve a captcha, check something), link it in your message or Status as '
+  + '[the Trello tab](link) — they get a Show tab button that brings that tab to the front on their computer; never describe where the tab is instead. '
   + 'ask_person {why, browser?}: their browser (or with browser: "computer", tavya’s browser on their computer) is not connected (never set up, too old, closed) and the work needs it: asks them once with one step they see '
   + '(install, update or open it, with the exact account to sign in as), shared by every task waiting on it; it ticks itself and this task resumes by itself, so end your turn then. '
   + 'Ask with it at once when a refusal says the browser is not there and you cannot do the work another way; never ask them in a message, and never give them a generic instruction instead of the step. '

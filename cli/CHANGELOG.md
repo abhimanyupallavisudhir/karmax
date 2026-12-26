@@ -3,6 +3,14 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.11.0
+
+**Show tab.** When a task waits on you while its page is open in tavya’s
+browser on your computer, its question in tavya (the conversation, For you and
+its Status card) has a **Show tab** button: it brings that window to the front
+with the page showing. Agents can also link a page in what they write
+(“finish signing up in [the Trello tab](…)”); the link is the same button.
+
 ## 1.10.0
 
 **tavya’s browser, shared with the tavya app.** The desktop app (1.2.0) can now

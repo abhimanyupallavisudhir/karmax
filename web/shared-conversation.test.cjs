@@ -21,6 +21,7 @@ function extractFn(name) {
 
 global.esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 global.renderMessageImages = () => '';
+global.messageShowTabHtml = () => ''; // Show tab: web/show-tab.browser.test.cjs
 global.renderMessageFiles = () => '';
 global.messageEvidenceHtml = () => '';
 global.markdownEnabled = () => false;

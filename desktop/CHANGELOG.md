@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.3.0
+
+**Show tab.** When a task waits on you while its page is open in tavya’s browser, its question in tavya has a **Show tab** button that brings that window to the front with the page showing. A page an agent links in what it writes (“finish signing up in the Trello tab”) is the same button.
+
 ## 1.2.1
 
 **Sign in to Google in tavya’s browser.** Google turned it away with “This browser or app may not be secure”, whoever typed. It now signs in like your everyday Chrome.
