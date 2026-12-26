@@ -483,7 +483,7 @@ describe.each(storeBackends)('task needs of every request kind ($name)', ({ open
 
     // Reported never charged (wiki features/payments § Payments that didn't go through): the settled payment asks
     // again. Its approval's earlier "Not now" does not put the new question off; a new Not now does, and leaves
-    // Not charged on its folded item; Charged closes it.
+    // No charge on its folded item; Charged closes it.
     await f.store.kvSet(fillReportKey(spend.id), JSON.stringify({ reason: '3-D Secure failed', at: Date.now(), by: `task:${f.task.id}` }));
     await f.event(f.task.id, 'spend.fill-reported', { requestId: spend.id, reason: '3-D Secure failed' });
     await api.announceFillReport({ id: spend.id, taskId: f.task.id, organizationId: f.organization.id, amount: 500, currency: 'usd', merchant: 'shop.example' },
@@ -492,7 +492,7 @@ describe.each(storeBackends)('task needs of every request kind ($name)', ({ open
     await api.dismissTodo(owner, f.task.id, `spend:${spend.id}`);
     await expectClosed(f, expectation, true);
     const reported = (await api.listTodos(owner, f.task.id)).items.find((candidate) => candidate.id === `spend:${spend.id}`);
-    expect(reported?.actions?.map((action) => action.label)).toEqual(expect.arrayContaining(['Not charged', 'Charged']));
+    expect(reported?.actions?.map((action) => action.label)).toEqual(expect.arrayContaining(['No charge', 'Charged']));
     await f.store.kvDelete(fillReportKey(spend.id));
     await f.event(f.task.id, 'spend.approval-resolved', { requestId: spend.id, status: 'kept' });
     await expectClosed(f, expectation);
