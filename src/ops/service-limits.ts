@@ -304,7 +304,8 @@ export interface ServiceLimitAlert extends AlertInput {
   level: AlertLevel; period: string;
   /** First time this level is reached in this period: notify (push and email). */
   fresh: boolean;
-  /** When a `recovered` probe read again. */
+  /** When the run that raised it read (for `recovered`, when the probe read again): its event's time, on the
+   * service's own clock, so a failure and its recovery are ordered as they happened. */
   at?: number;
 }
 /** key → level → the last period that level was announced in (for `failed`,
@@ -359,7 +360,7 @@ export function evaluateAlerts(memory: AlertMemory, inputs: AlertInput[], now: n
       if (level === 95) announced['80'] = period;
       next[input.key] = announced;
     }
-    alerts.push({ ...input, level, period, fresh });
+    alerts.push({ ...input, level, period, fresh, at: now });
   }
   // Forget announcements older than any period still running.
   const oldest = isoDay(now - 40 * 86_400_000);
