@@ -207,7 +207,13 @@ function standInTavya() {
     peer.waiting.set(id, resolve);
     send(peer, { type: 'command', id, name, args, task: { id: 'task_1', num: 12, title: 'Prices' } });
   });
-  return { server, sockets, send, command };
+  /** The person's Show tab: tavya asks the browser to bring a task's page to the front. */
+  const reveal = (peer, pageId) => new Promise((resolve) => {
+    const id = `r${next++}`;
+    peer.waiting.set(id, resolve);
+    send(peer, { type: 'reveal', id, task: { id: 'task_1' }, page_id: pageId });
+  });
+  return { server, sockets, send, command, reveal };
 }
 
 const findChrome = async () => (await import(pathToFileURL(BUNDLE).href)).findBrowser();
@@ -263,7 +269,7 @@ describe('the real thing: the shipped bundle opens Chrome, an agent drives it, a
       const hello = peer.messages.find((m) => m.type === 'hello');
       assert.equal(hello.device.version, '1.2.0');
       assert.match(hello.device.browser, new RegExp(`^(Chrome|Chromium|Edge) \\d+ on ${{ darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[process.platform]}$`));
-      assert.deepEqual(hello.capabilities, { credentials: 1, receipts: 1 });
+      assert.deepEqual(hello.capabilities, { credentials: 1, receipts: 1, reveal: 1 });
       // Its profile is the CLI's, for this account (so `tavya relay` opens the same one).
       const profile = path.join(process.env.TAVYA_CONFIG_DIR, 'browser', new URL(origin).host.replace(/[^A-Za-z0-9.-]/g, '_'), 'u_ada');
       assert.ok(fs.existsSync(path.join(profile, 'tavya-holder.json')));
@@ -282,6 +288,14 @@ describe('the real thing: the shipped bundle opens Chrome, an agent drives it, a
       const clicked = await tavya.command(peer, 'click', { uid });
       assert.equal(clicked.ok, true, clicked.error);
       assert.equal(clicked.data.title, 'Added');
+      // Show tab: the page comes to the front; a page it doesn't hold is "closed".
+      const shown = await tavya.reveal(peer, opened.data.page_id);
+      assert.equal(shown.ok, true, shown.error);
+      assert.equal(shown.data.page_id, opened.data.page_id);
+      const gone = await tavya.reveal(peer, 99);
+      assert.equal(gone.ok, false);
+      assert.equal(gone.code, 'no_page');
+      assert.equal(gone.error, 'That tab was closed.');
 
       // `tavya relay` (the CLI's launcher) starts meanwhile for the same account: it says the app has it and opens nothing.
       relay = spawn(process.execPath, ['--input-type=module', '-e', `
