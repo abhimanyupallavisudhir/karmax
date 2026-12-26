@@ -157,7 +157,7 @@ export const PLATFORM_API_CATALOG = {
     'GET|PUT /api/user/onboarding?organizationId= (hosted-only setup progress + display: expanded|minimized|closed)',
     'POST /api/user/onboarding/reset (restart the signed-in user’s hosted walkthrough in each organization)',
     'POST /api/user/tips {kind: approve|review|answer, taskId? | request: {type, id}} (a person’s automation tip for the action they just took by hand, or {tip: null}; interactive sessions only)',
-    'POST /api/user/tips/:kind {event: clicked|dismissed|muted, link?, taskId?} (records what the person did with a tip; muted turns the kind off until Profile → Tips restores it via PATCH /api/user/preferences {undismiss})',
+    'POST /api/user/tips/:kind {event: clicked|dismissed|muted, link?, taskId?} (records what the person did with a tip; muted turns the kind off until Profile → Preferences restores it via PATCH /api/user/preferences {undismiss})',
     'GET /api/settings/access?organizationId= (UI-safe write access summary; accepts projectId instead)',
     'GET|PUT /api/settings/installation (global operator-only installation identity; PUT body {siteName})',
     'GET|POST /api/organizations (POST requires a verified human subject; delegation accepted; each lists previousSlugs its URLs answered to before a rename)',
