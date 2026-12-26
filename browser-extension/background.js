@@ -5,7 +5,7 @@
 // outside them: other tabs, sites the person has not allowed, and actions that
 // ask the person first until tavya says they agreed.
 import { refusedSignIn } from './lib/policy.js';
-import { agentCommands, refuse } from './lib/commands.js';
+import { agentCommands, openedNote, refuse } from './lib/commands.js';
 import * as cdp from './driver.js';
 import { MAX_SESSION_BYTES, fitSession, fromChromeCookies, sessionInPage, storageOf } from './lib/session.js';
 import { seal } from './lib/seal.js';
@@ -537,7 +537,8 @@ async function badge() {
 
 // ── what happens in the agents' tabs ──────────────────────────────────────
 const recentDownloads = new Map();
-chrome.debugger.onEvent.addListener((source, method, params) => commands.onEvent(source.tabId, method, params));
+// `source.sessionId`: one of the tab's other sites' frames (driver.js § Other sites' frames; Chrome 125+).
+chrome.debugger.onEvent.addListener((source, method, params) => commands.onEvent(source.tabId, method, params, source.sessionId));
 
 /** Cancel a download an agent's page started (matched by address, either order of the two events). */
 function blockDownload(url) {
@@ -594,19 +595,24 @@ chrome.tabs.onCreated.addListener((tab) => {
     const map = await agents();
     const opener = map.tabs[tab.openerTabId];
     if (!opener || !(await pageOpenedTab(tab.openerTabId))) return;
-    const task = map.tasks[opener.taskId];
-    await cdp.attach(tab.id);
-    const pageId = await changeAgents((value) => {
-      const entry = value.tasks[opener.taskId];
-      const id = entry.next++;
-      value.tabs[tab.id] = { taskId: opener.taskId, pageId: id };
-      return id;
-    });
-    if (task?.groupId !== undefined) await chrome.tabs.group({ groupId: task.groupId, tabIds: [tab.id] }).catch(() => {});
-    // It may already be loading a site agents may not use: its next command is refused (checkPage).
-    cdp.state(tab.id).lastAt = Date.now();
-    void pageId;
-    void badge();
+    // The opener's answer waits for this one to be its page (commands.js outcome), to say which page it is.
+    const openerState = cdp.state(tab.openerTabId);
+    openerState.opening = (openerState.opening ?? 0) + 1;
+    try {
+      const task = map.tasks[opener.taskId];
+      await cdp.attach(tab.id);
+      const pageId = await changeAgents((value) => {
+        const entry = value.tasks[opener.taskId];
+        const id = entry.next++;
+        value.tabs[tab.id] = { taskId: opener.taskId, pageId: id };
+        return id;
+      });
+      openerState.notes.push(openedNote(pageId, tab.pendingUrl ?? tab.url));
+      if (task?.groupId !== undefined) await chrome.tabs.group({ groupId: task.groupId, tabIds: [tab.id] }).catch(() => {});
+      // It may already be loading a site agents may not use: its next command is refused (checkPage).
+      cdp.state(tab.id).lastAt = Date.now();
+      void badge();
+    } finally { openerState.opening -= 1; }
   })().catch(() => {});
 });
 chrome.windows.onRemoved.addListener((windowId) => { void changeAgents((value) => { if (value.windowId === windowId) value.windowId = undefined; }); });
