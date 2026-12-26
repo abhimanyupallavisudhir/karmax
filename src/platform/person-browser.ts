@@ -1333,23 +1333,28 @@ export function readsTaskRules(connection: Pick<BrowserConnection, 'kind' | 'dev
 /** Google's sign-in refusing the browser itself (“Couldn’t sign you in — This browser or app may not be secure”). */
 const GOOGLE_REFUSED = /^https:\/\/accounts\.google\.com\/(?:v\d+\/)?signin\/rejected(?:[/?#]|$)/;
 
-/** The first desktop app whose tavya's browser hides automation (#1759); its hello may still lack `ordinary` (#1761 came after). */
+/**
+ * The first releases whose tavya's browser hides automation (#1759: desktop-v1.2.1, cli-v1.10.2); their hello may
+ * still lack `ordinary` (#1761 came after).
+ */
 export const DESKTOP_ORDINARY_FROM = '1.2.1';
+export const CLI_ORDINARY_FROM = '1.10.2';
 
 /**
  * Whether tavya's browser on a computer looks to sites like ordinary Chrome (no `navigator.webdriver`): its hello says
- * `ordinary`, or it is a desktop app from DESKTOP_ORDINARY_FROM. A CLI is judged by the hello alone: which patch first
- * carried the flag depends on the order releases landed in, and the next one carries `ordinary` too.
+ * `ordinary`, or it is a release from DESKTOP_ORDINARY_FROM (the app) or CLI_ORDINARY_FROM (`tavya relay`).
  */
 export function looksOrdinary(connection: Pick<BrowserConnection, 'app' | 'ordinary' | 'device'>): boolean {
-  return connection.ordinary === true || (connection.app === 'desktop' && versionAtLeast(connection.device?.version, DESKTOP_ORDINARY_FROM));
+  if (connection.ordinary === true) return true;
+  const from = connection.app === 'desktop' ? DESKTOP_ORDINARY_FROM : connection.app === 'cli' ? CLI_ORDINARY_FROM : undefined;
+  return !!from && versionAtLeast(connection.device?.version, from);
 }
 
 /**
  * What an agent is told when a page it reached says the site refused this browser itself, not the account or the
  * address (wiki features/computer-browser § Sites that still refuse). Google's sign-in refuses a browser whose
- * `navigator.webdriver` is true: tavya's browser said so until the relay's hello carried `ordinary` (CLI and app
- * releases after 2026-12-26; tavya-error 4bfde3fb1a535f1c), so an older one is to be updated, and retrying never helps.
+ * `navigator.webdriver` is true: tavya's browser said so before CLI 1.10.2 and app 1.2.1 (looksOrdinary;
+ * tavya-error 4bfde3fb1a535f1c), so an older one is to be updated, and retrying never helps.
  * A current one looks to sites like ordinary Chrome, so a refusal there is Google's judgement of that attempt: the
  * person signs in by hand, else the work moves to their everyday Chrome (the extension). Undefined for any other page.
  */

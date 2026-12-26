@@ -768,9 +768,11 @@ describe('tavya’s browser on the person’s computer', () => {
     // App 1.2.1 already hides automation (#1759) though its hello says nothing of it.
     Object.assign(f.browser, { device: { ...f.browser.device, version: '1.2.1' } });
     expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('looks to sites like ordinary Chrome');
-    // A CLI is judged by its hello only: 1.11.0 without `ordinary` is told to update.
-    Object.assign(f.browser, { app: 'cli', device: { ...f.browser.device, version: '1.11.0' } });
-    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('(tavya CLI 1.11.0) is an older version');
+    // So does CLI 1.10.2 (#1759's release); 1.10.1, the last without the flag, is told to update.
+    Object.assign(f.browser, { app: 'cli', device: { ...f.browser.device, version: '1.10.2' } });
+    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('looks to sites like ordinary Chrome');
+    Object.assign(f.browser, { device: { ...f.browser.device, version: '1.10.1' } });
+    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('(tavya CLI 1.10.1) is an older version');
     // A current one (`ordinary`): Google's own judgement of this attempt; the person signs in by hand, else their everyday Chrome.
     Object.assign(f.browser, { ordinary: true });
     answer = await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any;
