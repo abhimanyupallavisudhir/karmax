@@ -47,3 +47,12 @@ export function taskPath(task: LinkTask, project: LinkProject, organization?: Li
   return `${projectPath(project, organization)}/tasks/${task.num ?? encodeURIComponent(task.id)}${tab ? `/${tab}` : ''}${
     task.num != null && task.attempt ? `?attempt=${task.attempt}` : ''}`;
 }
+
+/**
+ * A link to one of a task's pages in its person's browser (wiki features/browser-extension
+ * § Show tab): the task's address with `#tab-<page>`, person_browser's page_id. The console
+ * draws it as a Show tab button that brings that tab to the front (web/app.js showTabLink).
+ */
+export function tabAnchor(page: number): string {
+  return `#tab-${page}`;
+}

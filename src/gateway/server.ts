@@ -65,6 +65,7 @@ import { modelLoginHandle } from '../autonomy/model-logins.js';
 import { AutonomyRoutes, autonomyRouteCapability, scopeAutonomyRoute } from './autonomy-routes.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
+import { BrowserPages } from '../platform/browser-pages.js';
 import { PersonBrowser } from '../platform/person-browser.js';
 import { PersonDevices } from '../platform/person-devices.js';
 import type { DeviceKind } from '../domain/person-devices.js';
@@ -1516,7 +1517,8 @@ export class Gateway {
     let routes: PersonBrowserRoutes | undefined;
     this.browserHub = new BrowserHub({ hello: (c, stopped) => routes!.hubEvents().hello(c, stopped),
       message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
-      request: (c, m) => routes!.hubEvents().request(c, m), closed: (c, close) => routes!.hubEvents().closed(c, close) });
+      request: (c, m) => routes!.hubEvents().request(c, m), closed: (c, close) => routes!.hubEvents().closed(c, close),
+      pagesChanged: (c, taskId) => routes!.hubEvents().pagesChanged(c, taskId) });
     this.autonomy = createAutonomy(deps.store, {
       defaultFor: async (taskId) => {
         const task = await deps.store.getTask(taskId);
@@ -1582,8 +1584,15 @@ export class Gateway {
         return !!task && !!deps.api && 'engine' in deps.api && deps.api.engine.can(token, 'task:read', { projectId: task.projectId, taskId });
       },
       tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) });
+    // Show tab: a task's pages in its person's own browser, brought to the front from its ask or Status card.
+    const browserPages = new BrowserPages({ store: deps.store, hub: this.browserHub, reveal: (c, taskId, pageId, ms) => this.browserHub.reveal(c, taskId, pageId, ms),
+      organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
-      handovers: this.handovers, ...(renewals ? { renewals } : {}) });
+      handovers: this.handovers, ...(renewals ? { renewals } : {}), pages: browserPages,
+      mayReadTask: async (token, taskId) => {
+        const task = await deps.store.taskMetadata(taskId);
+        return !!task && !!deps.api && 'engine' in deps.api && deps.api.engine.can(token, 'task:read', { projectId: task.projectId, taskId });
+      } });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')

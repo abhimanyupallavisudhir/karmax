@@ -244,6 +244,7 @@ const ICON = {
   compose: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg>',
   arrowDown: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>',
   download: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
+  tab: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 10h18M9 5v5"/></svg>',
   external: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
   // Sidebar navigation: organization views at the top (with their names),
   // installation-wide tools at the foot (icons; the name is the aria-label and tooltip).
@@ -7879,6 +7880,8 @@ const LIST_MAX = 2000;
 // S.searchPending is "the rows on screen do not answer this query yet": a
 // refresh of the result already shown never puts "Searching…" up.
 function runSearch() {
+  // Which listed tasks have pages open in the reader's browser (Show tab), alongside: once a minute at most.
+  void loadBrowserPages();
   const scope = listScope();
   const store = scope && taskStoreForQuery();
   const query = effectiveQuery(S.search); // adds the default -is:folded unless overridden
@@ -10955,7 +10958,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-sub">${where}${customBranch(v, t.id) ? `<span class="branch">${esc(v.branch)}</span>` : ''}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
       <div class="task-state">${why}${viewStatusHtml(v, needs)}</div>
-      <div class="task-right">${pipeline(v)}${rowWhen(t)}${archiveBtn}</div>
+      <div class="task-right">${label.human && !S.publicView ? showTabHtml(t.id) : ''}${pipeline(v)}${rowWhen(t)}${archiveBtn}</div>
       ${rowAskHtml(t)}
     </div>`;
 }
@@ -16029,6 +16032,8 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
       draft ? Promise.resolve([]) : api(`/api/tasks/${encodeURIComponent(taskId)}/explanations`).catch(() => []),
       api(`/api/connections?${approvalQuery}`).catch(() => []),
     ]);
+    // Which of its pages are open in the reader's browser (Show tab), alongside.
+    if (!draft) void loadBrowserPages({ maxAge: 3000 });
     const view = await fetchTaskView(taskId, null);
     if (S.selected !== taskId || S.taskOpenEpoch !== openEpoch) return;
     // No execution yet: a draft or a task waiting for its trigger is its form.
@@ -21783,7 +21788,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // A system note (who stopped an agent, who took over a wait) is one quiet line; its time is on hover.
     if (m.role === 'system') return `<div class="msg system note-line${mark.cls}"${mark.attrs}${m.ts ? ` title="${esc(new Date(m.ts).toLocaleString())}"` : ''}><div class="msg-text${md}">${body}</div></div>`;
-    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${m.role === 'agent' && !entry.inherited ? messageShowTabHtml(v, m.id, m.text) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
@@ -21797,7 +21802,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // Its turn ended before it did (pramana#231): kept as it was shown, never an answer.
     const cut = a.interrupted ? tipChip('Interrupted', 'The agent stopped before finishing this message. It is kept as it was shown.', 'interrupted-mark') : '';
-    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${a.interrupted ? ' interrupted' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${cut}${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${entry.inherited ? '' : statusBackLink(v, entry.messageId)}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
+    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${a.interrupted ? ' interrupted' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${cut}${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${entry.inherited ? '' : statusBackLink(v, entry.messageId)}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${entry.inherited ? '' : messageShowTabHtml(v, entry.messageId, a.title)}${explainMessageAffordance(entry, v)}</div>`;
   }
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   // One line (a session not backed up): the rest in its tooltip, and the step
@@ -23671,7 +23676,7 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}" aria-label="${esc(statusItemLabel(item))}">${esc(item.title)}</button>
-    ${evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${evidence ? statusAttachmentsHtml(v, item, 'ask-evidence') : ''}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
+    ${evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${evidence ? statusAttachmentsHtml(v, item, 'ask-evidence') : ''}${statusCardActionsHtml(item)}${v && !S.publicView ? statusShowTabHtml(v, item) : ''}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
   </li>`;
 }
 // A request decided in one click (Allow/Deny, Approve/Deny) carries its
@@ -23794,7 +23799,7 @@ function statusSection(v) {
     item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments, statusFailure(v.taskId, item.id)?.message,
     (item.actions || []).map((action) => [action.label, !!action.disabled, action.href])]),
     targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v),
-    items.filter(isArtifact).map((item) => item.action), reviewInfoCaption(v.reviewInfo)]);
+    items.filter(isArtifact).map((item) => item.action), reviewInfoCaption(v.reviewInfo), S.browserPages?.[v.taskId] || null]);
   return `<section class="rail-sec todo-card status-card" id="task-status" aria-label="Status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button>${S.publicView ? '' : '<button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button>'}</span></div>
     ${statusNowHtml(v, 'card')}
@@ -24769,14 +24774,14 @@ function statusTabItemHtml(v, item, state) {
     item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
-    statusFailure(v.taskId, item.id)?.message]);
+    statusFailure(v.taskId, item.id)?.message, statusShowTabHtml(v, item) ? S.browserPages?.[v.taskId] : null]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
       data-key="${esc(key)}"${draggable ? ' data-draggable' : ''}>
     <div class="todo-ov-row">
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1" aria-expanded="${expanded}"${expanded ? ` aria-controls="${esc(statusDetailId(item.id))}"` : ''} aria-label="${esc(statusItemLabel(item))}"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${expanded || evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'tab')}${dismiss}
+      ${expanded || evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'tab')}${readOnly ? '' : statusShowTabHtml(v, item)}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
     ${evidence && !expanded ? `<div class="todo-ov-evidence">${statusAttachmentsHtml(v, item, 'ask-evidence')}</div>` : ''}${statusFailedHtml(v, item)}${detail}${statusReplyHtml(v, item, 'tab')}
@@ -39872,6 +39877,137 @@ function elicitationRows(cards, { history = false } = {}) {
   return open.map(row).join('') + historyHtml;
 }
 
+// ── Show tab (wiki features/browser-extension § Show tab) ──────────────────
+// A task that waits on you while it has pages open in your own browser (the
+// tavya extension, or tavya's browser on your computer) offers Show tab on its
+// ask: in the conversation, on its Status card and on its For you row. One
+// click brings that very tab to the front on your computer (its window
+// focused, its group expanded); several pages make it a small menu. A link an
+// agent writes to one of its pages (`<task address>#tab-<page>`, person_browser
+// gives it) is the same button. When the tab cannot be shown, the click says
+// why in one line: the computer is offline, the tab was closed, you are on a
+// phone (and which computer it is on), or the extension needs updating.
+// Pages matter only once a task waits on you, so they are read when one newly
+// does (wantBrowserPages, from where Show tab is drawn), when a task opens or a
+// list is read (once a minute at most), never on every event of a busy stream;
+// the click itself asks the computer, so a page read a while ago still answers
+// truthfully ("That tab was closed.").
+/** Read again which tasks have pages open in your browsers. */
+function loadBrowserPages({ maxAge = 60_000 } = {}) {
+  if (S.publicView || !S.user) return Promise.resolve();
+  const state = browserPagesState();
+  if (state.flight) return state.flight;
+  if (Date.now() - state.at < maxAge) return Promise.resolve();
+  state.at = Date.now();
+  state.flight = api('/api/user/browser/pages').then((answer) => {
+    const next = answer?.tasks && typeof answer.tasks === 'object' ? answer.tasks : {};
+    const changed = JSON.stringify(next) !== JSON.stringify(S.browserPages || {});
+    S.browserPages = next;
+    if (changed) repaintShowTabs();
+  }, () => {}).finally(() => { state.flight = null; });
+  return state.flight;
+}
+function browserPagesState() { return loadBrowserPages.state ||= { at: 0, flight: null, waiting: new Set(), timer: 0 }; }
+/** A task waits on you: read its pages unless a read since it began waiting has (at most every 3 s). */
+function wantBrowserPages(taskId) {
+  const state = browserPagesState();
+  if (!taskId || S.publicView || state.waiting.has(taskId)) return;
+  state.waiting.add(taskId);
+  if (state.flight || state.timer) return;
+  state.timer = setTimeout(() => { state.timer = 0; void loadBrowserPages({ maxAge: 0 }); }, Math.max(0, state.at + 3000 - Date.now()));
+}
+/** What shows Show tab is drawn again: the open task's page, else the list. */
+function repaintShowTabs() {
+  if (S.selected && S.view) renderTaskPage();
+  else if (typeof renderMain === 'function') renderMain();
+}
+/** The reader is on a phone (or the phone app): a tab on their computer cannot come to the front here. */
+function onPhone() {
+  return nativeApp() || /Android|iPhone|iPad|iPod|Mobile/i.test(globalThis.navigator?.userAgent || '');
+}
+function showTabPageName(page) { return page.title || page.site || `Page ${page.page}`; }
+function showTabTip(page) {
+  const what = [page.title, page.site].filter(Boolean).join(' · ') || 'This task’s page';
+  return `${what} — in ${page.browser}${page.online ? '' : ' (offline)'}`;
+}
+/** Show tab for a task's pages in the reader's browser ('' without any). */
+function showTabHtml(taskId) {
+  wantBrowserPages(taskId);
+  const pages = S.browserPages?.[taskId];
+  if (!taskId || !pages?.length) return '';
+  if (pages.length === 1) return `<button type="button" class="btn sm show-tab" data-show-tab="${esc(taskId)}" data-show-page="${pages[0].page}" title="${esc(showTabTip(pages[0]))}">${ICON.tab}Show tab</button>`;
+  return `<details class="ask-always show-tab-menu"><summary class="btn sm show-tab" title="This task has ${pages.length} tabs open in your browser">${ICON.tab}Show tab ▾</summary><div class="ask-always-menu" role="menu">${
+    pages.map((page) => `<button type="button" role="menuitem" class="ask-always-item" data-show-tab="${esc(taskId)}" data-show-page="${page.page}" title="${esc(showTabTip(page))}">${esc(showTabPageName(page))}${
+      page.site && page.title ? `<span class="ask-always-preview">${esc(page.site)}</span>` : ''}</button>`).join('')}</div></details>`;
+}
+/** On an agent's message that is an open ask: Show tab, under what it says (unless it links a page itself: that link is the button). */
+function messageShowTabHtml(v, messageId, text) {
+  if (!v?.taskId || !messageId || /\]\([^)\s]*#tab-\d+\)/.test(String(text || ''))) return '';
+  const open = (v.todos?.items || []).some((item) => item.kind && item.messageId === messageId && !todoClosed(item));
+  const chip = open ? showTabHtml(v.taskId) : '';
+  return chip ? `<div class="msg-show-tab">${chip}</div>` : '';
+}
+/** On a Status item that asks the reader (a question, a needed look, a Review): Show tab. */
+function statusShowTabHtml(v, item) {
+  if (!v?.taskId || !['question', 'attention', 'review', 'review-named'].includes(item.kind) || todoClosed(item) || item.mayDecide === false) return '';
+  return showTabHtml(v.taskId);
+}
+/** A link an agent wrote to one of this task's pages: its task (the open one) and page, else null (another task's link opens it). */
+function showTabLinkTarget(link) {
+  let url;
+  try { url = new URL(link.getAttribute('href') || '', location.href); } catch { return null; }
+  const page = /^#tab-(\d+)$/.exec(url.hash)?.[1];
+  if (!page || url.origin !== location.origin || !S.selected) return null;
+  const base = (path) => path.replace(/\/(?:status|parameters|timing)\/?$/, '').replace(/\/+$/, '');
+  return base(url.pathname) === base(location.pathname) ? { taskId: S.selected, page: Number(page) } : null;
+}
+/** Bring a task's page to the front in the reader's browser, or say in one line why it cannot be. */
+async function showTab(taskId, page) {
+  const pages = S.browserPages?.[taskId] || [];
+  const known = pages.find((candidate) => candidate.page === page) || (page ? undefined : pages[0]);
+  if (onPhone()) { toast(known ? `It’s open on your computer (${known.browser}).` : 'It’s open in your browser on your computer.'); return; }
+  try {
+    const answer = await api('/api/user/browser/pages/show', { method: 'POST', body: JSON.stringify({ task: taskId, ...(page ? { page } : {}) }) });
+    if (answer?.shown) { toast(`Shown in ${answer.browser}`); return; }
+    toast(answer?.reason || 'That tab can’t be shown now.', true);
+    // A closed tab is not offered again.
+    if (['closed', 'not_found'].includes(answer?.code) && S.browserPages?.[taskId]) {
+      const left = answer.code === 'closed' && answer.page !== undefined ? S.browserPages[taskId].filter((candidate) => candidate.page !== answer.page) : [];
+      if (left.length) S.browserPages[taskId] = left; else delete S.browserPages[taskId];
+      repaintShowTabs();
+    }
+  } catch (error) { toast(plainError(error), true); }
+}
+// One handler for every Show tab and every link to a task's page, wherever it is drawn (before a row opens its task).
+globalThis.document?.addEventListener('click', (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  const button = target?.closest('[data-show-tab]');
+  if (button) {
+    event.preventDefault();
+    event.stopPropagation();
+    const menu = button.closest('details.show-tab-menu');
+    if (menu) menu.open = false;
+    void showTab(button.dataset.showTab, Number(button.dataset.showPage) || undefined);
+    return;
+  }
+  // Opening the menu is not opening the row it sits in.
+  if (target?.closest('details.show-tab-menu > summary')) { event.stopPropagation(); return; }
+  const link = target?.closest('a[href*="#tab-"]');
+  const linked = link && !event.metaKey && !event.ctrlKey && !event.shiftKey ? showTabLinkTarget(link) : null;
+  if (linked) { event.preventDefault(); event.stopPropagation(); void showTab(linked.taskId, linked.page); }
+}, true);
+// Its menu sits over the list it is in (fixed, as Always ▾'s).
+globalThis.document?.addEventListener('toggle', (event) => {
+  if (event.target instanceof Element && event.target.matches('details.show-tab-menu')) placeAskMenu(event.target);
+}, true);
+// A link to a page names it on hover (its title and site), as the button does.
+globalThis.document?.addEventListener('mouseover', (event) => {
+  const link = event.target instanceof Element ? event.target.closest('a[href*="#tab-"]') : null;
+  const linked = link && !link.title ? showTabLinkTarget(link) : null;
+  const page = linked && S.browserPages?.[linked.taskId]?.find((candidate) => candidate.page === linked.page);
+  if (link && linked) link.title = page ? showTabTip(page) : 'Show this tab on your computer';
+});
+
 // ── Ask card (wiki features/autonomy § Cards) ──────────────────────────────
 // One component for every browser ask, on the task page and in a For you row
 // (`compact`): what · where · how much, the agent's reason as theirs, and
@@ -39948,7 +40084,9 @@ function placeAskMenu(details) {
   if (!menu || !details.open) return;
   const at = details.querySelector('summary').getBoundingClientRect();
   const width = menu.offsetWidth;
-  menu.style.left = `${Math.max(8, Math.min(at.right - width, innerWidth - width - 8))}px`;
+  // Under its button's right edge (Always ▾ ends a row), or its left one (Show tab starts one).
+  const left = details.classList.contains('show-tab-menu') ? at.left : at.right - width;
+  menu.style.left = `${Math.max(8, Math.min(left, innerWidth - width - 8))}px`;
   const below = at.bottom + 4;
   menu.style.top = `${below + menu.offsetHeight > innerHeight - 8 ? Math.max(8, at.top - 4 - menu.offsetHeight) : below}px`;
 }

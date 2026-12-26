@@ -1,0 +1,193 @@
+// Show tab (task #1758, wiki features/browser-extension § Show tab): admin-docs #12
+// told its person to "finish signup in the open Tello tab", and he could not find
+// it. Now a task that waits on its person while it has pages open in their browser
+// shows Show tab on its ask in the conversation, on its Status card and on its For
+// you row; an agent's link to one of its pages (`#tab-<page>`) is the same button.
+// A click asks tavya to bring that tab to the front; when it cannot, it says why
+// in one line (closed, offline, too old, on a phone), and a closed tab goes away.
+// Run: node web/show-tab.browser.test.cjs   (SHOW_TAB_SCREENSHOTS=<dir> also saves screenshots)
+const assert = require('node:assert/strict');
+const shots = process.env.SHOW_TAB_SCREENSHOTS;
+if (shots) require('node:fs').mkdirSync(shots, { recursive: true });
+const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
+
+const T0 = Date.now() - 3600_000;
+// What admin-docs #12 said: no link, so Show tab comes from tavya alone.
+const ASK = 'I filled in everything I could on Trello’s sign-up. Please finish signup in the open Trello tab (it needs the code they texted you), then tell me here.';
+// An agent that links the page (person_browser gives it the link): the link is the button.
+const LINKED = 'I filled in everything I could on Trello’s sign-up. Please finish signup in [the Trello tab](http://console.test/org/workspace/tasks/1#tab-2) '
+  + '(it needs the code they texted you), then tell me here.';
+const TRELLO = { page: 2, kind: 'extension', browser: 'Chrome on macOS', title: 'Create your Trello account', site: 'trello.com', online: true, at: T0 + 2000 };
+const ATLASSIAN = { page: 3, kind: 'extension', browser: 'Chrome on macOS', title: 'Atlassian account', site: 'atlassian.com', online: true, at: T0 + 1000 };
+const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+
+(async () => {
+  const browser = await launch();
+  try {
+    const project = { id: 'p', organizationId: 'o', name: 'Workspace', config: {} };
+    const waiting = { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', summary: 'Finish signup in the Trello tab' } };
+    const task = { id: 't', projectId: 'p', num: 1, title: 'Sign up for Trello', workflow: 'software-dev', params: {}, tags: [], lastView: waiting };
+    const open = async ({ pages = [TRELLO], shown = () => ({ shown: true, page: 2, browser: 'Chrome on macOS' }), path = '/org/workspace/tasks/1', phone = false, text = ASK } = {}) => {
+      const messages = [
+        { id: 'm0', role: 'user', text: 'Sign me up for Trello', ts: T0, author: 'user:u' },
+        { id: 'm1', role: 'agent', text, ts: T0 + 3000, asks: true },
+      ];
+      const todos = [{ id: 'question:m1', kind: 'question', owner: 'you', title: 'Finish signup in the Trello tab', done: false, createdBy: 'system:asks',
+        createdAt: T0 + 3000, updatedAt: T0 + 3000, messageId: 'm1', body: text, mayDecide: true }];
+      const view = { taskId: 't', stage: 'do', status: 'waiting', waitingFor: waiting.waitingFor, workflow: 'software-dev', messages,
+        todos: { items: todos, reviewsForYou: [] }, actions: [{ name: 'followUp', label: 'Send', enabled: true }] };
+      const context = await browser.newContext({ serviceWorkers: 'block', viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 900 },
+        ...(phone ? { userAgent: IPHONE, isMobile: true, hasTouch: true } : {}) });
+      const sent = [];
+      const state = { pages };
+      await fakeConsole(context, { project, tasks: [task], async api(p, request) {
+        if (p === '/api/user/browser/pages') return { tasks: state.pages.length ? { t: state.pages } : {} };
+        if (p === '/api/user/browser/pages/show') {
+          const body = request.postDataJSON();
+          sent.push(body);
+          const answer = shown(body);
+          if (answer.code === 'closed') state.pages = state.pages.filter((page) => page.page !== answer.page);
+          return answer;
+        }
+        if (p === '/api/tasks/t') return view;
+        if (p === '/api/tasks/t/todos' || p === '/api/tasks/t/status') return { items: todos, reviewsForYou: [] };
+        if (p.endsWith('/events')) return [];
+        return undefined;
+      } });
+      context.setDefaultTimeout(8000);
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      await page.goto(`http://console.test${path}`);
+      return { context, page, errors, sent };
+    };
+
+    // ── The ask in the conversation and its Status item, with no help from the agent: one tab, one click ──
+    {
+      const { context, page, errors, sent } = await open();
+      const thread = page.locator('#ck-thread');
+      const chip = thread.locator('.msg.agent .msg-show-tab .show-tab');
+      await chip.waitFor();
+      assert.equal((await chip.innerText()).trim(), 'Show tab');
+      assert.equal(await chip.getAttribute('title'), 'Create your Trello account · trello.com — in Chrome on macOS', 'its page and site in the tooltip');
+      // Only on the ask: the person's own message has none.
+      assert.equal(await thread.locator('.msg.user .show-tab').count(), 0);
+      // The Status card's Needs-you item has it too.
+      const card = page.locator('#task-status');
+      await card.locator('.todo-item .show-tab').waitFor();
+      if (shots) await page.screenshot({ path: `${shots}/ask-desktop.png` });
+      await chip.click();
+      await page.locator('.toast', { hasText: 'Shown in Chrome on macOS' }).waitFor();
+      assert.deepEqual(sent, [{ task: 't', page: 2 }]);
+      await card.locator('.todo-item .show-tab').click();
+      await page.waitForTimeout(150);
+      assert.deepEqual(sent[1], { task: 't', page: 2 });
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── The agent linked the page: the link is the button (no second one under it), and it goes nowhere ──
+    {
+      const { context, page, errors, sent } = await open({ text: LINKED });
+      const thread = page.locator('#ck-thread');
+      const link = thread.locator('.msg.agent a[href*="#tab-2"]');
+      await link.waitFor();
+      await page.locator('#task-status .todo-item .show-tab').waitFor();
+      assert.equal(await thread.locator('.msg-show-tab').count(), 0, 'one button: the link');
+      if (shots) await page.screenshot({ path: `${shots}/link-desktop.png` });
+      assert.equal((await link.innerText()).trim(), 'the Trello tab');
+      const before = page.url();
+      await link.hover();
+      assert.equal(await link.getAttribute('title'), 'Create your Trello account · trello.com — in Chrome on macOS');
+      await link.click();
+      await page.locator('.toast', { hasText: 'Shown in Chrome on macOS' }).waitFor();
+      assert.deepEqual(sent, [{ task: 't', page: 2 }]);
+      assert.equal(page.url(), before, 'the link does not navigate');
+      assert.equal(context.pages().length, 1, 'nor opens a tab');
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── The tab was closed: said in one line, and the button goes ──
+    {
+      const { context, page, errors } = await open({ shown: () => ({ shown: false, code: 'closed', reason: 'That tab was closed.', page: 2, browser: 'Chrome on macOS' }) });
+      const chip = page.locator('#ck-thread .msg-show-tab .show-tab');
+      await chip.click();
+      await page.locator('.toast', { hasText: 'That tab was closed.' }).waitFor();
+      await page.waitForFunction(() => !document.querySelector('#ck-thread .msg-show-tab'));
+      assert.equal(await page.locator('#task-status .show-tab').count(), 0, 'nor on the Status card');
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── Too old, and offline: why, in one line; the button stays ──
+    for (const [answer, words] of [
+      [{ shown: false, code: 'update', reason: 'Update the tavya extension to show its tabs.', page: 2 }, 'Update the tavya extension to show its tabs.'],
+      [{ shown: false, code: 'offline', reason: 'Chrome on macOS is offline.', page: 2 }, 'Chrome on macOS is offline.'],
+    ]) {
+      const { context, page, errors } = await open({ shown: () => answer });
+      await page.locator('#ck-thread .msg-show-tab .show-tab').click();
+      await page.locator('.toast', { hasText: words }).waitFor();
+      assert.equal(await page.locator('#ck-thread .msg-show-tab .show-tab').count(), 1);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── Several pages: a small menu, one item each ──
+    {
+      const { context, page, errors, sent } = await open({ pages: [TRELLO, ATLASSIAN], shown: (body) => ({ shown: true, page: body.page, browser: 'Chrome on macOS' }) });
+      const menu = page.locator('#ck-thread .msg-show-tab details.show-tab-menu');
+      await menu.locator('summary').click();
+      const items = menu.locator('[data-show-tab]');
+      assert.deepEqual((await items.allInnerTexts()).map((text) => text.replace(/\s+/g, ' ').trim()),
+        ['Create your Trello account trello.com', 'Atlassian account atlassian.com']);
+      if (shots) await page.screenshot({ path: `${shots}/ask-menu-desktop.png` });
+      await items.nth(1).click();
+      await page.locator('.toast', { hasText: 'Shown in Chrome on macOS' }).waitFor();
+      assert.deepEqual(sent, [{ task: 't', page: 3 }]);
+      assert.equal(await menu.evaluate((element) => element.open), false, 'the menu closes');
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── On a phone: which computer it is on, and nothing is sent ──
+    {
+      const { context, page, errors, sent } = await open({ phone: true });
+      const chip = page.locator('#ck-thread .msg-show-tab .show-tab');
+      await chip.waitFor();
+      if (shots) { await chip.scrollIntoViewIfNeeded(); await page.screenshot({ path: `${shots}/ask-phone.png` }); }
+      await chip.click();
+      await page.locator('.toast', { hasText: 'It’s open on your computer (Chrome on macOS).' }).waitFor();
+      assert.deepEqual(sent, []);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── A task row that waits on you (For you, any list) ──
+    {
+      const { context, page, errors, sent } = await open({ path: '/org/workspace' });
+      const row = page.locator('.task-row[data-id="t"]');
+      await row.locator('.show-tab').waitFor();
+      if (shots) await page.screenshot({ path: `${shots}/row-desktop.png` });
+      await row.locator('.show-tab').click();
+      await page.locator('.toast', { hasText: 'Shown in Chrome on macOS' }).waitFor();
+      assert.deepEqual(sent, [{ task: 't', page: 2 }]);
+      assert.ok(!/\/tasks\//.test(page.url()), 'the row did not open');
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── No pages in your browser: no button anywhere ──
+    {
+      const { context, page, errors } = await open({ pages: [] });
+      await page.locator('#ck-thread .msg.agent[data-message-id="m1"]').waitFor();
+      await page.waitForTimeout(300);
+      assert.equal(await page.locator('.show-tab').count(), 0);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    console.log('show-tab: ok');
+  } finally {
+    await browser.close();
+  }
+})().catch((error) => { console.error(error); process.exit(1); });

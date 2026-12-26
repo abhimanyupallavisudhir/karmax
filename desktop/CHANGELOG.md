@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.3.0
+
+**Show tab.** When a task waits on you while its page is open in tavya’s browser, its question in tavya has a **Show tab** button that brings that window to the front with the page showing. A page an agent links in what it writes (“finish signing up in the Trello tab”) is the same button.
+
 ## 1.2.0
 
 **tavya’s browser on your computer.** Tick **Open tavya’s browser** in the tavya menu (the tavya icon in the menu bar or system tray) and the app opens a Chrome window of its own for your agents, as `tavya relay` does. Sign in to sites there once, as you would in any browser; agents then use it for sites that turn cloud computers away, Chrome Web Store pages, and anything the tavya extension can’t reach.
