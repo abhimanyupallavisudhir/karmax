@@ -130,8 +130,10 @@ export interface TodoRoute { method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: 
 export interface AskShortcut { kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true; route: TodoRoute }
 /** An answer on an item: a call through its request's own route, or (`href`) a page elsewhere it opens, as Stripe's to fund a card. */
 export interface TodoAction { label: string; route?: TodoRoute; href?: string; primary?: boolean; tip?: string; disabled?: boolean;
-  /** Ask the person why first (this is the box's placeholder): their words go as the body's `reason`. */
-  reason?: string }
+  /** Ask the person why first (this is the box's label): their words go as the body's `reason`. */
+  reason?: string;
+  /** What that box starts with, so the usual answer is one Enter. */
+  reasonInitial?: string }
 
 /** An item as a reader sees it: names for its actors, and whether they may edit it. */
 export interface TodoItemView extends Omit<TodoItem, 'section'> {
@@ -155,6 +157,8 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
   messageId?: string;
   /** A request: its id, as its own routes name it. */
   requestId?: string;
+  /** One short plain line under its title wherever it shows (For you, the Status card): a reported payment's agent's words. */
+  line?: string;
   /** The ask the task's current wait is (its waiting card). */
   wait?: boolean;
   /** Whether the reader may decide it (task #1093's rule, the same as its

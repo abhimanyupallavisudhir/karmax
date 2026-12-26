@@ -1,7 +1,7 @@
 // The shipped console for tavya-error 5e6eb678dc520584 (#1566): a card chosen on
 // a task that a task it spends under excludes says so on the task's Parameters
 // (⚠ on its chip, the task that limits it, Allow there); and a payment the merchant
-// never took is released from Settings → Payments → Payment activity (Not charged).
+// never took is released from Settings → Payments → Payment activity (No charge).
 // Screens land in design/payment-family-limits/ when SHOTS=1.
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import fs from 'node:fs';
@@ -65,7 +65,7 @@ it('says which task limits a chosen card, lets it be allowed there, and releases
       expect(await flag()).not.toContain('⚠');
     });
 
-    await step('Payment activity: Not charged releases a payment the merchant never took', async () => {
+    await step('Payment activity: No charge releases a payment the merchant never took', async () => {
       const budget = new BudgetService(g.store, provider);
       const ctx = { projectId: project.id, taskId: child.id, organizationId: org, capabilities: ['use-card:*'] };
       const paid = await budget.request(ctx, { amount: 16_500, cardName: 'abhimanyu', merchant: 'rapidformations.co.uk', why: 'Filing fee' });

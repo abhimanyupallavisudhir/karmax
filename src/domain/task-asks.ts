@@ -15,7 +15,7 @@ import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
+  | 'messageId' | 'requestId' | 'line' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
   | 'attachments'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
@@ -469,6 +469,8 @@ export interface RequestRecord {
   /** What it asks of people, as the item's title: "Allow github:actions:write", "Sign in again to Gmail". */
   title: string;
   why?: string;
+  /** One short line under its title wherever it shows (For you, the Status card): what a reported payment's agent said. */
+  line?: string;
   state: 'open' | 'done' | 'closed';
   decidedBy?: string;
   decidedAt?: number;
@@ -510,7 +512,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
     if (off) return {
       id: `${request.kind}:${request.id}`, kind: request.kind, requestId: request.id,
       title: askTitle(request.title) || DECISION_KINDS[request.kind].label,
-      ...(request.why ? { body: request.why } : {}),
+      ...(request.why ? { body: request.why } : {}), ...(request.line ? { line: request.line } : {}),
       done: false, dismissed: { by: off.by, at: off.at }, createdAt: request.createdAt,
       ...(request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),
       ...(request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
@@ -519,6 +521,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       id: `${request.kind}:${request.id}`, kind: request.kind, requestId: request.id,
       title: askTitle(request.title) || DECISION_KINDS[request.kind].label,
       ...(request.why || request.declined ? { body: [request.declined ? '**Declined.**' : '', request.why ?? ''].filter(Boolean).join('\n\n') } : {}),
+      ...(open && request.line ? { line: request.line } : {}),
       done: !open, ...(request.decidedBy ? { doneBy: request.decidedBy } : {}),
       ...(request.decidedAt ? { doneAt: request.decidedAt } : {}), createdAt: request.createdAt,
       ...(open && request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),

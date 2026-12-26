@@ -11007,6 +11007,8 @@ function rowQuickQuestion(t) {
 }
 // One answer on a Status ask: a call through its request's route, or a page it
 // opens elsewhere (`href`: Stripe's, to fund a card). `attrs` name the call for its handler.
+// An ask's one short line under its title (a reported payment: the agent's words, where to look), wherever it shows.
+function askLineHtml(item) { return item?.line ? `<span class="ask-line">${esc(item.line)}</span>` : ''; }
 function askActionHtml(action, attrs) {
   if (action.href) return `<a class="btn sm${action.primary ? ' primary' : ''}" href="${esc(safeHref(action.href))}" target="_blank" rel="noopener"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)} ↗</a>`;
   return `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" ${attrs}${action.disabled ? ' disabled' : ''}${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`;
@@ -11129,7 +11131,7 @@ function rowRequestsHtml(t) {
         buttons: (item.actions || []).map((action, index) => ({ label: action.label, primary: action.primary, tip: action.tip, attr: `data-ask-act="${index}"${action.disabled ? ' disabled' : ''}` })),
         shortcuts: item.shortcuts });
       const answers = (item.actions || []).map((action, index) => askActionHtml(action, `data-ask-act="${index}"`)).join('');
-      return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}</span>
+      return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}${askLineHtml(item)}</span>
         <span class="row-ask-actions">${answers || (evidence ? '' : '<span class="task-sub">Open to answer</span>')}</span>${evidence}</div>`;
     }),
   ];
@@ -11256,7 +11258,7 @@ function wireRowAsks(root = $('#main')) {
       const row = button.closest('[data-ask]');
       const action = rowDecisions.get(taskId)?.asks?.find((item) => item.id === row.dataset.ask)?.actions?.[Number(button.dataset.askAct)];
       if (!action?.route?.path) return failed(row);
-      const reason = action.reason ? await promptText(action.reason) : undefined;
+      const reason = action.reason ? await promptText(action.reason, action.reasonInitial || '') : undefined;
       if (action.reason && !reason?.trim()) return;
       button.disabled = true;
       const feedback = beginActionFeedback(button);
@@ -23670,7 +23672,7 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   const evidence = !!v && askShowsEvidence(v, item);
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
-    <button type="button" class="todo-text" data-todo-open="${esc(item.id)}" aria-label="${esc(statusItemLabel(item))}">${esc(item.title)}</button>
+    <button type="button" class="todo-text" data-todo-open="${esc(item.id)}" aria-label="${esc(statusItemLabel(item))}">${esc(item.title)}${askLineHtml(item)}</button>
     ${evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${evidence ? statusAttachmentsHtml(v, item, 'ask-evidence') : ''}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
   </li>`;
 }
@@ -24272,15 +24274,15 @@ async function dismissTodo(v, item) {
 function answeredText(action) {
   const label = String(action?.label || '');
   return /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
-    : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^Not charged\b/.test(label) ? 'Released'
-    : /^Charged\b/.test(label) ? 'Kept' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
+    : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^(?:No charge|Not charged)\b/.test(label) ? 'Returned to the budget'
+    : /^Charged\b/.test(label) ? 'Counted as spent' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
 }
 // A request answered on its item (its `actions`): the request's own route.
 async function answerTodo(v, item, index, button) {
   const action = item?.actions?.[index];
   if (!action?.route?.path) return;
   // An answer that needs a reason asks for it first (a payment's Not charged: what happened).
-  const reason = action.reason ? await promptText(action.reason) : undefined;
+  const reason = action.reason ? await promptText(action.reason, action.reasonInitial || '') : undefined;
   if (action.reason && !reason?.trim()) return;
   if (button) button.disabled = true;
   try {
@@ -24765,7 +24767,7 @@ function statusTabItemHtml(v, item, state) {
       <div class="todo-detail-foot">${picker}${askAct}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.line, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
@@ -24775,7 +24777,7 @@ function statusTabItemHtml(v, item, state) {
     <div class="todo-ov-row">
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
-      <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1" aria-expanded="${expanded}"${expanded ? ` aria-controls="${esc(statusDetailId(item.id))}"` : ''} aria-label="${esc(statusItemLabel(item))}"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
+      <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1" aria-expanded="${expanded}"${expanded ? ` aria-controls="${esc(statusDetailId(item.id))}"` : ''} aria-label="${esc(statusItemLabel(item))}"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}${askLineHtml(item)}</button>
       ${expanded || evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
@@ -25202,7 +25204,7 @@ function statusItemLabel(item) {
   if (files) states.push(files === 1 ? '1 attachment' : `${files} attachments`);
   if (todoIsDerived(item) && item.mayDecide === false && item.waitingOn) states.push(`Waiting on ${item.waitingOn}`);
   if (todoIsDerived(item) && item.asMaintainer) states.push(`Waits on ${item.waitingOn || 'someone else'}, you can confirm as maintainer`);
-  return [item.title, ...states].join(', ');
+  return [item.title, item.line, ...states].filter(Boolean).join(', ');
 }
 
 // What x does to an item: tick a step of yours, else mark it seen (or new again).
@@ -39076,14 +39078,14 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
       box.querySelector('.pay-requests').innerHTML = pending.length ? pending.map(spendRequestRow).join('')
         : '<div class="setting-muted">No pending requests</div>';
       box.querySelector('.pay-transactions').innerHTML = transactions.length ? `<details class="settings-disclosure compact"><summary><b>Payment activity</b><span>${transactions.length}</span></summary>${transactions.slice(0, 50).map((t) =>
-        `<div class="queue-item"><div style="flex:1"><b>${esc(money(t.amount, t.currency))}</b> ${t.merchant ? `at ${esc(t.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(t.status))}</span><div class="task-sub">${esc(PAYMENT_PROVIDER_LABELS[t.provider] || t.provider)} · ${new Date(t.createdAt).toLocaleString()}</div></div>${t.mayRelease ? `<button class="btn sm" type="button" data-payrelease="${esc(t.spendRequestId)}" title="The merchant never took it (declined, 3-D Secure failed): stop counting it as spent">Not charged</button>` : ''}</div>`).join('')}</details>`
+        `<div class="queue-item"><div style="flex:1"><b>${esc(money(t.amount, t.currency))}</b> ${t.merchant ? `at ${esc(t.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(t.status))}</span><div class="task-sub">${esc(PAYMENT_PROVIDER_LABELS[t.provider] || t.provider)} · ${new Date(t.createdAt).toLocaleString()}</div></div>${t.mayRelease ? `<button class="btn sm" type="button" data-payrelease="${esc(t.spendRequestId)}" title="Returns ${esc(money(t.amount, t.currency))} to the task’s budget">No charge</button>` : ''}</div>`).join('')}</details>`
         : '<div class="setting-muted">No payments yet</div>';
       box.querySelectorAll('[data-payrelease]').forEach((b) => b.addEventListener('click', async () => {
-        const reason = await promptText('Why was it not charged?', '3-D Secure failed');
+        const reason = await promptText('What did the statement show?', 'No charge on the statement');
         if (!reason?.trim()) return;
         try {
           await api(`/api/payments/requests/${encodeURIComponent(b.dataset.payrelease)}/release?organizationId=${encodeURIComponent(organizationId)}`, { method: 'POST', body: JSON.stringify({ reason }) });
-          toast('Released');
+          toast('Returned to the budget');
           renderLedger();
         } catch (e) { toast(e.message, true); }
       }));

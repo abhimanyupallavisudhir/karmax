@@ -177,7 +177,7 @@ describe('a granted payment that was never charged', () => {
   it('once its card was typed (3-D Secure failed), only a person who manages payments releases it', async () => {
     const { first, child, ctx, id } = await granted();
     await budget().claimFill(ctx, id);
-    // Payment activity offers "Not charged" to whoever may say so.
+    // Payment activity offers "No charge" to whoever may say so.
     const row = async (token: string) => (await call(token, 'GET', `/api/organizations/${org}/payments/transactions`)).body.find((t: any) => t.spendRequestId === id);
     expect(await row(await person('owner'))).toMatchObject({ status: 'settled', mayRelease: true });
     const refused = await call(await agent(child.id), 'POST', `/api/payments/requests/${id}/release`, { reason: '3-D Secure failed' });
