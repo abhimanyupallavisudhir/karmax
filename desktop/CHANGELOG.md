@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.2.1
+
+**Sign in to Google in tavya’s browser.** Google turned it away with “This browser or app may not be secure”, whoever typed. It now signs in like your everyday Chrome.
+
 ## 1.2.0
 
 **tavya’s browser on your computer.** Tick **Open tavya’s browser** in the tavya menu (the tavya icon in the menu bar or system tray) and the app opens a Chrome window of its own for your agents, as `tavya relay` does. Sign in to sites there once, as you would in any browser; agents then use it for sites that turn cloud computers away, Chrome Web Store pages, and anything the tavya extension can’t reach.
