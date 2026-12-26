@@ -273,8 +273,10 @@ describe('what anyone may read', () => {
     expect((await get(`/api/public/projects/${f.website.id}/wiki?task=${f.task.num}`)).status).toBe(404);
     expect((await get(`/api/public/organizations/${f.acme.id}/wiki`)).status).toBe(404);
     // Memory's routes answer exactly as the wiki's (features/memory).
-    expect(await get(`/api/public/projects/${f.website.id}/memory`)).toEqual(toc);
-    expect(await get(`/api/public/projects/${f.website.id}/memory/page?path=guides/deploying`)).toEqual(page);
+    // (Their answers, not their Date headers: two calls a second apart differ only there.)
+    const answer = (reply: Reply) => ({ status: reply.status, text: reply.text, type: reply.headers.get('content-type') });
+    expect(answer(await get(`/api/public/projects/${f.website.id}/memory`))).toEqual(answer(toc));
+    expect(answer(await get(`/api/public/projects/${f.website.id}/memory/page?path=guides/deploying`))).toEqual(answer(page));
     expect((await get(`/api/public/projects/${f.website.id}/memory?task=${f.task.num}`)).status).toBe(404);
     expect((await get(`/api/public/organizations/${f.acme.id}/memory`)).status).toBe(404);
     await call('PUT', `/api/organizations/${f.acme.id}/public-access`, adaCookie, { publicWiki: true });
