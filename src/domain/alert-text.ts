@@ -154,7 +154,8 @@ function actionFor(kind: InboxItem['kind'], event: AlertTextInput['event'], payl
         return payload.mode === 'reveal' ? 'Approve showing a secret to {ref}' : `Approve ${secretWord(credentialType ?? payload.itemType)} use for {ref}`;
       if (type === 'connection.requested') return `Connect ${appDisplayName(payload.toolkit) ?? 'an app'} for {ref}`;
       if (type === 'relay.approval-requested') return 'Approve browsing for {ref}';
-      if (type.startsWith('spend.')) return 'Approve a payment for {ref}';
+      // A payment its agent reported failed asks whether the card was charged, not for an approval.
+      if (type.startsWith('spend.')) return payload.fillReport ? 'Was a payment for {ref} charged?' : 'Approve a payment for {ref}';
       if (type === 'permission.approval-requested') return 'Approve a permission for {ref}';
       if (type === 'authorization.approval-requested') return 'Approve access for {ref}';
       if (type === 'repository-access.approval-requested') return 'Approve repository access for {ref}';

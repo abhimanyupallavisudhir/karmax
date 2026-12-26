@@ -219,15 +219,20 @@ describe('a payment that didn’t go through', () => {
     expect(reported.status, JSON.stringify(reported.body)).toBe(200);
     expect(reported.body).toMatchObject({ status: 'granted', reported: true });
     expect(await store.paymentSpent(janes.id)).toBe(16_500);
-    // Its deciders are asked; its Status item offers Not charged and Charged to them, the agent's words beside.
+    // Its deciders are asked whether the card was charged; its Status item offers No charge and Charged, the agent's words under it.
     const asked = (await store.eventsSince(janes.id, 0)).filter((event) => event.type === 'spend.approval-requested');
-    expect(asked.map((event) => event.payload)).toEqual([expect.objectContaining({ requestId: paid.requestId, audience: ['user:owner'], fillReport: '3-D Secure failed' })]);
+    expect(asked.map((event) => event.payload)).toEqual([expect.objectContaining({ requestId: paid.requestId, audience: ['user:owner'], fillReport: '3-D Secure failed',
+      ask: 'Was “Company” charged $165.00?' })]);
     const item = (await call(await person('owner'), 'GET', `/api/tasks/${janes.id}/todos`)).body.items.find((entry: any) => entry.kind === 'spend');
-    expect(item).toMatchObject({ done: false, mayDecide: true, title: 'Never charged: release $165.00 with “Company”?' });
-    expect(item.body).toContain('The agent reports: “3-D Secure failed”');
-    expect(item.actions.map((action: any) => action.label)).toEqual(['Not charged', 'Charged']);
-    expect(item.actions[0]).toMatchObject({ route: { method: 'POST', path: `/api/payments/requests/${paid.requestId}/release` }, reason: expect.stringContaining('3-D Secure failed') });
-    expect(item.actions[1]).toMatchObject({ route: { method: 'DELETE', path: `/api/payments/requests/${paid.requestId}/failed` } });
+    expect(item).toMatchObject({ done: false, mayDecide: true, title: 'Was “Company” charged $165.00?',
+      line: 'The agent says it failed: “3-D Secure failed”. Check your statement.' });
+    // The approval is history: no release jargon, nor the payment's original reason, in the question.
+    expect(item.body).toBeUndefined();
+    expect(item.avatarDecision).toBeUndefined();
+    expect(item.actions.map((action: any) => action.label)).toEqual(['No charge', 'Charged']);
+    expect(item.actions[0]).toMatchObject({ route: { method: 'POST', path: `/api/payments/requests/${paid.requestId}/release` }, tip: 'Returns $165.00 to the task’s budget',
+      reason: 'What did the statement show?', reasonInitial: 'No charge on the statement' });
+    expect(item.actions[1]).toMatchObject({ route: { method: 'DELETE', path: `/api/payments/requests/${paid.requestId}/failed` }, tip: 'Keeps it counted as spent' });
     // The task itself (filled: only the bank knows), and Jane without payment:write, may not release it.
     expect((await call(await agent(janes.id, 'jane'), 'POST', `/api/payments/requests/${paid.requestId}/release`, { reason: 'x' })).body.error)
       .toMatch(/only the bank knows/);
@@ -267,7 +272,7 @@ describe('a payment that didn’t go through', () => {
     expect((await store.getPaymentSpendRequest(paid.requestId!)).status).toBe('settled');
   });
 
-  it('a settled payment shows its owner Not charged on its Status item, on their own card too', async () => {
+  it('a settled payment shows its owner No charge on its Status item, on their own card too', async () => {
     const card = await register('abhi', 'Visa', { cap: 50_000 });
     const janes = await task('jane');
     const asked = await spend(janes.id, 16_500, 'Visa');
@@ -275,7 +280,7 @@ describe('a payment that didn’t go through', () => {
     const item = async (token: string) => (await call(token, 'GET', `/api/tasks/${janes.id}/todos`)).body.items.find((entry: any) => entry.kind === 'spend');
     const mine = await item(await person('abhi', shop.id));
     expect(mine).toMatchObject({ done: true });
-    expect(mine.actions.map((action: any) => action.label)).toEqual(['Not charged']);
+    expect(mine.actions.map((action: any) => action.label)).toEqual(['No charge']);
     expect(mine.actions[0]).toMatchObject({ route: { method: 'POST', path: `/api/payments/requests/${asked.requestId}/release` }, reason: expect.any(String) });
     // Nobody else's: not Olga's (payment:write), not the asking task's.
     expect((await item(await person('owner'))).actions).toBeUndefined();

@@ -105,8 +105,8 @@ describe('request_spend through the agent loop (SPEC §7.6)', () => {
     expect(after.some((e: any) => e.type === 'spend.approval-resolved')).toBe(true);
     const settled = await spendItem(t.id);
     expect(settled).toMatchObject({ done: true });
-    // Decided: no Approve or Deny left; only master's Not charged (wiki features/payments § Payments that didn't go through).
-    expect((settled.actions ?? []).map((a: any) => a.label)).toEqual(['Not charged']);
+    // Decided: no Approve or Deny left; only master's No charge (wiki features/payments § Payments that didn't go through).
+    expect((settled.actions ?? []).map((a: any) => a.label)).toEqual(['No charge']);
     for (let i = 0; i < 50 && (await needs()).length; i++) await new Promise((r) => setTimeout(r, 100));
     expect(await needs()).toEqual([]);
     // A second click (a stale page) changes nothing and tells the agent nothing.

@@ -23,6 +23,7 @@ import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizati
 import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
+import { fillReportAsk } from '../domain/fill-reports.js';
 import { BudgetService, PaymentRegistry, fillReportOf, resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency, type PaymentPolicy } from '../autonomy/payments.js';
 import { approvalPillTone, approvalPool, money, shortfallText, type ApprovalShortfall } from '../autonomy/approval-budgets.js';
 import { randomUUID } from 'node:crypto';
@@ -220,7 +221,7 @@ import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, statusTask, statusWaitsOn, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
 import { TaskNeedsWatch, coarseNeeds } from './task-needs.js';
-import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
+import { money as askMoney, offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoAction, TodoRoute } from '../domain/todos.js';
@@ -6284,13 +6285,15 @@ export class KarmaxApi {
             || (await this.deps.store.paymentBudgetFamily(raw.request.taskId ?? task.id)).ancestorIds.includes(readerTask));
           const may = !own && (card.scope === 'user' ? asker.kind === 'person' && asker.id === `user:${card.scopeId}`
             : (await this.authz.check(token, 'payment:write', { projectId: task.projectId, organizationId })).ok);
-          const release = { label: 'Not charged', route: { method: 'POST' as const, path: `${route}/release`, body: {} },
-            tip: 'The merchant never charged it: release it from the task’s budget and the card’s limit',
-            reason: report ? `Why? (e.g. not on the statement) The agent said: ${report.reason}` : 'What happened? (e.g. 3-D Secure failed; not on the statement)' };
+          // In plain words (wiki features/payments § Payments that didn't go through): No charge gives the amount back.
+          const amount = askMoney(raw.request.amount, raw.request.currency);
+          const release = { label: 'No charge', route: { method: 'POST' as const, path: `${route}/release`, body: {} },
+            tip: `Returns ${amount} to the task’s budget`,
+            reason: 'What did the statement show?', ...(report ? { reasonInitial: 'No charge on the statement' } : {}) };
           const decidedWaitingOn = may ? undefined : card.scope === 'user' ? (await this.deps.store.userDisplayName(card.scopeId!)) ?? 'the card’s owner' : 'whoever manages payments here';
           return report
             ? { mayDecide: may, ...(decidedWaitingOn ? { waitingOn: decidedWaitingOn } : {}), ...(may ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`), actions: [{ ...release, primary: true },
-              { label: 'Charged', route: { method: 'DELETE' as const, path: `${route}/failed` }, tip: 'It was charged: close the report, release nothing' }] } : {}) }
+              { label: 'Charged', route: { method: 'DELETE' as const, path: `${route}/failed` }, tip: 'Keeps it counted as spent' }] } : {}) }
             : { mayDecide: false, ...(may ? { afterActions: [release] } : {}) };
         }
         const funding = raw.request.status === 'needs_funding';
@@ -9697,7 +9700,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    * person's card its owner, an organization's or project's card whoever holds
    * payment:write there. Nothing is released yet.
    */
-  async announceFillReport(request: { id: string; taskId: string; organizationId: string; amount: number; currency: string; merchant?: string | null },
+  async announceFillReport(request: { id: string; taskId: string; organizationId: string; amount: number; currency: string; merchant?: string | null; why?: string | null },
     card: { id: string; scope: string; scopeId?: string; label: string }, reason: string): Promise<string[]> {
     const store = this.deps.store;
     const task = await store.getTask(request.taskId);
@@ -9712,8 +9715,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const audience = card.scope === 'user' && card.scopeId ? [`user:${card.scopeId}`]
       : (await this.authz.holders(request.organizationId, [{ capabilities: ['payment:write'], projectId: card.scope === 'project' ? card.scopeId : task.projectId }]))
         .filter((principal) => principal.startsWith('user:'));
-    const amount = `${money(request.amount, request.currency)}${request.merchant ? ` at ${request.merchant}` : ''}`;
-    const ask = `Task #${task.num ?? task.id} reports that ${amount} with “${card.label}” was never charged. Release it?`;
+    // The Status item's own words (domain/fill-reports.ts): the inbox row and a device show its question.
+    const ask = fillReportAsk({ amount: askMoney(request.amount, request.currency), merchant: request.merchant, why: request.why, card: card.label, reason }).title;
     const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
       payload: { requestId: request.id, cardId: card.id, audience, amount: request.amount, currency: request.currency, ask, fillReport: reason,
         ...(card.scope === 'user' && card.scopeId ? { ownerUserId: card.scopeId } : {}) } };
