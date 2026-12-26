@@ -77,6 +77,9 @@ const PAGES: Record<string, string> = {
   'shop.example/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
   'blocked.example/': '<!doctype html><title>Blocked</title><h1>never loads</h1>',
   'mybank.example/': '<!doctype html><title>Bank</title><h1>Your accounts</h1>',
+  // What a site's own script sees of the browser: Google's sign-in refuses one whose navigator.webdriver is true.
+  'whoami.example/': `<!doctype html><title>Who am I</title><p id="seen"></p>
+    <script>seen.textContent = 'webdriver: ' + navigator.webdriver;</script>`,
 };
 const SECURE: Record<string, string> = {
   'login.acme.example/': `<!doctype html><title>Sign in</title><h1>Sign in to Acme</h1>
@@ -336,6 +339,19 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     } finally { control.kill('SIGKILL'); }
   });
 
+  // tavya-error 4bfde3fb1a535f1c: `--remote-debugging-pipe` alone turns on Blink's AutomationControlled, as
+  // `--enable-automation` does, and Google's sign-in then answers /v3/signin/rejected ("This browser or app may not be
+  // secure") whoever types: the agent or the person in that window. A site must see an ordinary browser.
+  it('a site sees an ordinary browser: navigator.webdriver is false in its pages (Google’s sign-in refuses true)', async () => {
+    const own = await task(ABHI);
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://whoami.example:${sitePort}/` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: opened.data?.page_id ?? opened.page_id });
+    const text = snapshot.data?.snapshot ?? snapshot.snapshot ?? JSON.stringify(snapshot);
+    expect(text).toContain('webdriver: false');
+  });
+
   it('an agent drives it: opens a page, clicks, types, takes a snapshot and a screenshot; the Autonomy table asks for a purchase', async () => {
     const own = await task(ABHI);
     const token = await agentToken(own.id, ABHI);
@@ -412,7 +428,19 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(signIn.snapshot).toMatch(/Sign in|Email or phone/);
     const picture = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
     shot('webstore-devconsole-sign-in', picture.png);
-  }, 120_000);
+    // Google lets this browser sign in: past the address, never /v3/signin/rejected ("This browser or app may not be
+    // secure", tavya-error 4bfde3fb1a535f1c). An address no account has: Google then says it cannot find it.
+    const email = uidOf(signIn.snapshot, /textbox "Email or phone"/);
+    expect(await allowing(personBrowser(token, { action: 'fill', uid: email, value: `tavya-live-${Date.now().toString(36)}@gmail.com`, page_id: pageId })))
+      .toMatchObject({ status: 'done' });
+    const next = await allowing(personBrowser(token, { action: 'click', uid: uidOf(signIn.snapshot, /button "Next"/), page_id: pageId }));
+    expect(next).toMatchObject({ status: 'done' });
+    await new Promise((r) => setTimeout(r, 4000));
+    const after = await allowing(personBrowser(token, { action: 'take_snapshot', page_id: pageId }));
+    shot('google-sign-in-after-next', (await personBrowser(token, { action: 'take_screenshot', page_id: pageId })).png);
+    expect(after.url, after.snapshot).not.toMatch(/\/signin\/rejected/);
+    expect(after.snapshot).not.toMatch(/may not be secure/);
+  }, 180_000);
 
   it('types a vault login blind: the value reaches the page, never the agent', async () => {
     const own = await task(ABHI, 'Sign in to Acme');
