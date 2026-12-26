@@ -88,11 +88,18 @@ export function profileDir(configDir, server, accountId) {
 /**
  * How it starts Chrome: its own profile, CDP on a pipe (fds 3 and 4) and nowhere else. Chrome 136+
  * refuses remote debugging on the default profile; a profile of its own is also what keeps the person's
- * everyday browser out of it. No `--enable-automation`: sites (Google's sign-in) refuse a browser that says so.
+ * everyday browser out of it.
+ *
+ * It must look to sites like the ordinary Chrome it is: Google's sign-in answers /v3/signin/rejected ("This browser
+ * or app may not be secure") to a browser whose `navigator.webdriver` is true, whoever types, the agent or the
+ * person in that window. So no `--enable-automation`, and `--disable-blink-features=AutomationControlled`, because
+ * `--remote-debugging-pipe` on its own turns AutomationControlled on (`--remote-debugging-port` does not), and it
+ * did: tavya-error 4bfde3fb1a535f1c. Chrome shows no warning bar for it. The person still sees which window is
+ * tavya's (its title, its own profile) and approves what agents do there through their Autonomy settings.
  */
 export function chromeArgs(profile, title) {
-  return [`--user-data-dir=${profile}`, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
-    '--disable-search-engine-choice-screen', `--window-name=${title}`, 'about:blank'];
+  return [`--user-data-dir=${profile}`, '--remote-debugging-pipe', '--disable-blink-features=AutomationControlled',
+    '--no-first-run', '--no-default-browser-check', '--disable-search-engine-choice-screen', `--window-name=${title}`, 'about:blank'];
 }
 
 // ── who holds it ────────────────────────────────────────────────────────────

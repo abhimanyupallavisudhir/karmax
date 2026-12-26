@@ -6518,17 +6518,36 @@ export class KarmaxApi {
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const reason = String(input.reason ?? '').trim() || (input.replaced ? 'Asked again, reworded' : 'No longer needed');
     if ([...reason].length > 1_000) throw new ValidationError('reason must be at most 1000 characters');
+    const project = await this.deps.store.getProject(task.projectId);
+    const organizationId = project?.organizationId ?? 'org_personal';
     const find = async () => (await this.listTodos(token, taskId)).items.find((candidate) => candidate.id === itemId && !!candidate.kind);
+    // A request that no longer waits (withdrawn, expired) is not listed: its own record says it is closed. The answer
+    // then says so too, never the item as read before (tavya-error 4bfde3fb1a535f1c: a withdrawn credential request
+    // answered open: true), and withdrawing it again is answered the same (the tool is idempotent).
+    const closedRequest = async (before?: TodoItemView, withdrawn?: TodoItemView['withdrawn']): Promise<TodoItemView | undefined> => {
+      const [kind, ...rest] = itemId.split(':');
+      const requestId = rest.join(':');
+      const record = (await taskRequests(this.deps.store, organizationId, taskId, undefined, {}, { lean: true }).catch(() => []))
+        .find((candidate) => candidate.kind === kind && candidate.id === requestId && candidate.state === 'closed' && !candidate.putOff);
+      if (!record) return undefined;
+      // What only an open ask has (who may decide it, its buttons, an Authorizer deciding it) goes with it.
+      const { mayDecide: _mayDecide, waitingOn: _waitingOn, linkedDecider: _linked, dismiss: _dismiss, dismissRoute: _dismissRoute,
+        actions: _actions, shortcuts: _shortcuts, noAuthorizer: _noAuthorizer, avatarDecision: _avatar, ...kept } = before
+        ?? { id: itemId, kind: record.kind, requestId: record.id, title: record.title, section: 'you' as const, owner: 'you' as const,
+          createdBy: 'system:asks' as const, createdAt: record.createdAt, updatedAt: record.createdAt, changedAt: record.createdAt, done: false } satisfies TodoItemView;
+      const at = withdrawn?.at ?? kept.updatedAt;
+      return { ...kept, done: false, open: false, ...(withdrawn ? { withdrawn } : {}), updatedAt: at, changedAt: at };
+    };
     const item = await find();
     if (!item) {
+      const closed = await closedRequest();
+      if (closed) return closed;
       const open = (await this.listTodos(token, taskId)).items.filter((candidate) => candidate.kind && askOpen(candidate)).map((candidate) => candidate.id);
       throw new NotFoundError(`no question or request ${itemId} on this task${open.length ? `; its open ones: ${open.join(', ')}` : ''}`);
     }
     if (input.replaced && item.kind !== 'question') throw new ValidationError(`${itemId} is a ${item.kind} request: withdraw it, then ask again`);
     if (!askOpen(item) || opts.check) return item;
     const by = decidingPrincipal(caller);
-    const project = await this.deps.store.getProject(task.projectId);
-    const organizationId = project?.organizationId ?? 'org_personal';
     const emit = async (event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }) => {
       const seq = await this.deps.store.appendEvent(event);
       this.deps.bus?.emit({ ...event, seq });
@@ -6607,7 +6626,7 @@ export class KarmaxApi {
           : item.kind === 'elicitation' ? 'An app asked this, not you: it ends with the app\'s tool call'
           : 'A Review is not withdrawn: it is decided');
     }
-    return (await find()) ?? item;
+    return (await find()) ?? (await closedRequest(item, { by: OWN_AGENT, byLabel: 'Agent', at: Date.now(), reason })) ?? item;
   }
 
   /** `PUT /api/tasks/:id/todos` {order}: put the items in this order. */
