@@ -7377,6 +7377,9 @@ a.ask-always-item { text-decoration: none; }
 .ask-always-item.armed { background: var(--surface-2); font-weight: 600; }
 .ask-always-item.armed .ask-always-preview { font-weight: 400; }
 .ask-why { color: var(--ink-3); font-size: var(--fs-12h); font-style: italic; margin-top: 2px; }
+/* An ask's one short line under its title (askLineHtml): For you, the Status card and tab. */
+.ask-line { display: block; color: var(--ink-3); font-size: var(--fs-12h); font-weight: 400; margin-top: 1px; text-decoration: none; }
+.todo-text:hover .ask-line { color: var(--ink-3); }
 .ask-note { color: var(--ink-3); font-size: var(--fs-12h); margin-top: 2px; }
 .row-ask-q .ask-why, .row-ask-q .ask-note { display: block; }
 

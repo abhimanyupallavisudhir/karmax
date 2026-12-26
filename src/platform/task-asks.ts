@@ -11,7 +11,7 @@ import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_OPEN_FOR_MS, ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
-import { fillReportKey, type FillReport } from '../domain/fill-reports.js';
+import { fillReportAsk, fillReportKey, type FillReport } from '../domain/fill-reports.js';
 import { avatarDecision } from './avatar-decisions.js';
 import { relayRequests, type RelayRequest } from './relays.js';
 import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
@@ -58,13 +58,14 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     ? { decidedBy: actor(resolution.by), decidedAt: resolution.at, ...(resolution.action === 'deny' ? { declined: true } : {}) } : {};
   // A failed read is not "nothing asked": strict readers (task_needs) fail rather than clear what a task needs.
   const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => strict ? load() : load().catch(() => []);
-  const push = async (record: RequestRecord, raw: RawRequest) => {
+  const push = async (record: RequestRecord, raw: RawRequest, later = false) => {
     // Put off ("Not now"/Ignore) while still pending: no longer asking, yet decidable from its folded item.
     const off = record.state === 'closed' ? putOffOf(raw) : undefined;
     if (off) record = { ...record, putOff: off };
     if (lean) { records.push(record); return; }
-    // An Authorizer called in to decide it: its chip on the item (avatar-decisions.ts, task #1205).
-    const avatar = record.state === 'closed' ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
+    // An Authorizer called in to decide it: its chip on the item (avatar-decisions.ts, task #1205) —
+    // not on a later question about the same request (a reported payment): that decision is history.
+    const avatar = record.state === 'closed' || later ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
       { open: record.state === 'open', ...(record.decidedBy ? { by: record.decidedBy } : {}), ...(record.declined ? { declined: true } : {}) }).catch(() => undefined);
     const shown = avatar ? { ...record, avatarDecision: avatar } : record;
     // Decided, a payment may still offer its decider something: a settled one's Not charged (wiki features/payments § Payments that didn't go through).
@@ -159,21 +160,24 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const card = !lean && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
     // A card it may not use yet asks for the card too (wiki features/payments § Asking for a card).
     const cardAsk = card && asking && request.status !== 'needs_funding' && !!(await store.kvGet(`spend-card-ask:${request.id}`).catch(() => undefined));
-    const title = report ? `Never charged: release ${amount}${card ? ` with “${card.label}”` : ''}?`
+    // A payment its agent reported failed asks about the real world: was the card charged, and where
+    // (the site it paid, not the checkout's processor), the agent's words under it (domain/fill-reports.ts).
+    const reported = report ? fillReportAsk({ amount: money(request.amount, request.currency), merchant: request.merchant, why: request.why,
+      ...(card ? { card: card.label } : {}), reason: report.reason }) : undefined;
+    const title = reported ? reported.title
       : cardAsk && card.scope !== 'user' ? `Let it use “${card.label}” to pay ${amount}`
       : card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
       : spendAskTitle(request);
-    // Whoever decides reads the card owner's note beside the agent's reason; a payment that
-    // the merchant never charged says so (reversed: released, wiki features/payments § Payments that didn't go through).
-    const why = [report ? `The agent reports: “${report.reason}”. It still counts until it is released; check the statement first.` : '',
-      card?.note ? `Card note: “${card.note}”` : '', request.status === 'reversed' ? String((request as { reason?: unknown }).reason ?? '') : '', request.why ?? '']
+    // Whoever decides reads the card owner's note beside the agent's reason; one that was released says why
+    // (reversed, wiki features/payments § Payments that didn't go through). A reported one has only its line.
+    const why = reported ? '' : [card?.note ? `Card note: “${card.note}”` : '', request.status === 'reversed' ? String((request as { reason?: unknown }).reason ?? '') : '', request.why ?? '']
       .filter(Boolean).join(' — ');
     await push({ kind: 'spend', id: request.id, title,
-      ...(why ? { why } : {}),
+      ...(why ? { why } : {}), ...(reported ? { line: reported.line } : {}),
       state: asked ? 'open' : off || ['expired', 'canceled', 'reversed'].includes(request.status) ? 'closed' : 'done',
       ...(!asked && !off && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
       ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt },
-    { kind: 'spend', request: off ? { ...request, dismissed: off, ...(report ? { fillReported: true } : {}) } as typeof request : request });
+    { kind: 'spend', request: off ? { ...request, dismissed: off, ...(report ? { fillReported: true } : {}) } as typeof request : request }, !!report);
   }
   // Browsing through another person's computer (wiki features/browsing-relay): its owner decides.
   for (const request of await read(() => relayRequests(store, { taskId }))) {
@@ -273,8 +277,8 @@ export function spendAskTitle(request: Pick<SpendRequestRow, 'amount' | 'currenc
   return request.cardId ? `Fund the card for ${amount}` : `Choose a card for ${amount}`;
 }
 
-/** `amount` in minor units of `currency`, with that currency's digits (src/util/currency.ts). */
-function money(amount: number, currency: string): string {
+/** `amount` in minor units of `currency`, with that currency's digits (src/util/currency.ts): as every ask words it. */
+export function money(amount: number, currency: string): string {
   const digits = minorUnitDigits(currency);
   try {
     return new Intl.NumberFormat('en', { style: 'currency', currency, minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount / 10 ** digits);
