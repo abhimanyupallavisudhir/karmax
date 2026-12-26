@@ -230,6 +230,7 @@ eval(extractFn('wireAttempts'));
   eval(extractFn('taskViewUrl'));
   eval(extractFn('adoptConversation'));
   global.CONVERSATION_WINDOW = 100;
+  global.loadBrowserPages = () => Promise.resolve();
   global.statusClock = 0;
   global.withStatusPending = (v) => v;
   const staleOpen = openTask('attempt-1', 'checkin', true);

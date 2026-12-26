@@ -50,6 +50,8 @@ import { deviceAsideText, versionAtLeast, type DeviceKind } from '../domain/pers
 import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
   type BrowserEvent } from '../domain/browser-connections.js';
 import { appendBrowserEvents, browserEvents } from './browser-connections.js';
+import { consoleOrigin, tabAnchor, taskPath } from '../domain/console-links.js';
+import { slug } from '../cli/ref-syntax.js';
 import type { PersonDevices } from './person-devices.js';
 
 export const PERSON_BROWSER_FLAG = 'person-browser';
@@ -79,7 +81,7 @@ function parseStored(raw: string | undefined): Partial<StoredBrowser> {
   try { return raw ? JSON.parse(raw) as Partial<StoredBrowser> : {}; } catch { return {}; }
 }
 const grantKey = (owner: string, taskId: string) => `person-browser:grant:${owner}:${taskId}`;
-const taskOwnerKey = (taskId: string) => `person-browser:task-owner:${taskId}`;
+export const taskOwnerKey = (taskId: string) => `person-browser:task-owner:${taskId}`;
 const logPrefix = (userId: string) => `person-browser:log:${userId}:`;
 /** A task's last unanswered ask in the log: its answer's row replaces it, so one action is one row. */
 const askedKey = (userId: string, taskId: string) => `person-browser:asked:${userId}:${taskId}`;
@@ -700,7 +702,8 @@ export class PersonBrowser {
     if (!BROWSER_ACTIONS.includes(action) && !credential) return refused('bad_request', `action must be one of ${BROWSER_ACTIONS.join(', ')}`);
     const task = await store.getTask(input.taskId);
     if (!task) return refused('bad_request', 'No such task');
-    const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    const project = await store.getProject(task.projectId);
+    const organizationId = project?.organizationId ?? 'org_personal';
     if (!(await featureEnabled(store, organizationId, PERSON_BROWSER_FLAG)))
       return refused('unavailable', 'Agents in people’s own browsers are not available in this organization yet. Use your own browser (the chrome-devtools tools).');
     if (!(await this.organizationEnabled(organizationId)))
@@ -724,7 +727,8 @@ export class PersonBrowser {
     const kind: BrowserKind = renewalPage ? 'extension' : (asked as BrowserKind | undefined) || this.deps.hub.holdingKind(owner, task.id) || 'extension';
     const label = kind === 'computer' ? `${possessive(ownerName)} tavya browser` : `${possessive(ownerName)} browser`;
     const renewing = renewalPage && renewal!.owner === owner;
-    const context: Context = { task, organizationId, person, owner, ownerName, label, input, kind, ...(renewing ? { renewing } : {}) };
+    const context: Context = { task, organizationId, person, owner, ownerName, label, input, kind, ...(renewing ? { renewing } : {}),
+      ...(project ? { project: slug(project.name), address: await this.taskAddress(task, project) } : {}) };
     try {
       // The renewal's page goes nowhere else: its card covered Claude's consent page only.
       if (renewing && !internal.opensRenewal && action === 'navigate_page' && typeof input.args.url === 'string' && !renewalPageUrl(input.args.url))
@@ -797,7 +801,8 @@ export class PersonBrowser {
           letGoOn = await this.askStale(context, command.name) || letGoOn;
         const sent = randomUUID();
         let result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
-          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS, sent);
+          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title, ...(context.project ? { project: context.project } : {}) },
+          ...(approved ? { approved } : {}) }, COMMAND_MS, sent);
         // Its browser dropped while it ran (a silent drop the heartbeat ended, or the same browser reconnecting),
         // waited for up to RECONNECT_WAIT_MS (wiki features/person-devices § 3). A read, or a command that was never
         // sent, goes (again) once it is back. Anything else is never sent twice blind: the browser's receipt says what
@@ -836,7 +841,7 @@ export class PersonBrowser {
           if (breach) return answer({ ...result.data, note: breach }, ownerName);
           if (unasked) await this.record(context, where, unasked.spend ? 'approved' : 'done', unasked.kind, unasked.label, unasked.spend);
           else await this.record(context, where, approved || letGoOn ? 'approved' : 'done', approved?.kind as Consequence | undefined, approved ? String(approved.label) : undefined);
-          return answer({ ...result.data, ...(went ? { note: went } : {}) }, ownerName);
+          return withTabLinks(answer({ ...result.data, ...(went ? { note: went } : {}) }, ownerName), context.address, command.name === 'new_page');
         }
         let code = String(result.code ?? 'failed');
         // An extension published before sensitive sites were asked about refuses them as blocked: decide() says
@@ -900,6 +905,14 @@ export class PersonBrowser {
       if (error instanceof Refused) return refused(error.code, error.message, error.extra);
       throw error;
     }
+  }
+
+  /** The task's address in the console (its pages' links add `#tab-<page>`). */
+  private async taskAddress(task: { id: string; num?: number }, project: { name: string; organizationId?: string }): Promise<string> {
+    const { store } = this.deps;
+    const organization = project.organizationId ? await store.getOrganization(project.organizationId).catch(() => undefined) : undefined;
+    const pointer = await store.taskPointerAsync(task.id).catch(() => undefined);
+    return consoleOrigin() + taskPath(pointer ?? { id: task.id, ...(task.num != null ? { num: task.num } : {}) }, project, organization);
   }
 
   /**
@@ -1303,6 +1316,10 @@ type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organ
   kind: BrowserKind;
   /** A renewal this owner allowed is under way on this command's page (its card covers it). */
   renewing?: boolean;
+  /** The project's short name (the browser's tab group names it with the task's number when it fits). */
+  project?: string;
+  /** The task's address in the console: its pages' links (withTabLinks). */
+  address?: string;
   /** The browser it runs in (once picked). */
   connection?: BrowserConnection };
 
@@ -1353,7 +1370,7 @@ export { totalsFit } from './autonomy/intents.js';
 const refused = (code: string, reason: string, extra: Record<string, unknown> = {}): BrowserAnswer => ({ status: 'refused', code, reason, ...extra });
 const pick = (from: Record<string, unknown>, keys: string[]) => Object.fromEntries(keys.filter((key) => from[key] !== undefined).map((key) => [key, from[key]]));
 const article = (word: string) => /^[aeiou]/i.test(word) ? 'an' : 'a';
-const siteFromUrl = (url: unknown) => { try { return siteOf(new URL(String(url)).hostname); } catch { return ''; } };
+export const siteFromUrl = (url: unknown) => { try { return siteOf(new URL(String(url)).hostname); } catch { return ''; } };
 
 /** A site as the person names it: a host (a URL is reduced to its host), lower-case, with a port only for an address or localhost. */
 export function normalizeSite(value: string): string {
@@ -1374,6 +1391,24 @@ function answer(data: Record<string, unknown>, ownerName: string): BrowserAnswer
     (data.messages as Array<{ type: string; text: string }>).map((m) => `[${m.type}] ${m.text}`).join('\n') || '(none)');
   if (typeof data.title === 'string' && data.title) out.title = data.title.slice(0, 200);
   return out as BrowserAnswer;
+}
+
+/**
+ * Each page's link (wiki features/browser-extension § Show tab): written in a message or a Status item, the
+ * console shows it to the person as a Show tab button that brings that very tab to the front. A page just
+ * opened says so, so an agent handing a page to its person ("finish signing up there") links it.
+ */
+export function withTabLinks(out: BrowserAnswer, address: string | undefined, opened = false): BrowserAnswer {
+  if (!address) return out;
+  const result = out as Record<string, unknown>;
+  if (typeof result.page_id === 'number') {
+    result.link = address + tabAnchor(result.page_id);
+    if (opened) result.link_note = `To send the person to this tab, link it in your message or Status: [the ${String(result.site || siteFromUrl(result.url) || 'page')} tab](${String(result.link)}). `
+      + 'They get a Show tab button that brings it to the front on their computer; never describe where the tab is instead.';
+  }
+  if (Array.isArray(result.pages)) result.pages = (result.pages as Array<Record<string, unknown>>)
+    .map((page) => typeof page.page_id === 'number' ? { ...page, link: address + tabAnchor(page.page_id) } : page);
+  return out;
 }
 
 /** Why a site is refused, and who can change that: only the person's own block (or tavya itself) refuses. */

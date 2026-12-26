@@ -69,6 +69,7 @@ global.LIST_READ_TIMEOUT_MS = 20_000;
 global.LIST_PAGE = 200;
 eval(extractFn('listScope'));
 eval(extractFn('searchPath'));
+global.loadBrowserPages = () => Promise.resolve(); // Show tab's read, beside the list's (not measured here)
 eval(extractFn('runSearch'));
 eval(extractFn('searchRun'));
 eval(extractFn('searchOnce'));

@@ -198,7 +198,8 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await mine.goto(`http://mine.example:${sitePort}/`);
   await mine.locator('textarea').fill('my private draft');
   const repo = await h.makeRepo(newId('browser'));
-  const project = await h.store.createProject(newId('Browser'), { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
+  // A short name: its tab group is titled "shop #N" (a long one falls back to "tavya #N").
+  const project = await h.store.createProject('Shop', { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
   await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
   const shop = `http://shop.example:${sitePort}/`;
   const tool = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
@@ -347,13 +348,35 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   const uid = (name: string) => snapshot.snapshot.match(new RegExp(`uid=(\\d+) (?:button|link|textbox) "${name}"`))?.[1];
   for (const name of ['Add to cart', 'Place order', 'Partner', 'Invoice', 'Terms', 'Note']) expect(uid(name), name).toBeTruthy();
   const groups = await inExtension<any[]>('chrome.tabGroups.query({})');
-  expect(groups.map((g) => [g.title, g.color])).toEqual([[`tavya #${task.num}`, 'yellow']]);
+  expect(groups.map((g) => [g.title, g.color])).toEqual([[`shop #${task.num}`, 'yellow']]);
   const agentTabs = await inExtension<any[]>(`chrome.tabs.query({ groupId: ${groups[0].id} })`);
   expect(agentTabs).toHaveLength(1);
   // The person's tabs: in their own window, and the extension cannot even read their addresses or titles (no "tabs" permission).
   const theirs = (await inExtension<any[]>('chrome.tabs.query({})')).filter((t) => t.windowId !== agentTabs[0].windowId);
   expect(theirs.length, 'the agent works in a window of its own, beside the person’s').toBeGreaterThan(0);
   expect(theirs.every((t) => t.groupId === -1 && t.url === undefined && t.title === undefined)).toBe(true);
+
+  // Show tab: the person's console lists the task's page (title and site, never its address) and a click brings that
+  // exact tab to the front: its group expanded, the tab active, its window focused (wiki features/browser-extension § Show tab).
+  await mine.bringToFront();
+  await inExtension(`chrome.tabGroups.update(${groups[0].id}, { collapsed: true })`);
+  const listed = (await api('GET', '/api/user/browser/pages')).tasks[task.id];
+  expect(listed).toEqual([expect.objectContaining({ page: 1, kind: 'extension', title: 'Shop', site: 'shop.example', online: true })]);
+  expect(JSON.stringify(listed)).not.toContain('http');
+  expect(await api('POST', '/api/user/browser/pages/show', { task: task.id, page: 1 })).toMatchObject({ shown: true, page: 1 });
+  expect(await inExtension<any>(`chrome.tabs.get(${agentTabs[0].id})`)).toMatchObject({ active: true });
+  expect(await inExtension<any>(`chrome.tabGroups.get(${groups[0].id})`)).toMatchObject({ collapsed: false });
+  expect((await inExtension<any>('chrome.windows.getLastFocused()')).id).toBe(agentTabs[0].windowId);
+  expect(await api('POST', '/api/user/browser/pages/show', { task: task.id, page: 9 })).toMatchObject({ shown: false, code: 'closed', reason: 'That tab was closed.' });
+  // The popup's chip is that task's Show tab too.
+  {
+    const page = await popup();
+    const chip = page.locator('button.group', { hasText: `shop #${task.num}` });
+    await chip.waitFor();
+    expect(await chip.getAttribute('title')).toMatch(/^Show its tab/);
+    await shot(page, 'popup-show-tab');
+    await page.close();
+  }
 
   // 2. A harmless click just happens; filling a field too.
   let [clicked, filled] = await turn(`${tool({ action: 'click', uid: uid('Add to cart') })}\n${tool({ action: 'fill', uid: uid('Note'), value: 'gift wrap' })}`);

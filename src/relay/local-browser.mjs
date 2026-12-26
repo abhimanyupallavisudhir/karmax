@@ -442,7 +442,30 @@ export class LocalBrowser {
   // ── tabs ──
   pagesOf(taskId) { return [...routes].filter(([, tab]) => tab.browser === this && tab.taskId === taskId); }
 
-  forget(tabId) { routes.delete(tabId); cdp.tabs.delete(tabId); }
+  forget(tabId) {
+    const tab = routes.get(tabId);
+    routes.delete(tabId);
+    cdp.tabs.delete(tabId);
+    // tavya stops offering to show it (Show tab).
+    if (tab && this.live()) this.send(this.socket, { type: 'page-closed', taskId: tab.taskId, pageId: tab.pageId });
+  }
+
+  /**
+   * Show tab (wiki features/browser-extension § Show tab): the person asked from tavya to see a task's page: its
+   * window comes to the front (un-minimized) and the tab is made active. `pageId` absent: the page it used last.
+   */
+  async reveal(taskId, pageId) {
+    const mine = this.pagesOf(taskId);
+    const wanted = pageId ?? this.tasks.get(taskId)?.selected;
+    const found = mine.find(([, tab]) => tab.pageId === Number(wanted)) ?? (pageId === undefined ? mine[0] : undefined);
+    if (!found) throw refuse('That tab was closed.', { code: 'no_page' });
+    const [, tab] = found;
+    const shown = await this.cdp.send('Browser.getWindowForTarget', { targetId: tab.targetId }).catch(() => undefined);
+    if (shown?.bounds?.windowState === 'minimized') await this.cdp.send('Browser.setWindowBounds', { windowId: shown.windowId, bounds: { windowState: 'normal' } }).catch(() => {});
+    await this.cdp.send('Target.activateTarget', { targetId: tab.targetId });
+    this.record({ taskId, num: this.tasks.get(taskId)?.num, action: 'show_tab', outcome: 'done' });
+    return { page_id: tab.pageId };
+  }
 
   async openPage(task) {
     const { targetId } = await this.cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -548,7 +571,7 @@ export class LocalBrowser {
       ws.onopen = () => {
         this.lastHeard = Date.now();
         this.send(ws, { type: 'hello', device: { id: this.deviceId, browser: this.label, version: this.options.version ?? '' }, stopped: false,
-          policy: { decide: 1 }, capabilities: { credentials: 1, receipts: 1 },
+          policy: { decide: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1 },
           pages: [...routes.values()].filter((tab) => tab.browser === this).map(({ taskId, pageId }) => ({ taskId, pageId })) });
       };
       ws.onmessage = (event) => {
@@ -617,6 +640,13 @@ export class LocalBrowser {
       this.stopped = !!message.policy?.stopped;
       if (message.policy?.policyVersion !== undefined) this.send(ws, { type: 'policy-ack', version: message.policy.policyVersion });
       return;
+    }
+    if (message.type === 'reveal') {
+      // The person's own Show tab in tavya (never an agent's command).
+      let answer;
+      try { answer = { type: 'result', id: message.id, ok: true, data: await this.reveal(String(message.task?.id ?? ''), message.page_id ?? undefined) }; }
+      catch (error) { answer = { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra }; }
+      return this.send(ws, answer);
     }
     if (message.type === 'command') {
       const kept = typeof message.id === 'string' && !READS.has(message.name) && message.task?.id;
