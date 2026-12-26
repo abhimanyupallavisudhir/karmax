@@ -71,7 +71,7 @@ it('says which task limits a chosen card, lets it be allowed there, and releases
       const paid = await budget.request(ctx, { amount: 16_500, cardName: 'abhimanyu', merchant: 'rapidformations.co.uk', why: 'Filing fee' });
       expect(paid.status).toBe('granted');
       await budget.claimFill(ctx, paid.requestId!);
-      await page.goto(`${g.url}/acme/settings#settings-payments`);
+      await page.goto(`${g.url}/acme/settings#saved-cards`);
       const activity = page.locator('.pay-transactions details');
       await activity.waitFor();
       await activity.locator('summary').click();

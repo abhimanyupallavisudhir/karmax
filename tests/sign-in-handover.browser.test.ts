@@ -402,7 +402,7 @@ describeIf('sign-in handover', () => {
     expect((await vault.list()).filter((i) => i.handover?.taskId === created.id)).toEqual([]);
     if (SHOTS) {
       const profilePage = await person.newPage();
-      await profilePage.goto(`${url}/profile`);
+      await profilePage.goto(`${url}/profile#devices`);
       const card = profilePage.locator('[data-personal="browser"]');
       await card.waitFor();
       await card.scrollIntoViewIfNeeded();

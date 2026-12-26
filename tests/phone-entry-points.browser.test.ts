@@ -299,7 +299,7 @@ it('Profile → This app: whether tavya is the phone’s digital assistant, and 
   try {
     await signIn(context, g.url, 'di@example.test', PASSWORD);
     await step('the row says another app is the assistant; its tip says what choosing tavya replaces', async () => {
-      await page.goto(`${g.url}/profile`);
+      await page.goto(`${g.url}/profile#devices`);
       const row = page.locator('#this-app #app-assistant');
       await row.waitFor();
       expect(await row.locator('.setting-value').innerText()).toBe('Another app');
@@ -315,7 +315,7 @@ it('Profile → This app: whether tavya is the phone’s digital assistant, and 
       await expect.poll(() => page.locator('#app-assistant .setting-value').innerText()).toBe('tavya');
       await page.evaluate(() => (globalThis as any).localStorage.setItem('fake-no-assistant-role', '1'));
       await page.reload();
-      await page.locator('#profile-logout, .profile').first().waitFor();
+      await page.locator('.profile-page').waitFor();
       await page.waitForTimeout(300);
       expect(await page.locator('#this-app').isHidden()).toBe(true);
     });

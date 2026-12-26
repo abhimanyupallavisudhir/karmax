@@ -80,6 +80,8 @@ it('unified app search and resource defaults work in the real gateway UI', async
  await page.locator('#tf-vault-open:not([disabled])').waitFor();assert.equal(await page.locator('#tf-vault-count').innerText(),'1 selected');
  await page.locator('#tf-body .tf-agent').scrollIntoViewIfNeeded();await shot('03-task-inherits');
  await page.goto(base+'/personal/settings#settings-payments');
+ await page.locator('.vault-nav a[href="#settings-connections"]').click();
+ await page.locator('#native-connections .app-connect').click();
  const search=page.locator('#native-connections .mcp-filter');await search.fill('Example');
  await page.locator('#native-connections [data-connector-app]').waitFor();
  await page.locator('#settings-connections').scrollIntoViewIfNeeded();await shot('04-unified-app-search');

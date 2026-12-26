@@ -960,9 +960,6 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .settings-search .settings-search-result { display:flex; flex-direction:column; gap:1px; padding:6px 10px; border-radius:8px; color:var(--ink-2); font-size:var(--fs-13); text-decoration:none; }
 .settings-search .settings-search-result:hover { background:var(--surface-2); }
 .settings-search-result .ssr-label { color:var(--ink); }
-/* A page without a rail (Profile): the field sits in its header, results drop down. */
-.settings-search.floating { position:relative; flex:0 1 240px; margin:0 0 0 auto; }
-.settings-search.floating .settings-search-results { position:absolute; z-index:30; top:calc(100% + 4px); right:0; width:min(360px, 92vw); margin:0; padding:4px; max-height:60vh; background:var(--surface); border:1px solid var(--line); border-radius:10px; box-shadow:0 8px 24px rgba(0,0,0,.12); }
 .settings-search-result .ssr-path { color:var(--ink-3); font-size:var(--fs-12); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .settings-search .settings-search-result[aria-selected="true"] { background:var(--surface-2); }
 .settings-search-empty { padding:8px 10px; color:var(--ink-3); font-size:var(--fs-12); }
@@ -975,8 +972,6 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
   .settings-search { position:sticky; left:0; z-index:1; flex:none; align-self:center; width:38px; margin:0; background:var(--paper); transition:width .15s; }
   .settings-search:focus-within, .settings-search.has-query { width:100%; }
   .settings-nav.searching { flex-wrap:wrap; overflow:visible; }
-  .profile-identity:has(.settings-search.floating) { flex-wrap:wrap; }
-  .settings-search.floating { position:relative; left:auto; flex:1 1 100%; width:auto; background:none; }
   .settings-search-results { max-height:60vh; overflow-y:auto; }
   .settings-search .settings-search-result { white-space:normal; }
 }
@@ -1008,6 +1003,61 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .project-help-callout { display:flex; gap:10px; align-items:flex-start; margin:10px 0 14px; padding:11px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface-2); color:var(--ink-2); font-size:var(--fs-12); line-height:1.5; }
 .project-help-callout b { color:var(--ink); }
 .project-help-callout .callout-mark { color:var(--accent); font-weight:700; }
+/* Vault & payments: switch panels without losing a partially edited form. */
+.vault-title { display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px; align-items:center; }
+.vault-nav { display:flex; align-items:center; gap:2px; font-size:var(--fs-13); letter-spacing:normal; font-weight:500; }
+.vault-nav a { padding:6px 10px; color:var(--ink-2); border-radius:7px; text-decoration:none; }
+.vault-nav a:hover { background:var(--surface-2); color:var(--ink); }
+.vault-nav a[aria-current] { color:var(--current-ink); background:var(--rail-current); font-weight:600; }
+.settings-pane .vault-panel:not(.active) { display:none; }
+@media (max-width:560px) {
+  .main-inner:has(.settings-layout) > .tabs .tab { font-size: var(--fs-13); padding-inline: 4px; }
+  .main-inner:has(.settings-layout) > .tabs .tabs-spacer { min-width: 0; }
+  .vault-title { border:0; padding:0; margin-bottom:10px; }
+  .vault-nav { width:100%; }
+  .vault-nav a { display:grid; align-items:center; flex:auto; text-align:center; padding-inline:4px; }
+}
+
+:is(#vault-card, #saved-cards, .app-manager, #vault-requests-card, #agent-mail-card) {
+  scroll-margin-top: 112px;
+}
+:is(#vault-card, #saved-cards, .app-manager, #vault-requests-card, #agent-mail-card) > .section-h {
+  font-size: var(--fs-14); font-weight: 650; color: var(--ink);
+}
+#vault-card .vault-manage-button { margin-bottom: 0; border-radius: 8px; }
+.cards-list .queue-item {
+  border: none; border-top: 1px solid var(--line); border-radius: 0; padding: 10px 0; margin: 0; flex-wrap: wrap;
+}
+.cards-list .queue-item > div { min-width: min(100%, 260px); overflow-wrap: anywhere; }
+.app-toolbar { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.app-toolbar .app-filter { min-width: 0; flex: 1; font-size: var(--fs-13); padding: 6px 10px; }
+.app-toolbar button { flex: none; }
+.app-no-match { padding: 12px 0; }
+.connected-app-list:not(:empty) { margin-top: 12px; }
+.app-group { border-top: 1px solid var(--line); font-size: var(--fs-13); }
+.app-group > summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center; min-height: 44px; gap: 8px; padding: 6px 2px;
+}
+.app-group > summary::-webkit-details-marker { display: none; }
+.app-group > summary::before { content: '›'; color: var(--ink-3); font-size: 18px; width: 12px; text-align: center; }
+.app-group[open] > summary::before { transform: rotate(90deg); }
+.app-group > summary:hover .app-group-name { color: var(--accent); }
+.app-group-name { font-weight: 600; overflow-wrap: anywhere; }
+.app-count { font-size: var(--fs-12); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.app-state { margin-left: auto; color: var(--ink-2); font-size: var(--fs-12); white-space: nowrap; }
+.app-state.attention { color: var(--working); }
+.app-state::before { display: inline-block; content: ''; background: currentColor; width: 6px; height: 6px; border-radius: 50%; margin: 0 6px 2px 0; }
+.app-state.connected::before { background: var(--merged); }
+.app-account { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; padding: 8px 0 8px 22px; gap: 6px; }
+.app-account + .app-account, .app-group .personal-row + .personal-row { border-top: 1px solid var(--line); }
+.app-account .approval-request-actions { gap: 2px; }
+.app-account .approval-request-actions [data-connection-result]:empty { display: none; }
+@media (max-width: 560px) {
+  .app-account { padding-left: 0; }
+  .app-account .approval-request-actions .btn { padding-inline: 6px; }
+  .profile-github .github-account-actions .btn { padding-inline: 6px; }
+  .profile-github .github-account-actions { margin-left: -6px; }
+}
 .vault-risk { display:flex; gap:10px; align-items:flex-start; margin:0 0 14px; padding:10px 12px; border:1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); border-radius:10px; background:var(--danger-weak); color:var(--ink-2); font-size:var(--fs-12); line-height:1.5; }
 .vault-risk b { color:var(--ink); }
 .vault-risk ul { margin:4px 0; padding-left:18px; }
@@ -1133,7 +1183,7 @@ a.git-repo-name:hover { color:var(--accent); }
 .team-rename-form[hidden] { display:none; }
 .inline-form { display:flex; gap:7px; flex-wrap:wrap; margin-top:12px; }
 .inline-form input, .inline-form select { min-width:0; flex:1; padding:7px 9px; border:1px solid var(--line); background:var(--surface-2); border-radius:7px; }
-@media (max-width: 850px) { .responsibility-editor { grid-template-columns:1fr; } .settings-disclosure > summary span { display:none; } .settings-layout { grid-template-columns:1fr; gap:14px; } .settings-nav { position:sticky; --nav-top:0px; z-index:4; flex-direction:row; overflow-x:auto; padding:8px 0; border:0; border-bottom:1px solid var(--line); background:var(--paper); } .settings-nav > span { display:none; } .settings-nav a { white-space:nowrap; } .settings-nav a::before { display:none; } .tabs ~ * .settings-nav { --nav-top:calc(23px + 1.5 * var(--fs-14) + 1px); } }
+@media (max-width: 850px) { .responsibility-editor { grid-template-columns:1fr; } .settings-disclosure > summary span { display:none; } .settings-layout { grid-template-columns:1fr; gap:14px; } .settings-nav { position:sticky; --nav-top:0px; z-index:4; flex-direction:row; overflow-x:auto; padding:8px 0; border:0; border-bottom:1px solid var(--line); background:var(--paper); } .settings-nav > span { display:none; } .settings-nav > a { flex:none; white-space:nowrap; } .settings-nav a::before { display:none; } .tabs ~ * .settings-nav { --nav-top:calc(23px + 1.5 * var(--fs-14) + 1px); } }
 @media (max-width: 560px) { .project-form-grid { grid-template-columns:1fr; } .project-form-grid .form-row.wide { grid-column:auto; } .new-repository-identity { grid-template-columns:1fr; } .new-repository-slash { display:none; } }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
@@ -2527,6 +2577,8 @@ pre.term-screen:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(-
 /* Hosted personal-workspace onboarding. Progress comes from the gateway; this
    floating surface only guides the user to the existing first-party controls. */
 body:has(#tf-page, .ck-compose) .hosted-onboarding { display: none; }
+/* Keep the setup guide off account and payment controls. Restart lives in Preferences. */
+body:has(.profile-page .settings-pane.active:not([data-pane="preferences"]), .settings-pane.active > .vault-title) .hosted-onboarding { display:none; }
 .hosted-onboarding { position: fixed; z-index: 60; right: 22px; bottom: 20px; width: min(390px, calc(100vw - 28px)); }
 .onboarding-card {
   max-height: min(720px, calc(100vh - 82px)); overflow-y: auto;
@@ -2933,7 +2985,26 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .policy-acceptance .mono { font-size:var(--fs-10); color:var(--ink-3); }
 
 /* profile page */
-.profile-page { max-width: 720px; }
+.main-inner:has(> .profile-page) { max-width: 1160px; }
+.profile-page { max-width: 1080px; margin: 0 auto; }
+.profile-page .settings-pane .card { margin-bottom: 12px; }
+.profile-meta { min-width: 0; overflow-wrap: anywhere; }
+.profile-section-picker { display: none; }
+.profile-page .settings-pane .card > .section-h, .profile-page .profile-card > .section-sub {
+  font-size: var(--fs-14); font-weight: 650; color: var(--ink); margin-bottom: 10px;
+}
+.profile-page .profile-card > .section-sub { margin-top: 20px; }
+.profile-page .setting-label { overflow-wrap: anywhere; }
+.profile-page :is(.personal-avatars, .personal-auto-approve) .setting-label { flex: 1; }
+.profile-page :is(.personal-avatars, .personal-auto-approve) .setting-value { justify-content: flex-end; }
+@media (max-width:850px) {
+  .profile-page .settings-nav { min-width: 0; gap: 8px; }
+  .profile-page .settings-nav > a, .profile-page .settings-nav:has(.settings-search:focus-within, .settings-search.has-query) > select { display: none; }
+  .profile-section-picker {
+    display: block; flex: 1; min-width: 0; font-weight: 600; color: var(--ink); background: var(--surface-2);
+    border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px;
+  }
+}
 .data-export-card { display:grid; grid-template-columns:44px minmax(0,1fr) auto; gap:14px; align-items:center; }
 .data-export-mark { width:42px; height:50px; border:1px solid var(--line-strong); border-radius:5px 10px 5px 5px; display:grid; place-items:center; position:relative; color:var(--ink-2); background:var(--surface-2); }
 .data-export-mark span { font:700 var(--fs-11)/1 ui-monospace,SFMono-Regular,Consolas,monospace; letter-spacing:-1px; }
@@ -3004,7 +3075,8 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .git-identity-dialog textarea { width: 100%; resize: vertical; }
 @media (max-width: 560px) {
   /* A phone's Profile uses the screen's width: its cards are ruled sections, not boxes inside the page's margin. */
-  .profile-page > .card { padding: 14px 0; border-width: 1px 0 0; border-radius: 0; background: none; }
+  .profile-page .settings-pane > .card:first-child { padding-top: 0; border: 0; }
+  .profile-page .settings-pane .card { padding: 14px 0; border-width: 1px 0 0; border-radius: 0; background: none; }
   .profile-row-action { align-items: flex-start; }
   .profile-row-control { flex-wrap: wrap; }
   .profile-row-value { max-width: 100%; }
@@ -5884,12 +5956,14 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .btn.ghost { border-color:transparent; background:none; }
 .btn.ghost:hover { background:var(--surface-2); border-color:var(--line); }
 /* Profile: GitHub accounts sit inside their setting row, unboxed. */
-.profile-github-row { align-items:flex-start; }
-.profile-github-row > .setting-label { min-height:32px; }
 .profile-github { flex:1; min-width:0; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; }
 .profile-github .github-account-list { flex-basis:100%; gap:0; margin:0; }
 .profile-github .github-account-list:empty { display:none; }
-.profile-github .github-account-row { min-height:36px; padding:2px 0; border:0; border-radius:0; background:none; }
+.profile-github .github-account-row { flex-wrap:wrap; gap:4px 12px; min-height:44px; padding:5px 0; border:0; border-radius:0; background:none; }
+.profile-github .github-account-row + .github-account-row { border-top:1px solid var(--line); }
+.profile-github .github-account-actions { gap:2px; }
+.profile-github .github-account-actions .btn { color:var(--ink-2); }
+.profile-github .github-account-label { flex-wrap:wrap; overflow-wrap:anywhere; }
 .profile-github .github-account-row b { font-size:var(--fs-13); }
 .profile-github > .card { flex-basis:100%; }
 .notify-grid input[type="checkbox"] { width:15px; height:15px; margin:0; accent-color:var(--accent); cursor:pointer; }
@@ -6638,7 +6712,7 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
    inside its bigger box. tests/mobile-layout.browser.test.ts lists the same set. */
 @media (pointer: coarse) {
   :root { --tap: 40px; }
-  :is(.tab, .segmented button, .ins-seg button, .settings-nav a,
+  :is(.tab, .segmented button, .ins-seg button, .settings-nav a, .vault-nav a,
     .info-dot, .search-box .search-x, .toast-dismiss, .tex-toggle, .mf-chart,
     select, .combo > input, .files-view-button, .tf-template,
     :where(button, a[href], summary, label):is(.chip, [class*="-chip"]), .pc-chip-x, .mcp-chip > button, .authz-scope-chip button) { min-width: var(--tap); min-height: var(--tap); }
@@ -6803,9 +6877,12 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 .approval-request-actions .elicitation-policy { display: inline-flex; align-items: center; gap: 2px; }
 
 /* ── Profile → Personal (wiki features/personal-items) ─────────────────── */
-#profile-personal .personal-section + .personal-section { margin-top: 14px; }
 #profile-personal .personal-row .setting-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 #profile-personal .personal-row .setting-label svg { flex: none; }
+@media (min-width: 561px) {
+  #profile-personal .personal-apps .personal-row .setting-label { flex: 1 1 240px; }
+  #profile-personal .personal-apps .setting-value { justify-content: flex-end; }
+}
 #profile-personal .personal-row .setting-label,
 #profile-personal .personal-avatars .setting-label { width: 190px; }
 /* A browser's row has no value column: its name and detail take the free width (the full detail is also its tooltip). */

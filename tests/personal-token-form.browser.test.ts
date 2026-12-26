@@ -24,7 +24,7 @@ afterAll(async () => { await browser?.close(); await f?.g.close(); });
 
 async function openForm(console: ConsolePage) {
   const { page } = console;
-  await page.goto(`${f.g.url}/profile`);
+  await page.goto(`${f.g.url}/profile#tokens`);
   await page.locator('#app-token-open').click();
   const form = page.locator('.app-token-form');
   await form.waitFor();

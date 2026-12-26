@@ -140,14 +140,15 @@ const ADDED = `<div class="setting-row"><span class="setting-label">Quokka mode 
     assert.match(page.url(), /#project-secrets$/);
     await page.locator('#project-secrets.settings-hit').waitFor();
 
-    // Profile has no rail: the field sits in its header and its list drops down.
+    // Profile searches across panes and restores its section links on selection.
     await page.goto('http://console.test/profile');
     await page.waitForSelector('#settings-search');
     found = await search(page, 'theme');
     assert.deepEqual(found.map((row) => [row.label, row.path]), [['Theme', 'Preferences']]);
     await page.keyboard.press('Enter');
     await page.locator('.setting-row.settings-hit', { hasText: 'Theme' }).waitFor();
-    assert.ok(await page.locator('#settings-search-results').isHidden(), 'the dropdown closes after a pick');
+    assert.equal(await activePane(page), 'preferences');
+    assert.ok(await page.locator('#settings-search-results').isHidden(), 'the list closes after a pick');
     await context.close();
 
     // A phone: the field is a magnifier pinned at the start of the rail until used.

@@ -36,7 +36,7 @@ it('shows the relay online, its log by host and task, and saves who it serves', 
   const console = await openConsole(browser, { ip: '192.0.2.83', viewport: { width: 1200, height: 900 } });
   const { page } = console;
   await signIn(console.context, f.g.url, f.user.email, f.password);
-  await page.goto(`${f.g.url}/profile`);
+  await page.goto(`${f.g.url}/profile#devices`);
   const section = page.locator('#profile-personal [data-personal="relay"]');
   await console.step('says the relay is on, and which computer', async () => {
     await section.locator('.personal-row', { hasText: 'Ada’s MacBook' }).waitFor();

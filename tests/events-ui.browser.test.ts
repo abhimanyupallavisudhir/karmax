@@ -235,7 +235,7 @@ describe('events in the console', () => {
       const session = await (await route.fetch()).json();
       await route.fulfill({ json: { ...session, user: { id: 'me', name: 'Me', email: 'me@example.test' } } });
     });
-    await page.goto(`${base}/profile`);
+    await page.goto(`${base}/profile#apps`);
     const card = page.locator('#chat-links-card');
     await expect.poll(async () => card.isVisible()).toBe(true);
     expect(await card.locator('[data-chat-link] .setting-label').textContent()).toBe('Slack · Ada');

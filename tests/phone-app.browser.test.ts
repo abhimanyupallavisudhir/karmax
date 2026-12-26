@@ -118,7 +118,7 @@ it('signs the app in through the system browser and lists the phone in Apps and 
     });
 
     await step('Profile → Apps and tokens lists this phone, revocable', async () => {
-      await page.goto(`${g.url}/profile`);
+      await page.goto(`${g.url}/profile#tokens`);
       const row = page.locator('.app-grant-row', { hasText: 'tavya on Android' });
       await row.waitFor();
       expect(await row.innerText()).toMatch(/Phone[\s\S]*This one/);

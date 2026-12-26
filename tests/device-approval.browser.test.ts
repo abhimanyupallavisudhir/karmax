@@ -67,7 +67,7 @@ it('types a code by hand, explains a wrong one, and lists the sign-in under Prof
     // The device collects its tokens; that is when the grant exists.
     expect((await f.form('/oauth/token', { grant_type: DEVICE, device_code: start.body.device_code, client_id: 'tavya-cli' })).status).toBe(200);
     await console.step('lists and revokes it in the profile', async () => {
-      await page.goto(`${f.g.url}/profile`);
+      await page.goto(`${f.g.url}/profile#tokens`);
       const row = page.locator('.app-grant-row', { hasText: 'build-box' });
       await row.waitFor();
       expect(await row.innerText()).toContain('Your access');

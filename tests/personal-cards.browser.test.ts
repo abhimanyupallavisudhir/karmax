@@ -24,7 +24,7 @@ it('registers, shares, limits and removes a card of your own', async () => {
   const { page } = console;
   try {
     await signIn(console.context, f.g.url, f.user.email, f.password);
-    await page.goto(`${f.g.url}/profile`);
+    await page.goto(`${f.g.url}/profile#personal`);
     const section = page.locator('#profile-personal [data-personal="cards"]');
     await console.step('shows the empty section with its Add form', async () => {
       await section.locator('.personal-cards', { hasText: 'None yet.' }).waitFor();
@@ -79,7 +79,7 @@ it('notes an organization’s card and limits its merchants in Settings → Paym
   const { page } = console;
   try {
     await signIn(console.context, f.g.url, f.user.email, f.password);
-    await page.goto(`${f.g.url}/${f.organization.slug}/settings#settings-payments`);
+    await page.goto(`${f.g.url}/${f.organization.slug}/settings#saved-cards`);
     const row = page.locator('.cards-list .queue-item', { hasText: 'Company' });
     await row.locator('.card-note-input').waitFor();
     await row.locator('.card-note-input').fill('Compute only');

@@ -283,7 +283,7 @@ it('shoots the store screenshots', async () => {
   // 4. Profile → Personal → Browser: sites, what agents did, Stop.
   page = await context.newPage();
   await page.setViewportSize(SIZE);
-  await page.goto(`${url}/profile`);
+  await page.goto(`${url}/profile#devices`);
   const log = page.locator('[data-personal="browser"] details.browser-log');
   await log.waitFor();
   await log.locator('summary').click();

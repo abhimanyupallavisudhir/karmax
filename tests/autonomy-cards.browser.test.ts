@@ -196,11 +196,10 @@ it('each new surface’s ask is one card on the Status card, with Always ▾ for
       await page.locator('summary', { hasText: 'Customize table' }).first().scrollIntoViewIfNeeded();
       await shoot(page, `profile-autonomy-${suffix}`);
       await go(page, `${g.url}/profile#personal`);
-      await page.getByText('Venue portal').first().waitFor();
-      await page.getByText('ada@acme.test').first().waitFor();
-      await page.locator('summary', { hasText: 'Customize table' }).first().evaluate((el) => el.parentElement?.removeAttribute('open'));
-      await page.getByText('Venue portal').first().scrollIntoViewIfNeeded();
+      await page.locator('.personal-items').getByText('Venue portal').first().waitFor();
       await shoot(page, `profile-personal-${suffix}`);
+      await go(page, `${g.url}/profile#apps`);
+      await page.locator('.personal-apps').getByText('ada@acme.test').first().waitFor();
       await go(page, `${g.url}/acme/settings#settings-connections`);
       await page.locator('#settings-connections').waitFor();
       await page.locator('#settings-connections').scrollIntoViewIfNeeded();

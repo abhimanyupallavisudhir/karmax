@@ -35949,11 +35949,7 @@ function settingsView(proj) {
     <div class="card"><div class="section-h section-h-action"><span>Account order ${policyTip('Tasks in this project use the first available account. Drag to reorder; switch one off to skip it here.')}</span><a class="btn sm ghost organization-settings-link" data-spa href="${globalRoute('organization', organizationById(proj.organizationId))}#settings-agents">Manage accounts</a></div><div id="cred-editor-project">Loading…</div></div>
     <div class="settings-section-title" id="project-defaults" data-search="model effort"><div>Task defaults</div></div>
     ${settingsForms('project', proj.id)}
-    <div class="settings-section-title" id="project-payments" data-search="passwords credentials logins keys"><div>Vault &amp; payments</div></div>
-    <div class="card" id="project-connections"><div class="section-h">Connected apps ${policyTip('Apps this project’s tasks can use. Accounts you connect here belong to the project: its maintainers manage them, and only its tasks use them.')}</div>
-      <div id="project-native-connections">Loading connections…</div></div>
-    ${passwordsCard({ projectId: proj.id })}
-    ${paymentsCard('project')}
+    ${vaultSettings(proj.id)}
     <div class="settings-section-title" id="project-people"><div>People &amp; authorization</div></div>
     <div class="card"><div id="project-access">Loading…</div></div>
     <div class="card" id="project-autonomy"><div class="setting-row setting-muted">Loading…</div></div>
@@ -37968,13 +37964,7 @@ function globalSettingsView(embedded = false) {
   return `
     ${embedded ? `<div class="settings-section-title" id="settings-defaults" data-search="model effort"><div>Task defaults</div></div>` : '<div class="page-title">Organization settings</div><p style="color:var(--ink-2);margin-top:-8px">How new tasks behave unless a project or task deliberately changes something.</p>'}
     ${settingsForms('global')}
-    <div class="settings-section-title" id="settings-payments" data-search="passwords credentials logins keys"><div>Vault &amp; payments</div></div>
-    <div class="card" id="settings-connections"><div class="section-h">Connected apps ${conceptTip('app', 'Choose which ones new tasks get in Task defaults.')}</div>
-      <div id="native-connections">Loading connections…</div></div>
-    ${passwordsCard()}
-    ${vaultRequestsCard()}
-    ${agentMailCard()}
-    ${paymentsCard('global')}
+    ${vaultSettings()}
     <div class="settings-section-title" id="settings-agents" data-search="privacy zero data retention zdr"><div>Agents ${conceptTip('agent-account')}</div></div>
     ${embedded ? '<div class="card"><div class="setting-rows"><div id="organization-ask"><div class="setting-row setting-muted">Loading…</div></div><div class="setting-row" id="organization-zdr" hidden></div></div></div>' : ''}
     ${agentAccountsCard()}
@@ -38483,8 +38473,26 @@ async function hydratePersonalRelay(card) {
   box.querySelectorAll('[data-relay-task]').forEach((link) => link.addEventListener('click', (event) => { event.preventDefault(); void openTask(link.dataset.relayTask); }));
 }
 
+function vaultSettings(projectId) {
+  const scope = projectId ? 'project' : 'settings';
+  const tip = projectId ? policyTip('Accounts you connect here belong to the project. Its maintainers manage them and only its tasks use them.')
+    : conceptTip('app', 'Choose which ones new tasks get in Task defaults.');
+  return `<div class="settings-section-title vault-title" id="${scope}-payments" data-search="passwords credentials logins keys">
+      <div>Vault &amp; payments</div>
+      <nav class="vault-nav" aria-label="Vault &amp; payments">
+        <a href="#vault-card">Vault</a><a href="#saved-cards">Cards</a><a href="#${scope}-connections">Connected apps</a>
+      </nav>
+    </div>
+    <div class="vault-panel">${passwordsCard({ projectId })}${projectId ? '' : vaultRequestsCard() + agentMailCard()}</div>
+    <div class="vault-panel">${paymentsCard(projectId ? 'project' : 'global')}</div>
+    <div class="vault-panel">
+      <div class="card app-manager" id="${scope}-connections"><div class="section-h">Connected apps ${tip}</div>
+        <div id="${projectId ? 'project-' : ''}native-connections">Loading connections…</div></div>
+    </div>`;
+}
+
 function paymentsCard(scope) {
-  return `<div class="card" data-payments="${scope}">
+  return `<div class="card" id="saved-cards" data-payments="${scope}">
     <div class="section-h">Saved cards ${conceptTip('card')}</div>
     <div class="cards-list" style="margin-bottom:10px"></div>
     <details class="payment-add-card"><summary>Add card</summary>
@@ -40390,33 +40398,103 @@ async function wireInstallationOAuthAppsCard() {
   } catch (error) { if (box.isConnected) paneError(box, error, wireInstallationOAuthAppsCard); }
 }
 
+// Keep the list of saved accounts separate from the catalogue of apps to add.
+// Multiple sign-ins (and grants to individual tasks) can have the same label.
+function appGroupsHtml(container, accounts, row, { personal = false } = {}) {
+  const opened = new Set([...container.querySelectorAll('.app-group[open]')].map(el => el.dataset.appGroup));
+  const dates = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  const needsSignIn = a => ['requested', 'connecting', 'expired'].includes(a.status);
+  const byStatus = a => needsSignIn(a) ? 0 : a.status === 'active' ? 1 : 2;
+  const groups = new Map();
+  for (const account of accounts) {
+    const key = account.label;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(account);
+  }
+  const ordered = [...groups].map(([label, items]) => {
+    const attention = items.filter(needsSignIn).length;
+    return { label, items, attention };
+  }).sort((a, b) => Number(!!b.attention) - Number(!!a.attention) || a.label.localeCompare(b.label));
+  return ordered.map(({ label, items, attention }) => {
+    if (personal && items.length === 1) return row(items[0], '');
+    const counts = items.length > 1 ? `<span class="app-count">${items.length}</span>` : '';
+    const active = items.some(a => a.status === 'active');
+    const status = attention ? (items.length === 1 ? 'Needs sign-in' : attention === 1 ? '1 needs sign-in' : `${attention} need sign-in`) : active ? 'Connected' : 'Inactive';
+    items.sort((a, b) => byStatus(a) - byStatus(b) || b.createdAt - a.createdAt);
+    const dateCounts = new Map();
+    const created = items.map(a => {
+      const date = a.createdAt ? dates.format(new Date(a.createdAt)) : '';
+      dateCounts.set(date, (dateCounts.get(date) || 0) + 1);
+      return date;
+    });
+    return `<details class="app-group" data-app-group="${esc(label)}"${opened.has(label) ? ' open' : ''}>
+      <summary><span class="app-group-name">${esc(label)}</span>${counts}
+        <span class="app-state ${attention ? 'attention' : active ? 'connected' : ''}">${esc(status)}</span></summary>
+      ${items.map((a, i) => {
+        const date = created[i];
+        const detail = dateCounts.get(date) === 1 ? date : [date, a.id.slice(-6)].filter(Boolean).join(' · ');
+        return row(a, detail);
+      }).join('')}
+    </details>`;
+  }).join('');
+}
+
+function connectionManagerRow(account, detail) {
+  const { connection: c, status } = account;
+  const ownId = typeof S.user === 'string' ? S.user : S.user?.id;
+  const mayManage = c.connector ? c.connector.ownerId === ownId || c.connector.canManage : mcpManageable(c);
+  const owner = c.connector?.grantedConnectionId ? 'Task access'
+    : c.connector?.ownerProjectId || c.projectId ? 'Project'
+    : !c.connector ? 'Organization' : c.connector.ownerId === ownId ? 'Personal' : 'Shared';
+  const state = { active: 'Connected', expired: 'Needs sign-in', requested: 'Requested', connecting: 'Connecting',
+    denied: 'Declined', disconnected: 'Disconnected', withdrawn: 'Withdrawn' }[status] || status;
+  return `<div class="app-account" data-connection="${esc(account.id)}">
+    <span title="${esc(appTransport(c))}">${esc(owner)}${detail ? ' · ' + esc(detail) : ''} <span class="setting-muted">· ${esc(state)}</span></span>
+    <div class="approval-request-actions">${elicitationPolicyControl(c.connector)}
+      <button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
+      ${mayManage ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm ghost" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm ghost danger" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}
+      <span data-connection-result role="status"></span>
+    </div></div>`;
+}
+
+function connectionManagerHtml() {
+  return `<div class="app-toolbar">
+      <input type="search" class="app-filter" placeholder="Filter connections" aria-label="Filter connections" hidden>
+      <button type="button" class="btn sm app-connect" aria-expanded="false">Connect an app</button>
+    </div>
+    ${mcpPickerHtml([], [])}
+    <div class="connected-app-list"></div><div class="app-no-match setting-muted" hidden>No matches</div>`;
+}
+
 async function hydrateNativeConnections(organizationId) {
   const root = document.getElementById('native-connections'); if (!root) return;
   const query = mcpScope(null, organizationId);
-  root.innerHTML = `${mcpPickerHtml([], [])}<div class="connected-app-list"></div>`;
+  root.innerHTML = connectionManagerHtml();
   const picker = root.querySelector('.mcp-picker');
   picker.dataset.manager = 'true';
   await wireMcpPicker(picker, query);
 }
 
-// Profile → Personal → Apps: a person's own app accounts in every organization
+// Profile → Connected apps: a person's own accounts in every organization
 // they belong to (wiki features/personal-items § App connections). Each stays
 // connected within its organization; a new one is connected there.
+function connectHref(organizationId) {
+  return `${globalRoute('organization', organizationById(organizationId) || currentOrg())}#settings-connections`;
+}
+
 async function hydratePersonalApps(card) {
   const box = card.querySelector('.personal-apps');
   if (!box) return;
   let apps;
   try { apps = await api('/api/user/connections'); }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
-  const connectHref = (organizationId) => `${globalRoute('organization', organizationById(organizationId) || currentOrg())}#settings-connections`;
-  box.innerHTML = (apps.length ? apps.map((app) => {
+  box.innerHTML = apps.length ? appGroupsHtml(box, apps, (app, detail) => {
     const attr = `data-pa="${esc(app.id)}"`;
     return `<div class="setting-row personal-row" ${attr}>
-      <span class="setting-label"><span class="personal-what"><span class="personal-name" title="${esc(app.label)}">${esc(app.label)}</span><span class="personal-sites setting-muted"><a class="setting-muted" href="${esc(connectHref(app.organizationId))}" data-spa title="${esc(`Connected in ${app.organizationName}`)}">${esc(app.organizationName)}</a>${app.status === 'active' ? '' : ` · ${esc(app.status === 'expired' ? 'needs reconnecting' : app.status)}`}</span></span></span>
+      <span class="setting-label"><span class="personal-what"><span class="personal-name" title="${esc(app.label)}">${esc(app.label)}</span><span class="personal-sites setting-muted"><a class="setting-muted" href="${esc(connectHref(app.organizationId))}" data-spa title="${esc(`Connected in ${app.organizationName}`)}">${esc(app.organizationName)}</a>${detail ? ` · ${esc(detail)}` : ''}${app.status === 'active' ? '' : ` · ${esc(app.status === 'expired' ? 'needs reconnecting' : app.status)}`}</span></span></span>
       <span class="setting-value">${personalSharingSelects(app.sharing, attr)}${personalPeopleHtml(app.sharing, attr, app.peopleNames)}</span>
     </div>`;
-  }).join('') : '<div class="queue-empty">None yet.</div>')
-    + `<div class="setting-row"><span class="setting-value"></span><span class="setting-actions"><a class="btn sm" href="${esc(connectHref(S.organizationId))}" data-spa>Connect an app</a></span></div>`;
+  }, { personal: true }) : '<div class="queue-empty">None yet.</div>';
   const save = async (id, sharing, control) => {
     if (control) control.disabled = true;
     try { await api(`/api/user/connections/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ sharing }) }); toast('Saved'); }
@@ -40536,7 +40614,7 @@ async function hydratePersonalBrowser(card) {
 // An account connected here is the project's (its maintainers manage it).
 async function hydrateProjectConnections(proj) {
   const root = document.getElementById('project-native-connections'); if (!root) return;
-  root.innerHTML = `${mcpPickerHtml([], [])}<div class="connected-app-list"></div>`;
+  root.innerHTML = connectionManagerHtml();
   const picker = root.querySelector('.mcp-picker');
   picker.dataset.manager = 'true';
   picker.dataset.ownerProject = proj.id;
@@ -43967,8 +44045,8 @@ async function hydrateProfileGithub() {
     <div class="task-sub" style="margin-top:3px">Recorded ${esc(new Date(failure.occurredAt).toLocaleString())}. The diagnostic is secret-free and is also preserved in the audit log.</div>
   </div>` : '';
   box.innerHTML = `${failureDetail}${accounts.length ? '' : '<span class="setting-muted">Not connected</span>'}<div class="github-account-list">${accounts.map((account) => `<div class="github-account-row" data-account="${esc(account.id)}">
-    <span class="github-account-label">${githubMark()}<b>${esc(account.login)}</b>${account.active ? '<span class="chip">Active</span>' : ''}</span>
-    <span class="github-account-actions">${account.active ? '' : '<button class="btn sm github-use" type="button">Use</button>'}<button class="btn sm github-reconnect" type="button">Reconnect</button><button class="btn sm github-custom" type="button">Custom identity</button><button class="btn sm github-token" type="button" title="Lets tavya open pull requests on repositories you forked">${account.profile?.githubToken ? 'Token ✓' : 'Token'}</button><button class="icon-btn github-remove" type="button" aria-label="Remove GitHub account">${trashIcon()}</button></span>
+    <span class="github-account-label">${githubMark()}<b>${esc(account.login)}</b>${account.active ? '<span class="chip">Active</span>' : '<button class="btn sm github-use" type="button">Use</button>'}</span>
+    <span class="github-account-actions"><button class="btn sm ghost github-reconnect" type="button">Reconnect</button><button class="btn sm ghost github-custom" type="button">Custom identity</button><button class="btn sm ghost github-token" type="button" title="Lets tavya open pull requests on repositories you forked">${account.profile?.githubToken ? 'Token ✓' : 'Token'}</button><button class="icon-btn github-remove" type="button" aria-label="Remove GitHub account">${trashIcon()}</button></span>
   </div>`).join('')}</div>
   <button class="btn sm ${accounts.length ? 'ghost' : 'primary'} github-add" type="button">${githubMark()}${accounts.length ? 'Add new GitHub account' : 'Connect GitHub'}</button>`;
   box.querySelector('.github-add')?.addEventListener('click', () => startUserGithubConnection(data.githubApp, 'add').catch((error) => toast(error.message, true)));
@@ -44036,7 +44114,7 @@ function personalSections() {
   return [
     ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Authorizer) for every payment, within the card’s limit.',
       typeof hydratePersonalCards === 'function' ? hydratePersonalCards : undefined],
-    ['apps', 'Apps', 'Your own app accounts, in each organization where you connected them.',
+    ['apps', 'Connected apps', 'Your own app accounts, in each organization where you connected them.',
       typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
     ['managers', 'Password managers', conceptText('password-manager'),
       typeof hydratePersonalManagers === 'function' ? hydratePersonalManagers : undefined],
@@ -44090,11 +44168,18 @@ const AUTONOMY_SINCE = [['', 'Last 90 days'], ['1', 'Today'], ['7', 'Last 7 days
 const AUTONOMY_NO_UNDO = 'Can’t be undone here: the site or app offers no way back. Open the task, or the site, to set it right.';
 function profileAutonomyPane() {
   return `<div class="personal-section autonomy-pane" id="profile-autonomy" data-personal="autonomy">
-      <div class="section-sub autonomy-head">Autonomy ${conceptTip('autonomy')}<span class="autonomy-stop-slot"></span></div>
+    <div class="card">
+      <div class="section-h autonomy-head">Autonomy ${conceptTip('autonomy')}<span class="autonomy-stop-slot"></span></div>
       <div class="setting-rows autonomy-body">Loading…</div>
+    </div>
+    <div class="card">
+      <div class="section-h">Your Authorizer ${policyTip('An agent that decides for you where your Autonomy says “Authorizer”. Without one, those come to you. Only your own Authorizers that can review can be chosen.')}</div>
       <div class="setting-rows personal-avatars" data-personal="avatars" aria-label="Authorizer">Loading…</div>
-      <div class="section-sub">As a task’s Authorizer ${conceptTip('task-authorizer')}</div>
+    </div>
+    <div class="card">
+      <div class="section-h">As a task’s Authorizer ${conceptTip('task-authorizer')}</div>
       <div class="setting-rows personal-auto-approve" data-personal="auto-approve">Loading…</div>
+    </div>
     </div>`;
 }
 async function hydrateProfileAutonomy() {
@@ -44221,7 +44306,6 @@ async function hydrateProfileAutonomy() {
     await hydrateProfileAutonomy();
   }));
   void hydrateAutonomyLog(box.querySelector('.autonomy-log-body'), who);
-  if (location.hash === '#autonomy') pane.scrollIntoView({ block: 'start' });
 }
 
 // "What agents did as you" (GET /api/user/autonomy/actions): filters, rows newest first, More, and Undo where it can be.
@@ -44283,12 +44367,9 @@ function setAutonomyStopped(stopped) {
   if (body && S.autonomyStopped) body.insertAdjacentHTML('beforebegin', stoppedBanner());
 }
 
-function personalCard() {
-  return `<div class="card" id="profile-personal">
-    <div class="section-h">Personal ${conceptTip('personal', 'Not even an organization’s admins decide for them.')}</div>
-    ${profileAutonomyPane()}
-    <div class="personal-section" data-personal="logins">
-      <div class="section-sub">Vault ${policyTip('Passwords, API keys, SSH keys and .env files of your own. Stored encrypted under your own key; agents use them without seeing them unless you allow it.')}</div>
+function personalVaultCard() {
+  return `<div class="card personal-section" data-personal="logins">
+      <div class="section-h">Vault ${policyTip('Your passwords, API keys, SSH keys and .env files. Stored encrypted under your own key. Only you decide who can use them.')}</div>
       <div class="setting-rows ruled personal-items">Loading…</div>
       <details class="vault-custom personal-add"><summary>Add</summary>
         <div class="form-row"><div class="personal-add-row">
@@ -44300,10 +44381,22 @@ function personalCard() {
           <button class="btn primary pi-add" type="button">Add</button>
         </div></div>
       </details>
-    </div>
-    ${personalSections().map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
-      <div class="section-sub">${esc(heading)} ${policyTip(tip)}</div><div class="setting-rows ruled personal-${esc(id)}">Loading…</div></div>`).join('')}
-  </div>`;
+    </div>`;
+}
+
+function personalPanes(app = '') {
+  const sections = new Map(personalSections().map(([id, heading, tip]) => {
+    const action = id === 'apps' ? `<a class="btn sm" href="${esc(connectHref(S.organizationId))}" data-spa>Connect an app</a>` : '';
+    return [id, `<div class="card personal-section" data-personal="${esc(id)}">
+      <div class="section-h section-h-action"><span>${esc(heading)} ${policyTip(tip)}</span>${action}</div>
+      <div class="setting-rows personal-${esc(id)}">Loading…</div></div>`];
+  }));
+  return [
+    ['autonomy', 'Autonomy', profileAutonomyPane()],
+    ['personal', 'Vault & payments', personalVaultCard() + sections.get('managers') + sections.get('cards')],
+    ['apps', 'Connected apps', sections.get('apps') + chatLinksCard()],
+    ['devices', sections.has('browser') ? 'Browser & devices' : 'Devices', app + (sections.get('browser') || '') + (sections.get('relay') || '')],
+  ];
 }
 
 function personalItemRow(item) {
@@ -44364,7 +44457,7 @@ async function hydratePersonalAvatars() {
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
   // Profile → Autonomy's Authorizer row: per organization (Delegated's “Authorizer” cells go to it there).
   box.innerHTML = organizations.length ? organizations.map((org) => `<div class="setting-row">
-    <span class="setting-label">Authorizer${organizations.length > 1 ? ` <span class="setting-muted">· ${esc(org.name)}</span>` : ''} ${policyTip('An agent that decides for you where your Autonomy says “Authorizer”. Without one, those come to you. Only your own Authorizers that can review can be chosen.')}</span>
+    <span class="setting-label">${esc(org.name)}</span>
     <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${org.name}`)}">
       <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
     </select>${org.avatarId ? approvalPillSlot(`avatar:${org.avatarId}`, { organizationId: org.organizationId }) : ''}` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
@@ -44454,14 +44547,8 @@ function profileView() {
     : '<p class="task-sub">You are not a member of any organization yet.</p>';
   const theme = document.documentElement.getAttribute('data-theme') || '';
   const incident = S.launch?.contacts?.incident;
-  return `<div class="profile-page">
-    <div class="profile-identity">
-      <div class="profile-avatar">${u?.image ? `<img src="${esc(u.image)}" alt="">` : esc(initial)}</div>
-      <div class="profile-meta"><h1 class="page-title">${esc(name)}</h1></div>
-      ${settingsSearchHtml({ floating: true })}
-    </div>
-    ${u ? `<div class="card profile-card">
-      <div class="section-h">Account</div>
+  const signIn = u ? `<div class="card profile-card">
+      <div class="section-h">Sign-in</div>
       <div class="setting-rows">
         <div class="setting-row">
           <span class="setting-label">Email</span>
@@ -44516,14 +44603,11 @@ function profileView() {
             </div>
           </form>
         </div>
-        <div class="setting-row profile-github-row">
-          <span class="setting-label">GitHub ${policyTip('Optional. Connected, the pull requests of tasks you create are opened as you on GitHub; otherwise tavya opens them for you.')}</span>
-          ${profileGithubFields()}
-        </div>
       </div>
-    </div>` : ''}
-    ${u ? personalCard() : ''}
-    <div class="card" id="profile-preferences">
+      <div class="section-sub">GitHub ${policyTip('Optional. Connected, the pull requests of tasks you create are opened as you on GitHub; otherwise tavya opens them for you.')}</div>
+      ${profileGithubFields()}
+    </div>` : '';
+  const preferences = `<div class="card" id="profile-preferences">
       <div class="section-h">Preferences</div>
       <div class="setting-rows">
         <div class="setting-row">
@@ -44553,13 +44637,10 @@ function profileView() {
         ${u ? profileTipsRow() : ''}
         ${profileWalkthroughRow(u?.id)}
       </div>
-    </div>
-    ${desktopShell() ? thisAppCard() : nativePlugin('TavyaPhone') ? phoneAppCard() : ''}
-    ${notificationsCard()}
-    ${S.meta?.hosted ? '<div class="card" id="profile-plans-card"><div class="section-h">Plans &amp; billing</div><div id="profile-plans" aria-live="polite"><span class="task-sub">Loading…</span></div></div>' : ''}
-    ${u ? appGrantsCard() : ''}
-    ${u ? chatLinksCard() : ''}
-    <div class="card" id="data-account">
+    </div>`;
+  const app = desktopShell() ? thisAppCard() : nativePlugin('TavyaPhone') ? phoneAppCard() : '';
+  const plans = S.meta?.hosted ? '<div class="card" id="profile-plans-card"><div class="section-h">Plans &amp; billing</div><div id="profile-plans" aria-live="polite"><span class="task-sub">Loading…</span></div></div>' : '';
+  const data = `<div class="card" id="data-account">
       <div class="section-h">Data &amp; account</div>
       <div class="setting-rows">
         <div class="setting-row">
@@ -44578,6 +44659,29 @@ function profileView() {
           <span class="setting-value"></span>
           <span class="setting-actions"><button class="btn sm danger" id="request-account-deletion" type="button">Request deletion</button></span>
         </div>
+      </div>
+    </div>`;
+  const panes = [
+    ['account', 'Account', signIn + data],
+    ['preferences', 'Preferences', preferences],
+    ['notifications', 'Notifications', notificationsCard()],
+    ...(u ? personalPanes(app) : app ? [['devices', 'This app', app]] : []),
+    ...(u ? [['tokens', 'Apps and tokens', appGrantsCard()]] : []),
+    ...(plans ? [['plans', 'Plans & billing', plans]] : []),
+  ];
+  return `<div class="profile-page">
+    <div class="profile-identity">
+      <div class="profile-avatar">${u?.image ? `<img src="${esc(u.image)}" alt="">` : esc(initial)}</div>
+      <div class="profile-meta"><h1 class="page-title">${esc(name)}</h1></div>
+    </div>
+    <div class="settings-layout">
+      <nav class="settings-nav" aria-label="Profile sections">
+        ${settingsSearchHtml()}
+        <select aria-label="Profile section" class="profile-section-picker">${panes.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}</select>
+        ${panes.map(([id, label]) => `<a href="#${id}">${esc(label)}</a>`).join('')}
+      </nav>
+      <div class="settings-content"${u ? ' id="profile-personal"' : ''}>
+        ${panes.map(([id, label, html]) => `<section class="settings-pane" data-pane="${id}" aria-label="${esc(label)}">${html}</section>`).join('')}
       </div>
     </div>
   </div>`;
@@ -44669,11 +44773,6 @@ function wireNotificationsCard() {
   });
   $('#notify-preview')?.addEventListener('click', () => playNotificationSound('critical'));
 
-  // The inbox links here by anchor. A SPA render is not a document load, so the
-  // browser never honours the fragment on its own — arriving at the profile and
-  // being left at the top would make that link a lie.
-  if (location.hash === '#notifications')
-    requestAnimationFrame(() => $('#notifications')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
   $('#main').querySelectorAll('[data-notify]').forEach((box) => box.addEventListener('change', async () => {
     const [level, behaviour] = box.dataset.notify.split(':');
     if (SERVER_BEHAVIOURS.includes(behaviour)) {
@@ -45003,8 +45102,7 @@ function wireProfileView() {
   });
   if (S.profileUserId && S.profileUserId !== S.user?.id) return;
   wireNotificationsCard();
-  const profileSearch = $('#settings-search');
-  if (profileSearch) wireSettingsSearch(profileSearch.closest('.profile-page'));
+  wireSettingsNavigation();
   wireThisApp().catch(() => {});
   wireAppRelay().catch(() => {});
   wirePhoneApp().catch(() => {});
@@ -45224,6 +45322,23 @@ async function openSignOutEverywhere({ path, self = false, organization = false,
   dialog.querySelector('[data-close]').focus();
 }
 
+// On a phone, keep a deep-linked section clear of the pinned search button.
+const SETTINGS_NARROW = window.matchMedia?.('(max-width: 850px)');
+function showActiveSettingsLinks(layout) {
+  if (!layout || !SETTINGS_NARROW?.matches) return;
+  const current = layout.querySelector('.settings-nav > a.active');
+  const nav = current?.parentElement;
+  if (nav && nav.scrollWidth > nav.clientWidth) {
+    const box = nav.querySelector('.settings-search');
+    box.style.transition = 'none'; // measure the field at its resting width after a search
+    nav.scrollLeft = current.offsetLeft - box.offsetWidth - 8;
+    box.style.transition = '';
+  }
+  const tab = layout.closest('.main-inner')?.querySelector(':scope > .tabs .tab.active');
+  if (tab) tab.parentElement.scrollLeft = tab.offsetLeft;
+}
+SETTINGS_NARROW?.addEventListener?.('change', () => showActiveSettingsLinks(document.querySelector('.settings-layout')));
+
 // The settings rail is real navigation, not a scroll-spy: exactly one section is
 // visible at a time, so each pane reads as a page with a single purpose instead
 // of a position in one endless scroll. The URL hash names the open pane (via
@@ -45262,7 +45377,11 @@ function wireSettingsNavigation() {
     }
   }
   const panes = [...content.querySelectorAll('.settings-pane')];
-  const activate = (id, { scroll = true } = {}) => {
+  const picker = layout.querySelector('.profile-section-picker');
+  if (picker) picker.onchange = () => links.find(link => link.hash === '#' + picker.value)?.click();
+  const panels = [...content.querySelectorAll('.vault-panel')];
+  const vaultLinks = [...content.querySelectorAll('.vault-nav a')];
+  const activate = (id, { scroll = true, node } = {}) => {
     const visibleLinks = links.filter((link) => !link.hidden);
     const nested = id ? [...content.querySelectorAll('[id]')].find((node) => node.id === id) : undefined;
     const nestedPane = nested?.closest('.settings-pane')?.dataset.pane;
@@ -45270,11 +45389,26 @@ function wireSettingsNavigation() {
     const target = visibleLinks.some((link) => link.getAttribute('href') === `#${requestedPane}`)
       ? requestedPane : visibleLinks[0]?.getAttribute('href').slice(1);
     panes.forEach((pane) => pane.classList.toggle('active', pane.dataset.pane === target));
-    links.forEach((link) => link.classList.toggle('active', link.getAttribute('href') === `#${target}`));
+    if (picker) picker.value = target;
+    links.forEach((link) => {
+      const active = link.hash === '#' + target;
+      link.classList.toggle('active', active);
+      if (active) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    });
+    if (!node) showActiveSettingsLinks(layout);
+    // Search may land on a field deep in one of the three vault panels.
+    const panel = (node || nested)?.closest('.vault-panel') || panels[0];
+    panels.forEach(item => item.classList.toggle('active', item === panel));
+    vaultLinks.forEach(link => {
+      if (panel?.querySelector(link.hash)) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    });
+    if (nested?.closest('.vault-panel') && vaultLinks.some(link => link.hash === '#' + id)) return;
     // A link to a card inside a pane (#settings-computers) lands on that card.
     if (scroll && nested && nestedPane === target && nestedPane !== id) requestAnimationFrame(() => nested.scrollIntoView?.({ block: 'start' }));
   };
-  links.forEach((link) => {
+  [...links, ...vaultLinks, ...content.querySelectorAll('.vault-risk a')].forEach((link) => {
     // onclick assignment (not addEventListener) keeps re-wiring idempotent —
     // renderMain and hydrateOrganizationView can both land here on one paint.
     link.onclick = (event) => {
@@ -45291,9 +45425,8 @@ function wireSettingsNavigation() {
 }
 
 // ── Settings search ───────────────────────────────────────────────────────────
-// One field at the top of every settings rail (in the header of a page without
-// one, Profile) finds a pane, a card or a single setting in any pane, not only
-// the open one. The index is read from the page
+// One field at the top of every settings rail finds a pane, a card or a single
+// setting in any pane. The index is read from the page
 // as rendered — the same markup that draws the settings — so a new setting is
 // searchable the moment it renders, and nothing the person may not see is in
 // it: cards their authorization hides carry `hidden`, and panes they cannot
@@ -45301,9 +45434,9 @@ function wireSettingsNavigation() {
 // `data-search="…"` words people would use for it ("env" for Secrets).
 const SETTINGS_SEARCH_HEADINGS = '.settings-section-title, .project-config-section h2, .section-h, .section-sub, summary, legend';
 const SETTINGS_SEARCH_LABELS = '.setting-label, .label-row > label, label.form-row > span:first-child, .switch > label';
-function settingsSearchHtml({ floating = false } = {}) {
+function settingsSearchHtml() {
   const query = settingsSearchState.path === location.pathname ? settingsSearchState.query : '';
-  return `<div class="settings-search${floating ? ' floating' : ''}${query ? ' has-query' : ''}" role="search">
+  return `<div class="settings-search${query ? ' has-query' : ''}" role="search">
     <label class="rail-search-box"><svg class="rail-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
     <input id="settings-search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="settings-search-results" data-shortcut="nav.search"
       aria-label="Search settings" placeholder="Search settings" title="${esc(commandHint('Search settings', 'nav.search'))}" value="${esc(query)}" autocomplete="off" spellcheck="false"></label>
@@ -45317,7 +45450,7 @@ const searchWords = (text) => String(text || '').normalize('NFKD').replace(/[̀-
 // A label's own words: not its ⓘ, buttons, chips, counts or controls.
 function settingsLabelText(el) {
   const copy = el.cloneNode(true);
-  copy.querySelectorAll('.info-dot, button, .chip, input, select, textarea, [aria-hidden="true"], .aa-summary, .field-reset, .setting-muted').forEach((node) => node.remove());
+  copy.querySelectorAll('.info-dot, button, .btn, .chip, .app-state, .app-count, input, select, textarea, [aria-hidden="true"], .aa-summary, .field-reset, .setting-muted').forEach((node) => node.remove());
   const text = copy.textContent.replace(/\s+/g, ' ').replace(/[\s\d*]+$/, '').trim();
   return text && text.length <= 80 && !text.startsWith('Loading') ? text : '';
 }
@@ -45389,7 +45522,7 @@ function settingsSearchIndex(layout) {
     const context = contextOf(entry.target, pane);
     entry.path = [paneLabels.get(entry.pane), context?.label].filter((part, i, all) => part && part !== entry.label && all.indexOf(part) === i);
     // A link names the setting itself, else its card, else its pane.
-    const anchored = [entry.target, entry.target.querySelector(':scope > [id]'), context?.target].find((node) => node?.id && pane.contains(node));
+    const anchored = [entry.target, entry.target.querySelector(':scope > [id]'), context?.target, entry.target.closest('.vault-panel > .card')].find((node) => node?.id && pane.contains(node));
     entry.anchor = anchored?.id || entry.pane || '';
   }
   for (const entry of entries) {
@@ -45445,7 +45578,6 @@ function wireSettingsSearch(layout, activate = () => {}) {
   input.onfocus = () => { if (input.value.trim()) show(); };
   let results = [];
   let selected = 0;
-  const narrow = () => matchMedia('(max-width: 850px)').matches;
   const mark = () => {
     [...list.children].forEach((row, i) => row.setAttribute('aria-selected', String(i === selected)));
     const row = list.children[selected];
@@ -45471,18 +45603,16 @@ function wireSettingsSearch(layout, activate = () => {}) {
   const pick = (entry) => {
     if (!entry?.target?.isConnected) return;
     history.replaceState(history.state, '', `${location.pathname}${location.search}${entry.anchor ? `#${entry.anchor}` : ''}`);
-    if (entry.pane) activate(entry.pane, { scroll: false });
+    if (entry.pane) activate(entry.pane, { scroll: false, node: entry.target });
     for (let at = entry.target.parentElement; at; at = at.parentElement) if (at.tagName === 'DETAILS') at.open = true;
-    // Without a rail the results cover the page, as they do on a phone: done, they close.
-    if (narrow() || !nav) { input.value = ''; show(); input.blur(); }
-    // A phone's rail scrolls sideways: show the pane it opened.
-    const current = nav?.querySelector('a.active');
-    if (current && nav.scrollWidth > nav.clientWidth) {
-      box.style.transition = 'none'; // measure the field at its resting width, not mid-shrink
-      nav.scrollLeft = current.offsetLeft - box.offsetWidth - 8;
-      box.style.transition = '';
+    if (SETTINGS_NARROW?.matches || !nav || layout.closest('.profile-page')) {
+      input.value = '';
+      show();
+      input.blur();
+      showActiveSettingsLinks(layout);
     }
     const target = entry.target;
+    if (target.matches('details.app-group')) target.open = true;
     requestAnimationFrame(() => {
       target.scrollIntoView?.({ block: entry.kind === 'pane' ? 'start' : 'center' });
       if (entry.kind === 'pane') return;
@@ -48388,7 +48518,7 @@ function allCommands() {
   add({ id: 'task.desktop', title: 'Open the desktop', keybinding: 'd', group: 'Task', help: false, available: !!(S.selected && S.view?.worldDesktop && $('#desktop-open')), run: () => openTaskDesktop() });
   add({ id: 'task.terminal', title: 'Terminal / conversation', keybinding: 't', group: 'Task', help: false, available: !!(S.selected && S.view && $('#tp-rail [data-open-terminal]:not(:disabled)')), run: () => toggleTaskTerminal() });
   // { / } also walk the settings rail's panes (project or organization settings).
-  const onSettings = ['settings', 'organization', 'global'].includes(S.tab) && !S.selected;
+  const onSettings = ['settings', 'organization', 'global', 'profile'].includes(S.tab) && !S.selected;
   add({ id: 'settings.pane.prev', title: 'Previous settings section', keybinding: '{', group: 'Navigation', help: false, available: onSettings, run: () => cycleSettingsPane(-1) });
   add({ id: 'settings.pane.next', title: 'Next settings section', keybinding: '}', group: 'Navigation', help: false, available: onSettings, run: () => cycleSettingsPane(1) });
   // Workflow-contributed task commands: `task.<action>` binds to the selected
@@ -50133,7 +50263,32 @@ async function wireMcpPicker(picker, query = mcpScope()) {
   const all = () => [...builtins, ...connections];
   const scope = connectionScope(query);
   const manager = picker.dataset.manager === 'true';
-  if (manager) { input.placeholder = 'Search apps…'; input.setAttribute('aria-label', 'Search apps'); }
+  const container = picker.parentElement;
+  const list = manager && container.querySelector('.connected-app-list');
+  const appFilter = manager && container.querySelector('.app-filter');
+  function filterApps() {
+    const term = appFilter.value.trim().toLowerCase();
+    const groups = [...list.querySelectorAll('.app-group')];
+    for (const group of groups) group.hidden = !group.dataset.appGroup.toLowerCase().includes(term);
+    container.querySelector('.app-no-match').hidden = !term || groups.some(group => !group.hidden);
+  }
+  if (manager) {
+    input.placeholder = 'Search apps…';
+    input.setAttribute('aria-label', 'Search apps');
+    picker.querySelector('.mcp-label-heading').hidden = true;
+    appFilter.oninput = filterApps;
+    const combo = picker.querySelector('.mcp-combo');
+    const connect = container.querySelector('.app-connect');
+    function showCatalog(open) {
+      combo.hidden = !open;
+      connect.setAttribute('aria-expanded', String(open));
+      connect.textContent = open ? 'Cancel' : 'Connect an app';
+      if (open) input.focus();
+      else expand(false);
+    }
+    showCatalog(false);
+    connect.onclick = () => showCatalog(combo.hidden);
+  }
   async function reload() {
     const results = await Promise.allSettled([api(`/api/mcp${query}`), api(`/api/connections${scope.query}`), mayRequest('POST', `/api/mcp${query}`)]);
     if (!renderIsCurrent()) return;
@@ -50145,7 +50300,26 @@ async function wireMcpPicker(picker, query = mcpScope()) {
     connections = [...native, ...connectors.map(c => ({ id: `composio:${c.id}`, label: c.label, enabled: c.status !== 'denied', connected: c.status === 'active', connector: c }))];
     const errors = results.filter(r => r.status === 'rejected').map(r => r.reason.message);
     picker.querySelector('.mcp-picker-status').textContent = errors.join(' · ');
-    loaded = true; paint();
+    loaded = true;
+    if (manager) renderConnections();
+    paint();
+  }
+  function renderConnections() {
+    const accounts = connections.map(c => ({ connection: c, id: c.connector?.id || c.id, label: c.label,
+      createdAt: c.connector?.createdAt || c.createdAt, status: c.connector?.status || (c.connected ? 'active' : 'expired') }));
+    list.innerHTML = appGroupsHtml(list, accounts, connectionManagerRow);
+    appFilter.hidden = !connections.length;
+    filterApps();
+    list.querySelectorAll('[data-manage]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.manage); c.connector ? connector(undefined, c.connector) : install(undefined, c); });
+    list.querySelectorAll('[data-reconnect]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.reconnect); c.connector ? connector(undefined, c.connector) : openMcpEditor(query, reload, undefined, c, true); });
+    list.querySelectorAll('[data-native-disconnect]').forEach(button => button.onclick = async () => {
+      if (!confirm('Disconnect this MCP? Tasks using it will need another connection.')) return;
+      const c = connections.find(c => c.id === button.dataset.nativeDisconnect);
+      try { await api(`/api/mcp/${button.dataset.nativeDisconnect}${mcpOwnerQuery(c, query)}`, { method: 'DELETE' }); await reload(); }
+      catch (error) { toast(error.message, true); }
+    });
+    wireConnectionActions(list, scope.organizationId, reload, scope.query);
+    wireElicitationPolicyControls(list, scope.query);
   }
   async function connector(app, existing) {
     expand(false);
@@ -50189,23 +50363,7 @@ async function wireMcpPicker(picker, query = mcpScope()) {
     }).join('');
     picker.querySelectorAll('[data-remove]').forEach(button => { button.onclick = () => { selected.delete(button.dataset.remove); change(); input.focus(); }; });
     let index = 0;
-    const saved = available.filter(c => c.label.toLowerCase().includes(filter) || c.registry?.name.toLowerCase().includes(filter));
-    if (manager) {
-      const list = picker.parentElement.querySelector('.connected-app-list');
-      const ownId = typeof S.user === 'string' ? S.user : S.user?.id;
-      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip" title="${esc(appTransport(c))}">${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions">${elicitationPolicyControl(c.connector)}<button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
-        ${(c.connector ? c.connector.ownerId === ownId || c.connector.canManage : mcpManageable(c)) ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}<span data-connection-result role="status"></span></div></div>`).join('');
-      list.querySelectorAll('[data-manage]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.manage); c.connector ? connector(undefined, c.connector) : install(undefined, c); });
-      list.querySelectorAll('[data-reconnect]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.reconnect); c.connector ? connector(undefined, c.connector) : openMcpEditor(query, reload, undefined, c, true); });
-      list.querySelectorAll('[data-native-disconnect]').forEach(button => button.onclick = async () => {
-        if (!confirm('Disconnect this MCP? Tasks using it will need another connection.')) return;
-        const c = connections.find(c => c.id === button.dataset.nativeDisconnect);
-        try { await api(`/api/mcp/${button.dataset.nativeDisconnect}${mcpOwnerQuery(c, query)}`, { method: 'DELETE' }); await reload(); }
-        catch (error) { toast(error.message, true); }
-      });
-      wireConnectionActions(list, scope.organizationId, reload, scope.query);
-      wireElicitationPolicyControls(list, scope.query);
-    }
+    const saved = manager ? [] : available.filter(c => c.label.toLowerCase().includes(filter) || c.registry?.name.toLowerCase().includes(filter));
     // One catalog (wiki reviews/concept-consolidation CC-5): an app is one row,
     // connected through its vendor's own MCP server when the registry has one
     // (and saving a server is allowed here), else through Composio; which one
@@ -50231,7 +50389,6 @@ async function wireMcpPicker(picker, query = mcpScope()) {
       if (button.getAttribute('aria-disabled') === 'true') return;
       const id = button.dataset.mcpId; const c = connections.find(c => c.id === id);
       if (c?.connector && !selected.has(id)) return connector(undefined, c.connector);
-      if (manager) return mcpManageable(c) ? install(undefined, c) : undefined;
       if (c?.connected === false && !selected.has(id) && mcpManageable(c)) return install(undefined, c);
       selected.has(id) ? selected.delete(id) : selected.add(id); change();
     }; });

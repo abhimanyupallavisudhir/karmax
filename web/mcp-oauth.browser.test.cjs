@@ -5,7 +5,7 @@ const source = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
 const editor = source.slice(source.indexOf('async function openMcpEditor('), source.indexOf('async function finishMcpCallback('));
 const picker = source.slice(source.indexOf('function mcpPickerHtml('), source.indexOf('async function openMcpEditor('));
 const actions = source.slice(source.indexOf('function connectionRows('), source.indexOf('async function wireInstallationComposioCard('));
-const panel = source.slice(source.indexOf('async function hydrateNativeConnections('), source.indexOf('function passwordsCard('));
+const panel = source.slice(source.indexOf('function appGroupsHtml('), source.indexOf('function passwordsCard('));
 (async () => {
   const browser = await chromium.launch({ headless: true });
   try {
@@ -49,6 +49,7 @@ const panel = source.slice(source.indexOf('async function hydrateNativeConnectio
       ${actions}
       hydrateNativeConnections('org');
     ` });
+    await page.locator('.app-connect').click();
     await page.getByRole('combobox',{name:'Search apps'}).fill('Example');
     await page.locator('[data-registry]').click();
     assert.match(await page.locator('.mcp-editor').innerText(), /shared with this organization/);

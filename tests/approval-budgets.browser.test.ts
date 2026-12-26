@@ -154,7 +154,7 @@ it('shows what each approver has left to approve spending, wherever they show', 
 
     await step('Profile: your own row, and your Authorizer', async () => {
       await setPersonalAvatar(g.store, ada.id, org, treasurer.id);
-      await page.goto(`${g.url}/profile`);
+      await page.goto(`${g.url}/profile#autonomy`);
       const mine = page.locator('#profile-personal [data-personal="avatars"]');
       await expect.poll(() => mine.locator(`.ab-slot[data-ab="avatar:${treasurer.id}"] .ab-pill`).innerText(), { timeout: 10_000 }).toBe('$10.00');
       const auto = page.locator('#profile-personal [data-personal="auto-approve"]');

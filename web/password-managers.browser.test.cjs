@@ -73,7 +73,7 @@ const shots = process.argv[2];
       if (p === '/app.js') text = text.replace(/^boot\(\)\.catch\(.*$/m, `
         S.organizationId = 'org_personal';
         S.user = { id: 'u', name: 'Ada' };
-        document.querySelector('#app').innerHTML = '<main style="padding:16px;max-width:860px">' + personalCard() + passwordsCard() + '</main>';
+        document.querySelector('#app').innerHTML = '<main style="padding:16px;max-width:860px">' + '<div id="profile-personal">' + personalPanes().find(([id]) => id === 'personal')[2] + '</div>' + passwordsCard() + '</main>';
         wirePersonalCard();
         void wireVaultCards('org_personal');
       `);

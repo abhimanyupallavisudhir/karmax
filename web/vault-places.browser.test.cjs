@@ -174,7 +174,7 @@ async function settingsVault(browser, viewport = { width: 1200, height: 800 }) {
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
-      await page.goto('http://console.test/profile');
+      await page.goto('http://console.test/profile#personal');
       const row = page.locator('#profile-personal .personal-row[data-pi="vi_mine"]');
       await row.waitFor();
       assert.deepEqual(await chips(row), [['vi_mine', 'Vault item id', 'vi_mine'], ['op://Personal/Bank', '1Password', 'op://Personal/Bank']]);

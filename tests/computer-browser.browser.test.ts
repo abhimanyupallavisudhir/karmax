@@ -312,7 +312,7 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
         const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
         await context.addCookies(cookie.split('; ').map((pair) => { const [name, ...rest] = pair.split('='); return { name: name!, value: rest.join('='), url: server.url }; }));
         const page = await context.newPage();
-        await page.goto(`${server.url}/profile`);
+        await page.goto(`${server.url}/profile#devices`);
         const box = page.locator('[data-personal="browser"]');
         await box.scrollIntoViewIfNeeded();
         await box.locator('.personal-row').first().waitFor();

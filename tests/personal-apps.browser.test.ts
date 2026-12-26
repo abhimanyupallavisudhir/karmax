@@ -35,8 +35,8 @@ describe('Profile → Personal → Apps', () => {
   it('lists each account with its organization and saves its sharing', async () => {
     const { context, page, errors, step } = await openConsole(browser, { ip: '198.51.100.7', viewport: { width: 1280, height: 900 } });
     await signIn(context, f.g.url, f.user.email, f.password);
-    await page.goto(`${f.g.url}/profile`);
-    const apps = page.locator('#profile-personal .personal-apps');
+    await page.goto(`${f.g.url}/profile#apps`);
+    const apps = page.locator('#profile-personal [data-personal="apps"]');
     await step('rows', async () => {
       await expect.poll(() => apps.locator('.personal-row').count()).toBe(2);
     });

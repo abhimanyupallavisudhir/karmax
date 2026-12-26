@@ -531,7 +531,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect((await extensionAttached()).filter((id) => mineId.includes(id))).toEqual([]);
   expect(requests.filter((r) => r.includes('mine.example') && !r.includes('favicon'))).toEqual(['GET mine.example/']);
 
-  await consoleShot('profile-browser', '/profile');
+  await consoleShot('profile-browser', '/profile#devices');
 
   // Profile → Autonomy: the preset, its table, the exceptions; and “No Authorizer” one click from choosing one.
   {
@@ -668,7 +668,7 @@ it('a VPN switch silently kills its socket: it notices within a minute, says so,
     expect(history[dropAt].heard).toBeLessThanOrEqual(switched + 1_000);
     // Profile → Browser shows it.
     const profilePage = await context.newPage();
-    await profilePage.goto(`${url}/profile`);
+    await profilePage.goto(`${url}/profile#devices`);
     const box = profilePage.locator('[data-personal="browser"]');
     await box.locator('details.browser-history > summary').click();
     await expect.poll(() => box.locator('.browser-history tbody').innerText()).toMatch(/Dropped \(network, VPN or sleep\)[\s\S]*Connected/);

@@ -48,7 +48,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', (error) => { errors.push(error.message); console.error('page:', error.stack); });
-    await page.goto('http://console.test/profile');
+    await page.goto('http://console.test/profile#personal');
     const card = page.locator('#profile-personal');
     await card.locator('.personal-row').first().waitFor();
 
@@ -66,6 +66,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
 
     // The Authorizer per organization; none of one's own yet says so.
     const avatars = card.locator('.personal-avatars');
+    await page.locator('.settings-nav a[href="#autonomy"]').click();
     await avatars.locator('select[data-avatar-org="o"]').waitFor();
     assert.equal(await avatars.locator('select[data-avatar-org="o"]').inputValue(), 'tA');
     assert.match(await avatars.textContent(), /Side project[\s\S]*No Authorizer of yours yet/);
@@ -73,10 +74,12 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     if (shots) await card.screenshot({ path: path.join(shots, 'profile-personal.png') });
 
     // Changing a select saves only that part of the sharing.
+    await page.locator('.settings-nav a[href="#personal"]').click();
     await github.locator('select[data-sharing="visibility"]').selectOption('private');
     await page.waitForFunction(() => document.querySelector('.personal-row[data-pi="vi1"] select[data-sharing="visibility"]')?.value === 'private');
     assert.deepEqual(posts.at(-1), { id: 'vi1', sharing: { visibility: 'private' } });
     // Choosing "None: ask me" clears the Authorizer.
+    await page.locator('.settings-nav a[href="#autonomy"]').click();
     await avatars.locator('select[data-avatar-org="o"]').selectOption('');
     await page.waitForFunction(() => true);
     for (let i = 0; i < 50 && !avatarPut; i++) await page.waitForTimeout(20);
