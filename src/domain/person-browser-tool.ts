@@ -17,6 +17,8 @@ export const PERSON_BROWSER_DESCRIPTION =
   + 'browser: "computer" is tavya’s own browser on their computer instead: a separate Chrome that their tavya app or `tavya relay` opens there, signed in only to what they (or you, with fill_credential) signed in to there. '
   + 'Use it for sites that turn cloud computers away (a phone check on a new sign-in, captchas, “this browser may not be secure”), the Chrome Web Store and its developer console '
   + '(Chrome lets no extension touch those pages), and anything else the extension cannot reach. Name it on new_page; later calls go to the browser holding this task’s pages. '
+  + 'It looks to sites like ordinary Chrome, yet a few still refuse a browser an agent drives or repeat a check without end (“Verify you are human” again after every click): '
+  + 'after two tries, stop and ask the person to do that step by hand, in that window or in their everyday Chrome (browser: "extension"). '
   + 'Same actions, same asks: every action is judged by the person’s Autonomy settings exactly as in their own browser. '
   + 'Actions and arguments are the chrome-devtools tools’: list_pages, new_page {url}, navigate_page {url | type: back|forward|reload}, close_page, '
   + 'take_snapshot (an accessibility tree with uids), click {uid, dbl_click?}, fill {uid, value} or {elements: [{uid, value}]}, type_text {text?, key? e.g. "Enter", "Control+A"}, '

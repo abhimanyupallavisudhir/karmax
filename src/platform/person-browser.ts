@@ -46,7 +46,7 @@ import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/de
 import { LooseningRefused, type AutonomyTables } from './autonomy/tables.js';
 import { approvedIntent, openCheckout } from './autonomy/intents.js';
 import { legacySettings } from './autonomy/migration.js';
-import { deviceAsideText, versionAtLeast, type DeviceKind } from '../domain/person-devices.js';
+import { CLI_UPDATE, deviceAsideText, versionAtLeast, type DeviceKind } from '../domain/person-devices.js';
 import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
   type BrowserEvent } from '../domain/browser-connections.js';
 import { appendBrowserEvents, browserEvents } from './browser-connections.js';
@@ -836,7 +836,12 @@ export class PersonBrowser {
           if (breach) return answer({ ...result.data, note: breach }, ownerName);
           if (unasked) await this.record(context, where, unasked.spend ? 'approved' : 'done', unasked.kind, unasked.label, unasked.spend);
           else await this.record(context, where, approved || letGoOn ? 'approved' : 'done', approved?.kind as Consequence | undefined, approved ? String(approved.label) : undefined);
-          return answer({ ...result.data, ...(went ? { note: went } : {}) }, ownerName);
+          // A site that refused this very browser (Google's "may not be secure"): why, and the one way on, so the agent stops retrying.
+          const refusedHere = typeof result.data.url === 'string' ? siteRefusedBrowserNote(result.data.url, connection, ownerName) : undefined;
+          if (refusedHere) console.error(`[browser] ${siteFromUrl(result.data.url)} refused the browser: user ${owner} task ${task.id} ${connection.kind} `
+            + `${connection.app ?? ''} ${connection.device.version || '?'}${connection.kind === 'computer' ? ` ordinary=${looksOrdinary(connection)}` : ''}`);
+          const notes = [went, refusedHere].filter(Boolean).join(' ');
+          return answer({ ...result.data, ...(notes ? { note: notes } : {}) }, ownerName);
         }
         let code = String(result.code ?? 'failed');
         // An extension published before sensitive sites were asked about refuses them as blocked: decide() says
@@ -1323,6 +1328,47 @@ export const TASK_RULES_EXTENSION_VERSION = '1.3.2';
  */
 export function readsTaskRules(connection: Pick<BrowserConnection, 'kind' | 'device'>): boolean {
   return connection.kind === 'computer' || versionAtLeast(connection.device?.version, TASK_RULES_EXTENSION_VERSION);
+}
+
+/** Google's sign-in refusing the browser itself (“Couldn’t sign you in — This browser or app may not be secure”). */
+const GOOGLE_REFUSED = /^https:\/\/accounts\.google\.com\/(?:v\d+\/)?signin\/rejected(?:[/?#]|$)/;
+
+/** The first desktop app whose tavya's browser hides automation (#1759); its hello may still lack `ordinary` (#1761 came after). */
+export const DESKTOP_ORDINARY_FROM = '1.2.1';
+
+/**
+ * Whether tavya's browser on a computer looks to sites like ordinary Chrome (no `navigator.webdriver`): its hello says
+ * `ordinary`, or it is a desktop app from DESKTOP_ORDINARY_FROM. A CLI is judged by the hello alone: which patch first
+ * carried the flag depends on the order releases landed in, and the next one carries `ordinary` too.
+ */
+export function looksOrdinary(connection: Pick<BrowserConnection, 'app' | 'ordinary' | 'device'>): boolean {
+  return connection.ordinary === true || (connection.app === 'desktop' && versionAtLeast(connection.device?.version, DESKTOP_ORDINARY_FROM));
+}
+
+/**
+ * What an agent is told when a page it reached says the site refused this browser itself, not the account or the
+ * address (wiki features/computer-browser § Sites that still refuse). Google's sign-in refuses a browser whose
+ * `navigator.webdriver` is true: tavya's browser said so until the relay's hello carried `ordinary` (CLI and app
+ * releases after 2026-12-26; tavya-error 4bfde3fb1a535f1c), so an older one is to be updated, and retrying never helps.
+ * A current one looks to sites like ordinary Chrome, so a refusal there is Google's judgement of that attempt: the
+ * person signs in by hand, else the work moves to their everyday Chrome (the extension). Undefined for any other page.
+ */
+export function siteRefusedBrowserNote(url: string, connection: Pick<BrowserConnection, 'kind' | 'app' | 'ordinary' | 'device'>, ownerName: string): string | undefined {
+  if (!GOOGLE_REFUSED.test(url)) return undefined;
+  const refused = 'Google refused to sign in in this browser (“This browser or app may not be secure”): retrying here meets the same answer.';
+  if (connection.kind === 'computer' && !looksOrdinary(connection)) {
+    const version = connection.device?.version ? ` (${connection.app === 'desktop' ? 'tavya app' : 'tavya CLI'} ${connection.device.version})` : '';
+    const how = connection.app === 'desktop' ? 'the tavya app’s menu → Check for updates…'
+      : connection.app === 'cli' ? `\`${CLI_UPDATE}\`, then \`tavya relay\` again` : `the tavya app’s menu → Check for updates…, or \`${CLI_UPDATE}\` for \`tavya relay\``;
+    return `${refused} ${possessive(ownerName)} tavya browser${version} is an older version that tells sites it is automated, which Google refuses. `
+      + `Updating it fixes this (${how}). Tell ${ownerName} that once, and wait for them to update before trying again.`;
+  }
+  const own = connection.kind === 'computer'
+    ? 'This tavya browser looks to sites like ordinary Chrome, so this is Google’s judgement of this sign-in. '
+      + `Ask ${ownerName} to click Try again on that page and sign in there by hand (Google refused the browser, not the account: fill_credential cannot help). `
+      + `If Google refuses them too, the work needs their everyday Chrome: person_browser with browser: "extension" (it cannot open Chrome Web Store pages, which they then do by hand).`
+    : `Ask ${ownerName} to sign in by hand in their own Chrome, outside this task's tabs, then carry on.`;
+  return `${refused} ${own}`;
 }
 
 /** A vault value to type into a person's browser: fill_credential with a uid (the gateway's /api/vault/fill). */

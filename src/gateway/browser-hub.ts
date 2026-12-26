@@ -39,6 +39,9 @@ export interface BrowserConnection {
   credentials?: boolean;
   /** It keeps a receipt of each command it ran (`capabilities: {receipts: 1}`, extension 1.3.x): asked with `result-of` after a drop (receipt()). */
   receipts?: boolean;
+  /** tavya's browser on a computer that tells sites nothing about automation (`capabilities: {ordinary: 1}`: no
+   *  `navigator.webdriver`, src/relay/local-browser.mjs chromeArgs). Older ones are refused by Google's sign-in. */
+  ordinary?: boolean;
   /** The policy this browser holds (wiki features/autonomy § Old extensions): the version last sent, the JSON sent, the version it acknowledged. */
   policy: { version: number; json: string; acked: number; waiters: Array<() => void> };
   /** Tasks attached to it (they hold pages or sent it a command), each with what decide() needs to judge for it; sites decide() allowed for one of them. */
@@ -96,6 +99,7 @@ export class BrowserHub {
         connection.decides = Number(message.policy?.decide) >= 1;
         connection.credentials = Number(message.capabilities?.credentials) >= 1;
         connection.receipts = Number(message.capabilities?.receipts) >= 1;
+        connection.ordinary = Number(message.capabilities?.ordinary) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);
