@@ -1007,6 +1007,9 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .vault-risk b { color:var(--ink); }
 .vault-risk ul { margin:4px 0; padding-left:18px; }
 .vault-risk li + li { margin-top:3px; }
+/* Settings → Vault & payments → Requests: a vault ask and a spend ask in one stack. */
+#vault-requests-card .pay-requests:not(:empty) { display:grid; gap:8px; }
+#vault-requests-card .vault-requests-list:not(:empty) + .pay-requests:not(:empty) { margin-top:8px; }
 .vault-risk-mark { flex:none; display:grid; place-items:center; width:16px; height:16px; margin-top:1px; border-radius:50%; background:var(--danger); color:#fff; font-size:var(--fs-11); font-weight:800; line-height:1; }
 .vault-risk .info-dot { vertical-align:-1px; }
 .vault-import-rows .chip.ok { background:var(--merged-weak); color:var(--merged); border-color:transparent; }
