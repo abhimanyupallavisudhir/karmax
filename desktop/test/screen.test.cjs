@@ -388,7 +388,7 @@ describe('the GNOME extension', () => {
     const dir = extensionDir(home);
     assert.ok(fs.existsSync(path.join(dir, 'extension.js')) && fs.existsSync(path.join(dir, 'metadata.json')));
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'allowed.json'), 'utf8')), { exe: ['/opt/tavya/tavya'] });
-    assert.equal(fs.statSync(path.join(dir, 'allowed.json')).mode & 0o077, 0, 'only the person reads who is allowed');
+    if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(dir, 'allowed.json')).mode & 0o077, 0, 'only the person reads who is allowed');
     assert.equal(listed, `['ding@rastersoft.com', '${UUID}']`, 'their other extensions stay on');
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'metadata.json'), 'utf8')).uuid, UUID);
     const again = await installExtension({ home, exe: '/opt/tavya/tavya', run });

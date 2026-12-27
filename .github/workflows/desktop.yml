@@ -144,7 +144,9 @@ jobs:
         run: |
           for attempt in 1 2 3; do apt-get update -q && apt-get install -y -q --no-install-recommends gnome-shell xwayland zenity dbus dbus-x11 dbus-user-session libglib2.0-bin dconf-gsettings-backend dconf-service fonts-dejavu-core libgl1-mesa-dri sudo && break; sleep 15; done
           command -v gnome-shell
-          useradd -m -u 1000 person 2>/dev/null || true
+          # The image has its own uid-1000 user (ubuntu): the test runs as uid 1000 under the name person.
+          userdel -r ubuntu 2>/dev/null || true
+          useradd -m -u 1000 person
           chown -R 1000:1000 "$GITHUB_WORKSPACE"
           mkdir -p /run/dbus /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
           dbus-daemon --system --fork
