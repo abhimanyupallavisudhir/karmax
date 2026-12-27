@@ -356,7 +356,7 @@ export class CodexAdapter implements AgentAdapter {
     const handlers: ToolHandlers = toolset ? toolset.asHandlers()
       : { ...turnToolHandlers(input.world, ctx, () => workEnvironment(input)), ...mcp.handlers };
     // Responses API function tools are flat ({type:'function', name, ...}).
-    const staticTools = [...forWorld(input.world, RESPONSES_API_TOOLS), ...mcp.tools.map((t) => ({ type: 'function', name: t.name, description: t.description, parameters: t.parameters }))];
+    const staticTools = [...forWorld(input.world, RESPONSES_API_TOOLS, { personScreen: input.personScreen }), ...mcp.tools.map((t) => ({ type: 'function', name: t.name, description: t.description, parameters: t.parameters }))];
     const tools = () => toolset ? toolset.schemas().map((t) => ({ type: 'function', name: t.name, description: t.description, parameters: t.parameters })) : staticTools;
 
     // On a fresh session, replay the full conversation so a login switch (which
@@ -563,7 +563,7 @@ export class CodexAdapter implements AgentAdapter {
         toolsOptional: input.toolsOptional, agent: turnAgent(input, ctx) }))
       : undefined;
     const surface = codexToolSurface({ platformOnly, remote });
-    const dynamicTools = forWorld(input.world, surface.dynamicTools);
+    const dynamicTools = forWorld(input.world, surface.dynamicTools, { personScreen: input.personScreen });
     // Resume/fork cannot override dynamicTools. Migrate into a new rollout
     // identity instead of changing bytes referenced by existing descendants.
     let preparedSession = input.session;

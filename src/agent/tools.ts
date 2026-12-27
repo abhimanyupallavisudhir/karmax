@@ -8,7 +8,7 @@ import { PlatformToolContext } from './types.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, serverActionWarnings, validateReviewInfoCall } from './review-info.js';
 import { World, worldWorkingDirectory } from '../world/types.js';
-import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopHandler, worldHasDesktop } from './desktop-tool.js';
+import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopHandler, personScreenHandler, worldHasDesktop } from './desktop-tool.js';
 import type { ToolHandlers } from './tool-output.js';
 
 /** Handlers that answer text, as every platform tool but the desktop tool does. */
@@ -1647,7 +1647,15 @@ export function computerlessToolHandlers(world: World, ctx: PlatformToolContext)
  */
 export function turnToolHandlers(world: World, ctx: PlatformToolContext, workEnv?: () => Record<string, string>): ToolHandlers {
   const handlers: ToolHandlers = platformToolHandlers(world, ctx, workEnv);
-  return worldHasDesktop(world) ? { ...handlers, [DESKTOP_TOOL_NAME]: desktopHandler(() => world.desktop!()) } : handlers;
+  // The person's own screen goes through tavya to their tavya app (offered where forWorld's personScreen says).
+  const person = ctx.platformRequest ? personScreenHandler((method, path, body) => ctx.platformRequest!(method, path, body)) : undefined;
+  const own = worldHasDesktop(world) ? desktopHandler(() => world.desktop!()) : undefined;
+  if (!own && !person) return handlers;
+  return { ...handlers, [DESKTOP_TOOL_NAME]: async (args: any) => {
+    if (own && args?.screen !== 'person') return own(args);
+    if (!person) throw new Error(`desktop: the person’s screen needs ${BRAND}’s gateway, which this agent cannot reach`);
+    return person(args);
+  } };
 }
 
 /** Returns name → executor for the platform tools, bound to a world + context. */

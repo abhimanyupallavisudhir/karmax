@@ -60,7 +60,8 @@ describe('Profile → Vault & payments → Password managers', () => {
     expect((await f.call('GET', '/api/user/vault/items')).body).toEqual([]);
   });
 
-  it('works from the CLI, the token on stdin', async () => {
+  // #1816: linking one and adding an item from it are the person's, in their browser; the CLI browses, lists and unlinks.
+  it('works from the CLI, the token on stdin; linking and adding send the person to their browser', async () => {
     const { access_token: token } = await f.deviceLogin();
     const tavya = (args: string[], input?: string) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
       const child = spawn(process.execPath, [path.resolve('bin/tavya.js'), ...args], {
@@ -72,15 +73,21 @@ describe('Profile → Vault & payments → Password managers', () => {
       child.stdin.end(input ?? '');
     });
     const linked = await tavya(['personal', 'managers', 'link', 'bitwarden', '--bitwarden-org', BITWARDEN_ORG, '--json'], `${BITWARDEN_TOKEN}\n`);
-    expect(linked.stderr).toBe('');
-    const link = JSON.parse(linked.stdout);
+    expect(linked.code).toBe(1);
+    expect(linked.stderr).toContain(`Decide it at ${f.g.url}/profile`);
+    expect((await f.call('GET', '/api/user/password-managers')).body).toEqual([]);
+    const link = (await f.call('POST', '/api/user/password-managers', { cookie: f.cookie },
+      { kind: 'bitwarden', token: BITWARDEN_TOKEN, bitwarden: { organizationId: BITWARDEN_ORG } })).body;
     expect(link).toMatchObject({ kind: 'bitwarden', bitwarden: { organizationId: BITWARDEN_ORG, region: 'us' } });
     expect((await tavya(['personal', 'managers'])).stdout).toMatch(new RegExp(`${link.id}\\s+Bitwarden\\s+bitwarden`));
     const browsed = await tavya(['personal', 'managers', 'browse', link.id, 'openai']);
     expect(browsed.stdout).toContain(BITWARDEN_SECRET_ID);
     expect(browsed.stdout).not.toContain(fake.values.openaiKey);
     const added = await tavya(['personal', 'managers', 'add', link.id, BITWARDEN_SECRET_ID, '--private', '--json']);
-    expect(JSON.parse(added.stdout)).toMatchObject({ label: 'OPENAI_API_KEY', envVar: 'OPENAI_API_KEY', sharing: { visibility: 'private' } });
+    expect(added.code).toBe(1);
+    expect(added.stderr).toContain(`Decide it at ${f.g.url}/profile`);
+    expect((await f.call('POST', '/api/user/vault/items', { cookie: f.cookie }, { reference: { managerId: link.id, ref: BITWARDEN_SECRET_ID }, sharing: { visibility: 'private' } })).body)
+      .toMatchObject({ label: 'OPENAI_API_KEY', envVar: 'OPENAI_API_KEY', sharing: { visibility: 'private' } });
     expect((await tavya(['personal', 'list'])).stdout).toContain('OPENAI_API_KEY');
     expect((await tavya(['personal', 'managers', 'rm', link.id])).stdout).toContain('removed 1 item referencing it');
     expect((await tavya(['personal', 'managers'])).stdout).toContain('No password managers linked.');

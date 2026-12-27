@@ -1,0 +1,8 @@
+{
+  "uuid": "tavya-screen@tavya.io",
+  "name": "tavya screen",
+  "description": "Lets the tavya app show your agents this screen and act on it, while “Let agents use this screen” is on in the tavya menu. Installed and removed by the tavya app.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://tavya.io",
+  "version": 1
+}

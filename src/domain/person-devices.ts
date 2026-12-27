@@ -16,10 +16,11 @@ import { matchAccounts, type AccountUser } from './account-match.js';
 /**
  * `browser`: their own Chrome, through the tavya extension; `computer`: the browsing relay (`tavya relay`
  * or the app's switch); `computer-browser`: tavya's browser on their computer, which `tavya relay`
- * opens (src/relay/local-browser.mjs).
+ * opens (src/relay/local-browser.mjs); `screen`: their computer's screen, which the tavya app lends agents
+ * when they turn on "Let agents use this screen" (wiki features/person-computer-use).
  */
-export type DeviceKind = 'browser' | 'computer' | 'computer-browser';
-export const DEVICE_KINDS: readonly DeviceKind[] = ['browser', 'computer', 'computer-browser'];
+export type DeviceKind = 'browser' | 'computer' | 'computer-browser' | 'screen';
+export const DEVICE_KINDS: readonly DeviceKind[] = ['browser', 'computer', 'computer-browser', 'screen'];
 
 /** What a refused (or paused) task waits for: this person's device of this kind, at least this version. */
 export interface DeviceNeed {
@@ -95,9 +96,10 @@ export function versionAtLeast(version: string | undefined, min: string | undefi
 export const satisfies = (device: Pick<DeviceSeen, 'version'>, waiter: Pick<DeviceWaiter, 'minVersion'>): boolean =>
   versionAtLeast(device.version, waiter.minVersion);
 
-const NOUN: Record<DeviceKind, string> = { browser: 'browser', computer: 'computer', 'computer-browser': 'tavya browser' };
+const NOUN: Record<DeviceKind, string> = { browser: 'browser', computer: 'computer', 'computer-browser': 'tavya browser', screen: 'screen' };
 /** What an agent waiting on it carries on without. */
-const THEIR: Record<DeviceKind, string> = { browser: 'their browser', computer: 'their computer', 'computer-browser': 'tavya’s browser on their computer' };
+const THEIR: Record<DeviceKind, string> = { browser: 'their browser', computer: 'their computer', 'computer-browser': 'tavya’s browser on their computer',
+  screen: 'their screen' };
 
 /** "Ada's browser (Chrome on macOS)". */
 export function deviceName(kind: DeviceKind, ownerName: string | undefined, label?: string): string {
@@ -109,7 +111,7 @@ export function deviceName(kind: DeviceKind, ownerName: string | undefined, labe
  * every refusal: it is woken by itself, so it never asks in a message.
  */
 export function deviceMeanwhileText(kind: DeviceKind): string {
-  const own = kind === 'computer' ? 'this task’s own connection' : 'your own browser (chrome-devtools)';
+  const own = kind === 'computer' ? 'this task’s own connection' : kind === 'screen' ? 'other work' : 'your own browser (chrome-devtools)';
   return `tavya wakes this task the moment it is back: to wait for it, pause (e.g. pause {minutes: 240}); or carry on with ${own} meanwhile. `
     + `If the work needs it and it may not come back by itself, ask the person with ${deviceAskCall(kind)}: one step they see, which ticks itself. `
     + 'Don’t ask them in a message.';
@@ -124,7 +126,7 @@ export function deviceBackText(args: { kind: DeviceKind; ownerName?: string; lab
 
 /** A device came back, but older than the feature needs: the task keeps waiting, and hears why once. */
 export function deviceTooOldText(args: { kind: DeviceKind; ownerName?: string; version: string; minVersion: string }): string {
-  const what = args.kind === 'browser' ? 'tavya extension' : args.kind === 'computer' ? 'tavya relay' : 'tavya CLI';
+  const what = args.kind === 'browser' ? 'tavya extension' : args.kind === 'computer' ? 'tavya relay' : args.kind === 'screen' ? 'tavya app' : 'tavya CLI';
   return `${deviceName(args.kind, args.ownerName)} is back, but its ${what} is ${args.version || 'of an unknown version'}; this needs ${args.minVersion} or later. `
     + 'This task keeps waiting, and is woken when an updated one connects.';
 }
@@ -206,6 +208,10 @@ export const COMPUTER_BROWSER_FROM = '1.9.0';
 export const DESKTOP_BROWSER_FROM = '1.2.0';
 /** The desktop app's menu item that opens tavya's browser (desktop/src/plugins/tavya-browser.cjs ITEM). */
 export const DESKTOP_BROWSER_ITEM = 'Open tavya’s browser';
+/** The first desktop app that lends its screen to agents (its menu's "Let agents use this screen"). */
+export const DESKTOP_SCREEN_FROM = '1.4.0';
+/** The desktop app's menu item that lends the screen (desktop/src/plugins/screen.cjs ITEM). */
+export const DESKTOP_SCREEN_ITEM = 'Let agents use this screen';
 /** How a person updates an npm install of the tavya CLI. */
 export const CLI_UPDATE = 'npm install -g @tavya/cli@latest';
 
@@ -252,6 +258,19 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
         + 'to update now, open chrome://extensions, turn on Developer mode and click **Update**.' };
     return { title: 'Open Chrome', how: `Open Chrome (the browser with the tavya extension, signed in as ${who}) on a computer that is online. It reconnects by itself.` };
   }
+  if (args.kind === 'screen') {
+    // Only the desktop app lends a screen (wiki features/person-computer-use): no CLI route, since on a Mac the
+    // permissions would go to the terminal (and everything run in it), and a terminal shows no indicator.
+    const update = args.cause === 'too-old' || (args.appVersion !== undefined && !versionAtLeast(args.appVersion, DESKTOP_SCREEN_FROM))
+      ? 'update it first (its menu → **Check for updates…**), then ' : '';
+    const turnOn = `${update}tick **${DESKTOP_SCREEN_ITEM}** in its menu (the tavya icon in the menu bar or system tray)`;
+    if (args.cause === 'never') return { title: 'Let agents use your screen',
+      how: `Install the tavya app from [tavya.io/download](/download), sign in as ${who}, then ${turnOn}. Touching your mouse or keyboard pauses agents; Esc stops them.` };
+    if (args.cause === 'too-old') return { title: 'Update the tavya app',
+      how: `It runs ${args.version || 'an older version'}; this needs ${args.minVersion ?? DESKTOP_SCREEN_FROM} or later. In the tavya app, signed in as ${who}, ${turnOn}.` };
+    return { title: 'Open the tavya app on your computer',
+      how: `Open the tavya app, signed in as ${who}, with **${DESKTOP_SCREEN_ITEM}** ticked, on a computer that is awake and unlocked. It reconnects by itself.` };
+  }
   if (args.kind === 'computer-browser') {
     // `tavya relay` or the desktop app opens it (a Chrome window of its own for agents): the step names the one the person
     // uses, either when that is not known yet. A CLI older than COMPUTER_BROWSER_FROM (an app older than
@@ -286,7 +305,8 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
  */
 export const deviceAskCall = (kind: DeviceKind): string =>
   kind === 'browser' ? 'person_browser {action: "ask_person", why: "…"}'
-    : kind === 'computer-browser' ? 'person_browser {action: "ask_person", browser: "computer", why: "…"}' : 'use_person_computer {ask: "person"}';
+    : kind === 'computer-browser' ? 'person_browser {action: "ask_person", browser: "computer", why: "…"}'
+      : kind === 'screen' ? 'desktop {screen: "person", action: "ask_person", why: "…"}' : 'use_person_computer {ask: "person"}';
 
 /** What an agent hears when it asks: the step is open (or will be shown), and it is resumed by itself. */
 export function deviceAskedText(args: { kind: DeviceKind; ownerName?: string; title: string; showAt: number; now: number; joined: boolean }): string {

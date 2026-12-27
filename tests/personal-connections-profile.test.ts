@@ -69,7 +69,7 @@ describe('a person’s own app accounts', () => {
 });
 
 describe('tavya personal apps (the CLI signed in as the person)', () => {
-  it('lists their accounts by organization and changes who reaches one', async () => {
+  it('lists their accounts by organization and narrows who reaches one; widening sends them to their browser', async () => {
     const { access_token: token } = await f.deviceLogin();
     const tavya = (args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
       const child = spawn(process.execPath, [path.resolve('bin/tavya.js'), ...args], {
@@ -84,11 +84,16 @@ describe('tavya personal apps (the CLI signed in as the person)', () => {
     expect(listed.code, listed.stderr).toBe(0);
     expect(listed.stdout).toMatch(/Acme mail\s+Acme\s+organization\s+allow\s+me/);
     expect(listed.stdout).toMatch(/Lab mail\s+Lab/);
-    const shared = await tavya(['personal', 'apps', 'share', here, '--visible', 'private', '--own', 'ask', '--decides', 'avatar']);
-    expect(shared.code, shared.stderr).toBe(0);
-    expect(shared.stdout).toMatch(/Acme mail \(Acme\): only your tasks, your tasks ask, your Authorizer decides/);
+    // #1816: narrowing works from the CLI; choosing who decides or widening is the person's, in their browser.
+    const narrowed = await tavya(['personal', 'apps', 'share', here, '--visible', 'private', '--own', 'ask']);
+    expect(narrowed.code, narrowed.stderr).toBe(0);
+    expect(narrowed.stdout).toMatch(/Acme mail \(Acme\): only your tasks, your tasks ask/);
     expect((await tavya(['personal', 'apps', '--json'])).stdout).toContain('"visibility": "private"');
-    expect((await tavya(['personal', 'apps', 'share', here, '--visible', 'org', '--own', 'allow', '--decides', 'me'])).code).toBe(0);
+    for (const args of [['--decides', 'avatar'], ['--visible', 'org', '--own', 'allow']]) {
+      const refused = await tavya(['personal', 'apps', 'share', here, ...args]);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain(`Decide it at ${f.g.url}/profile`);
+    }
     expect((await tavya(['personal', 'apps', 'share'])).code).not.toBe(0);
   });
 });

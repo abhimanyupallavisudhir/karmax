@@ -42963,12 +42963,12 @@ function inboxNoticeRows() {
 // What a device step asks, in its row: the exact command to copy (when there is one), then I did it · Not now.
 // Its how is the title's tooltip; the tasks waiting on it are the row's second line.
 const DEVICE_CHECK_TIP = { browser: 'Checks that your browser is connected now', computer: 'Checks that your computer is online now',
-  'computer-browser': 'Checks that tavya’s browser is open on your computer now' };
+  'computer-browser': 'Checks that tavya’s browser is open on your computer now', screen: 'Checks that the tavya app lends your screen now' };
 function deviceStepHtml(item) {
   const step = item.subject || {};
-  const kind = ['browser', 'computer-browser'].includes(step.device) ? step.device : 'computer';
-  const install = kind === 'browser' && step.cause === 'never'
-    ? '<a class="btn sm primary" href="/download#in-your-browser" target="_blank" rel="noopener" data-device-install>Install ↗</a>' : '';
+  const kind = ['browser', 'computer-browser', 'screen'].includes(step.device) ? step.device : 'computer';
+  const install = (kind === 'browser' || kind === 'screen') && step.cause === 'never'
+    ? `<a class="btn sm primary" href="/download${kind === 'browser' ? '#in-your-browser' : ''}" target="_blank" rel="noopener" data-device-install>Install ↗</a>` : '';
   return `<div class="row-ask row-steps device-step" data-device-step="${kind}">
     <div class="row-decision">
       ${step.command ? `<span class="row-ask-q device-cmd"><code>${esc(step.command)}</code><button type="button" class="btn sm copy-cmd" data-cmd="${esc(step.command)}" data-copy-icon="1" title="Copy" aria-label="Copy command">${ICON.copy}</button></span>` : ''}
