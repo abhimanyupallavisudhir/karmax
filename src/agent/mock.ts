@@ -1,5 +1,5 @@
 import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
-import { briefed } from './history.js';
+import { briefed, messagesToDeliver } from './history.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { ProviderCapacityFull, ProviderStreamError, providerErrorFromMessage } from './limits.js';
 import { AgentMadeNoProgress } from './no-progress.js';
@@ -94,6 +94,10 @@ import { claudeCodeExecutableOption } from './provider-cli.js';
  *   @summary <text>                 the completion summary Review shows (default: none)
  *   @step <kind> <title> [:: detail]  show one activity row (read/edit/command/search/tool)
  *   @tool <name> <json>             call a platform tool (request_connection, store_credential, …)
+ *
+ * KARMAX_MOCK_CONTEXT_CHARS=<n>: a context window — a turn that would send
+ * more than n characters (as messagesToDeliver sends them) is refused with
+ * "Prompt is too long", as Anthropic refuses an oversized prompt.
  *
  * Scripted demos: KARMAX_MOCK_SCRIPT names a JSON file of `{ "match": <regex>,
  * "directives": <text>, "role"?: <role> }`; the directives of every entry whose
@@ -215,6 +219,14 @@ export class MockAdapter implements AgentAdapter {
     let context: import('./types.js').SessionContext | undefined;
     ctx.onSession?.(session);
     ctx.heartbeat?.();
+    // KARMAX_MOCK_CONTEXT_CHARS: the model's context window, in characters of
+    // what a turn sends, as a real harness sends it (the whole transcript to a
+    // fresh session or a fork, a briefing then what is new, only the new
+    // messages to a resumed one). A larger prompt is refused as Anthropic
+    // refuses it (#1802).
+    const window = Number(process.env.KARMAX_MOCK_CONTEXT_CHARS) || 0;
+    const sent = window ? messagesToDeliver(input).reduce((sum, message) => sum + message.text.length, 0) : 0;
+    if (window && sent > window) throw providerErrorFromMessage('mock', `invalid_request: Prompt is too long: ${Math.ceil(sent / 4)} tokens > ${Math.floor(window / 4)} maximum`);
 
     // Hermetic regression hook for the Resolve boundary: the original Do failure
     // is carried into the Resolve system prompt, letting a test prove that a

@@ -35,7 +35,7 @@ const ctx = vm.createContext({
   taskErrorHtml: (text) => `<div class="task-error">${text}<button data-fix>Retry</button></div>`, todoMarkdownHtml: (body) => `<div class="todo-md">${body}</div>`,
 });
 vm.runInContext([constant('PARKED_WAITS'), constant('URGENCY_LEVELS'),
-  ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou',
+  ...['stoppedHold', 'taskStatus', 'resumesTip', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou',
     'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'needsOnlyHtml', 'stageIndicator', 'stagePickerHtml', 'retireMove',
     'urgencyRank', 'urgencyChip', 'taskRow', 'askActionHtml', 'statusItemBodyHtml', 'conversationApprovalRequests', 'authorizerDecidedRows', 'askDecidable'].map(fn)].join('\n'), ctx);
 const labels = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
@@ -71,6 +71,8 @@ const NEEDS = {
   'an open spend (critical)': { kinds: ['spend'], open: 1, urgency: 3 },
   'two requests': { kinds: ['permission', 'credential'], open: 2, urgency: 2 },
   'a Status step': { kinds: ['step'], open: 0, urgency: 1 },
+  'an open question': { kinds: ['question'], open: 0, urgency: 1 },
+  'a question and a step': { kinds: ['question', 'step'], open: 0, urgency: 1 },
 };
 
 test('a task\'s list row and its page\'s header say the same, for every wait and every need', () => {
@@ -96,9 +98,9 @@ test('the label comes from open request records, never from an event count or an
   const row = ctx.taskRow({ id: 't1', title: 'Ship', params: {}, lastView: { ...timer, approvalRequests: 1 } });
   assert.deepEqual(labels(row.match(/<div class="task-state">([\s\S]*?)<\/div>/)[1]), [labels(ctx.stageIndicator(timer, 't1'))[0]]);
   assert.doesNotMatch(row, /approval|critical/);
-  // While its record is open: said once, as loud as it was asked.
+  // While its record is open: said once, as loud as it was asked, before the timer (an ask outranks it).
   const asking = { ...timer, needs: { kinds: ['spend'], open: 1, urgency: 3 } };
-  assert.deepEqual(labels(ctx.stageIndicator(asking, 't1')).slice(1), ['Needs you: approval']);
+  assert.deepEqual(labels(ctx.stageIndicator(asking, 't1')), ['Needs you: approval']);
   assert.equal(urgency(ctx.stageIndicator(asking, 't1')), 'critical');
   // A plain hold on a person that is really the request reads as it, once.
   assert.deepEqual(labels(ctx.viewStatusHtml({ ...asking, waitingFor: { kind: 'human' } })), ['Needs you: approval']);
@@ -110,6 +112,44 @@ test('the label comes from open request records, never from an event count or an
   assert.match(fn('taskRow'), /viewStatusHtml\(v, needs\)/);
   assert.match(fn('stageIndicator'), /taskLabel\(v\)/);
   assert.doesNotMatch(src, /v\.approvalRequests \? statusHtml\('Needs you: approval'/, 'the header has no second approval chip');
+});
+
+// The owner, 2026-12-27: tasks with his questions open read "Waiting until …", as if they waited for a job.
+test('an open ask to a person outranks a timer: it reads as needing them, the timer is its tooltip', () => {
+  const timer = { taskId: 't1', stage: 'do', state: {}, status: 'waiting', waitingFor: { kind: 'timer', detail: 'Waiting 10080 min', until: UNTIL } };
+  const tip = `Resumes by itself ${ctx.waitDeadline(UNTIL)}`;
+  const titles = (html) => [...html.matchAll(/<span class="status [^"]*" title="([^"]*)"/g)].map((m) => m[1]);
+  const row = (v, needs) => { ctx.S.searchResult = { needs: needs ? { t1: needs } : {} }; return ctx.taskRow({ id: 't1', title: 'Ship', params: {}, lastView: v }); };
+  // A timer alone still says when it resumes.
+  assert.deepEqual(labels(ctx.viewStatusHtml(timer)), [`Waiting until ${ctx.waitDeadline(UNTIL)}`]);
+  assert.match(row(timer), /status waiting task-lead/);
+  // A form it asked earlier, still open (#1693, #1601, #1573, #1496): the person's move, in the list and on the page.
+  for (const [what, needs, said] of [['a question', { kinds: ['question'], open: 0, urgency: 1 }, 'Needs you: an answer'],
+    ['a question and Status steps (#1566)', { kinds: ['question', 'step'], open: 0, urgency: 1 }, 'Needs you: an answer'],
+    ['a Status step', { kinds: ['step'], open: 0, urgency: 1 }, 'Needs you: a step'],
+    ['a request', { kinds: ['permission'], open: 1, urgency: 1 }, 'Needs you: approval']]) {
+    const v = { ...timer, needs };
+    assert.deepEqual(labels(ctx.viewStatusHtml(v)), [said], what);
+    assert.deepEqual(titles(ctx.viewStatusHtml(v)), [tip], `${what}: the timer is the tooltip`);
+    assert.deepEqual(headerLabels(ctx.stageIndicator({ ...v, stageTransitions: [{ target: 'done', label: 'Done' }] }, 't1')), [said], `${what}: the header`);
+    const html = row({ ...timer }, needs);
+    assert.match(html, /status human task-lead/, `${what}: the row's lead is the person's move`);
+    assert.deepEqual(labels(html.match(/<div class="task-state">([\s\S]*?)<\/div>\s*<div class="task-right">/)[1]), [said], `${what}: the row`);
+    assert.equal(ctx.taskStatus(v).tone, 'human');
+  }
+  // A job wait keeps its own words as the tooltip.
+  const job = { ...timer, waitingFor: { kind: 'job', summary: 'render', until: UNTIL }, needs: { kinds: ['question'], open: 0, urgency: 1 } };
+  assert.deepEqual(titles(ctx.viewStatusHtml(job)), [`Waiting for render until ${ctx.waitDeadline(UNTIL)}`]);
+  // A request its Authorizer is still deciding asks nobody yet: the timer stands.
+  const held = { ...timer, needs: { kinds: ['permission'], open: 1, urgency: 1, held: 1, heldUntil: Date.now() + 60_000 } };
+  assert.deepEqual(labels(ctx.viewStatusHtml(held)), [`Waiting until ${ctx.waitDeadline(UNTIL)}`]);
+  // A paused agent's own ask with minutes reads the same, its minutes the tooltip; a question beside it is not said twice.
+  const ask = { ...timer, waitingFor: { kind: 'human', detail: 'Which region?', until: UNTIL }, needs: { kinds: ['question'], open: 0, urgency: 1 } };
+  assert.deepEqual(labels(ctx.viewStatusHtml(ask)), ['Needs you: an answer']);
+  assert.deepEqual(titles(ctx.viewStatusHtml(ask)), [tip]);
+  // A working task with a question open says both.
+  assert.deepEqual(labels(ctx.viewStatusHtml({ ...timer, status: 'active', waitingFor: undefined, needs: { kinds: ['question'], open: 0, urgency: 1 } })),
+    ['Working', 'Needs you: an answer']);
 });
 
 test('an elicitation answered on its Status item is not repeated in the Requests card', () => {

@@ -84,7 +84,7 @@ import {
 } from './contract.js';
 import { mergeQueueDomains, releaseWorldOnCompletion, remotePolicyOf, remoteWorldProvider,
   landingAuthorityOf, samePosition, MERGE_POLL, reviewCheckouts, approveAll, worldRepos, landedNote } from './contract.js';
-import type { AgentWait, CheckoutApprovals, ParticipantWait, RaiseType } from './contract.js';
+import type { AgentWait, CheckoutApprovals, ParticipantWait, RaiseType, Urgency } from './contract.js';
 import { SIG, SIG_AGENT_TURN_STATE, TASK_WORKFLOW_TASK_TIMEOUT } from './names.js';
 import { continueAsNewWithTaskTimeout } from './continue-as-new.js';
 import { agentTurnId } from './turn-id.js';
@@ -5660,6 +5660,11 @@ async function softwareDevImpl(
     return carried.length ? Object.fromEntries(carried) : undefined;
   }
 
+  /** How loudly an ask was asked (pause's urgency and headline), for the wait that shows it. */
+  function askLoudness(needsInput: AgentWait['needsInput']): { urgency?: Urgency; headline?: string } {
+    return { ...(needsInput?.urgency ? { urgency: needsInput.urgency } : {}), ...(needsInput?.headline ? { headline: needsInput.headline } : {}) };
+  }
+
   /** The question an agent's wait asked, as `waitForAgent` shows it: an ask
    * of the Responder is answered from the queue, and shows as such. */
   function waitAsk(ask: ParticipantWait['ask']): AgentWaitHooks['ask'] {
@@ -7491,8 +7496,9 @@ Inspect the complete current diff and specifically compare its delta from the re
           // A pause that is not an ask goes on after an interruption (PAUSE_GOES_ON).
           ...(!needsInput && patched(PAUSE_GOES_ON) ? { goesOn: (until: number) => { interruptedPause = { wait: pauseWait!, until }; } } : {}),
           ...(input.waitMinuteMs ? { minuteMs: input.waitMinuteMs } : {}),
-          ...(askedParent ? { ask: { kind: 'parent' as const, detail: question, items: askItems } }
-            : creatorAsk ? { ask: creatorAsk }
+          // Asked of an agent, the ask keeps how loudly it was asked: an escalate passes it on as loud (#1519).
+          ...(askedParent ? { ask: { kind: 'parent' as const, detail: question, items: askItems, ...askLoudness(needsInput) } }
+            : creatorAsk ? { ask: { ...creatorAsk, ...askLoudness(needsInput) } }
             : needsInput ? { ask: {
               kind: 'human' as const,
               items: askItems,
