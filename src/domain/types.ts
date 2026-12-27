@@ -2456,6 +2456,14 @@ export interface TaskView {
   creator?: TaskCreator;
   error?: string;
   /**
+   * The person's device steps this task is listed on (wiki features/person-devices
+   * § The ask; served by getTaskView, not the workflow): it waits on each when a
+   * Do turn ends without opening its pull request, its wait then reading the
+   * step (`waitingFor` human/request, Needs-you `question:wait`). `id` is what
+   * withdraw_ask takes to leave it; open_pr and Not now on the wait leave it too.
+   */
+  deviceSteps?: Array<{ id: string; title: string; person?: string }>;
+  /**
    * What the task is currently parked on, if anything (SPEC §6.2). Surfaced so the
    * UI can show e.g. "Waiting for quota refresh" while a turn waits for a compatible
    * agent login to free up or refresh. Cleared once unparked.

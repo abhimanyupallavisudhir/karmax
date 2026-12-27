@@ -259,6 +259,8 @@ import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawa
 import { onceEnvNotice, screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 import { FORK_BRIEFED_TITLES, FORK_REPLAY_MAX_CHARS, SESSION_RENEWED_TITLES, forkBriefingText, keepsNotes, longRunningOn, notesAgent, rolloverReason, type ForkBriefReason } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter, statusText } from './long-running.js';
+import { deviceWaitDetail } from '../domain/person-devices.js';
+import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 
 /** How often staging records its progress as a task event. */
 const STAGING_PROGRESS_EVERY_MS = 5_000;
@@ -7317,7 +7319,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
      * turn that opened its pull request, or a person's Open PR): the task
      * finished without the device, so it stops waiting on every device it
      * waited on and leaves their steps (one no other task waits on closes),
-     * and nothing holds it (tavya-error 30025cdc780b9978).
+     * and nothing holds it (tavya-error 30025cdc780b9978). A wait its person
+     * put aside (Not now on the task's card: its signature is among the task's
+     * put-aside waits, which hide it from every Needs-you list) holds no more
+     * either, whenever it was put aside: a hold nobody can see is never kept
+     * (admin-docs #13, put aside before Not now left the step itself).
      */
     async pendingRelayAsk(taskId: string, opts: { autoAsk?: boolean; leave?: boolean } = {}): Promise<{ detail: string } | null> {
       const { PersonDevices } = await import('../platform/person-devices.js');
@@ -7330,10 +7336,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         return null;
       }
       if (opts.autoAsk) await devices.askIfStuck(taskId).catch((error) => console.warn('[devices] could not ask by itself:', error?.message ?? error));
-      const [held] = await devices.asksFor(taskId);
-      if (!held) return null;
-      const name = (await store.userDisplayName(held.user)) ?? undefined;
-      return { detail: `${name ? `Waiting for ${name}: ` : ''}${held.ask.title}. This task resumes by itself once ${held.kind === 'browser' ? 'their browser' : held.kind === 'computer-browser' ? 'tavya’s browser on their computer' : held.kind === 'screen' ? 'their screen' : 'their computer'} is back.` };
+      let putAside: string[] | undefined;
+      for (const held of await devices.asksFor(taskId)) {
+        const name = (await store.userDisplayName(held.user)) ?? undefined;
+        const detail = deviceWaitDetail({ kind: held.kind, ...(name ? { ownerName: name } : {}), title: held.ask.title });
+        if (putAside === undefined) {
+          const raw = await store.kvGet(askDismissalsKey(taskId));
+          try { putAside = readAskDismissals(raw ? JSON.parse(raw) : undefined).waits; } catch { putAside = []; }
+        }
+        if (!putAside.includes(waitSignature(detail, undefined))) return { detail };
+        const ended = await devices.withdraw(taskId, held.kind);
+        await record(taskId, 'person-device.left', { ended, steps: [held.ask.title], reason: 'put-aside' });
+      }
+      return null;
     },
 
     async pendingServiceConnections(taskId: string): Promise<number> {

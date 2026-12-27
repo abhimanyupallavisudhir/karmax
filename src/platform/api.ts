@@ -6633,6 +6633,12 @@ export class KarmaxApi {
    * looks again at once (connectionsChanged), so it goes on without it.
    * Returns how many of its waits it ended.
    */
+  /** The person's device steps that hold a task (read only): each its `device:<kind>` for withdraw_ask. */
+  private async deviceStepsOf(taskId: string): Promise<Array<{ kind: DeviceKind; title: string; user: string }>> {
+    const devices = this.personDevices ?? new (await import('./person-devices.js')).PersonDevices({ store: this.deps.store, wake: async () => {} });
+    return (await devices.heldBy(taskId).catch(() => [])).map(({ kind, ask, user }) => ({ kind, title: ask.title, user }));
+  }
+
   private async leaveDeviceSteps(taskId: string, kind?: DeviceKind, opts: { all?: boolean } = {}): Promise<number> {
     const devices = this.personDevices ?? new (await import('./person-devices.js')).PersonDevices({ store: this.deps.store, wake: async () => {} });
     const kinds = opts.all ? [kind] : [...new Set((await devices.asksFor(taskId)).map((held) => held.kind))].filter((held) => !kind || held === kind);
@@ -6746,7 +6752,7 @@ export class KarmaxApi {
       return { item: await this.todos.item(taskId, itemId, actor), task };
     }
     // Its part in a person's step to turn a device on (wiki features/person-devices § The ask).
-    const device = /^device:(browser|computer|computer-browser)$/.exec(itemId)?.[1] as DeviceKind | undefined;
+    const device = /^device:(browser|computer|computer-browser|screen)$/.exec(itemId)?.[1] as DeviceKind | undefined;
     if (device) {
       await may();
       if (input.replaced) throw new ValidationError(`${itemId} is a device step: withdraw it, then ask again`);
@@ -6776,6 +6782,8 @@ export class KarmaxApi {
       if (message) return { item: { id: itemId, kind: 'question', title: message.text.split('\n').find((line) => line.trim())?.trim().slice(0, 200) ?? itemId,
         section: 'you', owner: 'you', createdBy: 'system:asks', createdAt: message.ts, updatedAt: message.ts, changedAt: message.ts, done: false, open: false } as TodoItemView, task };
       const open = (await list()).filter((candidate) => askOpen(candidate) && (candidate.kind || candidate.section === 'you')).map((candidate) => candidate.id);
+      // Its part in a person's device step has no item on its card (its wait is `question:wait` once it holds): named here too.
+      for (const { kind } of await this.deviceStepsOf(taskId)) if (!open.includes(`device:${kind}`)) open.push(`device:${kind}`);
       throw new NotFoundError(`no question or request ${itemId} on this task${open.length ? `; its open ones: ${open.join(', ')}` : ''}`);
     }
     const authorization = item.kind === 'authorization'
@@ -6804,6 +6812,14 @@ export class KarmaxApi {
           detail: { taskId, itemId, title: item.title, reason } });
         // Off For me with it (materializeInbox), and every open page re-reads.
         await emit({ taskId, type: 'ask.withdrawn', ts: at, payload: { itemId, how, wait: !!item.wait, by } });
+        // The wait is a person's step for their device (`question:wait` is its only face on the task's card):
+        // withdrawn under that id, the task leaves the step, as with `device:<kind>` (tavya-error 30025cdc780b9978).
+        // The wait reads the step until Do looks again (connectionsChanged): the answer says it is withdrawn now.
+        if (item.wait && !input.replaced) {
+          const view = (await this.deps.store.taskSnapshotAsync(taskId)) ?? task.lastView;
+          if (view?.waitingFor?.kind === 'human' && view.waitingFor.reason === 'request' && await this.leaveDeviceSteps(taskId))
+            return { item: { ...item, open: false, withdrawn: { by: actor.actor, byLabel, at, reason } } as TodoItemView, task };
+        }
         break;
       }
       case 'permission': {
@@ -7883,6 +7899,14 @@ export class KarmaxApi {
         view = history;
       }
       view = await this.withLiveWait(taskId, view);
+      // The person's device steps that hold it (read only): seen by its own agent mid-turn too, before they hold it.
+      if (!['done', 'cancelled'].includes(view.status)) {
+        const steps = await this.deviceStepsOf(taskId);
+        if (steps.length) view = { ...view, deviceSteps: await Promise.all(steps.map(async (step) => {
+          const person = (await this.deps.store.userDisplayName(step.user)) ?? undefined;
+          return { id: `device:${step.kind}`, title: step.title, ...(person ? { person } : {}) };
+        })) };
+      }
       // Waiting for its own pull requests: which wait in Review, and on whom
       // (its Confirm is theirs; pull-request-wait.ts). The run publishes this
       // wait once, so it is read from the records each time it is served.
