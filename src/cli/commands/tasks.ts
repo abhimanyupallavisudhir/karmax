@@ -93,11 +93,28 @@ async function resolveTemplate(api: Api, projectId: string, ref: string): Promis
 }
 
 interface TaskView { taskId?: string; id?: string; title: string; num?: number; status?: string; stage?: string;
-  waitingFor?: { kind?: string; summary?: string }; branch?: string; lastView?: TaskView }
+  waitingFor?: { kind?: string; summary?: string; until?: number }; branch?: string; lastView?: TaskView;
+  /** What it needs from people (task_needs, as the console's label reads it). */
+  needs?: { kinds?: string[]; open?: number; held?: number; heldUntil?: number } }
+
+/** What a task needs from people, in the console's words: an open request, a question, a Status step. */
+const needsWords = (needs: TaskView['needs']): string => {
+  const held = (needs?.held ?? 0) > 0 && (needs?.heldUntil ?? 0) > Date.now() ? needs!.held! : 0;
+  return (needs?.open ?? 0) > held ? 'approval' : needs?.kinds?.includes('question') ? 'an answer' : needs?.kinds?.includes('step') ? 'a step' : '';
+};
 
 const describeStatus = (view: TaskView) => {
   const live = view.lastView ?? view;
-  return [live.stage, live.status, live.waitingFor?.kind ? `waiting for ${live.waitingFor.kind}` : ''].filter(Boolean).join(' · ');
+  const wait = live.waitingFor;
+  const ask = needsWords(live.needs ?? view.needs);
+  // An open ask to a person outranks what the task waits for by itself (a timer, a job): when it
+  // resumes without them is the detail (wiki features/task-status § One label).
+  if (ask && !(live.status === 'waiting' && wait?.kind === 'human')) {
+    const resumes = live.status === 'waiting' && typeof wait?.until === 'number'
+      ? `resumes by itself ${new Date(wait.until).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+    return [live.stage, live.status, `needs you: ${ask}`, resumes].filter(Boolean).join(' · ');
+  }
+  return [live.stage, live.status, wait?.kind ? `waiting for ${wait.kind}` : ''].filter(Boolean).join(' · ');
 };
 
 /** The Computer `task new` asks for: --computer any|none|<provider> (any: tavya

@@ -902,6 +902,8 @@ export class KarmaxApi {
 
   constructor(private deps: KarmaxApiDeps) {
     this.taskNeeds = new TaskNeedsWatch(deps.store);
+    // Its questions to people are read from its conversation, which a saved view changes (no event says so).
+    deps.store.onAsksMayChange?.((taskId) => { if (!this.draining) void this.taskNeeds.refresh(taskId).catch(() => { /* retried (refresh) */ }); });
     // A person is judged by their own grants in whichever project of their organization they act (tokens.ts personElsewhere).
     if (deps.authorization) connectPersonSessions(deps.tokens, deps.authorization);
     deps.bus?.onAny((event) => {
