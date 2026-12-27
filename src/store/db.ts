@@ -9321,21 +9321,6 @@ export class Store {
     });
   }
 
-  /**
-   * Put items in the order given (people drag them): each listed id takes
-   * its place, under the list's lock. Ids not on the list are refused by the
-   * caller; the rest keep their order after the listed ones.
-   */
-  async orderTodos(taskId: string, order: (live: TodoRow[]) => string[]): Promise<TodoRow[]> {
-    return this.db.transaction(async () => {
-      (await this.db.lock(`task-todos:${taskId}`));
-      const ids = order((await this.todoRows(taskId)));
-      for (const [index, id] of ids.entries())
-        (await this.db.prepare('UPDATE task_todos SET position=? WHERE taskId=? AND id=?').run(index + 1, taskId, id));
-      return this.todoRows(taskId);
-    });
-  }
-
   /** What people changed that the agent has not been told, cleared as it is
    *  read: rows with a notice. Deleted rows, told or quiet, are then gone for good. */
   async takeTodoNotices(taskId: string): Promise<TodoRow[]> {
@@ -9536,7 +9521,7 @@ export class Store {
         JOIN tasks t ON t.id = td.taskId
       WHERE t.projectId IN (${projectIds.map(() => '?').join(', ')}) AND td.deletedAt IS NULL AND td.section = 'you' AND td.done = 0
         AND (td.status IS NULL OR td.status <> 'dropped')
-      ORDER BY td.taskId, td.position, td.createdAt`).all(...projectIds)) as Array<{ taskId: string; id: string; title: string; updatedAt: number }>;
+      ORDER BY td.taskId, COALESCE(td.changedAt, td.updatedAt) DESC, td.createdAt DESC, td.id`).all(...projectIds)) as Array<{ taskId: string; id: string; title: string; updatedAt: number }>;
     return rows.map((row) => ({ taskId: String(row.taskId), id: String(row.id), title: String(row.title), updatedAt: Number(row.updatedAt) }));
   }
 

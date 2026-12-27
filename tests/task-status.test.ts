@@ -187,7 +187,7 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     expect(audit.some((entry) => entry.action === 'todo.updated' && entry.detail?.status === 'dropped' && entry.detail?.note === 'The theme already has it')).toBe(true);
   });
 
-  it('is seen per person; an edit leaves it seen, tagged "Updated"; a reorder is no change; mark all; Archive after two weeks', async () => {
+  it('is seen per person; an edit leaves it seen, tagged "Updated"; mark all; Archive after two weeks', async () => {
     const f = await fixture(open);
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'q1', title: 'Which database?', section: 'answers', body: 'Postgres.' });
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'plan', title: 'The plan', section: 'info', body: 'Step 1.' });
@@ -199,9 +199,7 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     expect((await f.item(f.owner, 'q1'))?.unseen).toBeUndefined();
     // Someone else has not seen it.
     expect(await f.item(f.dev, 'q1')).toMatchObject({ unseen: true });
-    // A reorder is no change; a new answer, replaced in place, is.
-    await f.api.orderTodos(f.owner, f.task.id, ['plan', 'q1']);
-    expect((await f.item(f.owner, 'q1'))?.unseen).toBeUndefined();
+    // A new answer, replaced in place, is a change.
     await new Promise((resolve) => setTimeout(resolve, 5));
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'q1', title: 'Which database?', body: 'SQLite locally, Postgres hosted.' });
     expect(await f.item(f.owner, 'q1')).toMatchObject({ updated: true, seenAt: expect.any(Number), body: 'SQLite locally, Postgres hosted.' });
@@ -481,6 +479,94 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
       createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'x' } as any });
     expect((await updateTodos(request, f.task.id, [{ id: 'w', task: `#${sibling.num}` }])).items).toEqual([{ id: 'w', section: 'work', title: 'Work', status: 'todo', task: sibling.id }]);
     expect((await updateTodos(request, f.task.id, [{ id: 'w', task: '' }])).items).toEqual([{ id: 'w', section: 'work', title: 'Work', status: 'todo' }]);
+  });
+
+  it('lists each section newest first by its last change: an edit brings an old item to the top, a no-op or a seen mark leaves it (§ Order)', async () => {
+    const f = await fixture(open);
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 3));
+    const add = async (input: Record<string, unknown>) => { await f.api.addTodo(f.agentToken, f.task.id, input as any); await tick(); };
+    for (const id of ['a1', 'a2', 'a3']) await add({ id, title: `Question ${id}`, section: 'answers', body: `Answer ${id}.` });
+    for (const [id, group] of [['i1', 'Design'], ['i2', ''], ['i3', 'Design']]) await add({ id, title: `Note ${id}`, section: 'info', ...(group ? { group } : {}) });
+    for (const [id, status] of [['w1', 'working'], ['w2', 'todo'], ['w3', 'working'], ['w4', 'done'], ['w5', 'done'], ['w6', 'todo']])
+      await add({ id, title: `Work ${id}`, status });
+    for (const id of ['s1', 's2']) await add({ id, title: `Step ${id}`, section: 'you', body: 'How.' });
+    const ids = async (token = f.owner) => (await f.api.listTodos(token, f.task.id)).items.filter((item) => !item.kind).map((item) => item.id);
+    // Needs you, Answers, Info, then work by status (working, not started, done): newest first within each.
+    const first = ['s2', 's1', 'a3', 'a2', 'a1', 'i3', 'i2', 'i1', 'w3', 'w1', 'w6', 'w2', 'w5', 'w4'];
+    expect(await ids()).toEqual(first);
+    // The oldest answer rewritten: on top of its section.
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'a1', title: 'Question a1', body: 'Answer a1, revised.' });
+    await tick();
+    const edited = ['s2', 's1', 'a1', 'a3', 'a2', 'i3', 'i2', 'i1', 'w3', 'w1', 'w6', 'w2', 'w5', 'w4'];
+    expect(await ids()).toEqual(edited);
+    // Said again unchanged (as an agent does when it restates its card), or marked seen: nothing moves.
+    const before = await f.item(f.owner, 'a2');
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'a2', title: 'Question a2', section: 'answers', body: 'Answer a2.' });
+    await f.api.updateTodo(f.agentToken, f.task.id, 'w1', { status: 'working' });
+    await f.api.markTodosSeen(f.owner, f.task.id, ['a2', 'w4']);
+    expect((await f.item(f.owner, 'a2'))?.changedAt).toBe(before?.changedAt);
+    expect(await ids()).toEqual(edited);
+    // A status change, a person's tick and finishing work are changes: each comes to the top of its block.
+    await f.api.updateTodo(f.agentToken, f.task.id, 'w2', { status: 'working' });
+    await tick();
+    await f.api.updateTodo(f.owner, f.task.id, 's1', { done: true });
+    await tick();
+    await f.api.updateTodo(f.agentToken, f.task.id, 'w4', { status: 'blocked', note: 'Reopened: waits on the DNS' });
+    await tick();
+    await f.api.updateTodo(f.agentToken, f.task.id, 'w1', { status: 'done' });
+    const later = ['s2', 's1', 'a1', 'a3', 'a2', 'i3', 'i2', 'i1', 'w2', 'w3', 'w4', 'w6', 'w1', 'w5'];
+    expect(await ids()).toEqual(later);
+    // Every reader, and the agent through update_status, reads the same order.
+    expect(await ids(f.dev)).toEqual(later);
+    const ops = apiOps(f.api, () => f.agentToken);
+    const card = await updateTodos((method, at, body) => ops.todoRequest(method, at, body), f.task.id, []);
+    expect(card.items.map((item: { id: string }) => item.id)).toEqual(later);
+    // For me lists a task's open steps newest first too.
+    await add({ id: 's3', title: 'Step s3', section: 'you', body: 'How.' });
+    expect((await f.store.openStatusSteps([f.project.id])).map((step) => step.id)).toEqual(['s3', 's2']);
+    // A hand-made order is refused: it would hold only until the next edit.
+    await expect(f.api.orderTodos(f.owner, f.task.id, ['a2'])).rejects.toThrow(/newest first/);
+  });
+
+  it('reads a 100-item card in as many queries as a 5-item one, the order costing no query (§ Order: the read path)', async () => {
+    const f = await fixture(open);
+    const reads = async () => {
+      const prepare = f.store.db.prepare.bind(f.store.db);
+      const seen: string[] = [];
+      (f.store.db as any).prepare = (sql: string) => { seen.push(sql); return prepare(sql); };
+      const started = performance.now();
+      try { await f.api.listTodos(f.owner, f.task.id); } finally { (f.store.db as any).prepare = prepare; }
+      return { queries: seen.length, ms: performance.now() - started };
+    };
+    for (let i = 0; i < 5; i++) await f.api.addTodo(f.agentToken, f.task.id, { id: `s${i}`, title: `Answer ${i}`, section: 'answers', body: 'x'.repeat(400) });
+    // Each write re-reads what the task needs in the background (TaskNeedsWatch): let that finish first.
+    const settled = async () => { await new Promise((resolve) => setTimeout(resolve, 400)); await reads(); };
+    await settled();
+    const small = await reads();
+    const sections = ['answers', 'info', 'work', 'you'] as const;
+    for (let i = 5; i < 100; i++) {
+      const section = sections[i % 4]!;
+      await f.api.addTodo(f.agentToken, f.task.id, { id: `s${i}`, title: `Item ${i}`, section, body: 'x'.repeat(400),
+        ...(section === 'work' ? { status: (['working', 'todo', 'done', 'dropped', 'blocked'] as const)[i % 5], ...(i % 5 >= 3 ? { note: 'why' } : {}) } : {}) });
+    }
+    await settled();
+    const large = await reads();
+    expect((await f.api.listTodos(f.owner, f.task.id)).items).toHaveLength(100);
+    expect(large.queries).toBe(small.queries);
+    // Generous bound: a sort of 100 in memory; the read itself is one indexed range scan (PRIMARY KEY (taskId, id)).
+    expect(large.ms).toBeLessThan(1500);
+    console.info(`Status read: 5 items ${small.queries} queries ${small.ms.toFixed(1)} ms; 100 items ${large.queries} queries ${large.ms.toFixed(1)} ms`);
+  });
+
+  it('lists what the task waits on newest first, above the Needs-you steps', async () => {
+    const f = await fixture(open);
+    const form = (title: string) => `\`\`\`form\n${JSON.stringify({ title, fields: [{ name: 'x', label: title }] })}\n\`\`\``;
+    const at = Date.parse('2026-12-20T00:00:00Z');
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'step', title: 'Add the DNS record', section: 'you', body: 'TXT.' });
+    await f.store.saveView(f.task.id, f.view({ messages: [{ id: 'm0', role: 'user', text: 'ship', ts: at },
+      { id: 'q1', role: 'agent', text: form('Which domain?'), ts: at + 1000 }, { id: 'q2', role: 'agent', text: form('Which region?'), ts: at + 2000 }] }));
+    const you = (await f.api.listTodos(f.owner, f.task.id)).items.filter((item) => item.section === 'you').map((item) => item.id);
+    expect(you).toEqual(['form:q2:0', 'form:q1:0', 'step']);
   });
 
   it('lists each task\'s new items and Needs-you steps for its person in lists and For me', async () => {
