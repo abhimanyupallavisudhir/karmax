@@ -17,8 +17,9 @@ const PATH = '/io/tavya/Screen';
 const IFACE = 'io.tavya.Screen';
 const UUID = 'tavya-screen@tavya.io';
 const BUTTONS = { left: 1, middle: 2, right: 3 };
-/** Characters typed as keys (the rest are given to the focused app as text, through its input method). */
+/** Characters typed as keys. Text with any other is given whole to the focused field, through its input method. */
 const KEYED = /^[\x20-\x7e\n\t]$/;
+const refuse = (code, message) => Object.assign(new Error(message), { extra: { code } });
 
 class LinuxGnomeScreen {
   /** Connect to GNOME Shell's tavya extension (it throws `extension: 'missing' | 'refused'` when it cannot). */
@@ -106,11 +107,17 @@ class LinuxGnomeScreen {
   }
 
   async type(text, between = async () => {}) {
-    for (const ch of text) {
-      await between(ch);
-      if (KEYED.test(ch)) { const sym = charKeysym(ch); await this.key(sym, true); await this.key(sym, false); }
-      else await this.call('Commit', 's', [ch]);
+    const chars = [...text];
+    if (chars.every((ch) => KEYED.test(ch))) {
+      for (const ch of chars) { await between(ch); const sym = charKeysym(ch); await this.key(sym, true); await this.key(sym, false); }
+      return;
     }
+    // A character outside the keyboard layout: the whole text goes as one piece of input-method text (the extension's
+    // Commit), never mixed with keys, which an app may handle after it (see the extension). Enter and Tab are keys.
+    if (/[\n\t]/.test(text)) throw refuse('bad_request', 'Text with characters outside the keyboard layout is typed one line at a time on GNOME: type each line, then press Enter or Tab with key');
+    await between(chars[0]);
+    const [taken] = await this.call('Commit', 's', [text]);
+    if (!taken) throw refuse('bad_request', 'This window takes no input-method text, so only characters of the keyboard layout can be typed in it');
   }
 
   // ── The person's own input, and the pill ─────────────────────────────────

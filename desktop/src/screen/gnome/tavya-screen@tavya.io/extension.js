@@ -26,7 +26,7 @@ const IFACE = `<node><interface name="io.tavya.Screen">
   <method name="Button"><arg type="u" direction="in" name="button"/><arg type="b" direction="in" name="pressed"/></method>
   <method name="Scroll"><arg type="s" direction="in" name="direction"/><arg type="u" direction="in" name="clicks"/></method>
   <method name="Key"><arg type="u" direction="in" name="keyval"/><arg type="b" direction="in" name="pressed"/></method>
-  <method name="Commit"><arg type="s" direction="in" name="text"/></method>
+  <method name="Commit"><arg type="s" direction="in" name="text"/><arg type="b" direction="out" name="taken"/></method>
   <method name="Show"><arg type="s" direction="in" name="json"/></method>
   <method name="Dodge"><arg type="d" direction="in" name="x"/><arg type="d" direction="in" name="y"/></method>
   <signal name="Person"><arg type="s" name="what"/></signal>
@@ -140,10 +140,18 @@ export default class TavyaScreen extends Extension {
         this._keyboard.notify_keyval(this._now(), keyval, pressed ? Clutter.KeyState.PRESSED : Clutter.KeyState.RELEASED);
         if (escape && !pressed) GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { if (this._overlayShown) this._grabEscape(true); return GLib.SOURCE_REMOVE; });
       },
-      // A character no key of the person's layout types: given to the focused app as text (its input method's commit).
-      // It waits for the agent's keys and clicks before it to reach the app: they are delivered at the Shell's next
-      // frame, the commit at once, so "Hello, é" would arrive as "Hello,é " (or in the field clicked away from).
-      Commit: async (text) => { await this._delivered(); this._lastOwn = GLib.get_monotonic_time() / 1000; Main.inputMethod.commit(text); },
+      // Text with a character no key of the person's layout types (Mutter's virtual keyboard drops such a keysym), given
+      // whole to the focused text field through its input method; false when no field takes input-method text (an X11
+      // app). Never mixed with keys in one piece of text: an app handles its queued keys after the input method's text,
+      // which GTK applies the moment it reads it, so a busy app got "Héllo" as "éHllo" however long this waited.
+      // It still waits for the agent's earlier keys and clicks to leave the Shell (they go out at its next frame).
+      Commit: async (text) => {
+        await this._delivered();
+        if (!Main.inputMethod.currentFocus) return new GLib.Variant('(b)', [false]);
+        this._lastOwn = GLib.get_monotonic_time() / 1000;
+        Main.inputMethod.commit(text);
+        return new GLib.Variant('(b)', [true]);
+      },
       Show: (json) => { this._show(JSON.parse(json)); },
       // The agent's pointer goes to (x, y): the pill steps to the other edge first if it is there (it never hides an
       // app's menu from agents nor takes their click).

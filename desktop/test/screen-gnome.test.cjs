@@ -22,7 +22,7 @@ describe('GNOME on Wayland', { skip: process.env.TAVYA_GNOME_TEST !== '1' && 'ne
   const children = [];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-gnome-'));
   let screen, controller, now = 1e9;
-  const run = (bin, args) => { const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GDK_BACKEND: 'wayland' } }); children.push(child); return child; };
+  const run = (bin, args, backend = 'wayland') => { const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GDK_BACKEND: backend } }); children.push(child); return child; };
 
   before(async () => {
     screen = await LinuxGnomeScreen.open({ self: 0 });
@@ -60,6 +60,40 @@ describe('GNOME on Wayland', { skip: process.env.TAVYA_GNOME_TEST !== '1' && 'ne
     await controller.run({ args: { action: 'key', key: 'enter', screenshot: false } });
     await until(() => printed.length > 0, 10_000, 'zenity to print the entry');
     assert.equal(printed.trim(), 'Héllo, GNOME! é');
+  });
+
+  test('a busy app still gets the text in order: keys and characters outside the layout reach it together', async () => {
+    // An app reads its Wayland connection only between its own work (a frame, its start-up): it then handles the queued
+    // keys after the input method's text, which GTK applies the moment it reads it (CI: "Héllo" arrived as "éHllo").
+    let out = '';
+    const busy = run('zenity', ['--entry', '--title', 'Busy', '--text', 'Write here']);
+    busy.stdout.on('data', (d) => { out += d; });
+    await until(async () => (await screen.windows()).some((w) => w.title === 'Busy' && w.focus), 20_000, 'the Busy window, focused');
+    await new Promise((r) => setTimeout(r, 500));
+    busy.kill('SIGSTOP');
+    try {
+      const typed = await controller.run({ args: { action: 'type', text: 'Héllo é', screenshot: false } });
+      assert.equal(typed.done, 'typed 7 characters');
+    } finally { busy.kill('SIGCONT'); }
+    await new Promise((r) => setTimeout(r, 500));
+    await controller.run({ args: { action: 'key', key: 'enter', screenshot: false } });
+    await until(() => out.length > 0, 10_000, 'zenity to print the entry');
+    assert.equal(out.trim(), 'Héllo é');
+  });
+
+  test('an X11 app (no input-method text) refuses text outside the layout before typing any of it; keys still type there', async () => {
+    let out = '';
+    const x11 = run('zenity', ['--entry', '--title', 'Old', '--text', 'Write here'], 'x11');
+    x11.stdout.on('data', (d) => { out += d; });
+    await until(async () => (await screen.windows()).some((w) => w.title === 'Old' && w.focus), 20_000, 'the Old window (Xwayland), focused');
+    await new Promise((r) => setTimeout(r, 500));
+    const refused = await refusal(controller.run({ args: { action: 'type', text: 'café', screenshot: false } }));
+    assert.equal(refused.code, 'bad_request');
+    assert.match(refused.message, /takes no input-method text/);
+    await controller.run({ args: { action: 'type', text: 'Hello', screenshot: false } });
+    await controller.run({ args: { action: 'key', key: 'enter', screenshot: false } });
+    await until(() => out.length > 0, 10_000, 'zenity to print the entry');
+    assert.equal(out.trim(), 'Hello');
   });
 
   test('an agent’s click lands: a window behind is clicked to the front', async () => {

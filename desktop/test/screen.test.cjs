@@ -418,4 +418,24 @@ describe('the GNOME extension', () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'allowed.json'), 'utf8')), { exe: ['/tmp/.mount_tavyaX/tavya'] });
     fs.rmSync(home, { recursive: true, force: true });
   });
+
+  test('text: keys while every character is on the layout; else one piece of input-method text, never mixed with keys', async () => {
+    const { LinuxGnomeScreen } = require('../src/screen/linux-gnome.cjs');
+    const sent = [];
+    let taken = true;
+    const bus = { call: async ({ member, body }) => { sent.push([member, ...(body ?? [])]); return member === 'Commit' ? [taken] : []; } };
+    const screen = new LinuxGnomeScreen(bus, { a11y: null });
+    await screen.type('Hi');
+    assert.deepEqual(sent.map(([m, sym, down]) => `${m}:${sym.toString(16)}:${down}`), ['Key:48:true', 'Key:48:false', 'Key:69:true', 'Key:69:false']);
+    sent.length = 0;
+    const checked = [];
+    await screen.type('Héllo, GNOME! é', async (ch) => { checked.push(ch); });
+    assert.deepEqual(sent, [['Commit', 'Héllo, GNOME! é']], 'the H is not a key before the é (a busy app took "éHllo")');
+    assert.deepEqual(checked, ['H'], 'the focus is checked before it');
+    sent.length = 0;
+    await assert.rejects(screen.type('é\nnext'), (e) => e.extra.code === 'bad_request' && /one line at a time/.test(e.message));
+    taken = false;
+    await assert.rejects(screen.type('café'), (e) => e.extra.code === 'bad_request' && /takes no input-method text/.test(e.message));
+    assert.deepEqual(sent, [['Commit', 'café']], 'nothing is typed before a refusal');
+  });
 });

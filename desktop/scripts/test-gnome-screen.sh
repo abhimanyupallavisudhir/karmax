@@ -16,6 +16,10 @@ exec dbus-run-session -- bash -c '
   for _ in $(seq 150); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.2; done
   export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME
   for _ in $(seq 150); do gdbus introspect --session --dest io.tavya.Screen --object-path /io/tavya/Screen >/dev/null 2>&1 && break; sleep 0.2; done
+  # Xwayland, for the test of an X11 app: the display the Shell says it took, and its key.
+  DISPLAY="$(sed -n "s/.*Using public X11 display \(:[0-9]*\).*/\1/p" "$XDG_RUNTIME_DIR/shell.log" | head -1)"
+  XAUTHORITY="$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)"
+  export DISPLAY XAUTHORITY
   code=0
   TAVYA_GNOME_TEST=1 node --test test/screen-gnome.test.cjs || code=$?
   [ "$code" = 0 ] || { echo "--- gnome-shell log ---"; cat "$XDG_RUNTIME_DIR/shell.log"; }
