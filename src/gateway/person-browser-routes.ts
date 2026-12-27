@@ -34,7 +34,7 @@ import type { AppGrant } from '../auth/app-grants.js';
 import { hostOf } from '../../browser-extension/lib/policy.js';
 import type { SignInHandovers } from '../platform/sign-in-handover.js';
 import type { ModelLoginRenewals } from '../platform/model-login-renewal.js';
-import type { BrowserPages } from '../platform/browser-pages.js';
+import { taskAddress, type BrowserPages } from '../platform/browser-pages.js';
 
 export const BROWSER_SOCKET_PATH = '/ws/browser';
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
@@ -323,7 +323,7 @@ export class PersonBrowserRoutes {
         return json(res, 200, await this.view(userId)), true;
       }
       // Show tab (src/platform/browser-pages.ts): only the person, about their own browser and the tasks acting for them.
-      if (p === '/api/user/browser/pages' || p === '/api/user/browser/pages/show') {
+      if (p === '/api/user/browser/pages' || p === '/api/user/browser/pages/show' || p === '/api/user/browser/pages/view') {
         const pages = this.deps.pages;
         if (!themself) return json(res, 403, { error: 'Only the person can see or show the tabs open in their browser.' }), true;
         if (!pages) return json(res, 404, { error: 'not found' }), true;
@@ -331,8 +331,25 @@ export class PersonBrowserRoutes {
         if (p === '/api/user/browser/pages') {
           if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/browser/pages' }), true;
           const tasks: Record<string, unknown> = {};
-          for (const [taskId, list] of Object.entries(await pages.forPerson(userId))) if (await readable(taskId)) tasks[taskId] = list;
-          return json(res, 200, { tasks }), true;
+          // Each task's console path too, so a link to one of its tabs is its Show tab wherever it is drawn.
+          const paths: Record<string, string> = {};
+          for (const [taskId, list] of Object.entries(await pages.forPerson(userId))) {
+            if (!(await readable(taskId))) continue;
+            tasks[taskId] = list;
+            const address = await taskAddress(this.deps.store, taskId).catch(() => undefined);
+            if (address) paths[taskId] = new URL(address, 'https://console.invalid').pathname;
+          }
+          return json(res, 200, { tasks, paths }), true;
+        }
+        if (p === '/api/user/browser/pages/view') {
+          // Show tab's live view: a picture of the page now (GET ?task=&page=); the console asks again every few seconds while it is open.
+          if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/browser/pages/view?task=<id>&page=<n>' }), true;
+          const taskId = url.searchParams.get('task') ?? '';
+          const raw = url.searchParams.get('page');
+          const page = raw === null || raw === '' ? undefined : Number(raw);
+          if (!taskId || (page !== undefined && !Number.isInteger(page))) return json(res, 400, { error: 'task (its id) and page (a number, optional)' }), true;
+          if (!(await readable(taskId))) return json(res, 200, { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' }), true;
+          return json(res, 200, await pages.view(userId, taskId, page)), true;
         }
         if (method !== 'POST') return json(res, 405, { error: 'POST {task, page?}' }), true;
         const b = await ctx.body(req);

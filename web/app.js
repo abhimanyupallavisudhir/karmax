@@ -24370,6 +24370,9 @@ function statusAttachmentsHtml(v, item, cls = '') {
   const chip = (attrs, icon, label, tip) => `<${attrs} title="${esc(tip)}"><span class="status-att-icon" aria-hidden="true">${icon}</span><span class="status-att-label">${esc(label)}</span>`;
   const chips = list.map((a, i) => {
     const label = a.label || 'Open';
+    // A tab of the task's (its Show tab link): the Show tab chip, which the one handler for such links shows.
+    if (a.kind === 'open' && /^https?:\/\/[^#]*#tab-\d+$/i.test(a.target || ''))
+      return `${chip(`a class="status-att-chip show-tab-link" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}"`, ICON.tab, 'Show tab', a.label || 'Show this tab on your computer')}</a>`;
     if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
       return `${chip(`a class="status-att-chip" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener"`, '↗', label, a.target)}</a>`;
     if (a.kind === 'run')
@@ -40735,6 +40738,7 @@ function loadBrowserPages({ maxAge = 60_000 } = {}) {
     const next = answer?.tasks && typeof answer.tasks === 'object' ? answer.tasks : {};
     const changed = JSON.stringify(next) !== JSON.stringify(S.browserPages || {});
     S.browserPages = next;
+    S.browserPagePaths = answer?.paths && typeof answer.paths === 'object' ? answer.paths : {};
     if (changed) repaintShowTabs();
   }, () => {}).finally(() => { state.flight = null; });
   return state.flight;
@@ -40772,9 +40776,14 @@ function showTabHtml(taskId) {
     pages.map((page) => `<button type="button" role="menuitem" class="ask-always-item" data-show-tab="${esc(taskId)}" data-show-page="${page.page}" title="${esc(showTabTip(page))}">${esc(showTabPageName(page))}${
       page.site && page.title ? `<span class="ask-always-preview">${esc(page.site)}</span>` : ''}</button>`).join('')}</div></details>`;
 }
-/** On an agent's message that is an open ask: Show tab, under what it says (unless it links a page itself: that link is the button). */
+/** Does it name one of its task's tabs itself (an ask's `tab`, or a link in its words)? Then that is its Show tab. */
+function namesTab(text, attachments) {
+  return /\]\([^)\s]*#tab-\d+\)/.test(String(text || '')) || (attachments || []).some((a) => a?.kind === 'open' && /#tab-\d+$/.test(a.target || ''));
+}
+/** On an agent's message that is an open ask: Show tab, under what it says (unless it names a tab itself: that is the button). */
 function messageShowTabHtml(v, messageId, text) {
-  if (!v?.taskId || !messageId || /\]\([^)\s]*#tab-\d+\)/.test(String(text || ''))) return '';
+  const message = (v?.messages || []).find((m) => m.id === messageId);
+  if (!v?.taskId || !messageId || namesTab(text, message?.attachments)) return '';
   const open = (v.todos?.items || []).some((item) => item.kind && item.messageId === messageId && !todoClosed(item));
   const chip = open ? showTabHtml(v.taskId) : '';
   return chip ? `<div class="msg-show-tab">${chip}</div>` : '';
@@ -40782,25 +40791,37 @@ function messageShowTabHtml(v, messageId, text) {
 /** On a Status item that asks the reader (a question, a needed look, a Review): Show tab. */
 function statusShowTabHtml(v, item) {
   if (!v?.taskId || !['question', 'attention', 'review', 'review-named'].includes(item.kind) || todoClosed(item) || item.mayDecide === false) return '';
+  if (namesTab('', item.attachments)) return '';
   return showTabHtml(v.taskId);
 }
-/** A link an agent wrote to one of this task's pages: its task (the open one) and page, else null (another task's link opens it). */
+/**
+ * A link an agent wrote to one of a task's pages (`<task address>#tab-<page>`, wherever it is drawn: the task, its
+ * Status, a For you row): that task and page, else null (the link opens as a link).
+ */
 function showTabLinkTarget(link) {
   let url;
   try { url = new URL(link.getAttribute('href') || '', location.href); } catch { return null; }
   const page = /^#tab-(\d+)$/.exec(url.hash)?.[1];
-  if (!page || url.origin !== location.origin || !S.selected) return null;
+  if (!page || url.origin !== location.origin) return null;
   const base = (path) => path.replace(/\/(?:status|parameters|timing)\/?$/, '').replace(/\/+$/, '');
-  return base(url.pathname) === base(location.pathname) ? { taskId: S.selected, page: Number(page) } : null;
+  const path = base(url.pathname);
+  const taskId = Object.entries(S.browserPagePaths || {}).find(([, own]) => base(own) === path)?.[0]
+    ?? (S.selected && path === base(location.pathname) ? S.selected : undefined);
+  return taskId ? { taskId, page: Number(page) } : null;
 }
-/** Bring a task's page to the front in the reader's browser, or say in one line why it cannot be. */
+/**
+ * Bring a task's page to the front in the reader's browser, and show it live here: a window can stay behind
+ * others (Linux and Wayland let no program raise its own), and on a phone the computer is elsewhere. Or say in
+ * one line why it cannot be.
+ */
 async function showTab(taskId, page) {
   const pages = S.browserPages?.[taskId] || [];
   const known = pages.find((candidate) => candidate.page === page) || (page ? undefined : pages[0]);
-  if (onPhone()) { toast(known ? `It’s open on your computer (${known.browser}).` : 'It’s open in your browser on your computer.'); return; }
+  if (onPhone()) { openTabView(taskId, page ?? known?.page, known); return; }
   try {
     const answer = await api('/api/user/browser/pages/show', { method: 'POST', body: JSON.stringify({ task: taskId, ...(page ? { page } : {}) }) });
-    if (answer?.shown) { toast(`Shown in ${answer.browser}`); return; }
+    // Brought forward there, and live here; a browser too old to bring it forward still paints it.
+    if (answer?.shown || ['update', 'no_answer'].includes(answer?.code)) { openTabView(taskId, answer.page ?? page, { ...known, browser: answer.browser || known?.browser }); return; }
     toast(answer?.reason || 'That tab can’t be shown now.', true);
     // A closed tab is not offered again.
     if (['closed', 'not_found'].includes(answer?.code) && S.browserPages?.[taskId]) {
@@ -40809,6 +40830,52 @@ async function showTab(taskId, page) {
       repaintShowTabs();
     }
   } catch (error) { toast(plainError(error), true); }
+}
+/** How often the live view asks its browser for a new picture while it is open and seen. */
+const TAB_VIEW_MS = 2500;
+/** A task's page, live: its picture as its browser paints it, refreshed while the viewer is open and the console seen. */
+function openTabView(taskId, page, known = {}) {
+  document.querySelector('dialog.tab-view')?.close();
+  const dialog = document.createElement('dialog');
+  dialog.className = 'mcp-dialog tab-view';
+  dialog.setAttribute('aria-label', 'Tab');
+  const where = known?.browser ? `in ${known.browser}` : 'in your browser';
+  dialog.innerHTML = `<div class="mcp-dialog-header"><h2 class="tab-view-title">${ICON.tab}<span>${esc(showTabPageName({ page, ...known }))}</span></h2>
+      <span class="tab-view-where" title="${esc(`Live from ${where} on your computer`)}">${esc(where)}</span>
+      <button type="button" class="btn sm tab-view-close" aria-label="Close">✕</button></div>
+    <div class="tab-view-body"><img class="tab-view-image" alt="" hidden><p class="tab-view-message" role="status">Loading…</p></div>`;
+  document.body.appendChild(dialog);
+  dialog.addEventListener('keydown', (event) => event.stopPropagation());
+  dialog.querySelector('.tab-view-close').onclick = () => dialog.close();
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+  let timer = 0;
+  let open = true;
+  dialog.addEventListener('close', () => { open = false; clearTimeout(timer); dialog.remove(); }, { once: true });
+  const image = dialog.querySelector('.tab-view-image');
+  const message = dialog.querySelector('.tab-view-message');
+  const refresh = async () => {
+    if (!open) return;
+    if (document.visibilityState === 'hidden') { timer = setTimeout(refresh, TAB_VIEW_MS); return; }
+    try {
+      const view = await api(`/api/user/browser/pages/view?task=${encodeURIComponent(taskId)}${page ? `&page=${page}` : ''}`);
+      if (!open) return;
+      if (view?.shown) {
+        image.src = view.image;
+        image.hidden = false;
+        message.textContent = '';
+        dialog.querySelector('.tab-view-title span').textContent = showTabPageName({ page, ...known, ...view });
+        if (view.browser) dialog.querySelector('.tab-view-where').textContent = `in ${view.browser}`;
+      } else {
+        message.textContent = view?.reason || 'That tab can’t be shown now.';
+        // A closed tab or an offline browser does not come back by asking again.
+        if (['closed', 'not_found', 'offline'].includes(view?.code)) { image.hidden = true; return; }
+      }
+    } catch (error) { if (open) message.textContent = plainError(error); }
+    if (open) timer = setTimeout(refresh, TAB_VIEW_MS);
+  };
+  dialog.showModal();
+  void refresh();
+  return dialog;
 }
 // One handler for every Show tab and every link to a task's page, wherever it is drawn (before a row opens its task).
 globalThis.document?.addEventListener('click', (event) => {
@@ -40825,8 +40892,21 @@ globalThis.document?.addEventListener('click', (event) => {
   // Opening the menu is not opening the row it sits in.
   if (target?.closest('details.show-tab-menu > summary')) { event.stopPropagation(); return; }
   const link = target?.closest('a[href*="#tab-"]');
-  const linked = link && !event.metaKey && !event.ctrlKey && !event.shiftKey ? showTabLinkTarget(link) : null;
-  if (linked) { event.preventDefault(); event.stopPropagation(); void showTab(linked.taskId, linked.page); }
+  if (!link || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  const open = (linked) => linked && S.browserPages?.[linked.taskId]?.some((page) => page.page === linked.page);
+  const linked = showTabLinkTarget(link);
+  if (open(linked)) { event.preventDefault(); event.stopPropagation(); void showTab(linked.taskId, linked.page); return; }
+  // A tab not read yet (or since closed): read them, then show it or say it is gone; never a link to nowhere.
+  let url;
+  try { url = new URL(link.getAttribute('href') || '', location.href); } catch { return; }
+  if (url.origin !== location.origin || !/^#tab-\d+$/.test(url.hash) || S.publicView) return;
+  event.preventDefault();
+  event.stopPropagation();
+  void loadBrowserPages({ maxAge: 0 }).then(() => {
+    const known = showTabLinkTarget(link);
+    if (open(known)) void showTab(known.taskId, known.page);
+    else toast('That tab isn’t open in your browser any more.', true);
+  });
 }, true);
 // Its menu sits over the list it is in (fixed, as Always ▾'s).
 globalThis.document?.addEventListener('toggle', (event) => {

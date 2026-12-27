@@ -38,6 +38,7 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { BROWSER_PROTOCOL } from '../src/relay/local-browser.mjs';
+import { BudgetService, PaymentRegistry, VaultCardProvider } from '../src/autonomy/payments.js';
 
 const CHROMIUM = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || chromium.executablePath();
 const LINUX = process.platform === 'linux';
@@ -65,6 +66,9 @@ let relayOutput = '';
 let config = '';
 let identity: IdentityService;
 let loginItem = '';
+let payments: PaymentRegistry;
+let cards: VaultCardProvider;
+const CARD = { number: '4242424242424242', cvc: '737', expMonth: 12, expYear: 2031 };
 /** Abhimanyu, whose computer it is, and Jane, a colleague: their ids as tavya's sign-in service made them. */
 let ABHI = '', JANE = '';
 const PEOPLE: Array<[string, string, string]> = [];
@@ -114,7 +118,32 @@ const PAGES: Record<string, string> = {
   'pay.example/upload': `<!doctype html><title>Upload</title><button onclick="other.click()">Choose a file</button>
     <input id="other" type="file" hidden onchange="other.files[0].text().then((text) => { state.textContent = 'Frame got ' + other.files[0].name + ': ' + text; })"><p id="state"></p>`,
 };
+// A checkout whose card form is a payment provider's frame from another site (its own process), as Stripe's or
+// Braintree's: a number box that moves focus on by itself once complete, MM / YY and CVC. The frame says what it holds
+// only as checks (never the digits); its own boxes show nothing else. Also: a page of another site that embeds the same
+// form (a fill there must type nothing), and a split MM and YY (two digits) form.
+const CARD_FRAME = `<!doctype html><title>Card</title>
+  <label>Card number <input id="num" autocomplete="cc-number" inputmode="numeric"></label>
+  <label>MM / YY <input id="exp" autocomplete="cc-exp"></label>
+  <label>CVC <input id="cvc" autocomplete="cc-csc"></label>
+  <p id="state">empty</p>
+  <script>
+    const luhn = (d) => { let sum = 0; for (let i = 0; i < d.length; i++) { let n = Number(d[d.length - 1 - i]); if (i % 2) { n *= 2; if (n > 9) n -= 9; } sum += n; } return d.length >= 12 && sum % 10 === 0; };
+    const check = () => { state.textContent = 'number ' + (luhn(num.value.replace(/\\D/g, '')) ? 'valid' : 'invalid') + ' · expiry ' + (/^\\d\\d\\/\\d\\d$/.test(exp.value) ? exp.value : 'bad')
+      + ' · cvc ' + cvc.value.length + ' digits'; };
+    for (const box of [num, exp, cvc]) box.addEventListener('input', check);
+    num.addEventListener('input', () => { if (num.value.replace(/\\D/g, '').length >= 16) exp.focus(); });
+  </script>`;
 const SECURE: Record<string, string> = {
+  'checkout.shop.example/': `<!doctype html><title>Checkout</title><h1>Checkout</h1><p>Order total: $6.85</p>
+    <iframe title="Secure card payment" src="https://js.pay.example:PORT/card" width="520" height="200"></iframe>
+    <button onclick="document.title = 'Paid'">Pay $6.85</button>`,
+  'js.pay.example/card': CARD_FRAME,
+  'evil.example/': `<!doctype html><title>Not the shop</title><iframe title="Secure card payment" src="https://js.pay.example:PORT/card" width="520" height="200"></iframe>`,
+  'checkout.shop.example/split': `<!doctype html><title>Checkout</title><p>Order total: $6.85</p>
+    <label>Card number <input id="num" autocomplete="cc-number"></label> <input id="mm" maxlength="2" placeholder="MM" aria-label="MM">
+    <input id="yy" maxlength="2" placeholder="YY" aria-label="YY"> <label>CVC <input id="cvc"></label><p id="state"></p>
+    <script>for (const box of [num, mm, yy, cvc]) box.addEventListener('input', () => { state.textContent = 'month ' + mm.value + ' year ' + yy.value; });</script>`,
   'login.acme.example/': `<!doctype html><title>Sign in</title><h1>Sign in to Acme</h1>
     <form><label>Email <input id="email" autocomplete="username"></label>
     <label>Password <input id="pw" type="password" autocomplete="current-password"></label></form>
@@ -260,8 +289,8 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     secure = https.createServer({ key: fs.readFileSync(path.join(directory, 'tls.key')), cert: fs.readFileSync(path.join(directory, 'tls.crt')) }, (req, res) => {
       const host = String(req.headers.host ?? '').replace(/:\d+$/, '');
       const body = SECURE[`${host}${req.url}`];
-      res.writeHead(body ? 200 : 404, { 'content-type': 'text/html' });
-      res.end(body ?? 'not found');
+      res.writeHead(body ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' });
+      res.end((body ?? 'not found').replaceAll('PORT', String(securePort)));
     });
     await new Promise<void>((resolve) => secure.listen(0, '127.0.0.1', resolve));
     securePort = (secure.address() as { port: number }).port;
@@ -297,7 +326,12 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     const bus = new KarmaxBus();
     const worlds = new WorldRegistry();
     const api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: directory, authorization, bus });
+    // A card of the shop's project, on the rail that keeps its details in the vault (fill_payment_card reads them there).
+    payments = new PaymentRegistry(store);
+    cards = new VaultCardProvider(store, broker);
+    payments.register(cards);
     gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, broker, identity, taskQueue: 'test',
+      payments, paymentRegistry: payments,
       staticDir: path.resolve('web'), bus, contributions: new ContributionRegistry(), overlays: new Overlays(),
       agentInfo: { provider: 'mock', reason: 'computer browser' } } as any);
     server = await gateway.listen(port);
@@ -629,6 +663,76 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(relayOutput).not.toContain(PASSWORD);
     const picture = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
     shot('computer-browser-vault-fill', picture.png);
+  });
+
+  // admin-docs #12 (2026-12-27): Tello's checkout was open in this browser on the owner's computer, the spend approved,
+  // and fill_payment_card could only type into the agent's own browser, so the owner was asked to type the card.
+  it('pays with fill_payment_card: the card typed blind into another site’s card frame of the checkout, nobody asked for its fields', async () => {
+    const own = await task(ABHI, 'Activate the SIM');
+    // Whose browser may take the card: the person who manages the organization's payments (here, its Super-administrator).
+    await authorization.grant('system:test', { principalId: `user:${ABHI}`, scopeKey: organizationScope(org), profileId: 'superadmin' });
+    try {
+      const token = await agentToken(own.id, ABHI);
+      await store.setSettings(shop.id, 'payments', { budget: null });
+      const card = await cards.provisionCard({ scope: 'project', scopeId: shop.id, label: 'Shop card', cap: 50_000, details: CARD } as any);
+      const spend = await new BudgetService(store, payments).request({ projectId: shop.id, taskId: own.id, organizationId: org, capabilities: ['use-card:*'] },
+        { amount: 685, cardId: card.id, merchant: 'checkout.shop.example', why: 'Tello plan' });
+      expect(spend, JSON.stringify(spend)).toMatchObject({ status: 'granted' });
+      const pay = async (body: Record<string, unknown>) => {
+        const response = await fetch(`${server.url}/api/payments/requests/${spend.requestId}/fill`, { method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', ...body }) });
+        const text = await response.text();
+        expect(response.status, text).toBe(200);
+        for (const secret of [CARD.number, CARD.cvc]) expect(text).not.toContain(secret);
+        return JSON.parse(text);
+      };
+      const uidsOf = (snapshot: string) => ({ number: uidOf(snapshot, /textbox "Card number"/), expiry: uidOf(snapshot, /textbox "MM \/ YY"/), cvc: uidOf(snapshot, /textbox "CVC"/) });
+
+      // On a page of another site that embeds the same card form: refused, nothing typed.
+      const evil = await personBrowser(token, { action: 'new_page', url: `https://evil.example:${securePort}/` });
+      const evilPage = evil.data?.page_id ?? evil.page_id;
+      const evilSnapshot = await personBrowser(token, { action: 'take_snapshot', page_id: evilPage });
+      const refused = await pay({ page_id: evilPage, fields: uidsOf(evilSnapshot.snapshot) });
+      expect(refused, JSON.stringify(refused)).toMatchObject({ status: 'refused', code: 'not_merchant', field: 'number' });
+      expect((await personBrowser(token, { action: 'take_snapshot', page_id: evilPage })).snapshot).toContain('empty');
+
+      const opened = await personBrowser(token, { action: 'new_page', url: `https://checkout.shop.example:${securePort}/` });
+      const pageId = opened.data?.page_id ?? opened.page_id;
+      const before = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+      const filled = await pay({ page_id: pageId, fields: uidsOf(before.snapshot) });
+      expect(filled, JSON.stringify(filled)).toMatchObject({ status: 'done', filled: true, origin: `https://checkout.shop.example:${securePort}`,
+        fields: ['number', 'expiry', 'cvc'], masked: true, page_id: pageId });
+      // The frame holds a valid number, 12/31 and a 3-digit CVC; the agent sees neither the number nor the CVC.
+      const after = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+      expect(after.snapshot).toContain('number valid · expiry 12/31 · cvc 3 digits');
+      for (const secret of [CARD.number, CARD.cvc]) expect(JSON.stringify(after)).not.toContain(secret);
+      expect(after.snapshot).toMatch(/textbox "Card number"[^\n]*value="••••"/);
+      expect(relayOutput).not.toContain(CARD.number);
+      // Nobody was asked about the card fields: the spend's approval stood for them.
+      expect((await elicitations().records(own.id)).filter((r: any) => r.status === 'open')).toEqual([]);
+      shot('computer-browser-card-fill', (await personBrowser(token, { action: 'take_screenshot', page_id: pageId })).png);
+      // Its Pay goes under the same spend (the page's $6.85 fits it): no card for Abhimanyu either.
+      const payButton = uidOf(after.snapshot, /button "Pay \$6\.85"/);
+      expect(await personBrowser(token, { action: 'click', uid: payButton, page_id: pageId })).toMatchObject({ status: 'done' });
+      await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Paid'), 10_000, 'the checkout to be paid');
+      expect((await elicitations().records(own.id)).filter((r: any) => r.status === 'open')).toEqual([]);
+
+      // A separate two-digit year box (named YY) gets "31".
+      const split = await personBrowser(token, { action: 'new_page', url: `https://checkout.shop.example:${securePort}/split` });
+      const splitPage = split.data?.page_id ?? split.page_id;
+      const boxes = (await personBrowser(token, { action: 'take_snapshot', page_id: splitPage })).snapshot;
+      const two = await pay({ page_id: splitPage, fields: { number: uidOf(boxes, /textbox "Card number"/), expMonth: uidOf(boxes, /textbox "MM"/),
+        expYear: uidOf(boxes, /textbox "YY"/), cvc: uidOf(boxes, /textbox "CVC"/) } });
+      expect(two, JSON.stringify(two)).toMatchObject({ status: 'done', fields: ['number', 'exp_month', 'exp_year', 'cvc'] });
+      expect((await personBrowser(token, { action: 'take_snapshot', page_id: splitPage })).snapshot).toContain('month 12 year 31');
+      // A fourth fill of the same reservation is refused (three per payment).
+      const response = await fetch(`${server.url}/api/payments/requests/${spend.requestId}/fill`, { method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', page_id: pageId, fields: uidsOf(before.snapshot) }) });
+      expect(response.status).toBe(409);
+      expect(await response.text()).toMatch(/attempt limit/);
+    } finally {
+      await authorization.grant('system:test', { principalId: `user:${ABHI}`, scopeKey: organizationScope(org), profileId: 'viewer' });
+    }
   });
 
   it('several tasks share it, each in its own tabs: one task’s Allow once opens a sensitive site for that task only', async () => {

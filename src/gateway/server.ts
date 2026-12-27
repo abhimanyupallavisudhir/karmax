@@ -512,7 +512,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // A spend is decided by who decides its card: payment:write for an
   // organization's or project's, only its owner for a person's (the handler checks);
   // so is releasing one never charged (its own agent only while its card was never filled).
-  if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route|failed|release)$/.test(p)
+  if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route|failed|release|fill)$/.test(p)
     || /^\/api\/organizations\/[^/]+\/payments\/requests\/[^/]+\/(?:approve|deny)$/.test(p)) return 'none';
   // A person's own chat accounts (src/integrations/chat-links.ts): the handler
   // takes the human subject; linking needs the person themself.
@@ -839,6 +839,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // A task's ask taken back (withdraw_ask: the API decides who may), or the evidence for one saved (pause's attachments).
   if (/^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p) || /^\/api\/tasks\/[^/]+\/asks\/[^/]+\/withdraw$/.test(p)
     || p === '/api/agent/ask-attachments') return 'task:escalate';
+  // A task's own tabs in its person's browser, and its links to them resolved (wiki features/browser-extension § Tab links).
+  if (p === '/api/agent/tabs' || p === '/api/agent/tab-links') return 'task:read';
   if (p === '/api/permission-requests' || /^\/api\/permission-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/repository-access-requests' || /^\/api\/repository-access-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/agent/notify') return 'task:conversation:message';
@@ -1605,6 +1607,11 @@ export class Gateway {
       tell: (taskId, text) => deps.api.resumeAfterCredentialDecision(taskId, text) });
     // Show tab: a task's pages in its person's own browser, brought to the front from its ask or Status card.
     const browserPages = new BrowserPages({ store: deps.store, hub: this.browserHub, reveal: (c, taskId, pageId, ms) => this.browserHub.reveal(c, taskId, pageId, ms),
+      // The live view's picture: that page's screenshot, marked as the person's look (not logged as an agent's action by browsers that read `view`).
+      capture: (c, task, page, ms) => {
+        this.personBrowser.viewed(task.id);
+        return this.browserHub.commandOn(c, { taskId: task.id, pageId: page, name: 'take_screenshot', args: { page_id: page, view: true }, task }, ms);
+      },
       organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId) });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers, ...(renewals ? { renewals } : {}), pages: browserPages,
@@ -9921,15 +9928,31 @@ export class Gateway {
             ...(typeof b.headline === 'string' && b.headline.trim() ? { headline: b.headline } : {}),
             ...(typeof b.replaces === 'string' && b.replaces ? { replaces: b.replaces } : {}),
             ...(b.attachments !== undefined ? { attachments: b.attachments } : {}),
+            ...(b.tab !== undefined && b.tab !== null ? { tab: b.tab } : {}),
             ...(b.expiresInMinutes !== undefined ? { expiresInMinutes: b.expiresInMinutes } : {}),
           }));
         } catch (error) {
           return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) });
         }
       }
+      if ((p === '/api/agent/tabs' && method === 'GET') || (p === '/api/agent/tab-links' && method === 'POST')) {
+        const taskId = authRecord.taskId && authRecord.taskId !== '*' ? authRecord.taskId : undefined;
+        if (!taskId) return this.json(res, 400, { error: 'a task’s own tabs: call it with a task’s token' });
+        const { resolveTaskTabLinks, taskAddress, taskTabs } = await import('../platform/browser-pages.js');
+        if (p === '/api/agent/tab-links') {
+          const b = await this.body(req);
+          return this.json(res, 200, await resolveTaskTabLinks(store, taskId, typeof b?.text === 'string' ? b.text : ''));
+        }
+        const { tabLink } = await import('../domain/tab-links.js');
+        const address = await taskAddress(store, taskId);
+        const { tabAnchor } = await import('../domain/console-links.js');
+        return this.json(res, 200, { tabs: (await taskTabs(store, taskId)).map((tab) => ({ ...tab,
+          ...(address ? { link: address + tabAnchor(tab.page), show_tab: tabLink(address, tab) } : {}) })) });
+      }
       if (p === '/api/agent/ask-attachments' && method === 'POST') {
         const b = await this.body(req);
-        return this.json(res, 200, await api.askAttachments(token, { attachments: b.attachments, replaces: b.replaces }));
+        try { return this.json(res, 200, await api.askAttachments(token, { attachments: b.attachments, replaces: b.replaces, tab: b.tab })); }
+        catch (error) { return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) }); }
       }
       if (p === '/api/agent/notify' && method === 'POST') {
         const b = await this.body(req);
@@ -11242,6 +11265,14 @@ export class Gateway {
         const b = await this.body(req);
         const released = await this.releasePayment(token, authRecord!, callerIdentity, request, 'release', b?.reason);
         return this.json(res, released.status, released.body);
+      }
+
+      // fill_payment_card with uids: the reserved card typed into a checkout in a person's browser (their tavya
+      // extension, or tavya's browser on their computer), blind, field by field (wiki features/payments § Paying in a person's browser).
+      const paymentFill = p.match(/^\/api\/payments\/requests\/([^/]+)\/fill$/);
+      if (paymentFill && method === 'POST') {
+        const filled = await this.fillPaymentCard(token, authRecord!, callerIdentity, decodeURIComponent(paymentFill[1]!), await this.body(req), res);
+        return this.json(res, filled.status, filled.body);
       }
 
       // Application connections. Derive tenant/task identity from the verified
@@ -16240,6 +16271,97 @@ export class Gateway {
    * (devtools), so only an item they may see themselves — their own, or one their reveal right covers (credential:reveal,
    * or a project's own item for its maintainers). The refusal's words otherwise, pointing to the task's own browser.
    */
+  /**
+   * fill_payment_card into a person's browser (`POST /api/payments/requests/:id/fill`, a task's own agent only).
+   * The same reservation checks as the agent's own browser (BudgetService.claimFill: this task's, granted, within
+   * 30 minutes of its grant or approval, at most three fills, the merchant a checkout domain, the card still its
+   * task's), then PersonBrowser.fillCard: whose browser may take the card (cardMayFill), the checkout tab's page on
+   * the merchant, each field's own frame checked as it is written. The card is read from its rail only once the
+   * first field was found fillable, and never leaves the server but to that browser.
+   */
+  private async fillPaymentCard(token: string, caller: ScopedToken, identity: CallerIdentity, requestId: string, b: Record<string, any>,
+    res: import('node:http').ServerResponse): Promise<{ status: number; body: Record<string, unknown> }> {
+    const store = this.deps.store;
+    const rails = this.deps.paymentRegistry ?? this.deps.payments;
+    if (!rails) return { status: 503, body: { error: 'payments are unavailable' } };
+    const taskId = caller.taskId && caller.taskId !== '*' ? caller.taskId : undefined;
+    if (!taskId) return { status: 400, body: { error: 'fill_payment_card is a task agent’s: call it with a task’s token' } };
+    const request = await store.getPaymentSpendRequest(requestId).catch(() => undefined);
+    if (!request || request.taskId !== taskId) return { status: 404, body: { error: 'payment request not found for this task' } };
+    const uids = (b?.fields && typeof b.fields === 'object' ? b.fields : {}) as Record<string, unknown>;
+    const uid = (name: string) => typeof uids[name] === 'string' && (uids[name] as string).trim() ? (uids[name] as string).trim() : undefined;
+    if (!uid('number') || !uid('cvc') || (!uid('expiry') && !(uid('expMonth') && uid('expYear'))))
+      return { status: 400, body: { error: 'give the uids (from person_browser take_snapshot) of the number, the CVC, and the combined expiry or both month and year' } };
+    const digits = b?.exp_year_digits === 2 || b?.exp_year_digits === 4 ? b.exp_year_digits as 2 | 4 : undefined;
+    const task = await store.getTask(taskId);
+    if (!task) return { status: 404, body: { error: 'task not found' } };
+    const organizationId = (await store.getProject(task.projectId))?.organizationId ?? caller.organizationId ?? 'org_personal';
+    const { BudgetService } = await import('../autonomy/payments.js');
+    const budget = new BudgetService(store, rails);
+    const spendCtx = { projectId: task.projectId, taskId, organizationId, capabilities: caller.caps, participant: caller.participant };
+    let claimed: { request: any; domain: string };
+    try { claimed = await budget.claimFill(spendCtx, request.id); }
+    catch (error) { return { status: 409, body: { error: error instanceof Error ? error.message : String(error) } }; }
+    const card = claimed.request.cardId ? await store.getCard(claimed.request.cardId).catch(() => undefined) as import('../autonomy/payments.js').Card | undefined : undefined;
+    if (!card) return { status: 409, body: { error: 'secure fill requires a reserved card' } };
+    const provider = this.deps.paymentRegistry?.forCard(card);
+    if (!provider?.retrieveCardDetails) return { status: 409, body: { error: `the ${card.provider} rail has no card that can be filled into a checkout` } };
+    const { cardRef, recordSecretRefs } = await import('../autonomy/task-secrets.js');
+    const { yearForName } = await import('../autonomy/card-fill.js');
+    let details: Promise<import('../autonomy/payments.js').CardDetails> | undefined;
+    const read = () => details ??= (async () => {
+      const got = await provider.retrieveCardDetails!(card.id);
+      // The page now holds the card: its number is redacted from what the task's transcript keeps.
+      await recordSecretRefs(store, taskId, [cardRef(card.id)]);
+      return got;
+    })();
+    const month = async () => String((await read()).expMonth).padStart(2, '0');
+    const fields: import('../platform/person-browser.js').CardFill['fields'] = [
+      { name: 'number', uid: uid('number')!, secret: true, value: async () => (await read()).number },
+      ...(uid('expiry')
+        ? [{ name: 'expiry', uid: uid('expiry')!, secret: false, value: async () => `${await month()}/${String((await read()).expYear).slice(-2)}` }]
+        : [{ name: 'exp_month', uid: uid('expMonth')!, secret: false, value: month },
+          { name: 'exp_year', uid: uid('expYear')!, secret: false,
+            value: async () => yearForName((await read()).expYear, this.personBrowser.fieldLabel(taskId, uid('expYear')!), digits) }]),
+      { name: 'cvc', uid: uid('cvc')!, secret: true, value: async () => (await read()).cvc },
+      ...(['line1', 'city', 'postalCode', 'country'] as const).flatMap((name) => uid(name)
+        ? [{ name, uid: uid(name)!, secret: false, value: async () => {
+          const value = (await read()).billing?.[name];
+          if (!value) throw new Error(`this card carries no billing ${name}: type it with person_browser fill`);
+          return value;
+        } }] : []),
+    ];
+    const role = identity.actor.kind === 'task-agent' ? String(identity.actor.role ?? 'do') : 'do';
+    const abort = new AbortController();
+    res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+    const answer = await this.personBrowser.fillCard({ taskId, role, participant: caller.participant ?? defaultParticipant(role as AgentRole), token, signal: abort.signal,
+      args: { ...(b.page_id !== undefined ? { page_id: b.page_id } : {}), ...(b.person ? { person: b.person } : {}), ...(b.browser ? { browser: b.browser } : {}) } }, {
+      requestId: request.id, merchant: claimed.domain, fields,
+      mayFillFor: (owner, ownerName) => this.cardMayFill(card, task.projectId, organizationId, owner, ownerName),
+    }).catch((error: unknown): Record<string, unknown> => ({ status: 'refused', code: 'failed', reason: error instanceof Error ? error.message : String(error) }));
+    if (answer.status === 'done')
+      await store.appendAudit({ principalId: `task:${taskId}`, action: 'payment.card.filled',
+        detail: { taskId, requestId: request.id, cardId: card.id, origin: answer.origin, browser: 'person' } });
+    return { status: 200, body: { ...answer, requestId: request.id } };
+  }
+
+  /**
+   * Typing a card into a person's browser lets that person read it (devtools), so only a card they may see:
+   * their own, or an organization's or project's whose payments they manage (payment:write over the task's
+   * project), never the operator outside the organization.
+   */
+  private async cardMayFill(card: import('../autonomy/payments.js').Card, projectId: string, organizationId: string, owner: string, ownerName: string): Promise<string | undefined> {
+    const no = `${ownerName} can’t see this card themselves, and typing it into their browser would show it to them. `
+      + 'Fill it in your own browser instead: fill_payment_card with selectors (your browser goes through their computer’s connection when a site turns it away).';
+    if (card.scope === 'user') return card.scopeId === owner ? undefined : no;
+    const authorization = this.deps.authorization;
+    if (!authorization) return no;
+    const held = await authorization.capabilitiesAsync(`user:${owner}`, card.scope === 'project' ? card.scopeId ?? projectId : projectId, organizationId);
+    if (!allows(held, 'payment:write')) return no;
+    if (await operatorOutside(this.deps.store, `user:${owner}`, organizationId)) return no;
+    return undefined;
+  }
+
   private async personMayFill(item: VaultItem, owner: string, ownerName: string, organizationId: string): Promise<string | undefined> {
     const no = `${ownerName} can’t see “${item.label}” themselves, and typing it into their browser would show it to them. `
       + 'Fill it in your own browser instead: fill_credential with a selector (your browser goes through their computer’s connection when a site turns it away).';
