@@ -33,12 +33,15 @@ describe('a real X11 screen', { skip: missing && `needs ${missing}` }, () => {
     run('Xvfb', [display, '-screen', '0', '1280x800x24', '-nolisten', 'tcp']);
     await until(() => fs.existsSync(`/tmp/.X11-unix/X${display.slice(1)}`), 15_000, 'Xvfb');
     run('openbox', []);
-    await new Promise((r) => setTimeout(r, 800));
+    // Openbox manages windows once it names itself on the root (a fixed sleep raced it on a busy machine).
+    const probe = await X11.connect({ display });
+    await until(async () => (await probe.cardinals(probe.root, '_NET_SUPPORTING_WM_CHECK')).length > 0, 15_000, 'openbox');
+    probe.close();
     run('xterm', ['-geometry', '60x10+600+100', '-name', 'firefox', '-class', 'firefox', '-title', 'Private page', '-bg', 'red', '-e', 'sleep', '120']);
     run('xterm', ['-geometry', '80x20+40+60', '-title', 'Work', '-e', 'sh', '-c', `read line; printf '%s' "$line" > ${out}; sleep 60`]);
     // The windows here are this test's children, which the app would take for its own: judged as the person's.
     screen = await LinuxX11Screen.open({ display, self: 0, a11y: process.env.DBUS_SESSION_BUS_ADDRESS ? undefined : false });
-    await until(async () => (await screen.windows()).length >= 2, 15_000, 'the windows');
+    await until(async () => { const titles = (await screen.windows()).map((w) => w.title); return titles.includes('Work') && titles.includes('Private page'); }, 15_000, 'the windows');
     controller = new ScreenController({ backend: screen, settleMs: 200, now: () => now });
   });
 
