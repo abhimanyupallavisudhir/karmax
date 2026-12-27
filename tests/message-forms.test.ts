@@ -185,6 +185,14 @@ describe('message forms: media and media answers (wiki features/message-forms §
     expect(problem(many)).toBe(`it shows ${FORM_LIMITS.media + 1} media files; at most ${FORM_LIMITS.media} per form`);
   });
 
+  it('is taught to agents with one picture-options example that parses', () => {
+    const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'agent', 'prompt.ts'), 'utf8');
+    const example = /e\.g\. (\{"label": "Which logo\?".*?\]\})/.exec(source)?.[1];
+    const { form } = parseForm(example!);
+    expect(form!.fields[0]!.options!.map((option) => [option.label, option.media, option.recommended])).toEqual([
+      ['Bold', 'logos/bold.png', true], ['Calm', 'logos/calm.png', undefined]]);
+  });
+
   it('names the kind of each media by its name', () => {
     expect(['a.PNG', 'b.mp4', 'c.m4a', 'd.pdf', 'e.md', 'f.html', 'g.csv', 'h.bin', 'https://x.example/img?id=1', 'https://x.example/a.webm']
       .map(formMediaKind)).toEqual(['image', 'video', 'audio', 'pdf', 'markdown', 'html', 'text', 'file', 'image', 'video']);
