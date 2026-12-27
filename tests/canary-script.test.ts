@@ -1,42 +1,13 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain ESM script without types
-import { canaryDue } from '../scripts/canary/due.mjs';
+import { KNOWN_FLAKES, knownFlake, markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
-// @ts-expect-error plain ESM script without types
-import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainPrompts, chainReport, chainStall, quotedText, waitsForPerson, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
+import { REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainPrompts, chainReport, chainStall, quotedText, waitsForPerson, findProjectTask, grantTurn2Finding, resizeFinding } from '../scripts/canary/scenarios.mjs';
 import redoneEvents from './fixtures/canary-resize-redone.json';
-import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
-import { readQuarantine, sweep } from '../scripts/canary/canary.mjs';
+import { readQuarantine, sweep, withFlakeRetry } from '../scripts/canary/canary.mjs';
 
-const NOW = Date.parse('2026-12-03T12:00:00Z');
-const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 const sha = (n: number) => String(n).repeat(40).slice(0, 40);
-const commit = (n: number, state?: string, minutes = 0) => ({ sha: sha(n), ...(state ? { canary: { state, createdAt: ago(minutes) } } : {}) });
-
-describe('is a canary due on this staging deploy?', () => {
-  it('runs when none ran, every two hours after a pass, every half hour after a failure', () => {
-    expect(canaryDue({ commits: [commit(3), commit(2)], now: NOW })).toMatchObject({ due: true, reason: 'no canary has run on recent master' });
-    expect(canaryDue({ commits: [commit(3), commit(2, 'success', 60)], now: NOW })).toMatchObject({ due: false });
-    expect(canaryDue({ commits: [commit(3), commit(2, 'success', 121)], now: NOW })).toMatchObject({ due: true });
-    expect(canaryDue({ commits: [commit(3), commit(2, 'failure', 10)], now: NOW }).reason).toContain('runs again after 30 min');
-    expect(canaryDue({ commits: [commit(3), commit(2, 'failure', 31)], now: NOW })).toMatchObject({ due: true });
-    expect(canaryDue({ commits: [commit(3), commit(2, 'error', 40)], now: NOW }).reason).toContain('could not judge');
-    expect(canaryDue({ commits: [commit(3), commit(2, 'success', 60)], now: NOW, intervalMinutes: 30 })).toMatchObject({ due: true });
-  });
-
-  it('never starts a second run beside one in progress, but forgets one abandoned an hour ago', () => {
-    expect(canaryDue({ commits: [commit(3, 'pending', 10), commit(2, 'success', 300)], now: NOW })).toMatchObject({ due: false });
-    expect(canaryDue({ commits: [commit(3, 'pending', 90), commit(2, 'success', 300)], now: NOW })).toMatchObject({ due: true });
-    expect(canaryDue({ commits: [commit(3, 'pending', 90), commit(2, 'success', 30)], now: NOW })).toMatchObject({ due: false });
-  });
-
-  it('obeys a dispatch that says always or never', () => {
-    expect(canaryDue({ commits: [commit(2, 'success', 1)], now: NOW, mode: 'always' })).toMatchObject({ due: true });
-    expect(canaryDue({ commits: [], now: NOW, mode: 'never' })).toMatchObject({ due: false });
-  });
-});
 
 describe('the canary report', () => {
   const step = (name: string, ok = true, error?: string) => ({ name, ok, ms: 1000, ...(error ? { error } : {}) });
@@ -46,20 +17,20 @@ describe('the canary report', () => {
     ...(failedStep ? { failedStep, error: 'the task waits for a person instead' } : {}), cost: { modelUsd: 0.01, computeUsd: 0.02, totalUsd: 0.03 } });
 
   it('fails on any failed scenario, names its step, and links its task', () => {
-    const results = [result('land-single', 'passed'), result('grant-turn2', 'failed', 'turn 2 uses the granted item')];
+    const results = [result('land', 'passed'), result('job-grant', 'failed', 'a later turn uses the granted item')];
     const verdict = summarize(results);
     expect(verdict.state).toBe('failure');
-    expect(verdict.description).toBe('1/2 passed; failed: grant-turn2 at "turn 2 uses the granted item"');
+    expect(verdict.description).toBe('1/2 passed; failed: job-grant at "a later turn uses the granted item"');
     const markdown = markdownReport({ url: 'https://staging.tavya.io', revision: sha(1), startedAt: 0, endedAt: 20 * 60_000, results, verdict,
       cost: { modelUsd: 0.5, computeUsd: 1, totalUsd: 1.5 } });
     expect(markdown).toContain('Canary FAILED');
-    expect(markdown).toContain('**grant-turn2** failed at **turn 2 uses the granted item**: the task waits for a person instead');
+    expect(markdown).toContain('**job-grant** failed at **a later turn uses the granted item**: the task waits for a person instead');
     expect(markdown).toContain('https://staging.tavya.io/canary/agents/tasks/7');
     expect(markdown).toContain('20.0 min, $1.50');
   });
 
   it('reports a quarantined scenario without letting it decide, and says so in the status', () => {
-    const results = [result('land-single', 'passed'), result('fork-opencode', 'failed', 'fork at the first turn')];
+    const results = [result('land', 'passed'), result('fork-opencode', 'failed', 'fork at the first turn')];
     const quarantine = { 'fork-opencode': { reason: 'OpenCode fork flakes (#1300)', owner: 'canary' } };
     const verdict = summarize(results, quarantine);
     expect(verdict.state).toBe('success');
@@ -71,14 +42,14 @@ describe('the canary report', () => {
     const quarantine = { 'avatar-chain': { reason: 'decide fork fails on a full E2B (#1229)', when: UNPLACED_AVATAR_CALL } };
     const stuck = { ...result('avatar-chain', 'failed', 'C runs with it'), error: `${UNPLACED_AVATAR_CALL} (Organization Authorizer: decide authorization request); C never reported what it holds (stage setup, status waiting)` };
     stuck.steps[1]!.error = stuck.error;
-    const known = summarize([result('land-single', 'passed'), stuck], quarantine);
+    const known = summarize([result('land', 'passed'), stuck], quarantine);
     expect(known.state).toBe('success');
     expect(known.description).toBe('1/1 passed; quarantined: avatar-chain (failed)');
 
     // The #1188 regression: C runs, but without what was approved. Not what the entry names, so it blocks Promote.
     const regression = { ...result('avatar-chain', 'failed', 'C runs with it'), error: 'C\'s own turn lacks what was approved for it ("SETTINGS=no")' };
     regression.steps[1]!.error = regression.error;
-    const verdict = summarize([result('land-single', 'passed'), regression], quarantine);
+    const verdict = summarize([result('land', 'passed'), regression], quarantine);
     expect(verdict.state).toBe('failure');
     expect(verdict.description).toBe('1/2 passed; failed: avatar-chain at "C runs with it"');
     expect(markdownReport({ url: 'u', startedAt: 0, endedAt: 1, results: [regression], quarantine, verdict })).not.toContain('(quarantined');
@@ -221,33 +192,6 @@ describe('the canary report', () => {
     expect(grantTurn2Finding({ text: 'HASH=', events: called, expected })).toContain('read a different value');
   });
 
-  // Run 47305117946 (1300 lines) and Deploy run 47791635456 (1000 lines) asked for more than one response holds: on
-  // Haiku a line costs ~49 output tokens (16,000 tokens held 0001–0333), so the reply was cut and "Continue."d, and
-  // passed only when the model carried on cleanly. It restarted at 0001 instead, and long-step failed.
-  it('long-step asks for one message comfortably inside a response\'s token cap', () => {
-    const text = longStepText('m123456');
-    expect(text.split('\n')).toHaveLength(LONG_STEP.lines);
-    expect(LONG_STEP.tokensPerLine, 'at least the ~49 output tokens a line measured on staging').toBeGreaterThanOrEqual(49);
-    expect(LONG_STEP.lines * LONG_STEP.tokensPerLine, 'output tokens of the whole reply').toBeLessThan(0.75 * CLAUDE_NON_STREAMING_MAX_TOKENS);
-    expect(Buffer.byteLength(text), 'still a long message, far beyond any bounded step field').toBeGreaterThan(15_000);
-  });
-
-  // Deploy run 47363804432: Haiku wrote 0001–0100 and ended its turn; tavya kept all of it. The model stopping is
-  // asked once more; a reply tavya cut, split or garbled still fails.
-  it('long-step tells a model that stopped after a clean run of lines from a message tavya cut', () => {
-    const marker = 'm919103';
-    const first = (n: number) => longStepText(marker).split('\n').slice(0, n).join('\n');
-    expect(longStepShortfall(first(100), marker)).toBe(100);
-    expect(longStepShortfall(`${first(100)}\n`, marker)).toBe(100);
-    expect(longStepShortfall(longStepText(marker), marker), 'the whole reply is no shortfall').toBeUndefined();
-    expect(longStepShortfall(first(100).slice(0, -7), marker), 'cut inside a line').toBeUndefined();
-    expect(longStepShortfall(first(100).slice(0, -1), marker), 'half an emoji at the end').toBeUndefined();
-    expect(longStepShortfall([longStepLine(marker, 1), longStepLine(marker, 3)].join('\n'), marker), 'a line lost').toBeUndefined();
-    expect(longStepShortfall(first(150).split('\n').slice(100).join('\n'), marker), 'the second part of a split message').toBeUndefined();
-    expect(longStepShortfall(`Here are the lines:\n${first(10)}`, marker), 'words besides the lines').toBeUndefined();
-    expect(longStepShortfall('', marker)).toBeUndefined();
-  });
-
   // Deploy run 47363804432: C replied and was approved within 9 s; done, it archived itself, and the default
   // list (which hides archived tasks) no longer had it, so the step said "A made no task C" after 12 min.
   it('avatar-chain finds its tasks after they finished and archived themselves', async () => {
@@ -312,9 +256,83 @@ describe('the canary report', () => {
 
   it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {
     const ids = SCENARIOS.map((scenario: { id: string }) => scenario.id);
-    for (const id of ['land-single', 'land-several', 'ask-form', 'fork-claude', 'fork-codex', 'fork-opencode', 'avatar-chain',
-      'grant-turn2', 'long-step', 'chat-history', 'resource-restore']) expect(ids).toContain(id);
+    for (const id of ['land', 'ask-form', 'fork-claude', 'fork-codex', 'fork-opencode', 'avatar-chain',
+      'job-grant', 'chat-history', 'resource-restore', 'resize']) expect(ids).toContain(id);
     expect(new Set(ids).size).toBe(ids.length);
     for (const scenario of SCENARIOS) expect(scenario.covers?.length, scenario.id).toBeGreaterThan(0);
+  });
+
+  // #1790: no triage task per flake. A failure of a known shape that tests nothing of tavya runs once more and is
+  // recorded; any other failure, or a second one, fails the run (and Promote's run opens the one repair task).
+  describe('a failure of a known shape runs once more', () => {
+    const failed = (id: string, failedStep: string, error: string, tasks: unknown[] = []) => ({ id, status: 'failed', failedStep, error, notes: [] as string[],
+      steps: [{ name: failedStep, ok: false, ms: 1, error }], tasks, ms: 60_000, cost: { modelUsd: 0.01, computeUsd: 0.01, totalUsd: 0.02 } });
+    const passed = (id: string) => ({ id, status: 'passed', steps: [], tasks: [], notes: [] as string[], ms: 30_000, cost: { modelUsd: 0.01, computeUsd: 0, totalUsd: 0.01 } });
+    const noApi = { get: async () => [] };
+
+    it('names only the shapes it knows, each narrowly', async () => {
+      const shape = async (result: unknown, api: unknown = noApi) => (await knownFlake(result, api))?.id;
+      expect(await shape(failed('ask-form', 'after more_tools, it shows Needs input with the form', 'Needs input: not within 6 min (stage do, status waiting, waiting for agentSlot)'))).toBe('host-load');
+      expect(await shape(failed('land', 'agent opens both pull requests', 'two pull requests: the task stopped on an error (Anthropic API 529: overloaded_error)'))).toBe('provider');
+      expect(await shape(failed('job-grant', 'a later turn uses the granted item', 'the agent never called get_credential, so the grant was not tried: "NOTGRANTED"'))).toBe('never-tried');
+      expect(await shape(failed('avatar-chain', 'B\'s three requests are decided by an agent, never a person', 'B never reported what it holds (B\'s agent paused itself without reporting (30 min): stage do)'))).toBe('paused-itself');
+      expect(await shape(failed('avatar-chain', 'A makes sub-task B', 'A made no sub-task B in Shop 1 (A\'s prompt lacks B\'s prompt: the CEO\'s agent did not pass it on whole): stage review'))).toBe('prompt-copy');
+      // Each of the real catches fails in a shape of its own, which runs no second time.
+      expect(await shape(failed('land', 'agent Reviewers approve and both land on master', 'A.md landed, CANARY.md did not land (stage pr, status waiting; 2 shipments)'))).toBeUndefined(); // #1380
+      expect(await shape(failed('avatar-chain', 'B\'s three requests are decided by an agent, never a person', 'B does not hold PERMISSION after 15 min: "PERMISSION=no"; stage review'))).toBeUndefined(); // #1265
+      expect(await shape(failed('avatar-chain', 'C, approved by the Authorizer for more than A holds, runs with it', 'C never reported what it holds (stage setup, status waiting)'))).toBeUndefined(); // #1438
+      expect(await shape(failed('resize', 'it resumes on the bigger computer with its files', `${REDONE_AFTER_RESUME}: it was moved and resumed (#1252)`))).toBeUndefined(); // #1252
+      expect(await shape(failed('job-grant', 'a later turn uses the granted item', 'turn 2 could not use its granted item: "NOTGRANTED=this task was not granted"'))).toBeUndefined(); // #1195
+      // Another scenario's text of the same words is not that shape.
+      expect(await shape(failed('land', 'x', 'the agent never called get_credential'))).toBeUndefined();
+      expect(await shape(passed('land'))).toBeUndefined();
+      expect(KNOWN_FLAKES.every((flake: { why: string }) => flake.why.length > 20)).toBe(true);
+    });
+
+    it('calls a fork\'s silence the model\'s only when its session forked and started and no message followed (#1732)', async () => {
+      const fork = { id: 'task_fork', label: 'fork of opencode' };
+      const result = failed('fork-opencode', 'fork at the first turn', 'the fork\'s answer: not within 8 min (stage do, status active)', [fork]);
+      const events = (list: unknown[]) => ({ get: async (route: string) => (expect(route).toBe('/api/tasks/task_fork/events?since=0&limit=1000'), list) });
+      const forked = { type: 'session.forked', payload: { native: true } }, started = { type: 'session.started', payload: {} };
+      const said = { type: 'agent.activity', payload: { kind: 'message', title: 'ALPHA' } };
+      expect((await knownFlake(result, events([forked, started])))?.id).toBe('model-silent');
+      expect(await knownFlake(result, events([started])), 'no session.forked: tavya\'s fork').toBeUndefined();
+      expect(await knownFlake(result, events([forked])), 'no session.started: tavya\'s fork').toBeUndefined();
+      expect(await knownFlake(result, events([forked, started, said])), 'it spoke: the answer was wrong, not missing').toBeUndefined();
+    });
+
+    it('retries once, records it, and passes; a second failure fails', async () => {
+      const shapes = [failed('ask-form', 'Needs input', 'not within 6 min (waiting for agentSlot)', [{ id: 'task_1', label: 'first' }]), passed('ask-form')];
+      const attempts: string[] = [];
+      const logged: string[] = [];
+      const attempt = async (spec: { id: string }) => { attempts.push(spec.id); return structuredClone(shapes.shift()); };
+      const result = await withFlakeRetry({ spec: { id: 'ask-form' }, attempt, api: noApi, env: { GITHUB_ACTIONS: 'true' }, log: (line: string) => logged.push(line) });
+      expect(attempts).toEqual(['ask-form', 'ask-form']);
+      expect(result).toMatchObject({ status: 'passed', ms: 90_000, retried: { flake: 'host-load', failedStep: 'Needs input', tasks: [{ id: 'task_1' }] } });
+      expect(result.cost.totalUsd).toBeCloseTo(0.03, 6);
+      expect(result.notes[0]).toContain('known flake');
+      expect(logged.some((line) => line.startsWith('::warning title=Canary retried ask-form::'))).toBe(true);
+      const verdict = summarize([result, passed('land')]);
+      expect(verdict).toMatchObject({ state: 'success', description: '2/2 passed; retried once: ask-form (host-load)' });
+      expect(markdownReport({ url: 'u', startedAt: 0, endedAt: 1, results: [result], verdict })).toContain('(retried once: host-load)');
+
+      const twice = [failed('ask-form', 'Needs input', 'waiting for agentSlot'), failed('ask-form', 'Needs input', 'waiting for agentSlot')];
+      const again = await withFlakeRetry({ spec: { id: 'ask-form' }, attempt: async () => twice.shift(), api: noApi });
+      expect(again).toMatchObject({ status: 'failed', retried: { flake: 'host-load' } });
+      expect(summarize([again]).state).toBe('failure');
+      expect(twice).toEqual([]);
+    });
+
+    it('never retries a failure of another shape, a quarantined one, or once the run\'s time is up', async () => {
+      let calls = 0;
+      const attempt = async () => { calls++; return failed('land', 'agent Reviewers approve and both land on master', 'A.md landed, CANARY.md did not land'); };
+      expect(await withFlakeRetry({ spec: { id: 'land' }, attempt, api: noApi })).not.toHaveProperty('retried');
+      expect(calls).toBe(1);
+      const load = async () => { calls++; return failed('ask-form', 'Needs input', 'waiting for agentSlot'); };
+      calls = 0;
+      await withFlakeRetry({ spec: { id: 'ask-form' }, attempt: load, api: noApi, quarantine: { 'ask-form': { reason: 'r' } } });
+      await withFlakeRetry({ spec: { id: 'ask-form' }, attempt: load, api: noApi, deadline: 0, now: () => 1 });
+      expect(calls).toBe(2);
+    });
   });
 });

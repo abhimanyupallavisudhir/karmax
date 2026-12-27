@@ -2,10 +2,13 @@ name: Promote
 
 # Moves a commit that passed staging to production (wiki ops/release-and-deploy,
 # "Promotion"). Every half hour it promotes the newest master commit that
-# passed staging at least PROMOTE_SOAK_MINUTES ago (default 60), and passed the
+# passed staging at least PROMOTE_SOAK_MINUTES ago (default 0), and passed the
 # canary there (commit status canary/staging, scripts/canary), at most every
 # PROMOTE_INTERVAL_MINUTES (default 240), unless DEPLOYS_PAUSED is true; all
-# three are repository variables. A commit that failed on production is not
+# three are repository variables. When a promotion is due and that commit has
+# no canary verdict yet, it runs the canary on it first (canary.yml) and
+# promotes it if it passes: the canary runs only on a commit production would
+# take now, so never on a master with nothing new. A commit that failed on production is not
 # tried again unless named. A dispatch promotes now: the named commit, or the
 # newest that passed staging, waiving soak, interval and pause, but never
 # staging, nor the canary: only a named commit with skip_canary goes without
@@ -47,6 +50,7 @@ jobs:
     outputs:
       sha: ${{ steps.choose.outputs.sha }}
       image: ${{ steps.choose.outputs.image }}
+      canary: ${{ steps.choose.outputs.canary }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,15 +69,29 @@ jobs:
           DEPLOYS_PAUSED: ${{ vars.DEPLOYS_PAUSED }}
           PROMOTE_SOAK_MINUTES: ${{ vars.PROMOTE_SOAK_MINUTES }}
           PROMOTE_INTERVAL_MINUTES: ${{ vars.PROMOTE_INTERVAL_MINUTES }}
+          CANARY_RETRY_MINUTES: ${{ vars.CANARY_RETRY_MINUTES }}
         run: node scripts/promote.mjs
+
+  # The candidate's canary, when it has no verdict yet. A failure fails this run.
+  canary:
+    name: canary
+    needs: choose
+    if: needs.choose.outputs.canary != ''
+    uses: ./.github/workflows/canary.yml
+    with:
+      sha: ${{ needs.choose.outputs.canary }}
+    secrets: inherit
 
   production:
     name: promote
-    needs: choose
-    if: needs.choose.outputs.sha != ''
+    needs: [choose, canary]
+    # A commit chosen outright, or the candidate once its canary passed.
+    if: >-
+      ${{ !cancelled() && needs.choose.result == 'success' && (needs.choose.outputs.sha != '' ||
+        (needs.choose.outputs.canary != '' && needs.canary.result == 'success')) }}
     uses: ./.github/workflows/deploy.yml
     with:
       environment: production
-      sha: ${{ needs.choose.outputs.sha }}
+      sha: ${{ needs.choose.outputs.sha || needs.choose.outputs.canary }}
       image: ${{ needs.choose.outputs.image }}
     secrets: inherit

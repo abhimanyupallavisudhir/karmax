@@ -198,7 +198,7 @@ test('one row draws a task’s quick answer, its requests and its steps together
       mine: { both: ['escalated', 'approval-requested', 'needs-you'], card: ['approval-requested'], asked: ['escalated'] },
       statusSteps: { both: [{ id: 'redirect', title: 'Add the redirect URI' }] },
     } } });
-  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowLoadsAsks', 'rowAskView', 'rowQuickHtml', 'rowRequestsHtml', 'rowQuickQuestion', 'rowStatusSteps', 'plainStepHow'].map(fn).join('\n'), ctx);
+  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowLoadsAsks', 'rowNeedsRequests', 'rowAskView', 'rowQuickHtml', 'rowRequestsHtml', 'rowQuickQuestion', 'rowStatusSteps', 'plainStepHow'].map(fn).join('\n'), ctx);
   const lastView = { waitingFor: { kind: 'human', detail: 'Pick one\n```form\n{}\n```' } };
   const both = ctx.rowAskHtml({ id: 'both', lastView });
   assert.match(both, /data-row-quick="both"[\s\S]*>Alpha<[\s\S]*data-row-decisions="both" data-loading[\s\S]*data-row-steps="both"[\s\S]*>Add the redirect URI</,
@@ -208,4 +208,36 @@ test('one row draws a task’s quick answer, its requests and its steps together
   // A question alone also reads its task's Status asks: the evidence it was asked with (features/task-status § Evidence on an ask).
   assert.match(ctx.rowAskHtml({ id: 'asked', lastView }), /data-row-quick="asked"[\s\S]*data-row-decisions="asked" data-loading/);
   assert.match(ctx.rowAskHtml({ id: 'asked', lastView }), /data-row-quick="asked"/);
+});
+
+// #1573 (2026-12-27): a vault reveal its Authorizer left to the owner. His For you listed the task (by a mention)
+// as "Needs you: approval", but the request's card with Approve was only on the task page. A row that says it
+// needs an approval shows that approval's card, whatever brought the task to the reader.
+test('a row that says “Needs you: approval” shows the request’s card, whatever listed it', async () => {
+  const calls = [];
+  const reveal = { id: 'vreq_1', status: 'pending', mode: 'reveal', kind: 'access', itemId: 'vi_contact', mayApprove: true };
+  const ctx = vm.createContext({ esc: (value) => String(value), rowDecisions: new Map(), rowDecisionLoads: new Map(), rowAskVersions: new Map(),
+    rowAskEpoch: 0, ROW_STATUS_ASK_KINDS: new Set(), rowAnswered: new Set(), rowAnswering: new Set(), KarmaxMarkdown: { parseForm: () => ({}) },
+    projectById: () => ({ organizationId: 'org_personal' }), requestHeld: () => false, avatarDecisionHtml: () => '', askAlwaysHtml: () => '',
+    turnDelivered: () => false, todoIsDerived: () => false, todoIsReview: () => false, isArtifact: () => false, requestedCredentialIds: () => [],
+    api: async (path) => {
+      calls.push(path.split('?')[0]);
+      if (path.startsWith('/api/vault/requests')) return [reveal];
+      if (path.startsWith('/api/vault/items')) return [{ id: 'vi_contact', label: 'Signup contact details', type: 'note' }];
+      return path.includes('/status') ? { items: [] } : [];
+    },
+    S: { user: 'owner', searchResult: { mine: { t1: ['mentioned'] }, needs: { t1: { open: 1, kinds: ['credential'] } } } } });
+  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowLoadsAsks', 'rowNeedsRequests', 'rowAskView', 'rowQuickHtml', 'rowRequestsHtml',
+    'rowQuickQuestion', 'rowStatusSteps', 'plainStepHow', 'rowDecisionKey', 'rowOrganizationId', 'loadRowDecisions', 'mayApproveRequest',
+    'credentialChoices', 'rowReviewArtifacts'].map(fn).join('\n'), ctx);
+  const t = { id: 't1', projectId: 'p1', lastView: { status: 'waiting', waitingFor: { kind: 'timer' } } };
+  assert.match(ctx.rowAskHtml(t), /data-row-decisions="t1" data-loading/, 'its requests load though only a mention listed it');
+  await ctx.loadRowDecisions(t);
+  assert.ok(calls.includes('/api/vault/requests'), 'the vault requests are read');
+  const html = ctx.rowAskHtml(t);
+  assert.match(html, /Show “Signup contact details” to the agent\?/);
+  assert.match(html, /data-vreq="vreq_1"[\s\S]*data-vreq-act="task"[\s\S]*data-vreq-act="deny"/, 'its Approve buttons are on the row');
+  // A row that needs nothing loads nothing it was not asked.
+  ctx.S.searchResult.needs = {};
+  assert.equal(ctx.rowAskHtml({ id: 't1', projectId: 'p1', lastView: {} }), '');
 });

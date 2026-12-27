@@ -1380,6 +1380,30 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
     expect(await f.run(own.id, 'click', { uid: '2' })).toMatchObject({ status: 'waiting' });
   });
 
+  it('one card per account flow (#1519): Google\'s verification dialog asks once; its Confirm runs; another task, or later, asks again', async () => {
+    const f = await fixture({ open, fresh: true });
+    const own = await f.task('ada');
+    f.respondWith((command) => command.approved ? done('accounts.google.com')
+      : asks('account', 'Verification Dialog', 'accounts.google.com', '“Verification Dialog”', { rules: RULES }));
+    const submitting = f.run(own.id, 'type_text', { text: 'Enter' });
+    const card = await f.card(own.id);
+    // The card says what its Allow covers.
+    expect(card.request.message).toBe('Press **“Verification Dialog”** on **accounts.google.com** in your browser? It changes account or security settings.');
+    expect(card.autonomy?.note).toBe('Allow also covers its next such steps here, each within 15 min (1 h at most)');
+    await f.elicitations.answer(own.id, card.id, 'ada', 'accept');
+    expect(await submitting).toMatchObject({ status: 'done' });
+    // The code typed, then Confirm: no second card.
+    expect(await f.run(own.id, 'type_text', { text: 'Enter' })).toMatchObject({ status: 'done' });
+    expect((await f.elicitations.records(own.id)).length).toBe(1);
+    // Another task of hers is not covered.
+    const other = await f.task('ada');
+    expect(await f.run(other.id, 'type_text', { text: 'Enter' })).toMatchObject({ status: 'waiting' });
+    // Nor this one after a gap of 15 minutes.
+    const real = Date.now.bind(Date);
+    const later = vi.spyOn(Date, 'now').mockImplementation(() => real() + 16 * 60_000);
+    try { expect(await f.run(own.id, 'type_text', { text: 'Enter' })).toMatchObject({ status: 'waiting' }); } finally { later.mockRestore(); }
+  });
+
   describe('a spend the person approved covers the click that pays', () => {
     async function withSpend(spend: { merchant?: string; amount?: number; currency?: string; resolvedBy?: string; status?: string } = {}) {
       const f = await fixture({ open, fresh: true });

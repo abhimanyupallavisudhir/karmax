@@ -1,0 +1,88 @@
+name: Canary
+
+# The canary suite (scripts/canary, wiki ops/canary): real tasks, agents and
+# computers on what staging runs. It records canary/staging on the commit
+# itself: pending while it runs, then its verdict with its duration and cost.
+#
+# Promote (promote.yml) calls it on the promotion candidate, only when a
+# promotion is due and the candidate has no verdict yet, and promotes the
+# commit if it passes; a failure fails that Promote run, and tavya opens one
+# repair task for it (RELEASE_WORKFLOWS). A failure of a known model or
+# provider shape is retried once inside the run and only noted (KNOWN_FLAKES).
+# To run it by hand, dispatch this workflow: it tests what staging runs now,
+# without redeploying it, and opens no repair task.
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: The master commit staging runs
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The master commit staging runs (empty for the one it reports)
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  canary:
+    name: canary on staging
+    if: vars.STAGING_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # Staging's own group: no deploy changes staging under a run, and none starts
+    # beside a deploy (Promote starts it only when no staging deploy runs or waits).
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    env:
+      URL: ${{ vars.STAGING_URL }}
+      REQUESTED: ${{ inputs.sha }}
+    steps:
+      - name: Name the commit
+        id: commit
+        run: |
+          sha=${REQUESTED,,}
+          [ -n "$sha" ] || sha=$(curl -fsS --max-time 30 "$URL/api/health/ready" | jq -r '.revision // empty')
+          case "$sha" in ''|*[!0-9a-f]*) echo "no commit to check: $sha" >&2; exit 1 ;; esac
+          [ "${#sha}" -eq 40 ] || { echo "a commit is 40 hexadecimal characters, not $sha" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.commit.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22.16.0'
+      - name: Install the canary's browser driver
+        run: |
+          # The runner's own Chrome; only the driver is installed, outside the checkout.
+          npm install --no-save --no-package-lock --no-audit --no-fund --prefix "$RUNNER_TEMP/canary" playwright-core@1.63.0 >/dev/null \
+            && echo "CANARY_PLAYWRIGHT=$RUNNER_TEMP/canary/node_modules/playwright-core/index.mjs" >> "$GITHUB_ENV" \
+            || echo 'No browser driver: the canary reads Chat through its API only.'
+      - name: Canary
+        id: canary
+        timeout-minutes: 32
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+          CANARY_TOKEN: ${{ secrets.STAGING_CANARY_TOKEN }}
+          CANARY_EMAIL: ${{ vars.STAGING_CANARY_EMAIL }}
+          CANARY_PASSWORD: ${{ secrets.STAGING_CANARY_PASSWORD }}
+          CANARY_CHROME: /usr/bin/google-chrome
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/canary/canary.mjs --url "$URL" --revision "$SHA" --status "$SHA" --report "$RUNNER_TEMP/canary.json"
+      - name: Keep the canary's report
+        if: ${{ !cancelled() && steps.canary.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-${{ steps.commit.outputs.sha }}
+          path: ${{ runner.temp }}/canary.json
+          if-no-files-found: ignore
+          retention-days: 30

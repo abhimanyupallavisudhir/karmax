@@ -15,7 +15,7 @@ import type { ToolHandlers } from './tool-output.js';
 export type StringToolHandlers = Record<string, (args: any) => Promise<string>>;
 import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
-import { assertMessageForms } from '../domain/message-forms.js';
+import { askMinutes, askTimeLimit, assertMessageForms } from '../domain/message-forms.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { writeWorldStream } from '../world/stream-to-world.js';
 import { GENERATION_REFERENCE_MAX_BYTES, GENERATION_REQUEST_MAX_BYTES } from '../domain/generation-limits.js';
@@ -159,9 +159,16 @@ const ASK_ATTACHMENT_SCHEMA = {
 const URGENCY_PARAMETER = {
   type: 'string',
   enum: URGENCY_LEVELS,
-  description: 'How loudly to ask: low | normal | high | critical. It orders the human\'s inbox and decides '
+  description: 'How loudly to ask. It orders the human\'s inbox and decides '
     + 'whether their device alerts them. Approval requests default to high; reserve critical for something that '
     + 'goes wrong if it waits.',
+} as const;
+
+/** A time-limited ask (wiki features/time-limited-asks): it goes to the task's person at once, ringing critical.
+ * Kept short: pause and escalate_to_human count against Antigravity's tool budget (ANTIGRAVITY_TOOL_BYTES). */
+const EXPIRES_PARAMETER = {
+  type: 'number',
+  description: 'One-time code or phone prompt: minutes until it lapses (1–60); rings this task\'s person at once, critical. A "code" form field implies 10.',
 } as const;
 
 /** What a ringing notification may say instead of a fixed template (src/domain/alert-text.ts scrubs it). */
@@ -317,18 +324,19 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       properties: {
         minutes: { type: 'number', description: `Resume after this many minutes at the latest (1–${MAX_WAIT_MINUTES}). Required, except for an ask (needs_input without jobs), which without it waits until answered. With jobs, set it comfortably above their expected run time.` },
         jobs: { type: 'array', items: { type: 'string' }, description: 'Job ids from start_job to wait for.' },
-        needs_input: { type: 'boolean', description: 'Ask: show Needs input and notify whoever answers this task\'s questions (or `audience`), and resume you with the answer. Never to report progress.' },
+        needs_input: { type: 'boolean', description: 'Ask: show Needs input, notify whoever answers this task\'s questions (or `audience`), resume you with the answer. Never to report progress.' },
         message: { type: 'string', minLength: 1, maxLength: 4_000, description: 'With needs_input: the question, which may hold a form (default: your final response).' },
         audience: {
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
           maxItems: 32,
-          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent; for a task another task\'s agent created, the nearest agent still working up the tasks that created it).',
+          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions.',
         },
         urgency: URGENCY_PARAMETER,
         headline: HEADLINE_PARAMETER,
-        replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
+        expires_in_minutes: EXPIRES_PARAMETER,
+        replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0").' },
         attachments: { type: 'array', description: `With needs_input: ${ASK_ATTACHMENTS}`, items: ASK_ATTACHMENT_SCHEMA },
       },
     },
@@ -1198,7 +1206,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        replaces: { type: 'string', description: 'The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.' },
+        replaces: { type: 'string', description: 'The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7").' },
         audience: {
           type: 'array',
           items: { type: 'string' },
@@ -1214,6 +1222,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
         urgency: URGENCY_PARAMETER,
         headline: HEADLINE_PARAMETER,
+        expires_in_minutes: { type: 'number', description: 'As on pause.' },
         attachments: { type: 'array', description: ASK_ATTACHMENTS, items: ASK_ATTACHMENT_SCHEMA },
       },
       required: ['message'],
@@ -1653,9 +1662,9 @@ export function platformToolHandlers(
    * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
   const pauseInput = async (args: any): Promise<AgentWait['needsInput']> => {
     const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined || args?.headline !== undefined
-      || args?.attachments !== undefined;
+      || args?.attachments !== undefined || args?.expires_in_minutes !== undefined;
     if (args?.needs_input !== true) {
-      if (asked) throw new Error('message, audience, urgency, headline and attachments apply only with needs_input: true');
+      if (asked) throw new Error('message, audience, urgency, headline, expires_in_minutes and attachments apply only with needs_input: true');
       return undefined;
     }
     const message = args?.message === undefined ? undefined : String(args.message).trim();
@@ -1680,9 +1689,25 @@ export function platformToolHandlers(
         if (unknown.length) throw new Error(`no such route: ${unknown.join(', ')}. Valid routes: ${[...known].join(', ') || 'none'}`);
       }
     }
-    const urgency = URGENCY_LEVELS.includes(args?.urgency) ? args.urgency as Urgency : undefined;
+    let urgency = URGENCY_LEVELS.includes(args?.urgency) ? args.urgency as Urgency : undefined;
     const headline = typeof args?.headline === 'string' && args.headline.trim() ? args.headline.trim().slice(0, 120) : undefined;
-    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}) };
+    // A time-limited ask (a one-time code, a phone prompt; wiki features/time-limited-asks) only a person can
+    // answer, within minutes: it goes to this task's person now, ringing critical, never through an agent
+    // (#1519: a sub-task's code went to its parent agent, which passed it on at normal and it lapsed).
+    if (args?.expires_in_minutes !== undefined && !askMinutes(args.expires_in_minutes)) throw new Error('expires_in_minutes must be a number of minutes, 1 to 60');
+    const minutes = askTimeLimit(message, args?.expires_in_minutes);
+    if (minutes) {
+      urgency = 'critical';
+      // Its person ("@creator", following the chain of tasks that created it), when it has one.
+      if (!audience) {
+        const targets = ctx.platformRequest
+          ? await platformRequest('GET', '/api/agent/escalation-targets').catch(() => undefined) as { special?: Array<{ selector: string }> } | undefined
+          : undefined;
+        if (!ctx.platformRequest || targets?.special?.some((target) => target.selector === '@creator')) audience = ['@creator'];
+      }
+    }
+    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}),
+      ...(minutes ? { expiresInMinutes: minutes } : {}) };
   };
   const handlers: StringToolHandlers = {
     async bash(args) {
@@ -1894,7 +1919,9 @@ export function platformToolHandlers(
       }
       catch (e: any) { return `error: ${e?.message ?? e}`; }
       if (needsInput) {
-        const who = needsInput.audience?.join(', ')
+        const who = needsInput.expiresInMinutes && needsInput.audience?.length === 1 && needsInput.audience[0] === '@creator'
+          ? `this task's person now, ringing critical (time-limited: ${needsInput.expiresInMinutes} min)`
+          : needsInput.audience?.join(', ')
           ?? 'whoever answers this task\'s questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience)';
         const question = needsInput.message ? '' : ': your reply is the question';
         return withdrawn + (minutes === undefined
@@ -2482,6 +2509,7 @@ export function platformToolHandlers(
         ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(args?.replaces ? { replaces: String(args.replaces) } : {}),
         ...(args?.attachments !== undefined ? { attachments: args.attachments } : {}),
+        ...(args?.expires_in_minutes !== undefined ? { expiresInMinutes: args.expires_in_minutes } : {}),
       }));
     },
     async withdraw_ask(args) {

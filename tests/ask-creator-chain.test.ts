@@ -187,4 +187,34 @@ describe('a timed question to the agent above reaches people once that agent sto
       await creator.signal('cancel').catch(() => undefined);
     }
   }, 150_000);
+
+  it('asked of a working creator that reads it and never answers: after the bound the person has it, as loudly as it was asked (#1800)', async () => {
+    const repo = await h.makeRepo('ask-patience');
+    const project = await h.store.createProject('ask-patience', { repos: [repo], defaultBase: 'main', defaultTarget: 'main' });
+    const chat = await h.store.createTask({ projectId: project.id, title: 'CEO', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'x' } });
+    const design = await h.store.createTask({ projectId: project.id, title: 'Design', workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: 'x' }, createdBy: { kind: 'task-agent', taskId: chat.id, role: 'do' } });
+    const creator = await h.client.workflow.start('softwareDev@1.30.0', { taskQueue: TASK_QUEUE, workflowId: chat.id, args: [{
+      ...input({ taskId: chat.id, projectId: project.id, repo, title: 'CEO', prompt: 'Coordinate.\n@pause 30' }), waitMinuteMs: 60_000 }] });
+    await expect.poll(async () => (await h.store.getTask(chat.id))?.lastView?.waitingFor?.kind, { timeout: 20_000 }).toBe('timer');
+    // Asked until answered (no minutes), as #1687 asked: before the bound nothing would ever move it.
+    const asker = await h.client.workflow.start('softwareDev@1.30.0', { taskQueue: TASK_QUEUE, workflowId: design.id, args: [{
+      ...input({ taskId: design.id, projectId: project.id, repo, title: 'Design', prompt: 'Design it.\n@pause :: input high -- Approve the design?', waitMinuteMs: 1000 }),
+      confirm: { layers: [] }, liveReviewCheckMs: 500, creatorAskPatienceMs: 4_000 }] });
+    const rows = async () => (await h.store.db.prepare("SELECT kind FROM inbox WHERE taskId=? AND actionable=1").all(design.id)) as Array<{ kind: string }>;
+    try {
+      await expect.poll(async () => (await view(asker)).waitingFor, { timeout: 30_000 }).toMatchObject({ kind: 'parent', reviewerTask: chat.id });
+      // The CEO's agent read it (and went back to its timer, as scripted) …
+      await expect.poll(async () => (await h.store.getTask(chat.id))?.lastView?.messages?.some((m: any) => m.role === 'user' && /asks you:/.test(m.text)), { timeout: 20_000 }).toBe(true);
+      expect(await rows()).toEqual([]);
+      // … and never answered: once the bound passes the person has it, at the urgency it was asked with.
+      await expect.poll(async () => (await view(asker)).waitingFor, { timeout: 30_000 })
+        .toMatchObject({ kind: 'human', audience: ['@creator'], urgency: 'high' });
+      expect((await view(asker)).messages.some((m: any) => m.role === 'system' && /did not answer within 4 seconds/.test(m.text))).toBe(true);
+      await expect.poll(async () => (await rows()).length, { timeout: 10_000 }).toBeGreaterThan(0);
+    } finally {
+      await asker.signal('cancel').catch(() => undefined);
+      await creator.signal('cancel').catch(() => undefined);
+    }
+  }, 150_000);
 });
