@@ -38957,10 +38957,21 @@ function money(minor, currency = 'usd') {
 function toMinorUnits(value, currency = 'usd') { return Math.round(Number(value) * 10 ** currencyDigits(currency)); }
 function fromMinorUnits(minor, currency = 'usd') { const digits = currencyDigits(currency); return (minor / 10 ** digits).toFixed(digits); }
 function spendRequestRow(r) {
+  // A card too low (wiki features/payments § A card's limit too low): what to do, as the Status card says it, and one click for whoever may raise it.
+  if (r.status === 'needs_funding' && r.ask) return spendShortfallRow(r);
   return `<div class="queue-item"><div style="flex:1"><b>${esc(money(r.amount, r.currency))}</b> ${r.merchant ? `at ${esc(r.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(r.status))}</span><div class="task-sub">${esc(r.why || r.reason || '')}</div>${r.status === 'pending_approval' ? deciderLineHtml(r, SPEND_DECIDER_WHY) : ''}</div>
           ${['pending_approval', 'needs_funding'].includes(r.status) ? (mayApproveRequest(r)
-    ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Retry' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
+    ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Pay' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
     : r.status === 'pending_approval' ? (requestHeld(r) ? decideYourselfHtml(r) : '') : waitingOnHtml(r)) : ''}</div>`;
+}
+function spendShortfallRow(r) {
+  const may = mayApproveRequest(r);
+  const covered = r.shortfall <= 0;
+  const buttons = !may ? (r.raisers ? `<span class="task-sub">Waiting on ${esc(r.raisers)}</span>` : waitingOnHtml(r))
+    : `${r.mayRaiseLimit ? `<button class="btn sm primary" data-payapprove="${r.id}" data-raise="1" title="${esc(r.raiseTip || '')}">Raise limit and pay</button>`
+      : covered ? `<button class="btn sm primary" data-payapprove="${r.id}">Pay</button>` : ''}<button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`;
+  const line = [r.ask.line, may && !r.mayRaiseLimit && !covered && r.raisers ? `${r.raisers} can raise it` : ''].filter(Boolean).join(' · ');
+  return `<div class="queue-item"><div style="flex:1">${esc(r.ask.title)}<div class="task-sub">${esc(line)}</div>${r.why ? `<div class="task-sub">${esc(r.why)}</div>` : ''}</div>${buttons}</div>`;
 }
 // Why a spend is theirs (src/platform/authz/rules/requests.ts `spend`).
 const SPEND_DECIDER_WHY = 'Above the task’s budget, whoever manages payments here decides; a personal card, only its owner or their Authorizer.';
@@ -39195,8 +39206,10 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
         const id = b.dataset.payapprove || b.dataset.paydeny;
         const op = b.dataset.payapprove ? 'approve' : 'deny';
         try {
-          const r = await api(`${paymentsBase}/requests/${encodeURIComponent(id)}/${op}`, { method: 'POST' });
-          toast(r.status === 'granted' ? 'Spend approved' : r.reason || 'Request updated', r.status === 'denied');
+          const r = await api(`${paymentsBase}/requests/${encodeURIComponent(id)}/${op}`, { method: 'POST',
+            ...(b.dataset.raise ? { body: JSON.stringify({ raiseLimit: true }) } : {}) });
+          toast(r.status === 'granted' ? (b.dataset.raise ? 'Limit raised · paid' : 'Spend approved')
+            : r.status === 'needs_funding' ? 'Approved · the card is still short' : r.reason || 'Request updated', r.status === 'denied');
           renderLedger();
         } catch (e) { toast(e.message, true); }
       }));

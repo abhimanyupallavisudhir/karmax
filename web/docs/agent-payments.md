@@ -32,7 +32,7 @@ New tasks start from **Task defaults** in the organization's or project's settin
 3. Above the budget, the task waits. Press **Approve spend** or **Deny spend** on the task, or **Approve** or **Deny** under **Spend requests** in **Settings → Vault & payments**. Raising the task's budget far enough also approves it.
 4. tavya fills the card into the checkout form in the agent's browser. The number and CVC never enter the conversation. The fill works only on the site the agent named.
 
-A payment larger than what is left of the card's limit waits too. A site outside the card's **Allowed domains** is refused.
+A payment larger than what is left of the card's limit waits too. It says which card and by how much, e.g. "Raise ••8390's limit by $1.91 to pay $6.85 at tello.com". If you manage payments, **Raise limit and pay** does both in one click. Raise the limit with your bank first: tavya only keeps a copy of it. A site outside the card's **Allowed domains** is refused.
 
 ## The record
 
