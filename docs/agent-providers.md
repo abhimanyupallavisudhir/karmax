@@ -299,6 +299,96 @@ OpenCode. Profiles and task parameters do not have a second “Credential
 provider” setting.
 
 
+## December 27, 2026 Codex upgrade audit
+
+Codex is now **0.180.0** (from 0.177.3). The stable releases in between are
+0.177.4 (two commits: a TUI composer fix, #67501, and the version bump),
+0.178.0 and 0.179.0. 0.178.1 and 0.179.1 were never released. The watcher
+started this run as a routine catch-up (0.177.4 was 14 days old); 0.180.0 is
+the newest stable (0.181.0 is still in alpha). Read every release's notes and
+PR list. Diffed the generated app-server protocol (32 files added, 20 changed,
+none removed), `codex features list` and the model catalog compiled into both
+binaries. Ran every `-c` key tavya sends through both binaries.
+
+- **No new model and no new effort level.** Both binaries hold the same 15
+  slugs with the same priorities (GPT-6.3 Astra is still the default, 1) and
+  `minimal_client_version`s, and the same `"effort"` counts (`ultra` and
+  `persistent` are still left out).
+- **A model gateway's spend limit has its own code (0.180.0, #66999):**
+  `gatewaySpendLimitExceeded`. A gateway that answers HTTP 429 with
+  `error.type: "usage_limit_reached"` and `error.code: "spend_limit_reached"`
+  now fails the turn without retrying. The message is the gateway's own
+  guidance, or Codex's default "You've reached your spend limit. Contact your
+  administrator for more access." Before 0.180.0 the same answer was
+  `usageLimitExceeded`, which tavya read as a limit that resets. On 0.180.0,
+  with no change, its arbitrary wording would have matched none of
+  `classifyLimitError`'s phrases, so the failure would have gone to a Resolve
+  agent as an ordinary turn failure. tavya runs Codex through gateways (an
+  operator's LiteLLM or company proxy, OpenRouter: wiki
+  features/model-gateways), so it now reads the code as a **hard** quota, like
+  the API spend limits of 0.172.0. That covers the `error` notification, the
+  failed `turn/completed` and a rejected `turn/start`/`turn/steer`
+  (`PROVIDER_ACCOUNT_CODES`). It goes by the code, which tavya's text always
+  carries, and also by Codex's default message. New histories only.
+- **app-server now refuses an unknown `-c` key (#67348).** On 0.177.3 it
+  started anyway and sent a `configWarning` ("… `…` is ignored"). On 0.180.0
+  it prints "unknown configuration field `…` for -c/--config" and exits before
+  answering `initialize`, like every other command. So a key a later Codex
+  drops now fails **every** turn at start, where before it only stopped
+  working. Every key tavya sends is still accepted. `tests/codex-config-overrides.test.ts`
+  now also starts `app-server` with each set and waits for its `initialize`
+  answer: `features list` alone was not what tavya runs.
+- **Protocol: additions only, apart from the code above.** `CodexErrorInfo`
+  gained only `gatewaySpendLimitExceeded`. Added: the
+  `account/organizationMessages/dismiss` request, `itemsRevision` on
+  `thread/resume`'s response, `fileEnvironment` on agent messages, `kind` and
+  `isSteer` on function-call outputs, an `approvalId` for a sandbox retry's
+  command approval, turn-metadata records (file edits, MCP calls, tool cards,
+  generated images, agent activity), workspace announcements and
+  browser/site/automation types. No notification or server request was added
+  or removed. `DynamicToolFunctionSpec` is unchanged, so stored tools still
+  compare as before (`storedTools`). tavya reads none of the new fields.
+- **Approvals:** 0.180.0 makes eligible `workspace-write` sessions default to
+  automatic approval review (#68884). This does not affect tavya: its sandbox
+  is `read-only` or `danger-full-access`, never `workspace-write`, app-server
+  turns ask `approvalPolicy: 'never'`, and `codex exec` gets
+  `--dangerously-bypass-approvals-and-sandbox`.
+- **Feature defaults that changed:** now stable and on:
+  `incremental_exec_tools` (tool declarations sent in windows),
+  `external_agent_memory_import`, `statsig_gates`, and the TUI's
+  `tui_extensions_statusline` and `tui_multi_backend`.
+  `incremental_tools_legacy_gcp` is gone, and `analytics_plan_history` and
+  `defer_environment_context` are "removed". tavya sets none of them. New
+  under development (off): `rollout_image_blobs` (#68704: rollout images in a
+  SQLite store), `chatgpt_account_switching`, `prefer_search_mcp` and others.
+  Rollout compression (`local_thread_store_compression`) is still off.
+- **MCP startup:** the readiness probe is unaffected. Over three app-server
+  starts on one `CODEX_HOME`, `mcpServerStatus/list` started the pid-writing
+  fixture server every time and listed its tool, on 0.177.3 and on 0.180.0.
+  0.178.0 also stops a local stdio server's leftover child processes at
+  shutdown (#66779).
+- **Rollouts: the same record types as 0.177.3.** The comparison covered a
+  real `codex exec` turn with a shell call on GPT-6.3 Astra on each version,
+  and the live app-server turns (GPT-5.5, GPT-6.3 Astra, `turn/steer`) on
+  0.180.0. All convert in panagent and in its vendored copy with only the two
+  known warnings (`codex_world_state_not_represented`,
+  `codex_turn_context_target_specific`), plus
+  `codex_encrypted_reasoning_unavailable` on the one turn that wrote a
+  `reasoning` item, which panagent has always reported. The sub-agent fixture,
+  re-recorded on 0.180.0, has identical events.
+- Unchanged for tavya: `codex exec` gained `--effort`, `--verbosity`,
+  `--reasoning-summary`, `--service-tier`, `--approvals-reviewer`,
+  `--web-search` and memory controls (tavya still passes these through `-c`,
+  which works), and `exec resume`/`exec fork` keep the saved model and effort.
+  Long-running MCP tasks (#68372) are followed to completion. 0.178.0 puts
+  additional context before `AGENTS.md` instructions (#67353). The rest is
+  TUI, Cloud, Guardian, plugins, skills, sandboxes, Daybreak and telemetry.
+- Verified:
+  - Typecheck (every chunk).
+  - The agent suites, plus `harness-compatibility`, the real-binary Codex suites (lineage, lineage-e2e, imported ids, foreign provider, native MCP, models, usage), `limits`, `gateway` and the watcher's tests: 598 passed, 3 skipped.
+  - The override test, failing as it should for a dead key (`include_apply_patch_tool`) on both `features list` and `app-server`.
+  - Live, on 0.180.0 and on master with 0.177.3: LIVE_RESULTS_PLACEHOLDER
+
 ## December 22, 2026 Claude Code upgrade audit
 
 Claude Agent SDK is now **0.3.356** (Claude Code **2.1.356**, from 0.3.348 /

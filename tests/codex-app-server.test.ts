@@ -53,7 +53,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     setTimeout(() => send({ id: msg.id, result: {} }), 100);
   }
   else if (msg.method === 'turn/start') {
-    // Codes from the pinned Codex protocol (0.177.3 has no usageLimitReached; audit R-10).
+    // Codes from the pinned Codex protocol (0.180.0 has no usageLimitReached; audit R-10).
+    if (process.env.STUB_MODE === 'rpc-gateway-spend-limit') { send({ id: msg.id, error: { code: -32000, message: 'Ask in #ai-access.', data: { codexErrorInfo: 'gatewaySpendLimitExceeded' } } }); return; }
     if (process.env.STUB_MODE === 'rpc-spend-limit') { send({ id: msg.id, error: { code: -32000, message: 'Your API project has reached its spend limit.', data: { codexErrorInfo: 'projectSpendLimitExceeded' } } }); return; }
     if (process.env.STUB_MODE?.startsWith('rpc-limit')) { send({ id: msg.id, error: { code: -32000, message: 'try again in 20s', data: { codexErrorInfo: process.env.STUB_MODE === 'rpc-limit-rate' ? 'rateLimitExceeded' : 'usageLimitExceeded' } } }); return; }
     if (process.env.STUB_MODE?.startsWith('rpc-local-')) { send({ id: msg.id, error: { code: -32603, message: process.env.STUB_MODE === 'rpc-local-disk' ? 'Disk quota exceeded' : 'npm registry HTTP 401 unauthorized' } }); return; }
@@ -98,7 +99,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       } });
     }
     else if (mode === 'cyber-block' || mode === 'bio-block') {
-      // Codex's own wording for these blocks (0.177.3 binary): neither says "safety systems".
+      // Codex's own wording for these blocks (0.180.0 binary): neither says "safety systems".
       send({ method: 'error', params: {
         error: mode === 'cyber-block'
           ? { message: 'This request has been flagged for possible cybersecurity risk.', codexErrorInfo: 'cyberPolicy' }
@@ -115,6 +116,16 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       } });
       send({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'failed',
         error: { message: 'Your API key has reached its spend limit.', codexErrorInfo: 'apiKeySpendLimitExceeded' } } } });
+    }
+    else if (mode === 'gateway-spend-limit') {
+      // Codex 0.180.0+ (#66999): a model gateway's spend limit, with the
+      // gateway's own guidance as the message (here a made-up one).
+      send({ method: 'error', params: {
+        error: { message: 'Ask in #ai-access.', codexErrorInfo: 'gatewaySpendLimitExceeded' },
+        willRetry: false,
+      } });
+      send({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'failed',
+        error: { message: 'Ask in #ai-access.', codexErrorInfo: 'gatewaySpendLimitExceeded' } } } });
     }
     else if (mode === 'expired-model-token') {
       send({ method: 'error', params: {
@@ -231,7 +242,7 @@ describe('CodexAdapter app-server security policy', () => {
   });
 
   // A sub-agent's thread reports its turns on the main agent's connection
-  // (#1103): recorded from Codex 0.177.3 by scripts/record-codex-subagent-events.mjs.
+  // (#1103): recorded from Codex 0.180.0 by scripts/record-codex-subagent-events.mjs.
   const SUBAGENT_EVENTS = path.join(import.meta.dirname, 'fixtures', 'codex-subagent-events.json');
   const replay = (mode = 'replay', ctx: any = {}) => {
     process.env.STUB_REPLAY = SUBAGENT_EVENTS;
@@ -465,7 +476,9 @@ describe('CodexAdapter app-server security policy', () => {
 
   // Codex 0.172.0 (#62329): an API key's, project's or organization's spend limit,
   // which only a person raising it ends (like insufficient_quota), not a reset.
-  it.each(['spend-limit', 'rpc-spend-limit'])('classifies a Codex API spend limit as a hard quota (%s)', async (mode) => {
+  // Codex 0.180.0 (#66999): a model gateway's spend limit, likewise ended only by
+  // a person (the gateway's administrator).
+  it.each(['spend-limit', 'rpc-spend-limit', 'gateway-spend-limit', 'rpc-gateway-spend-limit'])('classifies a Codex API spend limit as a hard quota (%s)', async (mode) => {
     await expect(run(undefined, mode)).rejects.toMatchObject({ name: 'ProviderFailure',
       metadata: { kind: 'quota', permanence: 'hard' } });
   });
