@@ -92,6 +92,17 @@ const PAGES: Record<string, string> = {
     <p id="echo"></p><p id="state"></p>`,
   'pay.example/verify': `<!doctype html><title>Verify it's you</title><h1>Verify it's you</h1>
     <button onclick="document.title = 'Verified'">Confirm with your bank</button>`,
+  // tavya-error 1b1cbdb9d4a01193: the Chrome Web Store's "Add new item" shows only a "Select file" button that clicks a
+  // display:none <input type=file> (no accessibility node, so no uid), and a drop zone. Reduced, with the same in
+  // another site's frame (its own process) and a button that opens no file chooser.
+  'shop.example/upload': `<!doctype html><title>Add new item</title><h1>Add new item</h1>
+    <input type="file" id="picker" accept=".zip" style="display:none">
+    <button onclick="picker.click()">Select file</button> <button onclick="document.title = 'Next pressed'">Next</button>
+    <iframe title="Icon" src="http://pay.example:PORT/icon" width="400" height="120"></iframe>
+    <script>picker.addEventListener('change', async () => { const f = picker.files[0]; document.title = 'Got ' + f.name + ' (' + f.type + '): ' + await f.text(); });</script>`,
+  'pay.example/icon': `<!doctype html><title>Icon</title><label style="display:none">Icon <input type="file" id="icon"></label>
+    <span role="button" tabindex="0" onclick="setTimeout(() => icon.click(), 150)">Select icon</span><p id="seen"></p>
+    <script>icon.addEventListener('change', async () => { seen.textContent = 'Icon ' + icon.files[0].name + ': ' + await icon.files[0].text(); });</script>`,
   'blocked.example/widget': '<!doctype html><title>Widget</title><p>blocked-widget-text</p><button>Widget button</button>',
   // #1786: the Chrome Web Store's "Add new item" dialog, reduced: a "Select file" button whose real file input is hidden
   // (it is not in the snapshot), and another site's upload widget in a frame of its own process, with its input hidden too.
@@ -513,6 +524,38 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     await elicitations().answer(own.id, asked.id, ABHI, 'decline');
     expect(await pressing).toMatchObject({ status: 'refused', code: 'declined' });
     if (SHOTS) shot('computer-browser-payment-frame', (await personBrowser(token, { action: 'take_screenshot', page_id: pageId })).png);
+  });
+
+  it('upload_file reaches a file input with no uid (display:none) through the button that opens it, in another site’s frame too', async () => {
+    const own = await task(ABHI, 'Publish the extension');
+    const token = await agentToken(own.id, ABHI);
+    for (const key of ['shop.example', 'pay.example']) await (gateway as any).personBrowser.setSite(ABHI, key, { access: 'allowed' }, `user:${ABHI}`);
+    await personBrowser(token, { action: 'list_pages' });
+    await until(() => computers(ABHI)[0].policy.acked >= computers(ABHI)[0].policy.version, 5_000, 'the browser to hold the new settings');
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/upload` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const pageId = opened.page_id;
+    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    expect(snapshot.status, JSON.stringify(snapshot)).toBe('done');
+    // The input itself has no uid: only the button that opens it.
+    expect(snapshot.snapshot).not.toMatch(/Choose File|No file chosen/);
+    const data = (text: string) => Buffer.from(text).toString('base64');
+    const uploaded = await personBrowser(token, { action: 'upload_file', uid: uidOf(snapshot.snapshot, /button "Select file"/), page_id: pageId,
+      name: 'tavya.zip', mime: 'application/zip', data: data('PK-zip-bytes') });
+    expect(uploaded, JSON.stringify(uploaded)).toMatchObject({ status: 'done', uploaded: 'tavya.zip' });
+    await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Got tavya.zip (application/zip): PK-zip-bytes'), 5_000, 'the page to read the file');
+    // No chooser was left dismissed behind it.
+    expect(JSON.stringify(uploaded.notes ?? [])).not.toMatch(/file chooser/);
+    // In another site's frame, opened a moment after the click.
+    const icon = await personBrowser(token, { action: 'upload_file', uid: uidOf(snapshot.snapshot, /button "Select icon"/), page_id: pageId,
+      name: 'icon.png', mime: 'image/png', data: data('png-bytes') });
+    expect(icon, JSON.stringify(icon)).toMatchObject({ status: 'done', uploaded: 'icon.png' });
+    expect(await personBrowser(token, { action: 'wait_for', text: 'Icon icon.png: png-bytes', page_id: pageId })).toMatchObject({ status: 'done' });
+    // A button that opens no file chooser: said so (it was clicked), nothing uploaded.
+    const next = await personBrowser(token, { action: 'upload_file', uid: uidOf(snapshot.snapshot, /button "Next"/), page_id: pageId,
+      name: 'x.txt', data: data('x') });
+    expect(next, JSON.stringify(next)).toMatchObject({ status: 'refused', code: 'bad_request' });
+    expect(String(next.reason ?? next.message ?? JSON.stringify(next))).toMatch(/opened no file chooser/);
   });
 
   // Live (the real Chrome Web Store): what no extension may script, tavya's browser drives. Its developer console

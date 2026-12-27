@@ -560,6 +560,8 @@ export function agentCommands(host) {
         return { ...result, result: shownValue.length > 20_000 ? `${shownValue.slice(0, 20_000)}… (cut at 20,000 characters)` : shownValue, ...did(verdict, site) };
       }
       case 'upload_file': {
+        // `uid`: the file input, or what opens its file chooser (a "Select file" button, a label, a drop zone): most
+        // sites hide the input itself (display:none: no uid), and the chooser that click opens names it (driver.js § File choosers).
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
         const { site } = await checkPage(tabId);
         const target = await node(tabId, args.uid);

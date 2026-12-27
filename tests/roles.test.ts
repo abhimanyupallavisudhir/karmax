@@ -153,6 +153,8 @@ describe('prompt assembly derives from the declared role (not a hardcoded map)',
     expect(GLOBAL_INSTRUCTIONS).toMatch(/even nohup or setsid/);
     expect(GLOBAL_INSTRUCTIONS).toMatch(/pgrep -f pattern/);
     expect(GLOBAL_INSTRUCTIONS).toMatch(/Never end a turn saying you will continue when something finishes unless you called pause/);
+    // Website and account steps are the agent's own job; the person's browser only when needed (#1773).
+    expect(GLOBAL_INSTRUCTIONS).toContain("- Steps on a website or account (settings, API keys, sign-ups, sign-ins) are yours: do them in your own browser, and use the person's browser or computer only when you need to (a site that turns yours away, or a sign-in only they have). Hand a person only what truly needs them: their phone, a decision, or a secret you can't get.");
   });
 
   it('a profile promptTemplate overrides the role template', () => {

@@ -68,12 +68,19 @@ type ReleaseOutcome = { state: 'hibernated' | 'released' } | { pending: string }
  * a runner lease there only reserves capacity, and billing it too would charge twice. */
 export const PROVIDER_METERED = new Set(['e2b', 'fly', 'hetzner', 'aws', 'gcp', 'agent37']);
 
+/** The account a world was made on, as its sealed reference records it (connections.ts fundingRef). */
+export function worldFunding(world: { meta?: Record<string, unknown> }): 'own' | 'managed' {
+  return world.meta?.funding === 'managed' ? 'managed' : 'own';
+}
+
 /** Durable admission and cost attribution for execution-plane capacity. The DB
  * queue is the source of truth, so a waiting activity can restart on any worker. */
 export class RunnerPoolService {
   constructor(private store: Store, private managed?: ManagedComputeAccounts) {}
 
-  async ensureDefaultPool(project: Project, provider: string): Promise<RunnerPool> {
+  /** `funding`: the account an existing world runs on (its sealed
+   * `meta.funding`, worldFunding); left out, the one a new world would get. */
+  async ensureDefaultPool(project: Project, provider: string, funding?: 'own' | 'managed'): Promise<RunnerPool> {
     const organizationId = project.organizationId!;
     const requested = (await this.store.effectiveProjectConfig(project)).runnerPoolId;
     if (requested) {
@@ -89,7 +96,10 @@ export class RunnerPoolService {
     // Managed compute (the installation's account) has a pool of its own, so
     // its leases are told apart from the organization's own account's: they
     // count toward the installation's concurrency and bill as managed.
-    if (remote && await this.managed?.funding(organizationId, provider) === 'managed') {
+    // A world keeps the account it was made on: one on an own account turned
+    // off (a Disconnect waiting for it) still wakes on that account, not as
+    // tavya's (#1778: it was admitted, counted and held as managed compute).
+    if (remote && (funding ?? await this.managed?.funding(organizationId, provider)) === 'managed') {
       const managedId = `${organizationId}:tavya-${provider}`;
       const pool = await this.store.getRunnerPool(managedId);
       const capacity = { ...DEFAULT_CAPACITY, ...(hostedActiveWorlds == null ? {} : { activeWorlds: hostedActiveWorlds }) };
@@ -127,6 +137,10 @@ export class RunnerPoolService {
      * managed compute credit is spent. Waking a world to save or publish its
      * work is not. */
     work?: boolean;
+    /** The world it runs, when it exists (a wake, a review action, a handoff):
+     * the account it is on decides the pool (worldFunding). Left out for a
+     * new world, which goes where the organization's connections say now. */
+    world?: { meta?: Record<string, unknown> };
     /** Stop waiting at this time (epoch ms) if still queued, with a
      * MachineQueued its workflow shows as a wait for a machine; the place in
      * the queue is kept for the next try (machine-wait.ts). Callers inside an
@@ -139,14 +153,15 @@ export class RunnerPoolService {
     // Auto's sizes as its world has them (auto-size.ts), so holds and leases count the real machine.
     const taskConfig = (await sizedTaskConfig(this.store, input.project, input.taskId)).config;
     const config = input.resources ? { ...taskConfig, resources: input.resources } : taskConfig;
-    const pool = (await this.ensureDefaultPool(input.project, input.provider));
+    const funding = input.world ? worldFunding(input.world) : undefined;
+    const pool = (await this.ensureDefaultPool(input.project, input.provider, funding));
     if (pool.mode === 'managed') {
       if (input.work) await assertComputeCredit(this.store, input.project.organizationId!, input.provider, Date.now(),
         { shape: config.resources, taskId: input.taskId });
       const account = (await this.managed?.managedConnections())?.find((value) => value.provider === input.provider);
       if (account) await assertManagedRoom(this.store, input.provider, { pool: account.limits.pool, share: account.config.share },
         input.project.organizationId!, { ...roomShape(config), taskId: input.taskId, worldId: input.worldId });
-    } else if (this.managed?.limits && await this.managed.funding(input.project.organizationId, input.provider) === 'own') {
+    } else if (this.managed?.limits && (funding ?? await this.managed.funding(input.project.organizationId, input.provider)) === 'own') {
       // The organization's own account: its budget and its queue (account-room.ts).
       const refusal = await accountRoom(this.store, { provider: input.provider, managed: false,
         pool: (await this.managed.limits(input.project.organizationId, input.provider)).pool },
@@ -338,6 +353,8 @@ export class WorldLifecycleManager {
   readyImages?: import('./ready-images.js').ReadyImages;
   /** Runs the task's own park for a wait it missed (parkMissedWaits); src/main.ts sets it. */
   parkWaiting?: SweptParkStarter;
+  /** Finishes a Disconnect that waited for its last computer (finishDisconnects); src/main.ts sets it. */
+  providerConnections?: Pick<import('./connections.js').WorldProviderConnectionService, 'finishDisconnects'>;
 
   /** Ask a task waiting for a machine to try again now (its workflow's Retry);
    * false when it is not waiting for one. Set where the workflow client is. */
@@ -394,6 +411,8 @@ export class WorldLifecycleManager {
     await this.step('provider usage', () => this.reconcileProviderUsage(now));
     await this.step('stuck wakes', () => this.relocateStuckWakes(now));
     await this.step('cheaper computers', () => this.returnToCheaperComputers(now));
+    if (this.providerConnections) await this.step('disconnects', () => this.providerConnections!.finishDisconnects(
+      async (organizationId, provider) => (await this.store.worldsOnOwnConnection(organizationId, provider)).length));
     await this.step('promoted artifacts', async () => {
       for (const artifact of (await this.store.expiredPromotedArtifacts(now))) {
         (await this.store.deletePromotedArtifact(artifact.id));

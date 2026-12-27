@@ -1076,6 +1076,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         api_url: { type: 'string' }, target: { type: 'string' },
         region: { type: 'string', description: 'Fly.io region (fra), Hetzner location (fsn1), AWS region (eu-central-1) or Google Cloud zone (europe-west3-a).' },
         organization: { type: 'string', description: 'Fly.io organization slug (default personal).' },
+        always_first: { type: 'boolean', description: 'Always use first: provider "Any" tries this account before cheaper computers. Off (a new connection\'s default), it competes on price with the others. Change it alone with PATCH /api/organizations/:id/world-providers/:provider {alwaysFirst}.' },
       },
       required: ['organization_id', 'provider'],
     },
@@ -1091,7 +1092,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'disconnect_world_provider',
-    description: 'Remove an organization cloud provider credential after all worlds using it are gone.',
+    description: 'Disconnect an organization cloud provider. With no task computer on it, its credential is removed at once; otherwise it takes no new computers from now on and is removed automatically once the last one is gone (answer: disconnecting, worlds).',
     parameters: {
       type: 'object',
       properties: { organization_id: { type: 'string' }, provider: { type: 'string', enum: [...CLOUD_WORLD_PROVIDERS] } },
@@ -2377,6 +2378,7 @@ export function platformToolHandlers(
         config: { template: args?.template, snapshot: args?.snapshot, image: args?.image,
           desktopTemplate: args?.desktop_template, desktopSnapshot: args?.desktop_snapshot, desktopImage: args?.desktop_image,
           apiUrl: args?.api_url, target: args?.target, region: args?.region, organization: args?.organization },
+        ...(typeof args?.always_first === 'boolean' ? { alwaysFirst: args.always_first } : {}),
       }));
     },
     async test_world_provider(args) {

@@ -648,7 +648,6 @@ export async function pickerUsed(tabId, armed, disarm = false) {
   return result?.result?.value ?? { used: false };
 }
 
-/** A blob: or data: address a frame's page made (a file it built itself), read in that frame: {data: base64, type}. */
 /**
  * evaluate_script: the agent's function, in the page's own (main) world of its top frame, called with the elements
  * `refs` (of that frame) and with a user gesture, as chrome-devtools-mcp does; its JSON-able result, awaited for at
@@ -673,6 +672,7 @@ export async function script(tabId, fn, refs = [], ms = 10_000) {
   return { value: out.result?.value, type: out.result?.type };
 }
 
+/** A blob: or data: address a frame's page made (a file it built itself), read in that frame: {data: base64, type}. */
 export async function readBlob(tabId, url, where = {}) {
   return evaluate(tabId, `(async () => {
     const blob = await (await fetch(${JSON.stringify(String(url))})).blob();

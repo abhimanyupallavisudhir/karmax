@@ -2172,7 +2172,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const ctx = activityContext.current();
     let acquired: { leaseId: string; runnerPoolId: string };
     try {
-      acquired = await timed('world.runner.wait', async () => deps.runners!.acquire({ project, taskId, worldId: handle.id, provider: handle.kind,
+      acquired = await timed('world.runner.wait', async () => deps.runners!.acquire({ project, taskId, worldId: handle.id, provider: handle.kind, world: handle,
         priority: (await store.taskPriority(taskId)), signal: ctx.cancellationSignal, waitUntil: leaseWaitDeadline(ctx.info),
         heartbeat: () => ctx.heartbeat({ waitingFor: 'world-capacity' }) }));
     } catch (error) {
