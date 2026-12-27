@@ -195,7 +195,9 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
 
   it('boot reads again every task with a question open for people', async () => {
     const f = await fixture(open);
-    const design = await f.make('Design');
+    // Working, then its turn ends asking and pausing on a timer: a lifecycle change, as a real
+    // turn's end is. (Made already waiting, the same view a millisecond later changed nothing.)
+    const design = await f.make('Design', 'active');
     await f.store.saveView(design.id, { taskId: design.id, title: 'Design', workflow: 'software-dev', stage: 'do', status: 'waiting', actions: [], state: {},
       messages: [{ id: 'a1', role: 'agent', text: 'Pick one.\n\n```form\n{"label":"Which?","options":["A","B"]}\n```', ts: Date.now() }],
       waitingFor: { kind: 'timer', until: Date.now() + 60_000 }, updatedAt: Date.now() } as any);
