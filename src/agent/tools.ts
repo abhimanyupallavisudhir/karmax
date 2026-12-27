@@ -2448,7 +2448,7 @@ export function platformToolHandlers(
         // merge discarded the live policy instead of preserving it.
         const base = (projectId ? current?.override : (current?.organization ?? current)) ?? {};
         if (wantsResources) {
-          const resources: Record<string, unknown> = { ...(base.resources ?? {}) };
+          const resources: Record<string, unknown> = { ...base.resources };
           if (args?.cpu !== undefined) resources.cpu = args.cpu;
           if (args?.memory_mb !== undefined) resources.memoryMb = args.memory_mb;
           if (args?.disk_gb !== undefined) resources.diskGb = args.disk_gb;
@@ -2456,7 +2456,7 @@ export function platformToolHandlers(
           policy.resources = resources;
         }
         if (wantsNetwork) {
-          const network: Record<string, unknown> = { ...(base.network ?? {}) };
+          const network: Record<string, unknown> = { ...base.network };
           if (args?.unrestricted_internet !== undefined) network.unrestricted = args.unrestricted_internet;
           if (args?.basic_internet !== undefined) network.basic = args.basic_internet;
           if (args?.allow_domains !== undefined) network.allowDomains = args.allow_domains;

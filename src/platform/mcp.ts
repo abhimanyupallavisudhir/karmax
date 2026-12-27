@@ -629,7 +629,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         // wholesale) — exactly what the sparse merge exists to prevent.
         const base = (a.projectId ? current?.override : (current?.organization ?? current)) ?? {};
         if (wantsResources) {
-          const resources: Record<string, unknown> = { ...(base.resources ?? {}) };
+          const resources: Record<string, unknown> = { ...base.resources };
           if (a.cpu !== undefined) resources.cpu = a.cpu;
           if (a.memoryMb !== undefined) resources.memoryMb = a.memoryMb;
           if (a.diskGb !== undefined) resources.diskGb = a.diskGb;
@@ -637,7 +637,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
           policy.resources = resources;
         }
         if (wantsNetwork) {
-          const network: Record<string, unknown> = { ...(base.network ?? {}) };
+          const network: Record<string, unknown> = { ...base.network };
           if (a.unrestrictedInternet !== undefined) network.unrestricted = a.unrestrictedInternet;
           if (a.basicInternet !== undefined) network.basic = a.basicInternet;
           if (a.allowDomains !== undefined) network.allowDomains = a.allowDomains;
