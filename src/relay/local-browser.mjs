@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as cdp from '../../browser-extension/driver.js';
-import { agentCommands, refuse } from '../../browser-extension/lib/commands.js';
+import { agentCommands, openedNote, refuse } from '../../browser-extension/lib/commands.js';
 import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
 
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
@@ -248,13 +248,15 @@ const relayDebugger = {
     if (!tab?.sessionId) return;
     const { sessionId } = tab;
     tab.sessionId = undefined;
-    tab.browser.sessions.delete(sessionId);
+    tab.browser.forgetSessions(tabId);
     await tab.browser.cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
   },
-  async sendCommand({ tabId }, method, params) {
+  /** To the tab, or (`sessionId`) to one of its other sites' frames: only a session of that very tab. */
+  async sendCommand({ tabId, sessionId }, method, params) {
     const tab = routes.get(tabId);
     if (!tab?.sessionId) throw new Error('Not attached to the tab');
-    return tab.browser.cdp.send(method, params, tab.sessionId);
+    if (sessionId && tab.browser.sessions.get(sessionId) !== tabId) throw new Error('No such frame in the tab');
+    return tab.browser.cdp.send(method, params, sessionId ?? tab.sessionId);
   },
 };
 
@@ -498,10 +500,21 @@ export class LocalBrowser {
     return { tabId, pageId: Number(wanted) };
   }
 
+  /** A tab's sessions (its own and its other sites' frames') are gone. */
+  forgetSessions(tabId) {
+    for (const [sessionId, owner] of this.sessions) if (owner === tabId) this.sessions.delete(sessionId);
+  }
+
   onCdp(message) {
     if (message.sessionId) {
       const tabId = this.sessions.get(message.sessionId);
-      if (tabId !== undefined) this.commands.onEvent(tabId, message.method, message.params ?? {});
+      if (tabId === undefined) return;
+      // Another site's frame in the tab (its own process: driver.js § Other sites' frames) attached under this session,
+      // flat: its events come with its own session id, and are the tab's.
+      if (message.method === 'Target.attachedToTarget' && message.params?.sessionId) this.sessions.set(message.params.sessionId, tabId);
+      else if (message.method === 'Target.detachedFromTarget' && message.params?.sessionId) this.sessions.delete(message.params.sessionId);
+      const own = routes.get(tabId)?.sessionId === message.sessionId;
+      this.commands.onEvent(tabId, message.method, message.params ?? {}, own ? undefined : message.sessionId);
       return;
     }
     if (message.method === 'Target.targetCreated' && message.params.targetInfo?.type === 'page') this.pageTargets.add(message.params.targetInfo.targetId);
@@ -512,6 +525,7 @@ export class LocalBrowser {
     } else if (message.method === 'Target.detachedFromTarget') {
       const tabId = this.sessions.get(message.params.sessionId);
       this.sessions.delete(message.params.sessionId);
+      if (tabId !== undefined) this.forgetSessions(tabId);
       const tab = routes.get(tabId);
       if (tab) tab.sessionId = undefined;
       const entry = cdp.tabs.get(tabId);
@@ -521,7 +535,11 @@ export class LocalBrowser {
     }
   }
 
-  /** A tab an agent's page opened itself (a link to a new tab, window.open) is that task's too; one the person opens stays theirs. */
+  /**
+   * A tab or window an agent's page opened itself (a link to a new tab, window.open; from a frame of the page too, such
+   * as a payment form's "Verify it's you" window) is that task's too, and the page's next answer says which page it is;
+   * one the person opens stays theirs. Chrome names the page as the opener (`openerId`) whichever of its frames opened it.
+   */
   async openedByPage(info) {
     const opener = [...routes].find(([, tab]) => tab.browser === this && tab.targetId === info.openerId);
     if (!opener) return;
@@ -539,6 +557,7 @@ export class LocalBrowser {
     const tabId = this.adopt(info.targetId, task);
     // Opening it does not make it the task's current page (as in the extension).
     if (selected !== undefined) this.tasks.get(taskId).selected = selected;
+    entry.notes.push(openedNote(routes.get(tabId).pageId, info.url));
     await cdp.attach(tabId);
     cdp.state(tabId).lastAt = Date.now();
   }

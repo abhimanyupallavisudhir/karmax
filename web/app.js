@@ -11098,8 +11098,11 @@ function rowRequestsHtml(t) {
         ? credentialChoices(request, item).filter(([act]) => act !== 'always')
           .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}"${act === 'once' ? ' data-ask-once' : ''} title="${esc(tip)}">${label}</button>`).join('')
         : '';
-      return `<div class="row-decision" data-vreq="${esc(request.id)}"${answers ? askAttrs(request) : ''}><span class="row-ask-q">${request.itemId ? esc(question) : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
-        <span class="row-ask-actions">${answers ? answers + always(request) : '<span class="task-sub">Open to choose</span>'}</span></div>`;
+      // Not in the vault: filled in on the row itself.
+      const fill = !request.itemId && request.fill ? credentialFillHtml(request.fill, request.id, credentialFillPath(request)) : '';
+      const asked = request.itemId ? esc(question) : request.fill?.type ? `Use “${esc(request.fill.label)}” without seeing it?` : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`;
+      return `<div class="row-decision${fill ? ' has-fill' : ''}" data-vreq="${esc(request.id)}"${answers ? askAttrs(request) : ''}><span class="row-ask-q"${request.why ? ` title="${esc(request.why)}"` : ''}>${asked}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
+        <span class="row-ask-actions">${answers ? answers + always(request) : fill ? '' : '<span class="task-sub">Open to choose</span>'}</span>${fill}</div>`;
     }),
     ...(loaded.connections || []).filter((c) => !c.dismissed && ['requested', 'connecting'].includes(c.status) && rowCanConnect(c, signedIn)).map((c) => {
       // Signing in happens in a new tab, as on the task page; Allow reuses an account already connected.
@@ -11235,7 +11238,7 @@ function wireRowAsks(root = $('#main')) {
     box.addEventListener('click', (event) => {
       const pressed = event.target.closest('button');
       const row = pressed?.closest('.row-decision');
-      if (!row || pressed.disabled || !rowDecisionId(row) || pressed.closest('.status-att')) return;
+      if (!row || pressed.disabled || !rowDecisionId(row) || pressed.closest('.status-att, .vreq-fill')) return;
       rowAnswering.add(rowDecisionId(row));
       // One answer per ask: its handler disables the button pressed, this the others.
       row.querySelectorAll('button').forEach((button) => { if (button !== pressed) button.disabled = true; });
@@ -17279,7 +17282,8 @@ function conversationApprovalRequests(v = S.view) {
   const connections = (S.connections || []).filter((connection) => !connection.dismissed
     && (['requested', 'connecting', 'expired'].includes(connection.status) || connection.disconnectPending));
   // A request whose Status item carries its own buttons (an ask card) is decided there: one place for each.
-  const onItem = new Set((v?.todos?.items || []).filter((item) => item.actions?.length).map((item) => `${item.kind}:${item.requestId}`));
+  // (One filled in stays here too: its card also offers the vault's own items.)
+  const onItem = new Set((v?.todos?.items || []).filter((item) => item.actions?.length && !item.fill).map((item) => `${item.kind}:${item.requestId}`));
   const elsewhere = (kind) => (list) => list.filter((request) => !onItem.has(`${kind}:${request.id}`));
   const rows = elicitationRows(elsewhere('elicitation')((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed)))
     + connectionRows(connections, true)
@@ -23688,7 +23692,7 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
 // for it, where the conversation's card was (#1592). One with a form, a
 // question or a failure opens in the Status tab instead.
 function statusCardActionsHtml(item) {
-  if (S.publicView || !askDecidable(item) || item.form || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
+  if (S.publicView || !askDecidable(item) || item.form || item.fill || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
   return `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${statusAskWhy(item)}${item.actions.map((action, index) =>
     askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}${statusAskAlways(item)}</span>`;
 }
@@ -24742,6 +24746,9 @@ function statusTabItemHtml(v, item, state) {
   else if (expanded) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
+    // A credential the vault lacks: filled in here, saved and granted in one step.
+    const fill = derived && item.fill && item.fillRoute && askDecidable(item) && !readOnly && !todoClosed(item)
+      ? credentialFillHtml(item.fill, item.requestId, item.fillRoute.path) : '';
     // A question's answer is its Reply (below), like any item's.
     const act = askDecidable(item) && !form && item.kind !== 'question' && item.kind !== 'attention'
       // Decided right here, through the request's own routes.
@@ -24770,12 +24777,12 @@ function statusTabItemHtml(v, item, state) {
     detail = `<div class="todo-detail" id="${esc(statusDetailId(item.id))}" role="group" aria-label="${esc(item.title)}">
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? statusItemBodyHtml(v, item) : ''}${statusAttachmentsHtml(v, item)}
-      ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
+      ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}${fill ? `<div class="todo-form">${fill}</div>` : ''}
       <div class="todo-detail-foot">${picker}${askAct}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
   const key = JSON.stringify([item.id, item.title, item.line, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
+    item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.fill, item.fillRoute?.path, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
     statusFailure(v.taskId, item.id)?.message, statusShowTabHtml(v, item) ? S.browserPages?.[v.taskId] : null]);
@@ -39314,6 +39321,103 @@ function decisionHtml(request) {
 // lives outside the row so a re-render of the approvals list keeps the choice.
 const credentialRequestBindings = new Map();
 
+// ── Filling in a credential request ──
+// A request for an item the vault lacks is filled in wherever it shows (its
+// conversation card, its Status item, its For you row): the fields the agent
+// asked for (src/domain/credential-fill.ts), with its name and site filled in.
+// Save puts it into the vault and grants it to the task in one step (its
+// resolve route with `item`); the secret goes nowhere else and is never kept
+// in a draft.
+const CREDENTIAL_FILL_TYPES = [['login', 'Login'], ['api-key', 'API key'], ['env', '.env'], ['ssh-key', 'SSH key']];
+function credentialFillFieldsHtml(fill, type) {
+  const secret = (name, placeholder, label = placeholder) =>
+    `<input class="ask-input ask-secret" type="password" name="${esc(name)}" placeholder="${esc(placeholder)}" aria-label="${esc(label)}" autocomplete="new-password" spellcheck="false" required>`;
+  const lines = (placeholder, label) =>
+    `<textarea class="ask-input ask-secret vreq-fill-lines" name="secret" rows="3" placeholder="${esc(placeholder)}" aria-label="${esc(label)}" autocomplete="off" spellcheck="false" required></textarea>`;
+  const named = (name, input) => `<label class="vreq-fill-named"><span class="mono">${esc(name)}</span>${input}</label>`;
+  switch (type) {
+    case 'login': return `<input class="ask-input" type="text" name="username" placeholder="Username" aria-label="Username" autocomplete="off" spellcheck="false">${secret('secret', 'Password')}`;
+    case 'api-key': return fill.envVar ? named(fill.envVar, secret('secret', 'Key', fill.envVar)) : secret('secret', 'Key');
+    case 'ssh-key': return lines('-----BEGIN OPENSSH PRIVATE KEY-----', 'Private key');
+    case 'env': return fill.envNames?.length ? fill.envNames.map((name) => named(name, secret(`env.${name}`, 'Value', name))).join('') : lines('NAME=value', '.env lines');
+    default: return '';
+  }
+}
+/** The fill-in card for `fill` (a request's, or its Status item's); `path` is its resolve route. */
+function credentialFillHtml(fill, requestId, path) {
+  const type = fill.type || 'login';
+  const kind = fill.type
+    ? `<span class="vreq-fill-kind">${esc(CREDENTIAL_FILL_TYPES.find(([value]) => value === fill.type)?.[1] || fill.type)}</span>`
+    : `<select class="vreq-fill-type" name="type" aria-label="What it is">${CREDENTIAL_FILL_TYPES.map(([value, label]) => `<option value="${value}"${value === type ? ' selected' : ''}>${label}</option>`).join('')}</select>`;
+  return `<form class="vreq-fill" data-vreq-fill="${esc(requestId)}" data-fill-path="${esc(path)}" data-fill="${esc(JSON.stringify(fill))}" autocomplete="off" novalidate>
+    <div class="vreq-fill-head">${ICON.lock}${kind}
+      <input class="vreq-fill-label" type="text" name="label" value="${esc(fill.label)}" aria-label="Name" title="Its name in the vault" required>
+      <input class="vreq-fill-domain mono" type="text" name="domains" value="${esc((fill.domains || []).join(', '))}" placeholder="site" aria-label="Site" title="The site it is for">
+    </div>
+    <div class="vreq-fill-fields">${credentialFillFieldsHtml(fill, type)}</div>
+    <div class="vreq-fill-foot"><span class="ask-error" role="alert"></span>
+      <button type="submit" class="btn sm primary" title="Adds it to the vault and lets this task use it until it ends">Save</button>${policyTip('Goes straight into the vault, never into the conversation; the agent uses it without seeing it.')}</div>
+  </form>`;
+}
+/** A request's resolve route, in its task's organization. */
+function credentialFillPath(request) {
+  const organizationId = projectById(request.task?.projectId || taskRecord(request.taskId)?.projectId)?.organizationId || S.organizationId || '';
+  return `/api/vault/requests/${encodeURIComponent(request.id)}/resolve?organizationId=${encodeURIComponent(organizationId)}`;
+}
+/** A fill-in card's answer, as its resolve route reads `item`. */
+function credentialFillAnswer(form, fill) {
+  const data = new FormData(form);
+  const value = (name) => String(data.get(name) ?? '');
+  const env = {};
+  for (const [name, entry] of data.entries()) if (name.startsWith('env.')) env[name.slice(4)] = String(entry);
+  return { ...(fill.type ? {} : { type: value('type') }), label: value('label').trim(), domains: value('domains'),
+    ...(data.has('username') ? { username: value('username').trim() } : {}),
+    ...(data.has('secret') ? { secret: value('secret') } : {}), ...(Object.keys(env).length ? { env } : {}) };
+}
+function installCredentialFill() {
+document.addEventListener('change', (event) => {
+  const select = event.target.closest?.('form.vreq-fill .vreq-fill-type');
+  if (!select) return;
+  const form = select.closest('form.vreq-fill');
+  form.querySelector('.vreq-fill-fields').innerHTML = credentialFillFieldsHtml(JSON.parse(form.dataset.fill || '{}'), select.value);
+  form.querySelector('.ask-error').textContent = '';
+});
+document.addEventListener('submit', async (event) => {
+  const form = event.target.closest?.('form.vreq-fill');
+  if (!form) return;
+  event.preventDefault();
+  if (form.getAttribute('aria-busy') === 'true') return;
+  const error = form.querySelector('.ask-error');
+  const missing = [...form.querySelectorAll('[required]')].find((field) => !field.value.trim());
+  if (missing) { error.textContent = `Enter ${missing.getAttribute('aria-label') || 'it'}`; missing.focus(); return; }
+  const fill = JSON.parse(form.dataset.fill || '{}');
+  const button = form.querySelector('button[type="submit"]');
+  form.setAttribute('aria-busy', 'true');
+  button.disabled = true;
+  error.textContent = '';
+  const feedback = beginActionFeedback(button);
+  let ok = false;
+  try {
+    const result = await api(form.dataset.fillPath, { method: 'POST', body: JSON.stringify({ action: 'task', item: credentialFillAnswer(form, fill) }) });
+    ok = true;
+    // Its secrets leave the page with the form.
+    form.reset();
+    const requestId = form.dataset.vreqFill;
+    credentialRequestBindings.delete(requestId);
+    rowAnswered.add(requestId);
+    toast(result.resume?.resumed ? 'Saved — task resumed' : `Saved${result.resume?.reason ? ` — ${result.resume.reason}` : ''}`, !result.resume?.resumed && !!result.resume?.reason);
+    await Promise.allSettled([S.view?.taskId ? refreshTask() : null, refreshTasks(), loadInbox()]);
+    if (isCrossProjectList()) scheduleHomeRefresh();
+  } catch (failure) {
+    error.textContent = plainError(failure);
+  } finally {
+    finishActionFeedback(feedback, ok);
+    if (!ok) { form.removeAttribute('aria-busy'); button.disabled = false; }
+  }
+});
+}
+if (typeof document !== 'undefined') installCredentialFill();
+
 // Whether an item reaches an agent in its environment, written as a turn starts
 // (an .env bag, an API key under its variable, an SSH key's file): vault-items.ts deliveredAtTurnStart.
 function turnDelivered(item) {
@@ -39373,7 +39477,10 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       const unbound = !request.itemId && !bound;
       const item = items.find((candidate) => candidate.id === request.itemId);
       const choices = credentialChoices(request, item);
-      const name = request.itemId ? `“${esc(itemLabel(request.itemId))}”` : `a sign-in for ${esc(request.domain || request.name || 'this site')}`;
+      // Not in the vault: filled in right here (its fields), unless the person picked one of the vault's.
+      const fill = request.fill && mayApproveRequest(request) ? request.fill : null;
+      const name = request.itemId ? `“${esc(itemLabel(request.itemId))}”` : request.fill?.type ? `“${esc(request.fill.label)}”`
+        : `a sign-in for ${esc(request.domain || request.name || 'this site')}`;
       // The question in words: what the agent wants to do with what.
       // A person's own item says whose it is (wiki features/personal-items).
       const title = request.kind === 'reset' ? `${name} didn’t work`
@@ -39393,12 +39500,14 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
             : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
             : blindUseNote(request, item) ? `<div class="approval-request-warn caution">${esc(blindUseNote(request, item))}</div>` : ''}
           ${deciderLineHtml(request)}
+          ${fill && !bound ? credentialFillHtml(fill, request.id, credentialFillPath(request)) : ''}
         </div>
         <div class="approval-request-actions">
-          ${request.itemId || !mayApproveRequest(request) ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Vault &amp; payments">Add to vault</a>
-          <button type="button" class="btn sm vreq-pick" aria-haspopup="dialog"><span>Vault</span><span class="tf-vault-count">${bound ? esc(bound.label) : 'Choose…'}</span></button>`}
+          ${request.itemId || !mayApproveRequest(request) ? '' : `${fill ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Vault &amp; payments">Add to vault</a>`}
+          <button type="button" class="btn sm vreq-pick" aria-haspopup="dialog" title="Use one already in the vault"><span>Vault</span><span class="tf-vault-count">${bound ? esc(bound.label) : 'Choose…'}</span></button>`}
           ${choices.filter(([act]) => act === 'deny' ? mayDenyRequest(request) : mayApproveRequest(request))
-            .map(([act, label, tip, cls]) => `<button class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}" ${unbound && act !== 'deny' ? 'disabled' : ''}>${label}</button>`).join('')}
+            // Filled in instead: its allow buttons wait until a vault item is chosen.
+            .map(([act, label, tip, cls]) => `<button class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}" ${unbound && act !== 'deny' ? (fill ? 'hidden disabled' : 'disabled') : ''}>${label}</button>`).join('')}
           ${mayApproveRequest(request) ? '' : waitingUnlessDecider(request)}
           ${request.dismissed || !mayDenyRequest(request) ? '' : ignoreRequestButton('data-vreq-act')}
           ${mayApproveRequest(request) ? policyTip(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n')) : ''}
@@ -39757,7 +39866,8 @@ function wireCredentialRequestActions(root, organizationId, onResolved, onFailed
       credentialRequestBindings.set(row.dataset.vreq, { id: item.id, label: item.label });
       row.dataset.vreqItem = item.id;
       button.querySelector('.tf-vault-count').textContent = item.label;
-      row.querySelectorAll('[data-vreq-act]').forEach((action) => { action.disabled = false; });
+      row.querySelectorAll('[data-vreq-act]').forEach((action) => { action.disabled = false; action.hidden = false; });
+      row.querySelector('form.vreq-fill')?.remove();
     }, { single: true });
   }));
   root.querySelectorAll('[data-vreq]').forEach((row) => row.querySelectorAll('[data-vreq-act]').forEach((button) => button.addEventListener('click', async () => {

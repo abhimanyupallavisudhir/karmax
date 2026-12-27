@@ -62,6 +62,14 @@ const PAGES: Record<string, string> = {
   'mybank.example/': '<!doctype html><title>Bank</title><h1>bank</h1>',
   'mycreditunion.example/': '<!doctype html><title>Credit union</title><h1>credit union</h1>',
   'mine.example/': '<!doctype html><title>Mine</title><textarea aria-label="Draft"></textarea>',
+  // tavya-error 1e384b0e56bc63fa: a payment form that is another site's frame (its own process), opening its card check in a popup window.
+  'shop.example/checkout': `<!doctype html><title>Checkout</title><h1>Checkout</h1>
+    <iframe title="Complete your purchase" src="http://pay.example:PORT/form" width="500" height="240" style="margin:50px 0 0 80px;border:6px solid #ccc"></iframe>`,
+  'pay.example/form': `<!doctype html><title>Pay</title><p>Order total: $5.00</p>
+    <label>Name on card <input oninput="echo.textContent = 'Card holder: ' + this.value"></label>
+    <button onclick="window.open('/verify', 'verify', 'popup,width=420,height=480'); state.textContent = 'Waiting for the card check'">Check my card</button>
+    <p id="echo"></p><p id="state"></p>`,
+  'pay.example/verify': "<!doctype html><title>Verify it's you</title><h1>Verify it's you</h1>",
 };
 
 beforeAll(async () => {
@@ -796,6 +804,45 @@ it('types a vault login blind into the person’s browser: only on the item’s 
   expect(log.map((e: any) => e.outcome)).toEqual(expect.arrayContaining(['done']));
   await h.client.workflow.getHandle(task.id).cancel();
 }, 300_000);
+
+it('reads and drives another site’s frame (a payment form) through chrome.debugger, and the window it opens is the task’s (tavya-error 1e384b0e56bc63fa)', async () => {
+  const repo = await h.makeRepo(newId('frame'));
+  const project = await h.store.createProject(newId('Pay'), { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
+  await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
+  const call = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
+  const task = await api('POST', `/api/projects/${project.id}/tasks`, { title: 'Pay the fee', workflow: 'software-dev',
+    params: { 'agent:do': { provider: 'mock' }, prompt: `${call({ action: 'new_page', url: `http://shop.example:${sitePort}/checkout` })}\n${call({ action: 'take_snapshot' })}\n@pause 60` } });
+  const view = async () => h.client.workflow.getHandle(task.id).query<any>('view');
+  const replies = async () => (await view()).messages.filter((m: any) => m.role === 'agent' || m.role === 'assistant').map((m: any) => String(m.text));
+  let seen = 0;
+  const turn = async (text?: string) => {
+    if (text) await h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text: `${text}\n@pause 60` });
+    try { await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen); } catch (error) {
+      throw new Error(`no reply: cards ${JSON.stringify(await api('GET', `/api/tasks/${task.id}/elicitations`))}`, { cause: error });
+    }
+    const all = await replies();
+    seen = all.length;
+    return all.at(-1)!.split('\n').filter((line: string) => line.startsWith('person_browser: ')).map((line: string) => JSON.parse(line.slice('person_browser: '.length)));
+  };
+  const uid = (snapshot: string, name: RegExp) => snapshot.split('\n').find((l) => name.test(l))?.match(/uid=(\d+)/)?.[1];
+
+  // The frame's contents, read through its own session: before, an empty Iframe.
+  const [opened, snap] = await turn();
+  expect(opened).toMatchObject({ status: 'done' });
+  expect(snap.snapshot, snap.snapshot).toMatch(/Iframe "Complete your purchase"[\s\S]*Order total: \$5\.00[\s\S]*button "Check my card"/);
+  const [filled, typed] = await turn([call({ action: 'fill', uid: uid(snap.snapshot, /textbox "Name on card"/), value: 'Ada' }), call({ action: 'take_snapshot' })].join('\n'));
+  expect(filled).toMatchObject({ status: 'done' });
+  expect(typed.snapshot).toContain('Card holder: Ada');
+  // A click in the frame opens the card check: the task's next page, which the click's answer names.
+  const [clicked, waited, pages] = await turn([call({ action: 'click', uid: uid(typed.snapshot, /button "Check my card"/) }),
+    call({ action: 'wait_for', text: 'Waiting for the card check' }), call({ action: 'list_pages' })].join('\n'));
+  expect(clicked, JSON.stringify(clicked)).toMatchObject({ status: 'done' });
+  expect(waited).toMatchObject({ status: 'done' });
+  const verify = pages.pages.find((page: any) => /Verify it's you/.test(page.title ?? ''));
+  expect(verify, JSON.stringify(pages)).toMatchObject({ page_id: 2, selected: false });
+  expect(JSON.stringify(clicked.notes ?? [])).toMatch(/It opened a new tab or window.*page 2 of this task/);
+  await h.client.workflow.getHandle(task.id).cancel();
+}, 240_000);
 
 it('signs out: its tokens are revoked and forgotten, the popup offers Sign in, and it stays offline', async () => {
   const { auth } = await inExtension<{ auth: { refresh: string } }>(`chrome.storage.local.get('auth')`);

@@ -132,25 +132,18 @@ describe('self-hosted console journeys (real gateway, mock agent)', () => {
       await step('the agent’s request arrives, not in the vault', () => request.getByText('not in vault').waitFor({ timeout: 30_000 }));
       await expect.poll(() => request.innerText()).toContain('sign in to the staging site');
 
-      // The request's "Add to vault" opens the folded hand-entry form with its site filled in.
-      await request.getByRole('link', { name: 'Add to vault' }).click();
-      const add = page.locator('#vault-card');
-      expect(await add.locator('.vi-domains').inputValue()).toBe(LOGIN_SITE);
-      await add.locator('.vi-label').fill('Staging login');
-      await add.locator('.vi-domains').fill(LOGIN_SITE);
-      await add.locator('.vi-username').fill('agent@example.test');
-      await add.locator('.vi-secret[data-field="password"]').fill('correct horse battery staple');
-      await add.locator('.vi-use').selectOption('ask');
-      await add.locator('.vi-add').click();
-      await step('bind the new login to the request', async () => {
-        await request.getByRole('button', { name: /^Vault\b/ }).click();
-        const picker = page.getByRole('dialog', { name: 'Vault', exact: true });
-        await picker.getByRole('searchbox').fill('staging');
-        await picker.getByRole('radio', { name: /Staging login/ }).check();
-        await picker.getByRole('button', { name: 'Apply' }).click();
-      });
-      await request.locator('[data-vreq-act="task"]').click();
-      await step('the grant resumes the task', () => page.getByText('Granted — task resumed automatically').waitFor());
+      // Not in the vault: the request's card is the item itself, its site filled in; Save adds it and grants it.
+      const fill = request.locator('form.vreq-fill');
+      expect(await fill.locator('.vreq-fill-domain').inputValue()).toBe(LOGIN_SITE);
+      expect(await fill.locator('.vreq-fill-type').inputValue()).toBe('login');
+      await expect.poll(() => request.getByRole('link', { name: 'Add to vault' }).count()).toBe(0);
+      await fill.locator('.vreq-fill-label').fill('Staging login');
+      await fill.getByRole('textbox', { name: 'Username' }).fill('agent@example.test');
+      await fill.getByLabel('Password').fill('correct horse battery staple');
+      await fill.getByRole('button', { name: 'Save' }).click();
+      await step('the save grants it and resumes the task', () => page.getByText('Saved — task resumed').waitFor());
+      const saved = (await consoleRequest<Array<{ label: string; domains: string[] }>>(context, url, 'GET', '/api/vault/items')).find((item) => item.label === 'Staging login');
+      expect(saved?.domains).toEqual([LOGIN_SITE]);
 
       await step('the agent fills the login page', () => expect.poll(async () =>
         [await login.locator('#username').inputValue(), await login.locator('#password').inputValue()],
