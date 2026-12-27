@@ -1159,7 +1159,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         provider: z.enum(['openrouter', 'fal', 'unifically']).optional().describe('Default openrouter; fal (music, sound effects, 3D, upscaling, lip-sync…) and unifically (Suno…) where the operator turned them on: pass model and input.'),
         input: z.record(z.string(), z.unknown()).optional().describe('fal/unifically: the model\'s own input object.'),
         prompt: z.string().optional().describe('The question or what to make; for speech, the text to say.'),
-        model: z.string().optional(), maxCostUsd: z.number().optional(),
+        model: z.string().optional(), maxCostUsd: z.number().optional().describe('Refuse unless it can cost at most this much (USD). Only a limit: what is charged is what it actually cost.'),
         system: z.string().optional(), maxTokens: z.number().int().optional(), effort: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
         aspectRatio: z.string().optional(), resolution: z.string().optional(),
         count: z.number().int().min(1).max(10).optional(), duration: z.number().optional(), audio: z.boolean().optional(),
