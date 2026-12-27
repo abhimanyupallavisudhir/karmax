@@ -15,6 +15,11 @@
  *   task, on the same registrable site, asked within 2 hours, unused
  *   (`person-browser:spend-used:<id>`), covers one committing click when the
  *   page's totals all fit it (≤ amount + 10%, same currency).
+ * - a spend whose card tavya typed into this task's checkout on that site
+ *   itself (fill_payment_card in the person's browser,
+ *   `person-browser:spend-filled:<id>`, within 15 minutes of the fill) covers
+ *   it the same way, whoever approved it: the card on the page is that spend's,
+ *   granted by whoever decides payments on it, and the totals still must fit.
  */
 import { getDomain } from 'tldts';
 import type { Store } from '../../store/db.js';
@@ -28,6 +33,12 @@ export const FLOW_GAP_MS = 15 * 60_000;
 /** …and never longer than this from the Allow that opened it. */
 export const FLOW_MAX_MS = 60 * 60_000;
 export const spendUsedKey = (spendId: string) => `person-browser:spend-used:${spendId}`;
+export const spendFilledKey = (spendId: string) => `person-browser:spend-filled:${spendId}`;
+
+/** fill_payment_card typed this spend's card into a checkout of `site` for this task (its Pay may then go under it). */
+export async function markSpendFilled(store: Pick<Store, 'kvSet'>, spendId: string, taskId: string, site: string): Promise<void> {
+  await store.kvSet(spendFilledKey(spendId), JSON.stringify({ taskId, site: registrable(site), at: Date.now() }));
+}
 
 type IntentStore = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvCompareAndSet' | 'taskSpendRequests'>;
 
@@ -87,13 +98,23 @@ export async function coveringSpend(store: IntentStore, owner: string, taskId: s
   if (!here) return undefined;
   const spends = await store.taskSpendRequests(taskId);
   for (const spend of spends.reverse()) {
-    if (!['approved', 'authorized', 'settled'].includes(spend.status) || spend.resolvedBy !== `user:${owner}`) continue;
-    if (Date.now() - spend.createdAt > SPEND_COVERS_MS || registrable(spend.merchant ?? '') !== here) continue;
+    if (!['approved', 'authorized', 'settled'].includes(spend.status)) continue;
+    const filled = spend.resolvedBy === `user:${owner}` ? undefined : await filledHere(store, spend.id, taskId, here);
+    if (spend.resolvedBy !== `user:${owner}` && !filled) continue;
+    if ((!filled && Date.now() - spend.createdAt > SPEND_COVERS_MS) || registrable(spend.merchant ?? '') !== here) continue;
     if (!totalsFit(totals, spend)) return undefined;
     if (!(await store.kvCompareAndSet(spendUsedKey(spend.id), undefined, JSON.stringify({ taskId, at: Date.now() })))) continue;
     return spend.id;
   }
   return undefined;
+}
+
+/** tavya typed this spend's card into this task's checkout on this registrable site within CHECKOUT_MS. */
+async function filledHere(store: IntentStore, spendId: string, taskId: string, here: string): Promise<boolean> {
+  try {
+    const filled = JSON.parse(await store.kvGet(spendFilledKey(spendId)) ?? 'null') as { taskId?: string; site?: string; at?: number } | null;
+    return !!filled && filled.taskId === taskId && filled.site === here && Date.now() - Number(filled.at ?? 0) < CHECKOUT_MS;
+  } catch { return false; }
 }
 
 /** A total a checkout page shows, as the extension read it (driver.js PAGE_TOTAL). */

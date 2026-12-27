@@ -150,6 +150,8 @@ const ATTACHMENT_SCHEMA = {
   required: ['kind', 'label'],
 };
 /** An ask's attachment: the same fields, described once on update_status (Antigravity's tool budget). */
+/** pause's and escalate_to_human's `tab` (wiki features/browser-extension § Tab links). */
+const TAB_PARAMETER = 'A person_browser page_id: shown as Show tab.';
 const ASK_ATTACHMENT_SCHEMA = {
   type: 'object',
   properties: { kind: { type: 'string', enum: ['open', 'run'] }, label: { type: 'string' }, target: { type: 'string' },
@@ -338,6 +340,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         expires_in_minutes: EXPIRES_PARAMETER,
         replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0").' },
         attachments: { type: 'array', description: `With needs_input: ${ASK_ATTACHMENTS}`, items: ASK_ATTACHMENT_SCHEMA },
+        tab: { type: 'integer', description: TAB_PARAMETER },
       },
     },
   },
@@ -522,25 +525,38 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_payment_card',
     description:
-      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Use the returned request_id within 30 minutes of the grant (or of its approval, however late that came); merchant in request_spend must be the checkout domain.'
-      + ' The number and CVC are typed into the page, never given to you, then masked (masked: true): screenshots show dots and snapshots leave those fields out. Never read the filled fields\' values (e.g. with evaluate_script), and when masked is false take no screenshot of the form: either would put the card in your context.'
-      + ' A separate year field gets two digits when it takes two (maxlength 2, YY). @tab stays on the box a checkout moves focus to by itself once a field is complete.'
-      + ' Only text inputs are filled: choose dropdowns (country, a month/year select) and type a state/region, which the card does not carry, with your browser tools.',
+      'After request_spend returns granted, fill that reserved card into its checkout (merchant = checkout domain) within 30 minutes of the grant or approval.'
+      + ' Your browser: selectors. A person\'s browser (person_browser, provider frames included): uids from its take_snapshot, page_id/person/browser as there.'
+      + ' Number and CVC are typed, never given to you, then masked; never read the fields (evaluate_script), and unless masked take no screenshot of the form.'
+      + ' A separate year field gets 2 digits when it takes two (maxlength 2, YY, exp_year_digits). @tab stays on a box the checkout moved focus to. Only text inputs: pick dropdowns and type a state yourself.',
     parameters: {
       type: 'object',
       properties: {
         request_id: { type: 'string' },
-        number_selector: { type: 'string', description: 'CSS selector, or @focused after you focus an iframe field with the browser tool.' },
-        cvc_selector: { type: 'string', description: 'CSS selector; @tab advances once from the prior field before typing (not when the checkout already moved focus on).' },
-        expiry_selector: { type: 'string', description: 'Combined MM/YY field. Use this or both month/year selectors. @tab advances once from the prior field.' },
+        number_selector: { type: 'string', description: 'CSS selector, or @focused after you focus an iframe field.' },
+        cvc_selector: { type: 'string', description: '@tab advances once from the prior field first.' },
+        expiry_selector: { type: 'string', description: 'MM/YY field, or month and year selectors.' },
         exp_month_selector: { type: 'string' },
         exp_year_selector: { type: 'string' },
-        line1_selector: { type: 'string', description: 'Optional billing street field; filled only when the card carries a billing address.' },
-        city_selector: { type: 'string', description: 'Optional billing city field.' },
-        postal_code_selector: { type: 'string', description: 'Optional billing postal/ZIP field.' },
-        country_selector: { type: 'string', description: 'Optional billing country text field (a country dropdown is not filled).' },
+        line1_selector: { type: 'string', description: 'Billing fields: filled when the card has an address.' },
+        city_selector: { type: 'string' },
+        postal_code_selector: { type: 'string' },
+        country_selector: { type: 'string', description: 'A text field, not a dropdown.' },
+        number_uid: { type: 'string' },
+        cvc_uid: { type: 'string' },
+        expiry_uid: { type: 'string' },
+        exp_month_uid: { type: 'string' },
+        exp_year_uid: { type: 'string' },
+        exp_year_digits: { type: 'number', enum: [2, 4] },
+        line1_uid: { type: 'string' },
+        city_uid: { type: 'string' },
+        postal_code_uid: { type: 'string' },
+        country_uid: { type: 'string' },
+        page_id: { type: 'number' },
+        person: { type: 'string' },
+        browser: { type: 'string', enum: ['extension', 'computer'] },
       },
-      required: ['request_id', 'number_selector', 'cvc_selector'],
+      required: ['request_id'],
     },
   },
   {
@@ -1224,6 +1240,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         headline: HEADLINE_PARAMETER,
         expires_in_minutes: { type: 'number', description: 'As on pause.' },
         attachments: { type: 'array', description: ASK_ATTACHMENTS, items: ASK_ATTACHMENT_SCHEMA },
+        tab: { type: 'integer', description: TAB_PARAMETER },
       },
       required: ['message'],
     },
@@ -1599,7 +1616,8 @@ export const WORLD_TOOL_NAMES = new Set([
   'publish_task_branch', 'import_task_branch', 'refresh_upstream',
   'verify_resource_revision', 'propose_project_resource', 'propose_environment_change',
   // They drive the browser in the world, or its screen.
-  DESKTOP_TOOL_NAME, 'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
+  // fill_credential and fill_payment_card stay: with a uid they type into the person's browser, which needs no computer.
+  DESKTOP_TOOL_NAME, 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
 ]);
 
 /** Every tool a task without a computer has: tavya's platform tools only. */
@@ -1904,13 +1922,24 @@ export function platformToolHandlers(
       try { needsInput = await pauseInput(args); }
       catch (e: any) { return `error: ${e?.message ?? e}`; }
       // Its evidence, saved now from this world (or carried from the question it replaces), goes on the question.
-      if (needsInput && ((args?.attachments !== undefined && args?.attachments !== null) || (args?.replaces !== undefined && args?.replaces !== null))) {
+      const tab = args?.tab !== undefined && args?.tab !== null && args?.tab !== '' ? Number(args.tab) : undefined;
+      if (!needsInput && tab !== undefined) return 'error: tab applies only with needs_input: true';
+      if (needsInput && ((args?.attachments !== undefined && args?.attachments !== null) || (args?.replaces !== undefined && args?.replaces !== null) || tab !== undefined)) {
         try {
           const evidence = await platformRequest('POST', '/api/agent/ask-attachments', {
             ...(args?.attachments !== undefined && args?.attachments !== null ? { attachments: args.attachments } : {}),
+            ...(tab !== undefined ? { tab } : {}),
             ...(args?.replaces ? { replaces: String(args.replaces) } : {}) }) as { attachments?: AskAttachment[] } | undefined;
           if (evidence?.attachments?.length) needsInput = { ...needsInput, attachments: evidence.attachments };
         } catch (e: any) { return `error: ${e?.message ?? e}`; }
+      }
+      // Its links to the task's tabs, resolved (wiki features/browser-extension § Tab links): told now, it can still fix them.
+      let tabNote = '';
+      if (needsInput?.message?.includes('#tab-')) {
+        const resolved = await platformRequest('POST', '/api/agent/tab-links', { text: needsInput.message })
+          .catch(() => undefined) as { text?: string; notes?: string[] } | undefined;
+        if (typeof resolved?.text === 'string') needsInput = { ...needsInput, message: resolved.text };
+        if (resolved?.notes?.length) tabNote = ` ${resolved.notes.join(' ')}`;
       }
       // The question it replaces is closed first: a wrong id stops the pause, saying which are open.
       if (args?.replaces !== undefined && args?.replaces !== null) {
@@ -1934,8 +1963,8 @@ export function platformToolHandlers(
           ?? 'whoever answers this task\'s questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience)';
         const question = needsInput.message ? '' : ': your reply is the question';
         return withdrawn + (minutes === undefined
-          ? `Asking ${who}. End your turn now${question}; you will be resumed with their answer. ${REPLY_ONCE}`
-          : `Asking ${who}. End your turn now${question}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes!)} min to carry on without it. ${REPLY_ONCE}`);
+          ? `Asking ${who}. End your turn now${question}; you will be resumed with their answer. ${REPLY_ONCE}${tabNote}`
+          : `Asking ${who}. End your turn now${question}; you will be resumed with their answer, ${jobs.length ? `when ${jobs.join(', ')} ${jobs.length > 1 ? 'finish' : 'finishes'}, ` : ''}or after ${Math.round(minutes!)} min to carry on without it. ${REPLY_ONCE}${tabNote}`);
       }
       // pramana#22: an agent paused, then ended its turn with two questions that showed nobody Needs input.
       // krmax#752 left the reply to reach nobody; pramana#231: it reaches the people it answers, as news.
@@ -2020,6 +2049,22 @@ export function platformToolHandlers(
       return JSON.stringify(r);
     },
     async fill_payment_card(args) {
+      const uids = { number: args?.number_uid, cvc: args?.cvc_uid, expiry: args?.expiry_uid, expMonth: args?.exp_month_uid, expYear: args?.exp_year_uid,
+        line1: args?.line1_uid, city: args?.city_uid, postalCode: args?.postal_code_uid, country: args?.country_uid };
+      const byUid = Object.values(uids).some((uid) => uid !== undefined && uid !== null && uid !== '');
+      const bySelector = ['number_selector', 'cvc_selector', 'expiry_selector', 'exp_month_selector', 'exp_year_selector']
+        .some((key) => args?.[key] !== undefined && args?.[key] !== null && args?.[key] !== '');
+      if (byUid && bySelector) throw new Error('give selectors (your own browser) or uids (a person’s browser, from person_browser take_snapshot), not both');
+      if (!byUid && isComputerless(world?.handle?.kind))
+        return JSON.stringify({ status: 'refused', code: 'bad_request', reason: `${NO_COMPUTER_MESSAGE} Give uids: a card field in the person’s browser (person_browser take_snapshot).` });
+      // A person's browser: tavya types it there, server-side (wiki features/payments § Paying in a person's browser).
+      if (byUid) {
+        return JSON.stringify(await platformRequest('POST', `/api/payments/requests/${encodeURIComponent(String(args?.request_id ?? ''))}/fill`, {
+          fields: Object.fromEntries(Object.entries(uids).filter(([, uid]) => uid !== undefined && uid !== null && uid !== '').map(([name, uid]) => [name, String(uid)])),
+          ...(args?.exp_year_digits !== undefined ? { exp_year_digits: Number(args.exp_year_digits) } : {}),
+          ...(args?.page_id !== undefined ? { page_id: args.page_id } : {}), ...(args?.person ? { person: args.person } : {}), ...(args?.browser ? { browser: args.browser } : {}) }));
+      }
+      if (!args?.number_selector || !args?.cvc_selector) throw new Error('give number_selector and cvc_selector (your own browser), or number_uid and cvc_uid (a person’s browser)');
       if (!ctx.fillPaymentCard) throw new Error('secure payment-card fill is unavailable');
       return JSON.stringify(await ctx.fillPaymentCard({
         requestId: String(args?.request_id ?? ''),
@@ -2075,6 +2120,8 @@ export function platformToolHandlers(
       return JSON.stringify(r);
     },
     async fill_credential(args) {
+      if ((args?.uid === undefined || args?.uid === null || args?.uid === '') && isComputerless(world?.handle?.kind))
+        return JSON.stringify({ status: 'refused', code: 'bad_request', reason: `${NO_COMPUTER_MESSAGE} Give a uid: a field in the person’s browser (person_browser take_snapshot).` });
       return JSON.stringify(await platformRequest('POST', '/api/vault/fill', {
         itemId: args?.item_id, domain: args?.domain, field: args?.field,
         ...(args?.uid !== undefined ? { uid: String(args.uid), page_id: args?.page_id, person: args?.person, browser: args?.browser } : { selector: String(args?.selector ?? '') }),
@@ -2546,6 +2593,7 @@ export function platformToolHandlers(
         ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(args?.replaces ? { replaces: String(args.replaces) } : {}),
         ...(args?.attachments !== undefined ? { attachments: args.attachments } : {}),
+        ...(args?.tab !== undefined && args?.tab !== null ? { tab: Number(args.tab) } : {}),
         ...(args?.expires_in_minutes !== undefined ? { expiresInMinutes: args.expires_in_minutes } : {}),
       }));
     },

@@ -208,6 +208,48 @@ describe.each((POSTGRES_URL ? ['sqlite', 'postgres'] : ['sqlite']) as Backend[])
   });
 });
 
+describe.each((POSTGRES_URL ? ['sqlite', 'postgres'] : ['sqlite']) as Backend[])('links to a task’s tabs (%s)', (name) => {
+  beforeAll(() => { backend = name; });
+
+  // #1812: admin-docs #12's link to its Tello tab showed its owner nothing. What an agent writes is resolved as it is
+  // saved: a tab of its own that is open stays its Show tab link; anything else is plain text, and the agent is told.
+  it('pause’s tab is its Show tab button; its words, escalate_to_human’s and a Status item’s are resolved', async () => {
+    const f = await fixture();
+    await f.store.kvSet(`person-browser:pages:owner:${f.task.id}`, JSON.stringify([
+      { kind: 'computer', device: 'thinkpad', browser: 'tavya’s browser on ThinkPad', page: 1, title: 'Checkout | Tello', site: 'tello.com', at: Date.now() }]));
+    const tabs = await (await f.request(f.agentToken, '/api/agent/tabs')).json() as any;
+    const address = String(tabs.tabs[0].link).replace(/#tab-1$/, '');
+    expect(tabs.tabs).toEqual([{ page: 1, title: 'Checkout | Tello', site: 'tello.com', link: `${address}#tab-1`, show_tab: `[Checkout | Tello](${address}#tab-1)` }]);
+    let waited: any;
+    const handlers = platformToolHandlers(f.world, { taskId: f.task.id,
+      requestWait: async (wait: any) => { waited = wait; return {}; },
+      platformRequest: async (method: string, url: string, body?: unknown) => {
+        const response = await f.request(f.agentToken, url, method === 'POST' ? body ?? {} : undefined);
+        const value = await response.json() as any;
+        if (!response.ok) throw new Error(value.error);
+        return value;
+      } } as any);
+    // As #12 wrote it (its page 1), and its `tab`.
+    const said = `Please open [Tello checkout](${address}#tab-1), enter card ending 8390 privately and click **Finalize Order** once if the total is still **$6.85**.`;
+    const answer = await handlers.pause!({ needs_input: true, message: said, tab: 1 });
+    expect(answer).not.toMatch(/plain text/);
+    expect(waited.needsInput).toMatchObject({ message: said, attachments: [{ kind: 'open', label: 'Checkout | Tello', target: `${address}#tab-1` }] });
+    // A tab it does not have: the pause is refused, naming the ones it has; a link to one is plain text, and it is told now.
+    expect(await handlers.pause!({ needs_input: true, message: 'Pay there', tab: 4 })).toMatch(/tab 4 is not one of this task's open tabs: its open tabs are 1 \(Checkout \| Tello\)/);
+    const stale = await handlers.pause!({ needs_input: true, message: 'Pay in [the tab](#tab-4) please' });
+    expect(waited.needsInput.message).toBe('Pay in the tab please');
+    expect(stale).toContain(`names tab 4, which is not open, so it shows as plain text; this task's open tab is [Checkout | Tello](${address}#tab-1)`);
+    // A Status item's body, as the agent writes it.
+    const { item } = await f.api.addTodo(f.agentToken, f.task.id, { id: 'pay', section: 'work', title: 'Pay for the SIM', body: 'Waiting in #tab-1; old [one](#tab-9)' });
+    expect(item.body).toBe(`Waiting in [Checkout | Tello](${address}#tab-1); old one`);
+    expect(await f.store.kvGet(`tab-notice:${f.task.id}:do`)).toContain('names tab 9');
+    // People's own words are theirs: never rewritten.
+    const owner = await f.tokenFor('user:owner');
+    const mine = await f.api.addTodo(owner, f.task.id, { id: 'mine', section: 'info', title: 'Note', body: 'see #tab-9' });
+    expect(mine.item.body).toBe('see #tab-9');
+  });
+});
+
 describe.each((POSTGRES_URL ? ['sqlite', 'postgres'] : ['sqlite']) as Backend[])('Artifacts on the Status card (%s)', (name) => {
   beforeAll(() => { backend = name; });
 
