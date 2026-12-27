@@ -350,9 +350,11 @@ describe('platform MCP server (capability-checked tool calls)', () => {
     await store.setWorldState(await store.registerWorld({ ...replaced, generation: undefined }, project.id), 'released');
     await world({ funding: 'managed' });
     const own = await world();
-    const refused: any = await client.callTool({ name: 'disconnect_world_provider', arguments: { organizationId: organization.id, provider: 'e2b' } });
-    expect(refused.isError).toBe(true);
-    expect(refused.content[0].text).toContain('1 task world(s) still use e2b');
+    // With one still on it, it stops taking new computers and waits for that one (#1778).
+    const draining: any = await client.callTool({ name: 'disconnect_world_provider', arguments: { organizationId: organization.id, provider: 'e2b' } });
+    expect(draining.isError).toBeFalsy();
+    expect(JSON.parse(draining.content[0].text)).toEqual({ deleted: false, disconnecting: true, worlds: 1 });
+    expect(await store.getWorldProviderConnection(organization.id, 'e2b')).toMatchObject({ enabled: false });
     await store.setWorldState(own, 'hibernated');
     const removed: any = await client.callTool({ name: 'disconnect_world_provider', arguments: { organizationId: organization.id, provider: 'e2b' } });
     expect(JSON.parse(removed.content[0].text)).toEqual({ deleted: true });

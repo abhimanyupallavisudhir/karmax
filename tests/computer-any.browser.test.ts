@@ -30,11 +30,11 @@ it('offers Any first, with what it reaches, its largest sizes and a region', asy
   // …and None last: no computer (wiki features/computerless-tasks).
   expect(await block.locator('.cf-provider option').allTextContents()).toEqual(['Any', 'E2B', 'Hetzner', 'AWS', 'None']);
   expect(await block.locator('.cf-provider').inputValue()).toBe('any');
-  // What Any reaches is one hover away, the organization's own account first.
+  // What Any reaches is one hover away, the organization's own account listed first.
   const reach = block.locator('.cf-reach');
   expect(await reach.isVisible()).toBe(true);
   expect(await reach.locator('[title]').getAttribute('title'))
-    .toBe('Any: E2B (yours), Hetzner, AWS. Runs on the first that fits and has room: your own accounts first, then the cheapest. A full one gives way to the next.');
+    .toBe('Any: E2B (yours), Hetzner, AWS. Runs on the cheapest that fits and has room, counting what your own accounts bill you; one set to Always use first goes first. A full one gives way to the next.');
   // Sizes reach the largest any account allows, and say which.
   expect(await block.locator('.cf-cpu').getAttribute('max')).toBe('16');
   expect(await block.locator('.cf-disk').getAttribute('max')).toBe('2048');

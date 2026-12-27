@@ -2464,13 +2464,13 @@ const COMPUTER_REGION_LABELS = { eu: 'EU', us: 'US' };
 // choose among — the organization's own, and the managed compute it may use.
 const computerReach = () => (S.worldProviderConnections || [])
   .filter((c) => c.enabled && c.credentialConfigured && CLOUD_COMPUTERS.includes(c.provider));
-// "E2B (yours), Hetzner, AWS": what Any can reach, own accounts first.
+// "E2B (yours), Hetzner, AWS": what Any can reach, own accounts listed first.
 function computerReachText(reach = computerReach()) {
   const names = [...reach].sort((a, b) => Number(!!a.managed) - Number(!!b.managed))
     .map((c) => `${COMPUTER_PROVIDER_LABELS[c.provider] || c.provider}${c.managed ? '' : ' (yours)'}`);
   return names.length ? names.join(', ') : 'nothing yet: connect a computer in Settings → Infrastructure';
 }
-const ANY_TIP = 'Runs on the first that fits and has room: your own accounts first, then the cheapest. A full one gives way to the next.';
+const ANY_TIP = 'Runs on the cheapest that fits and has room, counting what your own accounts bill you; one set to Always use first goes first. A full one gives way to the next.';
 // What a machine gets when the Computer asks for nothing more (disk is total GB).
 const COMPUTER_DEFAULTS = { e2b: { cpu: 2, memoryMb: 2048, diskGb: 22 }, daytona: { cpu: 2, memoryMb: 4096, diskGb: 8 },
   fly: { cpu: 2, memoryMb: 2048, diskGb: 20 }, hetzner: { cpu: 2, memoryMb: 2048, diskGb: 20 }, aws: { cpu: 2, memoryMb: 2048, diskGb: 20 },
@@ -2745,8 +2745,9 @@ function computerQuoteQuery(box) {
 // The line and its tip for a route; null when there is nothing to show (no computer, this machine).
 function computerQuoteView(route) {
   if (!route || route.reason === 'no computer' || route.reason === 'this machine') return null;
+  // Yours at what its bill grows by, tavya's at what it takes from credits: what "cheapest" compared.
   const others = (list, cost) => list.map((option) => `${quoteName(option)}${cost && option.priceMicrosPerHour != null
-    ? ` ${option.funding === 'own' ? '(yours)' : hourlyPrice(option.priceMicrosPerHour)}` : ` (${option.reason})`}`).join(', ');
+    ? ` ${option.funding === 'own' ? `${option.listMicrosPerHour ? `${hourlyPrice(option.listMicrosPerHour)} ` : ''}(yours)` : hourlyPrice(option.priceMicrosPerHour)}` : ` (${option.reason})`}`).join(', ');
   const cantUse = route.rejected?.length ? `Can’t use: ${others(route.rejected, false)}.` : '';
   if (!route.quote) return { text: route.minimumMicrosPerHour != null ? `Max price too low · needs ${hourlyPrice(route.minimumMicrosPerHour)}` : 'No computer fits',
     state: 'unfit', tip: route.reason };
@@ -28862,7 +28863,7 @@ function insightRoutingHtml(data) {
     routing.fellOver ? `<span title="${esc(`A cheaper account had no room, so the next took it: ${routing.full.map((f) => `${insProvider(f.provider)} full ${f.count}×`).join(', ')}`)}">${routing.fellOver} fell over</span>` : '',
     routing.unplaced ? `<span class="warn" title="Every account was full: the task waited for a machine">${routing.unplaced} waited</span>` : '',
   ].filter(Boolean).join(' · ');
-  return `<section class="card ins-card ins-routing"><div class="ins-card-h"><span title="Tasks whose computer is Any: tavya picks the first account that fits and has room, your own before managed, cheapest first">Where Any ran</span>
+  return `<section class="card ins-card ins-routing"><div class="ins-card-h"><span title="Tasks whose computer is Any: tavya picks the cheapest account that fits and has room; your own set to Always use first goes first">Where Any ran</span>
     <b class="ins-count">${routing.total}</b></div>${rows}${notes ? `<div class="ins-foot">${notes}</div>` : ''}</section>`;
 }
 
@@ -47299,6 +47300,7 @@ function computerKeyValue(overlay) {
 function computerConnectionState(connection) {
   if (!connection) return { label: 'Not connected', tone: '' };
   if (connection.managed) return { label: 'Included', tone: 'done' };
+  if (connection.disconnecting) return { label: 'Disconnecting', tone: '' };
   if (!connection.enabled) return { label: 'Off', tone: '' };
   if (connection.status === 'ready') return { label: 'Connected', tone: 'done' };
   return { label: connection.status === 'error' ? 'Failing' : 'Unverified', tone: 'failed' };
@@ -47331,6 +47333,13 @@ function heldComputerRow(held) {
       : held.releasable ? '<button class="btn sm computer-free" type="button" title="Delete its machine and disk now. Its files are saved and come back if it runs again; installed packages and running programs do not.">Free</button>' : ''}
   </div>`;
 }
+// "Always use first" on an own account (wiki features/compute-routing): on,
+// Any tries it before cheaper computers; off, it competes on price.
+function computerFirstSwitch(connection) {
+  const tip = `Use this account before cheaper computers. Off: tasks run on the cheapest computer that fits, yours or ${siteName()}’s.`;
+  return `<label class="switch computer-first" title="${esc(tip)}"><input class="computer-first-toggle" type="checkbox" ${connection.alwaysFirst ? 'checked' : ''}
+    aria-label="${esc(`Always use first. ${tip}`)}">Always use first</label>`;
+}
 // The first row: what provider "Any" (the default) can choose among.
 function computerAnyRow(connections) {
   const reach = connections.filter((c) => c.enabled && c.credentialConfigured && CLOUD_COMPUTERS.includes(c.provider));
@@ -47360,16 +47369,17 @@ function computersMarkup(connections, held = []) {
     const mine = held.filter((computer) => computer.provider === id);
     return `<div class="computer-provider" data-provider="${id}"><b>${esc(info.name)}</b>
       <span class="chip ${state.tone}"${connection?.managed ? ` title="${esc(`Runs on ${siteName()}’s ${info.name} account, charged to this organization’s monthly compute (Plan & billing). Connect your own account to use it instead.`)}"`
+        : connection?.disconnecting ? ` title="${esc(`Takes no new tasks. It disconnects by itself once the tasks still on it are done${mine.length ? ` (${mine.length})` : ''}.`)}"`
         : included ? ` title="${esc(`New computers run on ${siteName()}’s ${info.name} account, charged to this organization’s monthly compute. Ones already on yours stay there until their tasks end.`)}"`
         : connection?.lastError ? ` title="${esc(connection.lastError)}"` : ''}>${esc(state.label)}</span>
       ${connection?.limits ? computerLimitsSummary(id, connection.limits) : ''}
       ${connection?.features?.internet === 'basic' ? `<span class="chip computer-basic" title="${esc('Reaches package registries, Git hosts, AI and cloud APIs only, and takes no allowlist. Any runs only tasks whose Outbound network says basic internet is enough here.')}">Basic internet</span>` : ''}
       ${mine.length ? `<button class="chip computer-held-toggle" type="button" aria-expanded="false" title="Tasks holding a machine or disk here">${mine.length} in use</button>` : ''}
-      <span class="label-row-fill"></span>
+      <span class="computer-actions">${connection && !connection.managed && connection.enabled ? computerFirstSwitch(connection) : ''}
       ${connection?.managed ? `<button class="btn sm ghost computer-connect" type="button" title="Use your own ${esc(info.name)} account instead">Use own account</button>`
       : connection ? `<button class="icon-btn computer-edit" type="button" title="Edit ${esc(info.name)}" aria-label="Edit ${esc(info.name)}">✎</button>
         <button class="btn sm computer-test" type="button">Test</button>`
-      : `<button class="btn sm computer-connect" type="button">Connect</button>`}</div>
+      : `<button class="btn sm computer-connect" type="button">Connect</button>`}</span></div>
       ${mine.length ? `<div class="computer-held" data-held-provider="${id}" hidden>${mine.map(heldComputerRow).join('')}</div>` : ''}`;
   }).join('')}${connectedIds.length ? '' : '<div class="setting-muted">No computers connected</div>'}${menu}</div>`;
 }
@@ -47410,6 +47420,12 @@ async function hydrateComputers(box, organizationId) {
     (row.matches('.computer-connect') ? row : row.querySelector('.computer-connect'))?.addEventListener('click', () => {
       row.closest('details.computer-add')?.removeAttribute('open');
       open();
+    });
+    row.querySelector('.computer-first-toggle')?.addEventListener('change', async (event) => {
+      const input = event.currentTarget; input.disabled = true;
+      try { await api(`/api/organizations/${encodeURIComponent(organizationId)}/world-providers/${provider}`, { method: 'PATCH', body: JSON.stringify({ alwaysFirst: input.checked }) }); }
+      catch (error) { input.checked = !input.checked; toast(error.message, true); }
+      input.disabled = false;
     });
     row.querySelector('.computer-test')?.addEventListener('click', async (event) => {
       const button = event.currentTarget; button.disabled = true;
@@ -47485,8 +47501,12 @@ function openComputerDialog(provider, connection, organizationId, onSaved, { man
     await onSaved?.();
   });
   overlay.querySelector('.computer-disconnect')?.addEventListener('click', async () => {
-    if (!confirm(managed ? `Remove ${siteName()}’s ${info.name} account? Organizations then need their own.` : `Disconnect ${info.name}? Tasks running on it must finish or be removed first.`)) return;
-    try { await api(base, { method: 'DELETE' }); close(); await onSaved?.(); }
+    if (!confirm(managed ? `Remove ${siteName()}’s ${info.name} account? Organizations then need their own.` : `Disconnect ${info.name}? New tasks stop using it now; tasks on it keep running, and it disconnects once they are done.`)) return;
+    try {
+      const result = await api(base, { method: 'DELETE' });
+      if (result?.disconnecting) toast(`${info.name} takes no new tasks; it disconnects once the ${result.worlds} on it ${result.worlds === 1 ? 'is' : 'are'} done`);
+      close(); await onSaved?.();
+    }
     catch (error) { toast(error.message, true); }
   });
   document.body.appendChild(overlay); document.addEventListener('keydown', keydown);

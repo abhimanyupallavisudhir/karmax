@@ -162,7 +162,7 @@ export interface PlatformOps {
   computerRoute(projectId: string, computer?: Record<string, unknown>): Promise<unknown>;
   connectWorldProvider(a: { organizationId: string; provider: CloudWorldProvider; apiKey?: string;
     name?: string; template?: string; snapshot?: string; image?: string; desktopTemplate?: string;
-    desktopSnapshot?: string; desktopImage?: string; apiUrl?: string; target?: string; region?: string; organization?: string }): Promise<unknown>;
+    desktopSnapshot?: string; desktopImage?: string; apiUrl?: string; target?: string; region?: string; organization?: string; alwaysFirst?: boolean }): Promise<unknown>;
   testWorldProvider(organizationId: string, provider: CloudWorldProvider): Promise<unknown>;
   disconnectWorldProvider(organizationId: string, provider: CloudWorldProvider): Promise<unknown>;
   getExecutionPolicy(organizationId: string, projectId?: string): Promise<unknown>;
@@ -268,6 +268,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
       config: { template: a.template, snapshot: a.snapshot, image: a.image,
         desktopTemplate: a.desktopTemplate, desktopSnapshot: a.desktopSnapshot, desktopImage: a.desktopImage,
         apiUrl: a.apiUrl, target: a.target, region: a.region, organization: a.organization },
+      ...(typeof a.alwaysFirst === 'boolean' ? { alwaysFirst: a.alwaysFirst } : {}),
     }))),
     testWorldProvider: (organizationId, provider) => api.testWorldProviderConnection(getToken(), organizationId, provider),
     disconnectWorldProvider: async (organizationId, provider) => Promise.resolve((await api.deleteWorldProviderConnection(getToken(), organizationId, provider))),
@@ -420,7 +421,8 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
       method: 'PUT', body: JSON.stringify({ apiKey: a.apiKey, name: a.name,
         config: { template: a.template, snapshot: a.snapshot, image: a.image,
           desktopTemplate: a.desktopTemplate, desktopSnapshot: a.desktopSnapshot, desktopImage: a.desktopImage,
-          apiUrl: a.apiUrl, target: a.target } }),
+          apiUrl: a.apiUrl, target: a.target },
+        ...(typeof a.alwaysFirst === 'boolean' ? { alwaysFirst: a.alwaysFirst } : {}) }),
     }),
     testWorldProvider: (organizationId, provider) => req(`/api/organizations/${organizationId}/world-providers/${provider}/test`, { method: 'POST', body: '{}' }),
     disconnectWorldProvider: (organizationId, provider) => req(`/api/organizations/${organizationId}/world-providers/${provider}`, { method: 'DELETE' }),
@@ -560,6 +562,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         apiUrl: z.string().url().optional(), target: z.string().optional(),
         region: z.string().optional().describe('Fly.io region (fra) or Hetzner location (fsn1).'),
         organization: z.string().optional().describe('Fly.io organization slug (default personal).'),
+        alwaysFirst: z.boolean().optional().describe('Always use first: provider "Any" tries this account before cheaper computers. Off (a new connection\'s default), it competes on price.'),
       },
     },
     async (a) => wrap(async () => (await ops.connectWorldProvider(a))),
@@ -571,7 +574,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   );
   server.registerTool(
     'disconnect_world_provider',
-    { description: 'Remove an organization cloud provider credential after all worlds using it are gone.', inputSchema: { organizationId: z.string(), provider: z.enum(CLOUD_WORLD_PROVIDERS) } },
+    { description: 'Disconnect an organization cloud provider: at once with no task computer on it; otherwise it takes no new computers and is removed by itself once the last is gone.', inputSchema: { organizationId: z.string(), provider: z.enum(CLOUD_WORLD_PROVIDERS) } },
     async (a) => wrap(async () => (await ops.disconnectWorldProvider(a.organizationId, a.provider))),
   );
   server.registerTool(
