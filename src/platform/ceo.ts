@@ -53,6 +53,17 @@ async function live(store: Pick<Store, 'kvGet'>, task: TaskRecord | undefined): 
   return !!task && task.lastView?.status !== 'cancelled' && !(await store.kvGet(retiredCeoKey(task.id)));
 }
 
+/** The CEO recorded for a project, read without writing anything (a page's
+ * read must never write): the sidebar links the organization's CEO by it. A
+ * project whose legacy co-ordinator was never recorded has none here until
+ * projectCeo (at boot, ensureEveryCeo) records it. */
+export async function recordedCeo(store: Pick<Store, 'kvGet' | 'getTask'>, projectId: string): Promise<TaskRecord | undefined> {
+  const recorded = await store.kvGet(CEO_KEY(projectId));
+  if (!recorded || recorded.startsWith('creating:')) return undefined;
+  const task = await store.getTask(recorded);
+  return (await live(store, task)) && task!.projectId === projectId ? task : undefined;
+}
+
 /** The project's CEO, if it has one: the recorded one, else (projects made
  * autonomous before CEOs) the co-ordinator its autonomy started, which is then
  * recorded and given the CEO's name. A cancelled (retired) or deleted CEO is none. */

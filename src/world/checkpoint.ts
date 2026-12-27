@@ -26,7 +26,7 @@ import { activateProjectRuntime, selectProjectEnvironment, snapshotProjectRuntim
 import { destroyWorldServices } from './services.js';
 import { RunnerPoolService } from './runners.js';
 import { leaseWaitDeadline } from './machine-wait.js';
-import { capacityCause, type ComputeRouter } from './compute-router.js';
+import { capacityCause, customerCost, type ComputeRouter } from './compute-router.js';
 import { sameRepository } from './repository-identity.js';
 import { clearCheckpointStale } from './checkpoint-staleness.js';
 import { ChunkedCheckpointStore, CheckpointRefusedError, formatBytes, type CaptureEntry } from './checkpoint-chunks.js';
@@ -503,7 +503,8 @@ export class WorldCheckpointService {
 
   /**
    * Where this parked world's task would run for at most half of what an
-   * hour of it costs where it is (list prices, computer-limits.ts), when its
+   * hour of it costs the organization where it is (compute-router.ts
+   * customerCost: its own account's list price, tavya's at its price), when its
    * Computer says "Any" and that account fits it and has room now; else
    * undefined. A task routed to a dearer provider because the cheapest was
    * full stays there while its world parks and wakes in place; this is what
@@ -522,13 +523,19 @@ export class WorldCheckpointService {
       { taskId: handle.id, worldId: handle.id, peek: true }, routing.autoNeeds);
     const best = route.candidates[0];
     if (!best || best.provider === handle.kind || best.doubt || best.priceMicrosPerHour == null) return undefined;
-    // The organization's own account is its choice of what to pay: never left for tavya's.
-    if (handle.meta?.funding !== 'managed' && best.funding === 'managed') return undefined;
+    const funding = handle.meta?.funding === 'managed' ? 'managed' as const : 'own' as const;
+    // An own account set to "Always use first" is the organization's choice of
+    // what to pay: never left. One that competes on price is left like any
+    // other (#1778; until then no own account ever was), as is one turned off.
+    const here = route.candidates.find((candidate) => candidate.provider === handle.kind && candidate.funding === funding);
+    if (here?.first) return undefined;
+    // Both at what an hour costs the organization (compute-router.ts customerCost).
+    const pricing = await this.router.pricing(routing.organizationId);
     const machine = (handle.meta?.machine ?? handle.meta?.computer ?? {}) as { cpu?: number; memoryMb?: number; diskGb?: number };
-    const current = route.candidates.find((candidate) => candidate.provider === handle.kind)?.priceMicrosPerHour
-      ?? listPriceMicrosPerHour(handle.kind, machine);
-    if (current == null || best.priceMicrosPerHour * 2 > current) return undefined;
-    return { provider: best.provider, priceMicrosPerHour: best.priceMicrosPerHour, currentMicrosPerHour: current };
+    const current = customerCost(here ?? { funding, priceMicrosPerHour: listPriceMicrosPerHour(handle.kind, machine) }, pricing);
+    const price = customerCost(best, pricing)!;
+    if (current == null || price * 2 > current) return undefined;
+    return { provider: best.provider, priceMicrosPerHour: price, currentMicrosPerHour: current };
   }
 
   /** Tell the agent something about its world on its next turn, once. */

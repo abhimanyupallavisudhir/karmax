@@ -58,6 +58,7 @@ describe('managed compute API', () => {
     tokenFor.reader = (await tokens.mintPrincipal('user:reader', ['settings:read'])).token;
     tokenFor.god = (await tokens.mintPrincipal('user:god', ['*'])).token;
     tokenFor.tenantOwner = (await tokens.mintPrincipal('user:owner', ORGANIZATION_GRANT_CEILING, undefined, undefined, tenant.id)).token;
+    tokenFor.tenantMember = (await tokens.mintPrincipal('user:member', ['organization:read'], undefined, undefined, tenant.id)).token;
   }, 30_000);
   afterAll(async () => { await close?.(); fs.rmSync(home, { recursive: true, force: true }); });
 
@@ -130,10 +131,11 @@ describe('managed compute API', () => {
       grants: [expect.objectContaining({ id: 'topup_report', kind: 'manual', packs: 2, creditMicros: 20_000_000, expiresAt: settledAt + 365 * 86_400_000 })] })]);
   });
 
-  // An organization that moved to managed compute must be able to delete its own
-  // connection: only the current generation of a world its own account still runs
-  // counts, not superseded generations nor worlds made on managed compute.
-  it('refuses to delete an own connection only while a current own world uses it', async () => {
+  // Disconnect never strands work (#1778): while a current world of its own
+  // runs on the account, it only stops taking new ones and finishes by itself
+  // once they are gone. Superseded generations, hibernated worlds and worlds
+  // made on managed compute never hold it.
+  it('disconnects an own connection at once when no current own world uses it, and drains it otherwise', async () => {
     expect((await call(tokenFor.tenantOwner!, 'PUT', `/api/organizations/${organizationId}/world-providers/e2b`, { apiKey: 'own' })).status).toBe(200);
     const project = await store.createProject('Worlds', {}, organizationId);
     const task = (title: string) => store.createTask({ projectId: project.id, title, workflow: 'software-dev', workflowVersion: '1.26.0', params: { prompt: title } });
@@ -143,12 +145,40 @@ describe('managed compute API', () => {
     await store.setWorldState(await store.registerWorld({ ...replaced, generation: undefined }, project.id), 'hibernated');
     await world({ funding: 'managed' });
     const own = await store.registerWorld({ ...(await world()), generation: undefined }, project.id);
-    const refused = await call(tokenFor.tenantOwner!, 'DELETE', `/api/organizations/${organizationId}/world-providers/e2b`);
-    expect(refused.status).toBe(409);
-    expect(await refused.json()).toEqual({ error: '1 task world(s) still use e2b; finish or delete them first' });
+    // A member who may only read the organization may not.
+    expect((await call(tokenFor.tenantMember!, 'DELETE', `/api/organizations/${organizationId}/world-providers/e2b`)).status).toBe(403);
+    const draining = await call(tokenFor.tenantOwner!, 'DELETE', `/api/organizations/${organizationId}/world-providers/e2b`);
+    expect(draining.status).toBe(200);
+    expect(await draining.json()).toEqual({ deleted: false, disconnecting: true, worlds: 1 });
+    // Off for new computers, its key kept for the one still on it.
+    const listed = await (await call(tokenFor.tenantOwner!, 'GET', `/api/organizations/${organizationId}/world-providers`)).json() as any[];
+    expect(listed.find((value) => value.provider === 'e2b' && !value.managed)).toMatchObject({ enabled: false, disconnecting: true, credentialConfigured: true });
+    // Asked again, still waiting: nothing changes.
+    expect(await (await call(tokenFor.tenantOwner!, 'DELETE', `/api/organizations/${organizationId}/world-providers/e2b`)).json())
+      .toEqual({ deleted: false, disconnecting: true, worlds: 1 });
     await store.setWorldState(own, 'released');
     const deleted = await call(tokenFor.tenantOwner!, 'DELETE', `/api/organizations/${organizationId}/world-providers/e2b`);
     expect(deleted.status).toBe(200);
     expect(await deleted.json()).toEqual({ deleted: true });
+  });
+
+  it('sets "Always use first" on an own connection without a new key or test; only an organization editor may', async () => {
+    const route = `/api/organizations/${organizationId}/world-providers/daytona`;
+    expect(routeCapability('PATCH', route)).toBe('organization:edit');
+    // Not connected yet: nothing to set.
+    expect((await call(tokenFor.tenantOwner!, 'PATCH', route, { alwaysFirst: true })).status).toBe(404);
+    // A new connection competes on price.
+    const made = await (await call(tokenFor.tenantOwner!, 'PUT', route, { apiKey: 'own' })).json();
+    expect(made).toMatchObject({ provider: 'daytona', alwaysFirst: false });
+    expect((await call(tokenFor.tenantOwner!, 'POST', `${route}/test`)).status).toBe(200);
+    expect((await call(tokenFor.tenantMember!, 'PATCH', route, { alwaysFirst: true })).status).toBe(403);
+    expect((await call(tokenFor.tenantOwner!, 'PATCH', route, { alwaysFirst: 'yes' })).status).toBe(400);
+    const on = await call(tokenFor.tenantOwner!, 'PATCH', route, { alwaysFirst: true });
+    expect(on.status).toBe(200);
+    // Its tested state stands: a switch is not a new key.
+    expect(await on.json()).toMatchObject({ alwaysFirst: true, status: 'ready', enabled: true, credentialConfigured: true });
+    // A later edit that leaves it out keeps it.
+    expect(await (await call(tokenFor.tenantOwner!, 'PUT', route, { config: { target: 'eu' } })).json()).toMatchObject({ alwaysFirst: true });
+    expect(await (await call(tokenFor.tenantOwner!, 'PATCH', route, { alwaysFirst: false })).json()).toMatchObject({ alwaysFirst: false });
   });
 });

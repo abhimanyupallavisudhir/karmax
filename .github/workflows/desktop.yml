@@ -728,11 +728,19 @@ jobs:
         if: needs.mac.outputs.publishable != 'true'
         run: echo "::notice title=No Mac files::This release has no Mac files (the Mac build was skipped, unsigned or not notarized)."
       # The direct-download installer and its update feed (latest.yml). Unsigned until a certificate exists: SmartScreen
-      # warns on it (desktop/README.md § Windows signing). The MSIX is not released here: it goes to the Store.
+      # warns on it (desktop/README.md § Windows signing).
       - name: Windows files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tavya-desktop-windows
+          path: assets
+      # The Store package (tavya-<version>-x64.appx), kept with the release it was built for so whoever submits it to
+      # Partner Center takes exactly these bytes (desktop/store/microsoft-store.md § Checklist). Unsigned: Windows will
+      # not install it outside the Store, and tavya.io/download never links it (src/gateway/desktop-downloads.ts).
+      - name: Store package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tavya-desktop-msix
           path: assets
       - name: Unsigned Windows installer
         if: needs.windows.outputs.signed != 'true'

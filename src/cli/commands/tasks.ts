@@ -153,7 +153,7 @@ export function computerFlags(flags: Record<string, any>): Record<string, unknow
 
 /** The computer quote (GET …/computer-route), as `task new --dry-run` prints it. */
 interface ComputerQuote { provider: string; funding?: string; machine?: { cpu: number; memoryMb: number; diskGb: number };
-  priceMicrosPerHour?: number; reason: string; waits?: boolean; next?: Array<{ provider: string; priceMicrosPerHour?: number }> }
+  priceMicrosPerHour?: number; listMicrosPerHour?: number; reason: string; waits?: boolean; next?: Array<{ provider: string; priceMicrosPerHour?: number }> }
 
 const PROVIDER_NAMES: Record<string, string> = { e2b: 'E2B', daytona: 'Daytona', fly: 'Fly.io', hetzner: 'Hetzner', aws: 'AWS', gcp: 'Google Cloud',
   agent37: 'Agent37', any: 'Any', none: 'No computer', worktree: 'This machine', container: 'This machine (container)' };
@@ -164,7 +164,9 @@ export function quoteLine(route: ComputerQuote): string {
   const name = PROVIDER_NAMES[route.provider] ?? route.provider;
   if (route.waits || !route.machine) return `${route.waits ? 'Waits for a computer' : name}${route.priceMicrosPerHour ? ` · up to ${dollarsAnHour(route.priceMicrosPerHour)} of credits` : ''} — ${route.reason}`;
   const { cpu, memoryMb, diskGb } = route.machine;
-  const cost = route.funding === 'own' ? 'your account' : `${dollarsAnHour(route.priceMicrosPerHour ?? 0)} of credits`;
+  // Your own account at what its bill grows by: what "cheapest" weighed it at.
+  const cost = route.funding === 'own' ? `your account${route.listMicrosPerHour ? `, ~${dollarsAnHour(route.listMicrosPerHour)}` : ''}`
+    : `${dollarsAnHour(route.priceMicrosPerHour ?? 0)} of credits`;
   return `${name} · ${cpu} CPU · ${Math.round(memoryMb / 102.4) / 10} GB · ${diskGb} GB disk · ${cost} — ${route.reason}`;
 }
 

@@ -458,6 +458,7 @@ async function main() {
   // one registry of their sandboxes for the turns, the sweep and the orphan reaper.
   const loginSandboxes = new LoginSandboxes({ store, worlds, connections: providerConnections });
   worldLifecycle.loginSandboxes = loginSandboxes;
+  worldLifecycle.providerConnections = providerConnections;
   // Each project's ready image (wiki features/ready-images): built and cleaned up by the sweep, chosen by world setup.
   const { readyImagesFor } = await import('./world/ready-images.js');
   const readyImages = readyImagesFor({ store, worlds, resources, githubApp, providerConnections,
@@ -910,10 +911,13 @@ async function main() {
   const { closeComputeMonths } = await import('./world/managed-compute.js');
   // Every ten minutes: the grace of a huge parked disk can be a few hours.
   const { syncAllIncludedModelUsage } = await import('./agent/included-model.js');
+  const { settleGenerationJobs } = await import('./agent/generation.js');
   const { pruneGatewayTokens } = await import('./agent/model-gateways.js');
   const computeNoticeTimer = new AsyncInterval(async () => {
     // What the included model's keys spent first, so the credit below is current.
     await syncAllIncludedModelUsage(store, broker);
+    // fal.ai / Unifically jobs that ended unbooked (never polled again, or not priced yet).
+    await settleGenerationJobs({ store, broker }).catch((error) => console.warn(`[karmax] settling generations: ${error instanceof Error ? error.message : String(error)}`));
     await notifyComputeCredit({ store, email: emailService,
     publicUrl: process.env.KARMAX_PUBLIC_URL, userEmail: async (userId) => (await identity.userById(userId))?.email ?? undefined,
     siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),

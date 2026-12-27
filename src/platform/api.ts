@@ -1793,6 +1793,7 @@ export class KarmaxApi {
     name?: string;
     config?: import('../domain/types.js').WorldProviderConnection['config'];
     enabled?: boolean;
+    alwaysFirst?: boolean;
   }) {
     (await this.require(token, 'organization:edit', { organizationId: input.organizationId }));
     if (!this.deps.providerConnections) throw new Error('world provider connections are unavailable');
@@ -1809,8 +1810,7 @@ export class KarmaxApi {
     (await this.require(token, 'organization:edit', { organizationId }));
     if (!this.deps.providerConnections) throw new Error('world provider connections are unavailable');
     const active = await this.deps.store.worldsOnOwnConnection(organizationId, provider);
-    if (active.length) throw new Error(`${active.length} task world(s) still use ${provider}; finish or delete them first`);
-    return { deleted: Boolean((await this.deps.providerConnections.delete(organizationId, provider))) };
+    return this.deps.providerConnections.disconnect(organizationId, provider, active.length);
   }
 
   async getExecutionPolicy(token: string, input: { organizationId: string; projectId?: string }) {

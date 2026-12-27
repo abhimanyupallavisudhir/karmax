@@ -128,7 +128,7 @@ Category: **Productivity / utility app (not a game)**. Answers: no violence, fea
 
 ## Packages
 
-- `tavya-<version>-x64.appx` from the `tavya-desktop-msix` artifact of a Desktop run on the release commit (version 4 parts, last 0, as the Store requires: electron-builder writes `<version>.0`). Device family: Windows 10/11 Desktop, from `MinVersion 10.0.17763.0`.
+- `tavya-<version>-x64.appx`, attached to the GitHub release `desktop-v<version>` (the `tavya-desktop-msix` artifact of the release run; tavya.io/download never links it) (version 4 parts, last 0, as the Store requires: electron-builder writes `<version>.0`). Device family: Windows 10/11 Desktop, from `MinVersion 10.0.17763.0`.
 - Partner Center checks the package's identity against the reservation; CI already checks the family name `tavya.tavya_2jxewnp7h4kfp`.
 
 ## Capabilities and extensions
@@ -175,7 +175,7 @@ runFullTrust: see the justification. The startup task ("tavya") starts the File 
 
 1. The CEO's yes for this submission.
 2. The Privacy Policy `2026-12-18.2` is live at https://tavya.io/legal/privacy (it mentions File Explorer).
-3. Bump `version` in `desktop/package.json`, merge, run Desktop with **release** (the direct downloads) — the same run's `tavya-desktop-msix` artifact is the package. Its Windows job must be green (MSIX installed, self-test inside it, Open at login on and off, the manifest check).
+3. Bump `version` in `desktop/package.json`, merge, run Desktop with **release** — the release carries the package, `tavya-<version>-x64.appx`. Its Windows job must be green (MSIX installed, self-test inside it, Open at login on and off, the manifest check).
 4. Sign in to the demo account once: answer or archive what the last reviewer left; check project Research has files.
 5. Partner Center → tavya → Start submission: Pricing and availability, Properties, Age ratings (IARC), Packages (upload the .appx), Store listings (English), Submission options (runFullTrust text, notes for certification with the demo credentials). Submit.
 6. Identity: the publisher account's verification (ID and selfie) is done (2026-12-18); Partner Center may still ask the account holder to confirm something by email or phone during the first certification.

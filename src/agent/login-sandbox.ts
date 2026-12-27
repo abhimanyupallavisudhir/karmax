@@ -49,9 +49,10 @@ import { loginCliPackages } from './remote-process.js';
 export const LOGIN_SANDBOX_PROVIDERS: readonly string[] = ['e2b', 'fly', 'agent37', 'daytona'];
 
 /** The order a turn tries an organization's candidates in: its own accounts
- * before managed compute (the router's rule: the customer already pays for
- * them), then the fastest (`LOGIN_SANDBOX_PROVIDERS`) — a login sandbox is
- * waited on by a person, and a conversation costs cents anywhere. */
+ * before managed compute (a conversation takes no credit there), then the
+ * fastest (`LOGIN_SANDBOX_PROVIDERS`) — a login sandbox is waited on by a
+ * person, and a conversation costs cents anywhere, so unlike a task's
+ * computer (compute-router.ts) it is not ranked by price. */
 export function orderLoginSandboxCandidates<T extends LoginSandboxCandidate>(candidates: readonly T[]): T[] {
   const rank = (candidate: T): [number, number] => [candidate.funding === 'managed' ? 1 : 0, LOGIN_SANDBOX_PROVIDERS.indexOf(candidate.provider)];
   return candidates.map((candidate, index) => ({ candidate, index }))
