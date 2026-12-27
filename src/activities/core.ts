@@ -4638,6 +4638,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             } else uncut = `${turnProvider} sessions continue only in ${turnProvider}`;
           }
           if (!cut && !prepared && srcSession && (!srcProvider || srcProvider === profile.provider)) {
+            let forkedSession = srcSession;
             // OpenCode sessions live inside the harness's isolated XDG data home.
             // A native fork must start in the SOURCE home; otherwise account
             // rotation can hand session/fork to a different empty store. The
@@ -4697,11 +4698,31 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               }
               if (!prepared) prepared = materializeFork({ provider: profile.provider, session: srcSession,
                 forkHome, worldPath: worldWorkingDirectory(world.handle), srcHome });
+              // A session its agent started this turn (a long-running renewal, a
+              // first turn) is only in the agent's own computer until the turn
+              // ends. The one it last finished is on this host: fork that, or,
+              // when the source's own next turn would replace it (a renewal's
+              // usual reason), brief the fork as #1802 does; never the whole
+              // conversation as text (tavya-error e3bd1d135d18dce3, 2026-12-27).
+              if (!prepared) {
+                const finishedMeter = await readMeter(store, sourceId, srcRole).catch(() => undefined);
+                const finished = finishedMeter?.session;
+                if (finished && finished !== srcSession) {
+                  const replaced = sourceLongRunning ? rolloverReason(finishedMeter, finished, Date.now()) : undefined;
+                  if (replaced) await brief(replaced, { finished: true, ...(finishedMeter?.contextTokens !== undefined ? { sourceTokens: finishedMeter.contextTokens } : {}) });
+                  else if (materializeFork({ provider: profile.provider, session: finished,
+                    forkHome, worldPath: worldWorkingDirectory(world.handle), srcHome })) {
+                    prepared = true;
+                    forkedSession = finished;
+                  }
+                }
+              }
             }
-            if (prepared) {
-              session = srcSession;
+            if (prepared && forkBriefing === undefined) {
+              session = forkedSession;
               fork = true; // adapter branches a NEW session id from it (native fork)
-              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, session: srcSession, native: true }));
+              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, session: forkedSession, native: true,
+                ...(forkedSession !== srcSession ? { finished: true } : {}) }));
             }
           }
           // When the selected destination agent differs, panagent translates the

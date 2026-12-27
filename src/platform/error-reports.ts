@@ -116,7 +116,7 @@ const CONDITIONS = new Set(['DatabaseUnavailableError', 'DatabaseCapacityError',
  * so only what the provider said tells them apart (f09e12b58cece40d: a 413
  * for 30 MB of images and Google's "invalid argument" for a fake PDF were
  * one key). */
-const RELAYED = new Set(['ProviderStreamError', 'ProviderFailure']);
+const RELAYED = new Set(['ProviderStreamError', 'ProviderFailure', 'HarnessError']);
 
 /**
  * One bug, one fingerprint. Where the error was thrown says which bug it is
