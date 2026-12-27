@@ -196,7 +196,7 @@ export class FreehandAdapter implements AgentAdapter {
       if (remote) {
         instructions = freehandInstructions(input.systemPrompt, serverNames,
           `${path.posix.join(freehandRemoteDirectory(runtimeWorld), 'bin', 'python')} -m freehand`);
-        remoteBridge = remoteControlBridge(handlers, forWorld(input.world, PLATFORM_TOOL_SCHEMAS));
+        remoteBridge = remoteControlBridge(handlers, forWorld(input.world, PLATFORM_TOOL_SCHEMAS, { personScreen: input.personScreen }));
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: 'freehand', home: `${REMOTE_ROOT}/freehand/${homeId}`,
           ...(session ? { session } : {}), systemPrompt: instructions, ...(remoteBridge ? { controlTools: remoteBridge.tools } : {}) });
         home = remoteTurn.home.absolute;
@@ -212,7 +212,7 @@ export class FreehandAdapter implements AgentAdapter {
         home = path.join(karmaxHome(), 'agent-homes', 'freehand', homeId);
         fs.mkdirSync(home, { recursive: true, mode: 0o700 });
         if (session) await restoreLocalSession(home, session);
-        control = await startControlBridge(handlers, forWorld(input.world, PLATFORM_TOOL_SCHEMAS));
+        control = await startControlBridge(handlers, forWorld(input.world, PLATFORM_TOOL_SCHEMAS, { personScreen: input.personScreen }));
         if (control) servers[CONTROL_SERVER_NAME] = controlMcpServerSpec(control);
         turnDir = fs.mkdtempSync(path.join(home, 'karmax-turn-'));
         promptFile = path.join(turnDir, 'system-prompt.md');

@@ -60,6 +60,12 @@ export const FEATURE_FLAGS: Record<string, FeatureFlag> = {
     description: 'Install the tavya extension in Chrome or Edge, and agents can work in your own browser, with your sign-ins, on the sites you allow.',
     stage: 'early',
   },
+  // Agents on people's own screens through the tavya app (wiki features/person-computer-use).
+  'person-screen': {
+    title: 'Agents on your own screen',
+    description: 'Turn on “Let agents use this screen” in the tavya app, and agents can use the apps on your computer while you watch. Touching your mouse or keyboard pauses them; Esc stops them.',
+    stage: 'early',
+  },
   'supergrok-login': {
     title: 'SuperGrok sign-in',
     description: 'Add a SuperGrok or X Premium subscription in Settings → Agents and run Grok models on it.',

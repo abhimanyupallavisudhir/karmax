@@ -95,7 +95,8 @@ import {
   profilePlanFlag,
   vendorModelHarness,
 } from '../agent/provider-registry.js';
-import { enabledFeatures } from '../platform/early-access.js';
+import { enabledFeatures, featureEnabled } from '../platform/early-access.js';
+import { PERSON_SCREEN_FLAG } from '../domain/person-screen.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn, type RunTurnDeps } from '../agent/runtime.js';
 import { AgentMadeNoProgress, ProviderKeepsFailing, providerTraceOf, sameContext, type ProviderTrace } from '../agent/no-progress.js';
@@ -5669,8 +5670,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         let priorUsage: AdapterTurn['usage'];
         // The harness starts now: a deploy drain lets it finish (up to the drain's end).
         turnDrain.draining();
+        // Computer use on the person's own screen (wiki features/person-computer-use): offered where it is rolled out.
+        const personScreen = await featureEnabled(store, organizationId, PERSON_SCREEN_FLAG).catch(() => false)
+          && !!(await store.taskPersonUserId(args.taskId).catch(() => undefined));
         const turnInput: TurnInput = {
           profile,
+          ...(personScreen ? { personScreen } : {}),
           // A called-in agent of a concurrent task works in its own checkout
           // (its worktrees, PORT, TAVYA_AGENT); everything else of this turn
           // (changed files, checkpoint, branch adoption) keeps the world's.
@@ -7289,7 +7294,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const [held] = await devices.asksFor(taskId);
       if (!held) return null;
       const name = (await store.userDisplayName(held.user)) ?? undefined;
-      return { detail: `${name ? `Waiting for ${name}: ` : ''}${held.ask.title}. This task resumes by itself once ${held.kind === 'browser' ? 'their browser' : held.kind === 'computer-browser' ? 'tavya’s browser on their computer' : 'their computer'} is back.` };
+      return { detail: `${name ? `Waiting for ${name}: ` : ''}${held.ask.title}. This task resumes by itself once ${held.kind === 'browser' ? 'their browser' : held.kind === 'computer-browser' ? 'tavya’s browser on their computer' : held.kind === 'screen' ? 'their screen' : 'their computer'} is back.` };
     },
 
     async pendingServiceConnections(taskId: string): Promise<number> {

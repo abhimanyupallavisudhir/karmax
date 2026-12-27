@@ -479,7 +479,8 @@ export class PersonDevices {
     const app = kind !== 'computer-browser' ? undefined : browserSeen?.version ? browserSeen.app ?? 'cli' : relay?.app;
     const cliVersion = kind === 'computer' ? cliVersionOfRelay(online ?? lastSeen)
       : kind === 'computer-browser' ? (app === 'cli' && browserSeen?.version) || cliVersionOfRelay(relay) || undefined : undefined;
-    const appVersion = kind !== 'computer-browser' || app !== 'desktop' ? undefined
+    const appVersion = kind === 'screen' ? parseRelayVersion((online ?? lastSeen)?.version).version || undefined
+      : kind !== 'computer-browser' || app !== 'desktop' ? undefined
       : browserSeen?.version || (relay ? parseRelayVersion(relay.version).version : '') || undefined;
     const version = online?.version ?? lastSeen?.version;
     return deviceStepText({ kind, cause: ask.cause, selector: accountSelector({ id: self.id, ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}) },

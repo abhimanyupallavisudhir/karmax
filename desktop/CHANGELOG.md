@@ -4,6 +4,8 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 ## 1.4.0
 
+**Let agents use this screen (Linux, early access).** Tick **Let agents use this screen** in the tavya menu and your agents can see and use the apps on this computer, as you would: a click, typing, a key. A thin amber frame and a pill at the top show when one is at work and what it does; move your mouse or press a key and it waits for you; **Esc** (or **Stop** on the pill) stops it until you resume. Browsers are hidden from agents (they use your browser through tavya instead), tavya’s own windows, password prompts and password fields are never touched, and an app with your accounts in it (mail, messages, password managers, banking) asks you once before agents use it. Linux first: on X11, and on GNOME with Wayland (Ubuntu 24.04 and other GNOME 45+ desktops; sign out and in once after ticking it). Other Wayland desktops, the Mac and Windows follow.
+
 **Agents act freely in tavya’s browser.** Nothing an agent does in the app’s browser asks you any more: no question before a purchase, a download or a click. What is signed in there is what you or the vault put there for agents.
 
 ## 1.3.2

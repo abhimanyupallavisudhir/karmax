@@ -1,3 +1,4 @@
+import { scrubTurnSessions } from './session-scrub.js';
 import { currentTiming } from '../timing/index.js';
 import { isComputerlessWorld, runComputerlessTurn } from './computerless.js';
 import { TurnAnswer } from './turn-answer.js';
@@ -525,6 +526,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
 
   const secretPoll = liveSecretEnv ? pollSecretEnv(liveSecretEnv, deps.pullSecretEnv!, secretEnvListeners) : undefined;
   let turn: AdapterTurn;
+  const turnStartedAt = Date.now();
   try {
     await observe(() => deps.onActivity?.({ id: 'turn', kind: 'turn', phase: 'started', title: 'Agent started working' }));
     if (observerFailed) throw observerError;
@@ -587,6 +589,14 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     output.discard();
     secretPoll?.();
     await drainObservers();
+    // Screenshots of the person's own screen leave the agent's session when its turn ends (wiki features/person-computer-use).
+    if (input.personScreen) {
+      const session = (turn! as AdapterTurn | undefined)?.session ?? input.session;
+      await scrubTurnSessions({ world: input.world, ...(input.resolvedAuth?.configHome ? { configHome: input.resolvedAuth.configHome } : {}),
+        provider: input.profile.provider, ...(session ? { session } : {}), since: turnStartedAt })
+        .then((done) => { if (done.replaced) console.log(`[screen] removed ${done.replaced} screenshot(s) of the person’s screen from ${done.files} session file(s)`); })
+        .catch((error) => console.warn('[screen] session scrub failed:', error instanceof Error ? error.message : String(error)));
+    }
   }
 
   // Jobs this turn started and left running without pausing for them: report
