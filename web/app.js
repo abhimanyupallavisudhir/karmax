@@ -36514,9 +36514,15 @@ async function hydrateScopeAutonomy(kind, id) {
 }
 
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
-// question, or the organization's CEO.
-const ASK_CEO_TIP = 'Goes to the organization’s CEO: it can do any work and remembers every Ask.';
-const ASK_TARGET_TIP = 'CEO: it can do any work and remembers every Ask. Quick task: it starts in seconds.';
+// question, or the organization's CEO. The setting's ⓘ is its own words, not the
+// glossary's `ask` (which points back here): what the button does, then each choice.
+// A quick task can start tasks: create_task is one of its own tools (ASK_TOOL_NAMES).
+const ASK_CEO_TIP = 'Goes to your organization’s CEO, its long-running coordinator. It remembers every Ask.';
+const askTargetTip = () => [
+  `Where the Ask ${siteName()} button sends what you type.`,
+  'CEO: your organization’s long-running coordinator. It can do any work and remembers every Ask.',
+  'Quick task: a fast, cheap assistant that answers and can start tasks for you.',
+].join('\n');
 async function hydrateAskTarget(organizationId) {
   const box = $('#organization-ask');
   if (!box) return;
@@ -36524,7 +36530,7 @@ async function hydrateAskTarget(organizationId) {
   try {
     const ask = await api(url);
     if (!box.isConnected) return;
-    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${conceptTip('ask', ASK_TARGET_TIP)}</span>
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${policyTip(askTargetTip())}</span>
       <span class="setting-value"><select id="ask-target" aria-label="Where Ask goes" ${ask.canManage ? '' : 'disabled'}>
         <option value="ceo" ${ask.target === 'ceo' ? 'selected' : ''}>CEO</option>
         <option value="task" ${ask.target === 'task' ? 'selected' : ''}>Quick task</option></select></span></div>`;
