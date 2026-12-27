@@ -10,7 +10,8 @@ import { randomUUID } from 'node:crypto';
 import type { Store } from '../store/db.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type PersonalSharing } from '../domain/personal-items.js';
 import { addRelayEvents, boundRelayEvents, RELAY_LOG_DAYS, RELAY_LOG_LIMIT, type RelayBinding, type RelayDropCause, type RelayEvent, type RelayLogEntry } from '../domain/browsing-relay.js';
-import { CapabilityError } from './errors.js';
+import { markPersonDeviceUse } from '../scheduling/live-flow.js';
+import { CapabilityError, ValidationError } from './errors.js';
 import { DECIDE_IN_BROWSER } from './authz/presence.js';
 
 type Kv = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries'>;
@@ -213,6 +214,8 @@ export async function flushRelayLog(store: Kv, rows: RelayLogDelta[], now = Date
       refused: (prior.refused ?? 0) + (entry.refused ?? 0), first: Math.min(prior.first, entry.first), last: Math.max(prior.last, entry.last) } : entry;
     if (!merged.refused) delete merged.refused;
     await store.kvSet(key, JSON.stringify(merged));
+    // Traffic through the person's computer: the task's quota turns are a live flow (src/scheduling/live-flow.ts).
+    if (entry.connections > (entry.refused ?? 0)) await markPersonDeviceUse(store, entry.taskId, 'computer', entry.last);
   }
   for (const owner of owners) {
     const entries = await relayLogEntries(store, owner);

@@ -19,6 +19,7 @@ import type { Action } from '../platform/autonomy/decide.js';
 import { askCardOf, keepCard, orgCardModel, type AskVerdict } from '../platform/autonomy/cards.js';
 import { itemPlace, sharingInput, withPlaceCell } from '../platform/autonomy/items.js';
 import { CapabilityError, ValidationError } from '../platform/errors.js';
+import { fundingRail, raisesInOneStep } from '../domain/card-shortfall.js';
 import { approvalPool, type ApprovalShortfall, type PoolState } from './approval-budgets.js';
 import { merchantAllowed } from '../domain/card-rules.js';
 import { MAX_OPEN_FILL_REPORTS, fillReportKey, fillReportOf, type FillReport } from '../domain/fill-reports.js';
@@ -1867,6 +1868,56 @@ export class BudgetService {
     await this.store.appendEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(),
       payload: { requestId: request.id, status: 'denied', reason, ownerUserId: card.scopeId } });
     return this.withOwner(this.result(denied));
+  }
+
+  /**
+   * "Raise limit and pay" (wiki features/payments § A card's limit too low): a payment waiting on its
+   * card's funds, on a rail whose funds are tavya's own record (a saved card's mirrored limit; test
+   * funds), raised by exactly what is missing and approved, as one decision. Whoever calls it has been
+   * judged both to approve the payment and to raise the card's limit (the gateway). Both or neither:
+   * if the approval does not go through (an approval budget too short, the task ended, a denial), the
+   * raise is taken back. Two clicks at once raise it once (the shortfall is read under the payment lock).
+   */
+  async raiseLimitAndApprove(requestId: string, resolvedBy: string, opts: Parameters<BudgetService['approve']>[3] = {}): Promise<SpendResult & { raised?: number }> {
+    const request = await this.store.getPaymentSpendRequest(requestId);
+    if (!request) return { status: 'denied', reason: 'spend request not found' };
+    if (request.status !== 'needs_funding' || !request.cardId) return this.approve(requestId, resolvedBy, false, opts);
+    const card = (await this.store.getCard(request.cardId)) as Card | undefined;
+    if (!card) return this.approve(requestId, resolvedBy, false, opts);
+    if (card.scope === 'user' || !raisesInOneStep(fundingRail(card.provider)))
+      throw new ValidationError(card.scope === 'user' ? 'a person raises their own card’s limit from their profile'
+        : 'this card draws on a balance held with its provider: add funds there, then approve it');
+    const provider = this.provider(card);
+    const raised = await this.store.paymentTransaction(async () => {
+      const current = await this.store.getPaymentSpendRequest(requestId);
+      if (current?.status !== 'needs_funding') return undefined;
+      const before = (await provider.getCard(card.id) ?? card) as Card;
+      const short = current.amount - before.available;
+      if (short <= 0) return undefined;
+      await provider.fund(card.id, short);
+      const after = (await this.store.getCard(card.id)) as Card;
+      return { short, cap: after.cap - before.cap, available: after.available - before.available };
+    });
+    const scopeKey = `project:${request.projectId}`;
+    if (raised) await this.store.appendAudit({ principalId: resolvedBy, action: 'payment.card.limit-raised', scopeKey,
+      detail: { cardId: card.id, amount: raised.short, requestId } });
+    // Not paid: what this raised goes back, as far as nothing else has used it meanwhile.
+    const restore = async (outcome: string) => {
+      if (!raised) return;
+      await this.store.paymentTransaction(async () => {
+        const now = (await this.store.getCard(card.id)) as Card | undefined;
+        if (!now || now.available < raised.available) return;
+        await this.store.updateCard(card.id, { cap: now.cap - raised.cap, available: now.available - raised.available });
+      });
+      await this.store.appendAudit({ principalId: resolvedBy, action: 'payment.card.limit-restored', scopeKey,
+        detail: { cardId: card.id, amount: raised.short, requestId, outcome } });
+    };
+    let outcome: SpendResult;
+    try { outcome = await this.approve(requestId, resolvedBy, false, opts); }
+    catch (error) { await restore('refused'); throw error; }
+    if (outcome.status === 'granted') return { ...outcome, ...(raised ? { raised: raised.short } : {}) };
+    await restore(outcome.status);
+    return outcome;
   }
 
   /** Approve a waiting spend as `resolvedBy`. On a person's card only its

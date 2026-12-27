@@ -12,6 +12,7 @@
  *   tab, the person themself only.
  * - `/api/organizations/:id/browser-settings`: admins may turn it off.
  */
+import { markPersonDeviceUse } from '../scheduling/live-flow.js';
 import type http from 'node:http';
 import type { WebSocket } from 'ws';
 import type { Store } from '../store/db.js';
@@ -151,6 +152,9 @@ export class PersonBrowserRoutes {
         void this.deps.pages?.reconcile(connection).catch((error) => console.warn('[browser] pages not reconciled:', error?.message ?? error));
       },
       pagesChanged: async (connection: BrowserConnection, taskId: string) => { await this.deps.pages?.remember(connection, taskId); },
+      // Its quota turns are a live flow now (src/scheduling/live-flow.ts): the person's page is open on it.
+      used: (connection: BrowserConnection, taskId: string) =>
+        markPersonDeviceUse(store, taskId, connection.kind === 'extension' ? 'browser' : 'computer-browser'),
       closed: (connection: BrowserConnection, close: { code: number; reason: string; endedBy?: string }) => service.disconnected(connection, close),
       message: async (connection: BrowserConnection, message: Record<string, unknown>) => {
         const by = `user:${connection.userId}`;

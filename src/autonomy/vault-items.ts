@@ -29,6 +29,7 @@ import type { Via } from '../platform/sub-task-asks.js';
 import { isEnvName } from '../util/shell.js';
 import { envEntryProblem, type SkippedEnv } from '../util/work-env.js';
 import { parseSavedSession, sessionDomainError } from './browser-session.js';
+import { sharedDomainError, siteHost, siteMatches } from '../domain/site-domains.js';
 import { isEnvelope } from '../../browser-extension/lib/seal.js';
 import { handoverReaches, type SignInHandover } from '../domain/sign-in-handover.js';
 import { paths } from '../config/paths.js';
@@ -397,11 +398,28 @@ export function itemCaps(item: VaultItem): Capability[] {
   ];
 }
 
-/** Does `host` belong to `domain` (exact or subdomain)? */
+/** The sites a save names, as hosts; a shared domain not stored before is refused, or dropped when `drop`. */
+function siteList(given: string[], prior: string[] | undefined, drop: boolean): string[] {
+  const kept = new Set((prior ?? []).map((domain) => domain.trim().toLowerCase()));
+  const out: string[] = [];
+  for (const raw of given) {
+    const site = raw.trim();
+    if (!site) continue;
+    if (kept.has(site.toLowerCase())) { out.push(site); continue; }
+    const host = siteHost(site);
+    if (!host) continue;
+    const error = sharedDomainError(host);
+    if (error && drop) continue;
+    if (error) throw new ValidationError(error);
+    if (!out.includes(host)) out.push(host);
+  }
+  return out;
+}
+
+/** Does `host` belong to `domain` (exact or subdomain), inside the one registrable domain it names? Never for a
+ *  domain many people's sites share (`github.io`): src/domain/site-domains.ts. */
 export function domainMatches(host: string, domain: string): boolean {
-  const h = host.toLowerCase().replace(/\.$/, '');
-  const d = domain.toLowerCase().replace(/^\*\./, '').replace(/\.$/, '');
-  return h === d || h.endsWith(`.${d}`);
+  return siteMatches(host, domain);
 }
 
 // ── search: finding an item by what an agent knows about it ─────────────────
@@ -901,6 +919,12 @@ export class VaultItems {
       if (!domains.length) throw new ValidationError('a saved session needs the site\'s domain');
       for (const domain of domains) { const error = sessionDomainError(domain); if (error) throw new ValidationError(error); }
     }
+    // A login is typed on its sites: never on one many people's sites share (github.io), wiki
+    // features/browser-secret-redaction § Shared domains. Refused as typed; dropped from what another manager
+    // supplies (its sync must go on: the item then has no site to be typed on); one stored before is kept unchanged
+    // (a fill refuses it, saying how to fix it).
+    const domains = args.domains !== undefined ? siteList(args.domains, prior?.domains, args.provenance?.externalId !== undefined)
+      : prior?.domains ?? described?.websites?.filter((site) => !sharedDomainError(site));
     // Every granted turn exports it, so a bad name would fail them all. A stored
     // legacy name may be re-sent unchanged (envFor skips it) so other edits work.
     const envVar = args.envVar !== undefined ? args.envVar.trim() : prior?.envVar ?? described?.envVar;
@@ -928,7 +952,6 @@ export class VaultItems {
       }
     }
     const list = (v?: string[]) => v?.map((s) => s.trim()).filter(Boolean);
-    const domains = args.domains !== undefined ? list(args.domains) : prior?.domains ?? described?.websites;
     const username = args.username !== undefined ? args.username.trim() : prior?.username ?? described?.username;
     const tags = args.tags !== undefined ? list(args.tags) : prior?.tags;
     const ownerProjectId = args.ownerProjectId === null ? undefined : args.ownerProjectId?.trim() || prior?.ownerProjectId;

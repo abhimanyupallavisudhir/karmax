@@ -501,6 +501,70 @@ function eachLine(stream, onLine) {
 
 function parse(line) { try { return JSON.parse(line); } catch { return undefined; } }
 
+/*
+ * Scripts on a page holding a fill (wiki features/browser-secret-redaction § Scripts). evaluate_script runs the
+ * agent's JavaScript in the page, where a password tavya typed can be read: one script sent it to another host
+ * (#1764), and the answer's redaction does not stop that. Each page a secret was typed into carries keep-masked.js's
+ * mark on its root element until it navigates, so evaluate_script is refused while any open page carries it (which
+ * page the MCP has selected is its own). The mark is read from the pages over CDP's DOM domain (no page script runs
+ * or can answer for it), not remembered: a browser kept across turns outlives this launcher.
+ */
+const FILLED_MARK = 'data-tavya-filled';
+
+/** The addresses of open pages whose document holds a typed secret (or did not say); undefined when the browser
+ *  cannot be asked. */
+async function pagesHoldingFills() {
+  if (typeof WebSocket !== 'function') return undefined;
+  let socket;
+  try {
+    const version = await fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: AbortSignal.timeout(PROBE_MS) }).then((r) => r.json());
+    socket = new WebSocket(version.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+  } catch {
+    try { socket?.close(); } catch { /* ignore */ }
+    return undefined;
+  }
+  let next = 0;
+  const pending = new Map();
+  socket.onmessage = (event) => {
+    const message = parse(String(event.data));
+    pending.get(message?.id)?.(message);
+    pending.delete(message?.id);
+  };
+  const send = (method, params = {}, sessionId) => new Promise((resolve) => {
+    const id = ++next;
+    pending.set(id, resolve);
+    socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    setTimeout(() => { if (pending.delete(id)) resolve(undefined); }, PROBE_MS);
+  });
+  try {
+    const targets = (await send('Target.getTargets'))?.result?.targetInfos?.filter((target) => target.type === 'page') ?? [];
+    const holding = await Promise.all(targets.map(async (target) => {
+      const sessionId = (await send('Target.attachToTarget', { targetId: target.targetId, flatten: true }))?.result?.sessionId;
+      if (!sessionId) return target.url;
+      const root = (await send('DOM.getDocument', { depth: 1 }, sessionId))?.result?.root;
+      void send('Target.detachFromTarget', { sessionId });
+      if (!root) return target.url; // it did not answer: it may hold one
+      const element = root.children?.find((child) => child.nodeType === 1);
+      return element?.attributes?.some((name, index) => index % 2 === 0 && name === FILLED_MARK) ? target.url : undefined;
+    }));
+    return holding.filter((url) => url !== undefined);
+  } finally {
+    try { socket.close(); } catch { /* ignore */ }
+  }
+}
+
+/** evaluate_script's answer on a browser where a page holds a typed secret, or undefined to run it. */
+async function scriptRefusal(message) {
+  const held = await pagesHoldingFills();
+  // Not asked (no WebSocket, the browser did not answer): refused only once this launcher knows of a fill.
+  const pages = held ?? (filled.size ? ['a page of this browser'] : []);
+  if (!pages.length) return undefined;
+  const text = `evaluate_script is refused while a page holds a password tavya typed (${pages.join(', ')}): a script there could read it. `
+    + 'Carry on with the other browser tools (click, fill, take_snapshot…), or run the script once that page has moved on or is closed.';
+  return { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text }], isError: true } };
+}
+
 /** Pages that cannot evaluate `1` within PROBE_MS, closed; [{ url, title }]. */
 async function closeHungPages() {
   if (typeof WebSocket !== 'function') return [];
@@ -588,6 +652,7 @@ function watchCalls(mcp) {
   };
   if (RELAY_PROXY) void relayCall('/notes?after=0').then((answer) => { if (answer && lastNote === undefined) lastNote = answer.last; });
 
+  let forward = Promise.resolve();
   eachLine(process.stdin, (line) => {
     const message = parse(line);
     if (RELAY_PROXY && message?.method === 'tools/list' && message.id !== undefined) lists.add(JSON.stringify(message.id));
@@ -595,13 +660,24 @@ function watchCalls(mcp) {
       void relayToolCall(message.params.arguments ?? {}).then(async (result) => reply(await withNotes({ jsonrpc: '2.0', id: message.id, result })));
       return;
     }
-    if (message?.method === 'tools/call' && message.id !== undefined && message.id !== null) {
-      if (!calls.length) headSince = Date.now();
-      calls.push({ key: JSON.stringify(message.id), id: message.id, tool: message.params?.name ?? 'browser call', probedAt: 0, answered: false });
-    }
-    mcp.stdin.write(`${line}\n`);
+    const call = message?.method === 'tools/call' && message.id !== undefined && message.id !== null;
+    const pass = () => {
+      if (call) {
+        if (!calls.length) headSince = Date.now();
+        calls.push({ key: JSON.stringify(message.id), id: message.id, tool: message.params?.name ?? 'browser call', probedAt: 0, answered: false });
+      }
+      mcp.stdin.write(`${line}\n`);
+    };
+    // In order: a script waits for the check of every page (§ Scripts on a page holding a fill), and what follows it waits too.
+    if (call && message.params?.name === 'evaluate_script') {
+      forward = forward.then(async () => {
+        const refused = await scriptRefusal(message).catch(() => undefined);
+        if (refused) reply(refused);
+        else pass();
+      });
+    } else forward = forward.then(pass);
   });
-  process.stdin.on('end', () => mcp.stdin.end());
+  process.stdin.on('end', () => { forward = forward.then(() => mcp.stdin.end()); });
   mcp.stdin.on('error', () => { /* the MCP exited; its exit ends the launcher */ });
 
   eachLine(mcp.stdout, (line) => {

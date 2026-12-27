@@ -97,6 +97,41 @@ describe('vault items: CRUD + write-only secrets', () => {
   });
 });
 
+describe('a login’s sites: never a domain many people’s sites share (#1798)', () => {
+  it('refuses one typed by hand, in words the save form shows', async () => {
+    const { items } = makeService();
+    for (const domain of ['github.io', 'vercel.app', 'pages.dev', 'herokuapp.com', 'com', 'co.uk', '*.github.io', 'https://github.io/'])
+      await expect(items.save({ type: 'login', label: 'Pages', domains: [domain], secrets: { password: 'p' } }), domain)
+        .rejects.toThrow(/is shared by many people’s sites, so tavya would type this login on all of them\. Name your own site instead \(e\.g\. yours\./);
+    expect(await items.list()).toEqual([]);
+  });
+
+  it('keeps one person’s site there, and names a site by its host however it was typed', async () => {
+    const { items } = makeService();
+    expect((await items.save({ type: 'login', label: 'Mine', domains: ['alice.github.io'], secrets: { password: 'p' } })).domains).toEqual(['alice.github.io']);
+    expect((await items.save({ type: 'login', label: 'GitHub', domains: ['https://GitHub.com/login', '*.example.com', 'github.com'], secrets: { password: 'p' } })).domains)
+      .toEqual(['github.com', 'example.com']);
+    expect((await items.save({ type: 'login', label: 'Local', domains: ['localhost', '127.0.0.1', 'intranet'], secrets: { password: 'p' } })).domains)
+      .toEqual(['localhost', '127.0.0.1', 'intranet']);
+  });
+
+  it('drops one another password manager supplies (its sync goes on), and keeps one stored before as it is', async () => {
+    const { items, store } = makeService();
+    const synced = await items.save({ type: 'login', label: 'Synced', domains: ['github.io', 'alice.github.io'], secrets: { password: 'p' },
+      provenance: { source: 'import:bitwarden', externalId: 'bw-1' } });
+    expect(synced.domains).toEqual(['alice.github.io']);
+    // An item saved before the check: its other edits still save, its shared site unchanged (a fill refuses it).
+    const legacy = await items.save({ type: 'login', label: 'Old', domains: ['alice.github.io'], secrets: { password: 'p' } });
+    const key = (items as any).itemsKey as string;
+    const index = JSON.parse(String(await store.kvGet(key))) as Array<{ id: string; domains?: string[] }>;
+    index.find((item) => item.id === legacy.id)!.domains = ['github.io'];
+    await store.kvSet(key, JSON.stringify(index));
+    expect((await items.get(legacy.id))?.domains).toEqual(['github.io']);
+    expect((await items.save({ id: legacy.id, label: 'Old pages', domains: ['github.io'], tags: ['web'] })).domains).toEqual(['github.io']);
+    await expect(items.save({ id: legacy.id, domains: ['github.io', 'vercel.app'] })).rejects.toThrow(/vercel\.app is shared/);
+  });
+});
+
 describe('a damaged vault index (AU-28)', () => {
   it('fails closed instead of reading as empty and overwriting every item', async () => {
     const { items, store } = makeService('org_damaged');

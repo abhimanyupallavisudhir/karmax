@@ -1,4 +1,5 @@
 import { loopbackPorts } from '../domain/loopback.js';
+import { sharedSiteRefusal } from '../domain/site-domains.js';
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
 import { routeLabel, withAccessCaller } from '../world/access-holders.js';
 import type { HistoryArchive } from '../agent/history-archive.js';
@@ -11109,8 +11110,10 @@ export class Gateway {
         const requests = await store.listPaymentSpendRequests({ organizationId: paymentRequests[1]! });
         return this.json(res, 200, await __asyncCollections.map(requests, async (request: any) => {
           if (!['pending_approval', 'needs_funding'].includes(request.status)) return request;
-          const { decision, waitingOn } = await api.spendDecision(token, authRecord, request);
-          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow, ...(waitingOn ? { waitingOn } : {}) };
+          const { decision, waitingOn, card } = await api.spendDecision(token, authRecord, request);
+          // A card too low (wiki features/payments § A card's limit too low): what to do, and whether the reader may raise it and pay at once.
+          const funding = request.status === 'needs_funding' && card && card.scope !== 'user' ? await api.spendShortfallAsk(token, request, card) : undefined;
+          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow, ...(waitingOn ? { waitingOn } : {}), ...(funding ?? {}) };
         }));
       }
       const paymentTransactions = p.match(/^\/api\/organizations\/([^/]+)\/payments\/transactions$/);
@@ -11156,8 +11159,10 @@ export class Gateway {
         }
         const { isCardGrantScope } = await import('../autonomy/payments.js');
         if (b.grant !== undefined && !isCardGrantScope(b.grant)) return this.json(res, 400, { error: 'grant must be once, task or always' });
+        if (b.raiseLimit !== undefined && (typeof b.raiseLimit !== 'boolean' || paymentResolve[3] !== 'approve'))
+          return this.json(res, 400, { error: 'raiseLimit is true or false, on approve' });
         const decided = await this.decideSpend(token, caller, callerIdentity, request, paymentResolve[3] as 'approve' | 'deny',
-          { always: b.always === true, reason: b.reason, ...(b.grant ? { grant: b.grant } : {}) });
+          { always: b.always === true, reason: b.reason, ...(b.grant ? { grant: b.grant } : {}), ...(b.raiseLimit ? { raiseLimit: true } : {}) });
         const body = decided.body.result ? { ...(decided.body.result as object), resumed: decided.body.resumed,
           ...(decided.body.alreadyResolved ? { alreadyResolved: true } : {}) } : decided.body;
         return this.json(res, decided.status, body);
@@ -12002,6 +12007,9 @@ export class Gateway {
           // The page origin is checked against the item's domains; an item without
           // any cannot be typed safely, but its one-time code can still be read.
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
+          // A site many people's sites share (github.io), saved before saving refused one (src/domain/site-domains.ts).
+          const sharedSite = sharedSiteRefusal(item.label, item.domains);
+          if (sharedSite) return this.json(res, 400, { error: sharedSite });
           // A "once" that covers one turn covers this one (the turn the token is for).
           const turn = authRecord?.executionId;
           // A person's own browser (a uid from person_browser): the value goes to their tavya extension only,
@@ -15139,7 +15147,9 @@ export class Gateway {
       /** An Authorizer's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
       reason?: unknown;
       /** A card ask (wiki features/payments § Asking for a card): this payment, this task, or always. */
-      grant?: import('../autonomy/payments.js').CardGrantScope } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
+      grant?: import('../autonomy/payments.js').CardGrantScope;
+      /** "Raise limit and pay" (wiki features/payments § A card's limit too low): raise the card's limit by what is missing, then approve. */
+      raiseLimit?: boolean } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
     const { BudgetService } = await import('../autonomy/payments.js');
@@ -15177,6 +15187,11 @@ export class Gateway {
         return { status: 403, body: { error: own === 'self' ? 'A task can’t approve its own payment request: whoever decides payments on the card does.'
           : 'A task can’t let a task below it use a card, or answer “always”, for its own request: whoever decides payments on the card does.' } };
     }
+    // Raising the card's limit is its own authority: payment:write where the card is, as POST /api/cards/:id/fund.
+    if (decision === 'approve' && opts.raiseLimit && card && !(await this.deps.api!.mayRaiseCardLimit(token, card, request.organizationId))) {
+      const raisers = await this.deps.api!.cardRaisersText(card, request.organizationId);
+      return { status: 403, body: { error: `Raising “${card.label}”’s limit takes payment:write where the card is${raisers ? `: ${raisers} may` : ''}.` } };
+    }
     if (owner) principal = decidingPrincipal(caller);
     const waiting = ['pending_approval', 'needs_funding'].includes(request.status);
     let result;
@@ -15184,11 +15199,13 @@ export class Gateway {
       // Either answers a request already decided with its outcome, changing nothing.
       // An approval draws on the approver's approval budget (wiki features/approval-budgets):
       // an Authorizer's fork draws on the Authorizer's.
+      const approveOpts = { always: !!owner && opts.always === true, approver: decidingPrincipal(caller), ...(opts.grant ? { grant: opts.grant } : {}) };
       result = decision === 'deny' ? await budget.deny(request.id, principal)
-        : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true, approver: decidingPrincipal(caller),
-          ...(opts.grant ? { grant: opts.grant } : {}) });
+        : opts.raiseLimit ? await budget.raiseLimitAndApprove(request.id, principal, approveOpts)
+        : await budget.approve(request.id, principal, false, approveOpts);
     } catch (error) {
       if (error instanceof CapabilityError) return { status: 403, body: { error: error.message } };
+      if (error instanceof ValidationError) return { status: 400, body: { error: error.message } };
       throw error;
     }
     // Past what is left of it: refused for this approver, still waiting, and asked of whoever can top them up.
@@ -15201,6 +15218,20 @@ export class Gateway {
     if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
     await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always || opts.grant === 'always' ? 'always' : 'pay', opts.reason).catch(() => false);
     let resumed = false;
+    // Approved, but its card is short (wiki features/payments § A card's limit too low): nothing failed. The
+    // decider reads which card, by how much and who may raise it in the answer; the asking agent is told the
+    // same; the people who may raise it are asked, once.
+    if (decision === 'approve' && result.status === 'needs_funding' && card) {
+      const fresh = await store.getPaymentSpendRequest(request.id);
+      const words = await this.deps.api!.spendShortfallWords(fresh ?? request);
+      if (words) {
+        result = { ...result, reason: words };
+        // tavya tells it: the decider need not be able to message the task.
+        resumed = (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, `Payment request ${request.id}: ${words}`)).resumed;
+      }
+      await this.deps.api!.askToRaiseCardLimit(fresh ?? request, card).catch((error: unknown) =>
+        console.warn(`[payments] could not ask to raise ${card.id}’s limit for ${request.id}:`, error instanceof Error ? error.message : error));
+    }
     if (result.status === 'granted') {
       const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request: it is reserved for 30 minutes from this approval.`;
       // The owner of a person's card need not be able to signal the task: tavya tells it.
@@ -15419,6 +15450,12 @@ export class Gateway {
     const store = this.deps.store;
     if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the asking task routes its spend request' } };
     const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
+    // Within its budget but its card is short (wiki features/payments § A card's limit too low): whoever may raise
+    // the card's limit is asked, and the agent is told which card, by how much and who.
+    if (card && card.scope !== 'user' && request.status === 'needs_funding') {
+      const audience = await this.deps.api!.askToRaiseCardLimit(request, card);
+      return { status: 200, body: { routed: audience.length > 0, audience, reason: await this.deps.api!.spendShortfallWords(request) } };
+    }
     if (!card || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
     // An organization's or project's card: to the task's Authorizers who may approve it
     // (wiki features/task-authorizer), once; none can, it waits on the task's card as before.
