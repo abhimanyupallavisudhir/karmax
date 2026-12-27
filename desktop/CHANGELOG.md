@@ -8,6 +8,10 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 **Pop-ups no longer stop agents.** An “Are you sure?” box, an alert or a “Leave site?” question used to freeze the page for agents; they now see it and answer it, and an OK that deletes or pays asks you first. Agents can also open menus that show on hover, drag cards and sliders, fill date and time pickers, and bring back a file a page downloads (where you let agents download there).
 
+## 1.3.2
+
+**tavya in Finder on Mac.** A project's view picker (Files) offers **Add to Finder**: its files appear in Finder under Locations and download only when you open them. Links to tavya.io open in the app.
+
 ## 1.3.1
 
 **Payment and sign-in boxes inside pages, in tavya’s browser.** Agents can now see and use a box another site shows inside a page (such as Google’s payment form), and a window it opens (“Verify it’s you”) shows up for them instead of staying out of reach.
