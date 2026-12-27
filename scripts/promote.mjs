@@ -5,12 +5,23 @@
 // deployed to staging and passed the smoke suite there, `deploy/production`
 // once it did on production. A status's description is the release image the
 // commit ran, so production gets exactly the image staging tested. The canary
-// suite (scripts/canary, run by Deploy on staging) records `canary/staging`:
-// real tasks, agents and computers on that commit.
+// suite (scripts/canary, wiki ops/canary) records `canary/staging`: real tasks,
+// agents and computers on that commit. Promote runs it (canary.yml), on the
+// candidate, only when a promotion is due and the candidate has no verdict yet:
+// never on a master with nothing new, never on a commit production will not
+// take now (#1790; until then Deploy ran it every two hours after a merge).
 //
 // Rules (wiki ops/release-and-deploy, "Promotion"):
-// - the candidate is the newest commit newer than production's that passed
-//   staging, at least `soakMinutes` ago, and passed the canary there;
+// - the candidate is the newest commit newer than production's that staging
+//   deployed, if it passed staging (at least `soakMinutes` ago: 0 by default);
+//   it is promoted once it passes the canary there;
+// - with no verdict yet the candidate gets a canary run (`canary`), and is
+//   promoted in the same run if it passes; one that could not judge, or that
+//   left no verdict within an hour, runs again after `retryMinutes`; one that
+//   failed is not run again on that commit, and the newest older commit that
+//   passed both is promoted instead, if any;
+// - no canary starts while a staging deploy runs or waits (`stagingBusy`):
+//   it would test a commit about to be replaced, or displace the waiting deploy;
 // - a commit production already tried and failed (deploy or smoke check) is
 //   not tried again, nor anything older: only a newer commit, or one named;
 // - a promotion waits `intervalMinutes` after the previous one;
@@ -20,7 +31,8 @@
 // - nor is the canary, unless a named commit is promoted with `skipCanary`,
 //   which Promote records on the commit (`canary/override`) with who asked.
 //
-// Output (GITHUB_OUTPUT when set): sha, image and a one-line reason.
+// Output (GITHUB_OUTPUT when set): sha (to promote now), image, canary (a commit to run
+// the canary on first, promoted if it passes) and a one-line reason.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,8 +47,8 @@ const IMAGE = /^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$/;
  * @param commits master's history, newest first, each with `sha` and
  *   `statuses` (the latest status per context: { state, createdAt, description })
  */
-export function choosePromotion({ commits, now, soakMinutes = 60, intervalMinutes = 240, paused = false,
-  requested = '', immediate = false, skipCanary = false }) {
+export function choosePromotion({ commits, now, soakMinutes = 0, intervalMinutes = 240, retryMinutes = 30, paused = false,
+  requested = '', immediate = false, skipCanary = false, stagingBusy = false }) {
   const productionAt = commits.findIndex((commit) => commit.statuses[PRODUCTION]?.state === 'success');
   const production = productionAt >= 0 ? commits[productionAt] : undefined;
   // Newer than production; with no production record yet, the recent history.
@@ -50,18 +62,33 @@ export function choosePromotion({ commits, now, soakMinutes = 60, intervalMinute
   const triedAt = commits.findIndex((commit) => commit.statuses[PRODUCTION]);
   const untried = triedAt >= 0 ? commits.slice(0, triedAt) : newer;
   const failed = triedAt >= 0 && triedAt !== productionAt ? commits[triedAt] : undefined;
-  const choose = (commit, reason) => ({ sha: commit.sha, image: commit.statuses[STAGING].description, reason,
+  // What staging runs: the newest commit it deployed (a superseded deploy records nothing).
+  const onStaging = commits.find((commit) => commit.statuses[STAGING]);
+  const choose = (commit, reason) => ({ sha: commit.sha, image: commit.statuses[STAGING].description, canary: '', reason,
     canaried: canaried(commit) });
-  const none = (reason) => ({ sha: '', image: '', reason });
+  const none = (reason) => ({ sha: '', image: '', canary: '', reason });
+  const minutesSince = (status) => (now - Date.parse(status.createdAt)) / 60_000;
+  /** Run the canary on `commit`, staging's own, then promote it if it passes; or say why not now. */
+  const canaryRun = (commit, why) => {
+    const status = commit.statuses[CANARY];
+    if (commit !== onStaging) return none(`${commit.sha} has no canary verdict, and staging no longer runs it`);
+    if (status?.state === 'pending' && minutesSince(status) < 60) return none(`the canary is running on ${commit.sha}`);
+    if (status?.state === 'error' && minutesSince(status) < retryMinutes)
+      return none(`the canary could not judge ${commit.sha} ${Math.round(minutesSince(status))} min ago; it runs again after ${retryMinutes} min`);
+    if (stagingBusy) return none(`a staging deploy is running or waiting; the canary on ${commit.sha} starts after it`);
+    return { sha: '', image: commit.statuses[STAGING].description, canary: commit.sha, reason: `${why}: run the canary on it, then promote it if it passes` };
+  };
 
   if (requested) {
     const commit = commits.find((candidate) => candidate.sha === requested);
     if (!commit) return none(`${requested} is not among master's recent commits`);
     if (!staged(commit)) return none(`${requested} has not passed staging`);
     if (production && !newer.includes(commit)) return none(`${requested} is not newer than production (${production.sha})`);
-    if (!canaried(commit) && !skipCanary) return none(`${requested} has not passed the canary on staging (${canaryState(commit)}); `
+    if (canaried(commit) || skipCanary)
+      return choose(commit, `${requested} was asked for${canaried(commit) ? '' : ', without a passing canary (skip_canary)'}`);
+    if (commit.statuses[CANARY]?.state !== 'failure' && commit === onStaging) return canaryRun(commit, `${requested} was asked for`);
+    return none(`${requested} has not passed the canary on staging (${canaryState(commit)}); `
       + 'name it with skip_canary to promote it anyway, which is recorded on the commit with your name');
-    return choose(commit, `${requested} was asked for${canaried(commit) ? '' : ', without a passing canary (skip_canary)'}`);
   }
   if (skipCanary) return none('skip_canary waives the canary for a named commit only');
   if (paused && !immediate) return none('deploys are paused (repository variable DEPLOYS_PAUSED)');
@@ -70,17 +97,21 @@ export function choosePromotion({ commits, now, soakMinutes = 60, intervalMinute
     const next = new Date(productionTime + intervalMinutes * 60_000).toISOString();
     return none(`production was deployed less than ${intervalMinutes} minutes ago; next promotion after ${next}`);
   }
-  const candidate = untried.find((commit) => passed(commit)
-    && (immediate || now - Date.parse(commit.statuses[STAGING].createdAt) >= soakMinutes * 60_000));
-  if (!candidate) {
-    const waiting = untried.find(passed);
-    const uncanaried = untried.find((commit) => staged(commit) && !canaried(commit));
-    return none(waiting ? `${waiting.sha} passed staging less than ${soakMinutes} minutes ago`
-      : uncanaried ? `nothing newer than production has passed the canary on staging (newest: ${uncanaried.sha}, ${canaryState(uncanaried)})`
-      : failed ? `nothing newer than ${failed.sha}, which failed on production, has passed staging; name a commit to retry it`
-      : production ? `nothing newer than production (${production.sha}) has passed staging` : 'nothing has passed staging');
-  }
-  return choose(candidate, `${candidate.sha} passed staging${immediate ? '' : ` at least ${soakMinutes} minutes ago`}`);
+  const candidate = untried.find((commit) => commit.statuses[STAGING]);
+  /** The newest older commit that passed both, when the candidate cannot go. */
+  const fallback = (why) => {
+    const older = untried.find((commit) => commit !== candidate && passed(commit)
+      && (immediate || now - Date.parse(commit.statuses[STAGING].createdAt) >= soakMinutes * 60_000));
+    return older ? choose(older, `${older.sha} passed staging and the canary; ${why}`) : none(why);
+  };
+  if (!candidate) return none(failed ? `nothing newer than ${failed.sha}, which failed on production, has passed staging; name a commit to retry it`
+    : production ? `nothing newer than production (${production.sha}) has passed staging` : 'nothing has passed staging');
+  if (!staged(candidate)) return fallback(`the newest staging deploy, ${candidate.sha}, did not pass staging`);
+  if (!immediate && now - Date.parse(candidate.statuses[STAGING].createdAt) < soakMinutes * 60_000)
+    return none(`${candidate.sha} passed staging less than ${soakMinutes} minutes ago`);
+  if (canaried(candidate)) return choose(candidate, `${candidate.sha} passed staging and the canary`);
+  if (candidate.statuses[CANARY]?.state === 'failure') return fallback(`${candidate.sha} failed the canary (${canaryState(candidate)})`);
+  return canaryRun(candidate, `${candidate.sha} passed staging and a promotion is due`);
 }
 
 /** What the canary said of a commit, in a few words. */
@@ -118,6 +149,15 @@ async function recordOverride(env, sha) {
   console.log(`Recorded ${CANARY_OVERRIDE} on ${sha}: promoted without a passing canary by ${actor}`);
 }
 
+/** Whether a staging deploy (a Deploy run: Promote calls it for production inside its own run) is running or waiting. */
+async function stagingBusy(repository) {
+  for (const status of ['in_progress', 'queued', 'waiting', 'pending', 'requested']) {
+    const runs = await github(`/repos/${repository}/actions/workflows/deploy.yml/runs?status=${status}&per_page=1`);
+    if ((runs.total_count ?? runs.workflow_runs?.length ?? 0) > 0) return true;
+  }
+  return false;
+}
+
 /** Master's recent history with the latest deploy status per environment. */
 async function history(repository, branch, depth) {
   const commits = await github(`/repos/${repository}/commits?sha=${encodeURIComponent(branch)}&per_page=${depth}`);
@@ -148,20 +188,24 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   const decision = choosePromotion({
     commits: await history(env.GITHUB_REPOSITORY, env.PROMOTE_BRANCH || 'master', 100),
     now: Date.now(),
-    soakMinutes: number(env.PROMOTE_SOAK_MINUTES, 60),
+    soakMinutes: number(env.PROMOTE_SOAK_MINUTES, 0),
     intervalMinutes: number(env.PROMOTE_INTERVAL_MINUTES, 240),
+    retryMinutes: number(env.CANARY_RETRY_MINUTES, 30),
+    stagingBusy: await stagingBusy(env.GITHUB_REPOSITORY),
     paused: env.DEPLOYS_PAUSED === 'true',
     requested,
     immediate: env.PROMOTE_NOW === 'true',
     skipCanary: env.PROMOTE_SKIP_CANARY === 'true',
   });
-  console.log(decision.sha ? `Promote ${decision.sha} (${decision.image}): ${decision.reason}` : `Nothing to promote: ${decision.reason}`);
+  console.log(decision.sha ? `Promote ${decision.sha} (${decision.image}): ${decision.reason}`
+    : decision.canary ? `Canary ${decision.canary}: ${decision.reason}` : `Nothing to promote: ${decision.reason}`);
   const overridden = Boolean(decision.sha) && env.PROMOTE_SKIP_CANARY === 'true' && !decision.canaried;
   if (overridden) await recordOverride(env, decision.sha);
   if (env.GITHUB_OUTPUT)
-    fs.appendFileSync(env.GITHUB_OUTPUT, `sha=${decision.sha}\nimage=${decision.image}\nreason=${decision.reason}\n`);
+    fs.appendFileSync(env.GITHUB_OUTPUT, `sha=${decision.sha}\nimage=${decision.image}\ncanary=${decision.canary}\nreason=${decision.reason}\n`);
   if (env.GITHUB_STEP_SUMMARY)
-    fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${decision.sha ? `**Promoting** \`${decision.sha}\`` : '**Nothing to promote**'}: ${decision.reason}\n`);
+    fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${decision.sha ? `**Promoting** \`${decision.sha}\`` : decision.canary ? `**Canary first** on \`${decision.canary}\``
+      : '**Nothing to promote**'}: ${decision.reason}\n`);
   // A named commit that cannot be promoted is a failed request, not a quiet run.
-  process.exit(requested && !decision.sha ? 1 : 0);
+  process.exit(requested && !decision.sha && !decision.canary ? 1 : 0);
 }

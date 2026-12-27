@@ -7195,7 +7195,9 @@ export class Store {
    * actionable item per notice (a repeat sweep never re-notifies), and notices that
    * no longer apply — the login was renewed or removed — are withdrawn. */
   async syncCredentialInbox(organizationId: string, userIds: string[], notices: CredentialNotice[],
-    createdAt = Date.now()): Promise<void> {
+    createdAt = Date.now(),
+    /** Notices of these reasons stand even if not listed: their source could not be read (#1803). */
+    options: { keep?: CredentialNotice['reason'][] } = {}): Promise<void> {
     return this.db.transaction(async () => {
 
     // One sweep at a time sees (and withdraws) the previous notices.
@@ -7208,8 +7210,9 @@ export class Store {
     // Withdraw notices that no longer apply first: the inbox keeps one live row
     // per (user, task id, kind), so an expiring login's notice would otherwise
     // block its signed-out successor and then be swept, leaving none.
-    const stale = ((await this.db.prepare(`SELECT id FROM inbox WHERE organizationId=? AND json_extract(subject, '$.kind')='credential'`)
-      .all(organizationId)) as any[]).map((row) => String(row.id)).filter((id) => !rows.has(id));
+    const kept = new Set<string>(options.keep ?? []);
+    const stale = ((await this.db.prepare(`SELECT id, json_extract(subject, '$.reason') AS reason FROM inbox WHERE organizationId=? AND json_extract(subject, '$.kind')='credential'`)
+      .all(organizationId)) as any[]).filter((row) => !kept.has(String(row.reason))).map((row) => String(row.id)).filter((id) => !rows.has(id));
     if (stale.length) {
       (await deleteRows(this.db, 'delivery_outbox', 'inboxId', stale));
       (await deleteRows(this.db, 'inbox', 'id', stale));

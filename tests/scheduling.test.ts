@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SizeModel, normalQuantile } from '../src/scheduling/size-model.js';
-import { ArrivalForecast, seeded } from '../src/scheduling/forecast.js';
+import { ArrivalForecast, PRIORITY_ORDER, seeded, thinned, type ForecastState } from '../src/scheduling/forecast.js';
 import { SampledDemand } from '../src/scheduling/pricing.js';
 import { adjustRanks, clearItem, placeItem, pruneOrders, type OrderConstraint } from '../src/scheduling/order.js';
 import { DEFAULT_SCHEDULING, schedule, treeRank, type Forecast, type LoginState, type TreeState, type TurnRequest }
   from '../src/scheduling/policy.js';
 import { usageCostUsd } from '../src/scheduling/costs.js';
-import { fitSize, PRIOR, schedulingPriority } from '../src/scheduling/model.js';
-import { loginWindows, recordQuotaReading, recordTurnSpend, treeKey, type KvStore } from '../src/scheduling/state.js';
+import { fitModel, fitSize, loadModel, PRIOR, schedulingPriority } from '../src/scheduling/model.js';
+import { credentialProvider, loginWindows, modelKey, recordQuotaReading, recordTurnSpend, treeKey, type KvStore } from '../src/scheduling/state.js';
 
 // Production task trees (wiki features/quota-scheduling): log-normal cost, σ ≈ 1.5.
 const size = new SizeModel(PRIOR.size);
@@ -308,6 +308,56 @@ describe('quota scheduling policy', () => {
   });
 });
 
+// tavya.io 2026-12-27 (admin-docs #12, wiki features/quota-scheduling § Demand is per provider):
+// a Codex turn of unset priority was "Held for higher-priority work" for days while
+// both Codex logins sat at 1% of their week, because the Codex weeks were priced by
+// the organization's whole demand, ~99% of it Claude work that never runs on Codex.
+describe('a provider\'s quota is priced by the work that runs on that provider', () => {
+  const codexWeek = (id: string, capacity: number): LoginState => ({ id, provider: 'codex', running: 0, committed: 0,
+    windows: [{ kind: 'week', capacity, used: 0.01 * capacity, resetAt: 6.6 * DAY, length: 7 * DAY }] });
+  const codex = [codexWeek('codex:personal', 100), codexWeek('codex:mats', 900)];
+  const unset = { ...tree('unset', schedulingPriority(undefined), 18.75), providers: ['codex'] };
+  const request = ask('unset', 0, ['codex:personal', 'codex:mats']);
+  // Busy Claude work: ten high trees running now, and ~370 new trees expected before the Codex reset.
+  const claudeTrees = Array.from({ length: 10 }, (_, i) => ({ ...tree(`claude-${i}`, 'high', 5), running: 1, providers: ['claude'] }));
+  const claudeArrivals = forecast({ medium: 2.1, high: 0.25 }).arrivals;
+  const none = forecast({});
+
+  it('admits an unset-priority turn on two Codex logins at 1% of a week when no Codex work competes', () => {
+    const result = schedule({ now: 0, logins: codex, trees: [unset], requests: [request], forecast: none });
+    expect(result.admissions).toEqual([{ requestId: request.id, loginId: expect.stringMatching(/^codex:/) }]);
+    expect(result.prices['codex:mats']!.week).toBe(0);
+  });
+
+  it('admits it however much Claude work is running and expected', () => {
+    const result = schedule({ now: 0, logins: codex, trees: [unset, ...claudeTrees], requests: [request],
+      forecast: { ...none, arrivals: claudeArrivals, byProvider: { claude: claudeArrivals } } });
+    expect(result.admissions).toHaveLength(1);
+    expect(result.prices['codex:mats']!.week).toBeLessThan(1e-3);
+    // The bug: the same demand counted against the Codex weeks holds it for days.
+    const orgWide = schedule({ now: 0, logins: codex, trees: [unset, ...claudeTrees.map(({ providers: _, ...t }) => t)], requests: [request],
+      forecast: { ...none, arrivals: claudeArrivals } });
+    expect(orgWide.queue[0]).toMatchObject({ status: 'held' });
+    expect(orgWide.queue[0]!.until).toBeGreaterThan(DAY);
+  });
+
+  it('still keeps the quota when higher-ranked Codex work is really expected to use it before the reset', () => {
+    const codexRush = forecast({ high: 2.5 }).arrivals;
+    const result = schedule({ now: 0, logins: codex, trees: [unset, ...claudeTrees], requests: [request],
+      forecast: { ...none, arrivals: claudeArrivals, byProvider: { claude: claudeArrivals, codex: codexRush } } });
+    expect(result.queue[0]).toMatchObject({ status: 'held' });
+  });
+
+  it('counts a tree\'s demand only against the providers its turns use', () => {
+    // Running Codex trees of high priority want Codex quota; the same trees on Claude do not.
+    const busy = Array.from({ length: 40 }, (_, i) => ({ ...tree(`busy-${i}`, 'urgent', 0), running: 1, lanes: 4 }));
+    const onCodex = schedule({ now: 0, logins: codex, trees: [unset, ...busy.map((t) => ({ ...t, providers: ['codex'] }))], requests: [request], forecast: none });
+    const onClaude = schedule({ now: 0, logins: codex, trees: [unset, ...busy.map((t) => ({ ...t, providers: ['claude'] }))], requests: [request], forecast: none });
+    expect(onCodex.prices['codex:mats']!.week).toBeGreaterThan(onClaude.prices['codex:mats']!.week);
+    expect(onClaude.prices['codex:mats']!.week).toBe(0);
+  });
+});
+
 describe('what the scheduler learns', () => {
   const kv = (): KvStore & { data: Map<string, string> } => {
     const data = new Map<string, string>();
@@ -339,6 +389,18 @@ describe('what the scheduler learns', () => {
   it('prices Fable 5.2 at its own rates, not Fable 5.1\'s', () => {
     expect(usageCostUsd({ inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 }, 'claude-fable-5-2')).toBeCloseTo(8 + 40 + 0.2 + 10, 6);
     expect(usageCostUsd({ inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 }, 'claude-fable-5-1')).toBeCloseTo(10 + 50 + 0.25 + 12.5, 6);
+  });
+
+  // #1790: the table priced Haiku 5.5 at Haiku 4.5's $1 / $5 (cache $0.10 / $1.25), ten times Anthropic's
+  // list (platform.claude.com pricing: $0.10 / $0.50, cache reads $0.01, 5-minute writes $0.125, for prompts up
+  // to 100K tokens), and gpt-6-luna at GPT-5's $1.25 / $10, where OpenRouter lists it at Haiku 5.5's rates. A
+  // process that had not read OpenRouter's catalogue (the gateway answering /usage and Insights) showed the
+  // staging canary at $1.50 a run where its keys were charged about $0.15.
+  it('prices Haiku 5.5 and GPT-6 Luna at their own list rates, not their families\' older ones', () => {
+    const million = { inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 };
+    expect(usageCostUsd(million, 'claude-haiku-5-5')).toBeCloseTo(0.1 + 0.5 + 0.01 + 0.125, 6);
+    expect(usageCostUsd(million, 'claude-haiku-4-5-20251001')).toBeCloseTo(1 + 5 + 0.1 + 1.25, 6);
+    expect(usageCostUsd({ inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6 }, 'gpt-6-luna')).toBeCloseTo(0.1 + 0.5 + 0.01, 6);
   });
 
   // #1170: the table priced every gpt model at GPT-5's rates, so an OpenAI
@@ -420,6 +482,48 @@ describe('what the scheduler learns', () => {
     // A turn reporting a 5-hour window after that check brings it back.
     await recordQuotaReading(store, 'login:org:claude:w', 'session', { utilization: 0.5, resetsAt: 5 * 3600_000, at: 2000 });
     expect((await loginWindows(store, 'login:org:claude:w', 60_000)).map((w) => w.kind)).toEqual(['session', 'week']);
+  });
+
+  it('thins arrivals to what they really spend, keeping their rhythm', () => {
+    const f = new ArrivalForecast();
+    for (let h = 0; h < 14 * 24; h++) f.observe(h * HOUR, 'medium');
+    f.advanceTo(14 * DAY);
+    const count = (s: Pick<ArrivalForecast, 'sample'>) => { const u = seeded(7); let n = 0; for (let k = 0; k < 50; k++) n += s.sample(14 * DAY, 15 * DAY, u).length; return n / 50; };
+    expect(count(thinned(f, 1))).toBeCloseTo(count(f), 5);
+    expect(count(thinned(f, 0.4)) / count(f)).toBeGreaterThan(0.33);
+    expect(count(thinned(f, 0.4)) / count(f)).toBeLessThan(0.47);
+  });
+
+  it('reads the provider of a login or key id', () => {
+    expect(credentialProvider('login:codex:mats')).toBe('codex');
+    expect(credentialProvider('login:org_mttzkp0z5c0d94e74f:codex:manyu')).toBe('codex');
+    expect(credentialProvider('login:claude:redwood')).toBe('claude');
+    expect(credentialProvider('key:handle:openrouter:mats')).toBe('openrouter');
+    expect(credentialProvider('(passthrough)')).toBeUndefined();
+  });
+
+  it('forecasts each provider\'s arrivals from the trees that ran on it, over the organization\'s whole history', async () => {
+    const store = { ...kv(), rootTaskArrivals: async () => arrivals, taskCompletions: async () => new Map<string, number>(),
+      kvEntries: async (prefix: string) => ledgers.filter((l) => l.key.startsWith(prefix)) };
+    const now = 30 * DAY * 60_000;
+    // 20 days: 20 Claude trees a day; one Codex tree, filed on the last day; one that never ran.
+    const arrivals = Array.from({ length: 400 }, (_, i) => ({ id: `c${i}`, createdAt: (10 * DAY + i * 72) * 60_000, priority: 0 }));
+    arrivals.push({ id: 'x', createdAt: now - 3 * HOUR * 60_000, priority: 0 }, { id: 'never', createdAt: now - HOUR * 60_000, priority: 3 });
+    const ledgers = [...arrivals.filter((a) => a.id.startsWith('c')).map((a) => ({ key: treeKey(a.id), value: JSON.stringify({ spent: 1, lastLogin: 'login:claude:a' }) })),
+      { key: treeKey('x'), value: JSON.stringify({ spent: 1, lastLogin: 'login:org_abc:codex:b' }) }];
+    const model = await fitModel(store, 'org', now);
+    expect(Object.keys(model.providers!).sort()).toEqual(['claude', 'codex']);
+    const perDay = (state: ForecastState) => PRIORITY_ORDER.reduce((s, p) => s + ArrivalForecast.from(state).expected(p, now / 60_000, now / 60_000 + DAY), 0);
+    expect(perDay(model.providers!.claude!)).toBeGreaterThan(10);
+    // One tree in 20 days is about one in 20 days, not one a day since it came.
+    expect(perDay(model.providers!.codex!)).toBeLessThan(0.2);
+    // The organization's own forecast still counts every arrival.
+    expect(perDay(model.forecast)).toBeGreaterThan(perDay(model.providers!.claude!) - 1e-9);
+    // What a settled arrival (filed 7+ days ago) spent, per provider with enough of them: here every Claude tree spent $1.
+    expect(model.arrivalSpend).toEqual({ claude: 1 });
+    // A model saved without per-provider arrivals is refit.
+    await store.kvSet(modelKey('org'), JSON.stringify({ ...model, providers: undefined, fittedAt: now }));
+    expect((await loadModel(store, 'org', now + 60_000)).providers).toBeDefined();
   });
 
   it('fits tree sizes, shrunk toward the prior while history is short; no priority runs as medium', () => {

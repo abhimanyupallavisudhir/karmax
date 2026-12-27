@@ -26,7 +26,7 @@ global.featureOn = () => true;
 for (const name of ['SUBSCRIPTION_LOGINS', 'ALL_API_KEY_PROVIDERS', 'apiKeyProviders', 'INSTALLATION_PLACES']) eval(`${src.match(new RegExp(`const ${name} = [^\\n]*`))[0]} global.${name} = ${name};`);
 eval(`${extract('PROVIDER_BILLING', 'const')} global.PROVIDER_BILLING = PROVIDER_BILLING;`);
 global.S = {};
-for (const fn of ['permissionSentence', 'plainError', 'plainTaskError', 'stuckProviderStop', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml']) eval(`global.${fn} = ${extract(fn)}`);
+for (const fn of ['permissionSentence', 'plainError', 'plainTaskError', 'stuckProviderStop', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'planRenewFix', 'reportErrorHtml', 'taskErrorHtml']) eval(`global.${fn} = ${extract(fn)}`);
 
 let passed = 0;
 const eq = (actual, expected, label) => { assert.strictEqual(actual, expected, label); passed++; };
@@ -130,5 +130,15 @@ assert.ok(!taskErrorHtml('No computer is connected: connect one under Settings �
 assert.ok(!taskErrorHtml('Activity task failed → something unexpected').includes('report-error'), 'nothing to report without its task'); passed++;
 global.S.meta = {};
 assert.ok(!taskErrorHtml('Activity task failed → something unexpected', undefined, 'task_1').includes('report-error'), 'no Report where reports go nowhere'); passed++;
+
+// #1803: a task every allowed login refused offers the provider's plan page, and Manage accounts.
+{
+  global.organizationSettingsRoute = global.organizationSettingsRoute || (() => '/o/settings');
+  const refusedAll = "No usable claude credential — every login this task may use refused it: old-2: Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly). Renew its plan or sign it in again in Settings → Agents, then Retry.";
+  const fixes = setupFixes(refusedAll, 'proj_1', 'task_1');
+  assert.deepStrictEqual(fixes[0], { label: 'Renew plan', href: 'https://claude.ai/settings/billing', external: true }, 'renew plan first'); passed++;
+  assert.ok(fixes.some((fix) => fix.label === 'Manage accounts'), 'and Manage accounts'); passed++;
+  eq(planRenewFix('Every allowed credential needs attention — sign in again or add one'), null, 'no plan page, no Renew');
+}
 
 console.log(`${passed} passed, 0 failed`);

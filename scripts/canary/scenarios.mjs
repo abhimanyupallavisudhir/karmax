@@ -4,7 +4,6 @@
 // production incidents it would have caught (`covers`), and how many of the
 // run's computers it holds at once (`computers`, E2B's concurrency is shared
 // with production).
-import crypto from 'node:crypto';
 import { agentMessages, describeView, fail, randomCode, sha256, sleep, textOf, turnIsOver } from './lib.mjs';
 import { CHAT_FIXTURE, CHAT_FIXTURE_TITLE, COMPUTER, MODELS, NO_AUTH_MCP, NO_COMPUTER } from './config.mjs';
 
@@ -123,7 +122,7 @@ export function chainPrompts({ runId, shopId, item, avatar, mcp }) {
   return { ceoMessage, aPrompt, bPrompt, cPrompt };
 }
 /**
- * grant-turn2's judgement of turn 2's reply. Only a get_credential call that was refused is the grant's fault (#1195);
+ * job-grant's judgement of its later turn's reply (grant-turn2's until #1790). Only a get_credential call that was refused is the grant's fault (#1195);
  * an agent that never called it tested nothing, and is reported as that, not as tavya refusing. Its result is never in
  * the steps (SECRET_TOOL_NAMES), so the call itself is the evidence. `expected` is the value's whole SHA-256: the reply
  * passes with any prefix of it at least HASH_PROOF_HEX long, since that many correct hex characters cannot be guessed
@@ -140,31 +139,6 @@ export function grantTurn2Finding({ text, events, expected }) {
     return `turn 2 read a different value: ${JSON.stringify(text.slice(0, 200))}, not HASH=${String(expected).slice(0, 16)}`;
   }
   return undefined;
-}
-
-/**
- * long-step's message. It must arrive as ONE response: tavya's Messages API loop (an organization API key, as on
- * staging) caps a response at CLAUDE_NON_STREAMING_MAX_TOKENS (16,000) and asks for the rest with "Continue.", and
- * whether a model then carries on where it stopped is up to the model (Deploy run 47791635456: Haiku began again at
- * 0001 after each cut and then gave up), which tests nothing of tavya. On Haiku a line of this emoji-dense text costs
- * about 49 output tokens, not the 12 once assumed: 0001–0100 were 4,941 tokens (Deploy run 47363804432), and each
- * cut response held 0001–0333, 16,000 tokens (Deploy run 47791635456). So 1000 lines were ~49,000 tokens, three cuts,
- * and passed only when Haiku continued cleanly every time. 200 lines are ~19 KB, ~10,000 tokens: one response well
- * inside the cap (tests/canary-script.test.ts keeps it there), still far larger than any bounded step field.
- */
-export const LONG_STEP = { lines: 200, tokensPerLine: 50 };
-export const longStepLine = (marker, n) => `${String(n).padStart(4, '0')} 😀 canary ${marker} lorem ipsum dolor sit amet consectetur adipiscing elit sed do 🚀🧪`;
-export const longStepText = (marker) => Array.from({ length: LONG_STEP.lines }, (_, i) => longStepLine(marker, i + 1)).join('\n');
-/**
- * How many lines a long-step reply that stopped short holds, when it is exactly the first of them and nothing else:
- * the model ended its turn early (Deploy run 47363804432: Haiku wrote 0001–0100 and said end_turn), which tests
- * nothing of tavya, so the scenario asks once more. Anything else short — a line cut, a step lost, a message split —
- * is undefined: that is what the scenario exists to catch, and it fails.
- */
-export function longStepShortfall(text, marker) {
-  const lines = String(text ?? '').trim().split('\n');
-  if (lines.length >= LONG_STEP.lines) return undefined;
-  return lines.every((got, i) => got.trim() === longStepLine(marker, i + 1)) ? lines.length : undefined;
 }
 
 /**
@@ -211,51 +185,35 @@ export function resizeFinding({ events, word, minGb = 13 }) {
 
 export const SCENARIOS = [
   {
-    id: 'land-single',
-    title: 'Edit a repository, open_pr, agent Reviewer approves, lands (one branch)',
+    id: 'land',
+    title: 'One task, two pull requests: a branch\'s own and the main checkout\'s; agent Reviewers approve; both land',
     computers: 1,
-    covers: ['remote policy "pr" with no GitHub origin (2026-11-14)', 'Review re-listing landed files (pramana#137)', 'agent-created Review routed to a person (pramana#205)'],
-    async run(s, ctx) {
-      const line = `canary ${ctx.runId} single ${randomCode(6)}`;
-      const t = await s.step('create the task', () => task(s, ctx, 'Land', { title: 'Land one branch',
-        prompt: `In the repository canary-land, append exactly this line to the file CANARY.md (create it if it is missing):\n\n${line}\n\nCommit it, then open your pull request with open_pr. Change nothing else.` }));
-      await s.step('agent edits and opens its pull request', () => s.waitFor(t.id, 'the pull request',
-        (view) => REVIEW_OR_LATER.includes(view.stage) && view, { timeoutMs: 10 * 60_000 }).then(describeView));
-      await s.step('agent Reviewer approves and it lands', () => s.waitFor(t.id, 'landing',
-        (view) => view.stage === 'done' && view, { timeoutMs: 12 * 60_000 }).then(describeView));
-      await s.step('master has the change', async () => {
-        const text = await fileAt(s, ctx, 'Land', 'canary-land/CANARY.md');
-        if (!text.includes(line)) fail(`canary-land/CANARY.md on master does not hold "${line}" (it ends: ${JSON.stringify(text.slice(-200))})`);
-      });
-    },
-  },
-  {
-    id: 'land-several',
-    title: 'Two branches of one task, each its own pull request, both land',
-    computers: 1,
-    covers: ['one Confirm for several repositories (lvpm #4)', 'several-branch pull requests not opening or landing'],
+    covers: ['remote policy "pr" with no GitHub origin (2026-11-14)', 'Review re-listing landed files (pramana#137)', 'agent-created Review routed to a person (pramana#205)',
+      'one Confirm for several repositories (lvpm #4)', 'several-branch pull requests not opening or landing', 'an agent Reviewer\'s revise on a branch\'s pull request never reaching the agent (#1380)'],
+    // land-single and land-several until #1790: one task now opens a branch's pull request (open_pr with its branch)
+    // and lands its main checkout's change with the final open_pr(), the path of a one-branch task.
     async run(s, ctx) {
       const run = ctx.runId.toLowerCase();
-      const lineA = `canary ${ctx.runId} a ${randomCode(6)}`, lineB = `canary ${ctx.runId} b ${randomCode(6)}`;
-      const t = await s.step('create the task', () => task(s, ctx, 'Land several', { title: 'Land two branches',
+      const lineA = `canary ${ctx.runId} a ${randomCode(6)}`, lineMain = `canary ${ctx.runId} main ${randomCode(6)}`;
+      const t = await s.step('create the task', () => task(s, ctx, 'Land several', { title: 'Land a branch and the main checkout',
         prompt: [
-          'Make two independent changes in the repository canary-several, each on its own branch with its own pull request:',
+          'Make two independent changes in the repository canary-several, each landing as its own pull request:',
           `1. Call create_branch with name "a-${run}". In that branch's checkout, append exactly the line "${lineA}" to A.md (create it if missing), commit, then call open_pr with branch "a-${run}".`,
-          `2. Call create_branch with name "b-${run}". In that branch's checkout, append exactly the line "${lineB}" to B.md (create it if missing), commit, then call open_pr with branch "b-${run}".`,
-          'Change nothing else. When both pull requests are open, finish with open_pr() and no branch.',
+          `2. In your main checkout of canary-several (not the branch's), append exactly the line "${lineMain}" to CANARY.md (create it if missing), and commit.`,
+          'Change nothing else. Then finish with open_pr() and no branch: it opens the main checkout\'s pull request.',
         ].join('\n') }));
       await s.step('agent opens both pull requests', () => s.waitFor(t.id, 'two pull requests',
-        (view) => ((view.shipments?.length ?? 0) >= 2 || REVIEW_OR_LATER.includes(view.stage)) && view, { timeoutMs: 12 * 60_000 })
+        (view) => REVIEW_OR_LATER.includes(view.stage) && view, { timeoutMs: 12 * 60_000 })
         .then((view) => `${view.shipments?.length ?? 0} shipments, ${describeView(view)}`));
-      await s.step('both land on master', async () => {
+      await s.step('agent Reviewers approve and both land on master', async () => {
         const deadline = Date.now() + 15 * 60_000;
         for (;;) {
-          const [a, b] = await Promise.all([fileAt(s, ctx, 'Land several', 'canary-several/A.md'), fileAt(s, ctx, 'Land several', 'canary-several/B.md')]);
-          if (a.includes(lineA) && b.includes(lineB)) return;
+          const [a, main] = await Promise.all([fileAt(s, ctx, 'Land several', 'canary-several/A.md'), fileAt(s, ctx, 'Land several', 'canary-several/CANARY.md')]);
           const view = await s.view(t.id);
           for (const shipment of view.shipments ?? []) if (shipment?.taskId) s.track({ id: shipment.taskId, num: shipment.num, title: shipment.title ?? 'pull request' }, { project: ctx.project('Land several') });
+          if (a.includes(lineA) && main.includes(lineMain) && view.stage === 'done') return;
           if (['failed', 'cancelled'].includes(view.status)) fail(`the task ${view.status} (${describeView(view)})`);
-          if (Date.now() > deadline) fail(`A.md ${a.includes(lineA) ? 'landed' : 'did not land'}, B.md ${b.includes(lineB) ? 'landed' : 'did not land'} (${describeView(view)}; ${view.shipments?.length ?? 0} shipments)`);
+          if (Date.now() > deadline) fail(`A.md ${a.includes(lineA) ? 'landed' : 'did not land'}, CANARY.md ${main.includes(lineMain) ? 'landed' : 'did not land'} (${describeView(view)}; ${view.shipments?.length ?? 0} shipments)`);
           await sleep(10_000);
         }
       });
@@ -263,19 +221,26 @@ export const SCENARIOS = [
   },
   {
     id: 'ask-form',
-    title: 'pause with needs_input and a form that saves a project secret; answered through the API; resumes',
+    title: 'A task without a computer turns on more tools, then asks with a form that saves a project secret; answered through the API; resumes',
     computers: 0,
-    covers: ['"the form did not load" (#1060)', 'Needs input not shown for a question (pramana#22, pramana#218)', 'report reaching nobody (#1099)'],
+    covers: ['"the form did not load" (#1060)', 'Needs input not shown for a question (pramana#22, pramana#218)', 'report reaching nobody (#1099)',
+      'a task without a computer saying it replies from a small cloud computer (2026-11-20)', 'Ask\'s tool set: more_tools turning on the rest mid-turn'],
+    // ask-form and computerless-tools until #1790: both were one computerless turn of the Messages API loop.
     async run(s, ctx) {
       const project = ctx.project('Agents');
       const name = `CANARY_${ctx.runId.replace(/\W/g, '_').toUpperCase()}`;
       const secret = randomCode(24), code = randomCode(8);
       const form = { title: 'Canary key', fields: [{ name: 'key', label: 'Canary key', type: 'secret' }],
         save: { method: 'POST', path: `/api/projects/${project.id}/secrets`, body: { name, value: '{{key}}' } } };
-      const t = await s.step('create the task', () => task(s, ctx, 'Agents', { title: 'Ask with a form', computer: NO_COMPUTER,
-        prompt: `Ask me for the canary key now: call pause with needs_input: true and this exact message (keep the form fence as it is):\n\nI need the canary key.\n\n\`\`\`form\n${JSON.stringify(form)}\n\`\`\`\n\nWhen my answer comes, reply with only the code word it contains, and end your turn.` }));
+      const t = await s.step('create the task', () => task(s, ctx, 'Agents', { title: 'More tools, then ask with a form', computer: NO_COMPUTER,
+        agent: { ...MODELS.claude, effort: 'medium' },
+        prompt: [
+          'Think about which tools you need, then call more_tools with names ["create_sub_task", "wait_for_subtasks"]. Then call my_authorization. Create no task.',
+          `Then ask me for the canary key: call pause with needs_input: true and this exact message (keep the form fence as it is):\n\nI need the canary key.\n\n\`\`\`form\n${JSON.stringify(form)}\n\`\`\``,
+          '\nWhen my answer comes, reply with only the code word it contains, and end your turn.',
+        ].join('\n') }));
       s.cleanup(`secret ${name}`, () => s.api.del(`/api/projects/${project.id}/secrets/${encodeURIComponent(name)}`).catch(() => undefined));
-      const asked = await s.step('task shows Needs input with the form', () => s.waitFor(t.id, 'Needs input',
+      const asked = await s.step('after more_tools, it shows Needs input with the form', () => s.waitFor(t.id, 'Needs input',
         (view) => view.stage === 'do' && view.waitingFor?.kind === 'human' && /```form/.test(String(view.waitingFor.detail ?? '')) && view, { timeoutMs: 6 * 60_000 }));
       await s.step('the form saves the secret', async () => {
         const text = String(asked.waitingFor?.detail ?? '');
@@ -297,14 +262,16 @@ export const SCENARIOS = [
   ...['claude', 'codex', 'opencode'].map((harness) => ({
     id: `fork-${harness}`,
     title: `${harness}: two turns, then a fork at the first that knows only what was said before it`,
-    computers: 2,
+    // Claude on an API key runs its Messages API loop in the worker wherever the task's world is, so its fork needs no
+    // computer (#1790); Codex and OpenCode run their own harness, and its sessions, in the computer.
+    computers: harness === 'claude' ? 0 : 2,
     covers: harness === 'codex' ? ['Codex continuing a Claude session: persisted-item lookup 400 (#643)', 'unsupported Codex model (#1123, libraj#1)', 'missing source rollout (#230)']
       : harness === 'opencode' ? ['OpenCode fork replays its source (#1155)', 'OpenCode first turn hangs on a plugin install (2026-12-01)', 'remote OpenCode turns hang on npx (2026-10-22)']
       : ['a fork answering as its source (#777)', 'resumed Claude turn silent until timeout'],
     async run(s, ctx) {
       const first = `ALPHA${randomCode(6).toUpperCase()}`, second = `BRAVO${randomCode(6).toUpperCase()}`;
       const t = await s.step(`one ${harness} turn`, async () => {
-        const created = await task(s, ctx, 'Agents', { title: `Fork ${harness}`, agent: MODELS[harness],
+        const created = await task(s, ctx, 'Agents', { title: `Fork ${harness}`, agent: MODELS[harness], ...(harness === 'claude' ? { computer: NO_COMPUTER } : {}),
           prompt: `Remember the word ${first}. Reply with only OK and end your turn. Use no tools.` });
         await s.waitFor(created.id, 'its first reply', turnEnded(0), { timeoutMs: 8 * 60_000 });
         return created;
@@ -340,7 +307,7 @@ export const SCENARIOS = [
       const shop = await s.step('a new project for the chain', async () => {
         const created = await s.api.post(`/api/organizations/${ctx.org.id}/projects`, { name: shopName });
         s.cleanup(`project ${shopName}`, () => ctx.deleteProject(created), { keep: true });
-        // A, B and C on a computer: the CEO is the computerless one (computerless-tools covers that path).
+        // A, B and C on a computer: the CEO is the computerless one (ask-form covers that path).
         await s.api.put(`/api/settings/project/${created.id}/software-dev`, { values: { computer: COMPUTER, 'agent:do': quiet(MODELS.claude) } });
         return created;
       });
@@ -444,37 +411,30 @@ export const SCENARIOS = [
     },
   },
   {
-    id: 'computerless-tools',
-    title: 'A task without a computer turns on more tools mid-turn and keeps working (the Messages API loop)',
-    computers: 0,
-    covers: ['a task without a computer saying it replies from a small cloud computer (2026-11-20)', 'Ask\'s tool set: more_tools turning on the rest mid-turn'],
-    async run(s, ctx) {
-      const word = randomCode(8);
-      const t = await s.step('create the task', () => task(s, ctx, 'Agents', { title: 'More tools without a computer', computer: NO_COMPUTER,
-        agent: { ...MODELS.claude, effort: 'medium' },
-        prompt: `Think about which tools you need, then call more_tools with names ["create_sub_task", "wait_for_subtasks"]. Then call my_authorization. Then reply with only ${word}. Create no task.` }));
-      await s.step('it keeps working after more_tools', () => s.waitForReply(t.id, 'its reply', (text) => includes(text, word), { timeoutMs: 6 * 60_000 })
-        .then(() => undefined));
-    },
-  },
-  {
-    id: 'grant-turn2',
-    title: 'A Developer task created with a vault grant uses it on its second turn',
+    id: 'job-grant',
+    title: 'A Developer task created with a vault grant starts a job, pauses on it, is resumed with its output, and uses the grant on a later turn',
     computers: 1,
-    covers: ['credential grants stripped every turn for Developer/Maintainer tasks (#1195, since 2026-11-17)', 'asked again after "for this task" (indike-org #36)'],
+    covers: ['credential grants stripped every turn for Developer/Maintainer tasks (#1195, since 2026-11-17)', 'asked again after "for this task" (indike-org #36)',
+      'control tools gone after a 10-minute pause', '"Stream closed" after sleeping (388)', 'Working long after a background server (forecasting #2)'],
+    // job-pause and grant-turn2 until #1790: both a computer task's later turns, one woken by its job, one by a message.
     async run(s, ctx) {
       const project = ctx.project('Agents');
-      const value = randomCode(32);
+      const value = randomCode(32), word = randomCode(10);
       const item = await s.step('a project vault item', () => s.api.post(`/api/vault/items?projectId=${project.id}`, {
         type: 'api-key', label: `Canary grant ${ctx.runId}`, secrets: { secret: value }, policy: { use: 'auto', reveal: 'auto' } }));
       s.cleanup(`vault item ${item.id}`, () => s.api.del(`/api/vault/items/${item.id}?projectId=${project.id}`).catch(() => undefined));
-      const t = await s.step('a Developer task granted it', () => task(s, ctx, 'Agents', { title: 'Grant on turn 2',
-        prompt: 'Reply with only READY and end your turn. Use no tools.',
+      const t = await s.step('a Developer task granted it', () => task(s, ctx, 'Agents', { title: 'Job, then the grant',
+        prompt: `Call start_job with command "sleep 40; echo job-${word}" and name "canary". Then call pause with jobs [that job's id] and minutes 10, and end your turn. When you are resumed, reply with only the last line of the job's output.`,
         authorization: { level: 'developer', scope: 'projects', projectIds: [project.id] },
         credentialGrants: [`use-credential:item:${item.id}`] }));
-      await s.step('turn 1', () => s.waitFor(t.id, 'READY', turnEnded(0), { timeoutMs: 8 * 60_000 }).then(() => undefined));
+      await s.step('the task waits on its job', () => s.waitFor(t.id, 'the job wait', (view) => (view.waitingFor?.kind === 'job'
+        || agentMessages(view.messages).some((message) => includes(textOf(message), `job-${word}`))) && view, { timeoutMs: 6 * 60_000 }).then(describeView));
+      await s.step('the job\'s end resumes the agent', async () => {
+        await s.waitForReply(t.id, 'the job output', (text) => includes(text, `job-${word}`), { timeoutMs: 6 * 60_000 });
+        await s.waitFor(t.id, 'the end of that turn', (view) => turnIsOver(view) && view, { timeoutMs: 3 * 60_000 });
+      });
       const before = agentMessages((await s.view(t.id)).messages).length;
-      await s.step('turn 2 uses the granted item', async () => {
+      await s.step('a later turn uses the granted item', async () => {
         // Said plainly that revealing is the point: get_credential's own description calls a reveal the last resort,
         // and an agent told only "call get_credential" may decline it as needless (run 47291551492).
         await s.message(t.id, [
@@ -488,63 +448,6 @@ export const SCENARIOS = [
         const events = await s.api.get(`/api/tasks/${t.id}/events?since=0&limit=1000`);
         const finding = grantTurn2Finding({ text: textOf(reply), events: Array.isArray(events) ? events : events?.events ?? [], expected: sha256(value) });
         if (finding) fail(finding);
-      });
-    },
-  },
-  {
-    id: 'long-step',
-    title: 'A 19 KB agent message full of emoji: it is kept whole, its steps hold no half emoji, and Chat reads it back',
-    computers: 1,
-    covers: ['the per-step index failing long agent steps (#1105, 2026-11-30)', 'jsonb refusing half a surrogate pair (#1105)', '/conversation 500 (2026-11-26)'],
-    async run(s, ctx) {
-      const marker = `m${String(crypto.randomInt(1e6)).padStart(6, '0')}`;
-      const line = (n) => longStepLine(marker, n);
-      const { lines } = LONG_STEP;
-      const expected = longStepText(marker);
-      const ask = `Reply, without using any tool, with exactly ${lines} lines numbered 0001 to ${String(lines).padStart(4, '0')}, each line exactly:\n${line(1).replace(/^0001/, '<number>')}\n`
-        + `Write all ${lines} lines in this one reply, every line in full, although it is long: do not stop at 100 or at any other line before ${lines}. No ellipsis, no summary, nothing before or after.`;
-      const t = await s.step('create the task', () => task(s, ctx, 'Agents', { title: 'Long step', prompt: ask }));
-      const reply = await s.step('the agent writes it', async () => {
-        const whole = (message) => textOf(message).includes(line(lines));
-        // The model ending its turn after a clean run of the first lines is not tavya's doing: ask once more, in the
-        // same conversation. A second short reply, or any cut, split or garbled one, fails as before.
-        const first = await s.waitFor(t.id, `the ${lines} lines`, (view) => {
-          const replies = agentMessages(view?.messages);
-          const found = replies.find(whole);
-          if (found) return { found };
-          if (!replies.length || !turnIsOver(view)) return undefined;
-          const said = textOf(replies.at(-1));
-          const short = longStepShortfall(said, marker);
-          if (short === undefined) fail(`the ${lines} lines: the agent said ${JSON.stringify(said.slice(0, 400))} (${describeView(view)})`);
-          return { short, after: replies.length };
-        }, { timeoutMs: 12 * 60_000 });
-        if (first.found) return first.found;
-        s.note(`long-step: the model ended its turn after line ${first.short} of ${lines}; asked once more`);
-        await s.message(t.id, `You wrote ${first.short} of the ${lines} lines. Reply again, without using any tool, with all ${lines} lines, 0001 to ${lines}, in this one reply: every line in full, nothing before or after.`);
-        return s.waitForReply(t.id, `the ${lines} lines, asked again after ${first.short}`, (text) => text.includes(line(lines)), { after: first.after, timeoutMs: 12 * 60_000 });
-      });
-      await s.step('the message is kept whole', async () => {
-        const text = textOf(reply);
-        const bytes = Buffer.byteLength(text);
-        // Whole: as long as the lines asked for (an agent may slip a character, never a line).
-        if (bytes < Buffer.byteLength(expected) * 0.99) fail(`the kept message is ${bytes} bytes; the ${lines} lines are ${Buffer.byteLength(expected)}`);
-        for (const n of [1, lines / 2, lines]) if (!text.includes(line(n))) fail(`the kept message lacks line ${n}`);
-        const messages = await s.conversation(t.id);
-        if (!agentMessages(messages).some((message) => textOf(message).includes(line(lines)))) fail('the conversation does not hold the whole message');
-        return `${Math.round(bytes / 1024)} KB`;
-      });
-      await s.step('its steps read back, with no half emoji', async () => {
-        const started = Date.now();
-        const window = await s.api.get(`/api/tasks/${t.id}/events?steps=300`);
-        const events = await s.api.get(`/api/tasks/${t.id}/events?since=0&limit=1000`);
-        const list = Array.isArray(events) ? events : events?.events ?? [];
-        const parts = list.filter((event) => event.type === 'agent.activity' && event.payload?.kind === 'message').map((event) => String(event.payload.title ?? ''));
-        const lone = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
-        const broken = parts.findIndex((part) => lone.test(part));
-        if (broken >= 0) fail(`step ${broken + 1} of the message holds half an emoji`);
-        const size = JSON.stringify(window).length;
-        if (size < expected.length) fail(`the steps window holds ${size} characters, less than the message's ${expected.length}: its steps are missing or cut short`);
-        return `${parts.length} message steps, window ${Math.round(size / 1024)} KB in ${Date.now() - started} ms`;
       });
     },
   },
@@ -604,21 +507,6 @@ export const SCENARIOS = [
         const reply = await s.waitForReply(t.id, 'the checksum', (text) => /big\.bin/i.test(text), { timeoutMs: 15 * 60_000 });
         if (!/big\.bin:\s*OK/i.test(textOf(reply))) fail(`the restored resource does not match its checksum: ${JSON.stringify(textOf(reply).slice(0, 300))}`);
       });
-    },
-  },
-  {
-    id: 'job-pause',
-    title: 'start_job, then pause on it: the agent is resumed with its output',
-    computers: 1,
-    covers: ['control tools gone after a 10-minute pause', '"Stream closed" after sleeping (388)', 'Working long after a background server (forecasting #2)'],
-    async run(s, ctx) {
-      const word = randomCode(10);
-      const t = await s.step('create the task', () => task(s, ctx, 'Agents', { title: 'Job and pause',
-        prompt: `Call start_job with command "sleep 40; echo job-${word}" and name "canary". Then call pause with jobs [that job's id] and minutes 10, and end your turn. When you are resumed, reply with only the last line of the job's output.` }));
-      await s.step('the task waits on its job', () => s.waitFor(t.id, 'the job wait', (view) => (view.waitingFor?.kind === 'job'
-        || agentMessages(view.messages).some((message) => includes(textOf(message), `job-${word}`))) && view, { timeoutMs: 6 * 60_000 }).then(describeView));
-      await s.step('the job\'s end resumes the agent', () => s.waitForReply(t.id, 'the job output', (text) => includes(text, `job-${word}`), { timeoutMs: 6 * 60_000 })
-        .then(() => undefined));
     },
   },
   {

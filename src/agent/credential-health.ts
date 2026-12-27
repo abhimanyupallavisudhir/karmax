@@ -5,7 +5,10 @@ import type { CredentialNotice } from '../domain/types.js';
 import type { ModelLoginAccount } from '../store/db.js';
 import type { ProjectEventInput } from '../domain/project-events.js';
 import { modelLoginHandle } from '../autonomy/model-logins.js';
-import { MODEL_LOGIN_EXPIRING, MODEL_LOGIN_SIGNED_OUT, modelLoginEventKey, nextSignInChange, signInPhase, signInWarningAt } from '../domain/model-login-sign-in.js';
+import { MODEL_LOGIN_EXPIRING, MODEL_LOGIN_SIGNED_OUT, modelLoginEventKey, nextSignInChange, refusalLink, signInPhase, signInWarningAt } from '../domain/model-login-sign-in.js';
+import type { AccountView, AccountsView } from '../coordinators/account.js';
+import { accountCoordinatorId, QRY_ACCOUNTS } from '../coordinators/names.js';
+import { WorkflowNotFoundError } from '@temporalio/client';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { makeCoordinatorActivities } from '../activities/coordinator.js';
 import { enumerateCredentials, resolveCredentials } from '../platform/credentials.js';
@@ -131,12 +134,15 @@ export { SIGN_IN_WARNING_MS } from '../domain/model-login-sign-in.js';
 const loginKey = (organizationId: string, provider: string, account: string) => organizationId === 'org_personal'
   ? `login:${provider}:${account}` : `login:${organizationId}:${provider}:${account}`;
 
+/** A notice about a login's sign-in (not a provider's refusal of it). */
+export type SignInNotice = CredentialNotice & { reason: 'expiring' | 'signed-out' };
+
 /** Logins in an organization that only a person can restore. A Claude sign-in
  * lapses at a fixed moment set when it was made (its `refreshTokenExpiresAt`
  * never moves); past it the login is signed out, whether or not Claude Code
  * blanked its tokens (src/domain/model-login-sign-in.ts). */
-export function credentialNotices(configHomes: ConfigHomeManager, organizationId: string, now = Date.now()): CredentialNotice[] {
-  return configHomes.list(organizationId).flatMap((login): CredentialNotice[] => {
+export function credentialNotices(configHomes: ConfigHomeManager, organizationId: string, now = Date.now()): SignInNotice[] {
+  return configHomes.list(organizationId).flatMap((login): SignInNotice[] => {
     if (login.provider !== 'claude' || !login.account) return [];
     const state = claudeSignIn(login.path);
     if (!state) return [];
@@ -145,6 +151,47 @@ export function credentialNotices(configHomes: ConfigHomeManager, organizationId
     return [{ kind: 'credential', credentialKey: loginKey(organizationId, login.provider, login.account), provider: login.provider,
       account: login.account, reason, expiresAt: state.expiresAt, handle: modelLoginHandle(organizationId, login.provider, login.account) }];
   });
+}
+
+/** An organization's logins as the account coordinator keys them: its own
+ * (`login:<org>:<provider>:<account>`), or the personal organization's
+ * (`login:<provider>:<account>`). */
+function loginOf(id: string, organizationId: string): { provider: string; account: string } | undefined {
+  const parts = id.split(':');
+  if (parts[0] !== 'login') return undefined;
+  if (organizationId === 'org_personal')
+    return parts.length === 3 && !parts[1]!.startsWith('org_') ? { provider: parts[1]!, account: parts[2]! } : undefined;
+  return parts.length === 4 && parts[1] === organizationId ? { provider: parts[2]!, account: parts[3]! } : undefined;
+}
+
+/** Logins of an organization that their provider refused (#1803): each one the
+ * account coordinator holds as needing attention because a turn's provider
+ * refused it there (its sign-in, its plan, its billing), with the provider's
+ * words and the page that fixes it. One notice per refusal: the moment the
+ * coordinator recorded is in its id, so a login fixed and refused again warns
+ * again, and nothing else does. */
+export function refusalNotices(accounts: readonly AccountView[], organizationId: string): CredentialNotice[] {
+  return accounts.flatMap((account): CredentialNotice[] => {
+    const login = loginOf(account.id, organizationId);
+    const why = account.lastTransition;
+    if (!login || account.status !== 'needs-attention' || why?.source !== 'provider-failure' || !why.kind) return [];
+    const said = why.diagnostic?.message ?? why.diagnostic?.code;
+    const link = refusalLink(why.diagnostic?.message, why.diagnostic?.code);
+    return [{ kind: 'credential', credentialKey: account.id, provider: login.provider, account: login.account, reason: 'refused',
+      expiresAt: why.at, handle: modelLoginHandle(organizationId, login.provider, login.account),
+      ...(said ? { detail: said } : {}), ...(link ? { link } : {}) }];
+  });
+}
+
+/** Every login the account coordinator holds now; none when it has not started.
+ * Throws when it cannot answer, so a passing outage never withdraws a notice. */
+export async function coordinatorAccounts(client: Client): Promise<AccountView[]> {
+  try {
+    return ((await client.workflow.getHandle(accountCoordinatorId()).query(QRY_ACCOUNTS)) as AccountsView).accounts;
+  } catch (error) {
+    if (error instanceof WorkflowNotFoundError) return [];
+    throw error;
+  }
 }
 
 /** When any of an organization's logins next changes phase (a warning starts, a sign-in ends). */
@@ -162,7 +209,7 @@ export function nextCredentialChange(configHomes: ConfigHomeManager, organizatio
 /** The project event a notice is: one per login, phase and sign-in (its key),
  * at the moment the phase began, naming the login and what is known of its
  * account and signer. Nothing in it is secret. */
-export function modelLoginEvent(organizationId: string, notice: CredentialNotice, record?: ModelLoginAccount,
+export function modelLoginEvent(organizationId: string, notice: SignInNotice, record?: ModelLoginAccount,
   signerName?: string): ProjectEventInput {
   const handle = notice.handle ?? modelLoginHandle(organizationId, notice.provider, notice.account);
   const phase = notice.reason;
@@ -193,18 +240,26 @@ export interface ModelLoginEvents {
  * event (once: its key is unique in the database). Runs hourly, after logins,
  * and at the next moment a phase begins. Answers that moment. */
 export async function notifyCredentialAttention(
-  deps: { store: Store; configHomes?: ConfigHomeManager; events?: ModelLoginEvents },
+  deps: { store: Store; configHomes?: ConfigHomeManager; events?: ModelLoginEvents;
+    /** The logins the account coordinator holds, for those a provider refused (#1803). */
+    accounts?: () => Promise<readonly AccountView[]> },
   now = Date.now(),
   organizationIds?: string[],
 ): Promise<{ next?: number }> {
   if (!deps.configHomes) return {};
   const ids = organizationIds ?? (await deps.store.listOrganizations()).map((organization) => organization.id);
+  // Unknown (the coordinator did not answer): the refusals already told stand.
+  const accounts = deps.accounts ? await deps.accounts().catch(() => undefined) : [];
   let next: number | undefined;
   for (const organizationId of ids) {
     const owners = (await deps.store.listOrganizationMemberships(organizationId))
       .filter((membership) => membership.role === 'owner').map((membership) => membership.userId);
     const notices = credentialNotices(deps.configHomes, organizationId, now);
-    await deps.store.syncCredentialInbox(organizationId, owners, notices, now);
+    // A login signed out has that notice; its refusal says nothing more.
+    const signedOut = new Set(notices.filter((notice) => notice.reason === 'signed-out').map((notice) => notice.credentialKey));
+    const refused = refusalNotices(accounts ?? [], organizationId).filter((notice) => !signedOut.has(notice.credentialKey));
+    await deps.store.syncCredentialInbox(organizationId, owners, [...notices, ...refused], now,
+      accounts ? undefined : { keep: ['refused'] });
     if (deps.events && notices.length) {
       const records = new Map((await deps.store.modelLoginAccounts(organizationId)).map((record) => [record.handle, record]));
       const events = await Promise.all(notices.map(async (notice) => {

@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { Store } from '../src/store/db.js';
-import { modelKey, observedKey, orderKey, queueKey, runNowKey } from '../src/scheduling/state.js';
+import { modelKey, observedKey, orderKey, queueKey, runNowKey, treeKey } from '../src/scheduling/state.js';
 import { ArrivalForecast } from '../src/scheduling/forecast.js';
-import { PRIOR, fitModel } from '../src/scheduling/model.js';
+import { PRIOR, fitModel, type SchedulingModel } from '../src/scheduling/model.js';
 import { planGrants, type PlanInput } from '../src/scheduling/planner.js';
 import { meterKey } from '../src/domain/long-running.js';
 import { readFileSync } from 'node:fs';
@@ -29,6 +29,22 @@ async function setup(caps = ['task:*', 'queue:*']) {
     workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: title } as any, ...extra });
   return { store, project, token, signals, task, setLive: (v: any) => { live = v; },
     api: new KarmaxApi({ store, tokens, client, taskQueue: 'test' }) };
+}
+
+/** A planner's store in memory: kv entries (JSON values), task trees by id, the organization's root-task arrivals. */
+function memoryPlannerStore(entries: Record<string, unknown>, tasks: Record<string, { root: string; priority: number; organizationId: string; createdAt: number }>,
+  arrivals: { id: string; createdAt: number; priority: number }[]) {
+  const kv = new Map<string, string>(Object.entries(entries).map(([k, v]) => [k, JSON.stringify(v)]));
+  return { kv,
+    kvGet: async (k: string) => kv.get(k), kvSet: async (k: string, v: string) => { kv.set(k, v); },
+    kvCompareAndSet: async (k: string, prev: string | undefined, next: string | undefined) => {
+      if (kv.get(k) !== prev) return false;
+      if (next === undefined) kv.delete(k); else kv.set(k, next);
+      return true;
+    },
+    kvEntries: async (prefix: string) => [...kv].filter(([k]) => k.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+    taskTree: async (id: string) => tasks[id], endedTasks: async () => new Set<string>(),
+    rootTaskArrivals: async () => arrivals, taskCompletions: async () => new Map<string, number>() };
 }
 
 describe('scheduling queue API', () => {
@@ -169,7 +185,7 @@ describe('planner', () => {
     for (let day = 21; day >= 1; day--) for (let i = 0; i < 3; i++) daily.observe((reset - 65 * min) / min - day * 1440 + 10 * i, 'high');
     daily.advanceTo(now / min);
     const plan = async (at: number) => {
-      await store.kvSet(modelKey(org), JSON.stringify({ fittedAt: at, forecast: daily.toJSON(), size: PRIOR.size, burn: 0.4, lanes: 1, trees: 0 }));
+      await store.kvSet(modelKey(org), JSON.stringify({ fittedAt: at, forecast: daily.toJSON(), providers: { claude: daily.toJSON() }, size: PRIOR.size, burn: 0.4, lanes: 1, trees: 0 }));
       return planGrants(store, { accounts: ['login:a', 'login:b'].map((id) => ({ id, provider: 'claude', kind: 'login' as const, status: 'available', inUse: 0, maxConcurrent: 10 })),
         queue: [{ taskId: hog.id, turnId: 't', provider: 'claude', allowed: ['login:a', 'login:b'] }], granted: [] }, at);
     };
@@ -203,7 +219,9 @@ describe('planner', () => {
       const input: PlanInput = { accounts: [redwood, weekly].map((id) => ({ id, provider: 'claude', kind: 'login' as const, status: 'available', inUse: 0, maxConcurrent: 10 })),
         queue: [{ taskId: turn.id, turnId: 't', provider: 'claude', allowed: [redwood, weekly] }], granted: [] };
       const plan = async (at: number) => {
-        await store.kvSet(modelKey(org), JSON.stringify({ ...fixture.kv['scheduling:model:org_personal'], fittedAt: at }));
+        await store.kvSet(modelKey(org), JSON.stringify({ ...fixture.kv['scheduling:model:org_personal'], fittedAt: at,
+          // That organization's work was all Claude then: its arrivals are Claude's.
+          providers: { claude: fixture.kv['scheduling:model:org_personal'].forecast } }));
         return planGrants(store, input, at);
       };
       return { store, org, turn, plan };
@@ -230,6 +248,81 @@ describe('planner', () => {
     });
   });
 
+  // tavya.io 2026-12-27 (admin-docs #12): both Codex logins at 1% of their week,
+  // a Codex turn of unset priority, an organization whose history is ~99% Claude.
+  it('admits an unset-priority Codex turn on two Codex logins at 1% of a week when no Codex work competes', async () => {
+    const now = Date.UTC(2030, 0, 1, 9);
+    const kv: Record<string, unknown> = {};
+    // 35 days of Claude work: 50 new trees a day, a fifth of them high, every one run on a Claude login.
+    const arrivals = Array.from({ length: 35 * 50 }, (_, i) => {
+      kv[treeKey(`c${i}`)] = { organizationId: 'org_personal', spent: 5, lastLogin: 'login:claude:redwood' };
+      return { id: `c${i}`, createdAt: now - 35 * 86_400_000 + i * 1_728_000, priority: i % 5 === 0 ? 3 : 0 };
+    });
+    const resetsAt = now + 6.6 * 86_400_000;
+    for (const id of ['login:codex:personal', 'login:codex:mats']) {
+      kv[observedKey(id)] = { week: { utilization: 0.01, resetsAt, at: now - 60_000, spentAt: 0 } };
+      kv[`usage:${id}`] = { ok: true, at: now - 60_000, week: { pct: 1, resetLabel: '', resetAt: resetsAt } };
+    }
+    const store = memoryPlannerStore(kv, { errand: { root: 'errand', priority: 0, organizationId: 'org_personal', createdAt: now - 3_600_000 } }, arrivals);
+    const plan = await planGrants(store, { accounts: ['login:codex:personal', 'login:codex:mats'].map((id) => ({ id, provider: 'codex', kind: 'login' as const,
+      status: 'available', inUse: 0, maxConcurrent: 10 })),
+      queue: [{ taskId: 'errand', turnId: 't', provider: 'codex', allowed: ['login:codex:personal', 'login:codex:mats'] }], granted: [] }, now);
+    expect(plan.holds).toEqual([]);
+    expect(plan.grants).toEqual([{ taskId: 'errand', turnId: 't', accountId: expect.stringMatching(/^login:codex:/) }]);
+    expect(Object.keys(JSON.parse(store.kv.get(modelKey('org_personal'))!).providers)).toEqual(['claude']);
+  });
+
+  // The plan that held it, replayed from production: the account coordinator's
+  // planAccountGrants input at 09:04:53 UTC, the kv it read, and the organization's
+  // root tasks of the 35 days before with the provider each tree ran on.
+  describe('production, 2026-12-27 09:04', () => {
+    const fixture = JSON.parse(readFileSync(new URL('./fixtures/scheduling-2026-12-27.json', import.meta.url), 'utf8'));
+    const twelve = 'task_mxth91yr0472e74899';
+    const orgWide = fixture.kv['scheduling:model:org_personal'].forecast;
+    const replay = async (choose: (fitted: SchedulingModel) => Partial<SchedulingModel>) => {
+      const rows: [number, number, string | null, number][] = fixture.arrivals.rows;
+      const ledgers = Object.fromEntries(rows.map(([, , provider, spent], i) => [treeKey(`a${i}`), { organizationId: 'org_personal', spent,
+        ...(provider ? { lastLogin: provider.startsWith('key:') ? `key:handle:${provider.slice(4)}:k` : `login:${provider}:x` } : {}) }]));
+      const store = memoryPlannerStore({ ...fixture.kv, ...ledgers }, fixture.tasks, rows.map(([createdAt, priority], i) => ({ id: `a${i}`, createdAt, priority })));
+      // Production's fitted model (arrivals, size law, burn), with what this release fits beside it from the same history.
+      const fitted = await fitModel(store, 'org_personal', fixture.at);
+      store.kv.set(modelKey('org_personal'), JSON.stringify({ ...fixture.kv['scheduling:model:org_personal'], fittedAt: fixture.at, ...choose(fitted) }));
+      const plan = await planGrants(store, fixture.input, fixture.at);
+      return { plan, fitted, prices: JSON.parse(store.kv.get(queueKey('org_personal'))!).prices as Record<string, { week: number }> };
+    };
+
+    it('holds #12 as production did when the Codex weeks are priced by the whole organization\'s arrivals', async () => {
+      const { plan, prices } = await replay(() => ({ providers: { codex: orgWide, claude: orgWide } }));
+      expect(plan.holds).toEqual([expect.objectContaining({ taskId: twelve, status: 'held' })]);
+      // Production said "until 2026-12-30 15:56 UTC" at this plan.
+      expect(Math.abs(plan.holds[0]!.until! - fixture.result.holds[0].until)).toBeLessThan(60_000);
+      expect(prices['login:codex:mats']!.week).toBeGreaterThan(0.3);
+    });
+
+    it('admits #12 on its session\'s Codex login once only Codex work prices Codex quota', async () => {
+      const { plan, prices, fitted } = await replay((f) => ({ providers: f.providers!, arrivalSpend: f.arrivalSpend! }));
+      expect(plan.holds).toEqual([]);
+      expect(plan.grants).toEqual(expect.arrayContaining([expect.objectContaining({ taskId: twelve, accountId: 'login:codex:mats' })]));
+      expect(prices['login:codex:mats']!.week).toBe(0);
+      expect(prices['login:codex:personal']!.week).toBe(0);
+      // 13 of the organization's 1,920 root tasks in 35 days ran on Codex, 1,818 on Claude.
+      expect(fitted.providers).toHaveProperty('codex');
+      expect(fitted.providers).toHaveProperty('claude');
+    });
+
+    it('prices Claude quota by what Claude arrivals really spend: $6 each, not the size law\'s $15', async () => {
+      const calibrated = await replay((f) => ({ providers: f.providers!, arrivalSpend: f.arrivalSpend! }));
+      expect(calibrated.fitted.arrivalSpend!.claude).toBeGreaterThan(5);
+      expect(calibrated.fitted.arrivalSpend!.claude).toBeLessThan(7);
+      // 13 Codex arrivals in 35 days: too few to measure; the law stands.
+      expect(calibrated.fitted.arrivalSpend!.codex).toBeUndefined();
+      const lawOnly = await replay((f) => ({ providers: f.providers! }));
+      const claude = Object.keys(calibrated.prices).filter((id) => id.includes(':claude:') && lawOnly.prices[id]!.week > 0);
+      expect(claude.length).toBeGreaterThan(0);
+      for (const id of claude) expect(calibrated.prices[id]!.week).toBeLessThan(lawOnly.prices[id]!.week);
+    });
+  });
+
   it('runs a held task when someone says to run it now, shows that, and forgets it once the task is done', async () => {
     const { store, project, token, task, signals, setLive, api } = await setup();
     const low = await task('Low', { params: { prompt: 'l', priority: 1 } });
@@ -239,7 +332,7 @@ describe('planner', () => {
     const forecast = new ArrivalForecast();
     for (let h = 0; h < 14 * 24; h++) for (let k = 0; k < 3; k++) forecast.observe(now / 60_000 - (14 * 24 - h) * 60 + k, 'urgent');
     forecast.advanceTo(now / 60_000);
-    await store.kvSet(modelKey(org), JSON.stringify({ fittedAt: now, forecast: forecast.toJSON(), size: PRIOR.size, burn: PRIOR.burn, lanes: 1, trees: 0 }));
+    await store.kvSet(modelKey(org), JSON.stringify({ fittedAt: now, forecast: forecast.toJSON(), providers: { claude: forecast.toJSON() }, size: PRIOR.size, burn: PRIOR.burn, lanes: 1, trees: 0 }));
     await store.kvSet(observedKey('login:a'), JSON.stringify({ session: { utilization: 0.9, resetsAt: now + 4 * 3_600_000, at: now, spentAt: 0 },
       week: { utilization: 0.2, resetsAt: now + 5 * 86_400_000, at: now, spentAt: 0 } }));
     const input: PlanInput = { accounts: [{ id: 'login:a', provider: 'claude', kind: 'login', status: 'available', inUse: 0, maxConcurrent: 10 }],

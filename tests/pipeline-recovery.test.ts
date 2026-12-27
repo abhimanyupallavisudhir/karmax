@@ -1017,7 +1017,8 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
 
     // A credential needing a person is a wait, never an escalation with an error.
     await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 20_000 })
-      .toBe('Every allowed credential needs attention — sign in again or add one');
+      // It names the login and what its provider said (#1803).
+      .toBe('Every allowed credential needs attention — depleted — Your prepaid balance has now been fully consumed. This task goes on by itself once one is fixed');
     const v = await view(handle);
     expect(v).toMatchObject({ stage: 'do', status: 'waiting', waitingFor: { kind: 'account' } });
     expect((v.transcripts ?? []).find((t: any) => t.role === 'resolve')?.messages?.length ?? 0).toBe(0);

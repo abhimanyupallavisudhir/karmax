@@ -24,6 +24,7 @@ import {
   modelProviderUnavailable,
   ModelRequestStalled,
   NetworkEdgeBlock,
+  loginRefusalNotice,
 } from '../src/agent/limits.js';
 import { jitteredWait, providerOutageGiveUp, PROVIDER_WAIT_MS } from '../src/workflows/failures.js';
 import type { UsageSnapshot } from '../src/agent/usage.js';
@@ -647,6 +648,31 @@ describe('confirmSandboxFailure (limits reported from inside a sandbox)', () => 
     expect(unknown.classification).toMatchObject({ limited: true, hard: true, taskScoped: true });
   });
 
+  // #1803: claude-manyu-old-2's plan had ended. The usage probe read "no usage
+  // numbers" (not signed out), so the refusal stayed with the task, which then
+  // retried the same login until a person was asked.
+  it('flags a refusal the host meets too with its own request, keeping the provider\'s words', async () => {
+    const said = 'Claude Code can\'t use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)';
+    const refused = providerFailure(said, { kind: 'credential', permanence: 'hard', provider: 'claude', source: 'structured',
+      diagnostic: { code: 'oauth_org_not_allowed', message: said } });
+    const noNumbers = async () => ({ ok: false as const, at: now, reason: 'probe-failed: no usage numbers' });
+    const asked: string[] = [];
+    const confirmed = classifyProviderTurnError(await confirmSandboxFailure(new SandboxProviderFailure(refused), noNumbers, now, undefined, undefined,
+      async () => { asked.push('access'); return { refused: { code: 'oauth_org_not_allowed', message: said } }; }));
+    expect(asked).toEqual(['access']);
+    expect(confirmed.classification).toMatchObject({ limited: true, hard: true, kind: 'credential' });
+    expect(confirmed.classification.taskScoped).toBeUndefined();
+    expect(confirmed.metadata?.diagnostic).toEqual({ code: 'oauth_org_not_allowed', message: said });
+    // The host's own request worked: the login is fine, the sandbox was refused for another reason.
+    const works = await confirmSandboxFailure(new SandboxProviderFailure(refused), noNumbers, now, undefined, undefined, async () => ({ ok: true }));
+    expect(works).toBeInstanceOf(ProviderOutage);
+    // It could not tell: the refusal stays this task's, which moves to another login.
+    const unknown = classifyProviderTurnError(await confirmSandboxFailure(new SandboxProviderFailure(refused), noNumbers, now, undefined, undefined, async () => undefined));
+    expect(unknown.classification).toMatchObject({ limited: true, hard: true, taskScoped: true });
+    // A limit is never put to the access check: it costs a request, and the usage reading decides limits.
+    await confirmSandboxFailure(new SandboxProviderFailure(quota()), noNumbers, now, undefined, undefined, async () => { throw new Error('must not ask'); });
+  });
+
   it('leaves a sandbox failure that is not an account limit an ordinary error', async () => {
     const policy = new SandboxProviderFailure(new ProviderStreamError('stream ended'));
     const result = await confirmSandboxFailure(policy, async () => { throw new Error('must not probe'); }, now);
@@ -722,5 +748,41 @@ describe('isUnsendableSession', () => {
     expect(tooLarge).toMatch(/larger than the model's provider accepts, through the images it had viewed/);
     expect(tooLarge).toMatch(/downscaled/);
     expect(freshSessionNotice('prompt is too long: 1200000 tokens > 1000000 maximum')).toMatch(/outgrew the model's context window/);
+  });
+});
+
+// #1803: Claude Code's own notices for a subscription login the provider
+// refuses. Only the whole notice on the harness's frame counts: an agent
+// writing about a payment that is past due must never stop its own turn.
+describe('loginRefusalNotice', () => {
+  const PLAN_ENDED = 'Claude Code can\'t use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)';
+  it.each([
+    PLAN_ENDED,
+    `  ${PLAN_ENDED}\n`,
+    PLAN_ENDED.replace("can't", 'can\u2019t'),
+    'Claude Code can\'t use your Claude subscription, usually because your organization\'s payment is past due, its plan has ended, or you don\'t have a seat that includes Claude Code · Ask an owner of your organization to check the plan at https://claude.ai/admin-settings/billing and your seat at https://claude.ai/admin-settings/members',
+    'Claude Code isn\'t included in your plan · Upgrade to Pro to keep going: https://claude.ai/upgrade (if you just paid, try again shortly)',
+    'Claude Code can\'t use the Anthropic Console sign-in saved on this computer, usually because it isn\'t for a Console account · Run /login and select "Claude account with subscription"',
+  ])('reads Claude Code\'s notice as the login\'s refusal: %s', (text) => {
+    expect(loginRefusalNotice('claude', text)).toBe('oauth_org_not_allowed');
+  });
+  it.each([
+    'The customer\'s payment is past due, so their plan has ended. I\'ll email them the billing link.',
+    `Here is the error #1687 got:\n${PLAN_ENDED}`,
+    `${PLAN_ENDED}\n\nI will look into why.`,
+    'Why does Claude Code can\'t use your Claude subscription, usually because the plan has ended?',
+    'claude code can\'t use your claude subscription, usually because your plan has ended or a payment is past due',
+  ])('leaves an agent\'s own text alone: %s', (text) => {
+    expect(loginRefusalNotice('claude', text)).toBeUndefined();
+  });
+  it('is the harness\'s: another provider\'s text never matches', () => {
+    expect(loginRefusalNotice('codex', PLAN_ENDED)).toBeUndefined();
+    expect(loginRefusalNotice(undefined, PLAN_ENDED)).toBeUndefined();
+  });
+  it('reads Codex\'s plan refusal (CodexErrorInfo usageNotIncluded) as hard, and only from the provider', () => {
+    const blob = JSON.stringify({ error: { message: 'To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.', codexErrorInfo: 'usageNotIncluded' } });
+    expect(classifyLimitError(blob, { providerOrigin: true })).toMatchObject({ limited: true, hard: true });
+    // Replayed histories keep what they recorded.
+    expect(classifyLimitError(blob, { providerOrigin: true, legacy: true }).limited).toBe(false);
   });
 });
