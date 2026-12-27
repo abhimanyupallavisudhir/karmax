@@ -613,6 +613,12 @@ const SILENT_TURN_RETRY = 'software-dev-silent-turn-retry-v1';
  * messages the agent), not on the task's Responder, which cannot turn on
  * someone's computer (#1481: #1456's agent asked "reply 'on'" in prose). */
 const RELAY_ONLINE_WAIT = 'relay-online-wait-v1';
+/** A Do turn that opened its pull request (or a person's Open PR) finished
+ * without the device: the task leaves every device step it waits on and goes
+ * to Review, and Open PR is offered while it waits on one (tavya-error
+ * 30025cdc780b9978: admin-docs #13's open_pr was held in Do by an "Update the
+ * tavya extension" step an earlier turn had asked, with only Cancel offered). */
+const OPEN_PR_ENDS_DEVICE_WAIT = 'open-pr-ends-device-wait-v1';
 /** What tavya tells an agent whose turn ended without a reply. */
 export const SILENT_TURN_NOTE = 'Your turn ended without a reply, so nobody saw an answer. Reply now: answer the last message, or say what you did and what is left. Don\'t redo the work.';
 /** What the person sees when it ended without one again. */
@@ -7782,14 +7788,18 @@ Inspect the complete current diff and specifically compare its delta from the re
     // the step is put aside or withdrawn (connectionsChanged).
     if (patched(RELAY_ONLINE_WAIT)) {
       let checkedEpoch = connectionEpoch;
-      // A turn that opened its pull request finished without the device: nothing is asked for it by itself.
-      for (let ask = await core.pendingRelayAsk(taskId, { autoAsk: !prRequested }); ask && !cancelled && !mainUnread(); ask = await core.pendingRelayAsk(taskId)) {
+      // A turn that opened its pull request (or a person's Open PR) finished without the device: the task
+      // leaves the steps it waits on (OPEN_PR_ENDS_DEVICE_WAIT), and nothing is asked for it by itself.
+      const leaving = () => prRequested && patched(OPEN_PR_ENDS_DEVICE_WAIT);
+      for (let ask = await core.pendingRelayAsk(taskId, leaving() ? { leave: true } : { autoAsk: !prRequested }); ask && !cancelled && !mainUnread();
+        ask = await core.pendingRelayAsk(taskId, ...(leaving() ? [{ leave: true }] : []))) {
         status = 'waiting';
         waitingFor = { kind: 'human', reason: 'request', detail: ask.detail };
-        openPrInert = true;
+        const openPrEnds = patched(OPEN_PR_ENDS_DEVICE_WAIT);
+        openPrInert = !openPrEnds;
         await publish();
         const epoch = checkedEpoch;
-        await waitServing(() => cancelled || mainUnread() || connectionEpoch !== epoch);
+        await waitServing(() => cancelled || mainUnread() || connectionEpoch !== epoch || (openPrEnds && prRequested));
         openPrInert = false;
         checkedEpoch = connectionEpoch;
       }

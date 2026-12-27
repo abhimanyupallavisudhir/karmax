@@ -7313,12 +7313,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
      * pull request): a refusal it ended on for a device that cannot come back
      * by itself (never set up, too old) opens the step anyway (CEO, 2026-12-20),
      * joining an open one, never a second. The task resumes when the device
-     * connects or the step is put aside (a message either way).
+     * connects or the step is put aside (a message either way). `leave` (a
+     * turn that opened its pull request, or a person's Open PR): the task
+     * finished without the device, so it stops waiting on every device it
+     * waited on and leaves their steps (one no other task waits on closes),
+     * and nothing holds it (tavya-error 30025cdc780b9978).
      */
-    async pendingRelayAsk(taskId: string, opts: { autoAsk?: boolean } = {}): Promise<{ detail: string } | null> {
+    async pendingRelayAsk(taskId: string, opts: { autoAsk?: boolean; leave?: boolean } = {}): Promise<{ detail: string } | null> {
       const { PersonDevices } = await import('../platform/person-devices.js');
       // No hubs here: it reads and writes the kept waiters and steps only (a wake is the gateway's).
       const devices = new PersonDevices({ store, wake: async () => { throw new Error('woken from the gateway only'); } });
+      if (opts.leave) {
+        const steps = (await devices.asksFor(taskId)).map(({ ask }) => ask.title);
+        const ended = await devices.withdraw(taskId);
+        if (ended || steps.length) await record(taskId, 'person-device.left', { ended, ...(steps.length ? { steps } : {}), reason: 'finished' });
+        return null;
+      }
       if (opts.autoAsk) await devices.askIfStuck(taskId).catch((error) => console.warn('[devices] could not ask by itself:', error?.message ?? error));
       const [held] = await devices.asksFor(taskId);
       if (!held) return null;
