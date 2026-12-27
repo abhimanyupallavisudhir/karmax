@@ -80,6 +80,9 @@ import { claudeCodeExecutableOption } from './provider-cli.js';
  *   @incomplete                     do NOT signal completion this turn
  *   @profile                        echo this turn's model/effort (`profile: <model>/<effort>`)
  *   @sleep <ms>                     await, but abort promptly if cancelled (tests mid-turn cancel)
+ *   @waitfor <text> [:: <ms>]       work as @sleep until a message heard mid-turn contains <text>
+ *                                   (at most <ms>, default 60000): a turn that ends on an event
+ *                                   the test makes, never on a guess of how long the rest takes
  *   @acpsleep <ms>                  work <ms> as an ACP harness (OpenCode) does: it cannot read
  *                                   a message mid-turn, so one that hands over (handsOverMidTurn,
  *                                   as acp.ts decides) ends the turn at once with nothing said
@@ -246,6 +249,8 @@ export class MockAdapter implements AgentAdapter {
     // one more per in-flight follow-up injected below (SPEC §5.6). Reported so the
     // workflow advances its boundary past exactly what we processed.
     let deliveredIndex = input.messages.length;
+    /** Texts of the messages this turn heard mid-turn (`@waitfor`). */
+    const heardLive: string[] = [];
 
     // Pull + process any follow-ups queued in the workflow at/after `deliveredIndex`,
     // mirroring the Claude Agent SDK's live injection: a follow-up sent WHILE this turn
@@ -262,6 +267,7 @@ export class MockAdapter implements AgentAdapter {
         const me = input.agent?.slice(input.agent.lastIndexOf(':') + 1);
         for (const m of news) {
           if (m.role !== 'system' && m.role !== 'agent' && !(me && m.to?.length && !m.to.includes(`agent:${me}`))) {
+            heardLive.push(m.text);
             await processText(scriptedDirectives(m.text, input.role, input.systemPrompt) + m.text);
             injected++;
           }
@@ -491,6 +497,26 @@ export class MockAdapter implements AgentAdapter {
             });
           }
           outputs.push(`slept ${ms}ms`);
+          break;
+        }
+        case 'waitfor': {
+          const [text, limit = ''] = splitOn(rest, '::');
+          const needle = text.trim();
+          const ms = Number(limit.trim()) || 60_000;
+          const started = Date.now();
+          while (!heardLive.some((heard) => heard.includes(needle))) {
+            if (ctx.signal?.aborted) throw new Error('aborted');
+            if (Date.now() - started >= ms) throw new Error(`@waitfor: never heard "${needle}" in ${ms}ms`);
+            ctx.heartbeat?.();
+            await drainFollowUps();
+            if (heardLive.some((heard) => heard.includes(needle))) break;
+            await new Promise<void>((resolve, reject) => {
+              if (ctx.signal?.aborted) return reject(new Error('aborted'));
+              const t = setTimeout(resolve, 100);
+              ctx.signal?.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true });
+            });
+          }
+          outputs.push(`heard "${needle}"`);
           break;
         }
         // The mock stands in for a provider, so its failures are typed the way a
