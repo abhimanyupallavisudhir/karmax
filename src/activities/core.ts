@@ -1,6 +1,7 @@
 import { parseProjectFileRefs } from '../domain/project-file-ref.js';
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { askReachNoticeKey } from '../domain/alert-reach.js';
+import { proseAskedPause, proseAskNotice } from '../platform/prose-ask-pause.js';
 import { installGithubGateway } from '../world/github-gateway-config.js';
 import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
@@ -5883,6 +5884,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (checked.problems.length) result = { ...result, output: checked.text };
         }
         if (refusedForms.size) await store.kvSet(`form-notice:${args.taskId}:${speaker}`, refusedFormsNotice([...refusedForms]));
+        // A pause that asks no one, ending a reply that asks a person for something: made an ask with
+        // the same deadline, so it reaches them (wiki features/task-status § Waits nobody could see).
+        // Here, not in the workflow: the judgement goes to history with the result, so replays agree.
+        const asked = await proseAskedPause(store, args.taskId, result);
+        if (asked) {
+          result = { ...result, wait: { ...result.wait!, needsInput: {} }, proseAsk: asked };
+          const key = askReachNoticeKey(args.taskId, speaker);
+          const earlier = await store.kvGet(key).catch(() => undefined);
+          await store.kvSet(key, [earlier, proseAskNotice(asked, result.wait!.minutes)].filter(Boolean).join('\n\n')).catch(() => undefined);
+        }
         if (result.output?.trim() && finalActivity) result.finalActivity = answerActivity(finalActivity, result.outputActivities);
         if (resultKey) {
           await store.kvSet(resultKey, JSON.stringify({ result, admissionId: usageAdmissionId }));
@@ -6185,6 +6196,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // How a turn with no text handed over, so silent turns can be counted (#1114).
         ...(result.openPrRequested ? { openPr: true } : {}),
         ...(result.wait ? { paused: true } : {}),
+        ...(result.proseAsk ? { proseAsk: result.proseAsk } : {}),
         ...(result.raise ? { raised: true } : {}),
         output: result.output.slice(0, 2000),
       }));

@@ -11076,9 +11076,12 @@ function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/
 function rowAskDecisionsHtml(t) {
   const kinds = S.searchResult?.mine?.[t.id] || [];
   // A question or Review shows the evidence it was asked with (read from the task's Status asks).
-  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) ? rowRequestsHtml(t) : '');
+  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) || rowNeedsRequests(t) ? rowRequestsHtml(t) : '');
 }
 function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested', 'escalated', 'review-requested'].includes(kind)); }
+// A row that says "Needs you: approval" (its task's open requests, needsLabel) shows their cards, whatever
+// brought the task to the reader (#1573: listed by a mention, its Approve card was only on the task page).
+function rowNeedsRequests(t) { return (t.lastView?.needs || S.searchResult?.needs?.[t.id])?.open > 0; }
 // The task's Status asks as a row's pseudo-view: what its evidence opens through.
 // A row's Review: the task's artifacts are what it is reviewed on.
 function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
@@ -11175,7 +11178,7 @@ async function loadRowDecisions(t) {
   const load = { key };
   const promise = (async () => {
     // A row asking only a question or a Review reads only its Status asks (their evidence).
-    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested');
+    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested') || rowNeedsRequests(t);
     const none = async () => [];
     const [credential, permission, authorization, repository, connections, status] = await Promise.all([
       requests ? api(`/api/vault/requests?${query}`).catch(() => []) : none(), requests ? api(`/api/permission-requests?${query}`).catch(() => []) : none(),
