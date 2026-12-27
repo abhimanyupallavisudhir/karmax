@@ -690,12 +690,14 @@
       }
       if (field.type === 'file') {
         const [icon, words] = DROP_WORDS[field.accept] || DROP_WORDS.any;
-        return `${label(field, true)}${hint(field)}<div class="ask-drop" data-accept="${field.accept}"><input class="ask-file" type="file" id="${fid}" name="${name}"${ACCEPT_ATTR[field.accept] ? ` accept="${ACCEPT_ATTR[field.accept]}"` : ''}${field.multiple ? ' multiple' : ''}${described(field)}${required}${off}><span class="ask-drop-face" aria-hidden="true">${FORM_ICON[icon]}<span>${words}</span></span><span class="ask-files"></span></div>`;
+        return `${label(field, true)}${hint(field)}<div class="ask-drop" data-accept="${field.accept}"><input class="ask-file" type="file" id="${fid}" name="${name}"${ACCEPT_ATTR[field.accept] ? ` accept="${ACCEPT_ATTR[field.accept]}"` : ''}${field.multiple ? ' multiple' : ''}${described(field)}${off}><span class="ask-drop-face" aria-hidden="true">${FORM_ICON[icon]}<span>${words}</span></span><span class="ask-files"></span></div>`;
       }
       if (field.type === 'voice') {
         const said = current && typeof current === 'object' ? current : {};
         const state = said.seconds ? 'recorded' : 'idle';
-        return `${label(field, false)}${hint(field)}<div class="ask-voice" data-state="${state}" data-name="${name}" role="group"${field.label ? ` aria-labelledby="${fid}-label"` : ''}>
+        // Its words come through tavya's dictation (app.js): the hidden mic names the transcript box it types into.
+        return `${label(field, false)}${hint(field)}<div class="ask-voice" data-state="${state}" data-name="${name}" data-dictation-box role="group"${field.label ? ` aria-labelledby="${fid}-label"` : ''}>
+          <button type="button" data-mic="${esc(`form:${key}:${field.name}`)}" hidden tabindex="-1" aria-hidden="true"></button>
           <button type="button" class="ask-rec-btn" data-voice="record"${off}><span class="ask-rec-dot" aria-hidden="true"></span><span>Record</span></button>
           <button type="button" class="ask-rec-btn stop" data-voice="stop"${off}><span class="ask-stop-sq" aria-hidden="true"></span><span>Stop</span></button>
           <button type="button" class="ask-play" data-voice="play" aria-label="Play recording"${off}>${FORM_ICON.play}</button>

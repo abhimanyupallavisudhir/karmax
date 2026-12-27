@@ -21466,7 +21466,7 @@ function withMessageForms(html, ctx, v = S.view) {
     // What wireMessageForms submits: the form as read (and its source, for the
     // server to save from), by its key on the page — with its Needs-you id, which
     // its answer's head names (formAnswerHead).
-    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(askId ? { askId } : {}) });
+    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, key, ...(askId ? { askId } : {}) });
     const secret = form.fields.some((field) => field.type === 'secret');
     const note = target ? `${secret ? ICON.lock : ''}<span>${secret ? 'Saved to' : 'Saves to'} <b>${esc(target.label)}</b>${secret ? ', not into the conversation' : ''}</span>` : '';
     // A live form is drawn without its draft (wireMessageForms puts it back), so
@@ -21514,8 +21514,10 @@ function askHeadHtml(decision) {
 }
 // Hold to talk (Space, or the button; a tap toggles): what is said is the answer, its words read live through tavya's dictation.
 function askTalkHtml(decision) {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof window.MediaRecorder !== 'function') return '';
   const bars = '<i></i>'.repeat(18);
-  return `<div class="ask-talk" data-talk-form="${esc(decision.key)}" data-state="idle">
+  return `<div class="ask-talk" data-talk-form="${esc(decision.key)}" data-ask-id="${esc(decision.askId)}" data-state="idle" data-dictation-box>
+    <textarea class="ask-talk-text" hidden aria-hidden="true" tabindex="-1"></textarea><button type="button" data-mic="${esc(`talk:${decision.key}`)}" hidden tabindex="-1" aria-hidden="true"></button>
     <button type="button" class="ask-talk-side" data-talk="cancel">Cancel<kbd>esc</kbd></button>
     <button type="button" class="ask-talk-hold" data-talk="hold" aria-label="Hold to talk">
       <span class="ask-talk-mic" aria-hidden="true">${ICON.mic}</span><span class="ask-talk-wave" aria-hidden="true">${bars}</span>
@@ -21621,6 +21623,458 @@ function wireFormDrafts(root) {
       KarmaxMarkdown.fitTextBoxes(formEl);
     });
   });
+}
+
+// ── Answering with media (wiki features/message-forms § Answers) ──────────────
+// A photo or file, a recording, marks on a picture: kept for their form (by
+// its key) as they are made, uploaded at once, and sent with the answer as its
+// files. The task's next turn puts each at .karmax-injection/answers/<message>-<n>/<field>.<ext>
+// (FileRef.answer), whether or not its computer was awake.
+const FORM_ANSWER_LIMITS = { bytes: 25 * 1024 * 1024, perField: 5, files: 8, total: 50 * 1024 * 1024, voiceSeconds: 300, marks: 5 };
+function formMediaState(key) {
+  S.formMedia ||= new Map();
+  if (!S.formMedia.has(key)) S.formMedia.set(key, { files: {}, voice: {}, spots: {} });
+  return S.formMedia.get(key);
+}
+function forgetFormMedia(key) {
+  const state = S.formMedia?.get(key);
+  if (!state) return;
+  for (const list of Object.values(state.files)) for (const entry of list) { entry.xhr?.abort(); if (entry.preview) URL.revokeObjectURL(entry.preview); }
+  for (const said of Object.values(state.voice)) if (said.url) URL.revokeObjectURL(said.url);
+  S.formMedia.delete(key);
+}
+// The folder of a form's answer in the task's world: its ask id, form:<message>:<n> → <message>-<n>.
+function formAnswerFolder(askId, key) {
+  const m = /^form:(.+):(\d+)$/.exec(askId || '');
+  const raw = m ? `${m[1]}-${m[2]}` : String(key || '').split('/').slice(1).join('-');
+  return raw.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 120) || 'answer';
+}
+const formAnswerPath = (folder, ref) => `.karmax-injection/answers/${folder}/${ref.name}`;
+// One answer file to the server, which types it by its bytes (refusing what the field does not take).
+function uploadFormFile(v, entry, blob, name, accept) {
+  const projectId = taskRecord(v.taskId)?.projectId || v.projectId || S.projectId;
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    entry.xhr = xhr;
+    xhr.open('POST', `/api/files?projectId=${encodeURIComponent(projectId)}`);
+    xhr.setRequestHeader('content-type', blob.type || 'application/octet-stream');
+    xhr.setRequestHeader('x-file-name', encodeURIComponent(name));
+    xhr.setRequestHeader('x-file-accept', accept);
+    if (S.token) xhr.setRequestHeader('authorization', `Bearer ${S.token}`);
+    xhr.upload.onprogress = (event) => { if (event.lengthComputable) { entry.progress = event.loaded / event.total; entry.paint?.(); } };
+    xhr.onload = () => {
+      let out = {};
+      try { out = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300) resolve(out);
+      else reject(new Error(out.error || `Couldn’t upload ${name}`));
+    };
+    xhr.onerror = () => reject(new Error(`Couldn’t upload ${name}: check your connection`));
+    xhr.onabort = () => reject(Object.assign(new Error('cancelled'), { cancelled: true }));
+    xhr.send(blob);
+  });
+}
+const FORM_FILE_WORD = { image: 'photo', video: 'video', audio: 'recording', pdf: 'PDF', any: 'file' };
+function addFormFiles(v, key, field, files, drop) {
+  const state = formMediaState(key);
+  const list = state.files[field.name] ||= [];
+  const all = () => [...Object.values(state.files).flat(), ...Object.values(state.voice).filter((said) => said.blob)];
+  const room = field.multiple ? FORM_ANSWER_LIMITS.perField : 1;
+  if (!field.multiple) { for (const entry of list.splice(0)) { entry.xhr?.abort(); if (entry.preview) URL.revokeObjectURL(entry.preview); } }
+  for (const file of files) {
+    if (list.length >= room) { toast(`At most ${room} here`, true); break; }
+    if (file.size > FORM_ANSWER_LIMITS.bytes) { toast(`${file.name} is over 25 MB`, true); continue; }
+    if (all().length >= FORM_ANSWER_LIMITS.files) { toast(`At most ${FORM_ANSWER_LIMITS.files} files in one answer`, true); break; }
+    const total = all().reduce((sum, entry) => sum + (entry.size || entry.blob?.size || 0), 0);
+    if (total + file.size > FORM_ANSWER_LIMITS.total) { toast('One answer holds at most 50 MB', true); break; }
+    const n = list.length + 1;
+    const ext = /\.[A-Za-z0-9]{1,8}$/.exec(file.name || '')?.[0] || '';
+    const entry = { id: `f${++attachmentUploadSeq}`, name: file.name || `${field.name}${ext}`, size: file.size, progress: 0,
+      preview: file.type?.startsWith('image/') ? URL.createObjectURL(file) : null };
+    entry.paint = () => paintFormFiles(drop, list);
+    list.push(entry);
+    entry.done = uploadFormFile(v, entry, file, `${field.name}${n > 1 ? `-${n}` : ''}${ext}`, field.accept || 'any')
+      .then((ref) => { entry.ref = ref; })
+      .catch((error) => {
+        if (list.includes(entry)) list.splice(list.indexOf(entry), 1);
+        if (entry.preview) URL.revokeObjectURL(entry.preview);
+        if (!error.cancelled) toast(plainError(error), true);
+      })
+      .finally(() => { delete entry.xhr; paintFormFiles(drop, list); });
+  }
+  paintFormFiles(drop, list);
+}
+function paintFormFiles(drop, list) {
+  const box = drop?.querySelector('.ask-files');
+  if (!box) return;
+  box.innerHTML = list.map((entry) => {
+    const face = entry.preview ? `<img src="${esc(entry.preview)}" alt="">`
+      : `<span class="ask-file-ico" aria-hidden="true">${esc((entry.name.split('.').pop() || '').slice(0, 4).toUpperCase())}</span>`;
+    const busy = !entry.ref ? ` data-state="uploading" style="--progress:${entry.progress || 0}"` : '';
+    return `<span class="ask-file-chip"${busy}>${face}<span><b>${esc(entry.name)}</b><small>${formatAttachmentBytes(entry.size)}</small></span><button type="button" class="ask-file-x" data-file-x="${esc(entry.id)}" aria-label="Remove ${esc(entry.name)}" title="Remove">✕</button></span>`;
+  }).join('');
+}
+function wireFormFiles(formEl, v, key, form) {
+  const state = formMediaState(key);
+  formEl.querySelectorAll('.ask-drop').forEach((drop) => {
+    const input = drop.querySelector('.ask-file');
+    const field = form.fields.find((candidate) => candidate.name === input?.name);
+    if (!field) return;
+    paintFormFiles(drop, state.files[field.name] || []);
+    if (drop.dataset.wired) return;
+    drop.dataset.wired = '1';
+    input.addEventListener('change', () => { const chosen = [...(input.files || [])]; input.value = ''; addFormFiles(v, key, field, chosen, drop); });
+    drop.addEventListener('dragover', (event) => {
+      if (![...(event.dataTransfer?.items || [])].some((item) => item.kind === 'file')) return;
+      event.preventDefault();
+      drop.classList.add('over');
+    });
+    drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+    drop.addEventListener('drop', (event) => {
+      const files = [...(event.dataTransfer?.files || [])];
+      drop.classList.remove('over');
+      if (!files.length) return;
+      event.preventDefault();
+      addFormFiles(v, key, field, files, drop);
+    });
+    drop.querySelector('.ask-files').addEventListener('click', (event) => {
+      const x = event.target.closest('[data-file-x]');
+      if (!x) return;
+      event.preventDefault();
+      const list = state.files[field.name] || [];
+      const entry = list.find((candidate) => candidate.id === x.dataset.fileX);
+      if (!entry) return;
+      entry.xhr?.abort();
+      if (entry.preview) URL.revokeObjectURL(entry.preview);
+      list.splice(list.indexOf(entry), 1);
+      paintFormFiles(drop, list);
+    });
+  });
+}
+
+// A recording: the person's voice, kept as a file, and its words read through
+// tavya's dictation (the transcript box below it, theirs to correct).
+const AUDIO_TYPES = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/webm', 'audio/mp4'];
+async function startRecorder(onLevel) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  const type = AUDIO_TYPES.find((candidate) => MediaRecorder.isTypeSupported?.(candidate)) || '';
+  const recorder = new MediaRecorder(stream, { ...(type ? { mimeType: type } : {}), audioBitsPerSecond: 48_000 });
+  const chunks = [];
+  recorder.ondataavailable = (event) => { if (event.data?.size) chunks.push(event.data); };
+  const Context = window.AudioContext || window.webkitAudioContext;
+  const context = Context ? new Context() : null;
+  let frame = 0;
+  if (context && onLevel) {
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 512;
+    context.createMediaStreamSource(stream).connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    const tick = () => {
+      analyser.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (const sample of samples) sum += sample * sample;
+      onLevel(Math.min(1, Math.sqrt(sum / samples.length) * 6));
+      frame = requestAnimationFrame(tick);
+    };
+    tick();
+  }
+  recorder.start(250);
+  const startedAt = performance.now();
+  const release = () => { cancelAnimationFrame(frame); stream.getTracks().forEach((track) => track.stop()); context?.close().catch(() => {}); };
+  return {
+    seconds: () => (performance.now() - startedAt) / 1000,
+    stop: () => new Promise((resolve) => {
+      recorder.onstop = () => { release(); resolve(new Blob(chunks, { type: recorder.mimeType || type || 'audio/webm' })); };
+      try { recorder.stop(); } catch { release(); resolve(new Blob(chunks, { type: type || 'audio/webm' })); }
+    }),
+    cancel: () => { recorder.onstop = null; try { recorder.stop(); } catch {} release(); },
+  };
+}
+// The meter's bars follow the voice: the newest level on the right.
+function paintMeter(bars, level) {
+  if (!bars.length) return;
+  for (let i = 0; i < bars.length - 1; i++) bars[i].style.height = bars[i + 1].style.height || '4px';
+  bars[bars.length - 1].style.height = `${Math.max(4, Math.round(4 + level * 18))}px`;
+}
+// Dictation into a box, as a message box's mic does; resolves once its last words are back.
+function dictateInto(micKey) {
+  if (typeof speechRecognitionClass() !== 'function') return false;
+  if (S.dictation?.key !== micKey) toggleDictation(micKey);
+  return S.dictation?.key === micKey;
+}
+async function dictationSettled(micKey) {
+  if (S.dictation?.key === micKey) stopDictation();
+  const button = document.querySelector(`[data-mic="${CSS.escape(micKey)}"]`);
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  for (let waited = 0; button?.classList.contains('transcribing') && waited < 10_000; waited += 100) await pause(100);
+  await pause(150);
+}
+function wireFormVoice(formEl, v, key, form) {
+  const state = formMediaState(key);
+  formEl.querySelectorAll('.ask-voice[data-name]').forEach((box) => {
+    const field = form.fields.find((candidate) => candidate.name === box.dataset.name);
+    if (!field) return;
+    const said = state.voice[field.name];
+    if (said?.blob) { box.dataset.state = 'recorded'; box.querySelector('.ask-voice-time').textContent = formatClock(said.seconds); }
+    if (box.dataset.wired) return;
+    box.dataset.wired = '1';
+    const micKey = box.querySelector('[data-mic]')?.dataset.mic;
+    const bars = [...box.querySelectorAll('.ask-voice-meter i')];
+    const time = box.querySelector('.ask-voice-time');
+    let live = null, clock = 0, player = null;
+    const stop = async () => {
+      if (!live) return;
+      const recording = live;
+      live = null;
+      clearInterval(clock);
+      const seconds = recording.seconds();
+      const blob = await recording.stop();
+      if (micKey) await dictationSettled(micKey);
+      const entry = { blob, seconds, url: URL.createObjectURL(blob), size: blob.size };
+      state.voice[field.name] = entry;
+      box.dataset.state = 'recorded';
+      time.textContent = formatClock(seconds);
+      const ext = /ogg/.test(blob.type) ? '.ogg' : /mp4/.test(blob.type) ? '.m4a' : '.webm';
+      entry.done = uploadFormFile(v, entry, blob, `${field.name}${ext}`, 'audio')
+        .then((ref) => { entry.ref = ref; })
+        .catch((error) => { if (!error.cancelled) { entry.error = plainError(error); toast(entry.error, true); } });
+    };
+    box.addEventListener('click', async (event) => {
+      const action = event.target.closest('[data-voice]')?.dataset.voice;
+      if (!action) return;
+      event.preventDefault();
+      if (action === 'record') {
+        if (!navigator.mediaDevices?.getUserMedia || typeof window.MediaRecorder !== 'function') return toast('This browser can’t record', true);
+        try { live = await startRecorder((level) => paintMeter(bars, level)); }
+        catch { return toast('Allow the microphone to record', true); }
+        box.dataset.state = 'recording';
+        const transcript = box.querySelector('.ask-transcript');
+        if (transcript) transcript.value = '';
+        if (micKey) dictateInto(micKey);
+        clock = setInterval(() => {
+          if (!live) return;
+          time.textContent = formatClock(live.seconds());
+          if (live.seconds() >= FORM_ANSWER_LIMITS.voiceSeconds) stop();
+        }, 250);
+      } else if (action === 'stop') await stop();
+      else if (action === 'play') {
+        const entry = state.voice[field.name];
+        if (!entry?.url) return;
+        if (player && !player.paused) { player.pause(); return; }
+        player = new Audio(entry.url);
+        player.play().catch(() => {});
+      } else if (action === 'redo') {
+        const entry = state.voice[field.name];
+        entry?.xhr?.abort();
+        if (entry?.url) URL.revokeObjectURL(entry.url);
+        delete state.voice[field.name];
+        player?.pause();
+        box.dataset.state = 'idle';
+        time.textContent = '0:00';
+        bars.forEach((bar) => { bar.style.height = ''; });
+        const transcript = box.querySelector('.ask-transcript');
+        if (transcript) transcript.value = '';
+      }
+    });
+  });
+}
+
+// Marks on a picture: a tap puts one (or moves the only one), a tap on a mark takes it away.
+function paintSpot(spot, marks) {
+  spot.querySelectorAll('.ask-pin').forEach((pin) => pin.remove());
+  spot.insertAdjacentHTML('beforeend', marks.map((mark, n) =>
+    `<button type="button" class="ask-pin" style="left:${mark.x * 100}%;top:${mark.y * 100}%" data-pin="${n}" aria-label="Remove mark ${n + 1}" title="Remove">${n + 1}</button>`).join(''));
+}
+function wireFormSpots(formEl, key, form) {
+  const state = formMediaState(key);
+  formEl.querySelectorAll('.ask-spot[data-name]').forEach((spot) => {
+    const field = form.fields.find((candidate) => candidate.name === spot.dataset.name);
+    if (!field) return;
+    const marks = state.spots[field.name] ||= [];
+    paintSpot(spot, marks);
+    if (spot.dataset.wired) return;
+    spot.dataset.wired = '1';
+    spot.addEventListener('click', (event) => {
+      const pin = event.target.closest('[data-pin]');
+      if (pin) { marks.splice(Number(pin.dataset.pin), 1); paintSpot(spot, marks); return; }
+      const box = (spot.querySelector('.ask-media img, .ask-media') || spot).getBoundingClientRect();
+      if (!box.width || !box.height) return;
+      const mark = { x: Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)), y: Math.min(1, Math.max(0, (event.clientY - box.top) / box.height)) };
+      if (!field.multiple) marks.splice(0, marks.length, mark);
+      else if (marks.length < FORM_ANSWER_LIMITS.marks) marks.push(mark);
+      else return toast(`At most ${FORM_ANSWER_LIMITS.marks} marks`, true);
+      paintSpot(spot, marks);
+    });
+  });
+}
+
+// Before an answer goes: its uploads landed, and every field it needs filled.
+async function formMediaReady(form, key) {
+  const state = formMediaState(key);
+  await Promise.all([...Object.values(state.files).flat(), ...Object.values(state.voice)].map((entry) => entry.done).filter(Boolean));
+  for (const field of form.fields) {
+    if (field.optional) continue;
+    if (field.type === 'file' && !(state.files[field.name] || []).some((entry) => entry.ref)) return `Add ${field.accept === 'image' ? 'a photo' : 'a file'}: ${field.label || field.name}`;
+    if (field.type === 'voice' && !state.voice[field.name]?.ref) return `Record: ${field.label || field.name}`;
+    if (field.type === 'spot' && !(state.spots[field.name] || []).length) return `Mark it: ${field.label || field.name}`;
+  }
+  return '';
+}
+// The answer's files, each put in its folder (FileRef.answer).
+function formAnswerFiles(form, values, folder) {
+  const out = [];
+  for (const field of form.fields) {
+    const value = values[field.name];
+    if (field.type === 'file') for (const ref of value || []) out.push({ ...ref, answer: folder });
+    if (field.type === 'voice' && value?.ref) out.push({ ...value.ref, answer: folder });
+  }
+  return out;
+}
+
+// Hold to talk on a decision card: Space, or the button held (a tap starts it and
+// a second tap sends). Its words show as they are heard; letting go sends them,
+// with the recording, as the answer to the question. Esc cancels; R puts the
+// words in the message box to edit.
+function wireAskTalk(root, v) {
+  root?.querySelectorAll('.ask-talk:not([data-wired])').forEach((bar) => {
+    bar.dataset.wired = '1';
+    const hold = bar.querySelector('[data-talk="hold"]');
+    let pressedAt = 0;
+    hold.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      if (S.talk?.bar === bar) { S.talk.tapped = false; return; }
+      pressedAt = Date.now();
+      startTalk(bar, v);
+    });
+    hold.addEventListener('pointerup', () => {
+      if (S.talk?.bar !== bar) return;
+      // A quick tap keeps listening until the next tap; a press held sends on release.
+      if (Date.now() - pressedAt < 400 && !S.talk.tapped) { S.talk.tapped = true; return; }
+      finishTalk('send');
+    });
+    hold.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); S.talk?.bar === bar ? finishTalk('send') : startTalk(bar, v); } });
+    bar.querySelector('[data-talk="cancel"]').addEventListener('click', () => finishTalk('cancel'));
+    bar.querySelector('[data-talk="edit"]').addEventListener('click', () => finishTalk('edit'));
+    bar.querySelector('.ask-talk-text')?.addEventListener('input', (event) => { bar.querySelector('.ask-talk-caption').textContent = event.target.value; });
+  });
+  wireTalkKeys();
+}
+async function startTalk(bar, v) {
+  if (S.talk) return;
+  if (!navigator.mediaDevices?.getUserMedia || typeof window.MediaRecorder !== 'function') return toast('This browser can’t record', true);
+  const talk = { bar, v, started: false, tapped: false };
+  S.talk = talk;
+  const bars = [...bar.querySelectorAll('.ask-talk-wave i')];
+  try { talk.recording = await startRecorder((level) => paintMeter(bars, level)); }
+  catch { if (S.talk === talk) S.talk = null; return toast('Allow the microphone to talk', true); }
+  if (S.talk !== talk) { talk.recording.cancel(); return; }
+  talk.started = true;
+  bar.dataset.state = 'recording';
+  bar.querySelector('.ask-talk-caption').textContent = '';
+  const text = bar.querySelector('.ask-talk-text');
+  if (text) text.value = '';
+  talk.micKey = bar.querySelector('[data-mic]')?.dataset.mic;
+  if (talk.micKey) dictateInto(talk.micKey);
+  const time = bar.querySelector('.ask-talk-time');
+  talk.clock = setInterval(() => {
+    time.textContent = formatClock(talk.recording.seconds());
+    if (talk.recording.seconds() >= FORM_ANSWER_LIMITS.voiceSeconds) finishTalk('send');
+  }, 250);
+}
+async function finishTalk(how) {
+  const talk = S.talk;
+  if (!talk || talk.finishing) return;
+  talk.finishing = true;
+  clearInterval(talk.clock);
+  const { bar, v } = talk;
+  const reset = () => {
+    if (S.talk === talk) S.talk = null;
+    bar.dataset.state = 'idle';
+    bar.querySelector('.ask-talk-time').textContent = '0:00';
+    bar.querySelectorAll('.ask-talk-wave i').forEach((i) => { i.style.height = ''; });
+  };
+  if (!talk.started) return reset();
+  if (how === 'cancel') {
+    talk.recording.cancel();
+    if (talk.micKey && S.dictation?.key === talk.micKey) stopDictation();
+    bar.querySelector('.ask-talk-caption').textContent = '';
+    return reset();
+  }
+  bar.dataset.state = 'sending';
+  const seconds = talk.recording.seconds();
+  const blob = await talk.recording.stop();
+  if (talk.micKey) await dictationSettled(talk.micKey);
+  const words = (bar.querySelector('.ask-talk-text')?.value || '').trim();
+  if (how === 'edit') {
+    reset();
+    bar.querySelector('.ask-talk-caption').textContent = '';
+    const field = conversationComposer(pageEndHost()) || document.querySelector('.followup-input:not([disabled])');
+    if (field && words) { field.value = joinHeard(field.value, words); field.dispatchEvent(new Event('input', { bubbles: true })); field.focus(); }
+    return;
+  }
+  // A slip (a tap with nothing said) sends nothing.
+  if (!words && seconds < 1) { reset(); bar.querySelector('.ask-talk-caption').textContent = ''; return; }
+  const key = bar.dataset.talkForm;
+  const askId = bar.dataset.askId;
+  try {
+    const folder = formAnswerFolder(askId, key);
+    const entry = {};
+    const ext = /ogg/.test(blob.type) ? '.ogg' : /mp4/.test(blob.type) ? '.m4a' : '.webm';
+    const ref = await uploadFormFile(v, entry, blob, `voice${ext}`, 'audio');
+    const author = bar.closest('[data-form-author]')?.dataset.formAuthor;
+    const text = `> Re: Question · ${askId}\n\n${words || `(a voice answer, ${formatClock(seconds)})`}`;
+    const result = await postReply(v, 'do', { text, to: [author || defaultRecipientFor(v)], files: [{ ...ref, answer: folder }] });
+    S.answeredForms ||= new Set();
+    S.answeredForms.add(key);
+    reset();
+    if (result?.continuedIn) return followContinuation(v, result);
+    toast('Sent');
+    showSentReply(v, 'do', result);
+  } catch (error) {
+    reset();
+    toast(plainError(error), true);
+  }
+}
+// Space held talks on the card in view; Esc and R act on the talk in progress.
+function wireTalkKeys() {
+  if (S.talkKeysWired) return;
+  S.talkKeysWired = true;
+  const talkBar = () => [...document.querySelectorAll('#ck-thread .ask-talk')].filter((bar) => {
+    const box = bar.getBoundingClientRect();
+    return box.height && box.bottom > 0 && box.top < window.innerHeight;
+  }).at(-1);
+  document.addEventListener('keydown', (event) => {
+    if (S.talk) {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); finishTalk('cancel'); }
+      else if ((event.key === 'r' || event.key === 'R') && !event.metaKey && !event.ctrlKey) { event.preventDefault(); event.stopImmediatePropagation(); finishTalk('edit'); }
+      else if (event.key === ' ') { event.preventDefault(); event.stopImmediatePropagation(); }
+      return;
+    }
+    if (event.key !== ' ' || event.repeat || event.metaKey || event.ctrlKey || event.altKey || takesTypedKeys(event.target)) return;
+    if (event.target?.closest?.('button, a, input, select, [role="button"]')) return;
+    const bar = talkBar();
+    if (!bar) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    startTalk(bar, S.view);
+    S.talkBySpace = true;
+  }, true);
+  document.addEventListener('keyup', (event) => {
+    if (event.key !== ' ' || !S.talkBySpace) return;
+    S.talkBySpace = false;
+    event.preventDefault();
+    finishTalk('send');
+  }, true);
+}
+// The options digits pick: the live form's in view (the latest), each by its key cap.
+function liveFormPicks() {
+  const forms = [...document.querySelectorAll('#ck-thread form.ask-form.live')].filter((formEl) => {
+    const box = formEl.getBoundingClientRect();
+    return box.height && box.bottom > 0 && box.top < window.innerHeight;
+  });
+  const formEl = forms.at(-1);
+  if (!formEl || formEl.getAttribute('aria-busy') === 'true') return [];
+  return [...formEl.querySelectorAll('.ask-key')].map((cap) => cap.closest('button, label')).filter(Boolean).slice(0, 9);
 }
 
 /** Whether a derived ask was closed by its asker: replaced by a later copy, or withdrawn. */
@@ -21751,8 +22205,21 @@ function messageFormValues(formEl, form, submitter) {
   const data = new FormData(formEl);
   if (submitter?.name) data.set(submitter.name, submitter.value);
   const values = {};
+  // Files, a recording and marks live outside the form's own fields (formMediaState).
+  const media = S.formMedia?.get(formEl.dataset.form);
   for (const field of form.fields) {
-    if (field.type === 'toggle') values[field.name] = data.has(field.name);
+    if (field.type === 'file') { const refs = (media?.files[field.name] || []).map((entry) => entry.ref).filter(Boolean); if (refs.length) values[field.name] = refs; }
+    else if (field.type === 'voice') {
+      const said = media?.voice[field.name];
+      const transcript = String(data.get(`${field.name}.transcript`) ?? '').trim();
+      if (said?.ref || transcript) values[field.name] = { ...(said?.ref ? { ref: said.ref, seconds: said.seconds } : {}), transcript };
+    } else if (field.type === 'spot') { const marks = media?.spots[field.name] || []; if (marks.length) values[field.name] = marks.map((mark) => ({ ...mark })); }
+    // A draft: as written, and whether it was approved as it was (Looks good).
+    else if (field.type === 'draft') {
+      const text = String(data.get(field.name) ?? field.default ?? '');
+      values[field.name] = data.has(`${field.name}.approved`) || text.trim() === String(field.default ?? '').trim() ? { approved: true } : { edited: text };
+    }
+    else if (field.type === 'toggle') values[field.name] = data.has(field.name);
     else if (field.type === 'choice' && field.multiple) values[field.name] = data.getAll(field.name).map(String);
     else if (field.type === 'number') { const raw = String(data.get(field.name) ?? '').trim(); if (raw !== '') values[field.name] = Number(raw); }
     else { const raw = String(data.get(field.name) ?? ''); if (raw.trim() !== '') values[field.name] = field.type === 'secret' ? raw : raw.trim(); }
@@ -21769,16 +22236,27 @@ function messageFormAnswer(form, values, target, askId = form.askId) {
   };
   const quoted = (answer) => askId ? `> Re: Question · ${askId}\n\n${answer}` : answer;
   if (form.quick) return quoted(optionText(form.fields[0], values[form.fields[0].name]));
+  const folder = formAnswerFolder(askId, form.key);
+  const percent = (n) => `${Math.round(n * 100)}%`;
   const shown = (field) => {
     const value = values[field.name];
     if (field.type === 'secret') return value ? 'saved' : '';
+    // Each file by where the agent finds it in its world.
+    if (field.type === 'file') return (value || []).map((ref) => formAnswerPath(folder, ref)).join(', ');
+    if (field.type === 'voice') return !value ? '' : [value.transcript ? `“${value.transcript}”` : '',
+      value.ref ? `(${formAnswerPath(folder, value.ref)}, ${formatClock(value.seconds || 0)})` : ''].filter(Boolean).join(' ');
+    if (field.type === 'spot') return !value?.length ? '' : `${value.map((mark) => `(${percent(mark.x)}, ${percent(mark.y)})`).join(', ')} from the top left of ${field.media}`;
+    if (field.type === 'draft') return !value ? '' : value.approved ? 'approved as drafted' : value.edited;
     if (field.type === 'toggle') return value ? 'Yes' : 'No';
     if (field.type === 'choice') return (Array.isArray(value) ? value : value ? [value] : []).map((item) => optionText(field, item)).join(', ');
     return value == null ? '' : String(value);
   };
-  const lines = form.fields.map((field) => [field.label || field.name, shown(field), field.type === 'paragraph'])
+  const indent = (text) => text.split('\n').map((line) => `  ${line}`).join('\n');
+  // An edited draft: said so on its line, the text as edited below it.
+  const lines = form.fields.map((field) => [field.label || field.name, shown(field), field.type === 'paragraph', field.type === 'draft' && values[field.name]?.edited !== undefined])
     .filter(([, text]) => text !== '')
-    .map(([label, text, long]) => long && text.includes('\n') ? `- ${label}:\n\n${text.split('\n').map((line) => `  ${line}`).join('\n')}` : `- ${label}: ${text}`);
+    .map(([label, text, long, edited]) => edited ? `- ${label}: edited\n\n${indent(text)}`
+      : long && text.includes('\n') ? `- ${label}:\n\n${indent(text)}` : `- ${label}: ${text}`);
   return quoted(`${lines.join('\n')}${target ? `\n\nSaved to ${target.label}.` : ''}`);
 }
 
@@ -21806,6 +22284,7 @@ async function checkFormStillAsked(v, form, text) {
 function wireMessageForms(root, v) {
   loadFormMedia(root, v);
   wireFormDrafts(root);
+  wireAskTalk(root, v);
   S.formDrafts ||= {};
   S.formErrors ||= {};
   S.answeredForms ||= new Set();
@@ -21816,10 +22295,17 @@ function wireMessageForms(root, v) {
     if (!form) return;
     // Drawn again (its message changed, or the page was left): its draft back in it.
     fillMessageForm(formEl, form, S.formDrafts[key]);
+    wireFormFiles(formEl, v, key, form);
+    wireFormVoice(formEl, v, key, form);
+    wireFormSpots(formEl, key, form);
     // A draft survives the conversation's live repaints (never a secret: that stays in the field alone).
     formEl.addEventListener('input', () => {
       const values = messageFormValues(formEl, form);
-      for (const field of form.fields) if (field.type === 'secret') delete values[field.name];
+      for (const field of form.fields) {
+        // A secret stays in its field alone; files, a recording and marks are kept apart (formMediaState); a draft as its text.
+        if (['secret', 'file', 'voice', 'spot'].includes(field.type)) delete values[field.name];
+        if (field.type === 'draft') values[field.name] = values[field.name]?.edited ?? field.default;
+      }
       S.formDrafts[key] = values;
     });
     formEl.addEventListener('submit', async (event) => {
@@ -21827,7 +22313,6 @@ function wireMessageForms(root, v) {
       if (formEl.getAttribute('aria-busy') === 'true') return;
       if (!formEl.reportValidity()) return;
       const submitter = event.submitter;
-      const values = messageFormValues(formEl, form, submitter);
       const role = formEl.closest('.ck-thread')?.dataset.role || 'do';
       const target = form.save ? settingsTarget(form.save) : null;
       const button = submitter || formEl.querySelector('.ask-submit');
@@ -21836,6 +22321,10 @@ function wireMessageForms(root, v) {
       const feedback = beginActionFeedback(button);
       let ok = false;
       try {
+        // Its photos and recordings landed, and every one it needs is there.
+        const missing = await formMediaReady(form, key);
+        if (missing) throw Object.assign(new Error(missing), { formMessage: missing });
+        const values = messageFormValues(formEl, form, submitter);
         if (form.save) {
           try {
             await api('/api/message-forms/save', { method: 'POST', body: JSON.stringify({ form: form.source, values }) });
@@ -21847,9 +22336,11 @@ function wireMessageForms(root, v) {
         // Asked again or withdrawn since this page read it (an old tab): the answer goes to the current copy if it fits it.
         const askId = await checkFormStillAsked(v, form, messageFormAnswer(form, values, target, ''));
         const text = messageFormAnswer(form, values, target, askId);
-        const result = await postReply(v, role, { text, to: [author || defaultRecipientFor(v)] });
+        const files = formAnswerFiles(form, values, formAnswerFolder(askId, key));
+        const result = await postReply(v, role, { text, to: [author || defaultRecipientFor(v)], ...(files.length ? { files } : {}) });
         ok = true;
         S.answeredForms.add(key);
+        forgetFormMedia(key);
         delete S.formDrafts[key];
         delete S.formErrors[key];
         KarmaxMarkdown.forgetTextBoxes(`form:${key}`);
@@ -42829,7 +43320,8 @@ function micTitle(on) {
 // The field a mic types into: found again each time, since a refresh may have replaced it.
 function micField(key) {
   const button = document.querySelector(`[data-mic="${CSS.escape(key)}"]`);
-  return { button, field: button?.closest('.prompt-field')?.querySelector('textarea') || null };
+  // A message box, or a form's recording (its transcript: data-dictation-box).
+  return { button, field: button?.closest('.prompt-field, [data-dictation-box]')?.querySelector('textarea') || null };
 }
 function paintMic(key) {
   const { button } = micField(key);
@@ -48763,7 +49255,10 @@ function allCommands() {
       add({ id: `task.action.${a.name}`, title: taskActionLabel(S.view, a), group: 'Task', workflow: S.view.workflow, available: !!a.enabled, danger: a.danger, run: () => runDeclaredAction(a) });
     }
     // digits 1–9 press the Nth enabled action button in the task page's footer
-    const btns = [...document.querySelectorAll('#tp-foot [data-act]:not([disabled])')].slice(0, 9);
+    // …unless a question's options are in view: then digits pick them (its key caps show which).
+    const picks = liveFormPicks();
+    picks.forEach((pick, i) => add({ id: `form.pick.${i + 1}`, title: `Choose “${pick.querySelector('.ask-pick-label')?.textContent || pick.textContent.replace(/^\s*\d\s*/, '').replace(/Recommended\s*$/, '').trim()}”`, keybinding: String(i + 1), group: 'Task', palette: false, help: false, run: () => pick.click() }));
+    const btns = picks.length ? [] : [...document.querySelectorAll('#tp-foot [data-act]:not([disabled])')].slice(0, 9);
     btns.forEach((b, i) => add({ id: `task.slot.${i + 1}`, title: `Press “${b.dataset.label || b.textContent.replace(/\d+$/, '').trim()}”`, keybinding: String(i + 1), group: 'Task', palette: false, help: false, run: () => b.click() }));
   }
   return out;
