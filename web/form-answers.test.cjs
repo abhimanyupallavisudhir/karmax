@@ -24,7 +24,7 @@ function fn(name) {
 const ctx = vm.createContext({ KarmaxMarkdown: globalThis.KarmaxMarkdown, ICON: { reply: '<svg/>' },
   esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'),
   messageOrigin: (m) => (m.role === 'agent' ? 'agent' : m.author ? 'person' : 'platform') });
-vm.runInContext(['messageFormAnswer', 'formAnswerRef', 'formAnswerRefHtml', 'hasMessageForm', 'agentEntryText', 'personMessageText',
+vm.runInContext(['formAnswerFolder', 'messageFormAnswer', 'formAnswerRef', 'formAnswerRefHtml', 'hasMessageForm', 'agentEntryText', 'personMessageText',
   'messageFormsIn', 'answersForm', 'messageFormStates'].map(fn).join('\n'), ctx);
 
 const form = (spec) => parseForm(JSON.stringify(spec)).form;

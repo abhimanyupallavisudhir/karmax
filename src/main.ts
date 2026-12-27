@@ -36,6 +36,7 @@ import { GitProfiles, inheritPersonalGithubProfile, userGitScope } from './auton
 import { KarmaxApi } from './platform/api.js';
 import { ContributionRegistry } from './contrib/registry.js';
 import { Overlays } from './store/overlays.js';
+import { askImageFor } from './store/form-media.js';
 import { Gateway } from './gateway/server.js';
 import { RemoteAccessController, remoteAccessPlan } from './remote/access.js';
 import { withTimeout } from './util/timeout.js';
@@ -702,6 +703,11 @@ async function main() {
     ],
     remoteAccess,
   }));
+  // A question's first picture in its push or email (wiki features/form-media § Notifications).
+  delivery.askImage = async (inbox) => {
+    const image = await askImageFor(store, inbox.taskId, inbox.createdAt);
+    return image ? gateway.askImageUrl(inbox.taskId, image.artifact) : undefined;
+  };
   // A linked account's urgent ask reaches this person's open pages at once (#1596).
   store.linkedAsksChanged = (userIds) => gateway.inboxChanged(userIds);
   const preferred = process.env.KARMAX_PORT ? Number(process.env.KARMAX_PORT) : undefined;

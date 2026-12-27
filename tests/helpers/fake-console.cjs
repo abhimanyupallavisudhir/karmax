@@ -18,8 +18,10 @@ const REPLY = Symbol('reply');
 // `{ newTabs: true }` runs Chromium's new headless mode instead of the headless shell, for a test whose
 // Ctrl/middle-click or Shift+Enter opens a tab: under load the shell creates such a tab and attaches it,
 // yet Playwright never reports it (no context 'page' event; 9 of 75 under load on 1.63, 0 of 75 in new headless).
-const launch = ({ newTabs = false } = {}) => chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
-  ...(newTabs && !process.env.CHROMIUM_PATH ? { channel: 'chromium' } : {}), args: ['--no-sandbox'] });
+// `args`: more Chromium switches (a fake microphone: --use-fake-device-for-media-stream). They
+// need the full Chromium too: the headless shell ignores --unsafely-treat-insecure-origin-as-secure.
+const launch = ({ newTabs = false, args = [] } = {}) => chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
+  ...((newTabs || args.length) && !process.env.CHROMIUM_PATH ? { channel: 'chromium' } : {}), args: ['--no-sandbox', ...args] });
 
 /** Where a message form may save: the server's own list (src/domain/message-forms.ts), as /api/meta serves it. */
 let formPolicy;
