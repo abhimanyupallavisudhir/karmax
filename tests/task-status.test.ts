@@ -503,6 +503,21 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     expect(after.statusUnseen?.[f.task.id]).toBeUndefined();
     expect(after.statusSteps?.[f.task.id]).toBeUndefined();
   });
+
+  // #1800: tavya #1605 (cancelled) and #1579, #1723, #1730 (done) sat in the owner's For you for days
+  // as "Needs you" because a step was still open on their cards: 41 steps on 27 finished tasks.
+  it('a finished task waits on nobody: its open Needs-you steps leave For me (they stay on its card)', async () => {
+    for (const ended of ['done', 'cancelled'] as const) {
+      const f = await fixture(open);
+      await f.api.addTodo(f.agentToken, f.task.id, { id: 'top-up', title: 'Top up fal.ai', section: 'you', body: 'At fal.ai → Billing.' });
+      expect((await f.api.searchTasks(f.owner, f.project.id, 'for:me')).tasks.map((task) => task.id)).toContain(f.task.id);
+      await f.store.saveView(f.task.id, f.view({ stage: ended, status: ended }));
+      const forMe = await f.api.searchTasks(f.owner, f.project.id, 'for:me');
+      expect(forMe.tasks.map((task) => task.id)).not.toContain(f.task.id);
+      expect(forMe.statusSteps?.[f.task.id]).toBeUndefined();
+      expect((await f.item(f.owner, 'top-up'))?.done).toBe(false);
+    }
+  });
 });
 
 /** The to-do list as tasks wrote it before the Status card: its rows, its migration. */

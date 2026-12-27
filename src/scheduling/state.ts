@@ -55,6 +55,15 @@ export interface TreeLedger {
 /** Past this, a root's new priority re-ranks work already waiting rather than describing what arrived. */
 export const ARRIVAL_GRACE_MS = 15 * 60_000;
 
+/** The provider of a credential id: `login:<provider>:<account>` (the personal
+ *  organization's), `login:<organization>:<provider>:<account>`, `key:handle:<provider>:…`. */
+export function credentialProvider(id: string): string | undefined {
+  const [kind, a, b, c] = id.split(':');
+  if (kind === 'login') return a?.startsWith('org_') && c !== undefined ? b : a;
+  if (kind === 'key' && a === 'handle') return b;
+  return undefined;
+}
+
 export const treeKey = (root: string) => `scheduling:tree:${root}`;
 export const spentKey = (credential: string) => `quota:spent:${credential}`;
 export const observedKey = (credential: string) => `quota:observed:${credential}`;

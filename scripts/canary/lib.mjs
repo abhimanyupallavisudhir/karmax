@@ -197,19 +197,21 @@ export function summarize(results, quarantine = {}) {
   const skipped = results.filter((result) => result.status === 'skipped');
   const passed = gating.filter((result) => result.status === 'passed');
   const quarantined = results.filter((result) => quarantineNoted(result, quarantine));
+  const retried = results.filter((result) => result.retried);
   const state = failed.length ? 'failure' : 'success';
   const parts = [`${passed.length}/${gating.length} passed`];
   if (failed.length) parts.push(`failed: ${failed.map((result) => `${result.id} at "${result.failedStep}"`).join(', ')}`);
   if (quarantined.length) parts.push(`quarantined: ${quarantined.map((result) => `${result.id} (${result.status === 'passed' ? 'passed: can come out' : result.status})`).join(', ')}`);
   if (skipped.length) parts.push(`skipped: ${skipped.map((result) => result.id).join(', ')}`);
-  return { state, description: parts.join('; '), failed, passed, quarantined, skipped };
+  if (retried.length) parts.push(`retried once: ${retried.map((result) => `${result.id} (${result.retried.flake})`).join(', ')}`);
+  return { state, description: parts.join('; '), failed, passed, quarantined, skipped, retried };
 }
 
 const money = (usd) => `$${usd < 0.1 ? usd.toFixed(3) : usd.toFixed(2)}`;
 const minutes = (ms) => `${(ms / 60_000).toFixed(1)} min`;
 
 /** The run's report in Markdown: verdict first, then one row per scenario with its step and links. */
-export function markdownReport({ url, revision, startedAt, endedAt, results, quarantine = {}, cost, verdict }) {
+export function markdownReport({ url, revision, startedAt, endedAt, results, quarantine = {}, cost, overhead, verdict }) {
   const lines = [];
   lines.push(`### Canary ${verdict.state === 'success' ? 'passed' : 'FAILED'} on ${url}${revision ? ` at \`${revision.slice(0, 12)}\`` : ''}`);
   lines.push('');
@@ -225,12 +227,58 @@ export function markdownReport({ url, revision, startedAt, endedAt, results, qua
   lines.push('| --- | --- | --- | --- | --- | --- |');
   for (const result of results) {
     const mark = result.status === 'passed' ? '✅' : result.status === 'skipped' ? '⏭️' : '❌';
-    const q = quarantineNoted(result, quarantine) ? ` (quarantined: ${quarantine[result.id].reason})` : '';
+    const q = (quarantineNoted(result, quarantine) ? ` (quarantined: ${quarantine[result.id].reason})` : '')
+      + (result.retried ? ` (retried once: ${result.retried.flake})` : '');
     const step = result.status === 'passed' ? `${result.steps.length} steps` : result.status === 'skipped' ? result.error ?? '' : result.failedStep;
-    const tasks = result.tasks.map((task) => `[${task.num ? `#${task.num}` : task.label}](${task.url})`).join(' ');
+    const tasks = [...(result.retried?.tasks ?? []), ...result.tasks].map((task) => `[${task.num ? `#${task.num}` : task.label}](${task.url})`).join(' ');
     lines.push(`| ${result.id} | ${mark} ${result.status}${q} | ${String(step).replace(/\|/g, '\\|')} | ${minutes(result.ms)} | ${result.cost ? money(result.cost.totalUsd) : ''} | ${tasks} |`);
   }
+  if (overhead) lines.push(`| CEO and Authorizer | ${overhead.tasks} tasks of this run |  |  | ${money(overhead.totalUsd)} |  |`);
   const notes = results.flatMap((result) => result.notes.map((note) => `- ${result.id}: ${note}`));
   if (notes.length) lines.push('', '**Notes**', ...notes);
   return `${lines.join('\n')}\n`;
+}
+
+/** The failed step's message of a result, where a known shape is looked for. */
+const failureOf = (result) => String(result.steps?.find((step) => !step.ok)?.error ?? result.error ?? '');
+
+/**
+ * Failures of a known shape that test nothing of tavya: a model's or provider's own shortfall, or staging's capacity
+ * (wiki ops/canary § Flakes). A scenario that fails so is run once more, with new tasks, and the retry is recorded in
+ * the report, the commit status and a workflow warning; a second failure, or one of any other shape, fails the run,
+ * and so opens a repair task. Each is as narrow as the evidence that names it: a stall of tavya's own never matches.
+ * The cost of the rule: a real bug that fails only sometimes, in one of these shapes, can pass on its retry (#1380's
+ * depended on a Reviewer choosing revise, and would not have matched any of them).
+ */
+export const KNOWN_FLAKES = [
+  { id: 'host-load', why: 'staging\'s host held a turn without a computer for its load (#1306): staging\'s capacity, not the commit',
+    test: (result) => /waiting for agentSlot|Waiting for host (load|memory)/i.test(failureOf(result)) },
+  { id: 'provider', why: 'the model provider answered overloaded, rate-limited or with a server error',
+    test: (result) => /\b(Anthropic|OpenAI|OpenRouter)\b[^.]{0,40}\b(429|5\d\d)\b|overloaded_error|rate[ _-]?limit/i.test(failureOf(result)) },
+  { id: 'never-tried', why: 'the agent never called get_credential, so nothing of tavya was tried (#1240)',
+    test: (result) => result.id === 'job-grant' && /the agent never called get_credential/.test(failureOf(result)) },
+  { id: 'paused-itself', why: 'B\'s agent paused itself instead of reporting (#1407)',
+    test: (result) => result.id === 'avatar-chain' && /B's agent paused itself without reporting/.test(failureOf(result)) },
+  { id: 'prompt-copy', why: 'the CEO\'s agent did not pass A\'s prompt on whole (#1417)',
+    test: (result) => result.id === 'avatar-chain' && /the CEO's agent did not pass it on whole/.test(failureOf(result)) },
+  // The fork's own setup, native session fork and session start all happened, and then its model said nothing (#1732).
+  // A missing session.forked or session.started is tavya's fork, and is not this.
+  { id: 'model-silent', why: 'the fork\'s session started and its model then said nothing (#1732)',
+    async test(result, api) {
+      if (!result.id.startsWith('fork-') || result.failedStep !== 'fork at the first turn' || !/the fork's answer: not within/.test(failureOf(result))) return false;
+      const fork = result.tasks.find((task) => task.label.startsWith('fork of '));
+      if (!fork) return false;
+      const events = await api.get(`/api/tasks/${fork.id}/events?since=0&limit=1000`).catch(() => undefined);
+      const list = Array.isArray(events) ? events : events?.events ?? [];
+      const started = list.findIndex((event) => event?.type === 'session.started');
+      return list.some((event) => event?.type === 'session.forked') && started >= 0
+        && !list.slice(started).some((event) => event?.type === 'agent.activity' && event.payload?.kind === 'message');
+    } },
+];
+
+/** The known flake a failed result is, or undefined. */
+export async function knownFlake(result, api, flakes = KNOWN_FLAKES) {
+  if (result.status !== 'failed') return undefined;
+  for (const flake of flakes) if (await flake.test(result, api)) return flake;
+  return undefined;
 }
