@@ -38,6 +38,10 @@ const KEY = 'service-connections:composio:api-key';
 const INSTANT_KEY = 'service-connections:instant';
 export const INSTANT_CALL_HOLD_MICROS = 500_000;
 const TTL = 30 * 60_000;
+
+/** A sign-in that no longer waits: withdrawn by its task (withdraw_ask), or ended. */
+const notPending = (c: Pick<ServiceConnection, 'status'>) => new ConnectionError(c.status === 'withdrawn'
+  ? 'The task no longer needs this: it withdrew the request.' : 'This sign-in is no longer pending. Connect again.', 409);
 export interface ServiceConnection {
   id: string;
   organizationId: string;
@@ -1087,7 +1091,7 @@ export class ServiceConnections {
     return this.locked(id, async () => {
       const c = (await this.get(org, id));
       if (!c.mcp || (!c.ownerProjectId && c.ownerId !== ownerId)) throw c.mcp && c.ownerId ? await this.ownerOnly(c, 'finish signing in to') : new ConnectionError('Only the connection owner can finish this sign-in', 403);
-      if (c.status !== 'connecting') throw new ConnectionError('This sign-in is no longer pending. Connect again.', 409);
+      if (c.status !== 'connecting') throw notPending(c);
       try { await finishOAuth(this.vault, this.target(c), this.actor(c), state as string, code as string); }
       catch (e) { throw new ConnectionError(e instanceof Error ? e.message : 'MCP authorization failed'); }
       c.status = 'active'; c.notifiedAt = undefined;
@@ -1102,7 +1106,7 @@ export class ServiceConnections {
     return this.locked(id, async () => {
       const c = (await this.get(org, id));
       if (!c.mcp || (!c.ownerProjectId && c.ownerId !== ownerId)) throw c.mcp && c.ownerId ? await this.ownerOnly(c, 'finish signing in to') : new ConnectionError('Only the connection owner can finish this sign-in', 403);
-      if (c.status !== 'connecting') throw new ConnectionError('This sign-in is no longer pending. Connect again.', 409);
+      if (c.status !== 'connecting') throw notPending(c);
       try { await abandonOAuth(this.vault, this.target(c), this.actor(c), state as string); }
       catch (e) { throw new ConnectionError(e instanceof Error ? e.message : 'MCP authorization failed'); }
       Object.assign(c, { status: 'expired', attempt: { endedAt: Date.now(), error: signInError(String(error).slice(0, 100), description?.slice(0, 1000)) }, notifiedAt: undefined });
