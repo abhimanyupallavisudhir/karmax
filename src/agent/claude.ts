@@ -27,6 +27,7 @@ import {
   AgentToolsUnavailable,
   toolsUnavailableActivity,
   toolsUnavailableNotice,
+  HarnessError,
   ProviderFailure,
   apiThrottle,
   classifyLimitError,
@@ -1072,15 +1073,15 @@ export class ClaudeAdapter implements AgentAdapter {
             });
           }
           if (assistantError === 'overloaded' || assistantError === 'server_error') {
-            throw new Error(`Claude provider ${assistantError}: ${text || 'temporarily unavailable'}`);
+            throw new HarnessError(`Claude provider ${assistantError}: ${text || 'temporarily unavailable'}`);
           }
           if (assistantError === 'max_output_tokens') {
             // The response was cut at a mechanical output boundary. Retrying the
             // activity resumes the same provider session, so the agent continues
             // rather than asking a human to diagnose a token counter.
-            throw new Error(`turn interrupted before completion: Claude reached max_output_tokens${text ? ` · ${text}` : ''}`);
+            throw new HarnessError(`turn interrupted before completion: Claude reached max_output_tokens${text ? ` · ${text}` : ''}`);
           }
-          if (assistantError) throw new Error(`Claude provider ${String(assistantError)}: ${text || 'request failed'}`);
+          if (assistantError) throw new HarnessError(`Claude provider ${String(assistantError)}: ${text || 'request failed'}`);
           // Claude Code sometimes carries the only real failure in a text block,
           // then emits the same misleading `success` / `completed` result envelope
           // seen with structured limits. Task #240 was exactly this shape:
@@ -1090,7 +1091,7 @@ export class ClaudeAdapter implements AgentAdapter {
           // prefix and our conservative transport classifier avoids treating an
           // agent merely discussing a connection error as a failed turn.
           if (/^\s*API Error:/i.test(text) && isTransportError(text)) {
-            throw new Error(`Claude provider transport interruption: ${text}`);
+            throw new HarnessError(`Claude provider transport interruption: ${text}`);
           }
           if (/^\s*(?:Failed to authenticate\.\s*)?API Error:\s*401\b/i.test(text)) {
             throw providerErrorFromMessage('claude', text);
@@ -1287,7 +1288,7 @@ export class ClaudeAdapter implements AgentAdapter {
             const message =
               `Claude Agent SDK turn failed (${String(result.subtype ?? 'unknown')}): ` +
               String(detail || 'provider reported an unsuccessful result');
-            throw new Error(message); // Aggregate execution errors can originate in tools or bootstrap.
+            throw new HarnessError(message); // Aggregate execution errors can originate in tools or bootstrap.
           }
           successfulResult = result;
           if (!harnessEchoes && result.num_turns !== 0) { unanswered.clear(); acknowledgeInput(); }
