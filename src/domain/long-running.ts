@@ -171,11 +171,11 @@ export function fromPerson(message: Message): boolean {
 }
 
 /** Bound one quoted message, keeping its start and end; the rest is one
- *  read_history away. */
-export function clipped(text: string, max: number, ref: string): string {
+ *  read_history away (of `task`, when it is another task's). */
+export function clipped(text: string, max: number, ref: string, task?: string): string {
   if (text.length <= max) return text;
   const head = Math.floor(max * 0.7), tail = max - head;
-  return `${text.slice(0, head)}\n[… ${text.length - head - tail} characters left out; read_history(around: "${ref}") reads it whole …]\n${text.slice(-tail)}`;
+  return `${text.slice(0, head)}\n[… ${text.length - head - tail} characters left out; read_history(${task ? `task: "${task}", ` : ''}around: "${ref}") reads it whole …]\n${text.slice(-tail)}`;
 }
 
 /** Is `m`, in agent `key`'s view of the conversation (participants.ts
@@ -238,9 +238,9 @@ function wordsOf(message: Message, labelOf: (key: string) => string): string {
   return label && message.text.startsWith(`${label}: `) ? message.text.slice(label.length + 2) : message.text;
 }
 
-function quote(message: Message, max: number, labelOf: (key: string) => string): string {
+function quote(message: Message, max: number, labelOf: (key: string) => string, task?: string): string {
   const stamp = when(message.ts);
-  return `### ${speaker(message, labelOf)}${stamp ? ` · ${stamp}` : ''}\n${clipped(wordsOf(message, labelOf), max, `m:${message.id}`)}`;
+  return `### ${speaker(message, labelOf)}${stamp ? ` · ${stamp}` : ''}\n${clipped(wordsOf(message, labelOf), max, `m:${message.id}`, task)}`;
 }
 
 export interface BriefingInput {
@@ -296,6 +296,80 @@ export function briefingText(input: BriefingInput): string {
     `## The task's Status card\n${input.status?.trim() || '(empty)'}`,
     recent.length ? `## The last exchanges${key === MAIN_AGENT ? '' : ' addressed to you or from you'}, word for word\n${recent.map((message) => quote(message, RECENT_MESSAGE_CHARS, labelOf)).join('\n\n')}` : '',
     '## New since your last turn\nThe messages below this one: answer what is asked there.',
+  ].filter(Boolean).join('\n\n');
+}
+
+/**
+ * A fork of another task's agent (a forked Responder or Reviewer, fork_agent,
+ * a task whose agent resumes from another's) that cannot take that agent's
+ * session or whole conversation as they are starts the way the agent's own
+ * next fresh session would (wiki features/long-running § Forks): from its
+ * memory. Its whole conversation replayed as text is bounded by this; past it
+ * (or whenever its source works in long-running mode, whose memory is not its
+ * transcript) the fork is briefed instead (#1802: a Responder forked from the
+ * CEO replayed 2,199 messages and was refused, "Prompt is too long"). About
+ * 80k tokens: well inside a 200k window with the system prompt and the work.
+ */
+export const FORK_REPLAY_MAX_CHARS = 320_000;
+/** The most a fork's briefing quotes of its source task's prompt (its role). */
+export const FORK_PROMPT_CHARS = 8_000;
+
+/** Why a fork starts from its source's memory: the source's own next turn
+ *  would start a fresh session (a rollover), its session or conversation
+ *  could not be carried, or the provider refused what was. */
+export type ForkBriefReason = RolloverReason | 'long-running' | 'too-large' | 'refused';
+
+const FORK_REASONS: Record<ForkBriefReason, string> = {
+  size: 'its session had grown large, so its own next turn starts a fresh one too',
+  idle: 'its session sat idle past its cache, so its own next turn starts a fresh one too',
+  compacted: 'its session was compacted, so its own next turn starts a fresh one too',
+  'long-running': 'it works in long-running mode, where what it remembers lives in its working memory and Status card rather than in its whole conversation',
+  'too-large': 'its whole conversation is too large to carry over',
+  refused: "the model's provider refused its whole conversation as too large",
+};
+
+/** The activity row a briefed fork shows (one line). */
+export const FORK_BRIEFED_TITLES: Record<ForkBriefReason, string> = {
+  size: "Started from the source agent's working memory: its session had grown large",
+  idle: "Started from the source agent's working memory: its session sat idle",
+  compacted: "Started from the source agent's working memory: its session was compacted",
+  'long-running': "Started from the source agent's working memory, as its own fresh sessions do",
+  'too-large': "Started from the source agent's working memory: its whole conversation is too large to carry over",
+  refused: "Started again from the source agent's working memory: the provider refused its whole conversation",
+};
+
+export interface ForkBriefingInput {
+  /** The source task as people name it (`#12`), and its agent's label. */
+  source: string;
+  agent: string;
+  reason: ForkBriefReason;
+  /** The source task's prompt (for a co-ordinator, its role). */
+  prompt?: string;
+  /** The source agent's working memory (long-running), and the source task's Status card. */
+  notes?: string;
+  status?: string;
+  /** The source agent's conversation as it read it (participants.ts `conversationFor`). */
+  messages: Message[];
+  /** Its key in that conversation; absent: the main agent. */
+  key?: string;
+}
+
+/** The first message of a briefed fork: its source agent's memory, then this
+ *  task's own messages (what it is asked here) follow. */
+export function forkBriefingText(input: ForkBriefingInput): string {
+  const key = input.key ?? MAIN_AGENT;
+  const recent = recentExchanges(input.messages, input.messages.length, key);
+  const labelOf = participantLabels([key, ...conversationAgentKeys(input.messages)]);
+  const prompt = input.prompt?.trim();
+  return [
+    `(${BRAND}: you are a fork of task ${input.source}'s ${input.agent}, and ${FORK_REASONS[input.reason]}. `
+      + 'So you start from what that agent keeps of its work: its working memory, its Status card and its last exchanges, below. '
+      + `The rest of its conversation is not in your context: search_history and read_history with task: "${input.source}" find any of it, every message and step.)`,
+    prompt ? `## Task ${input.source}'s prompt\n${clipped(prompt, FORK_PROMPT_CHARS, 'm:m0', input.source)}` : '',
+    input.notes !== undefined ? `## Its working memory\n${input.notes.trim() || '(empty)'}` : '',
+    input.status !== undefined ? `## Its Status card\n${input.status.trim() || '(empty)'}` : '',
+    recent.length ? `## Its last exchanges, word for word\n${recent.map((message) => quote(message, RECENT_MESSAGE_CHARS, labelOf, input.source)).join('\n\n')}` : '',
+    '## Here\nThe messages below this one are this task\'s own: answer what is asked there.',
   ].filter(Boolean).join('\n\n');
 }
 

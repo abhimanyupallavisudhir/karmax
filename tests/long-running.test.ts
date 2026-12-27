@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   IDLE_ROLL_CONTEXT_TOKENS, LONG_RUNNING_GUIDE, PROMPT_CACHE_TTL_MS, WRITE_NOTES_NOW, longRunningSwitchedText, longRunningGuide, notesPath, notesAgent, notesPageAgent, keepsNotes, firstCall, exchangeWith, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
-  meterText, NOTES_PRUNE_CHARS, notesSizeText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
+  meterText, NOTES_PRUNE_CHARS, FORK_BRIEFED_TITLES, FORK_PROMPT_CHARS, FORK_REPLAY_MAX_CHARS, forkBriefingText, notesSizeText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
 } from '../src/domain/long-running.js';
 import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey, notesNoticeKey, longRunningToldKey, sessionModeNote } from '../src/activities/long-running.js';
 import { conversationFor } from '../src/domain/participants.js';
@@ -450,5 +450,51 @@ describe('agents called in with @ (wiki features/long-running § Agents called i
     // The main agent keeps its own rule (briefed when the mode was switched on).
     expect((await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: { longRunning: true },
       messages: [msg('m0', 'user', 'go'), msg('a1', 'agent', 'ok')], now: Date.now(), notesEmpty: true }))?.reason).toBe('switched');
+  });
+});
+
+/** #1802: a fork that cannot carry its source agent's session or whole
+ *  conversation starts from what that agent keeps (wiki features/long-running § Forks). */
+describe("a fork briefed from its source agent's memory", () => {
+  const conversation = [msg('m0', 'user', 'You are the CEO. Coordinate everything.'),
+    ...Array.from({ length: 40 }, (_, i) => [
+      msg(`u${i}`, 'user', `Ann's request ${i}`, { author: 'user:ann', authorLabel: 'Ann' }),
+      msg(`a${i}`, 'agent', `Done ${i}.`),
+    ]).flat()];
+
+  it("quotes its source's prompt, working memory, Status card and last exchanges, and says where the rest is", () => {
+    const text = forkBriefingText({ source: '#2', agent: 'Agent', reason: 'size', prompt: 'You are the CEO. Coordinate everything.',
+      notes: '- Ann (rule): nothing ships on a Friday.', status: '- [work: working] Permissions (id perms)', messages: conversation });
+    expect(text).toMatch(/^\(tavya: you are a fork of task #2's Agent, and its session had grown large, so its own next turn starts a fresh one too\./);
+    expect(text).toContain('search_history and read_history with task: "#2" find any of it');
+    expect(text).toContain("## Task #2's prompt\nYou are the CEO. Coordinate everything.");
+    expect(text).toContain('## Its working memory\n- Ann (rule): nothing ships on a Friday.');
+    expect(text).toContain('## Its Status card\n- [work: working] Permissions (id perms)');
+    // The last few exchanges word for word, never the whole conversation.
+    expect(text).toContain("Ann's request 39");
+    expect(text).toContain('Done 39.');
+    expect(text).not.toContain("Ann's request 3\n");
+    expect(text).not.toContain('Done 0.');
+    expect(text.endsWith("## Here\nThe messages below this one are this task's own: answer what is asked there.")).toBe(true);
+  });
+
+  it('stays small whatever its source holds: long quotes are clipped, pointing at the source task', () => {
+    const huge = [msg('m0', 'user', 'p'.repeat(50_000)), ...Array.from({ length: 2_000 }, (_, i) =>
+      msg(`a${i}`, 'agent', `${i} `.padEnd(20_000, 'x')))];
+    const text = forkBriefingText({ source: '#2', agent: 'Agent', reason: 'long-running', prompt: huge[0]!.text, messages: huge });
+    expect(text.length).toBeLessThan(FORK_PROMPT_CHARS + 24_000 + 4_000);
+    expect(text).toContain('read_history(task: "#2", around: "m:m0") reads it whole');
+    expect(text).toContain('it works in long-running mode');
+    // No working memory or Status card given (a fork at a message): no such sections.
+    expect(text).not.toContain('## Its working memory');
+    expect(text).not.toContain('## Its Status card');
+  });
+
+  it('replays a transcript only while it fits; a fresh session of the fork is handed the briefing, then all of its own messages', () => {
+    expect(FORK_REPLAY_MAX_CHARS).toBeLessThan(ROLL_CONTEXT_TOKENS * 4);
+    const own = [msg('m0', 'user', 'Measure the staging cost.'), msg('a1', 'agent', 'Which region?')];
+    const handed = messagesToDeliver({ messages: own, deliveredMessages: 0, briefing: 'BRIEF', session: undefined, fork: false } as never);
+    expect(handed.map((m) => m.text)).toEqual(['BRIEF', 'Measure the staging cost.', 'Which region?']);
+    expect(Object.keys(FORK_BRIEFED_TITLES).sort()).toEqual(['compacted', 'idle', 'long-running', 'refused', 'size', 'too-large']);
   });
 });

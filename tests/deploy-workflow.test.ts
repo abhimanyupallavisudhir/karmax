@@ -200,16 +200,13 @@ describe('post-push deployment to the public instance', () => {
       expect(runDeploy('not a sha', true).status).not.toBe(0);
     });
 
-    it('smoke-checks, records and canaries nothing, so the commit keeps the verdict it earned', () => {
+    it('smoke-checks and records nothing, so the commit keeps the verdict it earned', () => {
       const after = steps.slice(steps.findIndex((step) => step.id === 'deploy') + 1);
-      const gated = after.filter((step) => step.if?.includes('steps.deploy') || step.id === 'due');
-      for (const id of ['edge', 'smoke', 'due']) expect(gated.map((step) => step.id)).toContain(id);
+      const gated = after.filter((step) => step.if?.includes('steps.deploy'));
+      for (const id of ['edge', 'smoke']) expect(gated.map((step) => step.id)).toContain(id);
       for (const step of gated) expect(step.if, step.id ?? step.uses ?? step.name).toContain("steps.deploy.outputs.superseded == ''");
       const record = steps.find((step) => step.name === 'Record the verdict on the commit')!;
       expect(record.if).toContain("steps.deploy.outputs.superseded == ''");
-      // The canary's later steps follow its due output, which a superseded deploy never sets.
-      for (const name of ["Install the canary's browser driver", 'Canary'])
-        expect(steps.find((step) => step.name === name)!.if).toContain("steps.due.outputs.due == 'true'");
     });
   });
 
@@ -533,7 +530,7 @@ describe('build once, staging, promotion', () => {
     expect(promote.jobs.choose.if).toBe("vars.STAGING_URL != ''");
     const production = promote.jobs.production;
     expect(production.uses).toBe('./.github/workflows/deploy.yml');
-    expect(production.with).toEqual({ environment: 'production', sha: '${{ needs.choose.outputs.sha }}',
+    expect(production.with).toEqual({ environment: 'production', sha: '${{ needs.choose.outputs.sha || needs.choose.outputs.canary }}',
       image: '${{ needs.choose.outputs.image }}' });
     expect(production.secrets).toBe('inherit');
     // A called workflow cannot have more authority than its caller grants.
@@ -541,50 +538,36 @@ describe('build once, staging, promotion', () => {
     expect(JSON.stringify(promote.jobs.choose.steps)).toContain('DEPLOYS_PAUSED');
   });
 
-  it('runs the canary on staging only, after its smoke check, inside the deploy job that holds staging', () => {
-    const names = deploy.steps.map((candidate: any) => candidate.name ?? candidate.uses);
-    const due = step('Is a canary due?');
-    const canary = step('Canary');
-    expect(due.if).toBe("${{ env.DEPLOY_ENVIRONMENT == 'staging' && steps.deploy.outputs.superseded == '' }}");
-    expect(due.env.CANARY_MODE).toBe("${{ inputs.canary || 'due' }}");
-    expect(canary.if).toBe("${{ steps.due.outputs.due == 'true' }}");
-    // After the smoke check and its verdict: a failed smoke check skips it (no always()).
-    expect(names.indexOf('Canary')).toBeGreaterThan(names.indexOf('Record the verdict on the commit'));
-    expect(names.indexOf('Is a canary due?')).toBeGreaterThan(names.indexOf('Smoke-check the deployed instance'));
-    // It judges the exact commit staging runs, and records canary/staging on it.
-    expect(canary.run).toContain('--revision "$DEPLOY_SHA" --status "$DEPLOY_SHA"');
-    expect(canary.env.CANARY_TOKEN).toBe('${{ secrets.STAGING_CANARY_TOKEN }}');
-    // In this job, so no deploy changes staging under it; never a job of its own in the group.
+  // #1790: the canary runs on the promotion candidate when a promotion is due, not after every staging deploy.
+  it('runs the canary from Promote, on the candidate, holding staging; production follows only its pass', () => {
+    const canaryWorkflow = parse(fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'canary.yml'), 'utf8'));
+    expect(promote.jobs.canary).toMatchObject({ needs: 'choose', if: "needs.choose.outputs.canary != ''",
+      uses: './.github/workflows/canary.yml', with: { sha: '${{ needs.choose.outputs.canary }}' }, secrets: 'inherit' });
+    const production = promote.jobs.production;
+    expect(production.needs).toEqual(['choose', 'canary']);
+    expect(production.if).toContain("needs.choose.outputs.sha != ''");
+    expect(production.if).toContain("needs.canary.result == 'success'");
+    expect(production.if).toContain('!cancelled()');
+    // Staging's own group, so no deploy changes staging under it; no more authority than Promote grants.
+    const job = canaryWorkflow.jobs.canary;
+    expect(job.concurrency).toEqual({ group: 'deploy-staging', 'cancel-in-progress': false });
+    expect(canaryWorkflow.permissions).toEqual({ contents: 'read', statuses: 'write' });
+    const run = job.steps.find((candidate: any) => candidate.name === 'Canary');
+    expect(run.run).toContain('--revision "$SHA" --status "$SHA"');
+    expect(run.env.CANARY_TOKEN).toBe('${{ secrets.STAGING_CANARY_TOKEN }}');
+    expect(job['timeout-minutes']).toBeGreaterThan(run['timeout-minutes']);
+    // Deploy no longer runs it, nor offers it.
+    expect(JSON.stringify(deploy.steps)).not.toContain('scripts/canary');
+    expect(workflow.on.workflow_dispatch.inputs.canary).toBeUndefined();
     expect(Object.keys(workflow.jobs)).toEqual(['deploy']);
-    expect(deploy['timeout-minutes']).toBeGreaterThanOrEqual(30 + canary['timeout-minutes']);
-    expect(workflow.on.workflow_dispatch.inputs.canary.options).toEqual(['due', 'always', 'never']);
   });
 
-  // A workflow_run runs master head's deploy.yml but checks out the commit CI
-  // validated, which may be older: the first deploy after the canary landed ran
-  // its steps against a commit without scripts/canary (run 47281350289).
-  it('skips the canary, without failing, for a deployed commit that predates it', () => {
-    const run = step('Is a canary due?').run as string;
-    const decide = (withScript: boolean) => {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-due-'));
-      try {
-        if (withScript) {
-          fs.mkdirSync(path.join(root, 'scripts', 'canary'), { recursive: true });
-          fs.writeFileSync(path.join(root, 'scripts', 'canary', 'due.mjs'), "console.log('ran due.mjs')\n");
-        }
-        const output = path.join(root, 'output');
-        const result = spawnSync('bash', ['-e', '-c', run], { cwd: root, encoding: 'utf8',
-          env: { ...process.env, GITHUB_OUTPUT: output, DEPLOY_SHA: 'a'.repeat(40) } });
-        return { status: result.status, stdout: result.stdout, output: fs.existsSync(output) ? fs.readFileSync(output, 'utf8') : '' };
-      } finally { fs.rmSync(root, { recursive: true, force: true }); }
-    };
-    const old = decide(false);
-    expect(old.status).toBe(0);
-    expect(old.output).toContain('due=false');
-    expect(old.stdout).toContain('predates the canary');
-    const current = decide(true);
-    expect(current.status).toBe(0);
-    expect(current.stdout).toContain('ran due.mjs');
+  // #1790 (report § 2, config drift): staging's smoke task ran its own agent, so a smoke check that failed every
+  // production check (#914's capitals) passed staging.
+  it('smoke-checks staging with production\'s smoke parameters', () => {
+    const smoke = step('Smoke-check the deployed instance');
+    expect(smoke.env.SMOKE_TASK_PARAMS).toBe('${{ vars.PRODUCTION_SMOKE_TASK_PARAMS }}');
+    expect(JSON.stringify(workflow)).not.toContain('STAGING_SMOKE_TASK_PARAMS');
   });
 
   it('promotes only what passed the canary, and records who promoted without it', () => {

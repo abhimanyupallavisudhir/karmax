@@ -412,6 +412,18 @@ describe('what the scheduler learns', () => {
     expect(usageCostUsd({ inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 }, 'claude-fable-5-1')).toBeCloseTo(10 + 50 + 0.25 + 12.5, 6);
   });
 
+  // #1790: the table priced Haiku 5.5 at Haiku 4.5's $1 / $5 (cache $0.10 / $1.25), ten times Anthropic's
+  // list (platform.claude.com pricing: $0.10 / $0.50, cache reads $0.01, 5-minute writes $0.125, for prompts up
+  // to 100K tokens), and gpt-6-luna at GPT-5's $1.25 / $10, where OpenRouter lists it at Haiku 5.5's rates. A
+  // process that had not read OpenRouter's catalogue (the gateway answering /usage and Insights) showed the
+  // staging canary at $1.50 a run where its keys were charged about $0.15.
+  it('prices Haiku 5.5 and GPT-6 Luna at their own list rates, not their families\' older ones', () => {
+    const million = { inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 };
+    expect(usageCostUsd(million, 'claude-haiku-5-5')).toBeCloseTo(0.1 + 0.5 + 0.01 + 0.125, 6);
+    expect(usageCostUsd(million, 'claude-haiku-4-5-20251001')).toBeCloseTo(1 + 5 + 0.1 + 1.25, 6);
+    expect(usageCostUsd({ inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6 }, 'gpt-6-luna')).toBeCloseTo(0.1 + 0.5 + 0.01, 6);
+  });
+
   // #1170: the table priced every gpt model at GPT-5's rates, so an OpenAI
   // key's spend on gpt-6-sol read $5.30 where OpenAI's list prices say $8.12.
   it('prices a model at its list price once the catalogue has been read', async () => {
