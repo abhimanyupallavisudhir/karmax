@@ -129,6 +129,49 @@ describe('organization Computers and usage UI', () => {
     }
   });
 
+  // #1778: an own account competes on price unless set to "Always use first",
+  // one switch on its row (its explanation a hover or tap away); Disconnect
+  // with computers still on it waits for them.
+  it('switches "Always use first" on a connection\'s row, and shows a Disconnect that waits for its computers', async () => {
+    const accounts = [{ ...connected[0], alwaysFirst: true }, { ...connected[1], status: 'ready', alwaysFirst: false },
+      { provider: 'hetzner', enabled: false, disconnecting: true, status: 'ready', credentialConfigured: true, config: {} },
+      { provider: 'agent37', managed: true, enabled: true, status: 'ready', credentialConfigured: true, config: {} }];
+    let refuse = false;
+    const ui = await organization('#org-computers .computer-provider', ({ method, path, body }) => path === '/api/organizations/o/world-providers' ? accounts
+      : method === 'PATCH' ? (refuse ? { status: 403, json: { error: 'Only an organization admin may change this' } } : { ...accounts[1], ...body })
+      : method === 'DELETE' ? { deleted: false, disconnecting: true, worlds: 2 } : undefined);
+    const rows = ui.page.locator('#org-computers .computer-providers > .computer-provider');
+    const row = (name: string) => rows.filter({ has: ui.page.locator('b', { hasText: name }) });
+    const toggle = (name: string) => row(name).locator('.computer-first-toggle');
+    expect(await toggle('E2B').isChecked()).toBe(true);
+    expect(await toggle('Daytona').isChecked()).toBe(false);
+    expect(await row('E2B').locator('.computer-first').innerText()).toBe('Always use first');
+    expect(await row('E2B').locator('.computer-first').getAttribute('title'))
+      .toBe('Use this account before cheaper computers. Off: tasks run on the cheapest computer that fits, yours or Fixture’s.');
+    // tavya's own computers and an account on its way out have none.
+    expect(await row('Agent37').locator('.computer-first').count()).toBe(0);
+    expect(await row('Hetzner').locator('.computer-first').count()).toBe(0);
+    expect(await row('Hetzner').locator('.chip').first().textContent()).toBe('Disconnecting');
+    expect(await row('Hetzner').locator('.chip').first().getAttribute('title')).toMatch(/^Takes no new tasks\. It disconnects by itself once the tasks still on it are done/);
+    // One click saves it (no key, no test), and nothing else is sent.
+    await toggle('Daytona').click();
+    await expect.poll(() => ui.calls.filter((call) => call.method === 'PATCH').map((call) => [call.path, call.body]))
+      .toEqual([['/api/organizations/o/world-providers/daytona', { alwaysFirst: true }]]);
+    expect(ui.calls.some((call) => call.method === 'POST' && call.path.endsWith('/test'))).toBe(false);
+    expect(await toggle('Daytona').isChecked()).toBe(true);
+    // Refused (not an organization admin): it goes back, saying why.
+    refuse = true;
+    await toggle('E2B').click();
+    await expect.poll(() => toggle('E2B').isChecked()).toBe(true);
+    await expect.poll(() => ui.page.locator('.toast').last().textContent()).toContain('Only an organization admin may change this');
+    // Disconnect with computers on it: it says what happens, and the row says Disconnecting once reloaded.
+    ui.page.once('dialog', (dialog) => { expect(dialog.message()).toBe('Disconnect Daytona? New tasks stop using it now; tasks on it keep running, and it disconnects once they are done.'); void dialog.accept(); });
+    await row('Daytona').getByRole('button', { name: 'Edit Daytona' }).click();
+    await ui.page.locator('.computer-dialog .computer-disconnect').click();
+    await expect.poll(() => ui.page.locator('.toast').last().textContent()).toContain('Daytona takes no new tasks; it disconnects once the 2 on it are done');
+    await ui.close();
+  });
+
   // compute-disk item 1: each connection's real limits, and Advanced for what its API cannot tell.
   it('shows each connection\'s limits on its row, and lets Advanced set them', async () => {
     const limited = [{ ...connected[0], limits: { cpu: 8, memoryMb: 8192, diskGb: 29, checkedAt: Date.UTC(2026, 9, 10),

@@ -11,7 +11,7 @@ import { Vault } from '../src/autonomy/vault.js';
 import { LocalObjectStore } from '../src/store/objects.js';
 import { StorageLocationService } from '../src/store/storage-locations.js';
 import { assertInFlightComputerEdit } from '../src/domain/computer.js';
-import { providerFeatures } from '../src/domain/computer-limits.js';
+import { listPriceMicrosPerHour, providerFeatures } from '../src/domain/computer-limits.js';
 import { ComputeRouter } from '../src/world/compute-router.js';
 import { ProviderCapacityFull } from '../src/agent/limits.js';
 
@@ -107,7 +107,10 @@ describe('moving a running task to another provider', () => {
 
   /** A task whose Computer says "Any", hibernated on E2B; the organization
    * reaches its own E2B and managed Hetzner and AWS. */
-  async function anyFixture(computer: Record<string, unknown> = {}, projectProvider = 'any', dataBytes = 0) {
+  /** What an hour of a 2 CPU / 2 GB machine on `provider` costs at list price (its default disk). */
+  const listPriceOf = (provider: string) => listPriceMicrosPerHour(provider, { cpu: 2, memoryMb: 2048, diskGb: provider === 'e2b' ? 20 : undefined });
+  /** `ownFirst`: its own E2B is set to "Always use first" (else it competes on price). */
+  async function anyFixture(computer: Record<string, unknown> = {}, projectProvider = 'any', dataBytes = 0, ownFirst = false) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'computer-any-'));
     const store = await Store.create(':memory:');
     const organization = await store.createOrganization({ name: 'Acme', ownerUserId: 'owner' });
@@ -126,7 +129,7 @@ describe('moving a running task to another provider', () => {
     await store.saveWorldCheckpoint({ id: 'checkpoint-1', worldId: task.id, generation: 1, projectId: project.id,
       runnerPoolId: 'local', environmentDigest: 'test', repos: [], createdAt: Date.now() });
     const view = (provider: string, managed: boolean, diskGb: number) => ({ provider, enabled: true, credentialConfigured: true, status: 'ready',
-      ...(managed ? { managed: true } : {}), limits: { cpu: 16, memoryMb: 65_536, diskGb }, features: providerFeatures(provider), config: {} });
+      ...(managed ? { managed: true } : { alwaysFirst: ownFirst }), limits: { cpu: 16, memoryMb: 65_536, diskGb }, features: providerFeatures(provider), config: {} });
     const router = new ComputeRouter(store, { list: async () => [view('e2b', false, 29), view('hetzner', true, 200), view('aws', true, 2048)],
       managedConnections: async () => [] });
     const service = new WorldCheckpointService(store, new WorldRegistry(), new LocalObjectStore(path.join(dir, 'objects')),
@@ -203,17 +206,28 @@ describe('moving a running task to another provider', () => {
   });
 
   it('brings an "Any" world back on the cheapest computer that fits and has room, which may be where it ran', async () => {
-    const { store, task, service, handle, restored, notices } = await anyFixture();
+    // Its own E2B set to "Always use first": back there, saying why.
+    const { store, task, service, handle, restored, notices } = await anyFixture({}, 'any', 0, true);
     (service as any).restore = async (_id: string, kind: string, options: any) => {
       restored.push({ kind, routed: options?.routed });
       return { ...handle, kind, provider: kind, meta: { ...handle.meta, routed: options?.routed } };
     };
     const result = await service.restoreWhereTaskRuns('checkpoint-1', handle);
     expect(result.kind).toBe('e2b');
-    expect(restored).toEqual([{ kind: 'e2b', routed: 'your own account' }]);
+    expect(restored).toEqual([{ kind: 'e2b', routed: 'Always use first' }]);
     expect((await store.eventsOfType(task.id, 'world.routed')).at(-1)?.payload).toMatchObject({ provider: 'e2b', restore: true, from: 'e2b' });
     expect(await store.eventsOfType(task.id, 'world.moved')).toEqual([]);
     expect(notices).toEqual([]);
+
+    // Competing on price (#1778): tavya's Hetzner costs this organization less an hour than its own E2B bills.
+    const priced = await anyFixture();
+    (priced.service as any).restore = async (_id: string, kind: string, options: any) => {
+      priced.restored.push({ kind, routed: options?.routed });
+      return { ...priced.handle, kind, provider: kind };
+    };
+    expect((await priced.service.restoreWhereTaskRuns('checkpoint-1', priced.handle)).kind).toBe('hetzner');
+    expect(priced.restored).toEqual([{ kind: 'hetzner', routed: 'cheapest that fits' }]);
+    expect(priced.notices).toEqual([expect.stringMatching(/^This task now runs on Hetzner \(its Computer lets tavya choose, and E2B costs more\)/)]);
   });
 
   // CEO #11 of DharmaArtha (2026-12-12): restored while Agent37 was full, it
@@ -247,14 +261,21 @@ describe('moving a running task to another provider', () => {
     // At 100 GB Hetzner is a little over half AWS's price: not worth a move.
     const close = await anyFixture({ cpu: 2, memoryMb: 2048, diskGb: 100 });
     expect(await close.service.cheaperElsewhere(managed(close, 'aws', { cpu: 2, memoryMb: 2048, diskGb: 100 }))).toBeUndefined();
-    // Judged by what the machines cost, whoever pays: the organization's own
-    // E2B ranks first, but costs more an hour than tavya's AWS.
-    const small = await anyFixture({ cpu: 2, memoryMb: 2048 });
+    // Judged by what an hour costs the organization: its own E2B, set to
+    // "Always use first", ranks first but bills more an hour than tavya's AWS.
+    const small = await anyFixture({ cpu: 2, memoryMb: 2048 }, 'any', 0, true);
     expect(await small.service.cheaperElsewhere(managed(small, 'aws', { cpu: 2, memoryMb: 2048, diskGb: 20 }))).toBeUndefined();
-    // A world on the organization's own account never leaves it for tavya's, however cheap.
+    // A world on its own account set to "Always use first" never leaves it, however cheap the others.
+    const ownE2b = (f: Awaited<ReturnType<typeof anyFixture>>) => ({ ...f.handle, meta: { ...f.handle.meta, machine: { cpu: 2, memoryMb: 2048, diskGb: 20 } } });
+    expect(await small.service.cheaperElsewhere(ownE2b(small))).toBeUndefined();
+    // Competing on price (#1778), it leaves for one at most half what its own bills: tavya's Hetzner.
+    const priced = await anyFixture({ cpu: 2, memoryMb: 2048 });
+    expect(await priced.service.cheaperElsewhere(ownE2b(priced))).toEqual({ provider: 'hetzner',
+      priceMicrosPerHour: listPriceOf('hetzner'), currentMicrosPerHour: listPriceOf('e2b') });
+    // As does one on an own account turned off (a Disconnect waiting for its computers).
     const ownOnAws = { ...small.handle, kind: 'aws', provider: 'aws', meta: { ...small.handle.meta, machine: { cpu: 2, memoryMb: 2048, diskGb: 50 } } };
     const big = await anyFixture({ cpu: 2, memoryMb: 2048, diskGb: 50 });
-    expect(await big.service.cheaperElsewhere({ ...ownOnAws, id: big.task.id })).toBeUndefined();
+    expect(await big.service.cheaperElsewhere({ ...ownOnAws, id: big.task.id })).toMatchObject({ provider: 'hetzner' });
     // A cheaper one refused for room a few minutes ago is not moved to.
     await fell.store.kvSet('compute-full:installation:hetzner', JSON.stringify({ at: Date.now(), reason: 'full' }));
     expect(await fell.service.cheaperElsewhere(managed(fell, 'aws', { cpu: 2, memoryMb: 2048, diskGb: 50 }))).toBeUndefined();
@@ -281,7 +302,7 @@ describe('moving a running task to another provider', () => {
   });
 
   it('brings it back on the next candidate when its provider is full or no longer fits, and says so', async () => {
-    const full = await anyFixture();
+    const full = await anyFixture({}, 'any', 0, true);
     (full.service as any).restore = async (_id: string, kind: string) => {
       full.restored.push({ kind });
       if (kind === 'e2b') throw new ProviderCapacityFull('E2B: concurrency limit reached');

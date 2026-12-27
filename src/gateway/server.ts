@@ -2817,7 +2817,7 @@ export class Gateway {
     const executionId = newId('execution');
     try {
       if (this.deps.worlds.get(handle.kind).capabilities?.remote && projectRecord && this.deps.runners) {
-        const lease = await this.deps.runners.acquire({ project: projectRecord, taskId, worldId: handle.id, provider: handle.kind });
+        const lease = await this.deps.runners.acquire({ project: projectRecord, taskId, worldId: handle.id, provider: handle.kind, world: handle });
         worldLeaseId = lease.leaseId;
       }
       (await this.deps.store.createExecution({ id: executionId, organizationId: projectRecord.organizationId,
@@ -5926,13 +5926,29 @@ export class Gateway {
             return this.json(res, 200, (await this.deps.providerConnections.save({ organizationId, provider,
               apiKey: b.apiKey ? String(b.apiKey) : undefined, name: b.name ? String(b.name) : undefined,
               // Left out, a field keeps its stored value (a new account starts on).
-              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled === undefined ? undefined : b.enabled !== false })));
+              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled === undefined ? undefined : b.enabled !== false,
+              ...(typeof b.alwaysFirst === 'boolean' ? { alwaysFirst: b.alwaysFirst } : {}) })));
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         }
+        // Settings that need no key and no new test ("Always use first").
+        if (method === 'PATCH') {
+          const b = await this.body(req);
+          if (typeof b.alwaysFirst !== 'boolean') return this.json(res, 400, { error: 'alwaysFirst must be true or false' });
+          try {
+            const updated = await this.deps.providerConnections.update(organizationId, provider, { alwaysFirst: b.alwaysFirst });
+            await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'world-provider.always-first', `organization:${organizationId}:${provider}`,
+              { alwaysFirst: b.alwaysFirst, ...identityAuditDetail(callerIdentity) });
+            return this.json(res, 200, updated);
+          }
+          catch (error) { return this.json(res, (error as { status?: number }).status ?? 400, { error: error instanceof Error ? error.message : String(error) }); }
+        }
+        // Computers still on it keep it until they are gone; new ones go elsewhere at once.
         if (method === 'DELETE') {
           const active = await store.worldsOnOwnConnection(organizationId, provider);
-          if (active.length) return this.json(res, 409, { error: `${active.length} task world(s) still use ${provider}; finish or delete them first` });
-          return this.json(res, 200, { deleted: Boolean((await this.deps.providerConnections.delete(organizationId, provider))) });
+          const result = await this.deps.providerConnections.disconnect(organizationId, provider, active.length);
+          await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'world-provider.disconnect', `organization:${organizationId}:${provider}`,
+            { ...result, ...identityAuditDetail(callerIdentity) });
+          return this.json(res, 200, result);
         }
       }
       const testWorldProvider = p.match(/^\/api\/organizations\/([^/]+)\/world-providers\/([^/]+)\/test$/);
@@ -10244,7 +10260,7 @@ export class Gateway {
         const rawToken = tokenRequired ? newPreviewToken() : undefined;
         let runnerLeaseId: string | undefined;
         if (this.deps.worlds.get(handle.kind).capabilities?.remote && this.deps.runners)
-          runnerLeaseId = (await this.deps.runners.acquire({ project, taskId, worldId: handle.id, provider: handle.kind })).leaseId;
+          runnerLeaseId = (await this.deps.runners.acquire({ project, taskId, worldId: handle.id, provider: handle.kind, world: handle })).leaseId;
         let lease: import('../domain/types.js').PreviewLease;
         try {
           lease = (await store.createPreviewLease({ id: newId('preview'), organizationId: project.organizationId,
