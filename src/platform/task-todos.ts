@@ -2,7 +2,7 @@ import { newId } from '../util/id.js';
 import { ValidationError, NotFoundError, CapabilityError } from './errors.js';
 import {
   OWN_AGENT, PERSON_SECTIONS, STATUS_GROUP_MAX, STATUS_NOTE_MAX, STATUS_NOW_MAX, STATUS_SECTION_LABELS, TODO_ITEMS_MAX, mergedNotice, openTodos, seenState, seeable,
-  sectionOwner, sortTodos, sourceMessage, statusLine, statusReplyTarget, statusSection, statusTask, statusWaitsOn, TASK_END_ACTOR, todoBody, todoClosed, todoNoticeText, todoTitle, validTodoId, workStatus,
+  newestFirst, sectionOwner, sortTodos, sourceMessage, statusLine, statusReplyTarget, statusSection, statusTask, statusWaitsOn, TASK_END_ACTOR, todoBody, todoClosed, todoNoticeText, todoTitle, validTodoId, workStatus,
   type SeenMark, type StatusAttachment, type StatusNow, type StatusSection, type TodoActor, type TodoChange, type TodoItem, type TodoItemView, type TodoList, type TodoRoute, type TodoRow,
   type WorkStatus, ARTIFACTS_SECTION,
 } from '../domain/todos.js';
@@ -20,7 +20,6 @@ import { MAIN_AGENT } from '../domain/participants.js';
 
 export interface TodoStore {
   todoRows(taskId: string, opts?: { deleted?: boolean }): Promise<TodoRow[]>;
-  orderTodos(taskId: string, order: (live: TodoRow[]) => string[]): Promise<TodoRow[]>;
   statusSeenMarks(taskId: string, userId: string): Promise<Map<string, SeenMark>>;
   setStatusSeen(taskId: string, userId: string, itemIds: readonly string[], mark: SeenMark | undefined): Promise<void>;
   followStatusItem(taskId: string, userId: string, itemId: string, at: number): Promise<void>;
@@ -235,6 +234,8 @@ export class TaskTodos {
     }));
     const you = (closed: boolean) => items.filter((item) => item.section === 'you' && todoClosed(item) === closed);
     const closed = (item: TodoItemView) => !askOpen(item);
+    // Asks newest first too, each block as the card's own items (wiki features/task-status § Order).
+    derived.sort(newestFirst);
     const askedOpen = derived.filter((item) => !closed(item));
     const now = await this.readNow(taskId);
     const artifacts = artifactRows(asked.artifacts).map((row) => this.artifactView(row, marks?.get(row.id), !!marks));
@@ -413,28 +414,6 @@ export class TaskTodos {
       .map((ask) => (ask.createdAt === Number.MAX_SAFE_INTEGER ? { ...ask, createdAt: this.now() } : ask)), asked.dismissals ?? {});
   }
 
-  /**
-   * Put items in this order (people drag them): the listed ids first, in the
-   * order given, then the rest as they were. Anyone who may tick may reorder.
-   */
-  async order(taskId: string, projectId: string, caller: TodoCaller, raw: unknown): Promise<TodoItemView[]> {
-    if (!Array.isArray(raw) || !raw.every((id) => typeof id === 'string') || !raw.length)
-      throw new ValidationError('ids must be a list of the items\' ids, in their new order');
-    const ids = raw as string[];
-    if (new Set(ids).size !== ids.length) throw new ValidationError('ids lists an item twice');
-    const asked = ids.find(isAskId);
-    if (asked) throw new ValidationError(`${asked} is a request of the task, not an item of its list: it keeps its place`);
-    const rows = await this.store.orderTodos(taskId, (live) => {
-      const known = new Set(live.map((row) => row.id));
-      const missing = ids.find((id) => !known.has(id));
-      if (missing) throw new NotFoundError(`no Status item ${missing} on task ${taskId}`);
-      return [...ids, ...sortTodos(live).map((row) => row.id).filter((id) => !ids.includes(id))];
-    });
-    await this.store.appendAudit({ principalId: caller.principal, action: 'todo.reordered', scopeKey: `project:${projectId}`,
-      detail: { taskId, order: ids, by: caller.actor } });
-    return Promise.all(sortTodos(rows).map((row) => this.view(taskId, row, caller)));
-  }
-
   /** What an add or update says, read and checked (the same rules either way). */
   private readChange(input: TodoInput, caller: TodoCaller): ItemChange {
     const rawTitle = input.title ?? input.text;
@@ -536,8 +515,7 @@ export class TaskTodos {
       // (An id used again after its item was deleted starts afresh.)
       const notice = caller.actor === OWN_AGENT ? undefined : 'added' as const;
       // A new item goes to the end of its group.
-      const position = Math.max(0, ...live.map((row) => row.position ?? 0)) + 1;
-      const base: TodoRow = { id, title: change.title!, section, owner: sectionOwner(section), position, done: false,
+      const base: TodoRow = { id, title: change.title!, section, owner: sectionOwner(section), done: false,
         createdBy: caller.actor, createdAt: now, updatedAt: now, changedAt: now, ...(caller.actor === OWN_AGENT ? { sourceAt: now } : {}),
         ...(notice ? { notice, noticeBy: caller.actor } : {}) };
       const fresh = this.applied(base, { ...change, section });

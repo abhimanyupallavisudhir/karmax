@@ -23,7 +23,7 @@ import { parseQuery } from '../domain/query-language.js';
 import { evaluateQuery, pageOfResult, fieldCatalogue, type EvalResult } from '../domain/search.js';
 import { hiddenTaskFile } from '../domain/task-files.js';
 import type { Message, Organization, Project, ReviewInfo, TaskQuery, TaskRecord, TaskView } from '../domain/types.js';
-import type { TodoRow } from '../domain/todos.js';
+import { sortTodos, type TodoRow } from '../domain/todos.js';
 import { slugify, type Store } from '../store/db.js';
 import { PUBLIC_PRINCIPAL, PUBLIC_READ, type AuthorizationEngine, type Scope } from './authz/index.js';
 import { statusNowKey } from './task-todos.js';
@@ -282,7 +282,7 @@ export class PublicView {
 
   /** The Status card as the public reads it: Answers, Info and the agent's work, read-only. */
   private async statusCard(taskId: string) {
-    const rows = (await this.deps.store.todoRows(taskId)).filter((row) => !row.deletedAt && row.section !== 'you');
+    const rows = sortTodos((await this.deps.store.todoRows(taskId)).filter((row) => !row.deletedAt && row.section !== 'you'));
     const raw = await this.deps.store.kvGet(statusNowKey(taskId)).catch(() => undefined);
     let now: { text: string; at: number; state: string } | undefined;
     try { const value = raw ? JSON.parse(raw) : undefined; if (value && typeof value.text === 'string' && value.text) now = { text: value.text, at: Number(value.at) || 0, state: String(value.state ?? '') }; }
@@ -333,7 +333,6 @@ function statusItem(row: TodoRow) {
   return {
     id: row.id, title: row.title, ...(row.body ? { body: row.body } : {}), section: row.section, owner: 'agent' as const,
     ...(row.status ? { status: row.status } : {}), ...(row.group ? { group: row.group } : {}), ...(row.note ? { note: row.note } : {}),
-    ...(row.position != null ? { position: row.position } : {}),
     ...(row.attachments?.length ? { attachments: row.attachments.filter((attachment) => attachment.kind === 'open'
       && (attachment.artifact || /^https?:\/\//i.test(attachment.target ?? '')))
       .map((attachment) => ({ kind: 'open' as const, label: attachment.label, ...(attachment.target ? { target: attachment.target } : {}),

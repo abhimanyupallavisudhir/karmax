@@ -366,7 +366,7 @@ const STATUS_NAMES: Record<string, string> = { todo: 'Not started', working: 'Wo
  * (wiki features/task-status) — what it needs from you, its answers, what to
  * know, and the agent's work; as in the console. */
 export async function todo(api: Api, args: string[], out: Output, flags: Record<string, any>, workspace?: Workspace): Promise<number> {
-  const actions = new Set(['list', 'ls', 'show', 'add', 'edit', 'done', 'undo', 'rm', 'order', 'dismiss', 'seen', 'unseen', 'set', 'now']);
+  const actions = new Set(['list', 'ls', 'show', 'add', 'edit', 'done', 'undo', 'rm', 'dismiss', 'seen', 'unseen', 'set', 'now']);
   const [action, ...rest] = actions.has(args[0] ?? '') ? args : ['list', ...args];
   // A task named first (#12, org/project#12), else the workspace's own.
   const [ref, ...words] = /^#?\d+$|[/#]/.test(rest[0] ?? '') && (action === 'list' || action === 'ls' || action === 'now' || rest.length > 1 || (flags.all && (action ?? '').endsWith('seen'))) ? rest : [undefined, ...rest];
@@ -457,12 +457,6 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       const text = words.join(' ');
       const result = await api.request<{ now: { text: string } | null }>('PUT', `${base}/now`, { text });
       out.result(result, result.now ? `Now: ${result.now.text}` : 'Now line cleared.');
-      return 0;
-    }
-    case 'order': {
-      if (!words.length) throw new CliError('usage: tavya task status order [<task>] <id>…', EXIT.usage);
-      const result = await api.request<{ items: TodoItem[] }>('PUT', base, { order: words });
-      out.result(result, `Reordered ${words.length} item${words.length === 1 ? '' : 's'}.`);
       return 0;
     }
     case 'dismiss': {

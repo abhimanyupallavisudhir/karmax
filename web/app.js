@@ -23551,17 +23551,20 @@ function statusClosedTag(item) {
   return '';
 }
 
-// The card in reading order: by section; in Needs you, what the task waits on
-// first in the server's order; work by its status, then the order people put
-// it in (else oldest first).
+// The card in reading order (wiki features/task-status § Order), as the
+// server lists it (src/domain/todos.ts sortTodos): by section; open before
+// closed, work by its status; in Needs you, what the task waits on before the
+// steps; then newest first by last change (`changedAt`; a seen mark is none),
+// so an edited item comes to the top and one saved unchanged stays put. Equal
+// times keep the server's order.
 function sortedTodos(items) {
   const index = new Map(items.map((item, i) => [item, i]));
   const section = (item) => STATUS_SECTIONS.findIndex(([key]) => key === itemSection(item));
   const rank = (item) => itemSection(item) === 'work' ? ITEM_STATUS_RANK[item.status || 'todo'] ?? 2 : todoClosed(item) ? 1 : 0;
+  const changed = (item) => item.changedAt ?? item.updatedAt ?? item.createdAt ?? 0;
   return [...items].sort((a, b) => section(a) - section(b) || rank(a) - rank(b)
     || (todoIsDerived(b) - todoIsDerived(a))
-    || (todoIsDerived(a) ? index.get(a) - index.get(b)
-      : (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || (a.createdAt || 0) - (b.createdAt || 0) || index.get(a) - index.get(b)));
+    || changed(b) - changed(a) || (b.createdAt || 0) - (a.createdAt || 0) || index.get(a) - index.get(b));
 }
 
 // What the card and the Status tab show: the items, minus a Review the card's
@@ -24374,18 +24377,6 @@ async function answerTodo(v, item, index, button) {
   await refreshTask('todos');
 }
 
-// Put list items in this order (derived ones keep their place): shown at once, saved.
-async function reorderTodos(v, order) {
-  const items = v.todos?.items || [];
-  order.forEach((id, index) => { const item = items.find((candidate) => candidate.id === id); if (item) item.position = index + 1; });
-  scheduleTaskPageRender();
-  paintStatusTab();
-  try {
-    await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status`, { method: 'PUT', body: JSON.stringify({ order }) });
-  } catch (e) { toast(e.message, true); }
-  await refreshTask('todos');
-}
-
 // The card's Confirm runs exactly what the Review offers: the footer's Confirm
 // for the task's own proposal, each pull request's own Approve for those of
 // several branches — never a second path.
@@ -24637,10 +24628,10 @@ function restoreTodoFocus() { roveStatusAll(document.getElementById('task-status
 // its address; [ and ] cycle to it), worked like a small to-do app: each
 // item's markdown, forms answered in place, ticking, a work item's status,
 // marking seen, putting away, adding, editing title and body (Write/Preview),
-// deleting one's own, dragging to reorder; at its foot what else waits on the
-// person: the Review, its pull requests' Confirm, changed files, resources.
-// On a focused row ↑/↓ move, Enter opens, Space ticks (or marks seen), R
-// replies, Alt+↑/↓ moves an item; every other key is the page's. While it is
+// deleting one's own; each section newest first (sortedTodos); at its foot
+// what else waits on the person: the Review, its pull requests' Confirm,
+// changed files, resources. On a focused row ↑/↓ move, Enter opens, Space
+// ticks (or marks seen), R replies; every other key is the page's. While it is
 // open the rail does not repeat the card. `S.statusTab`, per task:
 // { taskId, expanded (Set of ids), focus (id), folds (Set), edit, add, statusDraft }.
 
@@ -24803,7 +24794,6 @@ function statusTabItemHtml(v, item, state) {
   const evidence = askShowsEvidence(v, item);
   // A public view reads the card: nothing on it moves, closes, ticks or replies.
   const readOnly = !!S.publicView;
-  const draggable = !derived && !struck && !readOnly;
   const by = todoByline(item);
   const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
@@ -24853,13 +24843,12 @@ function statusTabItemHtml(v, item, state) {
   }
   const key = JSON.stringify([item.id, item.title, item.line, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.fill, item.fillRoute?.path, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
-    expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
+    expanded, editing && `editing:${!!state.edit.preview}`, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
     statusFailure(v.taskId, item.id)?.message, statusShowTabHtml(v, item) ? S.browserPages?.[v.taskId] : null]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
-      data-key="${esc(key)}"${draggable ? ' data-draggable' : ''}>
+      data-key="${esc(key)}">
     <div class="todo-ov-row">
-      ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1" aria-expanded="${expanded}"${expanded ? ` aria-controls="${esc(statusDetailId(item.id))}"` : ''} aria-label="${esc(statusItemLabel(item))}"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}${askLineHtml(item)}</button>
       ${expanded || evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'tab')}${readOnly ? '' : statusShowTabHtml(v, item)}${dismiss}
@@ -25190,42 +25179,6 @@ function wireStatusTab(host) {
     const draft = which === 'add' ? state().add : state().edit;
     if (draft) draft[field] = event.target.value;
   });
-  // Drag an item by its grip; it drops before or after another of its section.
-  let dragging = null;
-  list.addEventListener('pointerdown', (event) => {
-    const grip = event.target.closest('.todo-grip');
-    const row = grip?.closest('.todo-ov-item[data-draggable]');
-    if (row) row.draggable = true;
-  });
-  list.addEventListener('dragstart', (event) => {
-    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
-    if (!row) return;
-    dragging = row.dataset.todoId;
-    event.dataTransfer.effectAllowed = 'move';
-    event.dataTransfer.setData('text/plain', dragging);
-    row.classList.add('dragging');
-  });
-  list.addEventListener('dragover', (event) => {
-    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
-    const moving = dragging && statusTabItem(dragging);
-    if (!moving || !row || row.dataset.section !== itemSection(moving)) return;
-    event.preventDefault();
-    const after = event.clientY > row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2;
-    list.querySelectorAll('.drop-before, .drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
-    row.classList.add(after ? 'drop-after' : 'drop-before');
-  });
-  list.addEventListener('drop', (event) => {
-    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
-    if (!dragging || !row) return;
-    event.preventDefault();
-    const after = row.classList.contains('drop-after');
-    moveStatusItem(v(), dragging, row.dataset.todoId, after);
-  });
-  list.addEventListener('dragend', () => {
-    list.querySelectorAll('.dragging, .drop-before, .drop-after').forEach((el) => el.classList.remove('dragging', 'drop-before', 'drop-after'));
-    list.querySelectorAll('[draggable="true"]').forEach((el) => { el.draggable = false; });
-    dragging = null;
-  });
   // The editors' own keys; the rows' are registry commands (statusMoveCommands, HOST_COMMANDS status.*) and Esc is statusEscape.
   host.addEventListener('keydown', async (event) => {
     if (event.defaultPrevented || event.isComposing) return;
@@ -25531,27 +25484,6 @@ async function runStatusAttachmentsKey() {
   const at = statusKeyItem();
   if (at?.item.attachments?.length) await openStatusAttachments(S.view, at.item.id);
 }
-// Alt+↑/↓ in the tab: the focused item one place up or down its section (as a drag would).
-function runStatusMoveItemKey(down) {
-  const stop = statusKeyStop();
-  const row = stop?.closest('.todo-ov-item[data-draggable]');
-  if (!row) return;
-  const list = statusListOf(stop);
-  const group = [...list.querySelectorAll('.todo-ov-item[data-draggable]')].filter((candidate) => candidate.dataset.section === row.dataset.section);
-  const neighbour = group[group.indexOf(row) + (down ? 1 : -1)];
-  if (neighbour) moveStatusItem(S.view, row.dataset.todoId, neighbour.dataset.todoId, down);
-}
-// Move one item next to another of its section (by drag or Alt+↑/↓).
-function moveStatusItem(v, id, beforeId, after) {
-  const find = (key) => (v.todos?.items || []).find((item) => item.id === key);
-  const moving = find(id);
-  const target = find(beforeId);
-  if (!moving || !target || moving === target || todoIsDerived(target) || itemSection(target) !== itemSection(moving)) return;
-  const order = sortedTodos((v.todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id).filter((candidate) => candidate !== id);
-  order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
-  statusTabState(v).focus = id;
-  reorderTodos(v, order);
-}
 // On the Status tab with nothing focused, ↓ or ↑ goes into the list (as in Files).
 function statusEnterAvailable() {
   if (!S.selected || S.taskTab !== 'status') return false;
@@ -25578,9 +25510,6 @@ function statusMoveCommands() {
   add('last', 'End', 'Last item', here, () => moveStatusFocus('last'));
   add('open', 'ArrowRight', 'Open', here && statusOpenKey(stop, true), () => runStatusOpenKey(true));
   add('close', 'ArrowLeft', 'Close', here && statusOpenKey(stop, false), () => runStatusOpenKey(false));
-  const draggable = here && !!stop.closest('.todo-ov-item[data-draggable]');
-  add('moveDown', 'alt+ArrowDown', 'Move down', draggable, () => runStatusMoveItemKey(true));
-  add('moveUp', 'alt+ArrowUp', 'Move up', draggable, () => runStatusMoveItemKey(false));
   const enter = !here && statusEnterAvailable();
   add('enter.down', 'ArrowDown', 'Into the list', enter, enterStatusList);
   add('enter.up', 'ArrowUp', 'Into the list', enter, enterStatusList);
@@ -49444,7 +49373,7 @@ function openHelp() {
       + row('↵ · Space', 'Open or close', 'In the rail: show in the Status tab') + row('→ / ←', 'Open, then into it / close, then up to its fold')
       + row(key('status.reply'), 'Reply') + row(key('status.check'), 'Tick a step · mark as seen, or new')
       + row(key('status.putAway'), 'Put away · Not now · Ignore') + row(key('status.attachments'), 'Open attachments')
-      + row(`${fmtKeys('alt+ArrowUp')} ${fmtKeys('alt+ArrowDown')}`, 'Move it up, down') + row('Tab', 'Its buttons, then out of the list')
+      + row('Tab', 'Its buttons, then out of the list')
       + row('Esc', 'Back to the item, then out of the list')],
     ['Settings', row('{ / }', 'Previous / next section')],
   ];
