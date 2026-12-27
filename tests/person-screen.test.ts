@@ -11,6 +11,7 @@ import { BrowserHub } from '../src/gateway/browser-hub.js';
 import { PersonDevices } from '../src/platform/person-devices.js';
 import { PersonScreen, BUSY_MS, type ScreenIdentity } from '../src/platform/person-screen.js';
 import { PersonScreenRoutes, screenAdmission } from '../src/gateway/person-screen-routes.js';
+import { personDeviceUseKey, readDeviceUse } from '../src/scheduling/live-flow.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { deviceAskCall, deviceStepText } from '../src/domain/person-devices.js';
 import { PERSON_SCREEN_MARK, SCRUBBED_TEXT, SCREEN_PROTOCOL, appSite, scrubJsonl, scrubPersonScreenshots, scrubTree } from '../src/domain/person-screen.js';
@@ -167,11 +168,12 @@ async function fixture(options: { flag?: boolean; lent?: string[]; borrow?: Scre
     get: async (id: string) => id === 'g1' ? { id } : undefined } as any;
   let routes!: PersonScreenRoutes;
   const hub = new BrowserHub<'screen'>({ hello: (c) => routes.hubEvents(() => service).hello(c), message: (c, m) => routes.hubEvents(() => service).message(c, m),
-    grantLive: (id) => routes.hubEvents(() => service).grantLive(id), closed: (c, close) => routes.hubEvents(() => service).closed(c, close) });
+    grantLive: (id) => routes.hubEvents(() => service).grantLive(id), closed: (c, close) => routes.hubEvents(() => service).closed(c, close),
+    used: (c, taskId) => routes.hubEvents(() => service).used(c, taskId) });
   cleanups.push(() => hub.close());
   devices.setPresence('screen', (user) => hub.online(user, 'screen').filter((c) => c.helloAt !== undefined).map((c) => ({ user, kind: 'screen' as const, version: c.device.version })));
   service = new PersonScreen({ store, hub, devices, identity, wake: async (taskId, text) => { woke.push({ taskId, text }); } });
-  routes = new PersonScreenRoutes({ grants, hub, service });
+  routes = new PersonScreenRoutes({ grants, hub, service, store });
   // The gateway's upgrade, as server.ts does it.
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true, handleProtocols: PersonScreenRoutes.handleProtocols });
@@ -223,6 +225,8 @@ describe('the person’s screen over the tavya app', () => {
     expect(f.commands[0]).toMatchObject({ name: 'desktop', args: { action: 'click', x: 10, y: 20 }, lent: ['app:org.mozilla.thunderbird'], task: { id: t.id } });
     expect(f.commands[0].args).not.toHaveProperty('lent');
     expect(f.commands[0].args).not.toHaveProperty('screen');
+    // The person's screen ran something for the task: its quota turns are a live flow now, as with their browser.
+    expect(readDeviceUse(await f.store.kvGet(personDeviceUseKey(t.id)))).toMatchObject({ kind: 'screen' });
   });
   it('a CLI sign-in cannot connect as a screen', async () => {
     const f = await fixture();

@@ -14,6 +14,7 @@ import type { BrowserConnection, BrowserHub } from './browser-hub.js';
 import type { PersonScreen } from '../platform/person-screen.js';
 import { browserAdmission } from './person-browser-routes.js';
 import { SCREEN_PROTOCOL } from '../domain/person-screen.js';
+import { markPersonDeviceUse } from '../scheduling/live-flow.js';
 
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
 type Body = (req: http.IncomingMessage) => Promise<any>;
@@ -22,6 +23,7 @@ export interface PersonScreenRouteDeps {
   grants: Pick<AppGrants, 'authenticate' | 'get'>;
   hub: BrowserHub<'screen'>;
   service: PersonScreen;
+  store: { kvSet(key: string, value: string): Promise<void> | void };
 }
 
 /** Route → capability, for the gateway's table: using a person's screen uses their computer, as an app connection is used. */
@@ -71,6 +73,8 @@ export class PersonScreenRoutes {
       hello: async (connection: BrowserConnection<'screen'>) => { await service().connected(connection); },
       message: async (connection: BrowserConnection<'screen'>, message: Record<string, unknown>) => { await service().message(connection, message); },
       grantLive: async (grantId: string) => !!(await this.deps.grants.get(grantId)),
+      // Its quota turns are a live flow now (src/scheduling/live-flow.ts), as the person's browser's are.
+      used: (_connection: BrowserConnection<'screen'>, taskId: string) => markPersonDeviceUse(this.deps.store, taskId, 'screen'),
       closed: (connection: BrowserConnection<'screen'>, close: { code: number; reason: string; endedBy?: string }) => service().disconnected(connection, close),
     };
   }

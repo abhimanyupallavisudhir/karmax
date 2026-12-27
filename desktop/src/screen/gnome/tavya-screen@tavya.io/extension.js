@@ -62,7 +62,7 @@ export default class TavyaScreen extends Extension {
   }
 
   disable() {
-    for (const flush of [...this._flushes]) flush.done();
+    for (const flush of this._flushes) flush.done(); // each deletes itself: safe while iterating a Set
     this._hideOverlay(true);
     if (this._pollId) GLib.source_remove(this._pollId);
     this._pollId = 0;

@@ -1615,7 +1615,7 @@ export class Gateway {
       .map((c) => ({ user, kind: 'screen' as const, version: c.device.version, app: 'desktop' as const, ...(c.device.browser ? { label: c.device.browser } : {}) })));
     this.personScreen = new PersonScreen({ store: deps.store, hub: this.screenHub, devices: this.personDevices, identity: screenIdentity(),
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
-    this.personScreenRoutes = screenRoutes = new PersonScreenRoutes({ grants: this.appGrants, hub: this.screenHub, service: this.personScreen });
+    this.personScreenRoutes = screenRoutes = new PersonScreenRoutes({ grants: this.appGrants, hub: this.screenHub, service: this.personScreen, store: deps.store });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')

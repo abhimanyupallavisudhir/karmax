@@ -28,8 +28,9 @@ export interface LiveFlowFacts {
   device?: { at: number; kind: PersonDeviceKind };
 }
 
-/** `browser`: the tavya extension; `computer`: the browsing relay; `computer-browser`: tavya's browser on their computer. */
-export type PersonDeviceKind = 'browser' | 'computer' | 'computer-browser';
+/** `browser`: the tavya extension; `computer`: the browsing relay; `computer-browser`: tavya's browser on their computer; `screen`: their own screen (wiki features/person-computer-use). */
+export type PersonDeviceKind = 'browser' | 'computer' | 'computer-browser' | 'screen';
+const PERSON_DEVICE_KINDS: readonly string[] = ['browser', 'computer', 'computer-browser', 'screen'] satisfies PersonDeviceKind[];
 
 export interface LiveFlow { reason: LiveFlowReason; /** Until when it stays live (ms), unless something new happens. */ until: number }
 
@@ -86,7 +87,7 @@ export function readDeviceUse(raw: string | undefined): LiveFlowFacts['device'] 
   if (!raw) return undefined;
   try {
     const value = JSON.parse(raw) as { at?: unknown; kind?: unknown };
-    return typeof value.at === 'number' && ['browser', 'computer', 'computer-browser'].includes(String(value.kind))
+    return typeof value.at === 'number' && PERSON_DEVICE_KINDS.includes(String(value.kind))
       ? { at: value.at, kind: value.kind as PersonDeviceKind } : undefined;
   } catch { return undefined; }
 }
