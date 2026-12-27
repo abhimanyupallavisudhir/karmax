@@ -13,7 +13,10 @@ import { KarmaxBus } from '../src/contrib/bus.js';
 import { ContributionRegistry } from '../src/contrib/registry.js';
 import { Overlays } from '../src/store/overlays.js';
 import { findFreePortFrom } from '../src/util/ports.js';
-import { formMediaOf, withSavedFormMedia, type MediaFetch } from '../src/store/form-media.js';
+import { ASK_IMAGE_WINDOW_MS, askImageFor, formMediaOf, recordAskImage, withSavedFormMedia, type MediaFetch } from '../src/store/form-media.js';
+import { linkedPushMessage, pushMessage } from '../src/collaboration/push-delivery.js';
+import { fcmRequestBody } from '../src/collaboration/native-push.js';
+import { DeliveryDispatcher, type DeliveryEnvelope } from '../src/collaboration/delivery.js';
 import { acceptsSniffed, sniffMedia } from '../src/domain/media-sniff.js';
 import { worldAttachmentRelative } from '../src/agent/files.js';
 import { withRefusedForms } from '../src/domain/message-forms.js';
@@ -92,7 +95,7 @@ async function fixture() {
       ...(accept ? { 'x-file-accept': accept } : {}) } });
     return { status: response.status, body: await response.json() as any };
   };
-  return { store, world, task, deps, fetched, ask, open, upload, tokenFor };
+  return { store, world, task, deps, fetched, ask, open, upload, tokenFor, gateway, server };
 }
 
 describe('a form\'s media', () => {
@@ -198,3 +201,59 @@ describe('what a file is, by its bytes', () => {
     expect(acceptsSniffed(undefined, sniffMedia(Buffer.from('x')))).toBe(true);
   });
 });
+
+describe('a question\'s picture in its notifications', () => {
+  it('is the first picture of the latest question, asked shortly before the notification; a question without one clears it', async () => {
+    const f = await fixture();
+    const text = fence({ label: 'Which logo?', options: [{ label: 'Note', media: 'draft.md' }, { label: 'Bold', media: 'logos/a.png' }, { label: 'Calm', media: 'logos/b.jpg' }] });
+    await f.ask(text);
+    await recordAskImage(f.store, f.task.id, text, 1_000_000);
+    const image = await askImageFor(f.store, f.task.id, 1_000_500);
+    expect(image).toMatchObject({ mediaType: 'image/png', name: 'a.png', at: 1_000_000 });
+    expect(await askImageFor(f.store, f.task.id, 1_000_000 + ASK_IMAGE_WINDOW_MS + 1)).toBeUndefined();
+    expect(await askImageFor(f.store, f.task.id, 1_000_000 - 120_000)).toBeUndefined();
+    // Its URL works without a session, for days (an email is read late), and only for a picture of this task.
+    const signed = await f.gateway.askImageUrl(f.task.id, image!.artifact);
+    expect(signed!.url).toMatch(/^https?:\/\//);
+    const served = await fetch(signed!.url.replace(/^https?:\/\/[^/]+/, f.server.url));
+    expect(served.status).toBe(200);
+    expect(Buffer.from(await served.arrayBuffer()).equals(PNG)).toBe(true);
+    expect(await f.gateway.askImageUrl('another-task', image!.artifact)).toBeUndefined();
+    const note = (await formMediaOf(f.store, f.task.id, text)).find((copy) => copy.ref === 'draft.md')!;
+    expect(await f.gateway.askImageUrl(f.task.id, note.artifact)).toBeUndefined();
+    await recordAskImage(f.store, f.task.id, 'Ship it?', 1_001_000);
+    expect(await askImageFor(f.store, f.task.id, 1_001_500)).toBeUndefined();
+  });
+
+  it('rides a push to a browser and an Android phone, never to another account\'s device', () => {
+    const envelope = { inbox: { id: 'i1', taskId: 't1', kind: 'escalated', urgency: 'high', actionable: true } as any,
+      task: { id: 't1', num: 7, title: 'Logo' }, alert: { title: 'Reply to #7', body: 'Logo' },
+      image: { url: 'https://usercontent.example/a/abc/a.png', mediaType: 'image/png' } } as DeliveryEnvelope;
+    const message = pushMessage(envelope, { siteName: 'tavya' });
+    expect(message).toMatchObject({ title: 'Reply to #7', image: 'https://usercontent.example/a/abc/a.png' });
+    expect((fcmRequestBody('tok', message, 60) as any).message.android.notification.image).toBe('https://usercontent.example/a/abc/a.png');
+    expect(linkedPushMessage(message, { id: 'u2', name: 'Ann' })).not.toHaveProperty('image');
+    expect(pushMessage({ ...envelope, image: undefined } as DeliveryEnvelope, { siteName: 'tavya' })).not.toHaveProperty('image');
+  });
+
+  it('is asked for only for a person\'s question, by push or email', async () => {
+    const delivered: Array<[string, DeliveryEnvelope]> = [];
+    const asked: string[] = [];
+    const rows = [['push', 'escalated'], ['email', 'escalated'], ['slack', 'escalated'], ['push', 'review-requested']];
+    let n = 0;
+    const store = {
+      claimDelivery: async () => { const row = rows[n++]; return row ? { id: `d${n}`, channel: row[0], attempts: 0, queuedAt: 1,
+        inbox: { id: `i${n}`, taskId: 't1', organizationId: 'o', kind: row[1], urgency: 'high', createdAt: 5 } } : undefined; },
+      taskHeaders: async () => new Map(), inboxAsks: async () => new Map(), inboxAlerts: async () => new Map(),
+      getOrganization: async () => undefined, getProject: async () => undefined, completeDelivery: async () => undefined, failDelivery: async () => undefined,
+    } as any;
+    const adapter = (channel: string) => ({ deliver: async (envelope: DeliveryEnvelope) => { delivered.push([channel, envelope]); } });
+    const dispatcher = new DeliveryDispatcher(store, { push: adapter('push'), email: adapter('email'), slack: adapter('slack') });
+    dispatcher.askImage = async (inbox) => { asked.push(inbox.id); return { url: 'https://usercontent.example/a.png', mediaType: 'image/png' }; };
+    await dispatcher.drain();
+    expect(asked).toEqual(['i1', 'i2']);
+    expect(delivered.map(([channel, envelope]) => [channel, envelope.inbox.kind, !!envelope.image])).toEqual([
+      ['push', 'escalated', true], ['email', 'escalated', true], ['slack', 'escalated', false], ['push', 'review-requested', false]]);
+  });
+});
+

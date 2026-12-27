@@ -109,3 +109,31 @@ export async function withSavedFormMedia(deps: { store: Store; objects: ObjectSt
   await saveFormMedia(deps, taskId, checked.text);
   return checked;
 }
+
+/**
+ * The first picture of a task's latest question, for the notifications about
+ * it (wiki features/message-forms § Notifications): a push shows it beside the
+ * words where the device can, an email's webhook gets it. Recorded at the end
+ * of the turn that asked; a question without one clears it, so a notification
+ * never shows an older question's picture. `at`: when it was asked.
+ */
+export interface AskImage { artifact: string; mediaType: string; name: string; at: number }
+const askImageKey = (taskId: string) => `form-ask-image:${taskId}`;
+export async function recordAskImage(store: Pick<Store, 'kvGetAsync' | 'kvSet' | 'kvDelete'>, taskId: string, asked: string | undefined, now = Date.now()): Promise<void> {
+  const image = (await formMediaOf(store, taskId, asked)).find((copy) => copy.kind === 'image');
+  if (image) {
+    await store.kvSet(askImageKey(taskId), JSON.stringify({ artifact: image.artifact, mediaType: image.mediaType,
+      name: path.posix.basename(image.ref.split(/[?#]/)[0]!) || 'picture', at: now } satisfies AskImage));
+  } else if (await store.kvGetAsync(askImageKey(taskId))) await store.kvDelete(askImageKey(taskId));
+}
+/** How long a notification's picture URL works: an email is often read days later. */
+export const ASK_IMAGE_URL_TTL_MS = 7 * 24 * 3600_000;
+/** The picture of the question an ask notification is about: only one asked shortly before it (ASK_IMAGE_WINDOW_MS). */
+export const ASK_IMAGE_WINDOW_MS = 10 * 60_000;
+export async function askImageFor(store: Pick<Store, 'kvGetAsync'>, taskId: string, askedBy: number): Promise<AskImage | undefined> {
+  const raw = await store.kvGetAsync(askImageKey(taskId));
+  if (!raw) return undefined;
+  const image = JSON.parse(raw) as AskImage;
+  return image.at <= askedBy + 60_000 && askedBy - image.at <= ASK_IMAGE_WINDOW_MS ? image : undefined;
+}
+

@@ -12,7 +12,8 @@ import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitC
 import { setZeroDataRetention, zeroDataRetention } from '../agent/openrouter-routing.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { coordinatorRoleKind, ensureCeo, projectCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
-import { taskPath } from '../domain/console-links.js';
+import { consoleOrigin, taskPath } from '../domain/console-links.js';
+import { ASK_IMAGE_URL_TTL_MS } from '../store/form-media.js';
 import { parseAlertReceipts } from '../domain/alert-receipts.js';
 import { inboxItemPath } from '../collaboration/delivery.js';
 import { FRESH_SIGN_IN_MS, withAccount } from '../domain/account-links.js';
@@ -1981,7 +1982,18 @@ export class Gateway {
    * copy when it has one, and the type it will be served as, which decides
    * how the viewer presents it.
    */
-  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined) {
+  /**
+   * A notification's picture of the question it asks (wiki features/message-forms § Notifications): the saved
+   * copy's URL, signed for ASK_IMAGE_URL_TTL_MS so a mail client that loads it a day later still can; absolute.
+   */
+  async askImageUrl(taskId: string, artifactId: string): Promise<{ url: string; mediaType: string } | undefined> {
+    const saved = await this.deps.store.getPromotedArtifact(artifactId);
+    if (!saved || saved.taskId !== taskId || !/^image\//.test(saved.mediaType)) return undefined;
+    const answer = await this.openActionAnswer(taskId, saved.name, saved, ASK_IMAGE_URL_TTL_MS);
+    return { url: new URL(answer.url, consoleOrigin()).toString(), mediaType: saved.mediaType };
+  }
+
+  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined, ttlMs = ArtifactUrls.TTL_MS) {
     // A web address is a link, unless tavya saved its copy (a form's picture: wiki features/message-forms § Media).
     if (!saved && /^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
     const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
@@ -1995,9 +2007,9 @@ export class Gateway {
     const signed = edge && saved && headers
       ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
         type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
-        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
+        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ttlMs }, edge.key)}/${encodeURIComponent(name)}`
       : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
-        ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
+        ...(saved ? { artifact: saved.id } : {}) }, Date.now(), ttlMs)}/${encodeURIComponent(name)}`;
     return { kind: 'open' as const, url: signed, external: false, name, mediaType,
       ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) };
   }

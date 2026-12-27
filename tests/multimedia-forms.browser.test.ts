@@ -68,7 +68,7 @@ it('a photo and a voice note reach the agent: at the paths the answer names, wit
   const { context, page, errors, step } = await openConsole(browser);
   cleanups.push(() => context.close());
   // tavya's own speech-to-text is the recognizer (the browser's needs Google's servers); its vendor is stood in for.
-  await context.addInitScript(() => { delete (window as any).webkitSpeechRecognition; delete (window as any).SpeechRecognition; });
+  await context.addInitScript({ content: 'delete window.webkitSpeechRecognition; delete window.SpeechRecognition;' });
   await page.route('**/api/meta', async (route) => route.fulfill({ response: await route.fetch(), json: { ...(await (await route.fetch()).json()), serverDictation: true } }));
   await page.route('**/api/speech/transcriptions**', (route) => route.fulfill({ json: route.request().method() === 'GET' ? { ready: true } : { text: 'The corner was crushed' } }));
   await page.goto(`${f.server.url}/projects/site-builder`);
@@ -89,10 +89,10 @@ it('a photo and a voice note reach the agent: at the paths the answer names, wit
 
   await step('the voice note records and is read as words', async () => {
     await form.locator('[data-voice="record"]').click();
-    await page.waitForFunction(() => document.querySelector('.ask-voice')?.getAttribute('data-state') === 'recording');
+    await form.locator('.ask-voice[data-state="recording"]').waitFor();
     await page.waitForTimeout(3000);
     await form.locator('[data-voice="stop"]').click();
-    await page.waitForFunction(() => (document.querySelector('.ask-transcript') as HTMLTextAreaElement | null)?.value.includes('crushed'), null, { timeout: 20_000 });
+    await expect.poll(() => form.locator('.ask-transcript').inputValue(), { timeout: 20_000 }).toContain('crushed');
     await form.locator('.ask-submit').click();
   });
 
