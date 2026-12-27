@@ -1,4 +1,5 @@
 import type { Store } from '../store/db.js';
+import { possessive } from '../domain/personal-items.js';
 import { PermissionRequests, type PermissionRequest } from './permission-requests.js';
 import { AuthorizationRequests, type AuthorizationRequest } from './authorization-requests.js';
 import { VaultItems, type CredentialAccessRequest } from '../autonomy/vault-items.js';
@@ -88,7 +89,8 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const what = request.wants?.label || request.name || request.domain || request.itemId || 'a vault item';
     // A person's item says whose it is: "Let Jane's task #42 use Abhimanyu's GitHub login?"
     const personal = !lean && request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
-    const title = personal?.ownerUserId ? await personalRequestTitle(store, taskId, request.mode, personal.ownerUserId, personal.label, personal.type)
+    const title = request.site ? await siteRequestTitle(store, request)
+      : personal?.ownerUserId ? await personalRequestTitle(store, taskId, request.mode, personal.ownerUserId, personal.label, personal.type)
       : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
     const fill = credentialFill(request);
     await push({ kind: 'credential', id: request.id, title,
@@ -299,6 +301,17 @@ export async function personalRequestTitle(store: Pick<Store, 'taskPersonUserId'
   const task = await store.getTask(taskId);
   return personalAskText({ requester: person ? (await store.userDisplayName(person)) ?? undefined : undefined, taskNum: task?.num ?? undefined,
     owner: (await store.userDisplayName(owner)) ?? 'a member', label, what: type === 'login' || type === 'account' ? type : undefined, mode, ownTask: person === owner });
+}
+
+/** A site request's question, to its owner (wiki features/simple-permissions): one site, an SSO into one, or the whole Chrome. */
+export async function siteRequestTitle(store: Pick<Store, 'taskPersonUserId' | 'userDisplayName'>, request: Pick<CredentialAccessRequest, 'taskId' | 'site'>): Promise<string> {
+  const { site, reason, from } = request.site!;
+  if (site === '*') {
+    const requester = await store.taskPersonUserId(request.taskId);
+    return `Let ${requester ? possessive((await store.userDisplayName(requester)) ?? 'a member') : 'their'} tasks use your Chrome?`;
+  }
+  if (reason === 'app') return `Let agents use ${from ?? site.replace(/^app:/, '')} as you?`;
+  return reason === 'sso' ? `Let agents sign in to ${site}${from ? ` with your ${from}` : ''}?` : `Let agents use ${site} as you?`;
 }
 
 /** The owners of the people's accounts a connection request asks for. */

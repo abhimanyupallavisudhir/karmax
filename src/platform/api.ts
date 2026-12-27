@@ -6111,8 +6111,10 @@ export class KarmaxApi {
         const fills = view.mayApprove && !!credentialFill(raw.request);
         // In the vault: its usual answer (for this task) and Deny, as on its conversation card.
         const actions: TodoAction[] = [
-          ...(view.mayApprove && raw.request.itemId && raw.request.kind !== 'reset'
-            ? [{ label: 'Allow', primary: true, tip: 'For this task, until it ends. Other tasks still ask.', route: route({ action: 'task' }) }] : []),
+          // A person's identity (their item, a site of their Chrome) is lent to every task of the asker's; anything else, to this task.
+          ...(view.mayApprove && (raw.request.itemId || raw.request.site) && raw.request.kind !== 'reset'
+            ? [raw.request.ownerUserId ? { label: 'Allow', primary: true, tip: 'For all their tasks, until you revoke it', route: route({ action: 'always' }) }
+              : { label: 'Allow', primary: true, tip: 'For this task, until it ends. Other tasks still ask.', route: route({ action: 'task' }) }] : []),
           ...(view.mayDeny ? [{ label: 'Deny', tip: 'Refuse; the agent is told.', route: route({ action: 'deny' }) }] : []),
         ];
         return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(view.waitingOn ? { waitingOn: view.waitingOn } : {}),

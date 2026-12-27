@@ -15,8 +15,7 @@ import { RefreshLeases } from '../src/autonomy/refresh-lease.js';
 import { LoginManager } from '../src/autonomy/login.js';
 import { McpElicitations, elicitationAnswers } from '../src/platform/mcp-elicitations.js';
 import { PersonDevices } from '../src/platform/person-devices.js';
-import { PersonBrowser, siteOkKey } from '../src/platform/person-browser.js';
-import { createAutonomy } from '../src/platform/autonomy/index.js';
+import { PersonBrowser, renewalSiteKey } from '../src/platform/person-browser.js';
 import { ModelLoginRenewals } from '../src/platform/model-login-renewal.js';
 import { ModelLoginAccounts, ACCOUNTS_FILLED_MARKER } from '../src/platform/model-login-accounts.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
@@ -186,7 +185,7 @@ describe.each(storeBackends)('the model_login event ($name)', ({ name, open }) =
 describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ open }) => {
   /** An installation: logins in the vault, a fake `claude auth login` whose access token
    * names the code it was given, Anthropic's profile faked per token, Ada's browser. */
-  async function fixture(options: { profile?: (token: string) => unknown; signer?: string | null; online?: string[]; otherSites?: 'ask' | 'allow' } = {}) {
+  async function fixture(options: { profile?: (token: string) => unknown; signer?: string | null; online?: string[] } = {}) {
     vi.stubEnv('KARMAX_VAULT_KEY', KEY);
     const dir = scratch();
     const store = await open();
@@ -233,29 +232,27 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
     const online = new Set(options.online ?? ['ada', 'bo']);
     const sent: Array<{ userId: string; name: string; args: Record<string, unknown>; approved?: unknown }> = [];
     let respond: (command: any) => any = () => ({ ok: true, data: { page_id: 1, url: 'https://claude.ai/oauth/authorize', title: 'Claude', site: 'claude.ai' } });
-    // One browser per person, speaking the decide protocol and acknowledging each policy at once.
+    // One browser per person.
     const connections = new Map<string, any>();
     const connection = (userId: string) => connections.get(userId) ?? connections.set(userId, { userId, grantId: `g-${userId}`,
-      device: { id: `d-${userId}`, browser: 'Chrome', version: '1.2.0' }, pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true,
-      policy: { version: 0, json: '', acked: 0, waiters: [] } }).get(userId);
+      device: { id: `d-${userId}`, browser: 'Chrome', version: '1.5.0' }, pages: new Set<string>(), attached: new Map(),
+      policy: { version: 0, json: '' } }).get(userId);
     const hub = {
       online: (userId: string) => online.has(userId) ? [connection(userId)] : [],
       servingPerson: (userId: string) => online.has(userId) ? [connection(userId)] : [],
-      attachedTo: (taskId: string) => [...connections.values()].filter((c) => c.attached.has(taskId)),
       pick: (userId: string) => online.has(userId) ? connection(userId) : undefined,
       holdingKind: () => undefined,
       command: async (userId: string, command: any) => { sent.push({ userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
       commandOn: async (c: any, command: any) => { sent.push({ userId: c.userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
-      pushPolicy: (c: any, policy: any) => { const json = JSON.stringify(policy); if (json !== c.policy.json) { c.policy.version++; c.policy.json = json; } c.policy.acked = c.policy.version; return c.policy.version; },
-      policyHeld: async () => true,
+      pushPolicy: (c: any, policy: any) => { const json = JSON.stringify(policy); if (json !== c.policy.json) { c.policy.version++; c.policy.json = json; } return c.policy.version; },
       broadcast: () => {}, send: () => {},
     } as any;
     let browser!: PersonBrowser;
-    const elicitations = new McpElicitations({ store, broker, waitMs: 300, pollMs: 20, emit: (event) => store.appendEvent(event),
-      decided: (record, action, by) => browser.decided(record, action, by) });
-    browser = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'], autonomy: createAutonomy(store), ackWaitMs: 30,
-      devices: new PersonDevices({ store, wake: async () => {} }) });
-    if (options.otherSites) await browser.setOtherSites('ada', options.otherSites);
+    const elicitations = new McpElicitations({ store, broker, waitMs: 300, pollMs: 20, emit: (event) => store.appendEvent(event) });
+    // Borrowing a site of someone's Chrome asks them (one identity request); nobody answers here.
+    const borrowed: string[] = [];
+    browser = new PersonBrowser({ store, hub, consoleHosts: () => ['tavya.io'], devices: new PersonDevices({ store, wake: async () => {} }),
+      borrow: async (input) => { borrowed.push(`${input.owner}:${input.site.site}`); return { status: 'needs_approval', requestId: `vreq_${borrowed.length}` }; } });
     const renewals = new ModelLoginRenewals({ store, login, browser, elicitations: () => elicitations,
       online: (userId) => online.has(userId), consoleHosts: () => ['tavya.io'] });
     browser.setRenewals(renewals);
@@ -281,7 +278,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
         url: `https://platform.claude.com/oauth/code/callback?code=${code}&state=STATE` }
       : command.name === 'list_pages' ? { ok: true, data: { pages: [{ page_id: 1, url: 'https://claude.ai/oauth/authorize' }] } }
       : { ok: true, data: { page_id: 1, closed: 1 } };
-    return { store, org, handle, login, browser, renewals, elicitations, task, renew, run, card, sent, answers, stored, fetched, online,
+    return { store, org, handle, login, browser, renewals, elicitations, task, renew, run, card, sent, answers, stored, fetched, online, borrowed,
       respondWith: (fn: typeof respond) => { respond = fn; }, consentPage };
   }
 
@@ -300,7 +297,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
 
   it('one card, then the consent page in the signer’s browser; the same account is kept, and the code never shows', async () => {
     const logged = captureLogs();
-    const f = await fixture({ otherSites: 'ask' });
+    const f = await fixture();
     f.respondWith(f.consentPage('GOOD'));
     expect(await f.renew()).toMatchObject({ status: 'waiting' });
     const card = await f.card();
@@ -315,8 +312,8 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
     expect(f.sent[0]).toMatchObject({ userId: 'ada', name: 'new_page' });
     expect(String(f.sent[0]!.args.url)).toMatch(/^https:\/\/claude\.ai\/oauth\/authorize/);
     // An Allow once for this task, as a site card's; Ada's own settings stay as they were.
-    expect(JSON.parse((await f.store.kvGet(siteOkKey('ada', f.task.id, 'claude.ai')))!)).toMatchObject({ by: `renewal:${f.task.id}` });
-    expect((await f.browser.settings('ada')).sites['claude.ai']).toBeUndefined();
+    expect(await f.store.kvGet(renewalSiteKey('ada', f.task.id, 'claude.ai'))).toBeTruthy();
+    expect(await f.store.kvGet('identity:site:ada:claude.ai')).toBeUndefined();
     // The agent clicks Authorize: no second card, and tavya takes the code from the stopped redirect.
     const clicked = await f.run('click', { uid: '7', page_id: 1 });
     expect(clicked).toMatchObject({ status: 'done', note: expect.stringContaining('tavya took the code itself') });
@@ -325,7 +322,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
     expect(await f.stored()).toBe('tok-GOOD');
     // Recorded again, with Ada as its signer; the renewal's Allow once taken back.
     expect(await f.store.modelLoginAccount(f.handle)).toMatchObject({ accountId: 'acc-1', accountOrganizationId: 'corg-1', signedInBy: 'ada' });
-    expect(await f.store.kvGet(siteOkKey('ada', f.task.id, 'claude.ai'))).toBeUndefined();
+    expect(await f.store.kvGet(renewalSiteKey('ada', f.task.id, 'claude.ai'))).toBeUndefined();
     expect(f.sent.some((command) => command.name === 'close_page')).toBe(true);
     await noCode(f, logged);
   });
@@ -410,8 +407,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
   it('the renewal’s card lends no other page of the signer’s browser', async () => {
     const f = await fixture();
     await opened(f);
-    // Another page in Ada's browser, though she allows every site: asked or refused as without a renewal.
-    await f.browser.setOtherSites('ada', 'allow');
+    // Another page in Ada's browser: asked or refused as without a renewal.
     const other = await f.run('new_page', { url: 'https://example.com/', person: 'ada' });
     expect(['waiting', 'refused']).toContain(other.status);
     expect(toAda(f, 'new_page')).toEqual([]);
@@ -440,7 +436,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
   });
 
   it('on the renewal’s own consent page, Authorize needs no second card', async () => {
-    const f = await fixture({ otherSites: 'ask' });
+    const f = await fixture();
     await opened(f);
     expect(await f.run('click', { uid: '7', page_id: 1 })).toMatchObject({ status: 'done', note: expect.stringContaining('tavya took the code itself') });
     expect(toAda(f, 'click')).toHaveLength(2);
@@ -449,7 +445,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
   });
 
   it('the signer’s browser dropping mid-renewal is said as it is, the task waits for it, and it carries on without a second card', async () => {
-    const f = await fixture({ otherSites: 'ask' });
+    const f = await fixture();
     await opened(f);
     f.online.delete('ada');
     const away = await f.renew();
@@ -466,7 +462,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
   });
 
   it('a browser that drops before the page opened opens it when back, without a second card', async () => {
-    const f = await fixture({ otherSites: 'ask' });
+    const f = await fixture();
     const consent = f.consentPage('GOOD');
     let away = true;
     // Ada's browser goes away just as the page is to open: the hub answers offline for it.

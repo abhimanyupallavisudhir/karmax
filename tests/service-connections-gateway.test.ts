@@ -166,9 +166,7 @@ describe('connection gateway flow', () => {
   });
   it('enforces task, tenant, owner, and execution capability independently', async () => {
     const id = (await service.all())[0]!.id;
-    // Alice's own tasks would use her account at once (wiki features/personal-items): make them ask.
-    await service.setSharing(org, id, 'alice', { visibility: 'private', ownTasks: 'ask', decides: 'me' });
-    expect((await request(`/api/connections/${id}/execute`, { token: forbiddenAgent, method: 'POST', body: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } })).status).toBe(403);
+    await service.setSharing(org, id, 'alice', { visibility: 'private' });
     expect((await request(`/api/connections/${id}/refresh?organizationId=${org}`, { user: 'bob', method: 'POST', body: {} })).status).toBe(403);
     expect((await request(`/api/connections/${id}/refresh?organizationId=${otherOrg}`, { method: 'POST', body: {} })).status).toBe(404);
     expect((await request(`/api/connections/connect`, { token: agent, method: 'POST', body: { id } })).status).toBe(403);
@@ -178,9 +176,8 @@ describe('connection gateway flow', () => {
     expect((await request(`/api/connections/${id}/access?organizationId=${org}`, { method: 'PUT', body: { projectIds: [project] } })).status).toBe(200);
     expect((await request(`/api/connections/${id}/execute`, { token: forbiddenAgent, method: 'POST', body: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } })).status).toBe(200);
   });
-  it('lets the owner allow an existing account for another task without signing in again', async () => {
+  it('its owner’s task in another project uses her account at once, without signing in again', async () => {
     const account = (await service.all()).find(c => c.toolkit === 'gmail' && c.status === 'active')!.id;
-    // (Her own tasks ask for it: set in the test above.)
     const elsewhere = (await store.createProject('Elsewhere', {}, org)).id;
     const task = (await store.createTask({ projectId: elsewhere, title: 'Mail', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'Mail' }, createdBy: { kind: 'user', userId: 'alice' } })).id;
     const mint = async (caps: string[]) => (await tokens.mint({ taskId: task, profileId: 'developer', role: 'do', principal: 'user:alice',
@@ -188,17 +185,9 @@ describe('connection gateway flow', () => {
     // A task that could not use the account must not send its owner through sign-in first.
     expect((await request('/api/connections/request', { token: await mint(['task:read', 'credential:read']), method: 'POST', body: { toolkit: 'gmail', why: 'Mail' } })).status).toBe(403);
     const token = await mint(['task:read', 'credential:read', 'connection:use']);
-    const pending: any = await (await request('/api/connections/request', { token, method: 'POST', body: { toolkit: 'gmail', why: 'Mail' } })).json();
-    expect(pending.status).toBe('needs_connection');
-    const rows = await (await request(`/api/connections?taskId=${task}&organizationId=${org}`)).json() as any[];
-    expect(rows).toEqual([expect.objectContaining({ id: pending.connection.id, reusable: [{ id: account, label: 'gmail', createdAt: expect.any(Number) }] })]);
-    expect((await (await request(`/api/connections?taskId=${task}&organizationId=${org}`, { user: 'bob' })).json() as any[])[0]?.reusable ?? []).toEqual([]);
-    const allowed = await request(`/api/connections/connect?organizationId=${org}`, { method: 'POST', body: { id: pending.connection.id, useConnectionId: account } });
-    expect(await allowed.json()).toEqual({ connection: expect.objectContaining({ status: 'active' }) });
-    await vi.waitFor(() => expect(signal.mock.calls.some(call => JSON.stringify(call).includes(pending.connection.id))).toBe(true));
-    const result = await request(`/api/connections/${pending.connection.id}/execute`, { token, method: 'POST', body: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } });
-    expect(result.status).toBe(200);
-    expect((await request(`/api/connections/${account}/execute`, { token, method: 'POST', body: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } })).status).toBe(403);
+    const connected: any = await (await request('/api/connections/request', { token, method: 'POST', body: { toolkit: 'gmail', why: 'Mail' } })).json();
+    expect(connected).toMatchObject({ status: 'connected', connection: { id: account } });
+    expect((await request(`/api/connections/${account}/execute`, { token, method: 'POST', body: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } })).status).toBe(200);
   });
   it('requests a native MCP server, finishes the owner sign-in callback, resumes the task, and calls its tools', async () => {
     const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });

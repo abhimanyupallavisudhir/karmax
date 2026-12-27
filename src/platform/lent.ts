@@ -1,7 +1,7 @@
 /**
  * Sites a person lends their agents in their own Chrome (wiki features/simple-permissions): one yes per site — to a site
  * the extension finds signed in, or to a sign-in through another site (SSO) — covers every task acting for them until
- * they revoke it. kv `identity:site:<owner>:<site>` → {by, at, via}.
+ * they revoke it. An app on their computer is lent the same way, as site `app:<app id>` (#1687). kv `identity:site:<owner>:<site>` → {by, at, via, name?}.
  */
 import type { Store } from '../store/db.js';
 import { normalizeSharing, sharingAlwaysFor } from '../domain/personal-items.js';
@@ -11,7 +11,7 @@ export const lentSiteKey = (owner: string, site: string) => `${LENT_SITE_PREFIX}
 
 /** How a site came to be lent: a decided request, or the move off Autonomy (an allowed site, one used lately). */
 export type LentVia = 'approval' | 'migration';
-export interface LentSite { site: string; by: string; at: number; via: LentVia }
+export interface LentSite { site: string; by: string; at: number; via: LentVia; /** An app's name (its site is `app:<id>`). */ name?: string }
 
 type LentStore = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries'>;
 
@@ -20,9 +20,9 @@ export async function siteLent(store: Pick<Store, 'kvGet'>, owner: string, site:
 }
 
 /** Lend `site` (already lent: kept as it was). True when it is new. */
-export async function lendSite(store: LentStore, owner: string, site: string, by: string, via: LentVia = 'approval'): Promise<boolean> {
+export async function lendSite(store: LentStore, owner: string, site: string, by: string, via: LentVia = 'approval', name?: string): Promise<boolean> {
   if (await siteLent(store, owner, site)) return false;
-  await store.kvSet(lentSiteKey(owner, site), JSON.stringify({ by, at: Date.now(), via }));
+  await store.kvSet(lentSiteKey(owner, site), JSON.stringify({ by, at: Date.now(), via, ...(name ? { name } : {}) }));
   return true;
 }
 

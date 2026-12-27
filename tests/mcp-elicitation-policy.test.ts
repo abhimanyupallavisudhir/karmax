@@ -96,9 +96,12 @@ describe('an app account\'s answer policy', () => {
     events = []; told = [];
     service = new ServiceConnections(store, broker, () => { throw new Error('Composio used'); });
     elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 5_000,
+      // Alice maintains the project (owns the organization); nobody else does.
+      authorization: { capabilities: async (principal) => principal === 'user:alice' ? ['*'] as never : [] },
       emit: async (event) => { events.push(event); }, tell: async (_taskId, _role, text) => { told.push(text); } });
     service.elicitations = elicitations;
-    await store.kvSet(`service-connection:${connection}`, JSON.stringify({ id: connection, organizationId: org, ownerId: 'alice', toolkit: 'mcp', label: 'Gmail',
+    // A project's account: only those have an answer policy (a person's own: wiki features/simple-permissions).
+    await store.kvSet(`service-connection:${connection}`, JSON.stringify({ id: connection, organizationId: org, ownerProjectId: project, toolkit: 'mcp', label: 'Gmail',
       projectIds: [project], status: 'active', mcp: { type: 'http', url: ELICITING_URL, auth: 'none' }, revision: 'r1', createdAt: 1, updatedAt: 1 }));
   });
   afterEach(async () => { await server.close(); await store.close(); fs.rmSync(home, { recursive: true, force: true }); vi.restoreAllMocks(); });
@@ -323,25 +326,14 @@ describe('agents and the policy through the gateway', () => {
     await call;
   }, 30_000);
 
-  it('a person\'s own account: the old policy reads and writes their Autonomy table; no agent sets it', async () => {
-    // Its questions are their table's (wiki features/autonomy § Apps): an unknown server's are Act, Do under Balanced.
-    expect(await (await request(`/api/connections/conn_gmail/elicitation-policy?organizationId=${org}`)).json())
-      .toMatchObject({ policy: 'auto', set: false, label: 'Approve automatically' });
-    // Alice's account is hers alone: no agent sets it, whoever it acts for.
-    const byAgent = await putPolicy('ask', { token: otherAgent }, 'conn_gmail');
-    expect(byAgent.status).toBe(403);
-    expect((await byAgent.json() as any).error).toMatch(/Only the account’s owner can choose who answers Gmail's requests/);
-    expect((await putPolicy('auto', { user: 'bob' }, 'conn_gmail')).status).toBe(403);
-    expect((await putPolicy('sometimes', {}, 'conn_gmail')).status).toBe(400);
-    expect(await (await putPolicy('ask', {}, 'conn_gmail')).json()).toMatchObject({ policy: 'ask', set: true, by: 'user:alice', label: 'Ask me' });
-    expect(await (await putPolicy('avatar', {}, 'conn_gmail')).json()).toMatchObject({ policy: 'avatar', set: true, by: 'user:alice', label: 'Let the Authorizer decide' });
-    const listed = await (await request(`/api/connections?organizationId=${org}`)).json() as any[];
-    expect(listed.find((c) => c.id === 'conn_gmail')).toMatchObject({ elicitationPolicy: 'avatar' });
-    // Written as an exception on the app's questions, logged with Undo.
-    const history = await store.autonomyChanges('user', 'alice', { limit: 5 });
-    expect(history.length).toBe(2);
-    expect(JSON.parse(history[0]!.after).exceptions).toEqual([expect.objectContaining({ rows: ['read', 'act', 'sensitive', 'security', 'lending'], place: { kind: 'app', key: 'mcp' }, cell: 'authorizer', kinds: ['answer'] })]);
-    await putPolicy('ask', {}, 'conn_gmail');
+  it('a person\'s own account has no answer policy: agents answer its confirmations, real questions go to its owner', async () => {
+    await store.kvSet('service-connection:conn_alice', JSON.stringify({ id: 'conn_alice', organizationId: org, ownerId: 'alice', toolkit: 'mcp', label: 'Alice mail',
+      projectIds: [project], status: 'active', mcp: { type: 'http', url: ELICITING_URL, auth: 'none' }, revision: 'r1', createdAt: 1, updatedAt: 1 }));
+    for (const method of ['GET', 'PUT'] as const) {
+      const response = method === 'GET' ? await request(`/api/connections/conn_alice/elicitation-policy?organizationId=${org}`) : await putPolicy('ask', {}, 'conn_alice');
+      expect(response.status).toBe(400);
+      expect((await response.json() as any).error).toMatch(/A person’s own account has no answer policy/);
+    }
   });
 
   it('a project\'s account: its maintainers\' agents may make it ask more, only a person less', async () => {

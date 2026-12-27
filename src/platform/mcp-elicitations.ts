@@ -184,10 +184,10 @@ export class McpElicitations {
 
   /** The answer policy for a card: a person's browser's, as it was routed when asked (else the person);
    * else its app account's now; none without an account. */
-  async policy(card: { source: ElicitationSource; policy?: ElicitationPolicy }): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined> {
+  async policy(card: { source: ElicitationSource; policy?: ElicitationPolicy; deciders?: ElicitationDeciders }): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined> {
     if (card.source.kind === 'browser') return { policy: card.policy === 'avatar' ? 'avatar' : 'ask', set: true };
-    // A card that routed itself when asked (a person's app account): as it was, never re-routed.
-    if (card.policy) return { policy: card.policy, set: true };
+    // A person's own account routes its card when asked (their Authorizer first): as it was, never re-routed.
+    if (card.policy && card.deciders && 'userId' in card.deciders) return { policy: card.policy, set: true };
     return card.source.accountId ? elicitationPolicy(this.deps.store, card.source.accountId) : undefined;
   }
 
@@ -211,7 +211,7 @@ export class McpElicitations {
       if (kept) { const answer = await this.use(kept); if (answer) return { answer, ...(kept.decidedBy ? { by: kept.decidedBy } : {}) }; }
     }
     // The account's answer policy (wiki features/mcp-elicitation § Answer policy); a question only the person may answer is theirs whatever it says.
-    const policy = (await this.policy({ source: input.source, ...(input.policy ? { policy: input.policy } : {}) }))?.policy;
+    const policy = (await this.policy({ source: input.source, deciders: input.deciders, ...(input.policy ? { policy: input.policy } : {}) }))?.policy;
     const only = personOnly(request);
     let record = records.find((r) => r.fingerprint === fingerprint && r.status === 'open');
     // A repeat of a call that stopped waiting waits again: its answer goes to this call, not to a message.

@@ -18,7 +18,7 @@ import type { Store } from '../store/db.js';
 import { deleteItemConnectorWrites } from './connector-writes.js';
 import { Capability, allows } from '../platform/capabilities.js';
 import { approvalHolds } from '../platform/approvals.js';
-import { ConflictError, NotFoundError, ValidationError } from '../platform/errors.js';
+import { CapabilityError, ConflictError, NotFoundError, ValidationError } from '../platform/errors.js';
 import { newId } from '../util/id.js';
 import type { Urgency } from '../domain/types.js';
 import type { CredentialWants } from '../domain/credential-fill.js';
@@ -211,7 +211,9 @@ export interface CredentialAccessRequest {
   /** Not an item: a site in its owner's own Chrome (`ownerUserId`) that the extension found signed in, or a sign-in
    *  into it through another (`sso`: `from` is the identity provider). A yes lends it to every task acting for them
    *  until they revoke it (src/platform/lent.ts, wiki features/simple-permissions). */
-  site?: { site: string; reason: 'signed-in' | 'sso'; from?: string };
+  /** A person's identity in a browser or app of theirs (wiki features/simple-permissions): a site of their Chrome (`signed-in`), a sign-in
+   * into a site through another (`sso`, `from` the account's site), or an app on their computer (`app`: site `app:<app id>`, `from` its name). */
+  site?: { site: string; reason: 'signed-in' | 'sso' | 'app'; from?: string };
   /** How the task's Authorizer field routed it (wiki features/task-authorizer). */
   authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute;
   /** The task's agent that asked (`do`, `responder`, `agent-3`…), when one did:
@@ -1909,9 +1911,11 @@ export class VaultItems {
     if (req.status !== 'pending') throw new ConflictError(`request ${requestId} is already ${req.status}`);
     // A site in its owner's own Chrome: a yes lends it to every task acting for them, until they revoke it.
     if (req.site && args.action !== 'deny') {
+      // Only its owner, or the Authorizer they chose, lends their identity (the routes check it too).
+      if (!(await this.ownerDecided(args.by, req.ownerUserId!))) throw new CapabilityError(`only the owner of this browser, or the Authorizer they chose, can lend it`);
       const person = req.site.site === '*' ? await this.taskPerson(req.taskId) : undefined;
       if (person) await lendBrowser(this.store as unknown as Store, req.ownerUserId!, person);
-      else await lendSite(this.store as unknown as Store, req.ownerUserId!, req.site.site, args.by);
+      else await lendSite(this.store as unknown as Store, req.ownerUserId!, req.site.site, args.by, 'approval', req.site.reason === 'app' ? req.site.from : undefined);
     } else if (args.action !== 'deny') {
       const itemId = req.itemId ?? args.itemId;
       const item = itemId ? (await this.decisionItem(itemId)) : undefined;
@@ -1935,7 +1939,7 @@ export class VaultItems {
         // per request unless "always". Plaintext for another person for good is the owner's own call: their Authorizer's covers use only.
         const person = req.mode === 'use' || args.action === 'always' ? await this.taskPerson(req.taskId) : undefined;
         const mode = req.mode === 'reveal' && args.by?.startsWith('avatar:') ? 'use' : req.mode;
-        if (person && person !== item.ownerUserId) (await this.setSharing(item.id, sharingAlwaysFor(normalizeSharing(item.sharing), item.ownerUserId, person, mode)));
+        if (person && person !== item.ownerUserId && await this.ownerDecided(args.by, item.ownerUserId)) (await this.setSharing(item.id, sharingAlwaysFor(normalizeSharing(item.sharing), item.ownerUserId, person, mode)));
       } else {
         if (args.action === 'task' || args.action === 'always') (await this.extend(req.taskId, `use-credential:item:${item.id}`, args.by));
         if (args.action === 'always') {

@@ -46,7 +46,7 @@ function parseStored(raw: string | undefined): Partial<StoredBrowser> {
 export const taskOwnerKey = (taskId: string) => `person-browser:task-owner:${taskId}`;
 const logPrefix = (userId: string) => `person-browser:log:${userId}:`;
 /** A renewal of a model login its owner allowed: its sites, for that task alone, until it ends. */
-const renewalSiteKey = (owner: string, taskId: string, site: string) => `person-browser:renewal:${owner}:${taskId}:${site}`;
+export const renewalSiteKey = (owner: string, taskId: string, site: string) => `person-browser:renewal:${owner}:${taskId}:${site}`;
 const deviceKey = (grantId: string) => `person-browser:device:${grantId}`;
 export const organizationSettingKey = (organizationId: string) => `person-browser:organization:${organizationId}`;
 const LOG_KEPT = 500;

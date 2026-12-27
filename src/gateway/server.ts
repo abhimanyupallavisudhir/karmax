@@ -203,7 +203,7 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
-import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
+import { offeredOwners, personalRequestTitle, siteRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, possessive, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { appDisplayName } from '../domain/app-catalogue.js';
 import { slug } from '../cli/ref-syntax.js';
@@ -2163,11 +2163,10 @@ export class Gateway {
     if (request.site && request.ownerUserId) {
       const name = async (id: string) => (await this.deps.store.userDisplayName(id)) ?? 'a member';
       const requester = await this.deps.store.taskPersonUserId(task.id);
-      const { site, reason, from } = request.site;
-      const ask = site === '*' ? `Let ${requester ? possessive(await name(requester)) : 'their'} tasks use your Chrome?`
-        : reason === 'sso' ? `Let agents sign in to ${site}${from ? ` with your ${from}` : ''}?` : `Let agents use ${site} as you?`;
+      const { site } = request.site;
+      const ask = await siteRequestTitle(this.deps.store, request);
       const words = { owner: { userId: request.ownerUserId, name: await name(request.ownerUserId) },
-        ...(requester ? { requester: { userId: requester, name: await name(requester) } } : {}), ask, label: site === '*' ? 'Chrome' : site };
+        ...(requester ? { requester: { userId: requester, name: await name(requester) } } : {}), ask, label: site === '*' ? 'Chrome' : request.site.reason === 'app' ? request.site.from ?? site : site };
       return { ...(await withDecisionMaker(this.deps.store, request)), ...words, task: taskRef };
     }
     const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
