@@ -111,10 +111,10 @@ describe('pause: a time-limited ask goes to the person, critical, never through 
   });
 
   it('pause and escalate_to_human say how to ask this way', () => {
-    for (const tool of ['pause', 'escalate_to_human']) {
-      const schema = TOOL_SCHEMAS.find((candidate) => candidate.name === tool) as any;
-      expect(schema.parameters.properties.expires_in_minutes.description).toMatch(/one-time code.*critical.*"code"/s);
-    }
+    const expires = (tool: string) => (TOOL_SCHEMAS.find((candidate) => candidate.name === tool) as any).parameters.properties.expires_in_minutes;
+    expect(expires('pause').description).toMatch(/one-time code.*critical.*"code"/si);
+    // Described once (both count against Antigravity's tool budget, ANTIGRAVITY_TOOL_BYTES).
+    expect(expires('escalate_to_human')).toEqual({ type: 'number', description: 'As on pause.' });
   });
 });
 
