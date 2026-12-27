@@ -11074,7 +11074,7 @@ function rowQuickHtml(t) {
   if (!quick) return '';
   // Options shown as media carry a thumbnail of their saved copy (read through the task's Status ask).
   const ask = quick.field.options.some((option) => option.media)
-    && (rowDecisions.get(t.id)?.asks || []).find((item) => item.form && item.open && (item.attachments || []).some((a) => a.form));
+    && (rowDecisions.get(t.id)?.asks || []).find((item) => item.form && item.open);
   return `<div class="row-ask" data-row-quick="${esc(t.id)}"${ask ? ` data-media-src="${esc(ask.id)}"` : ''}>
       ${quick.question ? `<span class="row-ask-q">${esc(quick.question)}</span>` : ''}
       <span class="row-ask-actions">${quick.field.options.map((option) =>
@@ -11128,9 +11128,9 @@ function rowRequestsHtml(t) {
     // Answered with its Status item's own answers; an app's form or page is answered on the task page.
     // A question or Review with evidence shows it, under the quick question that asks it if the row has one.
     ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
-      && (item.actions?.length || item.kind === 'elicitation' || statusItemAttachments(null, item).length || rowReviewArtifacts(loaded, item).length)).map((item) => {
+      && (item.actions?.length || item.kind === 'elicitation' || item.attachments?.length || rowReviewArtifacts(loaded, item).length)).map((item) => {
       const artifacts = rowReviewArtifacts(loaded, item);
-      const evidence = statusItemAttachments(null, item).length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
+      const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
         : artifacts.length ? artifactStripHtml(rowAskView(t), artifacts, 'all', 'ask-evidence row-evidence') : '';
       if (evidence && item.form && rowQuickQuestion(t) && KarmaxMarkdown.parseForm(item.form).form?.quick)
         return `<div class="row-decision row-evidence-only" data-ask="${esc(item.id)}">${evidence}</div>`;
@@ -18178,9 +18178,8 @@ async function publicArtifact(v, action) {
     name, mediaType: ARTIFACT_TYPES[name.split('.').pop().toLowerCase()] || 'application/octet-stream', artifact: action.artifact };
 }
 // `media`: a form's own media (its message's attachments marked `form`) instead of its evidence.
-function statusAttachmentSource(v, itemId, media = false) {
+function statusAttachmentSource(v, itemId) {
   const current = () => (S.view?.taskId === v.taskId ? S.view : v);
-  const mine = (list) => (list || []).filter((a) => !!a.form === media);
   // A strip of artifacts (the card's, a For you row's): opened and run as the Review's actions.
   const strip = /^artifacts:(live|seen|all)$/.exec(itemId)?.[1];
   if (strip) {
@@ -18199,8 +18198,8 @@ function statusAttachmentSource(v, itemId, media = false) {
     .find((m) => m.id === asked && m.attachments?.length);
   // The item as the page has it now: attaching again may have changed its list.
   const item = () => (current().todos?.items || []).find((candidate) => candidate.id === itemId) || said() || undefined;
-  if (S.publicView) return { actions: () => mine(item()?.attachments), call: ({ index }) => publicArtifact(v, mine(item()?.attachments)[index]) };
-  return { actions: () => mine(item()?.attachments),
+  if (S.publicView) return { actions: () => item()?.attachments || [], call: ({ index }) => publicArtifact(v, (item()?.attachments || [])[index]) };
+  return { actions: () => item()?.attachments || [],
     call: (body) => api(`/api/tasks/${v.taskId}/status/${encodeURIComponent(itemId)}/attachment`, { method: 'POST', body: JSON.stringify(body) }) };
 }
 async function resolveReviewArtifact(v, index, fresh = false, src = reviewActionSource(v)) {
@@ -21534,17 +21533,14 @@ function askTalkHtml(decision) {
 // form's media); a clip plays in place.
 function loadFormMedia(root, v) {
   root?.querySelectorAll('form.ask-form[data-media-src], .row-ask[data-media-src]').forEach((formEl) => {
-    const src = statusAttachmentSource(v, formEl.dataset.mediaSrc, true);
-    const list = src.actions();
-    const at = (ref) => list.findIndex((a) => a.target === ref);
+    const src = formMediaSource(v, formEl.dataset.mediaSrc, formEl);
+    const at = (ref) => src.actions().findIndex((a) => a.target === ref);
     formEl.querySelectorAll('.ask-media[data-media-ref]').forEach(async (slot) => {
       const index = at(slot.dataset.mediaRef);
-      if (index < 0) { slot.dataset.ext = (slot.dataset.mediaRef.split('.').pop() || '').slice(0, 4).toUpperCase(); return; }
-      const copy = list[index].artifact || list[index].target;
-      if (slot.dataset.shows === copy) return;
-      slot.dataset.shows = copy;
-      try { fillFormMedia(slot, await resolveReviewThumbnail(v, index, src)); }
-      catch { delete slot.dataset.shows; }
+      if (slot.dataset.shows === slot.dataset.mediaRef) return;
+      slot.dataset.shows = slot.dataset.mediaRef;
+      try { await fillFormMedia(slot, await resolveReviewThumbnail(v, index, src)); }
+      catch { slot.classList.add('unavailable'); slot.dataset.ext = (slot.dataset.mediaRef.split(/[?#]/)[0].split('.').pop() || '').slice(0, 4).toUpperCase(); }
     });
     if (formEl.dataset.mediaWired) return;
     formEl.dataset.mediaWired = '1';
@@ -21553,15 +21549,21 @@ function loadFormMedia(root, v) {
       const play = event.target.closest('[data-media-play]');
       if (!open && !play) return;
       event.preventDefault();
-      const ref = (open || play).dataset.mediaOpen || play.dataset.mediaPlay;
-      const index = src.actions().findIndex((a) => a.target === ref);
-      if (index < 0) { toast('Not available', true); return; }
+      event.stopPropagation();
+      const index = at(open ? open.dataset.mediaOpen : play.dataset.mediaPlay);
       try {
         if (open) await openReviewGallery(v, index, src);
         else playFormAudio(play, await resolveReviewArtifact(v, index, false, src));
-      } catch (error) { toast(error.message || 'Could not open it', true); }
+      } catch (error) { toast(error.message || 'Not available', true); }
     });
   });
+}
+// A form's media, opened through the message that asks it (its saved copies: wiki features/message-forms § Media).
+function formMediaSource(v, itemId, formEl) {
+  const actions = () => [...new Set([...formEl.querySelectorAll('.ask-media[data-media-ref]')].map((slot) => slot.dataset.mediaRef))]
+    .map((ref) => ({ kind: 'open', label: ref.split(/[?#]/)[0].split('/').pop() || ref, target: ref }));
+  return { actions,
+    call: (body) => api(`/api/tasks/${v.taskId}/status/${encodeURIComponent(itemId)}/attachment`, { method: 'POST', body: JSON.stringify({ target: body.target }) }) };
 }
 // A saved copy drawn where its media sits: a picture, a clip's first frame, a page or document in miniature.
 async function fillFormMedia(slot, resolved) {
@@ -23774,14 +23776,14 @@ function statusTagsHtml(item, where) {
 // opened as the Review opens it). Drawn wherever the ask is: the card's
 // Needs-you row, the Status tab, the asking message, a For you row.
 // A form's own media (`form`: saved when asked, drawn inside the form) are not evidence beside it.
-function statusItemAttachments(_v, item) { return (item.attachments || []).filter((a) => !a.form); }
+function statusItemAttachments(_v, item) { return item.attachments || []; }
 // An open ask shows its evidence itself, not behind a paperclip: it is what the person decides on.
 function askShowsEvidence(v, item) {
   return todoIsDerived(item) && !todoClosed(item) && item.mayDecide !== false && statusItemAttachments(v, item).length > 0;
 }
 // The asking message's evidence in the conversation (answered or not: it stays with what was asked).
 function messageEvidenceHtml(v, m) {
-  if (m.role !== 'agent' || !m.attachments?.some((a) => !a.form)) return '';
+  if (m.role !== 'agent' || !m.attachments?.length) return '';
   return statusAttachmentsHtml(v, { id: `question:${m.id}`, attachments: m.attachments }, 'ask-evidence msg-evidence');
 }
 

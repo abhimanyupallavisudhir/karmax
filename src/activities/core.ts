@@ -17,6 +17,8 @@ import { forkCut, forkSourceRole, forkedRoleNotice, inheritForkAgent } from '../
 import { currentSessionPoint, forkSourceRan, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
+import { withSavedFormMedia, type MediaFetch } from '../store/form-media.js';
+import { publicMediaFetch } from '../mcp/connections/http.js';
 import { refreshedPrBody } from '../integrations/pr-description.js';
 import { gitDerivedReviewSummary, isGitDerivedReviewSummary, placedByTavya, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
 import { createHash } from 'node:crypto';
@@ -5882,6 +5884,21 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           for (const problem of checked.problems) refusedForms.add(problem);
           if (checked.problems.length) result = { ...result, output: checked.text };
         }
+        // Each form's pictures and clips, saved as it is asked (wiki features/message-forms § Media).
+        if (deps.objects) {
+          const media = { store, objects: deps.objects, ...(isComputerless(world.handle.kind) ? {} : { world }), fetchMedia: fetchFormMedia };
+          if (result.output) {
+            const saved = await withSavedFormMedia(media, args.taskId, result.output);
+            for (const problem of saved.problems) refusedForms.add(problem);
+            if (saved.problems.length) result = { ...result, output: saved.text };
+          }
+          const asked = result.wait?.needsInput?.message;
+          if (asked && asked.trim() !== result.output?.trim()) {
+            const saved = await withSavedFormMedia(media, args.taskId, asked);
+            for (const problem of saved.problems) refusedForms.add(problem);
+            if (saved.problems.length) result = { ...result, wait: { ...result.wait!, needsInput: { ...result.wait!.needsInput!, message: saved.text } } };
+          }
+        }
         if (refusedForms.size) await store.kvSet(`form-notice:${args.taskId}:${speaker}`, refusedFormsNotice([...refusedForms]));
         if (result.output?.trim() && finalActivity) result.finalActivity = answerActivity(finalActivity, result.outputActivities);
         if (resultKey) {
@@ -9950,3 +9967,9 @@ function ambientCredential(provider: string): boolean {
 }
 
 export type coreActivities = ReturnType<typeof makeCoreActivities>;
+
+/** A form's https media, fetched once through the guarded fetch (public hosts only, no redirects, at most 25 MiB). */
+const fetchFormMedia: MediaFetch = async (url) => {
+  const answer = await publicMediaFetch(url);
+  return { status: answer.status, bytes: Buffer.from(await answer.arrayBuffer()), ...(answer.headers.get('content-type') ? { contentType: answer.headers.get('content-type')! } : {}) };
+};

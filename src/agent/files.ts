@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { FileRef, Message } from '../domain/types.js';
 import { isDataFileRef, readableBytes, type DataFileRef } from '../domain/message-attachments.js';
 import { AttachmentStore, sanitizeAttachmentName } from '../store/attachments.js';
+import { ANSWER_REF } from '../domain/message-forms.js';
 import { DATA_TOOL, TOOL_SOURCE, installTool } from '../world/resource-on-demand.js';
 import type { World } from '../world/types.js';
 import { isComputerlessWorld } from './computerless.js';
@@ -27,7 +28,11 @@ import { isComputerlessWorld } from './computerless.js';
  */
 export const WORLD_ATTACHMENT_DIR = '.karmax-injection/attachments';
 
+/** Where a form's answers are put: `<answer>/<field>.<ext>` (FileRef.answer). */
+export const WORLD_ANSWER_DIR = '.karmax-injection/answers';
+
 export function worldAttachmentRelative(ref: FileRef): string {
+  if (ref.answer && ANSWER_REF.test(ref.answer)) return path.posix.join(WORLD_ANSWER_DIR, ref.answer, sanitizeAttachmentName(ref.name));
   return path.posix.join(WORLD_ATTACHMENT_DIR, `${ref.id}-${sanitizeAttachmentName(ref.name)}`);
 }
 
@@ -140,7 +145,7 @@ export async function materializeFileAttachments(world: World, messages: Message
 function uniqueFiles(files: FileRef[]): FileRef[] {
   const seen = new Set<string>();
   return files.filter((ref) => {
-    const key = `${ref.id}\0${ref.name}`;
+    const key = `${ref.id}\0${ref.name}\0${ref.answer ?? ''}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

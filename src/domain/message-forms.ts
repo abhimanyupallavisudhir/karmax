@@ -45,6 +45,8 @@ const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'da
  */
 export const FORM_LIMITS = { fields: 20, options: 50, text: 200, blocks: 10, blockText: 4000, draft: 20_000, media: 12, files: 5, marks: 5 } as const;
 /** One media file a form shows (options, blocks, a spot's image), saved when asked. */
+/** A form answer's name, as a file it carries names it (FileRef.answer): `<message>-<n>`. */
+export const ANSWER_REF = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$/;
 export const FORM_MEDIA_BYTES = 25 * 1024 * 1024;
 /** All the media of one form together. */
 export const FORM_MEDIA_TOTAL_BYTES = 60 * 1024 * 1024;
@@ -365,7 +367,7 @@ export const REFUSED_FORM_PREFIX = 'Form not shown: ';
  * ```form-refused fence saying why, its source kept below. `problems` are for
  * the agent, told at its next turn. Idempotent.
  */
-export function withRefusedForms(text: string): { text: string; problems: string[] } {
+export function withRefusedForms(text: string, refused?: ReadonlyMap<number, string>): { text: string; problems: string[] } {
   const normalized = String(text).replace(/\r\n?/g, '\n');
   const fences = formFences(normalized);
   if (!fences.length) return { text, problems: [] };
@@ -373,7 +375,9 @@ export function withRefusedForms(text: string): { text: string; problems: string
   let out = '';
   let at = 0;
   fences.forEach((fence, n) => {
-    const verdict = checkForm(fence.source);
+    // A form whose media could not be saved (src/store/form-media.ts) is refused as a bad one is.
+    const media = refused?.get(n);
+    const verdict: FormVerdict = media ? { ok: false, problem: media } : checkForm(fence.source);
     if (verdict.ok) return;
     problems.push(`${fences.length > 1 ? `form ${n + 1}` : 'the form'}: ${verdict.problem}${formProblemAdvice(verdict)}`);
     out += `${normalized.slice(at, fence.index)}\`\`\`${REFUSED_FORM_LANG}\n${REFUSED_FORM_PREFIX}${verdict.problem}.\n${fence.source}\n\`\`\``;

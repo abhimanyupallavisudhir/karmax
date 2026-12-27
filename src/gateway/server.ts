@@ -1,3 +1,4 @@
+import { acceptsSniffed, sniffMedia } from '../domain/media-sniff.js';
 import { loopbackPorts } from '../domain/loopback.js';
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
 import { routeLabel, withAccessCaller } from '../world/access-holders.js';
@@ -1981,7 +1982,8 @@ export class Gateway {
    * how the viewer presents it.
    */
   private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined) {
-    if (/^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
+    // A web address is a link, unless tavya saved its copy (a form's picture: wiki features/message-forms § Media).
+    if (!saved && /^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
     const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
     const mediaType = untrustedContentHeaders(saved?.mediaType
       ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
@@ -6548,7 +6550,19 @@ export class Gateway {
           const data = await this.rawBody(req, MAX_FILE_BYTES);
           let name = 'attachment';
           try { name = decodeURIComponent(String(req.headers['x-file-name'] || name)); } catch { /* use default */ }
-          const ref = this.attachments.putFile(data, name, String(req.headers['content-type'] ?? ''));
+          // A form's answer (a photo, a file, a recording: wiki features/message-forms § Answers) is typed by
+          // its bytes, never by its name or the browser's word, and refused if it is not what the field takes.
+          const accept = typeof req.headers['x-file-accept'] === 'string' ? req.headers['x-file-accept'] : undefined;
+          let declared = String(req.headers['content-type'] ?? '');
+          if (accept !== undefined) {
+            if (!['image', 'video', 'audio', 'pdf', 'any'].includes(accept)) return this.json(res, 400, { error: 'x-file-accept: image, video, audio, pdf or any' });
+            const sniffed = sniffMedia(data.subarray(0, 4096));
+            if (!acceptsSniffed(accept, sniffed))
+              return this.json(res, 415, { error: `This is not ${accept === 'image' ? 'a photo' : accept === 'pdf' ? 'a PDF' : `${accept === 'audio' ? 'an' : 'a'} ${accept} file`}` });
+            declared = sniffed.mediaType;
+            if (sniffed.ext) name = `${name.replace(/\.[A-Za-z0-9]{1,8}$/, '')}.${sniffed.ext}`;
+          }
+          const ref = this.attachments.putFile(data, name, declared);
           (await store.grantAttachment(ref.id, requestedScope.projectId));
           return this.json(res, 200, ref);
         } catch (error) {
