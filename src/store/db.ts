@@ -151,7 +151,7 @@ import type { TaskTemplateContent } from '../domain/task-templates.js';
 import type { RestartCause, RestartFailure } from '../domain/turn-admission.js';
 import { TODO_TITLE_SPLIT, settledByTaskEnd, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
-import { askClosuresKey, askDismissalsKey, askOpen, askReach, conversationAsks, type TodoAsk, readAskClosures, readAskDismissals, readAsksOpenFrom, waitSignature, withDismissals } from '../domain/task-asks.js';
+import { CREATOR_ASK_PATIENCE_MS, askClosuresKey, patienceWords, askDismissalsKey, askOpen, askReach, conversationAsks, type TodoAsk, readAskClosures, readAskDismissals, readAsksOpenFrom, waitSignature, withDismissals } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
   boundEventPayload, hasTemplate, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
@@ -7195,7 +7195,9 @@ export class Store {
    * actionable item per notice (a repeat sweep never re-notifies), and notices that
    * no longer apply — the login was renewed or removed — are withdrawn. */
   async syncCredentialInbox(organizationId: string, userIds: string[], notices: CredentialNotice[],
-    createdAt = Date.now()): Promise<void> {
+    createdAt = Date.now(),
+    /** Notices of these reasons stand even if not listed: their source could not be read (#1803). */
+    options: { keep?: CredentialNotice['reason'][] } = {}): Promise<void> {
     return this.db.transaction(async () => {
 
     // One sweep at a time sees (and withdraws) the previous notices.
@@ -7208,8 +7210,9 @@ export class Store {
     // Withdraw notices that no longer apply first: the inbox keeps one live row
     // per (user, task id, kind), so an expiring login's notice would otherwise
     // block its signed-out successor and then be swept, leaving none.
-    const stale = ((await this.db.prepare(`SELECT id FROM inbox WHERE organizationId=? AND json_extract(subject, '$.kind')='credential'`)
-      .all(organizationId)) as any[]).map((row) => String(row.id)).filter((id) => !rows.has(id));
+    const kept = new Set<string>(options.keep ?? []);
+    const stale = ((await this.db.prepare(`SELECT id, json_extract(subject, '$.reason') AS reason FROM inbox WHERE organizationId=? AND json_extract(subject, '$.kind')='credential'`)
+      .all(organizationId)) as any[]).filter((row) => !kept.has(String(row.reason))).map((row) => String(row.id)).filter((id) => !rows.has(id));
     if (stale.length) {
       (await deleteRows(this.db, 'delivery_outbox', 'inboxId', stale));
       (await deleteRows(this.db, 'inbox', 'id', stale));
@@ -8196,6 +8199,27 @@ export class Store {
   }
 
   /**
+   * A request still pending whose raise listed no person (it asked its
+   * Authorizer alone), with the people who decide it by default: its raise
+   * without that audience. Undefined when its raise asked people already.
+   */
+  private async requestAskedNoPerson(task: { id: string; projectId: string }, organizationId: string, requestId: string)
+    : Promise<{ type: string; payload: Record<string, unknown>; users: string[] } | undefined> {
+    const raise = (await this.db.prepare(`SELECT type, payload FROM events WHERE taskId=? AND type IN (${APPROVAL_ASKS})
+      AND json_extract(payload, '$.requestId')=? ORDER BY seq DESC LIMIT 1`).get(task.id, requestId)) as { type: string; payload: unknown } | undefined;
+    if (!raise) return undefined;
+    let payload: Record<string, unknown>;
+    try { payload = typeof raise.payload === 'string' ? JSON.parse(raise.payload) : raise.payload as Record<string, unknown>; } catch { return undefined; }
+    const event = { type: String(raise.type), payload };
+    if (isTurnOnAsk(event) || !Array.isArray(payload.audience)) return undefined;
+    if ((await this.approvalRecipients(task, organizationId, event)).length) return undefined;
+    if (!(await this.hasPendingApprovals(task.id))) return undefined;
+    const { audience: _authorizer, ...people } = payload;
+    const users = (await this.approvalRecipients(task, organizationId, { type: event.type, payload: people }));
+    return users.length ? { type: event.type, payload: people, users } : undefined;
+  }
+
+  /**
    * Authorizer first (wiki features/authorizer-first): a request
    * raised for an Authorizer to decide is held, from its raise, for
    * AUTHORIZER_HOLD_MS. Raised again while held (restated, or for another of its
@@ -8287,10 +8311,22 @@ export class Store {
       const above = new Set([...(ask.to ?? []).filter((selector) => selector.startsWith('task:')).map((selector) => selector.slice(5)),
         ...(ask.wait && derived.wait?.kind === 'parent' ? [derived.wait.reviewerTask ?? derived.parentTaskId ?? ''] : [])].filter(Boolean));
       for (const id of above) if (!working.has(id)) working.set(id, agentWorks((await this.taskMetadataAsync(id))?.lastView));
-      const reach = askReach(ask, { wait: derived.wait, parentTaskId: derived.parentTaskId, works: (id) => working.get(id) ?? false });
+      const reach = askReach(ask, { wait: derived.wait, parentTaskId: derived.parentTaskId, works: (id) => working.get(id) ?? false, now: Date.now() });
       if (reach && 'people' in reach) return { ask, audience: reach.people };
     }
     return undefined;
+  }
+
+  /**
+   * Whether a task already asks someone something: an open question or form of
+   * its conversation (to anyone: a person, its Responder, an agent above it), an
+   * open request (task_needs), or a Needs-you step on its card. Then a reply that
+   * restates the wait asks nothing new (src/platform/prose-ask-pause.ts).
+   */
+  async asksSomeone(taskId: string): Promise<boolean> {
+    if ((await this.openAsks(taskId))?.asks.length) return true;
+    if ((await this.db.prepare('SELECT 1 FROM task_needs WHERE taskId=? LIMIT 1').get(taskId))) return true;
+    return (await this.openStatusStepCount(taskId)) > 0;
   }
 
   /** A live task's open asks, as its Status card derives them (memoized while their inputs are unchanged). */
@@ -8363,7 +8399,10 @@ export class Store {
     if (!unreached) return false;
     const { ask, audience } = unreached;
     const above = (ask.to ?? []).find((selector) => selector.startsWith('task:'))?.slice(5);
-    const because = options.because ?? (above ? 'the task it went to stopped before its agent answered' : 'it was on this task alone, in nobody\'s For you');
+    // Still working: it went on because that agent never answered (askReach's patience), not because it stopped.
+    const aboveWorks = !!above && agentWorks((await this.taskMetadataAsync(above))?.lastView);
+    const because = options.because ?? (above ? aboveWorks ? `the agent it went to did not answer within ${patienceWords(CREATOR_ASK_PATIENCE_MS)}`
+      : 'the task it went to stopped before its agent answered' : 'it was on this task alone, in nobody\'s For you');
     const now = Date.now();
     (await this.appendEvent({ type: 'ask.unreached', taskId, ts: now, payload: {
       audience, item: ask.id, asker: ask.asker ?? MAIN_AGENT, title: ask.title, detail: [...(ask.body ?? ask.title)].slice(0, 500).join(''),
@@ -8519,7 +8558,15 @@ export class Store {
     }
     // The Authorizer deferred, left it undecided or could not be called in: people are told now.
     const release = holdRelease(ev.type, ev.payload);
-    if (release) { (await this.releaseHold(task.id, release.requestId, release.reason, ev.ts)); return; }
+    let leftToPeople: { type: string; payload: Record<string, unknown>; users: string[] } | undefined;
+    if (release) {
+      (await this.releaseHold(task.id, release.requestId, release.reason, ev.ts));
+      // Asked of its Authorizer alone (a vault credential whose audience is the Authorizer): no person had a
+      // row to release, so the people who decide it are asked now, as its raise would have asked them (#1573).
+      leftToPeople = (await this.requestAskedNoPerson(task, project.organizationId, release.requestId));
+      if (!leftToPeople) return;
+      ev = { ...ev, type: leftToPeople.type, payload: leftToPeople.payload };
+    }
     // A failed task keeps its approval asks: its requests stay pending, since
     // recovery resumes it still waiting on them (SETTLES_REQUESTS).
     if (finished) (await this.deleteInbox(status === 'failed'
@@ -8570,7 +8617,9 @@ export class Store {
     let quiet = false;
     // Held for an Authorizer deciding (Authorizer first): listed for nobody, and notifying nobody, until then.
     let heldUntil: number | undefined;
-    if (ev.type === 'task.responsibility-changed' || ev.type === 'task.assigned') {
+    if (leftToPeople) {
+      kind = 'approval-requested'; actionable = true; users = leftToPeople.users;
+    } else if (ev.type === 'task.responsibility-changed' || ev.type === 'task.assigned') {
       kind = 'assigned'; actionable = true;
       if (task.assignee) users = (await this.expandPrincipal(task.assignee, task.projectId));
     } else if (ev.type === 'task.mentioned') {
@@ -9529,13 +9578,16 @@ export class Store {
     return Number(row?.n ?? 0);
   }
 
-  /** Open Needs-you steps (list items, not asks) of the tasks of these projects: For me lists them. */
+  /** Open Needs-you steps (list items, not asks) of the live tasks of these projects: For me lists them.
+   *  A finished task (done, cancelled) waits on nobody, as its needs say (task-needs SETTLED): a step
+   *  left open on its card stays there, out of For me (#1800: 41 such steps on 27 finished tasks). */
   async openStatusSteps(projectIds: readonly string[]): Promise<Array<{ taskId: string; id: string; title: string; updatedAt: number }>> {
     if (!projectIds.length) return [];
     const rows = (await this.db.prepare(`SELECT td.taskId AS taskId, td.id AS id, td.text AS title, td.updatedAt AS updatedAt FROM task_todos td
         JOIN tasks t ON t.id = td.taskId
       WHERE t.projectId IN (${projectIds.map(() => '?').join(', ')}) AND td.deletedAt IS NULL AND td.section = 'you' AND td.done = 0
         AND (td.status IS NULL OR td.status <> 'dropped')
+        AND COALESCE(json_extract(t.lastView, '$.status'), '') NOT IN ('done', 'cancelled')
       ORDER BY td.taskId, td.position, td.createdAt`).all(...projectIds)) as Array<{ taskId: string; id: string; title: string; updatedAt: number }>;
     return rows.map((row) => ({ taskId: String(row.taskId), id: String(row.id), title: String(row.title), updatedAt: Number(row.updatedAt) }));
   }

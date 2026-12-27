@@ -6491,6 +6491,11 @@ const PROVIDER_BILLING = [
   [/insufficient_quota|exceeded your current quota/i, /\bopenai\b/i, 'OpenAI', 'https://platform.openai.com/settings/organization/billing/overview'],
   [/requires more credits|insufficient credits/i, /\bopenrouter\b/i, 'OpenRouter', 'https://openrouter.ai/settings/credits'],
 ];
+// A subscription login its provider refused names the page that renews its plan (#1803).
+function planRenewFix(text) {
+  const href = /https:\/\/(?:claude\.ai|chatgpt\.com)\/[^\s)"'<>]*[^\s)"'<>.,;]/.exec(String(text || ''))?.[0];
+  return href ? { label: 'Renew plan', href, external: true } : null;
+}
 function providerBillingFix(text) {
   const found = PROVIDER_BILLING.find(([said]) => said.test(text))
     ?? [PROVIDER_BILLING[2], PROVIDER_BILLING[0], PROVIDER_BILLING[1]].find(([, named]) => named.test(text));
@@ -6546,8 +6551,10 @@ function setupFixes(text, projectId, taskId) {
   // Self-hosted: this machine runs as many agents as Installation → Host capacity allows.
   if (/^Waiting for host capacity\b/.test(raw) && S.installationAccess) return [{ label: 'Host capacity', href: `${installationRoute()}#installation-capacity` }];
   if (/on the Free plan: choose a plan/.test(raw)) return [{ label: 'Choose a plan', href: plan }];
-  if (/No usable \S+ credential|has no usable .* credential|^No \S+ credential\b|Every allowed credential needs attention/i.test(raw))
-    return [{ label: 'Manage accounts', href: `${settings}#settings-agents` }];
+  if (/No usable \S+ credential|has no usable .* credential|^No \S+ credential\b|Every allowed credential needs attention/i.test(raw)) {
+    const renew = planRenewFix(raw);
+    return [...(renew ? [renew] : []), { label: 'Manage accounts', href: `${settings}#settings-agents` }];
+  }
   // Switched on for the project (a lower scope wins), whichever scope switched it off.
   if (/^Your \S+ account is switched off\b/.test(raw) && projectId)
     return [{ label: 'Turn on', href: `${projectRoute(projectId, 'settings')}#project-agents` }];
@@ -11076,9 +11083,12 @@ function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/
 function rowAskDecisionsHtml(t) {
   const kinds = S.searchResult?.mine?.[t.id] || [];
   // A question or Review shows the evidence it was asked with (read from the task's Status asks).
-  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) ? rowRequestsHtml(t) : '');
+  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) || rowNeedsRequests(t) ? rowRequestsHtml(t) : '');
 }
 function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested', 'escalated', 'review-requested'].includes(kind)); }
+// A row that says "Needs you: approval" (its task's open requests, needsLabel) shows their cards, whatever
+// brought the task to the reader (#1573: listed by a mention, its Approve card was only on the task page).
+function rowNeedsRequests(t) { return (t.lastView?.needs || S.searchResult?.needs?.[t.id])?.open > 0; }
 // The task's Status asks as a row's pseudo-view: what its evidence opens through.
 // A row's Review: the task's artifacts are what it is reviewed on.
 function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
@@ -11178,7 +11188,7 @@ async function loadRowDecisions(t) {
   const load = { key };
   const promise = (async () => {
     // A row asking only a question or a Review reads only its Status asks (their evidence).
-    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested');
+    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested') || rowNeedsRequests(t);
     const none = async () => [];
     const [credential, permission, authorization, repository, connections, status] = await Promise.all([
       requests ? api(`/api/vault/requests?${query}`).catch(() => []) : none(), requests ? api(`/api/permission-requests?${query}`).catch(() => []) : none(),
@@ -28798,7 +28808,11 @@ function accountDetailHtml({ credential, account, snap, pollable, manage }) {
   }
   // A key that needs attention is most often out of money: topped up at its provider.
   const billing = credential.kind === 'key' && account?.status === 'needs-attention' ? providerBillingFix(credential.provider) : null;
-  const topUp = billing ? `<a class="btn sm" href="${esc(billing.href)}" target="_blank" rel="noopener" title="Top up this key at ${esc(billing.label.replace(/^Add | credits$/g, ''))}, then Mark available">${esc(billing.label)} ↗</a>` : '';
+  // A login its provider refused names the page that renews its plan (#1803).
+  const renew = credential.kind === 'login' && account?.status === 'needs-attention'
+    ? planRenewFix(account.lastTransition?.diagnostic?.message) : null;
+  const topUp = billing ? `<a class="btn sm" href="${esc(billing.href)}" target="_blank" rel="noopener" title="Top up this key at ${esc(billing.label.replace(/^Add | credits$/g, ''))}, then Mark available">${esc(billing.label)} ↗</a>`
+    : renew ? `<a class="btn sm" href="${esc(renew.href)}" target="_blank" rel="noopener" title="Renew this login's plan with its provider; tavya uses it again once it works">${esc(renew.label)} ↗</a>` : '';
   const actions = topUp + (credential.kind === 'login' && manage
     ? `${credential.signedOut ? '' : '<button type="button" class="btn sm ghost cred-signin-again">Sign in again</button>'}
        <button type="button" class="btn sm ghost cred-rename" title="Rename login">Rename</button>
@@ -37171,9 +37185,15 @@ async function hydrateScopeAutonomy(kind, id) {
 }
 
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
-// question, or the organization's CEO.
-const ASK_CEO_TIP = 'Goes to the organization’s CEO: it can do any work and remembers every Ask.';
-const ASK_TARGET_TIP = 'CEO: it can do any work and remembers every Ask. Quick task: it starts in seconds.';
+// question, or the organization's CEO. The setting's ⓘ is its own words, not the
+// glossary's `ask` (which points back here): what the button does, then each choice.
+// A quick task can start tasks: create_task is one of its own tools (ASK_TOOL_NAMES).
+const ASK_CEO_TIP = 'Goes to your organization’s CEO, its long-running coordinator. It remembers every Ask.';
+const askTargetTip = () => [
+  `Where the Ask ${siteName()} button sends what you type.`,
+  'CEO: your organization’s long-running coordinator. It can do any work and remembers every Ask.',
+  'Quick task: a fast, cheap assistant that answers and can start tasks for you.',
+].join('\n');
 async function hydrateAskTarget(organizationId) {
   const box = $('#organization-ask');
   if (!box) return;
@@ -37181,7 +37201,7 @@ async function hydrateAskTarget(organizationId) {
   try {
     const ask = await api(url);
     if (!box.isConnected) return;
-    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${conceptTip('ask', ASK_TARGET_TIP)}</span>
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${policyTip(askTargetTip())}</span>
       <span class="setting-value"><select id="ask-target" aria-label="Where Ask goes" ${ask.canManage ? '' : 'disabled'}>
         <option value="ceo" ${ask.target === 'ceo' ? 'selected' : ''}>CEO</option>
         <option value="task" ${ask.target === 'task' ? 'selected' : ''}>Quick task</option></select></span></div>`;
@@ -42857,6 +42877,7 @@ function inboxRowLabel(item) {
     : `Over the storage limit — free space by ${new Date(item.subject.deleteAt).toLocaleDateString()}`;
   if (item.subject?.kind === 'credential') {
     if (item.subject.reason === 'signed-out') return 'Signed out — sign in again';
+    if (item.subject.reason === 'refused') return item.subject.link ? 'Refused — renew its plan' : 'Refused — sign in again';
     const days = Math.max(0, Math.ceil((item.subject.expiresAt - Date.now()) / 86_400_000));
     return `Sign-in expires ${days ? `in ${days} day${days === 1 ? '' : 's'}` : 'today'} — renew it`;
   }
@@ -42928,7 +42949,8 @@ function inboxNoticeHtml(item) {
   return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
     ${statusHtml('', 'human', { className: 'task-lead' })}
     <div class="task-main">
-      <div class="task-title"${item.subject?.kind === 'device' && item.subject.how ? ` title="${esc(plainStepHow(item.subject.how))}"` : ''}>${esc(inboxTitle(item))}</div>
+      <div class="task-title"${item.subject?.kind === 'device' && item.subject.how ? ` title="${esc(plainStepHow(item.subject.how))}"`
+        : item.subject?.kind === 'credential' && item.subject.detail ? ` title="${esc(item.subject.detail)}"` : ''}>${esc(inboxTitle(item))}</div>
       <div class="task-sub">${item.subject?.kind === 'device' ? esc(deviceStepTasks(item)) || where : where}</div>
     </div>
     <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>

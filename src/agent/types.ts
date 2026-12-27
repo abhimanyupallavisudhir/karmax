@@ -355,6 +355,9 @@ export interface TurnResult {
   stoppedBackgroundShells?: string[];
   /** The agent asked to end its turn and be resumed later (the `pause` tool). */
   wait?: AgentWait;
+  /** Its pause asked no one while its reply asked a person this (the sentence), so the
+   *  pause was made an ask (src/domain/prose-ask.ts; set by runAgentTurn, never an adapter). */
+  proseAsk?: string;
   /** Durable jobs this turn started that were still running when it returned. */
   runningJobs?: string[];
   skills?: { name: string; content: string }[];

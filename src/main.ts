@@ -1031,12 +1031,14 @@ async function main() {
   // The same moment starts the `model_login.*` event in the CEO project (the store
   // automation "Sign back in to Claude before it expires"): a timer wakes the sweep
   // at the next sign-in's warning or deadline, so it starts then, not up to an hour late.
-  const { notifyCredentialAttention } = await import('./agent/credential-health.js');
+  const { notifyCredentialAttention, coordinatorAccounts } = await import('./agent/credential-health.js');
   let credentialWake: NodeJS.Timeout | undefined;
   const credentialAttention = async () => {
     // Accounts not known yet (a login signed in before tavya recorded them): from Anthropic while its token is valid.
     await modelLoginAccounts.fill(undefined, { signers: false }).catch((error) => console.warn('  • model logins: could not fill in accounts:', error instanceof Error ? error.message : String(error)));
     const { next } = await notifyCredentialAttention({ store, configHomes,
+      // Logins a provider refused (#1803), as the account coordinator holds them.
+      accounts: () => coordinatorAccounts(client),
       events: { emit: (organizationId, events) => api.recordModelLoginEvents(organizationId, events) } });
     if (credentialWake) clearTimeout(credentialWake);
     credentialWake = undefined;

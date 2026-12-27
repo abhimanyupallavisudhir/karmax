@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Store } from '../src/store/db.js';
-import { ASKS_STAY_OPEN_FROM, askReach, conversationAsks, type TodoAsk } from '../src/domain/task-asks.js';
+import { ASKS_STAY_OPEN_FROM, CREATOR_ASK_PATIENCE_MS, askReach, conversationAsks, type TodoAsk } from '../src/domain/task-asks.js';
 import { unansweredAskNote } from '../src/workflows/agent-wait.js';
 import { askReachNoticeKey } from '../src/domain/alert-reach.js';
 import { storeBackends } from './helpers/store-backends.js';
@@ -117,8 +117,8 @@ describe.each(storeBackends)('every open ask reaches someone\'s For you ($name)'
   it('a question put to the creating task\'s agent reaches the person once that task goes to Review', async () => {
     const f = await fixture(open);
     const demo = await f.task('Showcase', f.byChat);
-    const asked = { ...ASK, to: [`task:${f.chat.id}`] };
-    // Asked of the chat task's agent (it works): nobody's For you, its agent has it.
+    // Asked a minute ago (within CREATOR_ASK_PATIENCE_MS) of the chat task's agent (it works): nobody's For you, its agent has it.
+    const asked = { ...ASK, ts: Date.now() - 60_000, to: [`task:${f.chat.id}`] };
     await f.store.saveView(demo.id, view(demo.id, { status: 'waiting', messages: [PROMPT, asked],
       waitingFor: { kind: 'parent', reviewerTask: f.chat.id, detail: ASK.text, until: T + 120_000 } }));
     await f.store.saveView(demo.id, view(demo.id, { status: 'waiting', messages: [PROMPT, asked], waitingFor: { kind: 'timer', detail: 'Waiting 60 min', until: T + 3_600_000 } }));
@@ -134,6 +134,19 @@ describe.each(storeBackends)('every open ask reaches someone\'s For you ($name)'
     // Said once: the row stands, nothing is raised again on the next change.
     await f.store.saveView(demo.id, view(demo.id, { status: 'active', messages: [PROMPT, asked] }));
     expect((await f.store.eventsOfType(demo.id, 'ask.unreached')).length).toBe(1);
+  });
+
+  // #1800: #1687's question sat with the CEO's agent, which worked on and never answered it.
+  it('a question its working creator agent has not answered within the bound reaches the person', async () => {
+    const f = await fixture(open);
+    const demo = await f.task('Showcase', f.byChat);
+    const asked = { ...ASK, ts: Date.now() - CREATOR_ASK_PATIENCE_MS - 60_000, to: [`task:${f.chat.id}`] };
+    await f.store.saveView(demo.id, view(demo.id, { status: 'waiting', messages: [PROMPT, asked],
+      waitingFor: { kind: 'parent', reviewerTask: f.chat.id, detail: ASK.text, until: T + 120_000 } }));
+    await f.store.saveView(demo.id, view(demo.id, { status: 'waiting', messages: [PROMPT, asked], waitingFor: { kind: 'timer', detail: 'Waiting 60 min', until: T + 3_600_000 } }));
+    await expect.poll(async () => (await f.forYou())[demo.id]).toEqual(['escalated']);
+    expect((await f.store.eventsOfType(demo.id, 'ask.unreached')).at(-1)?.payload).toMatchObject({ audience: ['@creator'], item: 'form:ask-3:0',
+      because: 'the agent it went to did not answer within 2 hours' });
   });
 
   it('a sub-task\'s question to a parent in Review reaches its person; to a working parent, nobody\'s', async () => {
@@ -173,7 +186,8 @@ describe.each(storeBackends)('every open ask reaches someone\'s For you ($name)'
     const f = await fixture(open);
     const t = await f.task('Helper', f.byChat);
     // Put to the creating task's agent, which works.
-    await f.store.saveView(t.id, view(t.id, { status: 'waiting', messages: [PROMPT, { ...ASK, to: [`task:${f.chat.id}`] }], waitingFor: { kind: 'timer', detail: 'Waiting 5 min', until: T + 300_000 } }));
+    // (Asked a minute ago: within CREATOR_ASK_PATIENCE_MS.)
+    await f.store.saveView(t.id, view(t.id, { status: 'waiting', messages: [PROMPT, { ...ASK, ts: Date.now() - 60_000, to: [`task:${f.chat.id}`] }], waitingFor: { kind: 'timer', detail: 'Waiting 5 min', until: T + 300_000 } }));
     // Asked of this task's Responder, which answers at once.
     const r = await f.task('Responded', f.byChat);
     await f.store.saveView(r.id, view(r.id, { status: 'waiting', messages: [PROMPT, { ...ASK, to: ['agent:responder'] }], waitingFor: { kind: 'timer', detail: 'Waiting 5 min', until: T + 300_000 } }));
