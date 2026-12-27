@@ -38,7 +38,7 @@ Object.assign(global, require('../tests/helpers/console-glossary.cjs')());
 
 // The real stage vocabulary, not a stub: a child must read exactly as it does in
 // the task list and on its own page.
-for (const name of ['taskRecord', 'numLabel', 'parentTaskContext', 'stoppedHold', 'taskStatus', 'stageLabel', 'landingResolve', 'needsYou', 'waitingLabel', 'accountWaitReason', 'waitingText', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'subTaskState', 'subTaskStateHtml', 'subTasksSection', 'pullRequestLanes', 'listState', 'patchLifecycleView', 'pendingCancellationView', 'patchSubTaskSummaryFromEvent', 'subTaskSummaryEventNeedsRefresh']) eval(extractFn(name));
+for (const name of ['taskRecord', 'numLabel', 'parentTaskContext', 'stoppedHold', 'taskStatus', 'resumesTip', 'stageLabel', 'landingResolve', 'needsYou', 'waitingLabel', 'accountWaitReason', 'waitingText', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'subTaskState', 'subTaskStateHtml', 'subTasksSection', 'pullRequestLanes', 'listState', 'patchLifecycleView', 'pendingCancellationView', 'patchSubTaskSummaryFromEvent', 'subTaskSummaryEventNeedsRefresh']) eval(extractFn(name));
 
 let pass = 0, fail = 0;
 const ok = (condition, message) => {
@@ -140,7 +140,9 @@ const approval = subTasksSection({ taskId: 'parent', workflow: 'software-dev', s
   { id: 'needs-key', num: 16, title: 'Paddle storage packs', workflow: 'software-dev',
     lastView: { stage: 'do', status: 'waiting', waitingFor: { kind: 'timer', until: 1 }, needs: { kinds: ['spend'], open: 1, urgency: 1 } } },
 ] });
-ok(approval.includes('Waiting until 4:00 PM') && approval.includes('>Needs you: approval<'), 'a child waiting on an approval shows it in the parent');
+// An open ask outranks its timer (#1782): the ask is its status, the timer its tooltip.
+ok(approval.includes('>Needs you: approval<') && approval.includes('title="Resumes by itself 4:00 PM"') && !approval.includes('>Waiting until'),
+  'a child waiting on an approval shows it in the parent');
 
 // pramana#102: a pull request of the task is part of it (shown under Branches),
 // never a sub-task — even when the task's run no longer lists it among its own.

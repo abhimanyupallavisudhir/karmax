@@ -72,7 +72,7 @@ import {
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
-import { assertMessageForms } from '../domain/message-forms.js';
+import { askMinutes, askTimeLimit, assertMessageForms } from '../domain/message-forms.js';
 import { noteTabLinks, resolveTaskTabLinks, tabAttachment } from './browser-pages.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
@@ -230,6 +230,7 @@ import { credentialFill } from '../domain/credential-fill.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
 import { headlineOf } from '../domain/alert-text.js';
+import { louder, passedLoudness } from '../domain/ask-loudness.js';
 import { MODEL_LOGIN_EVENT_SOURCE, modelLoginEventKey } from '../domain/model-login-sign-in.js';
 import { modelLoginHandle } from '../autonomy/model-logins.js';
 
@@ -903,6 +904,8 @@ export class KarmaxApi {
 
   constructor(private deps: KarmaxApiDeps) {
     this.taskNeeds = new TaskNeedsWatch(deps.store);
+    // Its questions to people are read from its conversation, which a saved view changes (no event says so).
+    deps.store?.onAsksMayChange?.((taskId) => { if (!this.draining) void this.taskNeeds.refresh(taskId).catch(() => { /* retried (refresh) */ }); });
     // A person is judged by their own grants in whichever project of their organization they act (tokens.ts personElsewhere).
     if (deps.authorization) connectPersonSessions(deps.tokens, deps.authorization);
     deps.bus?.onAny((event) => {
@@ -8873,7 +8876,9 @@ export class KarmaxApi {
       /** Evidence to decide on (pause's `attachments`), saved with the question (askEvidence). */
       attachments?: unknown;
       /** One of the task's tabs (a person_browser page_id): its Show tab button goes with the question. */
-      tab?: unknown },
+      tab?: unknown;
+      /** A time-limited ask (wiki features/time-limited-asks): it lapses this many minutes after it is asked. */
+      expiresInMinutes?: unknown },
   ): Promise<TaskView> {
     const caller = (await this.require(token, 'escalate_to_human'));
     args = { ...args, audience: canonicalSelectors(args.audience) };
@@ -8882,6 +8887,10 @@ export class KarmaxApi {
     if (ownTask) args = { ...args, message: await this.agentTabText(caller, ownTask, String(args.message ?? '')) };
     // A form nobody would be shown is refused here, saying why (wiki features/message-forms).
     assertMessageForms(String(args.message ?? ''));
+    if (args.expiresInMinutes !== undefined && args.expiresInMinutes !== null && !askMinutes(args.expiresInMinutes))
+      throw new ValidationError('expires_in_minutes must be a number of minutes, 1 to 60');
+    // What only a person can give and lapses within minutes (a one-time code): it rings critical, whatever the agent said.
+    if (askTimeLimit(args.message, args.expiresInMinutes)) args = { ...args, urgency: 'critical' };
     // The question it replaces: checked first, closed (as of now, so it points at this one)
     // once this one is valid, before the escalation stops the asking agent's turn and its
     // token with it: nothing after asking may still need it (#1494: #1456's `replaces` at
@@ -9025,13 +9034,18 @@ export class KarmaxApi {
     const requestedBy = caller.taskId !== '*'
       ? `task-agent:${caller.taskId}:${caller.profileId}`
       : caller.principal;
+    // A task passing on the question asked of it keeps how loudly it was asked, never quieter (#1519: a sub-task's
+    // critical code request, passed on with no urgency, rang nothing); a time-limited one (a code form) is critical.
+    const passed = asksCaller ? passedLoudness(view.waitingFor) : undefined;
+    const urgency = louder(normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated), passed?.urgency);
+    const headline = headlineOf(args.headline) ?? headlineOf(passed?.headline);
     const event = {
       taskId,
       type: 'task.escalated',
       ts: Date.now(),
       payload: { audience, detail, requestedBy, originStage: view.stage,
-        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated), ...(args.ringAsk ? { ask: args.ringAsk } : {}),
-        ...(headlineOf(args.headline) ? { headline: headlineOf(args.headline) } : {}) },
+        urgency, ...(args.ringAsk ? { ask: args.ringAsk } : {}),
+        ...(headline ? { headline } : {}) },
     };
     const seq = (await this.deps.store.appendEvent(event));
     this.deps.bus?.emit({ ...event, seq });

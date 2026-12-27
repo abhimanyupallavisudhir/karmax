@@ -44,7 +44,7 @@ import { RENEWAL_SITES, namesSignInCallback, scrubSignInCodes, signInCodeFrom, t
 import { cellAt, PRESETS, tableOf, UNNAMED_SITE, type ActionKind, type AutonomySettings, type Cell, type Place, type Row } from '../domain/autonomy.js';
 import type { Action, Actor, Autonomy, JudgeInput, Verdict } from './autonomy/decide.js';
 import { LooseningRefused, type AutonomyTables } from './autonomy/tables.js';
-import { approvedIntent, markSpendFilled, openCheckout } from './autonomy/intents.js';
+import { approvedAccountFlow, approvedIntent, FLOW_GAP_MS, FLOW_MAX_MS, openAccountFlow, markSpendFilled, openCheckout } from './autonomy/intents.js';
 import { legacySettings } from './autonomy/migration.js';
 import { CLI_UPDATE, deviceAsideText, versionAtLeast, type DeviceKind } from '../domain/person-devices.js';
 import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
@@ -970,9 +970,11 @@ export class PersonBrowser {
             throw new Refused('blocked', blockedText({ access: 'blocked', site: reported.site, rule: judged.verdict.reason.replace(/^blocked /, '') }, ownerName), { site: reported.site });
           }
           if (judged.verdict.verdict === 'ask') {
-            await this.approve(context, action, reported, judged.verdict, judged.place);
+            const by = await this.approve(context, action, reported, judged.verdict, judged.place);
             // A payment card's fields approved: the rest of this checkout (its Pay) is the same card's.
             if (judged.kind === 'purchase' && !judged.commits) await openCheckout(store, owner, task.id, reported.site);
+            // An account step the person allowed themselves (never their Authorizer): its next steps are the same card's.
+            if (judged.kind === 'account' && reported.site && by === `user:${owner}`) await openAccountFlow(store, owner, task.id, reported.site);
           } else unasked = { ...(judged.kind ? { kind: judged.kind } : {}), label: reported.label, ...(judged.verdict.spend ? { spend: judged.verdict.spend } : {}) };
           // The extension gets exactly what it reported: it re-checks the same verdict.
           approved = reported;
@@ -1222,7 +1224,9 @@ export class PersonBrowser {
     const place: Place & { category?: string } = { kind: 'site', key: reported.site, ...(where?.category && where.category !== 'tavya' && where.category !== 'not-web' ? { category: where.category } : {}) };
     const intent = row === 'money' ? { key: `checkout:${reported.site}`, commits, ...(Array.isArray(result.totals) ? { totals: result.totals as unknown[] } : {}), site: reported.site, current } : undefined;
     const judged = await this.decide(context, { row, kind: verdict.kind as ActionKind, place, what: reported.label, outward: true, ...(intent ? { intent } : {}) }, {},
-      row === 'money' ? () => approvedIntent(this.deps.store, context.owner, context.task.id, { site: reported.site, commits, ...(intent?.totals ? { totals: intent.totals } : {}), current }) : undefined);
+      row === 'money' ? () => approvedIntent(this.deps.store, context.owner, context.task.id, { site: reported.site, commits, ...(intent?.totals ? { totals: intent.totals } : {}), current })
+      // The next step of an account flow the person allowed (a verification dialog): one card per flow.
+      : verdict.kind === 'account' && reported.site ? () => approvedAccountFlow(this.deps.store, context.owner, context.task.id, reported.site) : undefined);
     return { verdict: judged, kind: verdict.kind as Consequence, ...(verdict.kind === 'purchase' ? { commits } : {}), place };
   }
 
@@ -1271,11 +1275,16 @@ export class PersonBrowser {
   }
 
   /** A consequential action decide() asks about: the card names what, where and what it does. */
-  private async approve(context: Context, action: string, what: { kind: Consequence; label: string; site: string }, verdict: Extract<Verdict, { verdict: 'ask' }>, place?: Place): Promise<void> {
+  /** Returns who allowed it. */
+  private async approve(context: Context, action: string, what: { kind: Consequence; label: string; site: string }, verdict: Extract<Verdict, { verdict: 'ask' }>, place?: Place): Promise<string> {
     const verb = action === 'type_text' ? 'Press' : action === 'upload_file' ? 'Upload' : action === 'fill' || action === 'fill_credential' ? 'Fill' : 'Click';
     const thing = action === 'upload_file' ? `**${what.label}** to` : `**“${what.label}”** on`;
     const message = `${verb} ${thing} **${what.site}** in your browser? It ${CONSEQUENCES[what.kind]}.`;
-    await this.ask(context, 'action', message, what, verdict, what.site, place);
+    // An account step's Allow (yours, not an Authorizer's) covers the rest of its flow there: said on the card,
+    // as its note (the question itself is the card's identity, which a change of who decides must not change).
+    const flow = what.kind === 'account' && verdict.decider.kind === 'person' && !verdict.card.note
+      ? { ...verdict, card: { ...verdict.card, note: `Allow also covers its next such steps here, each within ${FLOW_GAP_MS / 60_000} min (${FLOW_MAX_MS / 3_600_000} h at most)` } } : verdict;
+    return this.ask(context, 'action', message, what, flow, what.site, place);
   }
 
   /** A command sent while the browser has not confirmed its newer, stricter policy: it asks (CEO condition (a)). */

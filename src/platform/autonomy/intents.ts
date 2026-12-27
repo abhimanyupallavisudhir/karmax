@@ -6,6 +6,11 @@
  * - checkout: a payment card's fields approved opens
  *   `person-browser:intent:<owner>:<task>:<site>:checkout` for 15 minutes; the
  *   click that commits it runs under it and closes it.
+ * - an account flow (wiki features/time-limited-asks § One approval per flow): the person's own Allow of a
+ *   step that changes account or security settings on a site (a verification dialog) opens
+ *   `person-browser:intent:<owner>:<task>:<registrable site>:account`; this task's next such steps on that site
+ *   run under it while each follows the last within 15 minutes, for an hour at most (#1519: each click of
+ *   Google's verification dialog waited on its own card, and the SMS code lapsed meanwhile).
  * - a spend the person approved themselves (`resolvedBy user:<owner>`) for this
  *   task, on the same registrable site, asked within 2 hours, unused
  *   (`person-browser:spend-used:<id>`), covers one committing click when the
@@ -22,7 +27,11 @@ import type { Store } from '../../store/db.js';
 export const CHECKOUT_MS = 15 * 60_000;
 export const SPEND_COVERS_MS = 2 * 60 * 60_000;
 export const SPEND_MARGIN = 1.1;
-export const intentKey = (owner: string, taskId: string, site: string, intent: 'checkout') => `person-browser:intent:${owner}:${taskId}:${site}:${intent}`;
+export const intentKey = (owner: string, taskId: string, site: string, intent: 'checkout' | 'account') => `person-browser:intent:${owner}:${taskId}:${site}:${intent}`;
+/** An account flow lasts while its steps follow each other within this… */
+export const FLOW_GAP_MS = 15 * 60_000;
+/** …and never longer than this from the Allow that opened it. */
+export const FLOW_MAX_MS = 60 * 60_000;
 export const spendUsedKey = (spendId: string) => `person-browser:spend-used:${spendId}`;
 export const spendFilledKey = (spendId: string) => `person-browser:spend-filled:${spendId}`;
 
@@ -36,6 +45,28 @@ type IntentStore = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvCompareAndSet
 /** Open a checkout: its card fields were approved. */
 export async function openCheckout(store: IntentStore, owner: string, taskId: string, site: string): Promise<void> {
   await store.kvSet(intentKey(owner, taskId, site, 'checkout'), JSON.stringify({ at: Date.now() }));
+}
+
+/** Open an account flow on `site` for this task: the person allowed one of its steps themselves. */
+export async function openAccountFlow(store: IntentStore, owner: string, taskId: string, site: string, now = Date.now()): Promise<void> {
+  const here = registrable(site) || site;
+  await store.kvSet(intentKey(owner, taskId, here, 'account'), JSON.stringify({ opened: now, at: now }));
+}
+
+/**
+ * Is this account or security step on `site` the next of a flow the person allowed (openAccountFlow)?
+ * Within FLOW_GAP_MS of its last step and FLOW_MAX_MS of its Allow: yes, and it becomes the flow's last step.
+ */
+export async function approvedAccountFlow(store: IntentStore, owner: string, taskId: string, site: string, now = Date.now()): Promise<{} | undefined> {
+  const key = intentKey(owner, taskId, registrable(site) || site, 'account');
+  const raw = await store.kvGet(key);
+  if (!raw) return undefined;
+  let flow: { opened?: unknown; at?: unknown };
+  try { flow = JSON.parse(raw); } catch { return undefined; }
+  const opened = Number(flow.opened ?? 0), at = Number(flow.at ?? 0);
+  if (!(now - at < FLOW_GAP_MS && now - opened < FLOW_MAX_MS)) { await store.kvDelete(key); return undefined; }
+  await store.kvCompareAndSet(key, raw, JSON.stringify({ opened, at: now }));
+  return {};
 }
 
 /**

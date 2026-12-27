@@ -2273,6 +2273,10 @@ span.msg-bookmark:hover { background: transparent; }
 textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .ask-input:focus { outline: 2px solid var(--accent-weak); border-color: var(--accent); background: var(--surface); }
 .ask-input.ask-secret { font-family: var(--font-mono); letter-spacing: .04em; }
+.ask-input.ask-code { font-family: var(--font-mono); font-size: var(--fs-16, 16px); letter-spacing: .25em; max-width: 14ch; }
+.ask-form.time-limited.live { border-color: var(--danger); }
+.ask-limit { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: var(--danger-weak); color: var(--danger);
+  font-size: var(--fs-12); font-weight: 600; vertical-align: 1px; cursor: help; }
 .ask-options { display: flex; flex-wrap: wrap; gap: 8px; }
 .ask-option { position: relative; display: inline-flex; cursor: pointer; }
 .ask-option input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: inherit; }
