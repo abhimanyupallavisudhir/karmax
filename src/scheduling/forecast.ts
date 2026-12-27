@@ -54,6 +54,17 @@ export interface ForecastState {
   firstDay: number;
 }
 
+/**
+ * Arrivals of which each is kept with probability `keep` (a thinned Poisson
+ * stream is still Poisson): trees that, on the average, spend `keep` times what
+ * the size law says a tree spends. The law is fitted on finished trees, so it
+ * leaves out the many that end with almost nothing spent (wiki features/quota-scheduling).
+ */
+export function thinned(arrivals: Pick<ArrivalForecast, 'sample'>, keep: number): Pick<ArrivalForecast, 'sample'> {
+  if (!(keep < 1)) return arrivals;
+  return { sample: (from, to, u) => arrivals.sample(from, to, u).filter(() => u() < keep) };
+}
+
 /** Pseudo-hours of no arrivals a priority's mean rate is shrunk toward. */
 const PRIOR_RATE_HOURS = 24;
 

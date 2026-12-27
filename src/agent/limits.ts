@@ -109,14 +109,51 @@ export class SandboxProviderFailure extends Error {
   }
 }
 
+/** Claude Code's structured codes for a login the provider refuses: a person
+ * must sign it in again, renew its plan or settle its billing. */
+export const CLAUDE_REFUSAL_CODES: readonly string[] = [
+  'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'verification_required', 'cloud_credential_error',
+];
+
+/**
+ * The notices a harness prints when the provider refuses the subscription login
+ * itself (its plan ended, a payment is past due, the plan or seat lacks the
+ * harness), each the whole of one harness frame. Claude Code 2.x files all of
+ * these under `oauth_org_not_allowed`, and usually says so on the frame; this
+ * catches the same notice when it arrives as text alone (#1803). Matched only on
+ * the harness's own frame text, anchored at both ends: an agent writing about a
+ * past-due payment never starts its reply with Claude Code naming itself in this
+ * exact sentence, nor fits a whole answer on that one line.
+ */
+const CLAUDE_REFUSAL_NOTICES: readonly RegExp[] = [
+  /^Claude Code can['\u2019]t use your Claude subscription, usually because [^\n]*$/,
+  /^Claude Code isn['\u2019]t included in your plan\b[^\n]*$/,
+  /^Claude Code can['\u2019]t use the Anthropic Console sign-in saved on this computer\b[^\n]*$/,
+];
+
+/** The provider code a harness frame's whole text stands for, when it is a
+ * login-refusal notice (above); undefined for anything else. */
+export function loginRefusalNotice(provider: Provider | undefined, text: string): string | undefined {
+  if (provider !== 'claude') return undefined;
+  const line = String(text ?? '').trim();
+  return CLAUDE_REFUSAL_NOTICES.some((notice) => notice.test(line)) ? 'oauth_org_not_allowed' : undefined;
+}
+
+/** What the host's own request with a login said (`probeClaudeAccess`): the
+ * provider refused it, with its code and words, or it answered. */
+export type LoginAccess = { ok: true } | { refused: { code: string; message?: string } };
+
 /**
  * Decide what a sandbox-reported provider failure may do, from the host's own
  * reading of the leased login (`probe`, a native usage check). A quota the
  * probe confirms, or a sign-in failure on a login the host sees signed out, is
- * trusted: the coordinator may park or flag the login and rotate. Anything else
- * that still looks like an account limit stays task-scoped, so the task waits
- * for the reported reset instead of escalating (audit R-4). A failure that is no
- * account limit at all remains an ordinary error.
+ * trusted: the coordinator may park or flag the login and rotate. A hard
+ * refusal the host meets too when it makes its own request with the login
+ * (`access`, #1803: a plan that ended reads as "no usage numbers", not signed
+ * out) is the login's as well. Anything else that still looks like an account
+ * limit stays task-scoped, so the task waits for the reported reset, or moves
+ * to another login for a refusal, instead of escalating (audit R-4). A failure
+ * that is no account limit at all remains an ordinary error.
  */
 export async function confirmSandboxFailure(
   err: SandboxProviderFailure,
@@ -128,6 +165,8 @@ export async function confirmSandboxFailure(
   model?: string,
   /** The host's own reading, for whoever caches it. */
   onReading?: (reading: UsageResult) => void | Promise<void>,
+  /** The host's own request with the login, asked only about a hard refusal. */
+  access?: () => Promise<LoginAccess | undefined>,
 ): Promise<Error> {
   const { classification, metadata } = classifyProviderTurnError(err.failure);
   if (!classification.limited || !metadata) return new Error(err.message, { cause: err.failure });
@@ -136,10 +175,14 @@ export async function confirmSandboxFailure(
   const inSeconds = (at?: number) => (at !== undefined && at > nowMs ? `in ${Math.ceil((at - nowMs) / 1000)}s` : undefined);
   if (classification.hard) {
     if (reading && !reading.ok && reading.reason === 'logged-out') return providerFailure(err.message, metadata);
+    const own = access ? await access().catch(() => undefined) : undefined;
+    // Refused to the host as well: the login's, with the provider's own words.
+    if (own && 'refused' in own) return providerFailure(err.message, { ...metadata,
+      diagnostic: { ...metadata.diagnostic, code: own.refused.code, ...(own.refused.message ? { message: own.refused.message } : {}) } });
     // The host has just used this login, so what refused the sandbox was not the
     // login (a network edge's block of its address, a stale projected token):
     // retried as infrastructure, never put to a person as a sign-in to redo.
-    if (reading?.ok && metadata.kind === 'credential') return new ProviderOutage(`${err.message} (the login itself works: `
+    if (own?.ok || (reading?.ok && metadata.kind === 'credential')) return new ProviderOutage(`${err.message} (the login itself works: `
       + `${BRAND} just used it, so the provider refused this computer, not the login; ${BRAND} will keep retrying)`, { cause: err.failure });
   } else if (reading?.ok) {
     const full = (w?: { pct: number; resetAt?: number }) => !!w && w.pct >= 100;
@@ -822,7 +865,11 @@ export function classifyLimitError(message: string, options: LimitClassifierOpti
 
   // Machine codes and stable protocol statuses remain authoritative.
   const credential = /invalid_api_key|invalid x-api-key|\b401\b|unauthorized|access denied/.test(lc);
-  const hardCode = /insufficient_quota|exceeded your current quota|payment required|\b402\b/.test(lc);
+  const hardCode = /insufficient_quota|exceeded your current quota|payment required|\b402\b/.test(lc)
+    // Codex's CodexErrorInfo for a ChatGPT plan that does not include Codex
+    // ("To use Codex with your ChatGPT plan, upgrade to Plus"): only a person
+    // can change the plan (#1803). New histories only, like below.
+    || (!options.legacy && /usagenotincluded|usage_not_included/.test(lc));
   // A customer-set API spend limit (an API key's, project's or organization's)
   // ends only when a person raises it: Codex's CodexErrorInfo and message since
   // 0.172.0 (#62329), and OpenAI's own codes. Likewise a model gateway's spend

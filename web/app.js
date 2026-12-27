@@ -6491,6 +6491,11 @@ const PROVIDER_BILLING = [
   [/insufficient_quota|exceeded your current quota/i, /\bopenai\b/i, 'OpenAI', 'https://platform.openai.com/settings/organization/billing/overview'],
   [/requires more credits|insufficient credits/i, /\bopenrouter\b/i, 'OpenRouter', 'https://openrouter.ai/settings/credits'],
 ];
+// A subscription login its provider refused names the page that renews its plan (#1803).
+function planRenewFix(text) {
+  const href = /https:\/\/(?:claude\.ai|chatgpt\.com)\/[^\s)"'<>]*[^\s)"'<>.,;]/.exec(String(text || ''))?.[0];
+  return href ? { label: 'Renew plan', href, external: true } : null;
+}
 function providerBillingFix(text) {
   const found = PROVIDER_BILLING.find(([said]) => said.test(text))
     ?? [PROVIDER_BILLING[2], PROVIDER_BILLING[0], PROVIDER_BILLING[1]].find(([, named]) => named.test(text));
@@ -6546,8 +6551,10 @@ function setupFixes(text, projectId, taskId) {
   // Self-hosted: this machine runs as many agents as Installation → Host capacity allows.
   if (/^Waiting for host capacity\b/.test(raw) && S.installationAccess) return [{ label: 'Host capacity', href: `${installationRoute()}#installation-capacity` }];
   if (/on the Free plan: choose a plan/.test(raw)) return [{ label: 'Choose a plan', href: plan }];
-  if (/No usable \S+ credential|has no usable .* credential|^No \S+ credential\b|Every allowed credential needs attention/i.test(raw))
-    return [{ label: 'Manage accounts', href: `${settings}#settings-agents` }];
+  if (/No usable \S+ credential|has no usable .* credential|^No \S+ credential\b|Every allowed credential needs attention/i.test(raw)) {
+    const renew = planRenewFix(raw);
+    return [...(renew ? [renew] : []), { label: 'Manage accounts', href: `${settings}#settings-agents` }];
+  }
   // Switched on for the project (a lower scope wins), whichever scope switched it off.
   if (/^Your \S+ account is switched off\b/.test(raw) && projectId)
     return [{ label: 'Turn on', href: `${projectRoute(projectId, 'settings')}#project-agents` }];
@@ -28147,7 +28154,11 @@ function accountDetailHtml({ credential, account, snap, pollable, manage }) {
   }
   // A key that needs attention is most often out of money: topped up at its provider.
   const billing = credential.kind === 'key' && account?.status === 'needs-attention' ? providerBillingFix(credential.provider) : null;
-  const topUp = billing ? `<a class="btn sm" href="${esc(billing.href)}" target="_blank" rel="noopener" title="Top up this key at ${esc(billing.label.replace(/^Add | credits$/g, ''))}, then Mark available">${esc(billing.label)} ↗</a>` : '';
+  // A login its provider refused names the page that renews its plan (#1803).
+  const renew = credential.kind === 'login' && account?.status === 'needs-attention'
+    ? planRenewFix(account.lastTransition?.diagnostic?.message) : null;
+  const topUp = billing ? `<a class="btn sm" href="${esc(billing.href)}" target="_blank" rel="noopener" title="Top up this key at ${esc(billing.label.replace(/^Add | credits$/g, ''))}, then Mark available">${esc(billing.label)} ↗</a>`
+    : renew ? `<a class="btn sm" href="${esc(renew.href)}" target="_blank" rel="noopener" title="Renew this login's plan with its provider; tavya uses it again once it works">${esc(renew.label)} ↗</a>` : '';
   const actions = topUp + (credential.kind === 'login' && manage
     ? `${credential.signedOut ? '' : '<button type="button" class="btn sm ghost cred-signin-again">Sign in again</button>'}
        <button type="button" class="btn sm ghost cred-rename" title="Rename login">Rename</button>
@@ -42289,6 +42300,7 @@ function inboxRowLabel(item) {
     : `Over the storage limit — free space by ${new Date(item.subject.deleteAt).toLocaleDateString()}`;
   if (item.subject?.kind === 'credential') {
     if (item.subject.reason === 'signed-out') return 'Signed out — sign in again';
+    if (item.subject.reason === 'refused') return item.subject.link ? 'Refused — renew its plan' : 'Refused — sign in again';
     const days = Math.max(0, Math.ceil((item.subject.expiresAt - Date.now()) / 86_400_000));
     return `Sign-in expires ${days ? `in ${days} day${days === 1 ? '' : 's'}` : 'today'} — renew it`;
   }
@@ -42360,7 +42372,8 @@ function inboxNoticeHtml(item) {
   return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
     ${statusHtml('', 'human', { className: 'task-lead' })}
     <div class="task-main">
-      <div class="task-title"${item.subject?.kind === 'device' && item.subject.how ? ` title="${esc(plainStepHow(item.subject.how))}"` : ''}>${esc(inboxTitle(item))}</div>
+      <div class="task-title"${item.subject?.kind === 'device' && item.subject.how ? ` title="${esc(plainStepHow(item.subject.how))}"`
+        : item.subject?.kind === 'credential' && item.subject.detail ? ` title="${esc(item.subject.detail)}"` : ''}>${esc(inboxTitle(item))}</div>
       <div class="task-sub">${item.subject?.kind === 'device' ? esc(deviceStepTasks(item)) || where : where}</div>
     </div>
     <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>

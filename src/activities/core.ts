@@ -63,8 +63,8 @@ import { SetupClock } from '../world/setup-clock.js';
 import { SAME_SETUP_FAILURE_LIMIT, SETUP_REPEATED, clearSetupFailures, countsAsRepeatable, noteSetupFailure, repeatedSetupLine } from '../world/setup-repeats.js';
 import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
 import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
-import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
-import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
+import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification, type LoginAccess } from '../agent/limits.js';
+import { cacheUsageReading, cappedModelLogins, probeClaudeAccess, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor, type RestartCause, type RestartFailure } from '../domain/turn-admission.js';
 import { attemptRestart, recordAttemptFailure } from './attempt-process.js';
@@ -589,6 +589,9 @@ export interface CoreActivityDeps {
   /** Host-side usage reading of a leased login, which decides whether a limit a
    * sandbox reported may park it (defaults to the native usage probes; tests). */
   probeUsage?: (login: { provider: Provider; configHome: string }) => Promise<UsageResult | undefined>;
+  /** The host's own request with a leased login, asked when a sandbox says the
+   * provider refused it (defaults to `probeClaudeAccess`; none for Codex; tests). */
+  probeAccess?: (login: { provider: Provider; configHome: string }) => Promise<LoginAccess | undefined>;
 }
 
 /** What the PR stage puts on the pull request it opens for the task. */
@@ -6094,8 +6097,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // The reading is the freshest there is: every task's next lease reads
           // it (resolveCredentialOrder skips a login whose cap covers its model).
           const account = schedulingAccount;
+          const access = deps.probeAccess ?? (({ provider, configHome }) => provider === 'claude'
+            ? probeClaudeAccess({ configHome }) : Promise.resolve(undefined));
           turnError = await confirmSandboxFailure(err, async () => (login ? probe(login) : undefined), Date.now(),
-            profile.model ?? defaultModel(profile.provider), account ? (reading) => cacheUsageReading(store, account, reading) : undefined);
+            profile.model ?? defaultModel(profile.provider), account ? (reading) => cacheUsageReading(store, account, reading) : undefined,
+            async () => (login ? access(login) : undefined));
         }
         // On the credit, a turn that stopped because the credit ran out (its
         // OpenRouter key's limit, or the gateway proxy's refusal) waits for
