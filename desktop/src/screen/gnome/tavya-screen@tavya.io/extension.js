@@ -48,6 +48,8 @@ export default class TavyaScreen extends Extension {
     this._pointer = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
     this._keyboard = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
     this._lastOwn = 0;
+    this._queued = false;
+    this._flushes = new Set();
     this._expected = null;
     this._exported = Gio.DBusExportedObject.wrapJSObject(IFACE, this._methods());
     this._exported.export(Gio.DBus.session, PATH);
@@ -60,6 +62,7 @@ export default class TavyaScreen extends Extension {
   }
 
   disable() {
+    for (const flush of [...this._flushes]) flush.done();
     this._hideOverlay(true);
     if (this._pollId) GLib.source_remove(this._pollId);
     this._pollId = 0;
@@ -138,7 +141,9 @@ export default class TavyaScreen extends Extension {
         if (escape && !pressed) GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { if (this._overlayShown) this._grabEscape(true); return GLib.SOURCE_REMOVE; });
       },
       // A character no key of the person's layout types: given to the focused app as text (its input method's commit).
-      Commit: (text) => { this._own(); Main.inputMethod.commit(text); },
+      // It waits for the agent's keys and clicks before it to reach the app: they are delivered at the Shell's next
+      // frame, the commit at once, so "Hello, é" would arrive as "Hello,é " (or in the field clicked away from).
+      Commit: async (text) => { await this._delivered(); this._lastOwn = GLib.get_monotonic_time() / 1000; Main.inputMethod.commit(text); },
       Show: (json) => { this._show(JSON.parse(json)); },
       // The agent's pointer goes to (x, y): the pill steps to the other edge first if it is there (it never hides an
       // app's menu from agents nor takes their click).
@@ -149,7 +154,31 @@ export default class TavyaScreen extends Extension {
 
   _emit(signal, value) { this._exported?.emit_signal(signal, new GLib.Variant('(s)', [value])); }
   _now() { return GLib.get_monotonic_time(); }
-  _own() { this._lastOwn = GLib.get_monotonic_time() / 1000; }
+  _own() { this._lastOwn = GLib.get_monotonic_time() / 1000; this._queued = true; }
+
+  /**
+   * Resolves once the input this extension queued has been handled: the Shell handles queued events at the start of a
+   * frame, and its virtual devices queue them from their own thread, so two whole frames after the last of them (half
+   * a second at most: a frame that never comes, as while the screen is locked, must not hold the agent).
+   */
+  _delivered() {
+    if (!this._queued) return Promise.resolve();
+    this._queued = false;
+    return new Promise((resolve) => {
+      let frames = 0;
+      const flush = { done: () => {
+        if (flush.updateId) global.stage.disconnect(flush.updateId);
+        if (flush.timerId) GLib.source_remove(flush.timerId);
+        flush.updateId = flush.timerId = 0;
+        this._flushes.delete(flush);
+        resolve();
+      } };
+      flush.updateId = global.stage.connect('after-update', () => { if (++frames >= 2) flush.done(); else global.stage.queue_redraw(); });
+      flush.timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => { flush.timerId = 0; flush.done(); return GLib.SOURCE_REMOVE; });
+      this._flushes.add(flush);
+      global.stage.queue_redraw();
+    });
+  }
 
   // ── what the app's rules need ─────────────────────────────────────────────
 
