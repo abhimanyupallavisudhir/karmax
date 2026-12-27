@@ -5,11 +5,23 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import {
-  FORM_SAVE_TARGETS, assertMessageForms, checkForm, compileFormRoute, fillFormTemplate, formFences, formSaveTarget,
-  formValues, messageFormPolicy, messageFormProblems, parseForm, refusedFormsNotice, withRefusedForms,
+  FORM_LIMITS, FORM_SAVE_TARGETS, assertMessageForms, checkForm, compileFormRoute, fillFormTemplate, formFences, formMediaKind, formMediaRefs,
+  formSaveTarget, formValues, messageFormPolicy, messageFormProblems, parseForm, refusedFormsNotice, withRefusedForms,
 } from '../src/domain/message-forms.js';
 
 const fence = (spec: unknown) => `\`\`\`form\n${typeof spec === 'string' ? spec : JSON.stringify(spec, null, 2)}\n\`\`\``;
+const MEDIA_FORMS: unknown[] = [
+  { label: 'Which logo?', options: [{ label: 'Bold', media: 'logos/a.png' }, { media: 'logos/calm-blue.png', recommended: true }, 'Neither (Recommended)'] },
+  { fields: ['Signups this week: ![chart](charts/signups.png)', { name: 'go', type: 'toggle' }, { name: 'why', type: 'voice', optional: true }, 'The end.'] },
+  { fields: [{ name: 'photo', type: 'photo' }, { name: 'doc', type: 'file', accept: 'application/pdf', multiple: true }, { name: 'clip', type: 'recording' }] },
+  { fields: [{ name: 'where', type: 'spot', media: 'https://example.com/shot.png', label: 'Click where it is wrong' }, { name: 'reply', type: 'draft', default: 'Hi Leo' }] },
+  { fields: [{ name: 'where', type: 'spot' }] },
+  { fields: [{ name: 'reply', type: 'draft' }] },
+  { fields: [{ name: 'k', type: 'photo' }], save: { method: 'PUT', path: '/api/settings/x', body: { a: '{{k}}' } } },
+  { label: 'Which?', options: [{ label: 'A', media: 'javascript:alert(1)' }] },
+  { label: 'Which?', options: [{ label: 'A', media: '../../etc/passwd' }, { label: 'B', media: 'http://example.com/b.png' }] },
+  { fields: Array.from({ length: 12 }, (_, i) => `Block ${i}`).concat(['x']).map((b, i) => i === 12 ? { name: 'a' } as any : b) },
+];
 const secretForm = (save: unknown) => JSON.stringify({ fields: [{ name: 'key', label: 'API key', type: 'secret' }], save });
 
 describe('message forms: the shared validator', () => {
@@ -119,7 +131,70 @@ describe('message forms: the shared validator', () => {
       ...['DELETE', 'GET'].map((method) => JSON.stringify({ fields: [{ name: 'a' }], save: { method, path: '/api/x' } })),
       ...['https://evil.example/api/x', '/api/../x', '/login', '/api/a b'].map((p) => JSON.stringify({ fields: [{ name: 'a' }], save: { path: p } })),
       JSON.stringify({ title: 'x'.repeat(300), fields: Array.from({ length: 25 }, (_, i) => ({ name: `f${i}`, options: Array.from({ length: 60 }, (_, j) => `o${j}`) })) }),
+      ...MEDIA_FORMS.map((spec) => JSON.stringify(spec)),
     ];
     for (const source of corpus) expect(JSON.parse(JSON.stringify(parseForm(source))), source.slice(0, 80)).toEqual(JSON.parse(JSON.stringify(webParse(source))));
+  });
+});
+
+describe('message forms: media and media answers (wiki features/message-forms § Media, § Answers)', () => {
+  const parsed = (spec: unknown) => parseForm(JSON.stringify(spec));
+  const problem = (spec: unknown) => { const verdict = checkForm(JSON.stringify(spec)); return verdict.ok ? undefined : verdict.problem; };
+
+  it('takes media on options, a label from the file when none is given, and the recommended one either way', () => {
+    const { form } = parsed(MEDIA_FORMS[0]);
+    expect(form!.fields[0]!.options).toEqual([
+      { value: 'Bold', label: 'Bold', media: 'logos/a.png' },
+      { value: 'Calm blue', label: 'Calm blue', media: 'logos/calm-blue.png', recommended: true },
+      { value: 'Neither', label: 'Neither', recommended: true },
+    ]);
+    expect(form!.quick).toBe(true);
+    expect(formMediaRefs(form!)).toEqual(['logos/a.png', 'logos/calm-blue.png']);
+  });
+
+  it('shows text and pictures between fields, where they were put', () => {
+    const { form } = parsed(MEDIA_FORMS[1]);
+    expect(form!.blocks).toEqual([{ at: 0, markdown: 'Signups this week: ![chart](charts/signups.png)' }, { at: 2, markdown: 'The end.' }]);
+    expect(form!.fields.map((field) => [field.name, field.type, field.optional])).toEqual([['go', 'toggle', true], ['why', 'voice', true]]);
+    expect(formMediaRefs(form!)).toEqual(['charts/signups.png']);
+  });
+
+  it('reads the answer types and their aliases: a photo is a file taking pictures', () => {
+    const { form } = parsed(MEDIA_FORMS[2]);
+    expect(form!.fields.map((field) => [field.type, field.accept, field.multiple])).toEqual([['file', 'image', false], ['file', 'pdf', true], ['voice', undefined, undefined]]);
+    const { form: other } = parsed(MEDIA_FORMS[3]);
+    expect(other!.fields.map((field) => [field.type, field.media, field.default])).toEqual([
+      ['spot', 'https://example.com/shot.png', undefined], ['draft', undefined, 'Hi Leo']]);
+  });
+
+  it('refuses, saying why: a spot without its image, a draft without its text, files saved to settings, media from elsewhere', () => {
+    expect(problem(MEDIA_FORMS[4])).toBe('field "Where" (spot) needs "media": the image to mark');
+    expect(problem(MEDIA_FORMS[5])).toBe('field "Reply" (draft) needs the draft\'s text in "default"');
+    expect(problem(MEDIA_FORMS[6])).toMatch(/saves to settings but asks for a file, a recording or a mark/);
+    expect(problem(MEDIA_FORMS[7])).toBe('its media "javascript:alert(1)" is neither a path in your world nor an https:// URL');
+    expect(problem(MEDIA_FORMS[8])).toBe('its media "../../etc/passwd" is not a plain path inside your world');
+    expect(problem({ label: 'Which?', options: [{ label: 'B', media: 'http://example.com/b.png' }] })).toMatch(/neither a path in your world nor an https/);
+    expect(problem({ label: 'Which?', options: [{ label: 'B', media: '/etc/hosts' }] })).toBeUndefined();
+  });
+
+  it('holds its limits: blocks, their text, a draft, media per form', () => {
+    expect(problem(MEDIA_FORMS[9])).toBe(`it has more than ${FORM_LIMITS.blocks} text or media blocks`);
+    expect(problem({ fields: ['x'.repeat(FORM_LIMITS.blockText + 1), { name: 'a' }] })).toMatch(/over 4000 characters/);
+    expect(problem({ fields: [{ name: 'r', type: 'draft', default: 'x'.repeat(FORM_LIMITS.draft + 1) }] })).toMatch(/over 20000 characters/);
+    const many = { label: 'Which?', options: Array.from({ length: FORM_LIMITS.media + 1 }, (_, i) => ({ label: `L${i}`, media: `m/${i}.png` })) };
+    expect(problem(many)).toBe(`it shows ${FORM_LIMITS.media + 1} media files; at most ${FORM_LIMITS.media} per form`);
+  });
+
+  it('names the kind of each media by its name', () => {
+    expect(['a.PNG', 'b.mp4', 'c.m4a', 'd.pdf', 'e.md', 'f.html', 'g.csv', 'h.bin', 'https://x.example/img?id=1', 'https://x.example/a.webm']
+      .map(formMediaKind)).toEqual(['image', 'video', 'audio', 'pdf', 'markdown', 'html', 'text', 'file', 'image', 'video']);
+  });
+
+  it('refuses one form of a message by its index, as for media that could not be saved', () => {
+    const text = `${fence(MEDIA_FORMS[0] as object)}\n\n${fence(MEDIA_FORMS[1] as object)}`;
+    const { text: kept, problems } = withRefusedForms(text, new Map([[1, 'its media charts/signups.png could not be saved: no such file in your world']]));
+    expect(problems).toEqual(['form 2: its media charts/signups.png could not be saved: no such file in your world']);
+    expect(formFences(kept)).toHaveLength(1);
+    expect(kept).toContain('```form-refused');
   });
 });

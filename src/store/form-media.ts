@@ -59,7 +59,7 @@ export async function saveFormMedia(deps: { store: Store; objects: ObjectStore; 
       const sniffed = sniffMedia(bytes.subarray(0, 4096));
       // Pictures, clips and PDFs are typed by their bytes; pages and text by their name, and shown sandboxed.
       const typed = sniffed.kind !== 'file' ? sniffed : undefined;
-      if (['image', 'video', 'audio', 'pdf'].includes(named) && !typed) throw new Error(`is not a ${named} tavya can show`);
+      if (['image', 'video', 'audio', 'pdf'].includes(named) && !typed) throw new Error(`is not ${named === 'image' ? 'an image' : named === 'audio' ? 'audio' : named === 'pdf' ? 'a PDF' : 'a video'} tavya can show`);
       const mediaType = typed?.mediaType ?? (named === 'html' ? 'text/html; charset=utf-8' : named === 'markdown' ? 'text/markdown; charset=utf-8'
         : named === 'text' ? 'text/plain; charset=utf-8' : contentType && /^text\/(plain|markdown|html)\b/.test(contentType) ? contentType : 'application/octet-stream');
       const name = /^https:/i.test(ref)
