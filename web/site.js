@@ -252,7 +252,7 @@
       ['computer', 'Computer', 'The cloud computer a task works on, with the project’s repositories, Memory, data and secrets. Saved and stopped while idle.', 'world (API), computer provider'],
       ['wiki', 'Memory', 'Skills and facts that agents read before working and update as they learn. Each project and organization has one.', 'wiki (its former name), read_memory, [[ in a prompt'],
       ['working-memory', 'Working memory', 'One agent’s own plan, open threads and decisions, kept as a page of Memory. A long-running agent starts each fresh session from it.', 'Notes (its former name), read_working_memory, update_working_memory'],
-      ['ask', 'Ask tavya', 'A question or errand for tavya. It goes to your organization’s CEO, or to a quick task with no computer, as Settings says.', 'Ask (A), /ask'],
+      ['ask', 'Ask tavya', 'The button for a question or errand: it goes to your organization’s CEO or to a quick task (Settings → Ask).', 'Ask (A), /ask'],
     ]],
     ['Starting work later', [
       ['trigger', 'Trigger', 'What starts a task later: other tasks finishing, a schedule, or an event. Without one, a task starts now.', 'dependency, schedule, event'],

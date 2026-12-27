@@ -415,6 +415,22 @@ export function askOpen(ask: Pick<TodoAsk, 'done' | 'dismissed' | 'replaced' | '
   return !ask.done && !ask.dismissed && !ask.replaced && !ask.withdrawn;
 }
 
+/**
+ * How long a question may wait on a working agent above that created its task
+ * (software-dev CREATOR_ASK_PATIENCE, and askReach for one whose wait is
+ * over) before it goes to the person the task acts for. Such agents answer in
+ * minutes when they answer at all (task #1800 measured tavya.io's): one that
+ * has not after this read it and moved on.
+ */
+export const CREATOR_ASK_PATIENCE_MS = 2 * 60 * 60_000;
+/** A patience in words: "2 hours", "45 minutes". */
+export function patienceWords(ms: number): string {
+  if (ms < 60_000) return `${Math.round(ms / 1000)} seconds`;
+  const minutes = Math.round(ms / 60_000);
+  if (minutes % 60 === 0 && minutes >= 60) return `${minutes / 60} hour${minutes === 60 ? '' : 's'}`;
+  return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+}
+
 /** Selectors that name people (not an agent, a task or an Authorizer): `asksPeople`'s rule. */
 const peopleSelectors = (to: readonly string[]) => to.filter((selector) => !/^(?:agent|task|avatar|task-agent):/.test(String(selector)));
 
@@ -443,6 +459,9 @@ export function askReach(ask: TodoAsk, context: {
   wait?: Pick<NonNullable<TaskView['waitingFor']>, 'kind' | 'audience' | 'reviewerTask'> | undefined;
   parentTaskId?: string | undefined;
   works: (taskId: string) => boolean;
+  /** Now (ms): with it, a question left with the agent above that created the task longer than
+   *  CREATOR_ASK_PATIENCE_MS is people's (that agent read it and moved on). A sub-task's parent keeps its own. */
+  now?: number;
 }): { agent: string } | { people: string[] } | undefined {
   if (!askOpen(ask)) return undefined;
   const creator = { people: ['@creator'] };
@@ -457,7 +476,11 @@ export function askReach(ask: TodoAsk, context: {
   const people = peopleSelectors(to);
   if (people.length) return { people };
   const above = to.find((selector) => selector.startsWith('task:') && context.works(selector.slice(5)));
-  if (above) return { agent: above };
+  // Its wait is over (a timed ask's minutes passed) and the agent above never answered: people's now.
+  const unanswered = context.now !== undefined && ask.createdAt > 0 && context.now - ask.createdAt >= CREATOR_ASK_PATIENCE_MS
+    && !!above && above.slice(5) !== context.parentTaskId;
+  if (above && !unanswered) return { agent: above };
+  if (unanswered) return creator;
   if (to.includes('agent:responder') && ask.asker !== 'responder') return { agent: 'agent:responder' };
   return creator;
 }

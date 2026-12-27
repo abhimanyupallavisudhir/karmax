@@ -1,7 +1,7 @@
-import { ArrivalForecast } from './forecast.js';
+import { ArrivalForecast, thinned } from './forecast.js';
 import { loadModel, schedulingPriority, type ModelSource, type SchedulingModel } from './model.js';
 import { pruneOrders, type OrderConstraint } from './order.js';
-import { DEFAULT_SCHEDULING, schedule, type LoginState, type QueueStatus, type TreeState, type TurnRequest } from './policy.js';
+import { DEFAULT_SCHEDULING, schedule, type Forecast, type LoginState, type QueueStatus, type TreeState, type TurnRequest } from './policy.js';
 import { SizeModel } from './size-model.js';
 import { meterKey, type SessionMeter } from '../domain/long-running.js';
 import { MAIN_AGENT } from '../domain/participants.js';
@@ -127,6 +127,17 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
   for (const r of roots) ledgers.set(r, await kvJson<TreeLedger>(store, treeKey(r)));
   const remainingTurn = (burn: number, grantedAt?: number) =>
     burn * TURN_MINUTES.residual(grantedAt ? Math.max(0, now - grantedAt / 60_000) : 0, TURN_CAP).mean;
+  // The providers each tree's turns use (waiting and running): its demand prices only their logins.
+  const providerOf = (q: PlanInput['queue'][number]) => q.provider ?? accounts.get(allowedFor(q)[0] ?? '')?.provider;
+  const usedBy = new Map<string, Set<string>>();
+  const uses = (taskId: string, provider: string | undefined) => {
+    if (!provider) return;
+    const r = root(taskId);
+    if (!usedBy.has(r)) usedBy.set(r, new Set());
+    usedBy.get(r)!.add(provider);
+  };
+  for (const q of part.queue) uses(q.taskId, providerOf(q));
+  for (const g of part.granted) uses(g.taskId, accounts.get(g.accountId)?.provider);
   const trees: TreeState[] = [...roots].map((r) => {
     const ledger = ledgers.get(r);
     const burn = ledger?.burn ?? defaultBurn;
@@ -136,7 +147,8 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
     return { id: r, priority: schedulingPriority(rootTask?.priority), attained: ledger?.spent ?? 0, burnRate: burn,
       turnCost: burn * meanTurn, running: running.length, lanes: Math.max(1, running.length + waiting),
       committed: running.reduce((s, g) => s + remainingTurn(burn, g.grantedAt), 0),
-      ...(ledger?.lastLogin ? { lastLogin: ledger.lastLogin } : {}) };
+      ...(ledger?.lastLogin ? { lastLogin: ledger.lastLogin } : {}),
+      ...(usedBy.has(r) ? { providers: [...usedBy.get(r)!] } : {}) };
   });
   const burnOf = new Map(trees.map((t) => [t.id, t.burnRate]));
 
@@ -165,8 +177,14 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
   });
   const { order, runNow } = await manualChoices(store, org);
   for (const tree of trees) if (runNow.has(tree.id)) tree.runNow = true;
-  const forecast = { arrivals: model ? ArrivalForecast.from(model.forecast) : new ArrivalForecast(), size, burnRate: defaultBurn,
-    lanes: model?.lanes ?? 1.3 };
+  const forecast: Forecast = { arrivals: model ? ArrivalForecast.from(model.forecast) : new ArrivalForecast(), size, burnRate: defaultBurn,
+    lanes: model?.lanes ?? 1.3,
+    // Each provider's quota is priced by the arrivals expected to use it (without a fitted model, none),
+    // as many as spend what that provider's arrivals have spent: the size law alone said 2.7× too much.
+    byProvider: Object.fromEntries(Object.entries(model?.providers ?? {}).map(([provider, state]) => {
+      const spend = model?.arrivalSpend?.[provider];
+      return [provider, thinned(ArrivalForecast.from(state), spend === undefined ? 1 : spend / size.mean)];
+    })) };
   const result = schedule({ now, logins, trees, requests, forecast, order, params: DEFAULT_SCHEDULING, seed: Math.floor(nowMs / 60_000) });
 
   const split = (id: string) => { const [taskId, turnId] = id.split('\u0000') as [string, string]; return { taskId, turnId }; };

@@ -6,6 +6,10 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 **Agents act freely in tavya’s browser.** Nothing an agent does in the app’s browser asks you any more: no question before a purchase, a download or a click. What is signed in there is what you or the vault put there for agents.
 
+## 1.3.2
+
+**tavya in Finder on Mac.** A project's view picker (Files) offers **Add to Finder**: its files appear in Finder under Locations and download only when you open them. Links to tavya.io open in the app.
+
 ## 1.3.1
 
 **Payment and sign-in boxes inside pages, in tavya’s browser.** Agents can now see and use a box another site shows inside a page (such as Google’s payment form), and a window it opens (“Verify it’s you”) shows up for them instead of staying out of reach.

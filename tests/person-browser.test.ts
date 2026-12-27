@@ -65,8 +65,10 @@ describe('the extension', () => {
   it('signs in only as itself: the copy from tavya.io/download (its ID from its key) and the stores’ listed copies', () => {
     expect(bundledExtensionId()).toBe(extensionIdFromKey((manifest as { key: string }).key));
     expect(bundledExtensionId()).toMatch(/^[a-p]{32}$/);
-    expect(STORE_EXTENSION_IDS.chrome).toBe('mhonfehplnhlolcnadgcpiablgmdiclc');
-    expect(browserRedirectUris()).toEqual([bundledExtensionId(), STORE_EXTENSION_IDS.chrome].map((id) => `https://${id}.chromiumapp.org/signed-in`));
+    expect(STORE_EXTENSION_IDS.chrome).toBe('bpldfmjddhjgnpkhceagkkcnlpkgnjpg');
+    // The first listing's copies, installed before it went unavailable, keep signing in.
+    expect(STORE_EXTENSION_IDS.chromeLegacy).toBe('mhonfehplnhlolcnadgcpiablgmdiclc');
+    expect(browserRedirectUris()).toEqual([bundledExtensionId(), STORE_EXTENSION_IDS.chrome, STORE_EXTENSION_IDS.chromeLegacy].map((id) => `https://${id}.chromiumapp.org/signed-in`));
   });
   it('asks for no permission to read the person’s tabs, history, bookmarks, passwords or pages', () => {
     const permissions = (manifest as { permissions: string[] }).permissions;

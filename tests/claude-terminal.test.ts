@@ -664,6 +664,51 @@ describe('Claude Agent SDK terminal outcome contract', () => {
     expect(failure.metadata).toMatchObject({ kind, permanence: 'hard', provider: 'claude', source: 'structured' });
   });
 
+  // #1803: the frame Claude Code sent task #1687 on 27 Dec 2026 for login
+  // claude-manyu-old-2, whose plan had ended (recorded from production; the
+  // misleading result envelope is the one #183 recorded).
+  const PLAN_ENDED = 'Claude Code can\'t use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)';
+  const LIED_SUCCESS = { type: 'result', subtype: 'success', is_error: true, errors: ['completed'], session_id: 's1' };
+  it('types the recorded plan-ended refusal as the login\'s hard credential failure, keeping its words', async () => {
+    sdkState.messages = [{ type: 'assistant', session_id: 's1', error: 'oauth_org_not_allowed',
+      message: { model: '<synthetic>', content: [{ type: 'text', text: PLAN_ENDED }] } }, LIED_SUCCESS];
+    const failure = await new ClaudeAdapter().runTurn(input, ctx).catch((e) => e);
+    expect(failure).toBeInstanceOf(ProviderFailure);
+    expect(failure.message).toBe(PLAN_ENDED);
+    expect(failure.metadata).toEqual({ kind: 'credential', permanence: 'hard', provider: 'claude', source: 'structured',
+      diagnostic: { code: 'oauth_org_not_allowed', message: PLAN_ENDED } });
+  });
+
+  it('reads the same notice on a frame Claude Code wrote itself without a code', async () => {
+    sdkState.messages = [{ type: 'assistant', session_id: 's1',
+      message: { model: '<synthetic>', content: [{ type: 'text', text: PLAN_ENDED }] } }, LIED_SUCCESS];
+    const failure = await new ClaudeAdapter().runTurn(input, ctx).catch((e) => e);
+    expect(failure).toBeInstanceOf(ProviderFailure);
+    expect(failure.metadata).toMatchObject({ kind: 'credential', permanence: 'hard', provider: 'claude',
+      diagnostic: { code: 'oauth_org_not_allowed', message: PLAN_ENDED } });
+  });
+
+  it('reads the notice when only the failed result carries it', async () => {
+    sdkState.messages = [{ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 's1', result: PLAN_ENDED, errors: [] }];
+    const failure = await new ClaudeAdapter().runTurn(input, ctx).catch((e) => e);
+    expect(failure).toBeInstanceOf(ProviderFailure);
+    expect(failure.metadata).toMatchObject({ kind: 'credential', permanence: 'hard', diagnostic: { code: 'oauth_org_not_allowed' } });
+  });
+
+  it.each([
+    'The customer\'s payment is past due and their plan has ended; I emailed them https://claude.ai/settings/billing.',
+    // Even the notice word for word, when the model wrote it (asked what the error said).
+    PLAN_ENDED,
+  ])('finishes a turn whose agent writes about billing: %s', async (text) => {
+    sdkState.messages = [
+      { type: 'assistant', session_id: 's1', message: { model: 'claude-opus-5-5', content: [{ type: 'text', text }] } },
+      { type: 'result', subtype: 'success', is_error: false, session_id: 's1', stop_reason: 'end_turn' },
+    ];
+    const turn = await new ClaudeAdapter().runTurn(input, ctx);
+    expect(turn.termination).toMatchObject({ kind: 'success' });
+    expect(turn.output).toBe(text);
+  });
+
   // tavya-error 3263761e3afa5929 (2026-11-13): Anthropic's Cloudflare edge answered
   // a sandbox with its HTML block page. Claude Code calls every 403 "Failed to
   // authenticate", reduces the page to its <title> and tags it authentication_failed;
