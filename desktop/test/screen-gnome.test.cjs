@@ -56,6 +56,8 @@ describe('GNOME on Wayland', { skip: process.env.TAVYA_GNOME_TEST !== '1' && 'ne
   test('typing reaches the focused Wayland app (a character outside the layout too), and Enter submits it', async () => {
     const typed = await controller.run({ args: { action: 'type', text: 'Hello, GNOME! é' } });
     assert.equal(typed.done, 'typed 15 characters');
+    // TAVYA_GNOME_SHOTS=<dir> keeps what the agent saw (the review's picture of GNOME on Wayland).
+    if (process.env.TAVYA_GNOME_SHOTS) fs.writeFileSync(path.join(process.env.TAVYA_GNOME_SHOTS, 'agent-view-typed.png'), Buffer.from(typed.image, 'base64'));
     await controller.run({ args: { action: 'key', key: 'enter', screenshot: false } });
     await until(() => printed.length > 0, 10_000, 'zenity to print the entry');
     assert.equal(printed.trim(), 'Hello, GNOME! é');
