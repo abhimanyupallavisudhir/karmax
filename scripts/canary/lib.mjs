@@ -233,7 +233,7 @@ export function markdownReport({ url, revision, startedAt, endedAt, results, qua
     const tasks = [...(result.retried?.tasks ?? []), ...result.tasks].map((task) => `[${task.num ? `#${task.num}` : task.label}](${task.url})`).join(' ');
     lines.push(`| ${result.id} | ${mark} ${result.status}${q} | ${String(step).replace(/\|/g, '\\|')} | ${minutes(result.ms)} | ${result.cost ? money(result.cost.totalUsd) : ''} | ${tasks} |`);
   }
-  if (overhead) lines.push(`| CEO and Authorizer | ${overhead.tasks} decide calls |  |  | ${money(overhead.totalUsd)} |  |`);
+  if (overhead) lines.push(`| CEO and Authorizer | ${overhead.tasks} tasks of this run |  |  | ${money(overhead.totalUsd)} |  |`);
   const notes = results.flatMap((result) => result.notes.map((note) => `- ${result.id}: ${note}`));
   if (notes.length) lines.push('', '**Notes**', ...notes);
   return `${lines.join('\n')}\n`;
