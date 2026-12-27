@@ -94,18 +94,30 @@ global.api = async () => [{ id: 'holder-1', name: 'A Person', type: 'individual'
 if (load('syncPaymentProviderControls')) {
   const holder = { innerHTML: '' };
   const states = { holder: null, issue: null };
-  const box = { querySelector(selector) {
-    if (selector === '.card-cardholder') return holder;
-    if (selector === '.pay-cardholder') return { classList: { toggle(_name, hidden) { states.holder = hidden; } } };
-    if (selector === '.stripe-issue') return { classList: { toggle(_name, hidden) { states.issue = hidden; } } };
-    return null;
-  } };
+  const addCard = { hidden: false };
+  const stripeForm = { hidden: false };
+  const box = {
+    querySelector(selector) {
+      if (selector === '.card-cardholder') return holder;
+      if (selector === '.pay-cardholder') return { classList: { toggle(_name, hidden) { states.holder = hidden; } } };
+      if (selector === '.stripe-issue') return { classList: { toggle(_name, hidden) { states.issue = hidden; } } };
+      return null;
+    },
+    querySelectorAll(selector) {
+      return selector === '.payment-add-card, .pay-stripe' ? [addCard, stripeForm] : [];
+    },
+  };
   (async () => {
     await syncPaymentProviderControls(box, { providers: [{ name: 'stripe', connected: true }] }, '/api/payments');
     ok(states.holder === false && states.issue === false, 'Stripe controls appear immediately after connecting');
     ok(holder.innerHTML.includes('A Person'), 'Stripe cardholders load immediately after connecting');
     await syncPaymentProviderControls(box, { providers: [{ name: 'stripe', connected: false }] }, '/api/payments');
     ok(states.holder === true && states.issue === true, 'Stripe controls hide immediately after disconnecting');
+    ok(!addCard.hidden && !stripeForm.hidden, 'Add card and Stripe stay shown when the server does not say otherwise');
+    await syncPaymentProviderControls(box, { providers: [{ name: 'stripe', connected: true }], mayAddCard: false }, '/api/payments');
+    ok(addCard.hidden && stripeForm.hidden, 'Add card and Stripe hide for someone who may not add a card');
+    await syncPaymentProviderControls(box, { providers: [{ name: 'stripe', connected: true }], mayAddCard: true }, '/api/payments');
+    ok(!addCard.hidden && !stripeForm.hidden, 'Add card and Stripe show for someone who may add a card');
     finish();
   })().catch((error) => { console.error(error); failed++; finish(); });
 } else finish();
