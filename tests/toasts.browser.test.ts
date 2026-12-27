@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest';
+import type { Locator } from 'playwright';
 import { closeConsoleBrowser, consolePage } from './helpers/console-page.js';
 
 afterAll(closeConsoleBrowser);
@@ -24,6 +25,12 @@ async function page(options: Parameters<typeof consolePage>[0] = {}) {
   return ui;
 }
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Wait until these toasts have risen into place. Their rise is a transform,
+ * and a box measured mid-rise goes through float32 maths: at y ≈ 700 a 24 px
+ * button measured 23.99993896484375 (CI, 2026-12-27). Geometry is checked
+ * where the toast stays, not on its way in. */
+const atRest = (toasts: Locator) => toasts.evaluateAll((all) =>
+  Promise.all(all.flatMap((toast) => toast.getAnimations().map((rise: { finished: Promise<unknown> }) => rise.finished))));
 
 describe('toasts', () => {
   it('stay twice as long as they did, by kind, and leave when their bar runs out', async () => {
@@ -56,6 +63,7 @@ describe('toasts', () => {
     const dismiss = error.getByRole('button', { name: 'Dismiss' });
     // Every kind has one, at least 24 px on a phone, at the top right.
     expect(await ui.page.getByRole('button', { name: 'Dismiss' }).count()).toBe(2);
+    await atRest(error);
     const [toastBox, closeBox] = [(await error.boundingBox())!, (await dismiss.boundingBox())!];
     expect(closeBox.width).toBeGreaterThanOrEqual(24);
     expect(closeBox.height).toBeGreaterThanOrEqual(24);
@@ -134,6 +142,7 @@ describe('toasts', () => {
   it('stack without overlapping, errors assertive and the rest polite, five at most', async () => {
     const ui = await page();
     await ui.run(`toast('Saved'); toast('Task archived', false, { label: 'Undo', fn() {} }); toast('Could not save', true)`);
+    await atRest(ui.page.locator('#toasts .toast'));
     const boxes = await ui.page.locator('#toasts .toast').evaluateAll((all) => all.map((t) => t.getBoundingClientRect().toJSON()));
     for (let i = 1; i < boxes.length; i++) expect(boxes[i].top).toBeGreaterThanOrEqual(boxes[i - 1].bottom);
     // One column: each as wide as the widest.

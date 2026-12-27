@@ -19,6 +19,8 @@ import {
   USAGE_TTL_MS,
   withLastReading,
   withStreamReadings,
+  probeClaudeAccess,
+  parseClaudeAccess,
 } from '../src/agent/usage.js';
 import { isTransportError, ProviderFailure, ProviderOutage } from '../src/agent/limits.js';
 
@@ -480,6 +482,91 @@ describe('probeClaudeUsage', () => {
         minValidityMs: 60_000,
         run: async () => { throw new Error('must not run'); },
       })).resolves.toBe(false);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+// The host's own check of a login a sandbox said was refused (#1803): one
+// one-word Haiku turn on the host, read from Claude Code's stream-json.
+describe('parseClaudeAccess / probeClaudeAccess', () => {
+  const PLAN_ENDED = "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)";
+  const frame = (o: object) => JSON.stringify(o);
+  const init = frame({ type: 'system', subtype: 'init', session_id: 's' });
+  // Recorded shape of #1687's refused turn: a synthetic assistant frame with
+  // the structured code, then a result that claims success.
+  const REFUSED = [init,
+    frame({ type: 'assistant', error: 'oauth_org_not_allowed', message: { model: '<synthetic>', content: [{ type: 'text', text: PLAN_ENDED }] } }),
+    frame({ type: 'result', subtype: 'success', is_error: false, result: PLAN_ENDED }),
+  ].join('\n');
+  const ANSWERED = [init,
+    frame({ type: 'assistant', message: { model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'OK' }] } }),
+    frame({ type: 'result', subtype: 'success', is_error: false, result: 'OK' }),
+  ].join('\n');
+
+  it('reads the structured refusal with its notice', () => {
+    expect(parseClaudeAccess(REFUSED)).toEqual({ refused: { code: 'oauth_org_not_allowed', message: PLAN_ENDED } });
+  });
+
+  it('reads the notice alone as a refusal', () => {
+    const stream = [init, frame({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: PLAN_ENDED }] } })].join('\n');
+    expect(parseClaudeAccess(stream)).toEqual({ refused: { code: 'oauth_org_not_allowed', message: PLAN_ENDED } });
+  });
+
+  it('reads billing_error and authentication_failed as refusals', () => {
+    for (const code of ['billing_error', 'authentication_failed']) {
+      const stream = frame({ type: 'assistant', error: code, message: { content: [{ type: 'text', text: 'x' }] } });
+      expect(parseClaudeAccess(stream)).toEqual({ refused: { code, message: 'x' } });
+    }
+  });
+
+  it('reads an answered turn as a working login', () => {
+    expect(parseClaudeAccess(ANSWERED)).toEqual({ ok: true });
+  });
+
+  it('says nothing about a rate limit, an empty stream or a success with no answer', () => {
+    expect(parseClaudeAccess(frame({ type: 'assistant', error: 'rate_limit', message: { content: [{ type: 'text', text: 'slow down' }] } }))).toBeUndefined();
+    expect(parseClaudeAccess('')).toBeUndefined();
+    expect(parseClaudeAccess([init, frame({ type: 'result', subtype: 'success', is_error: false, result: '' })].join('\n'))).toBeUndefined();
+  });
+
+  const mkHome = () => {
+    const home = path.join(os.tmpdir(), `karmax-access-test-${crypto.randomBytes(5).toString('hex')}`);
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, '.credentials.json'), JSON.stringify({ claudeAiOauth: {
+      accessToken: 'current-access', refreshToken: 'canonical-refresh', expiresAt: NOW + 3_600_000,
+    } }));
+    return home;
+  };
+
+  it('checks the login in an isolated copy without refresh authority', async () => {
+    const home = mkHome();
+    let probed = '';
+    try {
+      const r = await probeClaudeAccess({ configHome: home, now: NOW, run: async (probeHome) => {
+        probed = probeHome;
+        expect(probeHome).not.toBe(home);
+        const c = JSON.parse(fs.readFileSync(path.join(probeHome, '.credentials.json'), 'utf8'));
+        expect(c.claudeAiOauth.accessToken).toBe('current-access');
+        expect(c.claudeAiOauth.refreshToken).toBeUndefined();
+        return REFUSED;
+      } });
+      expect(r).toEqual({ refused: { code: 'oauth_org_not_allowed', message: PLAN_ENDED } });
+      expect(fs.existsSync(probed)).toBe(false);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('says nothing when the check itself fails or the home has no login', async () => {
+    const home = mkHome();
+    try {
+      expect(await probeClaudeAccess({ configHome: home, now: NOW, run: async () => { throw new Error('spawn failed'); } })).toBeUndefined();
+      fs.rmSync(path.join(home, '.credentials.json'));
+      let ran = false;
+      expect(await probeClaudeAccess({ configHome: home, now: NOW, run: async () => { ran = true; return ANSWERED; } })).toBeUndefined();
+      expect(ran).toBe(false);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
