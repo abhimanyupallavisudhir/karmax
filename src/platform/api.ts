@@ -8867,6 +8867,12 @@ export class KarmaxApi {
       ...(replaces ? { beforeAsking: async () => { await this.withdrawAsk(token, replaces, { replaced: true }, { at: Date.now() }); } } : {}) });
   }
 
+  /** Whether task `taskId`'s Responder works now to answer an agent's question
+   *  (software-dev's `responderAnswering` query); false for a workflow without it. */
+  private async responderAnswering(taskId: string): Promise<boolean> {
+    try { return (await (await this.workflowHandle(taskId)).query('responderAnswering')) === true; } catch { return false; }
+  }
+
   /** The ring key (askRingKey) of the question an escalation replaces: its own escalation's, else its words'. */
   private async replacedAskRingKey(caller: ScopedToken, itemId: string): Promise<string | undefined> {
     const taskId = caller.taskId !== '*' ? caller.taskId : undefined;
@@ -8890,11 +8896,18 @@ export class KarmaxApi {
     const taskId = args.taskId ? (await this.taskByRef(token, args.taskId)).id : caller.taskId !== '*' ? caller.taskId : undefined;
     if (!taskId) throw new Error('taskId is required for a non-task caller');
     const task = (await this.deps.store.getTask(taskId));
+    // The task's Responder passing on the question it works to answer: the
+    // question goes to these people (a redirect, below), keeping its form, and
+    // the Responder's reply no longer closes it. While the Responder works, the
+    // task's view shows its turn, not the wait on it (#1687: its escalate was
+    // posted as a mention, and its reply then closed ask-27, so nobody had it).
+    const responderPassesOn = !!task && caller.taskId === taskId && caller.participant === 'responder' && this.sharedConversation(task)
+      && (task.lastView?.waitingFor?.kind === 'responder' || await this.responderAnswering(taskId));
     // Another of the task's agents (a helper called in with @, the Responder, a
     // Reviewer) asking people does not hold the task the main agent is driving:
     // it asks them in the conversation, and their reply calls it back.
     if (task && caller.taskId === taskId && caller.participant && caller.participant !== MAIN_AGENT && this.sharedConversation(task)
-      && task.lastView?.waitingFor?.kind !== 'responder') {
+      && !responderPassesOn) {
       if (!args.audience?.length) throw new ValidationError(unnamedAudienceError(await this.escalationTargets(task), !!task.parentTaskId));
       const audience = args.audience;
       const evidence = await this.askEvidence(task, args.attachments, args.replaces);
@@ -8931,7 +8944,7 @@ export class KarmaxApi {
     // same wait, asking other people (software-dev ≥1.27). Anything else is the
     // historical lifecycle move that stops the work and holds for input.
     const redirect = this.sharedConversation(task)
-      && (own ? waitingOn === 'human' || waitingOn === 'parent' || waitingOn === 'responder' : asksCaller);
+      && (own ? waitingOn === 'human' || waitingOn === 'parent' || waitingOn === 'responder' || responderPassesOn : asksCaller);
     if (!redirect && !passing?.count && !(await this.availableStageTransitions(task, view)).some((move) => move.target === 'human'))
       throw new Error(`cannot request human input from ${stageName(view.stage)}`);
 
@@ -9220,9 +9233,11 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
    * The Authorizer did not decide: the request goes to the people who can, as the
    * console's summon sends it (the lowest level that can grant it all, else
    * the owners, else everyone eligible), and they are notified. Requests that
-   * asked people beside the Authorizer from the start (vault credentials, apps, a
-   * person's own items) already wait on them; an app's question is left to
-   * its people as the Authorizer's "defer" would. The asking task records why.
+   * asked people beside the Authorizer from the start (apps, a person's own
+   * items) already wait on them; one that asked its Authorizer alone (a vault
+   * credential) is raised for its people by the inbox as this event is recorded
+   * (Store.requestAskedNoPerson, #1573); an app's question is left to its
+   * people as the Authorizer's "defer" would. The asking task records why.
    */
   private async leaveAvatarRequestToPeople(call: AvatarCall, end: AvatarCallEnd | 'deferred', error?: string, reason?: string): Promise<void> {
     const task = await this.deps.store.getTask(call.failure.taskId);
