@@ -19,7 +19,8 @@
  *   argv[4] cdpUrl          loopback DevTools endpoint (default 127.0.0.1:19222, src/autonomy/cdp-endpoint.ts)
  *   --check                 only verify the page and field; type nothing
  *   --secret                the value is secret: the browser's tool launcher is told it first
- *                           (browser-secrets.mjs, shipped beside this file), so no tool answer carries it
+ *                           (browser-secrets.mjs, shipped beside this file), so no tool answer carries it,
+ *                           and the field stays masked on the page (keep-masked.mjs, beside it too)
  * On success prints {"origin":"https://..."} to stdout; on failure prints
  * {"error":"..."} and exits 1.
  *
@@ -273,7 +274,20 @@ async function main() {
       const { registerBrowserSecrets } = await import('./browser-secrets.mjs');
       await registerBrowserSecrets(new URL(cdpUrl).port, [secret]);
     }
-    const { origin } = await inPage(selector === '@tab' ? '@focused' : selector, secret);
+    const target = selector === '@tab' ? '@focused' : selector;
+    const { origin } = await inPage(target, secret);
+    // A secret stays masked while it is on the page, whatever the page's own Show password does
+    // (keep-masked.mjs, shipped beside this file: browser-extension/lib/keep-masked.js).
+    if (flags.includes('--secret')) {
+      try {
+        const { KEEP_MASKED } = await import('./keep-masked.mjs');
+        const expression = target === '@focused'
+          ? '(() => { let el = document.activeElement; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; return el; })()'
+          : `document.querySelector(${JSON.stringify(target)})`;
+        const objectId = (await session.call('Runtime.evaluate', { contextId, expression }))?.result?.objectId;
+        if (objectId) await session.call('Runtime.callFunctionOn', { objectId, functionDeclaration: KEEP_MASKED.toString(), arguments: [{ value: secret }] });
+      } catch { /* typed; the screenshot guard is best effort */ }
+    }
     process.stdout.write(JSON.stringify({ origin }));
   } finally {
     session.close();

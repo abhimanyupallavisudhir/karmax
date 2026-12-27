@@ -1,4 +1,5 @@
 import { loopbackPorts } from '../domain/loopback.js';
+import { sharedSiteRefusal } from '../domain/site-domains.js';
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
 import { routeLabel, withAccessCaller } from '../world/access-holders.js';
 import type { HistoryArchive } from '../agent/history-archive.js';
@@ -11982,6 +11983,9 @@ export class Gateway {
           // The page origin is checked against the item's domains; an item without
           // any cannot be typed safely, but its one-time code can still be read.
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
+          // A site many people's sites share (github.io), saved before saving refused one (src/domain/site-domains.ts).
+          const sharedSite = sharedSiteRefusal(item.label, item.domains);
+          if (sharedSite) return this.json(res, 400, { error: sharedSite });
           // A "once" that covers one turn covers this one (the turn the token is for).
           const turn = authRecord?.executionId;
           // A person's own browser (a uid from person_browser): the value goes to their tavya extension only,

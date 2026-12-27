@@ -39171,6 +39171,7 @@ const VAULT_ITEM_TYPE_LABELS = { login: 'Login', 'api-key': 'API key', 'ssh-key'
 const VAULT_RISK_TIP = 'Agent sees: the password travels to the model provider’s servers (and who knows where else) and may end up in training data. We allow it because some of you paste secrets into agent chat anyway. Blind use: a login is typed only on its own sites and a key is set in the agent’s computer, neither shown to the agent; but an agent gone bad (misalignment, prompt injection or a mistake) could still copy it from there and send it anywhere.';
 // Short label + click-to-expand explanation for the two per-item policies.
 const POL_USE_TIP = 'Used without showing it to the agent: a login is typed only on its own sites, a key or .env is set in the agent’s computer, and 2FA gives current codes, never the 2FA secret. An agent gone wrong could still copy it from the page or the computer and send it anywhere. “Ask” asks you before each use.';
+const SITES_TIP = 'A login is typed only on these sites and their subdomains. Not one many people’s sites share, such as github.io or vercel.app: tavya would type it on all of them, so name your own (e.g. yours.github.io).';
 const SESSION_EXCLUSIVE_TIP = 'For sites that sign other copies out when one is used. Other tasks wait until the task using it is done.';
 const POL_REVEAL_TIP = 'Agent sees = the plaintext secret is handed to the agent (needed e.g. to paste an API key into a dashboard). It then travels to the model provider and may end up in training data. “never” forbids that to everyone but Super-administrators, who can read the whole vault; “ask” requires your approval each time.';
 // `title` covers hover on desktop; the click handler is for touch, where there is
@@ -40983,7 +40984,7 @@ function passwordsCard({ projectId } = {}) {
       <div class="form-row"><div style="display:flex;gap:8px;flex-wrap:wrap">
         <select class="vi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
         <input class="vi-label" placeholder="Name, e.g. GitHub" aria-label="Name" style="flex:1;min-width:140px" />
-        <input class="vi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" style="flex:1;min-width:140px" />
+        <span style="flex:1;min-width:140px;display:flex;gap:4px;align-items:center"><input class="vi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" style="flex:1;min-width:0" />${policyTip(SITES_TIP)}</span>
         <input class="vi-username" placeholder="Username" aria-label="Username" style="min-width:120px" />
         <input class="vi-envvar" placeholder="Variable name" pattern="[A-Za-z_][A-Za-z0-9_]*" spellcheck="false" autocapitalize="characters" style="min-width:140px;display:none" />
       </div></div>
@@ -44497,7 +44498,7 @@ function personalVaultCards() {
         <div class="personal-add-row">
           <select class="pi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
           <input class="pi-label" placeholder="Name, e.g. GitHub" aria-label="Name" />
-          <input class="pi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" />
+          <span style="flex:1;min-width:120px;display:flex;gap:4px;align-items:center"><input class="pi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" style="min-width:0" />${policyTip(SITES_TIP)}</span>
           <input class="pi-username" placeholder="Username" aria-label="Username" />
           <input class="pi-secret" type="password" autocomplete="new-password" placeholder="Secret" aria-label="Secret" />
           <button class="btn primary pi-add" type="button">Add</button>
