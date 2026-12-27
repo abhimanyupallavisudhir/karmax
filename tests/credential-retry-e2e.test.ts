@@ -7,12 +7,15 @@ import { ConfigHomeManager } from '../src/autonomy/config-homes.js';
 import { MockAdapter } from '../src/agent/mock.js';
 import { providerFailure, SandboxProviderFailure } from '../src/agent/limits.js';
 import type { UsageResult } from '../src/agent/usage.js';
+import type { LoginAccess } from '../src/agent/limits.js';
 import { makeCoordinatorActivities } from '../src/activities/coordinator.js';
 import { accountCoordinatorId } from '../src/coordinators/names.js';
 import { TASK_QUEUE } from '../src/temporal/config.js';
 import { retryCredentials } from '../src/agent/credential-health.js';
 import { credPolicyKey } from '../src/platform/credential-sources.js';
 import { INSTALLATION_SCOPE } from '../src/autonomy/vault-keys.js';
+
+const PLAN_ENDED = "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)";
 
 // Full HTTP -> API -> real Temporal workflow/coordinator -> credential lease ->
 // real git world -> agent result -> Review. Only model inference is simulated.
@@ -35,6 +38,11 @@ describe('credential Retry end to end', () => {
   const homesUsed: (string | undefined)[] = [];
   let hostUsage: UsageResult | undefined;
   const probed: string[] = [];
+  /** Turns the first login's provider refuses inside the sandbox (#1803), and the host's own check of it. */
+  let sandboxRefusals = 0;
+  let refusedHome: string | undefined;
+  let hostAccess: LoginAccess | undefined;
+  const accessChecked: string[] = [];
   const accountId = 'login:claude:personal';
   const mock = new MockAdapter();
 
@@ -52,7 +60,14 @@ describe('credential Retry end to end', () => {
         turns++;
         const used = input.resolvedAuth?.configHome;
         homesUsed.push(used);
-        if (!sandboxFirstLoginOnly) expect(used).toBe(expectedHome || home);
+        if (!sandboxFirstLoginOnly && sandboxRefusals === 0) expect(used).toBe(expectedHome || home);
+        if (sandboxRefusals > 0 && (refusedHome ?? home) === used) {
+          // The frame #1687 got: Claude Code's own notice for a lapsed plan, as the adapter types it.
+          throw new SandboxProviderFailure(providerFailure(PLAN_ENDED, {
+            kind: 'credential', permanence: 'hard', provider: 'claude', source: 'structured',
+            diagnostic: { code: 'oauth_org_not_allowed', message: PLAN_ENDED },
+          }));
+        }
         if (sandboxQuotaFailures > 0 && (!sandboxFirstLoginOnly || (sandboxFailedHome ?? used) === used)) {
           sandboxQuotaFailures--;
           sandboxFailedHome = used;
@@ -73,7 +88,8 @@ describe('credential Retry end to end', () => {
         });
         return mock.runTurn(input, ctx);
       },
-    }, { configHomes: homes, probeUsage: async ({ configHome }) => { probed.push(configHome); return hostUsage; } });
+    }, { configHomes: homes, probeUsage: async ({ configHome }) => { probed.push(configHome); return hostUsage; },
+      probeAccess: async ({ configHome }) => { accessChecked.push(configHome); return hostAccess; } });
     base = (await h.startGateway()).url;
     const session: any = await fetch(`${base}/api/session`).then(r => r.json());
     headers = { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' };
@@ -399,6 +415,146 @@ describe('credential Retry end to end', () => {
     hostUsage = undefined;
     await h.api.signalTask(token, task.id, 'cancel');
   }, 90_000);
+
+  // #1803: a login whose plan had lapsed refused six turns of one task while
+  // four other logins worked; the task retried that login, then asked a person.
+  describe('a login its provider refuses (plan ended, payment past due)', () => {
+    // A removed login stays disconnected: each test connects a spare of its own.
+    let spareName = '';
+    let spareId = '';
+    let spare = '';
+    let spares = 0;
+    const setupLogins = async (withSpare: boolean) => {
+      const coordinator = makeCoordinatorActivities({ client: h.client, taskQueue: TASK_QUEUE });
+      const rows = [{ id: accountId, provider: 'claude' as const, kind: 'login' as const, configHome: home, maxConcurrent: 1 }];
+      if (withSpare) {
+        spareName = `spare-plan-${++spares}`;
+        spareId = `login:claude:${spareName}`;
+        spare = homes.ensure('claude', spareName);
+        fs.writeFileSync(path.join(spare, 'karmax-oauth.json'), JSON.stringify({ token: 'spare-plan-setup-token' }));
+        rows.push({ id: spareId, provider: 'claude', kind: 'login', configHome: spare, maxConcurrent: 1 });
+      }
+      await coordinator.registerAccounts(rows);
+      await coordinator.setAccountAvailability({ accountId, status: 'available' });
+      // The refused login first, as on #1687.
+      await h.store.kvSet(credPolicyKey.organization('org_personal'), JSON.stringify({ order: rows.map((row) => row.id) }));
+      return coordinator;
+    };
+    const startTask = async (name: string) => {
+      const repo = await h.makeRepo(`refused-${name}`);
+      const project = (await h.store.createProject(`Refused ${name}`, { repos: [repo], defaultBase: 'main', defaultTarget: 'main', openGithubPr: false }));
+      const token = (await h.tokens.mintPrincipal('user:a', ['*'], project.id)).token;
+      const task = await h.api.createTask(token, { projectId: project.id, title: `Refused ${name}`,
+        prompt: `@write ${name}.txt :: ${name}\n@run git add ${name}.txt && git commit -m ${name}\n@review ${name}`,
+        params: { 'agent:do': { provider: 'claude', model: 'claude-opus-5-5' } },
+      });
+      const view = () => h.client.workflow.getHandle(task.id).query('view') as Promise<any>;
+      return { task, token, view };
+    };
+    const reset = async (coordinator: ReturnType<typeof makeCoordinatorActivities>) => {
+      sandboxRefusals = 0;
+      refusedHome = undefined;
+      hostAccess = undefined;
+      accessChecked.length = 0;
+      await h.store.kvDelete(credPolicyKey.organization('org_personal'));
+      await coordinator.registerAccounts([{ id: accountId, provider: 'claude', kind: 'login', configHome: home, maxConcurrent: 1 }]);
+      await coordinator.setAccountAvailability({ accountId, status: 'available' });
+      if (spare) await homes.remove('claude', spareName);
+      spare = '';
+    };
+
+    it('flags the login the host confirms refused, and runs the same turn on the next login at once', async () => {
+      const coordinator = await setupLogins(true);
+      healthy = true;
+      sandboxRefusals = 1_000; // the login stays refused
+      hostAccess = { refused: { code: 'oauth_org_not_allowed', message: PLAN_ENDED } };
+      homesUsed.length = 0;
+      const before = turns;
+      try {
+        const { task, token, view } = await startTask('confirmed');
+        await expect.poll(async () => (await view()).stage, { timeout: 30_000 }).toBe('review');
+        expect(turns).toBe(before + 2);
+        expect(homesUsed).toEqual([home, spare]);
+        expect(accessChecked).toEqual([home]);
+        // The login is the problem, for every task: it needs a person, with the provider's words.
+        const refused = (await accounts()).accounts.find((a: any) => a.id === accountId);
+        expect(refused).toMatchObject({ status: 'needs-attention', lastTransition: { source: 'provider-failure', kind: 'credential',
+          sourceTaskId: task.id, diagnostic: { code: 'oauth_org_not_allowed', message: PLAN_ENDED } } });
+        expect(await status(spareId)).toBe('available');
+        // The task asked nobody; the login's owners are told once, on the login.
+        expect((await view()).messages.filter((m: any) => /plan has ended/.test(m.text ?? ''))).toEqual([]);
+        expect((await h.store.eventsOfType(task.id, ['login.needs-attention'])).map((e: any) => e.payload))
+          .toEqual([{ login: accountId, kind: 'credential', provider: 'claude', code: 'oauth_org_not_allowed' }]);
+        await h.api.signalTask(token, task.id, 'cancel');
+      } finally {
+        await reset(coordinator);
+      }
+    }, 90_000);
+
+    it('moves to the next login at once when the host cannot confirm the refusal, leaving the login to others', async () => {
+      const coordinator = await setupLogins(true);
+      healthy = true;
+      sandboxRefusals = 1_000;
+      hostAccess = undefined; // the host could not tell (#1687: its usage probe read nothing)
+      homesUsed.length = 0;
+      const before = turns;
+      try {
+        const { task, token, view } = await startTask('unconfirmed');
+        await expect.poll(async () => (await view()).stage, { timeout: 30_000 }).toBe('review');
+        expect(turns).toBe(before + 2);
+        expect(homesUsed).toEqual([home, spare]);
+        expect(await status(accountId)).toBe('available');
+        await h.api.signalTask(token, task.id, 'cancel');
+      } finally {
+        await reset(coordinator);
+      }
+    }, 90_000);
+
+    it('asks a person, naming the login and what it needs, once no allowed login is left', async () => {
+      const coordinator = await setupLogins(false);
+      healthy = true;
+      sandboxRefusals = 1_000;
+      hostAccess = undefined;
+      const before = turns;
+      try {
+        const { task, token, view } = await startTask('none-left');
+        await expect.poll(async () => (await view()).waitingFor?.kind, { timeout: 30_000 }).toBe('human');
+        // One refusal is enough: the same login is not tried again.
+        expect(turns).toBe(before + 1);
+        expect((await view()).error).toBe('No usable claude credential — every login this task may use refused it: '
+          + `personal: ${PLAN_ENDED}. Renew its plan or sign it in again in Settings → Agents, then Retry.`);
+        expect(await status(accountId)).toBe('available');
+
+        // The plan is renewed: a person's Retry runs the turn on it again.
+        sandboxRefusals = 0;
+        const retried = await fetch(`${base}/api/tasks/${task.id}/signal`, { method: 'POST', headers, body: JSON.stringify({ signal: 'retry' }) });
+        expect(retried.status).toBe(200);
+        await expect.poll(async () => (await view()).stage, { timeout: 30_000 }).toBe('review');
+        expect(turns).toBe(before + 2);
+        await h.api.signalTask(token, task.id, 'cancel');
+      } finally {
+        await reset(coordinator);
+      }
+    }, 90_000);
+
+    it('waits on the login, saying what its provider said, when the only login is confirmed refused', async () => {
+      const coordinator = await setupLogins(false);
+      healthy = true;
+      sandboxRefusals = 1_000;
+      hostAccess = { refused: { code: 'oauth_org_not_allowed', message: PLAN_ENDED } };
+      const before = turns;
+      try {
+        const { task, token, view } = await startTask('confirmed-none-left');
+        await expect.poll(async () => (await view()).waitingFor, { timeout: 30_000 }).toMatchObject({ kind: 'account',
+          detail: `Every allowed credential needs attention — personal — ${PLAN_ENDED}. This task goes on by itself once one is fixed` });
+        expect(turns).toBe(before + 1);
+        expect(await status(accountId)).toBe('needs-attention');
+        await h.api.signalTask(token, task.id, 'cancel');
+      } finally {
+        await reset(coordinator);
+      }
+    }, 90_000);
+  });
 
   // A login the provider signed out used to vanish from Credentials: the list
   // held only runnable credentials, so there was nothing to click to sign in.

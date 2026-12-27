@@ -4,7 +4,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 /** CodexErrorInfo codes on a rejected turn request that are the account's, not the request's. */
 const PROVIDER_ACCOUNT_CODES = [
-  'usageLimitExceeded', 'rateLimitExceeded', 'unauthorized',
+  'usageLimitExceeded', 'rateLimitExceeded', 'unauthorized', 'usageNotIncluded',
   'apiKeySpendLimitExceeded', 'projectSpendLimitExceeded', 'organizationSpendLimitExceeded',
   'gatewaySpendLimitExceeded',
 ];
@@ -111,7 +111,7 @@ export class CodexAppServerClient {
         const providerCode = msg.error.data?.codexErrorInfo;
         // Values of the pinned Codex protocol's CodexErrorInfo (0.180.0): account
         // limits, API spend limits (0.172.0), a model gateway's spend limit
-        // (0.180.0) and a rejected login.
+        // (0.180.0), a rejected login, and a plan without Codex (#1803).
         // `usageLimitReached` never existed (audit R-10).
         const providerFailure = ['turn/start', 'turn/steer'].includes(p.method)
           && PROVIDER_ACCOUNT_CODES.includes(providerCode);

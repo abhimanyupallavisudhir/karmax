@@ -36,6 +36,8 @@ import {
   providerErrorFromMessage,
   providerFailure,
   SandboxProviderFailure,
+  CLAUDE_REFUSAL_CODES,
+  loginRefusalNotice,
 } from './limits.js';
 import { spawn } from 'node:child_process';
 import { createCustodyEnv, registerAgent, releaseAgent, killAgent } from './custody.js';
@@ -69,6 +71,16 @@ export const MESSAGES_API_TOOLS = TOOL_SCHEMAS.map((t) => ({
 }));
 
 /** A duration in milliseconds from the environment, else `fallback`. */
+/** The model Claude Code names on an assistant frame it made itself (an API
+ * error's notice), not one a model answered. */
+const SYNTHETIC_MODEL = '<synthetic>';
+
+/** A login the provider refused, known by its notice (`loginRefusalNotice`). */
+function refusedLogin(text: string, code: string): ProviderFailure {
+  return providerFailure(text.trim(), { kind: 'credential', permanence: 'hard', provider: 'claude', source: 'message',
+    diagnostic: { code, message: text.trim().slice(0, 500) } });
+}
+
 function envMs(name: string, fallback: number): number {
   const value = process.env[name]?.trim();
   const parsed = value ? Number(value) : NaN;
@@ -1044,15 +1056,19 @@ export class ClaudeAdapter implements AgentAdapter {
               ...(cls.note ? { note: cls.note } : {}),
             });
           }
-          if (['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'verification_required', 'cloud_credential_error'].includes(assistantError)) {
+          // The provider's own words stay with the code: the login's notice and
+          // Settings → Agents show them, with the page that fixes it (#1803).
+          const said = text.trim() ? { message: text.trim().slice(0, 500) } : {};
+          if (CLAUDE_REFUSAL_CODES.includes(assistantError)) {
             throw providerFailure(text || `Claude credential rejected (${assistantError})`, {
               kind: 'credential', permanence: 'hard', provider: 'claude', source: 'structured',
-              diagnostic: { code: assistantError },
+              diagnostic: { code: assistantError, ...said },
             });
           }
           if (assistantError === 'billing_error') {
             throw providerFailure(text || 'Claude billing account is unavailable', {
               kind: 'quota', permanence: 'hard', provider: 'claude', source: 'structured',
+              diagnostic: { code: assistantError, ...said },
             });
           }
           if (assistantError === 'overloaded' || assistantError === 'server_error') {
@@ -1079,6 +1095,11 @@ export class ClaudeAdapter implements AgentAdapter {
           if (/^\s*(?:Failed to authenticate\.\s*)?API Error:\s*401\b/i.test(text)) {
             throw providerErrorFromMessage('claude', text);
           }
+          // The same refusal as `oauth_org_not_allowed`, as its notice alone (#1803):
+          // only on a frame Claude Code wrote itself (its `<synthetic>` model),
+          // never on the model's own reply, whatever it says.
+          const refusal = message.message?.model === SYNTHETIC_MODEL ? loginRefusalNotice('claude', text) : undefined;
+          if (refusal) throw refusedLogin(text, refusal);
           if (text) {
             finalText = text;
             if (text !== streamingText) ctx.emit(text, 'assistant');
@@ -1258,6 +1279,11 @@ export class ClaudeAdapter implements AgentAdapter {
           const result = message as any;
           if (result.subtype !== 'success' || result.is_error === true) {
             const detail = Array.isArray(result.errors) ? result.errors.join('; ') : result.error ?? result.terminal_reason ?? '';
+            // A refused login can end the turn with only its notice in the result.
+            for (const said of [result.result, detail]) {
+              const refusal = typeof said === 'string' ? loginRefusalNotice('claude', said) : undefined;
+              if (refusal) throw refusedLogin(said, refusal);
+            }
             const message =
               `Claude Agent SDK turn failed (${String(result.subtype ?? 'unknown')}): ` +
               String(detail || 'provider reported an unsuccessful result');

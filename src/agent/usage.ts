@@ -17,7 +17,7 @@ import { CodexAppServerClient } from './codex-app-server-client.js';
 import { localProviderCli } from './provider-cli.js';
 import { createCustodyEnv, killAgent } from './custody.js';
 import { BRAND } from '../domain/brand.js';
-import { ProviderFailure, ProviderOutage, cappedModelWindow, providerFailure } from './limits.js';
+import { CLAUDE_REFUSAL_CODES, ProviderFailure, ProviderOutage, cappedModelWindow, isNetworkEdgeBlock, loginRefusalNotice, providerFailure, type LoginAccess } from './limits.js';
 
 /**
  * Proactive quota (RESOLVE-PLAN §2 / #6). `claude -p '/usage'` prints a parseable
@@ -383,13 +383,32 @@ export async function probeClaudeUsage(
     /** Tests: the canonical login refresh (refreshClaudeAccessToken's runner). */ refresh?: UsageRunner } = {},
 ): Promise<UsageResult> {
   const now = opts.now ?? Date.now();
+  const login = await isolatedClaudeLogin(opts, now);
+  if ('reason' in login) return { ok: false, at: now, reason: login.reason };
+  try {
+    const text = opts.run ? await opts.run(login.dir) : await runUsageCli(login.dir, opts.timeoutMs ?? 30_000);
+    return parseUsagePanel(text, now);
+  } catch (e) {
+    return { ok: false, at: now, reason: `probe-failed: ${String((e as Error).message ?? e)}` };
+  } finally {
+    try { fs.rmSync(login.dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+}
+
+/**
+ * A throwaway config dir holding a refresh-token-free projection of a login
+ * (see the header), its access token refreshed first if it has lapsed, or why
+ * there is none: a home without a full login (`setup-token`, `logged-out`), a
+ * sign-in the provider no longer honours (`logged-out`), a refresh that failed.
+ */
+async function isolatedClaudeLogin(
+  opts: { configHome?: string; timeoutMs?: number; refresh?: UsageRunner }, now: number,
+): Promise<{ dir: string } | { reason: string }> {
   if (opts.configHome) await modelLoginsFor(opts.configHome)?.sync(opts.configHome);
   const cred = claudeCredentialPath(opts.configHome);
   // Only a full-login `.credentials.json` yields usage. setup-token homes (only
   // karmax-oauth.json) or logged-out homes are reported unavailable, not probed.
-  if (!hasClaudeNativeCredential(path.dirname(cred))) {
-    return { ok: false, at: now, reason: opts.configHome ? 'setup-token' : 'logged-out' };
-  }
+  if (!hasClaudeNativeCredential(path.dirname(cred))) return { reason: opts.configHome ? 'setup-token' : 'logged-out' };
   // The probe below has no refresh authority, so an access token that has
   // lapsed (an idle login's does within hours) reads no numbers. Refresh it
   // first through the one canonical, single-writer refresh.
@@ -400,17 +419,17 @@ export async function probeClaudeUsage(
       try {
         await refreshClaudeAccessToken({ configHome: home, timeoutMs: opts.timeoutMs, run: opts.refresh });
       } catch (e) {
-        if (e instanceof ProviderFailure && e.metadata.kind === 'credential') return { ok: false, at: now, reason: 'logged-out' };
-        return { ok: false, at: now, reason: `probe-failed: ${String((e as Error).message ?? e)}` };
+        if (e instanceof ProviderFailure && e.metadata.kind === 'credential') return { reason: 'logged-out' };
+        return { reason: `probe-failed: ${String((e as Error).message ?? e)}` };
       }
     }
   }
   // Isolate: the probe gets the current access token and account metadata, but no
   // refresh authority. A successful refresh commonly rotates the refresh token;
   // doing that in a directory we delete would silently invalidate the real home.
-  const tmp = path.join(os.tmpdir(), `karmax-usage-${crypto.randomBytes(6).toString('hex')}`);
+  const dir = path.join(os.tmpdir(), `karmax-usage-${crypto.randomBytes(6).toString('hex')}`);
   try {
-    fs.mkdirSync(tmp, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true });
     const source = JSON.parse(fs.readFileSync(cred, 'utf8'));
     const oauth = source?.claudeAiOauth;
     if (oauth && typeof oauth === 'object') {
@@ -419,14 +438,70 @@ export async function probeClaudeUsage(
       delete oauth.refresh_token;
       delete oauth.refresh_token_expires_at;
     }
-    fs.writeFileSync(path.join(tmp, '.credentials.json'), JSON.stringify(source), { mode: 0o600 });
-    const text = opts.run ? await opts.run(tmp) : await runUsageCli(tmp, opts.timeoutMs ?? 30_000);
-    return parseUsagePanel(text, now);
+    fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify(source), { mode: 0o600 });
+    return { dir };
   } catch (e) {
-    return { ok: false, at: now, reason: `probe-failed: ${String((e as Error).message ?? e)}` };
-  } finally {
-    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* best effort */ }
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    return { reason: `probe-failed: ${String((e as Error).message ?? e)}` };
   }
+}
+
+/** What the access check asks: the smallest request that reaches the model. */
+const ACCESS_PROMPT = 'Reply with the single word OK.';
+/** The cheapest model every Claude plan that runs Claude Code serves. */
+const ACCESS_MODEL = 'haiku';
+
+/**
+ * Ask Claude, through Claude Code on this host with a login, for one word: the
+ * host's own answer to "does the provider refuse this login?" when a sandbox
+ * says it does (AD-7: those bytes are the sandbox's). A plan that ended or a
+ * payment past due reads as "no usage numbers" to the usage probe, not signed
+ * out (#1803), but a request is refused with the same code the sandbox saw.
+ *
+ * It runs only for a hard refusal reported from a sandbox, so its cost (one
+ * Haiku word, when the login works) is rare; a refused request is not billed.
+ * `undefined` when it cannot tell (no full login, a limit, an outage, a timeout).
+ */
+export async function probeClaudeAccess(
+  opts: { configHome: string; now?: number; timeoutMs?: number; run?: UsageRunner; refresh?: UsageRunner },
+): Promise<LoginAccess | undefined> {
+  const login = await isolatedClaudeLogin(opts, opts.now ?? Date.now());
+  if ('reason' in login) return undefined;
+  try {
+    const out = opts.run ? await opts.run(login.dir)
+      : await runClaudeCli(login.dir, ['-p', ACCESS_PROMPT, '--output-format', 'stream-json', '--verbose',
+        '--model', ACCESS_MODEL, '--max-turns', '1'], opts.timeoutMs ?? 60_000, 'claude access check', { anyExit: true });
+    return parseClaudeAccess(out);
+  } catch {
+    return undefined;
+  } finally {
+    try { fs.rmSync(login.dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+}
+
+/** Read Claude Code's stream-json for the access check: the refusal its
+ * assistant frame carries (a structured code, or the notice alone), or a
+ * successful answer; anything else says nothing about the login. */
+export function parseClaudeAccess(stream: string): LoginAccess | undefined {
+  let answered = false;
+  for (const line of String(stream ?? '').split('\n')) {
+    let frame: any;
+    try { frame = JSON.parse(line); } catch { continue; }
+    if (frame?.type === 'assistant') {
+      const code = frame.error ?? frame.message?.error;
+      const text = ((frame.message?.content ?? []) as Array<{ type?: string; text?: unknown }>).filter((b) => b?.type === 'text').map((b) => String(b.text ?? '')).join('\n').trim();
+      // A network edge's block page judged this computer's address, not the login.
+      if (isNetworkEdgeBlock(text)) return undefined;
+      const notice = loginRefusalNotice('claude', text);
+      if (typeof code === 'string' && (CLAUDE_REFUSAL_CODES.includes(code) || code === 'billing_error') || notice)
+        return { refused: { code: typeof code === 'string' && code ? code : notice!, ...(text ? { message: text.slice(0, 500) } : {}) } };
+      if (code) return undefined;
+      if (text) answered = true;
+    } else if (frame?.type === 'result' && frame.subtype === 'success' && frame.is_error !== true && answered) {
+      return { ok: true };
+    }
+  }
+  return undefined;
 }
 
 /** Probe a Codex ChatGPT login through app-server. This is an account metadata
@@ -453,6 +528,14 @@ export async function probeCodexUsage(
 
 /** Spawn `claude -p '/usage'` against a config dir; return combined stdout+stderr. */
 function runUsageCli(configDir: string, timeoutMs: number): Promise<string> {
+  return runClaudeCli(configDir, ['-p', '/usage'], timeoutMs, 'claude usage probe');
+}
+
+/** Run the host's Claude Code against a config dir; return combined stdout+stderr.
+ * A non-zero exit fails unless `anyExit` (a refused request exits non-zero and
+ * says why on stdout). It runs in the config dir, so no project settings apply. */
+function runClaudeCli(configDir: string, args: string[], timeoutMs: number, label: string,
+  options: { anyExit?: boolean } = {}): Promise<string> {
   const cmd = process.env.KARMAX_CLAUDE_USAGE_CMD ?? localProviderCli('claude');
   const env = scrubbedEnv({ provider: 'claude', configHome: configDir });
   return new Promise((resolve, reject) => {
@@ -460,11 +543,11 @@ function runUsageCli(configDir: string, timeoutMs: number): Promise<string> {
     let done = false;
     let timedOut = false;
     let forceKill: NodeJS.Timeout | undefined;
-    const child = spawn(cmd, ['-p', '/usage'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cmd, args, { env, cwd: configDir, stdio: ['ignore', 'pipe', 'pipe'] });
     if (child.pid) {
       // Task-manager registry (dashboard Processes panel) — short-lived, but a
       // hung probe eating a core should be visible and killable like anything else.
-      const untrack = trackProcess({ pid: child.pid, kind: 'probe', label: 'claude usage probe', startedAt: Date.now() });
+      const untrack = trackProcess({ pid: child.pid, kind: 'probe', label, startedAt: Date.now() });
       child.once('exit', untrack);
     }
     const finish = (err?: Error) => {
@@ -484,7 +567,7 @@ function runUsageCli(configDir: string, timeoutMs: number): Promise<string> {
     child.stdout?.on('data', (b) => (out += b.toString()));
     child.stderr?.on('data', (b) => (out += b.toString()));
     child.once('error', (e) => finish(e as Error));
-    child.once('exit', (code, signal) => finish(timedOut ? new Error('usage probe timed out') : code === 0 ? undefined
+    child.once('exit', (code, signal) => finish(timedOut ? new Error(`${label.replace(/^claude /, '')} timed out`) : code === 0 || (options.anyExit && signal === null) ? undefined
       : new Error(`Claude usage/login refresh process failed (${signal ?? code ?? 'unknown exit'})`)));
   });
 }
