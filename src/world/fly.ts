@@ -5,7 +5,7 @@ import type { ProviderUsageEvent, WorldDiagnosis, WorldLifecycleState } from './
 import type { VmAllocation, VmBootKeys, VmDriver, VmListing, VmShape } from './vm/provider.js';
 import { VM_ETC, VM_HOME, VM_SSH_PORT, vmBootScript } from './vm/provision.js';
 import { PublishedVmImage } from './vm/image.js';
-import { diskHours, FINAL_USAGE_WINDOW_MS, type FinalUsage } from './vm/runs.js';
+import { diskHours, FINAL_USAGE_WINDOW_MS, runSlices, type FinalUsage, type MachineRun } from './vm/runs.js';
 import { ProviderCapacityFull } from '../agent/limits.js';
 import { FLY_DEFAULT_REGION, flyComputeDollarsPerSecond, flyGuest, flyVolumeDollarsPerSecond, type FlyGuest } from '../domain/fly-machines.js';
 
@@ -159,9 +159,12 @@ export class FlyDriver implements VmDriver {
   /**
    * Billable time, from Fly's own records: each machine's start→stop runs
    * (its event log) at its guest's price, and each volume's whole hours at
-   * its size. A run is reported once it ends; volume hours once they pass.
-   * `final` (just before the app is deleted, taking everything with it) ends
-   * a run still going and the volume's last part-hour then.
+   * its size. A run is booked in slices as it goes (`runSlices`), so a machine
+   * left running shows on the bill within minutes, not in one lump when it
+   * stops (tavya-error 832ea345d0b219f9: a 7-day idle run booked $35.67 at
+   * once); volume hours once they pass. `final` (just before the app is
+   * deleted, taking everything with it) ends a run still going and the
+   * volume's last part-hour then.
    */
   async usage(connection: ResolvedWorldProviderConnection, home: string, since?: number, final?: FinalUsage): Promise<ProviderUsageEvent[]> {
     const api = this.api(connection);
@@ -179,13 +182,11 @@ export class FlyDriver implements VmDriver {
       for (const machine of machines) {
         const guest = machine.config?.guest;
         if (!guest) continue;
-        for (const run of machineRuns(machine.events ?? [], final?.at)) {
-          if (run.endedAt < from) continue;
-          const seconds = (run.endedAt - run.startedAt) / 1000;
-          events.push({ id: `${machine.id}:${run.startedAt}`, sandboxId: app.name, ...owner, startedAt: run.startedAt,
-            endedAt: run.endedAt, activeMs: run.endedAt - run.startedAt, cpu: guest.cpus, memoryMb: guest.memory_mb,
-            costMicros: Math.round(seconds * flyComputeDollarsPerSecond(guest, machine.region) * 1e6) });
-        }
+        for (const slice of runSlices(machineRuns(machine.events ?? [], final?.at), now, from))
+          // Before slices a run was one row, booked once it ended, under `<machine>:<start>`.
+          events.push({ id: `${machine.id}:${slice.id}`, partOf: `${machine.id}:${slice.run}`, sandboxId: app.name, ...owner,
+            startedAt: slice.start, endedAt: slice.end, activeMs: slice.end - slice.start, cpu: guest.cpus, memoryMb: guest.memory_mb,
+            costMicros: Math.round((slice.end - slice.start) / 1000 * flyComputeDollarsPerSecond(guest, machine.region) * 1e6) });
       }
       const volumes = await api('GET', `/apps/${app.name}/volumes`).catch(() => []) as FlyVolume[];
       for (const volume of volumes) {
@@ -333,19 +334,19 @@ interface FlyMachine {
 interface FlyEvent { type: string; status: string; timestamp: number; request?: { exit_event?: { oom_killed?: boolean; exit_code?: number } } }
 interface FlyVolume { id: string; size_gb: number; created_at?: string; state?: string }
 
-/** Completed start→stop intervals in a machine's event log. */
-export function machineRuns(events: FlyEvent[], endAt?: number): Array<{ startedAt: number; endedAt: number }> {
-  const runs: Array<{ startedAt: number; endedAt: number }> = [];
+/** The start→stop runs in a machine's event log, the one still going last
+ * (with no end, unless the machine is being deleted at `endAt`). */
+export function machineRuns(events: FlyEvent[], endAt?: number): MachineRun[] {
+  const runs: MachineRun[] = [];
   let started: number | undefined;
   for (const event of [...events].sort((a, b) => a.timestamp - b.timestamp)) {
     if (event.type === 'start' && event.status === 'started') started ??= event.timestamp;
     else if (started !== undefined && (['exit', 'stop', 'destroy'].includes(event.type)) && ['stopped', 'destroyed', 'failed'].includes(event.status)) {
-      runs.push({ startedAt: started, endedAt: event.timestamp });
+      runs.push({ start: started, end: event.timestamp });
       started = undefined;
     }
   }
-  // A run still going when the machine is deleted ends then.
-  if (started !== undefined && endAt !== undefined && endAt > started) runs.push({ startedAt: started, endedAt: endAt });
+  if (started !== undefined) runs.push(endAt !== undefined && endAt > started ? { start: started, end: endAt } : { start: started });
   return runs;
 }
 

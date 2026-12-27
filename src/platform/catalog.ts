@@ -565,7 +565,7 @@ export const PLATFORM_API_CATALOG = {
     'GET|PUT /api/organizations/:organizationId/execution-policy',
     'GET|PUT /api/projects/:projectId/execution-policy',
     'GET /api/organizations/:organizationId/world-providers',
-    'GET /api/organizations/:organizationId/computers (what each task holds at its cloud provider, in the projects you can read: {computers: [{taskId, num, title, projectName, taskStatus, provider, state: ready (running) | parked (stopped, disk kept) | degraded (lost), since, machine {cpu, memoryMb, diskGb}, releasable}]}; a provider limit that is full is freed with POST /api/tasks/:taskId/release-computer)',
+    'GET /api/organizations/:organizationId/computers (what each task holds at its cloud provider, in the projects you can read: {computers: [{taskId, num, title, projectName, taskStatus, provider, state: ready (running) | parked (stopped, disk kept) | degraded (lost), since, machine {cpu, memoryMb, diskGb}, releasable}], elsewhere?: [{provider, state, count}] (to a caller who may read the organization: the computers in projects it cannot read, counted, so its compute bill never shows a provider this list seems not to use)}; a provider limit that is full is freed with POST /api/tasks/:taskId/release-computer)',
     'PUT|DELETE /api/organizations/:organizationId/world-providers/:provider',
     'POST /api/organizations/:organizationId/world-providers/:provider/test',
     'GET|POST /api/organizations/:organizationId/runner-pools',
