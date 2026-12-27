@@ -11,7 +11,7 @@ import { AUTONOMY_KEY } from '../src/domain/autonomous-projects.js';
 import { CEO_KEY, CEO_PROJECT_NAME as ORGANIZATION_COORDINATOR_PROJECT, LEGACY_CEO_PROJECT_NAME, ceoTitle, coordinatorRolePrompt,
   rolePromptMarkerFor, ROLE_PROMPT_PARAM } from '../src/domain/coordinator.js';
 import { parsePending, pendingMessagesKey } from '../src/platform/pending-messages.js';
-import { ensureCeo, ensureEveryCeo, projectCeo } from '../src/platform/ceo.js';
+import { ensureCeo, ensureEveryCeo, projectCeo, retiredCeoKey } from '../src/platform/ceo.js';
 
 /**
  * Every organization's co-ordinator project (wiki features/computerless-tasks,
@@ -301,6 +301,32 @@ describe('CEOs: the organization’s in its CEO project; a project’s only once
     // The sidebar's numbers count only what came to wait.
     const counted = await f.call('ana', 'GET', `/api/${organization}/search?q=${encodeURIComponent('for:me -is:archived')}&countBy=project`);
     expect(counted.json).toEqual({ total: 0, counts: {}, organizations: {} });
+  });
+
+  it('the projects list carries the organization’s CEO on its CEO project, so the sidebar opens it; none once it is retired', async () => {
+    const f = await fixture();
+    await ensureEveryCeo(f.deps);
+    const [ceoProject] = await f.coordinators();
+    const ceo = await ceoOf(f, ceoProject!.id);
+    const listed = async (user: string) => {
+      const { status, json } = await f.call(user, 'GET', '/api/projects');
+      expect(status, JSON.stringify(json)).toBe(200);
+      return new Map((json as Array<{ id: string; ceo?: unknown }>).map((project) => [project.id, project]));
+    };
+    // A draft has no number yet: it is named by its id.
+    expect((await listed('ana')).get(ceoProject!.id)?.ceo).toEqual({ id: ceo.id });
+    expect((await listed('bo')).get(ceoProject!.id)?.ceo).toEqual({ id: ceo.id });
+    expect((await listed('ana')).get(f.site.id)).not.toHaveProperty('ceo');
+    // A started one by its number, as the console addresses it.
+    const started = await f.store.createTask({ projectId: ceoProject!.id, title: 'CEO', workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: 'Run the firm', coordinator: { wakeHours: 24 } } });
+    expect(started.num).toEqual(expect.any(Number));
+    await f.store.kvSet(CEO_KEY(ceoProject!.id), started.id);
+    expect((await listed('ana')).get(ceoProject!.id)?.ceo).toEqual({ id: started.id, num: started.num });
+    // Retired: no CEO to open, so the sidebar opens the project's list; the read writes nothing.
+    await f.store.kvSet(retiredCeoKey(started.id), '1');
+    expect((await listed('ana')).get(ceoProject!.id)).not.toHaveProperty('ceo');
+    expect(await f.store.kvGet(CEO_KEY(ceoProject!.id))).toBe(started.id);
   });
 
   it('a CEO project still called Co-ordinator is renamed, and an autonomy’s co-ordinator becomes its CEO', async () => {

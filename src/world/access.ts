@@ -45,7 +45,7 @@ export class WorldAccessService {
       const projectId = String(handle.meta?.projectId ?? (await this.store.getTask(taskId))?.projectId ?? '');
       const project = (await this.store.getProject(projectId));
       if (!project) throw new Error('cloud world has no owning project');
-      runnerLeaseId = (await this.runners.acquire({ project, taskId, worldId: handle.id, provider: handle.kind,
+      runnerLeaseId = (await this.runners.acquire({ project, taskId, worldId: handle.id, provider: handle.kind, world: handle,
         priority: Number((await this.store.getTask(taskId))?.params.priority ?? 0) })).leaseId;
     }
     try {

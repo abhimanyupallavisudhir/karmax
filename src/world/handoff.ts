@@ -370,7 +370,7 @@ export class WorldHandoffService {
     let acquiredLeaseId: string | undefined;
     let acquiredPoolId: string | undefined;
     if (existingLease?.state !== 'active' && this.runners) {
-      const lease = await this.runners.acquire({ project, taskId, worldId: handle.id, provider: handle.kind,
+      const lease = await this.runners.acquire({ project, taskId, worldId: handle.id, provider: handle.kind, world: handle,
         priority: Number(task.params.priority ?? 0) });
       acquiredLeaseId = lease.leaseId;
       acquiredPoolId = lease.runnerPoolId;

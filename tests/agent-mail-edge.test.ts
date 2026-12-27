@@ -13,7 +13,8 @@ import { Overlays } from '../src/store/overlays.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { platformToolHandlers } from '../src/agent/tools.js';
-import { agentMailIngestKey, decodeEncodedWords, parseRawMail } from '../src/autonomy/agent-mail.js';
+import { AgentMail, agentMailIngestKey, decodeEncodedWords, parseRawMail } from '../src/autonomy/agent-mail.js';
+import { AgentMailPuller } from '../src/autonomy/mail-pull.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, SIGNATURE_MAX_AGE_S, signMail, verifyMail }
   from '../src/edge/agent-mail-signature.js';
 import { MAIL_EDGE_SCRIPT, bundleMailEdge, deployMailEdge } from '../src/ops/agent-mail-edge-deploy.js';
@@ -204,6 +205,31 @@ describe('agent mail through the Email Worker', () => {
       await worker.email(message, { ...workerEnv, INGEST_URL: 'http://127.0.0.1:1/never-called' });
       expect(outcome.rejected, to).toBe('No such mailbox here');
     }
+  });
+
+  // tavya-error 4e7de1aa6db8ae4c: a forward (hello@… → an agent address) keeps
+  // the sender's To header; the envelope recipient routes it, To is shown.
+  it('files forwarded mail by its envelope recipient and shows the To it was sent to', async () => {
+    const address = (await checkMail(other)).address;
+    await worker.email(inbound(address, mime('Tavya <hello@tavya.test>', 'Confirm your contact email address', 'https://store.test/verify?t=2')).message, workerEnv);
+    expect((await checkMail(other, { match: 'confirm your contact' })).messages[0]).toMatchObject({ to: 'hello@tavya.test', link: 'https://store.test/verify?t=2' });
+  });
+
+  it('check_agent_mail reads mail forwarded into a bring-your-own AgentMail inbox under another To address', async () => {
+    const inboxAddress = 'owner-bot@agentmail.test';
+    const mail = new AgentMail(store, 'agentmail.test', undefined, inboxAddress);
+    const listed = [
+      { message_id: '<g1@google.test>', timestamp: new Date(Date.now() - 60_000).toISOString(), from: 'Chrome Web Store <chromewebstore-noreply@google.test>',
+        to: ['hello@tavya.test'], subject: 'Confirm your contact email address', text: 'Confirm: https://chrome.google.test/verify?token=abc' },
+    ];
+    const fetchFn: any = async (requested: string) => ({ ok: true, status: 200, headers: { get: () => 'application/json' },
+      json: async () => (requested.includes('/messages?') ? { messages: listed } : {}) });
+    const puller = new AgentMailPuller({ provider: 'agentmail', agentmailDomain: 'agentmail.test', agentmailAddress: inboxAddress, apiKeyHandle: 'h' },
+      { store, organizationId: 'org_personal', resolveSecret: () => 'am-key', ingest: (m) => mail.ingest(m, 'org_personal'), fetchFn });
+    expect(await puller.poll()).toBe(1);
+    const read = await checkMail('org_personal', { match: 'chromewebstore', since: Date.now() - 3_600_000 });
+    expect(read.messages).toHaveLength(1);
+    expect(read.messages[0]).toMatchObject({ to: 'hello@tavya.test', subject: 'Confirm your contact email address', link: 'https://chrome.google.test/verify?token=abc' });
   });
 });
 

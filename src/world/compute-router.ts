@@ -21,6 +21,8 @@ import { accountKey, dequeue, enqueue } from './compute-queue.js';
  * installation's managed compute for that provider. Never both: an
  * organization's own account always wins for its provider, so a world is
  * never funded by an account other than the one the organization chose.
+ * Between providers, its own accounts compete on price with tavya's unless
+ * it set one to "Always use first".
  *
  * A candidate qualifies when its account allows a machine of the task's size,
  * offers what the task needs (a desktop, an outbound allowlist), runs in the
@@ -33,10 +35,17 @@ import { accountKey, dequeue, enqueue } from './compute-queue.js';
  *   2. candidates not refused for capacity in the last 10 minutes (for a
  *      machine no larger than this one), nor failing their last connection
  *      test, before those that were;
- *   3. the organization's own accounts before managed compute (it already
- *      pays for them);
- *   4. the lower list price per hour for this size (computer-limits.ts);
- *   5. the faster wake; then a fixed provider order.
+ *   3. an own account set to "Always use first" (`alwaysFirst`, Settings →
+ *      Computers) before the rest;
+ *   4. the lower cost to the organization per hour for this size
+ *      (`customerCost`): an own account at its provider's list price (what
+ *      the organization's bill grows by), managed compute at what tavya
+ *      takes from the credit (the list price × its multiplier). Until
+ *      2026-12-27 every own account came before managed compute, as if it
+ *      were already paid for; E2B, Daytona and the VM providers bill by the
+ *      second, so an own E2B ran at ~9× tavya's Agent37 (#1778);
+ *   5. at the same cost the organization's own account; then the lower list
+ *      price (computer-limits.ts), the faster wake, a fixed provider order.
  * A candidate that refuses for capacity, or whose provider is down, gives
  * way to the next (a capacity refusal is remembered, with the machine it
  * refused); only when every one
@@ -98,6 +107,8 @@ export interface ComputeOption {
   outOfCredit?: string;
   /** Why it is tried last: a recent capacity refusal or a failing connection. */
   doubt?: string;
+  /** An own account set to "Always use first": tried before cheaper ones. */
+  first?: boolean;
 }
 
 export interface ComputeCandidate {
@@ -118,6 +129,8 @@ export interface ComputeCandidate {
   machine?: Required<MachineShape>;
   /** The sizes Auto chose that this account gives less of: its most. */
   size?: MachineShape;
+  /** An own account set to "Always use first" (ComputeOption.first). */
+  first?: boolean;
 }
 
 export interface RejectedOption {
@@ -258,11 +271,14 @@ export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[]
     const size = fittedSize(needs, fitted);
     candidates.push({ provider: option.provider, funding: option.funding,
       ...(price != null ? { priceMicrosPerHour: price } : {}), ...(option.doubt ? { doubt: option.doubt } : {}), ...priced,
-      ...(size ? { size } : {}) });
+      ...(size ? { size } : {}), ...(option.first && option.funding === 'own' ? { first: true } : {}) });
   }
+  const cost = new Map(candidates.map((candidate) => [candidate, customerCost(candidate, pricing)]));
   const rank = (candidate: ComputeCandidate): number[] => [
     candidate.provider === prefer ? 0 : 1,
     candidate.doubt ? 1 : 0,
+    candidate.first ? 0 : 1,
+    cost.get(candidate) ?? Number.MAX_SAFE_INTEGER,
     candidate.funding === 'own' ? 0 : 1,
     candidate.priceMicrosPerHour ?? Number.MAX_SAFE_INTEGER,
     providerWakeSeconds(candidate.provider),
@@ -274,6 +290,20 @@ export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[]
     return 0;
   });
   return { needs, candidates, rejected, ...(prefer ? { prefer } : {}), ...(pricing?.ceiling != null ? { ceiling: pricing.ceiling } : {}) };
+}
+
+/** What an hour of a candidate costs the organization, in USD micros, for
+ * ranking: its list price (`priceMicrosPerHour`, the line every candidate is
+ * ranked by) on its own account — what its bill grows by — and on managed
+ * compute that price × tavya's multiplier, what the credit pays (the list
+ * price itself where credit is unmetered: the installation pays the
+ * provider). Without pricing, the default multiplier. One price line on both
+ * sides, so own and managed compare and managed ones keep their order. */
+export function customerCost(candidate: Pick<ComputeCandidate, 'funding' | 'priceMicrosPerHour'>,
+  pricing?: Pick<ComputePricing, 'multiplier' | 'metered'>): number | undefined {
+  if (candidate.priceMicrosPerHour == null) return undefined;
+  const { multiplier, metered } = pricing ?? { multiplier: COMPUTE_PRICE_MULTIPLIER, metered: true };
+  return candidate.funding === 'managed' && metered ? Math.round(candidate.priceMicrosPerHour * multiplier) : candidate.priceMicrosPerHour;
 }
 
 /** "Hetzner (yours)" / "AWS (included)". */
@@ -303,7 +333,7 @@ function outageCause(error: unknown): Error | undefined {
 /** What the connection service gives the router (WorldProviderConnectionService). */
 export interface RouterConnections {
   list(organizationId: string): Promise<Array<{ provider: string; enabled: boolean; credentialConfigured: boolean; status?: string;
-    managed?: boolean; limits: ComputerLimits; features: ComputerFeatures; config: { region?: string; target?: string } }>>;
+    managed?: boolean; alwaysFirst?: boolean; limits: ComputerLimits; features: ComputerFeatures; config: { region?: string; target?: string } }>>;
   managedConnections(): Promise<Array<{ provider: string; config: { share?: number }; limits: { pool?: AccountPool } }>>;
   /** What a computer on `provider` (or "Any") may be for this organization:
    * the caps a size is judged by (WorldProviderConnectionService.limits). */
@@ -346,7 +376,7 @@ export class ComputeRouter {
       const funding: ComputeFunding = view.managed ? 'managed' : 'own';
       const region = providerRegion(view.provider, view.config);
       const option: ComputeOption = { provider: view.provider, funding, limits: view.limits, features: view.features,
-        ...(region ? { region } : {}) };
+        ...(region ? { region } : {}), ...(funding === 'own' && view.alwaysFirst ? { first: true } : {}) };
       // An account that can't take this task is never waited for: asking it
       // for room would put the task in its queue, ahead of tasks it fits
       // (pramana #230 waited in Daytona's queue for a machine Daytona can't give).
@@ -580,6 +610,9 @@ export class ComputeRouter {
   }
 }
 
+/** Why an own account set to "Always use first" was chosen (Settings → Computers). */
+export const ALWAYS_FIRST_REASON = 'Always use first';
+
 const fullKey = (scope: string, provider: string) => `compute-full:${scope}:${provider}`;
 /** The refusals of one account remembered at once (the latest). */
 const REFUSALS_KEPT = 8;
@@ -588,8 +621,10 @@ const REFUSALS_KEPT = 8;
 export function routeReason(route: ComputeRoute, chosen: ComputeCandidate,
   tried: Array<{ candidate: ComputeCandidate; outage?: boolean }>): string {
   const why = chosen.provider === route.prefer ? 'where it ran before'
-    : chosen.funding === 'own' && route.candidates.some((candidate) => candidate.funding === 'managed') ? 'your own account'
-    : route.candidates.length + route.rejected.length > 1 ? 'cheapest that fits' : 'the only one';
+    : route.candidates.length + route.rejected.length <= 1 ? 'the only one'
+    // Tried first by the organization's choice, not its price (it may still be the cheapest).
+    : chosen.first && route.candidates.some((candidate) => !candidate.first) ? ALWAYS_FIRST_REASON
+    : 'cheapest that fits';
   const said = (entries: typeof tried, what: string) => {
     const names = entries.map((entry) => providerLabel(entry.candidate.provider));
     return names.length ? [`${names.join(' and ')} ${names.length > 1 ? 'were' : 'was'} ${what}`] : [];

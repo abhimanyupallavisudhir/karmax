@@ -12492,6 +12492,31 @@ export class Store {
       .run(limits ? JSON.stringify(limits) : null, organizationId, provider));
   }
 
+  /** Change a connection's settings (config fields merged, `undefined`
+   * removes one; enabled) without touching its key or its tested status. */
+  async updateWorldProviderConnectionSettings(organizationId: string, provider: string,
+    input: { config?: Partial<WorldProviderConnection['config']>; enabled?: boolean }): Promise<WorldProviderConnection | undefined> {
+    return this.db.transaction(async () => {
+
+    const value = (await this.getWorldProviderConnection(organizationId, provider));
+    if (!value) return undefined;
+    const config = { ...value.config, ...input.config };
+    for (const key of Object.keys(config) as Array<keyof typeof config>) if (config[key] === undefined) delete config[key];
+    (await this.db.prepare('UPDATE world_provider_connections SET config=?, enabled=?, updatedAt=? WHERE organizationId=? AND provider=?')
+      .run(JSON.stringify(config), (input.enabled ?? value.enabled) ? 1 : 0, Date.now(), organizationId, provider));
+    return this.getWorldProviderConnection(organizationId, provider);
+
+    });
+  }
+
+  /** Own connections whose Disconnect waits for their last computer
+   * (config.disconnecting): the lifecycle sweep finishes them. Only disabled
+   * ones can be, so the scan reads those alone. */
+  async disconnectingWorldProviderConnections(): Promise<WorldProviderConnection[]> {
+    return ((await this.db.prepare("SELECT * FROM world_provider_connections WHERE enabled=0 AND organizationId<>'installation'")
+      .all()) as any[]).map(rowToWorldProviderConnection).filter((value) => value.config.disconnecting != null);
+  }
+
   async deleteWorldProviderConnection(organizationId: string, provider: string): Promise<WorldProviderConnection | undefined> {
     return this.db.transaction(async () => {
 
