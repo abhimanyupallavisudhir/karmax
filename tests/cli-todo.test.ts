@@ -28,7 +28,7 @@ it('lists, adds, ticks and deletes a task\'s to-dos', async () => {
   expect(viewer.stderr).toContain('task:conversation:message');
 });
 
-it('writes bodies, reorders, and lists what the task waits on with where to answer it', async () => {
+it('writes bodies, lists newest first, and lists what the task waits on with where to answer it', async () => {
   const f = await cliFixture(cleanups);
   await f.store.setOrganizationMembership(f.project.organizationId!, 'alice', 'member');
   // Its wait asks its creator, the CLI's person (a wait naming nobody asks nobody: wiki features/permission-engine D12).
@@ -46,11 +46,12 @@ it('writes bodies, reorders, and lists what the task waits on with where to answ
   const b = (await f.tavya(f.laptop, ['todo', 'add', ref, 'Check prod'])).stdout.match(/^Added (td_\S+)\.$/m)![1]!;
   expect((await f.tavya(f.laptop, ['todo', 'show', ref, a])).stdout).toBe('Agent\'s work · Not started Check staging\n\nAt **staging.example.com**\n');
   expect((await f.tavya(f.laptop, ['todo', 'edit', ref, a, '--title', 'Check the staging site'])).code).toBe(0);
-  expect((await f.tavya(f.laptop, ['todo', 'order', ref, b])).stdout).toBe('Reordered 1 item.\n');
+  // Newest first: the one just edited is on top; there is no hand-made order.
+  expect((await f.tavya(f.laptop, ['todo', 'order', ref, b])).code).not.toBe(0);
   const listed = (await f.tavya(f.laptop, ['todo', ref])).stdout.split('\n');
   expect(listed[0]).toMatch(new RegExp(`^Needs you\\s+\\[ \\]\\s+form:a1:0\\s+Which domain\\? \\(question\\) http\\S+/tasks/${num}$`));
-  expect(listed[1]).toMatch(new RegExp(`^Agent's work\\s+Not started\\s+${b}\\s+Check prod$`));
-  expect(listed[2]).toMatch(new RegExp(`^Agent's work\\s+Not started\\s+${a}\\s+Check the staging site …$`));
+  expect(listed[1]).toMatch(new RegExp(`^Agent's work\\s+Not started\\s+${a}\\s+Check the staging site …$`));
+  expect(listed[2]).toMatch(new RegExp(`^Agent's work\\s+Not started\\s+${b}\\s+Check prod$`));
   // Read-only: answered where it was asked; put aside with its own ✕.
   expect((await f.tavya(f.laptop, ['todo', 'done', ref, 'form:a1:0'])).stderr).toContain('answer it where it was asked');
   expect((await f.tavya(f.laptop, ['todo', 'dismiss', ref, 'form:a1:0'])).stdout).toBe('Put aside form:a1:0.\n');

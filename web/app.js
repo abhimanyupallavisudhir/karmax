@@ -11494,7 +11494,7 @@ function statusTone(view) {
   const w = v.waitingFor;
   if (w?.kind === 'human') return w.reason === 'error' ? 'failed' : 'human';
   if (w?.kind === 'confirm') return 'human';
-  if (w?.kind === 'account') return accountWaitReason(w) === 'login' ? 'human' : 'waiting';
+  if (w?.kind === 'account') return accountWaitReason(w) === 'login' || accountWaitLive(w) ? 'human' : 'waiting';
   // A clock only when the label says what it waits for (stageLabel); a passing
   // wait inside a stage (an agent slot, CI) still reads as that stage, working.
   if (w?.kind === 'retry' || (v.stage === 'do' && PARKED_WAITS.has(w?.kind))) return 'waiting';
@@ -11619,7 +11619,11 @@ function taskLabel(view, needs = view?.needs) {
   const held = heldOnly(v, needs);
   if (held) Object.assign(first, { label: 'Authorizer deciding', tone: 'waiting', title: AUTHORIZER_DECIDING_TIP });
   // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
-  else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = 'Add or sign in to a login in Settings → Agents';
+  else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = accountWaitLive(w)
+    ? 'You’re in the middle of this, and every login it may use is out of quota. Add one in Settings → Agents, or it goes on when one resets'
+    : 'Add or sign in to a login in Settings → Agents';
+  // Its turn would have been held for higher-priority work, but continues what you are doing now.
+  else if (v.letThrough && v.agentTurn && v.status !== 'waiting' && !first.title) first.title = LET_THROUGH_TIPS[v.letThrough] || '';
   const parts = [first];
   // A question beside a hold on a person is that hold's own: said once.
   const ask = held || (first.tone === 'human' && needsLabel(needs) === 'Needs you: an answer') ? '' : needsLabel(needs);
@@ -22637,6 +22641,13 @@ function waitingLabel(w) {
   }
 }
 
+/** A turn continuing a live flow that no login can run: every one it may use is out of quota (src/domain/account-wait.ts accountWaitLive). */
+const LIVE_QUOTA_DETAIL = 'Out of quota while you wait';
+function accountWaitLive(w) {
+  return (w?.kind == null || w.kind === 'account') && String(w?.detail || '').startsWith(LIVE_QUOTA_DETAIL);
+}
+/** Why a turn runs now although its quota was kept for higher-priority work (TaskView.letThrough, src/scheduling/live-flow.ts). */
+const LET_THROUGH_TIPS = { code: 'Running now: your code expires soon', device: 'Running now: it is using your browser or computer', answered: 'Running now: you just answered' };
 // Why a turn waits for a model login: the coordinator's reason, or, for a view
 // published before it gave one, what its detail says.
 // The same reading as src/domain/account-wait.ts (whose `login` puts the task in For me).
@@ -22699,7 +22710,10 @@ function waitingText(w) {
         if (w.untilReset || String(w.detail || '').startsWith('Held until a login resets'))
           return `Waiting for ${who ? `${/^[aeiou]/i.test(who) ? 'an' : 'a'} ${who}` : 'a model'} login${Number.isFinite(w.until) ? ` · ~${waitDeadline(w.until)}` : ''}`;
         return Number.isFinite(w.until) ? `Held for higher-priority work until ${waitDeadline(w.until)}` : 'Held for higher-priority work';
-      case 'quota': return `Waiting for ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
+      case 'quota':
+        // You are in the middle of it, and no login it may use has quota left.
+        if (accountWaitLive(w)) return `Out of ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
+        return `Waiting for ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
       case 'slot': return `Waiting for a free ${who ? `${who} ` : ''}login`;
       case 'planning': return who ? `Queued for ${who}` : 'Queued';
       case 'login': return (w.detail || '').startsWith("Couldn't read") ? 'Credential policy unreadable'
@@ -23537,17 +23551,20 @@ function statusClosedTag(item) {
   return '';
 }
 
-// The card in reading order: by section; in Needs you, what the task waits on
-// first in the server's order; work by its status, then the order people put
-// it in (else oldest first).
+// The card in reading order (wiki features/task-status § Order), as the
+// server lists it (src/domain/todos.ts sortTodos): by section; open before
+// closed, work by its status; in Needs you, what the task waits on before the
+// steps; then newest first by last change (`changedAt`; a seen mark is none),
+// so an edited item comes to the top and one saved unchanged stays put. Equal
+// times keep the server's order.
 function sortedTodos(items) {
   const index = new Map(items.map((item, i) => [item, i]));
   const section = (item) => STATUS_SECTIONS.findIndex(([key]) => key === itemSection(item));
   const rank = (item) => itemSection(item) === 'work' ? ITEM_STATUS_RANK[item.status || 'todo'] ?? 2 : todoClosed(item) ? 1 : 0;
+  const changed = (item) => item.changedAt ?? item.updatedAt ?? item.createdAt ?? 0;
   return [...items].sort((a, b) => section(a) - section(b) || rank(a) - rank(b)
     || (todoIsDerived(b) - todoIsDerived(a))
-    || (todoIsDerived(a) ? index.get(a) - index.get(b)
-      : (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || (a.createdAt || 0) - (b.createdAt || 0) || index.get(a) - index.get(b)));
+    || changed(b) - changed(a) || (b.createdAt || 0) - (a.createdAt || 0) || index.get(a) - index.get(b));
 }
 
 // What the card and the Status tab show: the items, minus a Review the card's
@@ -24363,18 +24380,6 @@ async function answerTodo(v, item, index, button) {
   await refreshTask('todos');
 }
 
-// Put list items in this order (derived ones keep their place): shown at once, saved.
-async function reorderTodos(v, order) {
-  const items = v.todos?.items || [];
-  order.forEach((id, index) => { const item = items.find((candidate) => candidate.id === id); if (item) item.position = index + 1; });
-  scheduleTaskPageRender();
-  paintStatusTab();
-  try {
-    await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status`, { method: 'PUT', body: JSON.stringify({ order }) });
-  } catch (e) { toast(e.message, true); }
-  await refreshTask('todos');
-}
-
 // The card's Confirm runs exactly what the Review offers: the footer's Confirm
 // for the task's own proposal, each pull request's own Approve for those of
 // several branches — never a second path.
@@ -24626,10 +24631,10 @@ function restoreTodoFocus() { roveStatusAll(document.getElementById('task-status
 // its address; [ and ] cycle to it), worked like a small to-do app: each
 // item's markdown, forms answered in place, ticking, a work item's status,
 // marking seen, putting away, adding, editing title and body (Write/Preview),
-// deleting one's own, dragging to reorder; at its foot what else waits on the
-// person: the Review, its pull requests' Confirm, changed files, resources.
-// On a focused row ↑/↓ move, Enter opens, Space ticks (or marks seen), R
-// replies, Alt+↑/↓ moves an item; every other key is the page's. While it is
+// deleting one's own; each section newest first (sortedTodos); at its foot
+// what else waits on the person: the Review, its pull requests' Confirm,
+// changed files, resources. On a focused row ↑/↓ move, Enter opens, Space
+// ticks (or marks seen), R replies; every other key is the page's. While it is
 // open the rail does not repeat the card. `S.statusTab`, per task:
 // { taskId, expanded (Set of ids), focus (id), folds (Set), edit, add, statusDraft }.
 
@@ -24792,7 +24797,6 @@ function statusTabItemHtml(v, item, state) {
   const evidence = askShowsEvidence(v, item);
   // A public view reads the card: nothing on it moves, closes, ticks or replies.
   const readOnly = !!S.publicView;
-  const draggable = !derived && !struck && !readOnly;
   const by = todoByline(item);
   const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
@@ -24842,13 +24846,12 @@ function statusTabItemHtml(v, item, state) {
   }
   const key = JSON.stringify([item.id, item.title, item.line, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.fill, item.fillRoute?.path, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
-    expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
+    expanded, editing && `editing:${!!state.edit.preview}`, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
     statusFailure(v.taskId, item.id)?.message, statusShowTabHtml(v, item) ? S.browserPages?.[v.taskId] : null]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
-      data-key="${esc(key)}"${draggable ? ' data-draggable' : ''}>
+      data-key="${esc(key)}">
     <div class="todo-ov-row">
-      ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1" aria-expanded="${expanded}"${expanded ? ` aria-controls="${esc(statusDetailId(item.id))}"` : ''} aria-label="${esc(statusItemLabel(item))}"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}${askLineHtml(item)}</button>
       ${expanded || evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'tab')}${readOnly ? '' : statusShowTabHtml(v, item)}${dismiss}
@@ -25179,42 +25182,6 @@ function wireStatusTab(host) {
     const draft = which === 'add' ? state().add : state().edit;
     if (draft) draft[field] = event.target.value;
   });
-  // Drag an item by its grip; it drops before or after another of its section.
-  let dragging = null;
-  list.addEventListener('pointerdown', (event) => {
-    const grip = event.target.closest('.todo-grip');
-    const row = grip?.closest('.todo-ov-item[data-draggable]');
-    if (row) row.draggable = true;
-  });
-  list.addEventListener('dragstart', (event) => {
-    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
-    if (!row) return;
-    dragging = row.dataset.todoId;
-    event.dataTransfer.effectAllowed = 'move';
-    event.dataTransfer.setData('text/plain', dragging);
-    row.classList.add('dragging');
-  });
-  list.addEventListener('dragover', (event) => {
-    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
-    const moving = dragging && statusTabItem(dragging);
-    if (!moving || !row || row.dataset.section !== itemSection(moving)) return;
-    event.preventDefault();
-    const after = event.clientY > row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2;
-    list.querySelectorAll('.drop-before, .drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
-    row.classList.add(after ? 'drop-after' : 'drop-before');
-  });
-  list.addEventListener('drop', (event) => {
-    const row = event.target.closest?.('.todo-ov-item[data-draggable]');
-    if (!dragging || !row) return;
-    event.preventDefault();
-    const after = row.classList.contains('drop-after');
-    moveStatusItem(v(), dragging, row.dataset.todoId, after);
-  });
-  list.addEventListener('dragend', () => {
-    list.querySelectorAll('.dragging, .drop-before, .drop-after').forEach((el) => el.classList.remove('dragging', 'drop-before', 'drop-after'));
-    list.querySelectorAll('[draggable="true"]').forEach((el) => { el.draggable = false; });
-    dragging = null;
-  });
   // The editors' own keys; the rows' are registry commands (statusMoveCommands, HOST_COMMANDS status.*) and Esc is statusEscape.
   host.addEventListener('keydown', async (event) => {
     if (event.defaultPrevented || event.isComposing) return;
@@ -25520,27 +25487,6 @@ async function runStatusAttachmentsKey() {
   const at = statusKeyItem();
   if (at?.item.attachments?.length) await openStatusAttachments(S.view, at.item.id);
 }
-// Alt+↑/↓ in the tab: the focused item one place up or down its section (as a drag would).
-function runStatusMoveItemKey(down) {
-  const stop = statusKeyStop();
-  const row = stop?.closest('.todo-ov-item[data-draggable]');
-  if (!row) return;
-  const list = statusListOf(stop);
-  const group = [...list.querySelectorAll('.todo-ov-item[data-draggable]')].filter((candidate) => candidate.dataset.section === row.dataset.section);
-  const neighbour = group[group.indexOf(row) + (down ? 1 : -1)];
-  if (neighbour) moveStatusItem(S.view, row.dataset.todoId, neighbour.dataset.todoId, down);
-}
-// Move one item next to another of its section (by drag or Alt+↑/↓).
-function moveStatusItem(v, id, beforeId, after) {
-  const find = (key) => (v.todos?.items || []).find((item) => item.id === key);
-  const moving = find(id);
-  const target = find(beforeId);
-  if (!moving || !target || moving === target || todoIsDerived(target) || itemSection(target) !== itemSection(moving)) return;
-  const order = sortedTodos((v.todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id).filter((candidate) => candidate !== id);
-  order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
-  statusTabState(v).focus = id;
-  reorderTodos(v, order);
-}
 // On the Status tab with nothing focused, ↓ or ↑ goes into the list (as in Files).
 function statusEnterAvailable() {
   if (!S.selected || S.taskTab !== 'status') return false;
@@ -25567,9 +25513,6 @@ function statusMoveCommands() {
   add('last', 'End', 'Last item', here, () => moveStatusFocus('last'));
   add('open', 'ArrowRight', 'Open', here && statusOpenKey(stop, true), () => runStatusOpenKey(true));
   add('close', 'ArrowLeft', 'Close', here && statusOpenKey(stop, false), () => runStatusOpenKey(false));
-  const draggable = here && !!stop.closest('.todo-ov-item[data-draggable]');
-  add('moveDown', 'alt+ArrowDown', 'Move down', draggable, () => runStatusMoveItemKey(true));
-  add('moveUp', 'alt+ArrowUp', 'Move up', draggable, () => runStatusMoveItemKey(false));
   const enter = !here && statusEnterAvailable();
   add('enter.down', 'ArrowDown', 'Into the list', enter, enterStatusList);
   add('enter.up', 'ArrowUp', 'Into the list', enter, enterStatusList);
@@ -38946,10 +38889,21 @@ function money(minor, currency = 'usd') {
 function toMinorUnits(value, currency = 'usd') { return Math.round(Number(value) * 10 ** currencyDigits(currency)); }
 function fromMinorUnits(minor, currency = 'usd') { const digits = currencyDigits(currency); return (minor / 10 ** digits).toFixed(digits); }
 function spendRequestRow(r) {
+  // A card too low (wiki features/payments § A card's limit too low): what to do, as the Status card says it, and one click for whoever may raise it.
+  if (r.status === 'needs_funding' && r.ask) return spendShortfallRow(r);
   return `<div class="queue-item"><div style="flex:1"><b>${esc(money(r.amount, r.currency))}</b> ${r.merchant ? `at ${esc(r.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(r.status))}</span><div class="task-sub">${esc(r.why || r.reason || '')}</div>${r.status === 'pending_approval' ? deciderLineHtml(r, SPEND_DECIDER_WHY) : ''}</div>
           ${['pending_approval', 'needs_funding'].includes(r.status) ? (mayApproveRequest(r)
-    ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Retry' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
+    ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Pay' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
     : r.status === 'pending_approval' ? (requestHeld(r) ? decideYourselfHtml(r) : '') : waitingOnHtml(r)) : ''}</div>`;
+}
+function spendShortfallRow(r) {
+  const may = mayApproveRequest(r);
+  const covered = r.shortfall <= 0;
+  const buttons = !may ? (r.raisers ? `<span class="task-sub">Waiting on ${esc(r.raisers)}</span>` : waitingOnHtml(r))
+    : `${r.mayRaiseLimit ? `<button class="btn sm primary" data-payapprove="${r.id}" data-raise="1" title="${esc(r.raiseTip || '')}">Raise limit and pay</button>`
+      : covered ? `<button class="btn sm primary" data-payapprove="${r.id}">Pay</button>` : ''}<button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`;
+  const line = [r.ask.line, may && !r.mayRaiseLimit && !covered && r.raisers ? `${r.raisers} can raise it` : ''].filter(Boolean).join(' · ');
+  return `<div class="queue-item"><div style="flex:1">${esc(r.ask.title)}<div class="task-sub">${esc(line)}</div>${r.why ? `<div class="task-sub">${esc(r.why)}</div>` : ''}</div>${buttons}</div>`;
 }
 // Why a spend is theirs (src/platform/authz/rules/requests.ts `spend`).
 const SPEND_DECIDER_WHY = 'Above the task’s budget, whoever manages payments here decides; a personal card, only its owner or their Authorizer.';
@@ -39184,8 +39138,10 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
         const id = b.dataset.payapprove || b.dataset.paydeny;
         const op = b.dataset.payapprove ? 'approve' : 'deny';
         try {
-          const r = await api(`${paymentsBase}/requests/${encodeURIComponent(id)}/${op}`, { method: 'POST' });
-          toast(r.status === 'granted' ? 'Spend approved' : r.reason || 'Request updated', r.status === 'denied');
+          const r = await api(`${paymentsBase}/requests/${encodeURIComponent(id)}/${op}`, { method: 'POST',
+            ...(b.dataset.raise ? { body: JSON.stringify({ raiseLimit: true }) } : {}) });
+          toast(r.status === 'granted' ? (b.dataset.raise ? 'Limit raised · paid' : 'Spend approved')
+            : r.status === 'needs_funding' ? 'Approved · the card is still short' : r.reason || 'Request updated', r.status === 'denied');
           renderLedger();
         } catch (e) { toast(e.message, true); }
       }));
@@ -39226,6 +39182,7 @@ const VAULT_ITEM_TYPE_LABELS = { login: 'Login', 'api-key': 'API key', 'ssh-key'
 const VAULT_RISK_TIP = 'Agent sees: the password travels to the model provider’s servers (and who knows where else) and may end up in training data. We allow it because some of you paste secrets into agent chat anyway. Blind use: a login is typed only on its own sites and a key is set in the agent’s computer, neither shown to the agent; but an agent gone bad (misalignment, prompt injection or a mistake) could still copy it from there and send it anywhere.';
 // Short label + click-to-expand explanation for the two per-item policies.
 const POL_USE_TIP = 'Used without showing it to the agent: a login is typed only on its own sites, a key or .env is set in the agent’s computer, and 2FA gives current codes, never the 2FA secret. An agent gone wrong could still copy it from the page or the computer and send it anywhere. “Ask” asks you before each use.';
+const SITES_TIP = 'A login is typed only on these sites and their subdomains. Not one many people’s sites share, such as github.io or vercel.app: tavya would type it on all of them, so name your own (e.g. yours.github.io).';
 const SESSION_EXCLUSIVE_TIP = 'For sites that sign other copies out when one is used. Other tasks wait until the task using it is done.';
 const POL_REVEAL_TIP = 'Agent sees = the plaintext secret is handed to the agent (needed e.g. to paste an API key into a dashboard). It then travels to the model provider and may end up in training data. “never” forbids that to everyone but Super-administrators, who can read the whole vault; “ask” requires your approval each time.';
 // `title` covers hover on desktop; the click handler is for touch, where there is
@@ -41115,7 +41072,7 @@ function passwordsCard({ projectId } = {}) {
       <div class="form-row"><div style="display:flex;gap:8px;flex-wrap:wrap">
         <select class="vi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
         <input class="vi-label" placeholder="Name, e.g. GitHub" aria-label="Name" style="flex:1;min-width:140px" />
-        <input class="vi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" style="flex:1;min-width:140px" />
+        <span style="flex:1;min-width:140px;display:flex;gap:4px;align-items:center"><input class="vi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" style="flex:1;min-width:0" />${policyTip(SITES_TIP)}</span>
         <input class="vi-username" placeholder="Username" aria-label="Username" style="min-width:120px" />
         <input class="vi-envvar" placeholder="Variable name" pattern="[A-Za-z_][A-Za-z0-9_]*" spellcheck="false" autocapitalize="characters" style="min-width:140px;display:none" />
       </div></div>
@@ -44631,7 +44588,7 @@ function personalVaultCards() {
         <div class="personal-add-row">
           <select class="pi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
           <input class="pi-label" placeholder="Name, e.g. GitHub" aria-label="Name" />
-          <input class="pi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" />
+          <span style="flex:1;min-width:120px;display:flex;gap:4px;align-items:center"><input class="pi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" style="min-width:0" />${policyTip(SITES_TIP)}</span>
           <input class="pi-username" placeholder="Username" aria-label="Username" />
           <input class="pi-secret" type="password" autocomplete="new-password" placeholder="Secret" aria-label="Secret" />
           <button class="btn primary pi-add" type="button">Add</button>
@@ -49496,7 +49453,7 @@ function openHelp() {
       + row('↵ · Space', 'Open or close', 'In the rail: show in the Status tab') + row('→ / ←', 'Open, then into it / close, then up to its fold')
       + row(key('status.reply'), 'Reply') + row(key('status.check'), 'Tick a step · mark as seen, or new')
       + row(key('status.putAway'), 'Put away · Not now · Ignore') + row(key('status.attachments'), 'Open attachments')
-      + row(`${fmtKeys('alt+ArrowUp')} ${fmtKeys('alt+ArrowDown')}`, 'Move it up, down') + row('Tab', 'Its buttons, then out of the list')
+      + row('Tab', 'Its buttons, then out of the list')
       + row('Esc', 'Back to the item, then out of the list')],
     ['Settings', row('{ / }', 'Previous / next section')],
   ];

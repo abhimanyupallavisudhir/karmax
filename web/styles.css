@@ -1449,15 +1449,9 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 .todo-ov-item:has(.todo-ov-title:focus-visible) :is(.todo-delete, .status-seen-btn),
 .todo-item:has(> .todo-text:focus-visible) :is(.status-seen-btn, .status-reply:not(:disabled)) { opacity: 1; }
 .todo-ov-item.open { background: var(--surface-2); }
-.todo-ov-item.dragging { opacity: .45; }
-.todo-ov-item.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
-.todo-ov-item.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
-.todo-ov-row { display: flex; align-items: flex-start; gap: 7px; padding: 6px 8px 6px 2px; font-size: var(--fs-14); line-height: 1.45; cursor: pointer; }
+.todo-ov-row { display: flex; align-items: flex-start; gap: 7px; padding: 6px 8px 6px 21px; font-size: var(--fs-14); line-height: 1.45; cursor: pointer; }
 .todo-ov-row input[type=checkbox] { flex: none; width: 15px; height: 15px; margin: 3px 0 0; accent-color: var(--merged); cursor: pointer; }
 .todo-ov-row .todo-kind { margin-top: 3px; width: 15px; height: 15px; }
-.todo-grip, .todo-grip-gap { flex: none; width: 12px; margin-top: 1px; color: var(--ink-3); font-size: var(--fs-11); letter-spacing: -2px; opacity: 0; cursor: grab; user-select: none; }
-.todo-ov-item:hover .todo-grip, .todo-ov-item:focus-within .todo-grip, .todo-ov-item:focus .todo-grip { opacity: .7; }
-@media (hover: none) { .todo-grip { visibility: hidden; } }
 .todo-ov-title { flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: var(--ink); font: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
 .todo-ov-item.done .todo-ov-title { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .todo-ov-row .todo-delete { margin-top: 2px; }

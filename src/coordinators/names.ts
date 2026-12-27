@@ -11,6 +11,9 @@ export const ACCOUNT_COORDINATOR_WORKFLOW = 'accountCoordinator';
  * matches no credential, so the turn waits instead of borrowing another
  * organization's login. */
 export const CREDENTIAL_POLICY_UNAVAILABLE = 'missing:policy-unavailable';
+/** What a turn that continues a live flow says when every login it may use is out of quota
+ * (src/domain/account-wait.ts: a wait the person hears of at once, not a silent hold). */
+export const LIVE_QUOTA_DETAIL = 'Out of quota while you wait';
 export const RESOURCE_PUBLISH_COORDINATOR_WORKFLOW = 'resourcePublishCoordinator';
 
 export const SIG_ENQUEUE = 'enqueue';

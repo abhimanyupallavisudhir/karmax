@@ -221,7 +221,8 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     const repo = await h.makeRepo('land');
     const taskId = newId('task');
     script(taskId, { settle: [{ state: 'clean', files: ['b.txt', 'c.txt'] }], land: [{ state: 'landed', files: ['b.txt', 'c.txt'] }] });
-    const handle = await start(taskId, input({ taskId, repo, title: 'Land', prompt: 'Work.\n@sleep 4000\n@write a.txt :: x' }));
+    // The main agent works until told to stop, so Agent 1's work is ready while it works, however slow the machine.
+    const handle = await start(taskId, input({ taskId, repo, title: 'Land', prompt: 'Work.\n@waitfor Land it.\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await callAgent1(handle, 'Add b and c.');
     // Ready, waiting for the main agent's turn to end.
@@ -231,6 +232,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     expect(callsOf(taskId).some((c) => c.name === 'land')).toBe(false);
     expect(v.messages.find((m: any) => m.to?.includes('agent:do') && m.role === 'system' && m.text.includes('is ready'))?.text)
       .toMatch(/^Agent 1's work is ready \(2 files, branch t-agent-1\): it lands in your checkout when your turn ends; `git merge t-agent-1` takes it now\.$/);
+    await say(handle, { id: newId('m'), role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(), text: 'Land it.', to: ['agent:do'] });
     await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.text === "Agent 1's work landed · 2 files"), { timeout: 30_000 }).toBe(true);
     v = await view(handle);
     expect(agent1(v)?.landing).toBeUndefined();
@@ -272,7 +274,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     const taskId = newId('task');
     script(taskId, { overwrites: [{ kind: 'overwrite', at: Date.now(), path: '/data/fit.json', writer: 'agent-1', opener: 'do', kept: true,
       shelf: '/data/.shelf/fit.json' }] });
-    const handle = await start(taskId, input({ taskId, repo, title: 'Guard', prompt: 'Work.\n@sleep 6000\n@write a.txt :: x' }));
+    const handle = await start(taskId, input({ taskId, repo, title: 'Guard', prompt: 'Work.\n@waitfor Go on.\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     // One live turn: no guard.
     expect(callsOf(taskId).some((c) => c.name === 'guard')).toBe(false);
@@ -283,6 +285,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     expect(v.messages.find((m: any) => m.id.startsWith('prn-shared')).text)
       .toBe("Agent 0 is writing `/data/fit.json`, which Agent 1 wrote: Agent 1's version is kept at `/data/.shelf/fit.json`.");
     expect(callsOf(taskId).filter((c) => c.name === 'guard').length).toBeGreaterThanOrEqual(1);
+    await say(handle, { id: newId('m'), role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(), text: 'Go on.', to: ['agent:do'] });
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
     // Fewer than two live turns: the watch ended; it said there was nothing to guard after the overwrite, so nothing to stop.
     expect(callsOf(taskId).filter((c) => c.name === 'guard').length).toBe(2);
@@ -358,7 +361,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     const repo = await h.makeRepo('memory');
     const taskId = newId('task');
     script(taskId, { freeMb: 600 });
-    const handle = await start(taskId, input({ taskId, repo, title: 'Memory', prompt: 'Work.\n@sleep 3000\n@write a.txt :: x' }));
+    const handle = await start(taskId, input({ taskId, repo, title: 'Memory', prompt: 'Work.\n@waitfor Go on.\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await callAgent1(handle, 'Look.\n@heard');
     await expect.poll(async () => agent1(await view(handle))?.turn?.state, { timeout: 15_000 }).toBe('waiting-memory');
@@ -367,6 +370,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     // The task itself goes on working.
     expect(v.agentTurn?.state).toBe('running');
     // The main agent's turn ends: it is alone, so it starts.
+    await say(handle, { id: newId('m'), role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(), text: 'Go on.', to: ['agent:do'] });
     await expect.poll(async () => authored(await view(handle)), { timeout: 30_000 }).toContain('agent-1');
     v = await view(handle);
     expect(v.messages.findIndex((m: any) => m.author === 'agent-1')).toBeGreaterThan(v.messages.findIndex((m: any) => m.role === 'agent' && !m.author));

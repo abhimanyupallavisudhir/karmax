@@ -156,19 +156,13 @@ describe('titles, bodies and order', () => {
     await expect(f.api.updateTodo(owner, f.task.id, item.id, { title: 'x'.repeat(121) })).rejects.toThrow(/at most 120/);
   });
 
-  it('reorder persists, people\'s order before age, and is audited', async () => {
+  it('lists newest first; a hand-made order is refused (the card reads newest first, wiki features/task-status § Order)', async () => {
     const f = await fixture();
     const owner = await f.tokenFor('user:owner');
-    for (const id of ['a', 'b', 'c']) await f.api.addTodo(f.agentToken, f.task.id, { id, title: id.toUpperCase() });
-    await f.api.orderTodos(owner, f.task.id, ['c', 'a']);
-    expect((await f.api.listTodos(owner, f.task.id)).items.map((item) => item.id)).toEqual(['c', 'a', 'b']);
-    // A new item goes last; a fresh read keeps the order.
-    await f.api.addTodo(f.agentToken, f.task.id, { id: 'd', title: 'D' });
-    expect((await f.api.listTodos(owner, f.task.id)).items.map((item) => item.id)).toEqual(['c', 'a', 'b', 'd']);
-    await expect(f.api.orderTodos(owner, f.task.id, ['nope'])).rejects.toThrow(/no Status item nope/);
-    await expect(f.api.orderTodos(owner, f.task.id, ['form:a1:0'])).rejects.toThrow(/keeps its place/);
-    const audit = (await f.store.db.prepare("SELECT detail FROM audit_log WHERE action='todo.reordered'").all()) as any[];
-    expect(JSON.parse(audit[0].detail)).toMatchObject({ taskId: f.task.id, order: ['c', 'a'], by: 'user:owner' });
+    for (const id of ['a', 'b', 'c']) { await f.api.addTodo(f.agentToken, f.task.id, { id, title: id.toUpperCase() }); await new Promise((resolve) => setTimeout(resolve, 3)); }
+    expect((await f.api.listTodos(owner, f.task.id)).items.map((item) => item.id)).toEqual(['c', 'b', 'a']);
+    await expect(f.api.orderTodos(owner, f.task.id, ['a', 'c'])).rejects.toThrow(/newest first/);
+    expect((await f.api.listTodos(owner, f.task.id)).items.map((item) => item.id)).toEqual(['c', 'b', 'a']);
   });
 
   it('items from before titles keep their text as the title; long ones are split into a title and a body', async () => {
@@ -359,7 +353,7 @@ describe('Not now: a question put aside', () => {
 });
 
 describe('the routes', () => {
-  it('GET returns titles, bodies and derived items; PUT orders; POST …/dismiss puts a question aside', async () => {
+  it('GET returns titles, bodies and derived items; PUT {order} is refused; POST …/dismiss puts a question aside', async () => {
     const f = await fixture();
     const { Gateway } = await import('../src/gateway/server.js');
     const { ContributionRegistry } = await import('../src/contrib/registry.js');
@@ -378,12 +372,13 @@ describe('the routes', () => {
     };
     await f.save({ status: 'waiting', waitingFor: { kind: 'human', reason: 'input', detail: FORM }, messages: [asked('a1', FORM)] });
     expect(await call('POST', '', { title: 'Check staging', body: 'At **staging.example.com**' })).toMatchObject({ status: 201, body: { title: 'Check staging', body: 'At **staging.example.com**' } });
+    await new Promise((resolve) => setTimeout(resolve, 3));
     const second = (await call('POST', '', { title: 'Check prod' })).body.id;
     const listed = await call('GET', '');
-    expect(listed.body.items.map((item: any) => [item.title, item.kind ?? null])).toEqual([['Which domain?', 'question'], ['Check staging', null], ['Check prod', null]]);
+    expect(listed.body.items.map((item: any) => [item.title, item.kind ?? null])).toEqual([['Which domain?', 'question'], ['Check prod', null], ['Check staging', null]]);
     expect(listed.body.items[0]).toMatchObject({ path: `/personal/asks/tasks/${f.task.num}`, form: expect.stringContaining('Which domain?') });
-    expect((await call('PUT', '', { order: [second] })).body.items.filter((item: any) => !item.kind).map((item: any) => item.title)).toEqual(['Check prod', 'Check staging']);
-    expect((await call('PUT', '', { order: 'x' })).status).toBe(400);
+    // Newest first: a hand-made order is refused, saying why (a console from before still offers dragging).
+    expect(await call('PUT', '', { order: [second] })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/newest first/) } });
     expect((await call('POST', '/form%3Aa1%3A0/dismiss')).body.items[0]).toMatchObject({ id: 'form:a1:0', dismissed: { byLabel: 'Ann' } });
     expect((await call('GET', '/form%3Aa1%3A0/dismiss')).status).toBe(405);
   });
@@ -499,7 +494,7 @@ describe('a question routed to an agent', () => {
     const own = { ...responderSays('ask-13', 'Which option, CEO?', 3, []), asks: true };
     await f.save({ status: 'waiting', waitingFor: { kind: 'parent', reviewerTask: ceo.id, participant: 'responder', detail: own.text }, messages: [form, own] });
     expect((await f.api.listTodos(owner, f.task.id)).items.map((item) => [item.id, item.mayDecide, item.waitingOn])).toEqual([
-      ['form:ask-9:0', false, 'the Responder'], ['question:ask-13', false, `Task #${ceo.num}'s agent`]]);
+      ['question:ask-13', false, `Task #${ceo.num}'s agent`], ['form:ask-9:0', false, 'the Responder']]);
     // Escalated to people, it is theirs.
     await f.save({ status: 'waiting', waitingFor: { kind: 'human', audience: ['user:owner'], participant: 'responder', detail: own.text }, messages: [form, own] });
     expect((await f.api.listTodos(owner, f.task.id)).items.find((item) => item.id === 'question:ask-13')).toMatchObject({ mayDecide: true });
