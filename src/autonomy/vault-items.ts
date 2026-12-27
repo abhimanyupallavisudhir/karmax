@@ -24,6 +24,7 @@ import { approvalHolds } from '../platform/approvals.js';
 import { ConflictError, NotFoundError, ValidationError } from '../platform/errors.js';
 import { newId } from '../util/id.js';
 import type { Urgency } from '../domain/types.js';
+import type { CredentialWants } from '../domain/credential-fill.js';
 import type { Via } from '../platform/sub-task-asks.js';
 import { isEnvName } from '../util/shell.js';
 import { envEntryProblem, type SkippedEnv } from '../util/work-env.js';
@@ -187,6 +188,9 @@ export interface CredentialAccessRequest {
    * "R2"), so the person sees what is being asked for. */
   name?: string;
   field?: VaultFieldName;
+  /** Not in the vault: what the agent said it needs (its type, label, variables),
+   *  which the person's card asks for (src/domain/credential-fill.ts). */
+  wants?: CredentialWants;
   mode: AccessMode;
   /** `access` (default) = the task lacks a grant/policy approval. `reset` = the
    *  stored secret appears WRONG (login rejected it) and the agent cannot
@@ -224,6 +228,8 @@ export interface CredentialAccessRequest {
   /** Human-facing task metadata added by the gateway; never persisted in the
    * organization-scoped request record. */
   task?: { id: string; num?: number; title: string; projectId: string };
+  /** Added by the gateway too: an open request for an item the vault lacks, its card's fields. */
+  fill?: import('../domain/credential-fill.js').CredentialFill;
 }
 
 export interface VaultItemStore {
@@ -1808,6 +1814,8 @@ export class VaultItems {
   /** `turn`: the asking turn's stable id (its token's `executionId`), so an item
    * given at turn start is said to be in this turn's environment or the next's. */
   async request(args: { taskId: string; projectId?: string; caps: Capability[]; itemId?: string; domain?: string; field?: VaultFieldName; mode?: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; turn?: string;
+    /** What to ask a person for when no item matches (request_credential's `item`). */
+    wants?: CredentialWants;
     /** Whom the task's Authorizer field asks for an organization's or project's item
      *  (wiki features/task-authorizer): its audience, how it was routed, and `quiet`
      *  when a person's "Approve all I hold" approves it at once (nobody is told). */
@@ -1824,7 +1832,8 @@ export class VaultItems {
         : undefined;
     if (!item) {
       if (!args.itemId && !args.domain) throw new ValidationError('itemId or domain required');
-      const parked = (await this.park({ ...args, mode, kind, itemId: undefined, ...(args.itemId ? { name: args.itemId } : {}) }));
+      const parked = (await this.park({ ...args, mode, kind, itemId: undefined, ...(args.itemId ? { name: args.itemId } : {}),
+        ...(args.wants && kind === 'access' ? { wants: args.wants } : {}) }));
       (await this.store.appendAudit({ principalId: `task:${args.taskId}`, action: 'vault.requested', detail: { domain: args.domain, itemId: args.itemId, mode, kind, status: 'not_in_vault' } }));
       return { status: 'not_in_vault', reason: args.itemId ? `no vault item ${args.itemId}` : `no vault item matches ${args.domain}`, requestId: parked.id,
         ...(this.raised.has(parked) ? { raised: parked } : {}) };
@@ -1850,7 +1859,7 @@ export class VaultItems {
     const asksAgain = kind === 'reset' ? undefined : (await this.whyAskedAgain(args.taskId, item, mode));
     // A person's item is theirs alone; a reset report is for people to fix: neither is the Authorizer's.
     const routed = !item.ownerUserId && kind === 'access' && args.route ? await args.route(item).catch(() => undefined) : undefined;
-    const parked = (await this.park({ ...args, mode, kind, itemId: item.id, ...(asksAgain ? { asksAgain } : {}),
+    const parked = (await this.park({ ...args, wants: undefined, mode, kind, itemId: item.id, ...(asksAgain ? { asksAgain } : {}),
       ...(item.ownerUserId ? { ownerUserId: item.ownerUserId, decider: judged && routeOf(judged.verdict) === 'avatar' ? 'avatar' as const : 'owner' as const } : {}),
       ...(judged ? { autonomy: askCardOf(judged.verdict, { ...judged.action, ...(args.why ? { why: args.why } : {}) }) } : {}),
       ...(routed?.audience?.length ? { audience: routed.audience } : {}),
@@ -1868,7 +1877,7 @@ export class VaultItems {
    * (request_credential, a blocked reveal, fill or session restore): the
    * conversation, the inbox and notifications all learn of it from that event,
    * and a route that forgot to emit it left the ask invisible until a reload. */
-  private async park(args: { taskId: string; projectId?: string; itemId?: string; domain?: string; name?: string; field?: VaultFieldName; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string; ownerUserId?: string;
+  private async park(args: { taskId: string; projectId?: string; itemId?: string; domain?: string; name?: string; field?: VaultFieldName; wants?: CredentialWants; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string; ownerUserId?: string;
     decider?: CredentialAccessRequest['decider']; autonomy?: CredentialAccessRequest['autonomy']; audience?: string[]; authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute; quiet?: boolean }): Promise<CredentialAccessRequest> {
     return this.store.transaction(async () => {
     await this.lockVault();
@@ -1878,11 +1887,18 @@ export class VaultItems {
       && (r.kind ?? 'access') === (args.kind ?? 'access')
       && (args.itemId ? r.itemId === args.itemId : !r.itemId && r.domain === args.domain && r.name === args.name));
     if (existing) {
+      let changed = false;
       // Two agents asking share one request: its "once" covers whichever turns first.
       if (existing.participant && existing.participant !== this.participant) {
         delete existing.participant;
-        (await this.saveRequests(all));
+        changed = true;
       }
+      // Asked again saying what it needs: the card asks for that now.
+      if (args.wants && JSON.stringify(args.wants) !== JSON.stringify(existing.wants)) {
+        existing.wants = args.wants;
+        changed = true;
+      }
+      if (changed) (await this.saveRequests(all));
       return existing;
     }
     const req: CredentialAccessRequest = {
@@ -1893,6 +1909,7 @@ export class VaultItems {
       ...(args.domain ? { domain: args.domain } : {}),
       ...(args.name ? { name: args.name } : {}),
       ...(args.field ? { field: args.field } : {}),
+      ...(args.wants ? { wants: args.wants } : {}),
       mode: args.mode,
       ...(args.kind === 'reset' ? { kind: 'reset' as const } : {}),
       ...(args.why ? { why: args.why } : {}),

@@ -166,7 +166,7 @@ test('every open request has exactly one place on the task page to decide it, an
     const kinds = [...block.slice(0, block.indexOf('{')).matchAll(/'([a-z-]+)':/g)].map((m) => m[1]);
     if (/\bactions\b/.test(block)) for (const kind of kinds) itemButtons.add(kind);
   }
-  assert.deepEqual([...itemButtons].sort(), ['elicitation', 'environment', 'relay', 'spend'], 'the kinds decided on their item');
+  assert.deepEqual([...itemButtons].sort(), ['credential', 'elicitation', 'environment', 'relay', 'spend'], 'the kinds decided on their item');
   // The conversation's Requests card, with one open request of every kind it lists.
   const rows = (kind) => (list) => list.map((r) => `<div data-req="${kind}:${r.id}"></div>`).join('');
   Object.assign(ctx, { elicitationRows: rows('elicitation'), connectionRows: rows('connection'), permissionRequestRows: rows('permission'),
@@ -189,6 +189,9 @@ test('every open request has exactly one place on the task page to decide it, an
   const none = ctx.conversationApprovalRequests({ todos: { items: asked } });
   for (const kind of REQUEST_KINDS.filter((k) => !['account', 'project-account', 'connection'].includes(k)))
     assert.ok(!none.includes(`data-req="${cardKind(kind)}:r1"`), `${kind}: decided on its ask card only`);
+  // The one exception: a credential the vault lacks, filled in on its item, keeps its card too — its Vault picker is there.
+  const filled = items.map((item) => item.kind === 'credential' ? { ...item, fill: { type: 'env', label: 'Google', domains: [] } } : item);
+  assert.ok(ctx.conversationApprovalRequests({ todos: { items: filled } }).includes('data-req="credential:r1"'), 'a credential to fill in keeps its card');
   // An item without buttons of its own opens the card (Open → the Requests card), so none is hidden.
   assert.match(src, /item\.path \? `<a class="btn sm" data-spa href="\$\{esc\(item\.path\)\}" data-todo-go>Open<\/a>`/);
   assert.match(src, /data-todo-go'\)\) \{\n[^\n]*\n\s*setTimeout\(\(\) => document\.getElementById\('task-approval-requests'\)/);
