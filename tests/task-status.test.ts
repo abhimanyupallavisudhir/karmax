@@ -525,7 +525,7 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     await add({ id: 's3', title: 'Step s3', section: 'you', body: 'How.' });
     expect((await f.store.openStatusSteps([f.project.id])).map((step) => step.id)).toEqual(['s3', 's2']);
     // A hand-made order is refused: it would hold only until the next edit.
-    await expect(f.api.orderTodos(f.owner, f.task.id, ['a2'])).rejects.toThrow(/newest first/);
+    await expect(f.api.orderTodos(f.owner, f.task.id)).rejects.toThrow(/newest first/);
   });
 
   it('reads a 100-item card in as many queries as a 5-item one, the order costing no query (§ Order: the read path)', async () => {

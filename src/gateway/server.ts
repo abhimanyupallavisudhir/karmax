@@ -8785,7 +8785,7 @@ export class Gateway {
         }
         if (itemId === 'now' && method === 'PUT') return this.json(res, 200, await api.setStatusNow(token, taskId, (await this.body(req)).text));
         if (!itemId && method === 'GET') return this.json(res, 200, await api.listTodos(token, taskId));
-        if (!itemId && method === 'PUT') return this.json(res, 200, await api.orderTodos(token, taskId, (await this.body(req)).order));
+        if (!itemId && method === 'PUT') { await this.body(req); return this.json(res, 200, await api.orderTodos(token, taskId)); }
         if (!itemId && method === 'POST') {
           const added = await api.addTodo(token, taskId, await this.body(req));
           return this.json(res, added.created ? 201 : 200, added.item);

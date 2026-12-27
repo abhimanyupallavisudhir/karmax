@@ -6753,7 +6753,7 @@ export class KarmaxApi {
    * hand-made order would hold only until the next edit; a console from before
    * that still offers dragging, and hears why it did nothing.
    */
-  async orderTodos(token: string, taskId: string, _order: unknown): Promise<never> {
+  async orderTodos(token: string, taskId: string): Promise<never> {
     await this.todoTask(token, taskId, true);
     throw new ValidationError('The Status card lists each section newest first (what changed last is on top), so its items are not reordered by hand');
   }
