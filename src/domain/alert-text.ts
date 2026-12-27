@@ -194,6 +194,9 @@ function noticeText(subject: Record<string, unknown>, organization: string): Ale
     case 'credential': {
       const provider = PROVIDERS[String(subject.provider ?? '').toLowerCase()] ?? (appDisplayName(subject.provider) || 'model');
       const account = scrubTaskTitle(subject.account);
+      // A login its provider refused (#1803): renew its plan when that is the fix, else sign in again.
+      if (subject.reason === 'refused') return { title: subject.link ? `Renew the ${provider} plan` : `${provider} refused a login`,
+        body: account ? `${account} · ${organization}` : organization };
       return { title: subject.reason === 'signed-out' ? `Sign in to ${provider} again` : `Renew the ${provider} sign-in`,
         body: account ? `${account} · ${organization}` : organization };
     }

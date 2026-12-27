@@ -57,17 +57,23 @@ export async function computeTaskNeeds(store: Store, taskId: string): Promise<{ 
   if (SETTLED.has(String(task.lastView?.status ?? ''))) return { scope, open: [] };
   const requests = await openRequests(store, organizationId, taskId, { strict: true });
   const steps = await store.openStatusStepCount(taskId);
-  if (!requests.length && !steps) return { scope, open: [] };
+  // A question or form its agent asked that people must answer now (Store.unreachedAsk: the ask that
+  // For you lists for them), whatever the task waits on meanwhile: a timed ask whose minutes passed,
+  // or one asked before the agent paused on a timer, still needs them (the owner, 2026-12-27: such
+  // tasks read "Waiting until …" while they waited for him).
+  const question = !!(await store.unreachedAsk(taskId, { questionsOnly: true }));
+  if (!requests.length && !steps && !question) return { scope, open: [] };
   const urgencies = requests.length ? await store.requestUrgencies(taskId) : new Map<string, number>();
   const asking = requests.filter((request) => !request.step);
   const urgency = Math.max(
     ...requests.map((request) => urgencies.get(request.id) ?? urgencyRank(DEFAULT_URGENCY['approval-requested'])),
-    // A Status card's step asks no louder than normal; a request, as it was asked.
-    ...(steps ? [urgencyRank('normal')] : []));
+    // A Status card's step and a question ask no louder than normal; a request, as it was asked.
+    ...(steps || question ? [urgencyRank('normal')] : []));
   // Authorizer first: the requests people are not told of yet, while their Authorizer decides.
   const holds = await Promise.all(asking.map(async (request) => activeHold(readRequestHold(await store.kvGet(requestHoldKey(taskId, request.id))))));
   const until = holds.flatMap((hold) => hold ? [hold.until] : []);
-  return { scope, open: requests, needs: { kinds: orderKinds([...asking.map((request) => request.kind), ...(steps || asking.length < requests.length ? ['step'] : [])]),
+  return { scope, open: requests, needs: { kinds: orderKinds([...asking.map((request) => request.kind), ...(steps || asking.length < requests.length ? ['step'] : []),
+    ...(question ? ['question'] : [])]),
     open: asking.length, urgency, ...(until.length ? { held: until.length, heldUntil: Math.min(...until) } : {}) } };
 }
 
@@ -77,11 +83,11 @@ export async function computeTaskNeeds(store: Store, taskId: string): Promise<{ 
  * item…) nor how many.
  */
 export function coarseNeeds(needs: TaskNeeds): TaskNeeds {
-  return { kinds: needs.open ? [] : needs.kinds.filter((kind) => kind === 'step'), open: needs.open ? 1 : 0, urgency: needs.urgency };
+  return { kinds: needs.open ? [] : needs.kinds.filter((kind) => kind === 'question' || kind === 'step'), open: needs.open ? 1 : 0, urgency: needs.urgency };
 }
 
-/** The event types after which a task's requests or steps may have opened or closed. */
-const NEEDS_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^mcp\.elicitation-(?:requested|resolved|dismissed)$|^spend\.|^review\.updated$|^status\.updated$|^ask\.(?:dismissed|withdrawn)$|^task\.(?:cancelled|deleted)$|^avatar\.decision-(?:called|missing)$/;
+/** The event types after which a task's requests or steps may have opened or closed (its questions: Store.onAsksMayChange). */
+const NEEDS_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^mcp\.elicitation-(?:requested|resolved|dismissed)$|^spend\.|^review\.updated$|^status\.updated$|^ask\.(?:dismissed|withdrawn|unreached)$|^task\.(?:cancelled|deleted)$|^avatar\.decision-(?:called|missing)$/;
 export function affectsNeeds(event: Pick<KarmaxEvent, 'type' | 'payload'>): boolean {
   if (event.type === 'view.updated') return SETTLED.has(String((event.payload as Record<string, unknown> | undefined)?.status ?? ''));
   return NEEDS_EVENT.test(event.type);
