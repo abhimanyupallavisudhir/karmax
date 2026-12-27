@@ -50,5 +50,17 @@ it('lists what each task holds at its providers and frees one on request', async
     const reader = (await tokens.mintPrincipal('user:viewer', ['task:read'], project.id, undefined, project.organizationId)).token;
     await expect(api.releaseComputer(reader, cancelled.id)).rejects.toThrow(/task:edit/);
     expect((await api.listComputers(reader, project.organizationId!)).computers.every((computer) => !computer.releasable)).toBe(true);
+    // Neither may read the organization: what other projects hold stays unsaid.
+    expect((await api.listComputers(token, project.organizationId!)).elsewhere).toBeUndefined();
+
+    // tavya-error 832ea345d0b219f9: an agent scoped to its own project, which
+    // may read the organization and so its compute bill, saw Fly charges and a
+    // list with no Fly machine: the parked one was in another project. The
+    // list counts what it cannot show, never naming those tasks.
+    const agent = (await tokens.mintPrincipal('user:agent', ['task:read', 'organization:read'], project.id, undefined, project.organizationId)).token;
+    const listed = await api.listComputers(agent, project.organizationId!);
+    expect(listed.computers.map((computer) => computer.title).sort()).toEqual(['Cancelled', 'Running']);
+    expect(listed.elsewhere).toEqual([{ provider: 'hetzner', state: 'parked', count: 1 }]);
+    expect(JSON.stringify(listed.elsewhere)).not.toContain('Elsewhere');
   } finally { await store.close(); }
 });

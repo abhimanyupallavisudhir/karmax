@@ -47346,7 +47346,12 @@ function computerAnyRow(connections) {
     ${size ? `<span class="setting-muted computer-limits" title="The most one computer may have on any of them">≤ ${esc(size)}</span>` : ''}</div>`;
 }
 // The connected accounts, one row each, then one menu to connect another.
-function computersMarkup(connections, held = []) {
+/** Computers held in projects the viewer can't open, counted (`elsewhere`). */
+function heldElsewhereRow(counts) {
+  const text = counts.map((entry) => `${entry.count} ${(HELD_STATE_LABELS[entry.state] || entry.state).toLowerCase()}`).join(', ');
+  return `<div class="computer-held-row setting-muted" title="In projects you can’t open; they count toward this organization’s compute.">${esc(text)} in other projects</div>`;
+}
+function computersMarkup(connections, held = [], elsewhere = []) {
   const connectedIds = Object.keys(COMPUTER_PROVIDERS).filter((id) => connections.some((candidate) => candidate.provider === id));
   const others = Object.entries(COMPUTER_PROVIDERS).filter(([id]) => !connectedIds.includes(id));
   const reach = connections.some((c) => c.enabled && c.credentialConfigured && CLOUD_COMPUTERS.includes(c.provider));
@@ -47358,19 +47363,21 @@ function computersMarkup(connections, held = []) {
     // Its own account switched off: new computers take the managed one offered beside it.
     const included = connection && !connection.enabled && connections.some((candidate) => candidate.provider === id && candidate.managed);
     const mine = held.filter((computer) => computer.provider === id);
+    const away = elsewhere.filter((entry) => entry.provider === id);
+    const inUse = mine.length + away.reduce((total, entry) => total + entry.count, 0);
     return `<div class="computer-provider" data-provider="${id}"><b>${esc(info.name)}</b>
       <span class="chip ${state.tone}"${connection?.managed ? ` title="${esc(`Runs on ${siteName()}’s ${info.name} account, charged to this organization’s monthly compute (Plan & billing). Connect your own account to use it instead.`)}"`
         : included ? ` title="${esc(`New computers run on ${siteName()}’s ${info.name} account, charged to this organization’s monthly compute. Ones already on yours stay there until their tasks end.`)}"`
         : connection?.lastError ? ` title="${esc(connection.lastError)}"` : ''}>${esc(state.label)}</span>
       ${connection?.limits ? computerLimitsSummary(id, connection.limits) : ''}
       ${connection?.features?.internet === 'basic' ? `<span class="chip computer-basic" title="${esc('Reaches package registries, Git hosts, AI and cloud APIs only, and takes no allowlist. Any runs only tasks whose Outbound network says basic internet is enough here.')}">Basic internet</span>` : ''}
-      ${mine.length ? `<button class="chip computer-held-toggle" type="button" aria-expanded="false" title="Tasks holding a machine or disk here">${mine.length} in use</button>` : ''}
+      ${inUse ? `<button class="chip computer-held-toggle" type="button" aria-expanded="false" title="Tasks holding a machine or disk here">${inUse} in use</button>` : ''}
       <span class="label-row-fill"></span>
       ${connection?.managed ? `<button class="btn sm ghost computer-connect" type="button" title="Use your own ${esc(info.name)} account instead">Use own account</button>`
       : connection ? `<button class="icon-btn computer-edit" type="button" title="Edit ${esc(info.name)}" aria-label="Edit ${esc(info.name)}">✎</button>
         <button class="btn sm computer-test" type="button">Test</button>`
       : `<button class="btn sm computer-connect" type="button">Connect</button>`}</div>
-      ${mine.length ? `<div class="computer-held" data-held-provider="${id}" hidden>${mine.map(heldComputerRow).join('')}</div>` : ''}`;
+      ${inUse ? `<div class="computer-held" data-held-provider="${id}" hidden>${mine.map(heldComputerRow).join('')}${away.length ? heldElsewhereRow(away) : ''}</div>` : ''}`;
   }).join('')}${connectedIds.length ? '' : '<div class="setting-muted">No computers connected</div>'}${menu}</div>`;
 }
 async function hydrateComputers(box, organizationId) {
@@ -47382,10 +47389,10 @@ async function hydrateComputers(box, organizationId) {
   if (!current()) return;
   if (organizationId === S.organizationId) S.worldProviderConnections = connections;
   // What tasks hold there; the providers show without it.
-  const held = (await api(`/api/organizations/${encodeURIComponent(organizationId)}/computers`).catch(() => undefined))?.computers || [];
+  const listed = await api(`/api/organizations/${encodeURIComponent(organizationId)}/computers`).catch(() => undefined);
   if (!current()) return;
   const open = new Set([...box.querySelectorAll('.computer-held:not([hidden])')].map((list) => list.dataset.heldProvider));
-  box.innerHTML = computersMarkup(connections, held);
+  box.innerHTML = computersMarkup(connections, listed?.computers || [], listed?.elsewhere || []);
   const reload = () => hydrateComputers(box, organizationId);
   box.querySelectorAll('.computer-held').forEach((list) => {
     const toggle = box.querySelector(`.computer-provider[data-provider="${list.dataset.heldProvider}"] .computer-held-toggle`);
