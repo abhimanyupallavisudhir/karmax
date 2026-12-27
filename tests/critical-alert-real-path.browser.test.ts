@@ -176,7 +176,12 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
     return { task: (await g.store.getTask(task.id))!, token };
   };
   const exactlyOne = async (page: Page, tag: string) => {
-    await expect.poll(async () => (await shown(page)).filter((n) => n.tag === tag).length, { timeout: 10_000 }).toBeGreaterThan(0);
+    const arrived = async () => (await shown(page)).some((n) => n.tag === tag);
+    // One that never shows says how far it got: what was pushed, and what a push service refused.
+    await expect.poll(arrived, { timeout: 10_000 }).toBe(true).catch(async () => {
+      throw new Error(`no notification ${tag} within 10 s; pushed: ${JSON.stringify(received.map((r) => r.message.tag))}; `
+        + `refused: ${JSON.stringify((await g.store.deliveryFailures()).map((f) => [f.taskId, f.channel, f.lastError]))}`);
+    });
     // Both the page and the push have had their turn: still one.
     await page.waitForTimeout(1_500);
     const now = (await shown(page)).filter((n) => n.tag === tag);
@@ -314,7 +319,9 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
         await a.page.locator('#notifications-card').screenshot({ path: `${shots}/linked-accounts.png` });
       }
       const soundsBefore = await sounds(a.page);
+      const asked = a.page.waitForResponse((response) => response.url().includes('/api/user/alert-test'));
       await a.page.locator('[data-notify-test="critical"]').click();
+      expect((await asked).status()).toBe(200);
       const tag = pushTag(testAskTaskId(main.user.id));
       const one = await exactlyOne(a.page, tag);
       expect(one.title).toBe('Test critical notification');
