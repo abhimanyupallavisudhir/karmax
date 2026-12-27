@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { BrowserHub, type BrowserConnection, type BrowserKind } from '../src/gateway/browser-hub.js';
-import { BrowserPages, REVEAL_VERSIONS, updateText } from '../src/platform/browser-pages.js';
+import { BrowserPages, REVEAL_VERSIONS, noteTabLinks, resolveTaskTabLinks, tabAttachment, tabNoticeKey, taskAddress, taskTabs, updateText } from '../src/platform/browser-pages.js';
 import { withTabLinks } from '../src/platform/person-browser.js';
 import { PersonBrowserRoutes } from '../src/gateway/person-browser-routes.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
@@ -230,14 +230,41 @@ describe('Show tab: the routes', () => {
   });
 });
 
+describe('Tab links: an agent’s words are resolved against its task’s real tabs (#1812)', () => {
+  it('admin-docs #12’s #tab-1 link stays a link while that tab is open, and is plain text with a note once it is not', async () => {
+    const f = await fixture();
+    const { connection } = await f.connect({ kind: 'computer', app: 'cli' });
+    await f.opened(connection);
+    const tabs = await taskTabs(f.store, f.task.id);
+    expect(tabs).toEqual([{ page: 2, title: 'Create your Trello account', site: 'trello.com' }]);
+    const own = String(await taskAddress(f.store, f.task.id));
+    expect(own).toMatch(/^https?:\/\/[^/]+\/.+\/tasks\/\d+$/);
+    // As #12 wrote it, but for this task's address and its open tab.
+    const said = `Please open [Tello checkout](${own}#tab-2), enter card ending 8390 privately`;
+    expect(await resolveTaskTabLinks(f.store, f.task.id, said)).toEqual({ text: said, notes: [] });
+    const stale = await resolveTaskTabLinks(f.store, f.task.id, `Please open [Tello checkout](${own}#tab-1), enter card ending 8390 privately`);
+    expect(stale.text).toBe('Please open Tello checkout, enter card ending 8390 privately');
+    expect(stale.notes[0]).toContain(`[Create your Trello account](${own}#tab-2)`);
+    // An ask's `tab`: its Show tab attachment; a tab it does not have is refused, naming those it has.
+    expect(await tabAttachment(f.store, f.task.id, 2)).toEqual({ kind: 'open', label: 'Create your Trello account', target: `${own}#tab-2` });
+    expect(await tabAttachment(f.store, f.task.id, undefined)).toBeUndefined();
+    await expect(tabAttachment(f.store, f.task.id, 1)).rejects.toThrow('its open tabs are 2 (Create your Trello account)');
+    // Notes wait for the agent's next turn, once each.
+    await noteTabLinks(f.store, f.task.id, 'do', stale.notes);
+    await noteTabLinks(f.store, f.task.id, 'do', stale.notes);
+    expect(await f.store.kvGet(tabNoticeKey(f.task.id, 'do'))).toBe(stale.notes[0]);
+  });
+});
+
 describe('Show tab: what agents and browsers are told', () => {
-  it('a page’s answer carries its link, and a page just opened says to link it', () => {
+  it('a page’s answer carries its ready-made Show tab link, and a page just opened says to paste it', () => {
     const address = 'https://tavya.io/personal/admin-docs/tasks/12';
-    expect(withTabLinks({ status: 'done', page_id: 2, url: 'https://trello.com/signup', site: 'trello.com' } as never, address, true)).toMatchObject({
-      link: `${address}#tab-2`, link_note: expect.stringContaining(`[the trello.com tab](${address}#tab-2)`) });
+    expect(withTabLinks({ status: 'done', page_id: 2, url: 'https://trello.com/signup', site: 'trello.com', title: 'Sign up [free] | Trello' } as never, address, true)).toMatchObject({
+      link: `${address}#tab-2`, show_tab: `[Sign up free | Trello](${address}#tab-2)`, link_note: expect.stringContaining('paste show_tab') });
     expect(withTabLinks({ status: 'done', page_id: 2 } as never, address)).not.toHaveProperty('link_note');
-    expect(withTabLinks({ status: 'done', pages: [{ page_id: 1 }, { page_id: 3 }] } as never, address)).toMatchObject({
-      pages: [{ page_id: 1, link: `${address}#tab-1` }, { page_id: 3, link: `${address}#tab-3` }] });
+    expect(withTabLinks({ status: 'done', page_id: 2, site: 'trello.com' } as never, address)).toMatchObject({ show_tab: `[trello.com](${address}#tab-2)` });
+    expect(withTabLinks({ status: 'done', pages: [{ page_id: 1 }, { page_id: 3, title: 'Checkout' }] } as never, address)).toMatchObject({
+      pages: [{ page_id: 1, link: `${address}#tab-1`, show_tab: `[Tab 1](${address}#tab-1)` }, { page_id: 3, link: `${address}#tab-3`, show_tab: `[Checkout](${address}#tab-3)` }] });
     expect(tabAnchor(7)).toBe('#tab-7');
   });
 

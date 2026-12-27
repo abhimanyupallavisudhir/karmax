@@ -39,6 +39,16 @@ export function yearFor(year: number, field: FillField): string {
 }
 
 /**
+ * The year for a separate expiry-year field of a person's browser, where tavya
+ * sees the field's name, not its attributes: `digits` when the agent says (2
+ * or 4), else two when its name asks for two (YY, AA, JJ), else four.
+ */
+export function yearForName(year: number, name: string | undefined, digits?: number): string {
+  const two = digits === 2 || (digits !== 4 && /(^|[^a-z])(yy|aa|jj)([^a-z]|$)/i.test(name ?? '') && !/(yyyy|aaaa|jjjj)/i.test(name ?? ''));
+  return two ? String(year).slice(-2) : String(year);
+}
+
+/**
  * Fill a card into the host browser this task's agent launched (a local
  * world), field by field through fillViaCdp: every field's page origin is
  * checked in the same step that writes it (AU-38), so this path never types

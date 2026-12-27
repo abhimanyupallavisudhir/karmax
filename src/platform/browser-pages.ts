@@ -15,9 +15,11 @@
  * asleep still says where its page is (and that the computer is offline).
  */
 import type { Store } from '../store/db.js';
-import type { BrowserConnection, BrowserHub, BrowserKind } from '../gateway/browser-hub.js';
+import type { BrowserConnection, BrowserHub, BrowserKind, BrowserResult } from '../gateway/browser-hub.js';
 import { featureEnabled } from './early-access.js';
 import { PERSON_BROWSER_FLAG, siteFromUrl, taskOwnerKey } from './person-browser.js';
+import { consoleOrigin, tabAnchor, taskPath } from '../domain/console-links.js';
+import { resolveTabLinks, tabLabel, type KnownTab } from '../domain/tab-links.js';
 
 /** The versions that bring a tab to the front (`capabilities: {reveal: 1}`): older ones are asked to update. */
 export const REVEAL_VERSIONS = { extension: '1.4.0', cli: '1.11.0', desktop: '1.3.0' } as const;
@@ -45,6 +47,11 @@ export interface ShownPage {
 /** Why a page could not be shown, in one line for the person; `code` for the console. */
 export type ShowAnswer = { shown: true; page: number; browser: string }
   | { shown: false; code: 'not_found' | 'closed' | 'offline' | 'update' | 'no_answer' | 'unavailable'; reason: string; page?: number; browser?: string };
+/** A live look at a page (Show tab's viewer): its picture now, or why there is none. */
+export type ViewAnswer = { shown: true; page: number; browser: string; image: string; title?: string; site?: string; at: number }
+  | Extract<ShowAnswer, { shown: false }>;
+/** How long a browser has to send a picture (a screenshot of one tab). */
+const CAPTURE_MS = 10_000;
 
 interface Kept { kind: BrowserKind; device: string; browser: string; page: number; title?: string; site?: string; at: number }
 const keptKey = (userId: string, taskId: string) => `person-browser:pages:${userId}:${taskId}`;
@@ -54,6 +61,8 @@ export interface BrowserPagesDeps {
   store: Store;
   hub: Pick<BrowserHub, 'online'>;
   reveal: BrowserHub['reveal'];
+  /** A picture of a task's page as its browser shows it now (take_screenshot of that page, for its person to look at). */
+  capture?(connection: BrowserConnection, task: { id: string; num?: number; title?: string }, page: number, ms: number): Promise<BrowserResult>;
   organizationEnabled(organizationId: string): Promise<boolean>;
 }
 
@@ -145,6 +154,33 @@ export class BrowserPages {
   }
 
   /**
+   * Show tab's live view: the page as its browser paints it now, for its person to look at in tavya (on a phone, or
+   * when their computer's window stayed behind others: Linux and Wayland let no program raise its own window). The
+   * same who and which page as `show`; read with the browser's own screenshot, so every version can.
+   */
+  async view(userId: string, taskId: string, page?: number): Promise<ViewAnswer> {
+    if (!this.deps.capture || !(await this.actsFor(userId, taskId))) return { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' };
+    const pages = this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId);
+    const wanted = page === undefined ? pages[0] : pages.find((candidate) => candidate.page === page);
+    if (!wanted) return { shown: false, code: 'closed', reason: 'That tab was closed.' };
+    const said = { page: wanted.page, browser: wanted.browser };
+    const connection = wanted.online ? this.deps.hub.online(userId, wanted.kind).find((candidate) => candidate.pages.has(`${taskId}:${wanted.page}`)) : undefined;
+    if (!connection) return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
+    const task = await this.deps.store.getTask(taskId);
+    const result = await this.deps.capture(connection, { id: taskId, ...(task?.num != null ? { num: task.num } : {}), ...(task?.title ? { title: task.title } : {}) }, wanted.page, CAPTURE_MS);
+    if (!result.ok) {
+      if (result.code === 'no_page') { await this.remember(connection, taskId); return { shown: false, code: 'closed', reason: 'That tab was closed.', ...said }; }
+      if (result.code === 'offline') return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
+      return { shown: false, code: 'no_answer', reason: `${wanted.browser} didn’t answer. Try again.`, ...said };
+    }
+    const png = typeof result.data.png === 'string' ? result.data.png : '';
+    if (!png) return { shown: false, code: 'no_answer', reason: `${wanted.browser} didn’t answer. Try again.`, ...said };
+    const title = typeof result.data.title === 'string' ? result.data.title.slice(0, 200) : wanted.title;
+    const site = typeof result.data.url === 'string' && /^https?:/i.test(result.data.url) ? siteFromUrl(result.data.url) : wanted.site;
+    return { shown: true, ...said, image: `data:image/png;base64,${png}`, at: Date.now(), ...(title ? { title } : {}), ...(site ? { site } : {}) };
+  }
+
+  /**
    * Whether this task's pages in the person's browser are theirs to see: the task acts for them (its person),
    * or its agent was pointed at their browser (`person` on person_browser); in an organization where agents
    * may use people's browsers at all.
@@ -210,4 +246,69 @@ function browserLabel(connection: Pick<BrowserConnection, 'kind' | 'device'>): s
 export function updateText(connection: Pick<BrowserConnection, 'kind' | 'app'>): string {
   if (connection.kind === 'extension') return 'Update the tavya extension to show its tabs.';
   return connection.app === 'desktop' ? 'Update the tavya app to show its tabs.' : 'Update the tavya CLI to show its tabs.';
+}
+
+/** A task's address in the console (its tabs' links add `#tab-<page>`), as people's links to it read. */
+export async function taskAddress(store: Store, taskId: string): Promise<string | undefined> {
+  const task = await store.getTask(taskId).catch(() => undefined);
+  const project = task ? await store.getProject(task.projectId).catch(() => undefined) : undefined;
+  if (!task || !project) return undefined;
+  const organization = project.organizationId ? await store.getOrganization(project.organizationId).catch(() => undefined) : undefined;
+  const pointer = await store.taskPointerAsync(task.id).catch(() => undefined);
+  return consoleOrigin() + taskPath(pointer ?? { id: task.id, ...(task.num != null ? { num: task.num } : {}) }, project, organization);
+}
+
+/**
+ * The tabs a task has open in its person's browsers, as Show tab keeps them (a browser that is not connected
+ * keeps its last ones for 14 days): what an agent's links to its tabs are resolved against.
+ */
+export async function taskTabs(store: Store, taskId: string): Promise<KnownTab[]> {
+  const person = await store.taskPersonUserId(taskId).catch(() => undefined);
+  const owner = (await store.kvGet(taskOwnerKey(taskId)).catch(() => undefined)) ?? person;
+  const tabs = new Map<number, KnownTab & { at: number }>();
+  for (const user of new Set([owner, person].filter((id): id is string => !!id))) {
+    for (const page of parse(await store.kvGet(keptKey(user, taskId)).catch(() => undefined))) {
+      if (Date.now() - page.at >= KEPT_MS) continue;
+      const known = tabs.get(page.page);
+      if (!known || known.at < page.at) tabs.set(page.page, { page: page.page, at: page.at, ...(page.title ? { title: page.title } : {}), ...(page.site ? { site: page.site } : {}) });
+    }
+  }
+  return [...tabs.values()].sort((a, b) => b.at - a.at).map(({ at: _at, ...tab }) => tab);
+}
+
+/** `text` with its links to this task's tabs resolved (domain/tab-links.ts), and what to tell its agent about the rest. */
+export async function resolveTaskTabLinks(store: Store, taskId: string, text: string): Promise<{ text: string; notes: string[] }> {
+  if (!text || !text.includes('#tab-')) return { text, notes: [] };
+  const address = await taskAddress(store, taskId);
+  if (!address) return { text, notes: [] };
+  return resolveTabLinks(text, { address, tabs: await taskTabs(store, taskId) });
+}
+
+/** Where an agent's notes about its tab links wait for its next turn (runAgentTurn reads them). */
+export const tabNoticeKey = (taskId: string, speaker: string) => `tab-notice:${taskId}:${speaker}`;
+
+/** Keep `notes` (resolveTaskTabLinks) for the agent that wrote the links: it reads them on its next turn. */
+export async function noteTabLinks(store: Store, taskId: string, speaker: string, notes: string[]): Promise<void> {
+  if (!notes.length) return;
+  const key = tabNoticeKey(taskId, speaker);
+  const prior = await store.kvGet(key).catch(() => undefined);
+  const all = [...new Set([...(prior ? prior.split('\n').filter(Boolean) : []), ...notes])].slice(-5);
+  await store.kvSet(key, all.join('\n')).catch(() => undefined);
+}
+
+/**
+ * The Show tab button for a question (pause's or escalate_to_human's `tab`): an open attachment to the tab's
+ * link, which the console shows as Show tab. A tab this task does not have open is refused, naming those it has.
+ */
+export async function tabAttachment(store: Store, taskId: string, page: unknown): Promise<{ kind: 'open'; label: string; target: string } | undefined> {
+  if (page === undefined || page === null || page === '') return undefined;
+  const id = Number(page);
+  const address = await taskAddress(store, taskId);
+  const tabs = await taskTabs(store, taskId);
+  const tab = tabs.find((candidate) => candidate.page === id);
+  if (!address || !tab) {
+    const open = tabs.length ? `its open tabs are ${tabs.slice(0, 5).map((known) => `${known.page} (${tabLabel(known)})`).join(', ')}` : 'it has no tab open in its person’s browser now';
+    throw new Error(`tab ${String(page)} is not one of this task's open tabs: ${open}. Pass a page_id person_browser gave you.`);
+  }
+  return { kind: 'open', label: tabLabel(tab), target: address + tabAnchor(tab.page) };
 }

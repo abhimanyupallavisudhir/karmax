@@ -8,6 +8,7 @@ import { PersonBrowserRoutes, browserAdmission, browserKindOf } from '../src/gat
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
+import { markSpendFilled } from '../src/platform/autonomy/intents.js';
 import { CLOSED_BY_PERSON, PersonBrowser, access, breachKey, deviceKindOf, normalizeSite, forgetTaskLending, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, siteRefusedBrowserNote, totalsFit } from '../src/platform/person-browser.js';
 import type { BrowserKind } from '../src/gateway/browser-hub.js';
 import { PRESETS, PRESETS_ORDER, ROWS as AUTONOMY_ROWS } from '../src/domain/autonomy.js';
@@ -1429,6 +1430,29 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
       const old = await withSpend();
       old.setTotals(undefined);
       expect(await old.f.run(old.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+    });
+    // admin-docs #12: the Tello spend was approved by the owner's Approver, and fill_payment_card typed its card into the
+    // checkout in his browser: its Pay goes under that spend (totals still checked), and only that task's, on that site, for 15 minutes.
+    it('a spend whose card tavya typed into this checkout covers its Pay, whoever approved it (the total must still fit)', async () => {
+      const typed = await withSpend({ resolvedBy: 'task-agent:task_approver:do' });
+      await markSpendFilled(typed.f.store, typed.spendId, typed.own.id, 'https://www.amazon.com');
+      expect(await typed.f.run(typed.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'done' });
+      expect(await typed.f.elicitations.records(typed.own.id)).toEqual([]);
+      const over = await withSpend({ resolvedBy: 'task-agent:task_approver:do' });
+      await markSpendFilled(over.f.store, over.spendId, over.own.id, 'https://www.amazon.com');
+      over.setTotals([{ currency: '$', value: 31 }]);
+      expect(await over.f.run(over.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+      const elsewhere = await withSpend({ resolvedBy: 'task-agent:task_approver:do' });
+      await markSpendFilled(elsewhere.f.store, elsewhere.spendId, elsewhere.own.id, 'https://www.ebay.com');
+      expect(await elsewhere.f.run(elsewhere.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+      const other = await withSpend({ resolvedBy: 'task-agent:task_approver:do' });
+      await markSpendFilled(other.f.store, other.spendId, 'task_someone_else', 'https://www.amazon.com');
+      expect(await other.f.run(other.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+      const stale = await withSpend({ resolvedBy: 'task-agent:task_approver:do' });
+      await markSpendFilled(stale.f.store, stale.spendId, stale.own.id, 'https://www.amazon.com');
+      const real = Date.now.bind(Date);
+      const later = vi.spyOn(Date, 'now').mockImplementation(() => real() + 16 * 60_000);
+      try { expect(await stale.f.run(stale.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' }); } finally { later.mockRestore(); }
     });
     // The extension's own reading of a checkout page's totals (driver.js PAGE_TOTAL): tests/extension-driver.browser.test.ts, in Chromium.
     it('reads totals in the spend’s currency', () => {

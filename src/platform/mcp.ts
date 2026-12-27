@@ -118,7 +118,7 @@ export interface PlatformOps {
   signalTask(taskId: string, signal: string, text?: string, role?: string, otherAttempts?: 'keep' | 'cancel', saveOtherAttemptsDefault?: boolean): Promise<void>;
   messageAgent(taskId: string, text: string, role?: string): Promise<string>;
   stopAgent(taskId: string, agent: string): Promise<unknown>;
-  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string; attachments?: unknown }): Promise<unknown>;
+  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string; attachments?: unknown; tab?: number }): Promise<unknown>;
   withdrawAsk(a: { id: string; reason?: string }): Promise<unknown>;
   notify(a: { to?: string[]; message: string; urgency?: Urgency; headline?: string; agents?: AgentSpec[] }): Promise<unknown>;
   requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency }): Promise<unknown>;
@@ -694,6 +694,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
         attachments: z.array(EVIDENCE_ACTION).max(20).optional().describe(ASK_ATTACHMENTS),
+        tab: z.number().int().min(1).optional().describe('One of your tabs in the person\'s browser (its person_browser page_id): the question shows its Show tab button.'),
       },
     },
     async (a) => wrap(async () => (await ops.escalateToHuman({ ...a, audience: a.audience ?? [] }))),
