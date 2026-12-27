@@ -23656,7 +23656,7 @@ function statusAttachmentsHtml(v, item, cls = '') {
     const label = a.label || 'Open';
     // A tab of the task's (its Show tab link): the Show tab chip, which the one handler for such links shows.
     if (a.kind === 'open' && /^https?:\/\/[^#]*#tab-\d+$/i.test(a.target || ''))
-      return `${chip(`a class="status-att-chip show-tab-link" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}"`, ICON.tab, label, 'Show this tab on your computer')}</a>`;
+      return `${chip(`a class="status-att-chip show-tab-link" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}"`, ICON.tab, 'Show tab', a.label || 'Show this tab on your computer')}</a>`;
     if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
       return `${chip(`a class="status-att-chip" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener"`, '↗', label, a.target)}</a>`;
     if (a.kind === 'run')
@@ -40110,9 +40110,14 @@ function showTabHtml(taskId) {
     pages.map((page) => `<button type="button" role="menuitem" class="ask-always-item" data-show-tab="${esc(taskId)}" data-show-page="${page.page}" title="${esc(showTabTip(page))}">${esc(showTabPageName(page))}${
       page.site && page.title ? `<span class="ask-always-preview">${esc(page.site)}</span>` : ''}</button>`).join('')}</div></details>`;
 }
-/** On an agent's message that is an open ask: Show tab, under what it says (unless it links a page itself: that link is the button). */
+/** Does it name one of its task's tabs itself (an ask's `tab`, or a link in its words)? Then that is its Show tab. */
+function namesTab(text, attachments) {
+  return /\]\([^)\s]*#tab-\d+\)/.test(String(text || '')) || (attachments || []).some((a) => a?.kind === 'open' && /#tab-\d+$/.test(a.target || ''));
+}
+/** On an agent's message that is an open ask: Show tab, under what it says (unless it names a tab itself: that is the button). */
 function messageShowTabHtml(v, messageId, text) {
-  if (!v?.taskId || !messageId || /\]\([^)\s]*#tab-\d+\)/.test(String(text || ''))) return '';
+  const message = (v?.messages || []).find((m) => m.id === messageId);
+  if (!v?.taskId || !messageId || namesTab(text, message?.attachments)) return '';
   const open = (v.todos?.items || []).some((item) => item.kind && item.messageId === messageId && !todoClosed(item));
   const chip = open ? showTabHtml(v.taskId) : '';
   return chip ? `<div class="msg-show-tab">${chip}</div>` : '';
@@ -40120,6 +40125,7 @@ function messageShowTabHtml(v, messageId, text) {
 /** On a Status item that asks the reader (a question, a needed look, a Review): Show tab. */
 function statusShowTabHtml(v, item) {
   if (!v?.taskId || !['question', 'attention', 'review', 'review-named'].includes(item.kind) || todoClosed(item) || item.mayDecide === false) return '';
+  if (namesTab('', item.attachments)) return '';
   return showTabHtml(v.taskId);
 }
 /**

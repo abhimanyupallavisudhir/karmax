@@ -27,7 +27,19 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
 
 (async () => {
   const browser = await launch();
+  let picture = PIXEL;
   try {
+    // For screenshots, the live view shows a page as a browser would paint it.
+    if (shots) {
+      const painter = await browser.newPage({ viewport: { width: 1000, height: 640 } });
+      await painter.setContent(`<body style="font:16px system-ui;margin:0;background:#f6f7fb"><div style="background:#16a34a;color:#fff;padding:14px 24px;font-weight:700">tello</div>
+        <div style="max-width:420px;margin:40px auto;background:#fff;border-radius:12px;padding:24px;box-shadow:0 2px 10px #0001"><h2 style="margin-top:0">Checkout</h2>
+        <p>Unlimited talk &amp; text, 1 month · <b>$6.85</b></p><div style="border:1px solid #ccd;border-radius:8px;padding:12px;margin:8px 0">Card number&nbsp;&nbsp;•••• •••• •••• ••••</div>
+        <div style="display:flex;gap:8px"><div style="flex:1;border:1px solid #ccd;border-radius:8px;padding:12px">MM / YY</div><div style="flex:1;border:1px solid #ccd;border-radius:8px;padding:12px">CVC</div></div>
+        <button style="margin-top:16px;width:100%;padding:12px;border:0;border-radius:8px;background:#16a34a;color:#fff;font-size:16px">Finalize Order</button></div></body>`);
+      picture = `data:image/png;base64,${(await painter.screenshot()).toString('base64')}`;
+      await painter.close();
+    }
     const project = { id: 'p', organizationId: 'o', name: 'Workspace', config: {} };
     const waiting = { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', summary: 'Finish signup in the Trello tab' } };
     const task = { id: 't', projectId: 'p', num: 1, title: 'Sign up for Trello', workflow: 'software-dev', params: {}, tags: [], lastView: waiting };
@@ -51,7 +63,7 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
         if (p.startsWith('/api/user/browser/pages/view')) {
           const query = new URL(request.url()).searchParams;
           viewed.push({ task: query.get('task'), page: Number(query.get('page')) });
-          return { shown: true, page: Number(query.get('page')), browser: 'tavya’s browser on ThinkPad', image: PIXEL, title: 'Create your Trello account', site: 'trello.com', at: Date.now() };
+          return { shown: true, page: Number(query.get('page')), browser: 'tavya’s browser on ThinkPad', image: picture, title: 'Create your Trello account', site: 'trello.com', at: Date.now() };
         }
         if (p === '/api/user/browser/pages/show') {
           const body = request.postDataJSON();
@@ -214,6 +226,12 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       const { context, page, errors, sent, viewed } = await open({ attachments: tab });
       const chip = page.locator('#task-status a.show-tab-link').first();
       await chip.waitFor();
+      // One Show tab per place: the ask's own, no second one beside it.
+      assert.equal((await chip.innerText()).trim(), 'Show tab');
+      assert.equal(await chip.getAttribute('title'), 'Create your Trello account');
+      assert.equal(await page.locator('#task-status .show-tab').count(), 0);
+      assert.equal(await page.locator('#ck-thread .msg-show-tab').count(), 0);
+      assert.equal(await page.locator('#ck-thread a.show-tab-link').count(), 1);
       assert.equal(await chip.getAttribute('target'), null, 'not a new browser tab');
       if (shots) await page.screenshot({ path: `${shots}/ask-tab-attachment.png` });
       await chip.click();
