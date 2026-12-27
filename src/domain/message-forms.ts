@@ -12,16 +12,40 @@
  * Pure: no Node imports (workflows, activities, the gateway and tests share it).
  */
 
-export type FormFieldType = 'text' | 'paragraph' | 'number' | 'date' | 'email' | 'url' | 'choice' | 'toggle' | 'secret';
+export type FormFieldType = 'text' | 'paragraph' | 'number' | 'date' | 'email' | 'url' | 'choice' | 'toggle' | 'secret' | 'code';
 export interface FormOption { value: string; label: string; hint?: string }
 export interface FormField {
   name: string; type: FormFieldType; label: string; hint?: string; placeholder?: string; default?: unknown;
   options?: FormOption[]; multiple?: boolean; min?: number; max?: number; optional: boolean;
 }
 export interface FormSave { method: string; path: string; body: Record<string, unknown> }
-export interface MessageForm { title?: string; fields: FormField[]; submit: string; save?: FormSave; quick: boolean }
+export interface MessageForm { title?: string; fields: FormField[]; submit: string; save?: FormSave; quick: boolean;
+  /** A time-limited ask (wiki features/time-limited-asks): what it asks for lapses this many minutes after it is asked. */
+  expiresInMinutes?: number }
 
-const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret'];
+const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'code'];
+/** How long a one-time code lasts when its form says nothing (SMS and authenticator codes: 5–10 minutes). */
+export const CODE_FIELD_MINUTES = 10;
+/** The longest time limit an ask may name: beyond an hour it is an ordinary ask. */
+export const MAX_ASK_MINUTES = 60;
+/** A form's or a tool's `expiresInMinutes` → whole minutes in 1…MAX_ASK_MINUTES, else undefined. */
+export function askMinutes(value: unknown): number | undefined {
+  const minutes = Math.round(Number(value));
+  return value !== null && value !== '' && value !== undefined && Number.isFinite(minutes) && minutes >= 1 ? Math.min(minutes, MAX_ASK_MINUTES) : undefined;
+}
+/**
+ * A text field that asks for a one-time code (an SMS, authenticator or e-mail
+ * code), by its words: "code" with a word that makes it one ("verification",
+ * "6-digit", "SMS"…), or "OTP"/"passcode". Not a zip, postal, promo or country
+ * code. Such a field is drawn and treated as `code` even when the agent wrote
+ * `text` (#1519: "6-digit code from Google's text").
+ */
+export function looksLikeOneTimeCode(field: { name?: unknown; label?: unknown; placeholder?: unknown; hint?: unknown }): boolean {
+  const words = [field.name, field.label, field.placeholder, field.hint].map((part) => String(part ?? '').replace(/[_-]+/g, ' ')).join(' ');
+  if (/\b(?:otp|totp|passcode|one time (?:pass ?)?code)\b/i.test(words)) return true;
+  return /\bcodes?\b/i.test(words)
+    && /\b(?:verification|verify|security|confirmation|sign ?in|log ?in|login|auth\w*|2fa|mfa|two factor|sms|text(?:ed)?|\d+ ?digits?)\b/i.test(words);
+}
 const FORM_LIMITS = { fields: 20, options: 50, text: 200 };
 const clip = (value: unknown, max = FORM_LIMITS.text) => String(value ?? '').slice(0, max);
 function humanize(name: string): string {
@@ -56,8 +80,10 @@ export function parseForm(source: string): { form: MessageForm; error?: undefine
     seen.add(name);
     const options = Array.isArray(field.options) ? field.options.slice(0, FORM_LIMITS.options).map(formOption).filter((o): o is FormOption => !!o) : [];
     let type: FormFieldType = FORM_TYPES.includes(field.type) ? field.type : options.length ? 'choice'
-      : field.type === 'boolean' || field.type === 'checkbox' ? 'toggle' : field.type === 'textarea' ? 'paragraph' : field.type === 'password' ? 'secret' : 'text';
+      : field.type === 'boolean' || field.type === 'checkbox' ? 'toggle' : field.type === 'textarea' ? 'paragraph' : field.type === 'password' ? 'secret'
+      : field.type === 'otp' || field.type === 'one-time-code' ? 'code' : 'text';
     if (type === 'choice' && !options.length) type = 'text';
+    if (type === 'text' && looksLikeOneTimeCode(field)) type = 'code';
     const bound = (value: unknown) => type === 'number' && Number.isFinite(Number(value)) && value !== null && value !== '';
     fields.push({
       name, type, label: clip(field.label ?? (raw.options ? '' : humanize(name))),
@@ -82,7 +108,9 @@ export function parseForm(source: string): { form: MessageForm; error?: undefine
   if (fields.some((field) => field.type === 'secret') && !save)
     return { error: 'This form asks for a secret without saying where it is kept, so it was not shown.' };
   const quick = !save && fields.length === 1 && fields[0]!.type === 'choice' && !fields[0]!.multiple && fields[0]!.options!.length <= 6;
-  return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick } };
+  const expiresInMinutes = askMinutes(raw.expiresInMinutes) ?? (fields.some((field) => field.type === 'code') ? CODE_FIELD_MINUTES : undefined);
+  return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick,
+    ...(expiresInMinutes ? { expiresInMinutes } : {}) } };
 }
 
 // ── where a form may save ────────────────────────────────────────────────────
@@ -220,6 +248,23 @@ export function formFences(text: string): Array<{ index: number; length: number;
 /** A message holding a form asks something: whoever reads it answers with the form. */
 export function asksWithForm(text: string | undefined): boolean {
   return !!text && formFences(text.replace(/\r\n?/g, '\n')).length > 0;
+}
+
+/**
+ * How many minutes what a message asks for lasts, when it is a time-limited ask
+ * (wiki features/time-limited-asks): `explicit` (a tool's expires_in_minutes),
+ * else the shortest of its forms' (`expiresInMinutes`, or a one-time code
+ * field's default). Undefined: an ordinary ask.
+ */
+export function askTimeLimit(text: string | undefined, explicit?: unknown): number | undefined {
+  const given = askMinutes(explicit);
+  if (given) return given;
+  let shortest: number | undefined;
+  for (const fence of formFences(String(text ?? '').replace(/\r\n?/g, '\n'))) {
+    const minutes = parseForm(fence.source).form?.expiresInMinutes;
+    if (minutes && (!shortest || minutes < shortest)) shortest = minutes;
+  }
+  return shortest;
 }
 
 /** The problems of a message's forms, each as the agent should read it ("form 2: …; allowed: …"). */
