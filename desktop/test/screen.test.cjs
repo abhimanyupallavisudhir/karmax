@@ -358,9 +358,10 @@ describe('the switch and its socket (plugins/screen.cjs)', () => {
 });
 
 describe('where it runs, and the pill', () => {
-  test('Linux on X11 now; Wayland, the Mac and Windows say why not', () => {
+  test('Linux on X11 and on GNOME’s Wayland; other Wayland desktops, the Mac and Windows say why not', () => {
     assert.equal(screenUnavailable({ DISPLAY: ':0', XDG_SESSION_TYPE: 'x11' }, 'linux'), undefined);
-    assert.equal(screenUnavailable({ DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', XDG_SESSION_TYPE: 'wayland' }, 'linux'), 'not on Wayland yet');
+    assert.equal(screenUnavailable({ DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', XDG_SESSION_TYPE: 'wayland', XDG_CURRENT_DESKTOP: 'ubuntu:GNOME' }, 'linux'), undefined);
+    assert.equal(screenUnavailable({ WAYLAND_DISPLAY: 'wayland-0', XDG_SESSION_TYPE: 'wayland', XDG_CURRENT_DESKTOP: 'KDE' }, 'linux'), 'on Wayland, GNOME only for now');
     assert.equal(screenUnavailable({}, 'linux'), 'no screen here');
     assert.equal(screenUnavailable({}, 'darwin'), 'not on this system yet');
   });
@@ -368,5 +369,33 @@ describe('where it runs, and the pill', () => {
     assert.equal(pillWords({ task: { num: 12 }, words: 'Typing in gedit' }), '#12 · Typing in gedit');
     assert.equal(pillWords({ task: { num: 12 }, paused: true }), '#12 · paused while you use the computer');
     assert.equal(pillWords({ stopped: true }), 'Agents stopped on this screen');
+  });
+});
+
+describe('the GNOME extension', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { installExtension, extensionDir, UUID } = require('../src/screen/linux-gnome.cjs');
+
+  test('is installed for this app only, switched on once, and left alone when nothing changed', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-gnome-'));
+    let listed = "['ding@rastersoft.com']";
+    const calls = [];
+    const run = async (bin, args) => { calls.push(args.join(' ')); if (args[0] === 'get') return listed; if (args[2] === 'enabled-extensions') listed = args[3]; return ''; };
+    const first = await installExtension({ home, exe: '/opt/tavya/tavya', run });
+    assert.deepEqual(first, { installed: true, changed: true });
+    const dir = extensionDir(home);
+    assert.ok(fs.existsSync(path.join(dir, 'extension.js')) && fs.existsSync(path.join(dir, 'metadata.json')));
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'allowed.json'), 'utf8')), { exe: ['/opt/tavya/tavya'] });
+    assert.equal(fs.statSync(path.join(dir, 'allowed.json')).mode & 0o077, 0, 'only the person reads who is allowed');
+    assert.equal(listed, `['ding@rastersoft.com', '${UUID}']`, 'their other extensions stay on');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'metadata.json'), 'utf8')).uuid, UUID);
+    const again = await installExtension({ home, exe: '/opt/tavya/tavya', run });
+    assert.equal(again.changed, false);
+    // An AppImage runs from a new place each start: the new one is the one allowed.
+    await installExtension({ home, exe: '/tmp/.mount_tavyaX/tavya', run });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'allowed.json'), 'utf8')), { exe: ['/tmp/.mount_tavyaX/tavya'] });
+    fs.rmSync(home, { recursive: true, force: true });
   });
 });

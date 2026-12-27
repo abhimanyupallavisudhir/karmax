@@ -57,6 +57,8 @@ class ScreenController {
     this.onState = options.onState ?? (() => {});
     /** Windows that are tavya's frame around the screen (input passes through them): not windows to agents. */
     this.passThrough = options.passThrough ?? (() => false);
+    /** Before the agent's pointer goes somewhere (screen pixels): tavya's pill steps aside. */
+    this.beforePointer = options.beforePointer ?? (() => {});
     this.stopped = false;
     this.lastInput = 0;
     this.queue = Promise.resolve();
@@ -119,7 +121,7 @@ class ScreenController {
       return [Math.min(size.width - 1, Math.round(x / scale)), Math.min(size.height - 1, Math.round(y / scale))];
     };
     const windows = action === 'wait' || action === 'screenshot' ? undefined : await this.windows();
-    const at = async (p) => this.allow(await this.backend.windowAt(p[0], p[1], windows), lentSet);
+    const at = async (p) => { await this.beforePointer(p[0], p[1]); return this.allow(await this.backend.windowAt(p[0], p[1], windows), lentSet); };
     let done, target;
     const tell = (words) => this.onActing({ task, words, at: this.now() });
     if (CLICKS[action]) {
@@ -132,6 +134,7 @@ class ScreenController {
       done = `${action} at (${args.x}, ${args.y})`;
     } else if (action === 'move') {
       const p = point('x', 'y');
+      await this.beforePointer(p[0], p[1]);
       await this.backend.move(p[0], p[1]);
       done = `moved to (${args.x}, ${args.y})`;
     } else if (action === 'drag') {

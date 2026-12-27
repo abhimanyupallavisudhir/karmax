@@ -1,8 +1,9 @@
 // What the person sees while an agent uses their screen (wiki features/person-computer-use § Indicator): a thin amber
 // frame around every display (input passes through it) and a pill at the top of the main one naming the task and
 // what it does, with Stop (Esc does the same). Paused while they use the mouse or keys; Resume after a stop.
-// Electron windows of the app's own: agents can neither click them nor see them (tavya's own windows are blocked
-// and hidden), and the frame's windows are left out of what agents are told of the screen altogether.
+// Electron windows of the app's own, left out of what agents are told of the screen (they are no app to act on): the
+// frame lets input through, and the pill steps to the other edge of the screen whenever an agent's pointer would land
+// on it, so it never hides an app's menu from agents nor takes their click (an agent can never press Stop or Resume).
 'use strict';
 
 const EDGE = 4;
@@ -21,7 +22,7 @@ const pillHtml = () => `<!doctype html><meta charset="utf-8"><style>
 </style><div class="pill" id="pill"><span class="dot"></span><span id="words"></span><button id="act"></button></div>
 <script>
   const act = document.getElementById('act');
-  act.onclick = () => { location.hash = act.dataset.do + '-' + Date.now(); };
+  act.onclick = () => { document.title = act.dataset.do + ' ' + Date.now(); };
   window.show = (state) => {
     document.getElementById('words').textContent = state.words;
     document.getElementById('pill').className = 'pill' + (state.paused || state.stopped ? ' paused' : '');
@@ -46,6 +47,7 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
   let pill;
   let hideTimer;
   let state = { words: '', task: undefined, paused: false, stopped: false };
+  let edge = 'top';
   const common = { frame: false, transparent: false, resizable: false, movable: false, minimizable: false, maximizable: false, focusable: false,
     skipTaskbar: true, alwaysOnTop: true, hasShadow: false, show: false, webPreferences: { sandbox: true, contextIsolation: true } };
 
@@ -63,17 +65,23 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
         frame.push(edge);
       }
     }
-    const main = screen.getPrimaryDisplay().workArea;
-    pill = new BrowserWindow({ ...common, transparent: true, backgroundColor: '#00000000', ...PILL,
-      x: Math.round(main.x + (main.width - PILL.width) / 2), y: main.y + 12 });
+    pill = new BrowserWindow({ ...common, transparent: true, backgroundColor: '#00000000', ...PILL, ...pillAt('top') });
     pill.setAlwaysOnTop(true, 'screen-saver');
     pill.setVisibleOnAllWorkspaces?.(true);
-    pill.webContents.on('did-navigate-in-page', (_event, url) => {
-      const hash = new URL(url).hash;
-      if (hash.startsWith('#stop')) onStop();
-      else if (hash.startsWith('#resume')) onResume();
+    // The pill's button says what it was pressed for in the page's title (no preload, no IPC to the page).
+    pill.webContents.on('page-title-updated', (event, title) => {
+      event.preventDefault();
+      if (title.startsWith('stop ')) onStop();
+      else if (title.startsWith('resume ')) onResume();
     });
-    void pill.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(pillHtml())}`).then(() => paint());
+    pill.webContents.on('did-finish-load', () => paint());
+    void pill.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(pillHtml())}`);
+  }
+
+  /** Where the pill sits: the top or the bottom edge of the main display's work area, centred. */
+  function pillAt(edge) {
+    const main = screen.getPrimaryDisplay().workArea;
+    return { x: Math.round(main.x + (main.width - PILL.width) / 2), y: edge === 'top' ? main.y + 12 : main.y + main.height - PILL.height - 12 };
   }
 
   function paint() {
@@ -94,10 +102,10 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
     hideTimer.unref?.();
   }
 
-  /** The X window ids of the frame (their input passes through: not windows to agents). */
+  /** The X window ids of the frame and the pill (not windows to agents). */
   function frameIds() {
     const ids = new Set();
-    for (const w of frame) {
+    for (const w of [...frame, ...(pill ? [pill] : [])]) {
       if (w.isDestroyed()) continue;
       const handle = w.getNativeWindowHandle();
       ids.add(handle.length >= 8 ? Number(handle.readBigUInt64LE(0)) : handle.readUInt32LE(0));
@@ -111,6 +119,16 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
     paused(on) { if (state.paused === on) return; state = { ...state, paused: on }; if (!pill?.isVisible?.()) return; paint(); if (!on) hideLater(); },
     stopped(on) { state = { ...state, stopped: on, paused: false }; if (on) showAll(); else { paint(); hideLater(1500); } },
     passThrough: (window) => { const ids = frameIds(); return ids.has(window.id) || (window.client != null && ids.has(window.client)); },
+    /** An agent's pointer goes to (x, y) (screen pixels): the pill moves to the other edge first if it is there. */
+    dodge(x, y) {
+      if (!pill || pill.isDestroyed() || !pill.isVisible()) return;
+      const b = pill.getBounds();
+      const m = 24;
+      if (x < b.x - m || x > b.x + b.width + m || y < b.y - m || y > b.y + b.height + m) return;
+      edge = edge === 'top' ? 'bottom' : 'top';
+      const to = pillAt(edge);
+      pill.setPosition(to.x, to.y);
+    },
     close() { clearTimeout(hideTimer); for (const w of [...frame, pill]) if (w && !w.isDestroyed()) w.destroy(); frame = []; pill = undefined; },
   };
 }

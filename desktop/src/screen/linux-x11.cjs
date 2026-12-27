@@ -11,6 +11,8 @@ const { ESCAPE, MODIFIERS, charKeysym } = require('./keys.cjs');
 const BUTTONS = { left: 1, middle: 2, right: 3 };
 const WHEEL = { up: 4, down: 5, left: 6, right: 7 };
 const SHIFT_L = 0xffe1;
+/** The state the watcher reads may be from just before tavya's own input landed: that long, it is tavya's. */
+const OWN_INPUT_MS = 300;
 
 /** What /proc says of a process: its executable's name, its app ids (Flatpak, Snap, launcher), its parent. */
 function processInfo(pid) {
@@ -49,6 +51,8 @@ class LinuxX11Screen {
     this.self = options.self ?? process.pid;
     /** What tavya's input put on the screen (the person's is anything else). */
     this.expected = { x: undefined, y: undefined, keys: new Set(), buttons: 0 };
+    /** When tavya's own input last changed each thing: a state read just before it lands is still its own. */
+    this.recent = { keys: new Map(), buttons: 0, move: 0 };
     this.listeners = new Set();
     /** The accessibility bus, for password fields (atspi.cjs), when the desktop has one. */
     this.a11y = options.a11y;
@@ -145,6 +149,7 @@ class LinuxX11Screen {
 
   async move(px, py) {
     this.expected.x = px; this.expected.y = py;
+    this.recent.move = Date.now();
     await this.x.fake(6, 0, px, py);
     await this.x.sync();
   }
@@ -153,6 +158,7 @@ class LinuxX11Screen {
     const b = BUTTONS[name] ?? WHEEL[name];
     if (!b) throw new Error(`no button ${name}`);
     if (down) this.expected.buttons |= 1 << (b + 7); else this.expected.buttons &= ~(1 << (b + 7));
+    this.recent.buttons = Date.now();
     await this.x.fake(down ? 4 : 5, b);
   }
 
@@ -190,6 +196,7 @@ class LinuxX11Screen {
 
   async key(keycode, down) {
     if (down) this.expected.keys.add(keycode); else this.expected.keys.delete(keycode);
+    this.recent.keys.set(keycode, Date.now());
     await this.x.fake(down ? 2 : 3, keycode);
   }
 
@@ -251,15 +258,17 @@ class LinuxX11Screen {
       try {
         const [p, keys, esc] = await Promise.all([this.x.pointer(), this.x.keymap(), escape]);
         const tell = (what) => { for (const l of this.listeners) l(what); };
+        const now = Date.now();
+        const ours = (at) => now - at < OWN_INPUT_MS;
         let theirs = false;
-        if (last && (p.x !== last.x || p.y !== last.y) && (p.x !== this.expected.x || p.y !== this.expected.y)) theirs = true;
-        if ((p.mask & 0x1f00) & ~this.expected.buttons) theirs = true;
+        if (last && (p.x !== last.x || p.y !== last.y) && (p.x !== this.expected.x || p.y !== this.expected.y) && !ours(this.recent.move)) theirs = true;
+        if ((p.mask & 0x1f00) & ~this.expected.buttons && !ours(this.recent.buttons)) theirs = true;
         for (let byte = 0; byte < 32; byte++) {
           if (!keys[byte]) continue;
           for (let bit = 0; bit < 8; bit++) {
             if (!(keys[byte] & (1 << bit))) continue;
             const code = byte * 8 + bit;
-            if (this.expected.keys.has(code)) continue;
+            if (this.expected.keys.has(code) || ours(this.recent.keys.get(code) ?? 0)) continue;
             theirs = true;
             if (code === esc) tell('escape');
           }

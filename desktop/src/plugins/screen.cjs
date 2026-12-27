@@ -42,10 +42,12 @@ function createSharedScreen({ open, overlay: makeOverlay, locked = () => false, 
       opening ??= (async () => {
         const { ScreenController } = require('../screen/controller.cjs');
         const backend = await open();
-        overlay = makeOverlay?.({ onStop: () => shared.stop(), onResume: () => shared.resume() });
+        const hooks = { onStop: () => shared.stop(), onResume: () => shared.resume() };
+        // GNOME on Wayland draws the frame and pill itself (no app may place windows there); elsewhere the app does.
+        overlay = backend.overlay?.(hooks) ?? makeOverlay?.(hooks);
         backend.locked = locked;
         let pausedTimer;
-        controller = new ScreenController({ backend, settleMs, passThrough: (w) => !!overlay?.passThrough(w),
+        controller = new ScreenController({ backend, settleMs, passThrough: (w) => !!overlay?.passThrough(w), beforePointer: (x, y) => overlay?.dodge?.(x, y),
           onActing: (what) => overlay?.acting(what),
           onState: (state) => { overlay?.stopped(state.stopped); tell({ type: 'state', ...state }); if (!state.stopped) shared.available(); } });
         // The person's input: the pill says agents wait, until a few seconds after it stops.

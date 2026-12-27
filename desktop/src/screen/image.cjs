@@ -95,4 +95,43 @@ function screenshot(frame, hidden = []) {
   return { data: png(small), mimeType: 'image/png', width: small.width, height: small.height, scale };
 }
 
-module.exports = { SHOT_BOX, fitScale, paintOver, shrink, png, screenshot };
+/**
+ * A PNG (8-bit RGB or RGBA, not interlaced: what GNOME Shell's screenshots are) → a BGRX frame like X11's, so one
+ * pipeline paints over and shrinks either.
+ */
+function decodePng(buf) {
+  if (buf.readUInt32BE(0) !== 0x89504e47) throw new Error('not a PNG');
+  let width, height, depth, type, interlace;
+  const idat = [];
+  for (let at = 8; at < buf.length;) {
+    const n = buf.readUInt32BE(at);
+    const kind = buf.toString('latin1', at + 4, at + 8);
+    if (kind === 'IHDR') { width = buf.readUInt32BE(at + 8); height = buf.readUInt32BE(at + 12); depth = buf[at + 16]; type = buf[at + 17]; interlace = buf[at + 20]; }
+    else if (kind === 'IDAT') idat.push(buf.subarray(at + 8, at + 8 + n));
+    else if (kind === 'IEND') break;
+    at += 12 + n;
+  }
+  if (depth !== 8 || (type !== 2 && type !== 6) || interlace) throw new Error(`unsupported PNG (depth ${depth}, type ${type}, interlace ${interlace})`);
+  const bpp = type === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const bgrx = Buffer.alloc(width * height * 4);
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const line = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+    for (let i = 0; i < stride; i++) {
+      const a = i >= bpp ? line[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0;
+      let add = 0;
+      if (filter === 1) add = a; else if (filter === 2) add = b; else if (filter === 3) add = (a + b) >> 1;
+      else if (filter === 4) { const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c); add = pa <= pb && pa <= pc ? a : pb <= pc ? b : c; }
+      line[i] = (line[i] + add) & 0xff;
+    }
+    const row = y * width * 4;
+    for (let x = 0; x < width; x++) { const o = row + x * 4, s = x * bpp; bgrx[o] = line[s + 2]; bgrx[o + 1] = line[s + 1]; bgrx[o + 2] = line[s]; }
+    prev = line;
+  }
+  return { width, height, bgrx };
+}
+
+module.exports = { SHOT_BOX, fitScale, paintOver, shrink, png, screenshot, decodePng };
