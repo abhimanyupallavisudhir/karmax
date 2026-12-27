@@ -3418,7 +3418,7 @@ export class Gateway {
         const domain = process.env.KARMAX_AGENT_MAIL_DOMAIN?.trim().toLowerCase();
         if (!domain || !to.endsWith(`@${domain}`)) return this.json(res, 200, { delivered: false });
         const mail = mailMod.parseRawMail(raw.toString('utf8'));
-        const { delivered } = await new mailMod.AgentMail(this.deps.store).ingest({ to, from: mailMod.cleanAddress(from),
+        const { delivered } = await new mailMod.AgentMail(this.deps.store).ingest({ recipient: to, to: mail.to ?? to, from: mailMod.cleanAddress(from),
           subject: mail.subject, text: mail.text, ...(mail.messageId ? { sourceId: `message-id:${mail.messageId}` } : {}) });
         return this.json(res, 200, { delivered });
       }
@@ -3446,11 +3446,12 @@ export class Gateway {
         return this.json(res, 400, { error: 'unparseable body (expected JSON, form-urlencoded, or multipart/form-data)' });
       }
       const msg = mailMod.normalizeInbound(fields);
+      msg.to ||= msg.recipient;
       if (!msg.to || !msg.from) return this.json(res, 400, { error: 'could not find a recipient/sender in the payload' });
-      // Routed by recipient to the owning organization; unknown recipients are
+      // Routed by the envelope recipient (else To) to the owning organization; unknown recipients are
       // dropped (never leaked into any tenant's inbox). Never echo the message.
       const { delivered } = (await new mailMod.AgentMail(this.deps.store)
-        .ingest({ to: mailMod.cleanAddress(msg.to), from: mailMod.cleanAddress(msg.from), subject: msg.subject ? String(msg.subject) : undefined, text: String(msg.text ?? '') },
+        .ingest({ to: mailMod.cleanAddress(msg.to), ...(msg.recipient ? { recipient: mailMod.cleanAddress(msg.recipient) } : {}), from: mailMod.cleanAddress(msg.from), subject: msg.subject ? String(msg.subject) : undefined, text: String(msg.text ?? '') },
           scope.organizationId));
       return this.json(res, 200, { delivered });
     }
