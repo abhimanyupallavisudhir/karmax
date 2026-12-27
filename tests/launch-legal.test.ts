@@ -302,7 +302,7 @@ describe('paid-launch policies', () => {
     expect(phones).toContain('read your photos only for Camera backup');
     // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped; master shipped
     // 2026-12-17.1 (the browser extension's open sites) without them, so they need a version of their own.
-    expect(POLICY_VERSION).toBe('2026-12-26.1');
+    expect(POLICY_VERSION).toBe('2026-12-27.1');
   });
 
   it('says the extension types a saved login only on its own site, keeps nothing of it, and only logins you could see yourself (2026-12-20.1)', () => {
@@ -310,10 +310,23 @@ describe('paid-launch policies', () => {
     const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
     const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
     expect(text).toContain('Typing a saved login');
-    expect(text).toContain('only if the field’s own page is on that login’s site, and keeps nothing of it');
+    expect(text).toContain('only if the field’s own page is on that login’s site, keeps the field masked, and keeps nothing of it');
     expect(text).toContain('Only logins you could see yourself are typed into your browser');
-    expect(text).toContain('The agent never sees the value');
-    expect(privacy.version).toBe('2026-12-26.1');
+    expect(text).toContain('The value is not given to the agent’s model');
+    expect(text).not.toContain('never sees');
+    expect(privacy.version).toBe('2026-12-27.1');
+  });
+
+  // #1764 showed what blind use does not stop; the policy says so instead of promising the agent never sees a value (2026-12-27.1).
+  it('says saved logins are typed by tavya and not given to the model, and names what blind use does not stop (2026-12-27.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const text = privacy.sections.find((entry) => entry.heading === 'Saved passwords and keys')!.paragraphs.join(' ');
+    expect(text).toContain('tavya, not the agent, types the value into the page, and only on that login’s own site (never on a domain many people’s sites share, such as github.io)');
+    expect(text).toContain('The value is not given to the agent’s model');
+    expect(text).toContain('it does not stop an agent that sets out to get it');
+    expect(text).toContain('could in principle reach that browser’s debugging port and read the value from the page');
+    expect(text).toContain('set on the agent’s computer, where its commands can read it');
+    expect(privacy.sections.flatMap((entry) => [...entry.paragraphs, ...(entry.bullets ?? [])]).join(' ')).not.toMatch(/agent never sees|never sees the value/);
   });
 
   // The owner, 2026-12-23: tavya must not require zero data retention; an organization may (Settings → Agents).
@@ -325,7 +338,7 @@ describe('paid-launch policies', () => {
     expect(openRouter).not.toContain('On tavya’s key (the included model, or another OpenRouter model run on an organization’s compute), only to providers that OpenRouter lists as retaining no prompts');
     const dictation = policyDocument('privacy')!.sections.find((entry) => entry.heading === 'Dictation')!.paragraphs.join(' ');
     expect(dictation).toContain('asking for providers that train on none of it (and, where the organization turned on Zero data retention, that keep none of it)');
-    expect(policyDocument('subprocessors')!.version).toBe('2026-12-26.1');
+    expect(policyDocument('subprocessors')!.version).toBe('2026-12-27.1');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {

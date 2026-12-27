@@ -218,3 +218,25 @@ describe('a credential request for an item the vault lacks', () => {
       .toMatchObject({ error: expect.stringContaining('already in the vault') });
   });
 });
+
+describe('a login for a domain many people’s sites share (#1798)', () => {
+  it('is refused when saved, in the words the form shows; one saved before is never typed, saying how to fix it', async () => {
+    const owner = await person('owner');
+    const saved = await call(owner, 'POST', `/api/vault/items${q()}`, { type: 'login', label: 'Pages', domains: 'github.io', secrets: { password: 'pw' } });
+    expect(saved.status).toBe(400);
+    expect(saved.body.error).toBe('github.io is shared by many people’s sites, so tavya would type this login on all of them. Name your own site instead (e.g. yours.github.io).');
+    expect((await call(owner, 'POST', `/api/vault/items${q()}`, { type: 'login', label: 'Pages', domains: 'alice.github.io', secrets: { password: 'pw' } })).status).toBe(200);
+
+    // One stored before saving refused it.
+    const vault = new VaultItems(store, broker, directory, org);
+    const legacy = await vault.save({ type: 'login', label: 'Old pages', domains: ['alice.github.io'], policy: { use: 'auto', reveal: 'ask' }, secrets: { password: 'pw' } });
+    const key = (vault as any).itemsKey as string;
+    const index = JSON.parse(String(await store.kvGet(key))) as Array<{ id: string; domains?: string[] }>;
+    index.find((item) => item.id === legacy.id)!.domains = ['github.io'];
+    await store.kvSet(key, JSON.stringify(index));
+    const work = await task();
+    const fill = await call(await agent(work.id), 'POST', '/api/vault/fill', { itemId: legacy.id, field: 'password', selector: '#pw' });
+    expect(fill.status).toBe(400);
+    expect(fill.body.error).toMatch(/^“Old pages” is saved for github\.io, which many people’s sites share, so tavya will not type it on any of them\. Ask the person to edit its sites in the vault/);
+  });
+});
