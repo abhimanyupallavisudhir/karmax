@@ -33,8 +33,6 @@ export interface BrowserConnection {
   endedBy?: string;
   /** When it said hello (closes before one are not in the history). */
   helloAt?: number;
-  /** The extension speaks the decide protocol (`policy: {decide: 1}` in its hello): it acknowledges each policy version itself. */
-  decides: boolean;
   /** It types vault values tavya sends (`capabilities: {credentials: 1}` in its hello, extension 1.3.0): fill_credential. */
   credentials?: boolean;
   /** It keeps a receipt of each command it ran (`capabilities: {receipts: 1}`, extension 1.3.x): asked with `result-of` after a drop (receipt()). */
@@ -46,11 +44,10 @@ export interface BrowserConnection {
   /** tavya's browser on a computer that tells sites nothing about automation (`capabilities: {ordinary: 1}`: no
    *  `navigator.webdriver`, src/relay/local-browser.mjs chromeArgs). Older ones are refused by Google's sign-in. */
   ordinary?: boolean;
-  /** The policy this browser holds (wiki features/autonomy § Old extensions): the version last sent, the JSON sent, the version it acknowledged. */
-  policy: { version: number; json: string; acked: number; waiters: Array<() => void> };
-  /** Tasks attached to it (they hold pages or sent it a command), each with what decide() needs to judge for it; sites decide() allowed for one of them. */
+  /** The policy last sent (its sites lent to agents): its version and JSON. */
+  policy: { version: number; json: string };
+  /** Tasks attached to it (they hold pages or sent it a command). */
   attached: Map<string, { organizationId: string; projectId: string; person?: string; at: number }>;
-  learned: Set<string>;
 }
 /** A page as its person's Show tab names it: its title and address when a command last saw them, and when. */
 export interface PageInfo { title?: string; url?: string; at: number }
@@ -59,7 +56,7 @@ export type BrowserResult = { ok: true; data: Record<string, unknown> } | ({ ok:
 
 export interface HubEvents {
   /** The extension connected (after `hello`): send it the person's policy. */
-  hello(connection: BrowserConnection, stopped: boolean, said?: { resumed?: { of?: number } }): Promise<void>;
+  hello(connection: BrowserConnection): Promise<void>;
   /** A message the extension sent on the person's behalf (stop, resume, a site's rule). */
   message(connection: BrowserConnection, message: Record<string, unknown>): Promise<void>;
   /** Whether its grant still stands (checked on every ping: revoking signs it out at once). */
@@ -73,8 +70,6 @@ export interface HubEvents {
 }
 
 const PING_MS = 20_000;
-/** The task id of a policy barrier's command (an older extension answers it after storing the policy before it). */
-export const BARRIER_TASK = 'tavya-policy-barrier';
 const HELLO_MS = 10_000;
 /** What every command still waiting gets when its browser disconnects (never the browser's own answer). */
 const DISCONNECTED: BrowserResult = Object.freeze({ ok: false, error: 'The browser disconnected', code: 'offline' });
@@ -92,8 +87,8 @@ export class BrowserHub {
   accept(ws: WebSocket, grant: { id: string; userId: string; kind?: BrowserKind; app?: 'cli' | 'desktop' }): void {
     const connection: BrowserConnection = { id: crypto.randomUUID(), userId: grant.userId, grantId: grant.id, kind: grant.kind ?? 'extension', ws, connectedAt: Date.now(),
       ...(grant.app ? { app: grant.app } : {}),
-      device: { id: '', browser: '', version: '' }, pages: new Set(), pageInfo: new Map(), pending: new Map(), alive: true, lastHeard: Date.now(), decides: false,
-      policy: { version: 0, json: '', acked: 0, waiters: [] }, attached: new Map(), learned: new Set() };
+      device: { id: '', browser: '', version: '' }, pages: new Set(), pageInfo: new Map(), pending: new Map(), alive: true, lastHeard: Date.now(),
+      policy: { version: 0, json: '' }, attached: new Map() };
     const hello = setTimeout(() => ws.close(4001, 'hello expected'), HELLO_MS);
     ws.on('message', (raw) => {
       let message: Record<string, any>;
@@ -104,7 +99,6 @@ export class BrowserHub {
         clearTimeout(hello);
         const device = message.device ?? {};
         connection.device = { id: String(device.id ?? '').slice(0, 64), browser: String(device.browser ?? '').slice(0, 80), version: String(device.version ?? '').slice(0, 20) };
-        connection.decides = Number(message.policy?.decide) >= 1;
         connection.credentials = Number(message.capabilities?.credentials) >= 1;
         connection.receipts = Number(message.capabilities?.receipts) >= 1;
         connection.reveal = Number(message.capabilities?.reveal) >= 1;
@@ -125,8 +119,7 @@ export class BrowserHub {
           old.ws.terminate();
         }
         connection.helloAt = Date.now();
-        void this.events.hello(connection, message.stopped === true,
-          message.resumed && typeof message.resumed === 'object' ? { resumed: { of: Number(message.resumed.of) } } : {}).then(() => this.arrived(connection.userId, connection.kind), () => ws.close(1011, 'unavailable'));
+        void this.events.hello(connection).then(() => this.arrived(connection.userId, connection.kind), () => ws.close(1011, 'unavailable'));
         this.ensureTimer();
         return;
       }
@@ -142,7 +135,8 @@ export class BrowserHub {
       if (message.type === 'pong') return;
       // The extension checking the connection itself (after a network change): any answer proves it.
       if (message.type === 'ping') { this.send(connection, { type: 'pong' }); return; }
-      if (message.type === 'policy-ack') { this.acknowledged(connection, Number(message.version)); return; }
+      // Extensions acknowledge each policy (an older protocol): nothing waits on it now.
+      if (message.type === 'policy-ack') return;
       // A tab of a task's closed in the browser (the person closed it, or its window): it can no longer be shown (extension 1.4.0).
       if (message.type === 'page-closed' && typeof message.taskId === 'string' && message.pageId !== undefined) {
         this.forgetPage(connection, message.taskId, Number(message.pageId));
@@ -163,8 +157,6 @@ export class BrowserHub {
       if (!this.connections.get(grant.userId)?.size) this.connections.delete(grant.userId);
       for (const [, waiting] of connection.pending) { clearTimeout(waiting.timer); waiting.resolve(DISCONNECTED); }
       connection.pending.clear();
-      // A wait for its policy-ack ends now (not after ACK_WAIT_MS): the command it guards finds the socket closed.
-      for (const waiter of connection.policy.waiters.splice(0)) waiter();
       if (connection.helloAt === undefined || !this.events.closed) return;
       const written = this.events.closed(connection, { code: Number(code) || 1006, reason: String(reason ?? ''), ...(connection.endedBy ? { endedBy: connection.endedBy } : {}) })
         .catch((error) => console.warn('[browser] history write failed:', error?.message ?? error));
@@ -193,51 +185,14 @@ export class BrowserHub {
     if (connection.ws.readyState === 1) connection.ws.send(JSON.stringify(message));
   }
 
-  /**
-   * Send a browser a policy, numbered (`policyVersion`), unless it holds the same one. It counts as
-   * held once the browser acknowledges it: an extension speaking the decide protocol says so
-   * (`policy-ack`); an older one is sent a harmless command right behind it (a barrier: the
-   * socket is ordered and it handles messages in turn, so its answer comes after the policy was
-   * stored). Returns the version it must hold.
-   */
+  /** Send a browser a policy, numbered (`policyVersion`), unless it holds the same one. Returns its version. */
   pushPolicy(connection: BrowserConnection, policy: Record<string, unknown>, type: 'policy' | 'welcome' = 'policy', extra: Record<string, unknown> = {}): number {
     const json = JSON.stringify(policy);
     if (type === 'policy' && json === connection.policy.json) return connection.policy.version;
     const version = ++connection.policy.version;
     connection.policy.json = json;
     this.send(connection, { type, ...extra, policy: { ...policy, policyVersion: version } });
-    if (!connection.decides) this.barrier(connection, version);
     return version;
-  }
-
-  /**
-   * An older extension's acknowledgement: its own answer (`result`) to a command sent behind the
-   * policy. Silence is none: a barrier no answer reaches in time is forgotten, a disconnect settles
-   * nothing, and until a later one is answered that browser's actions ask.
-   */
-  private barrier(connection: BrowserConnection, version: number) {
-    if (connection.ws.readyState !== 1) return;
-    const id = crypto.randomUUID();
-    const timer = setTimeout(() => connection.pending.delete(id), PING_MS);
-    connection.pending.set(id, { timer, resolve: (result) => { if (result !== DISCONNECTED) this.acknowledged(connection, version); } });
-    this.send(connection, { type: 'command', id, name: 'list_pages', args: {}, task: { id: BARRIER_TASK } });
-  }
-
-  private acknowledged(connection: BrowserConnection, version: number) {
-    if (!Number.isFinite(version) || version <= connection.policy.acked || version > connection.policy.version) return;
-    connection.policy.acked = version;
-    for (const waiter of connection.policy.waiters.splice(0)) waiter();
-  }
-
-  /** Whether the browser holds the newest policy sent to it, waiting up to `ms` for it to say so. */
-  async policyHeld(connection: BrowserConnection, ms: number): Promise<boolean> {
-    const held = () => connection.policy.acked >= connection.policy.version;
-    if (held() || ms <= 0) return held();
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, ms);
-      connection.policy.waiters.push(() => { clearTimeout(timer); resolve(); });
-    });
-    return held();
   }
 
   /** The browser of this kind a task's command goes to: the one holding its page, else one with its pages, else the newest. */
@@ -267,13 +222,6 @@ export class BrowserHub {
     const out = this.online(userId, 'any');
     for (const set of this.connections.values()) for (const connection of set)
       if (connection.userId !== userId && [...connection.attached.values()].some((task) => task.person === userId)) out.push(connection);
-    return out;
-  }
-
-  /** Every connected extension a task is attached to (it holds pages there or sent it a command). */
-  attachedTo(taskId: string): BrowserConnection[] {
-    const out: BrowserConnection[] = [];
-    for (const set of this.connections.values()) for (const connection of set) if (connection.attached.has(taskId)) out.push(connection);
     return out;
   }
 
@@ -330,7 +278,7 @@ export class BrowserHub {
       for (const page of data.pages as Array<{ page_id?: number }>) seen(page);
       for (const page of connection.pageInfo.keys()) if (!connection.pages.has(page)) connection.pageInfo.delete(page);
     }
-    if (data && (typeof data.page_id === 'number' || typeof data.closed === 'number' || Array.isArray(data.pages)) && command.taskId !== BARRIER_TASK)
+    if (data && (typeof data.page_id === 'number' || typeof data.closed === 'number' || Array.isArray(data.pages)))
       this.pagesChanged(connection, command.taskId);
     return result;
   }

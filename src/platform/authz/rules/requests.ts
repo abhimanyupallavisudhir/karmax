@@ -18,7 +18,6 @@ import type { CredentialAccessRequest, VaultItem } from '../../../autonomy/vault
 import { normalizeSharing, sharingShows, type PersonalSharing } from '../../../domain/personal-items.js';
 import { automaticAnswer, type PersonOnlyReason } from '../../../mcp/elicitation.js';
 import type { Store } from '../../../store/db.js';
-import { authorizerMay } from '../../autonomy/items.js';
 import type { TaskRecord } from '../../../domain/types.js';
 import type { Capability } from '../../capabilities.js';
 import { elicitationPolicy, type ElicitationPolicy } from '../../elicitation-policy.js';
@@ -105,9 +104,8 @@ function itemLabel(item: Pick<VaultItem, 'label' | 'ownerUserId' | 'sharing'> | 
 }
 
 async function personal(engine: AuthorizationEngine, principal: Principal, owner: string, organizationId: string,
-  label: string, avatarDecides?: boolean, what?: string): Promise<Decision> {
-  return engine.authorize(principal, { kind: 'decide-personal', owner, organizationId, label,
-    ...(avatarDecides === undefined ? {} : { avatarDecides }), ...(what ? { what } : {}) } as never);
+  label: string, what?: string): Promise<Decision> {
+  return engine.authorize(principal, { kind: 'decide-personal', owner, organizationId, label, ...(what ? { what } : {}) } as never);
 }
 
 /** A vault credential request: its owner's, else the vault's authority (credential:write, the asking project's maintainers). */
@@ -120,9 +118,8 @@ async function credential(engine: AuthorizationEngine, principal: Principal, act
   const owner = ownItem?.ownerUserId ?? request.ownerUserId;
   const asking = { taskId: request.taskId };
   if (owner) {
-    // Their Authorizer decides only what decide() routes to it now (their table at the item; the asking task's limits).
-    const avatarDecides = ownItem?.ownerUserId && principal.id.startsWith('avatar:') ? await vault.authorizerDecides(request.taskId, ownItem, request.mode) : undefined;
-    const decided = await personal(engine, principal, owner, organizationId, itemLabel(ownItem, principal), avatarDecides);
+    // Their Authorizer decides first, and may decide any of it (wiki features/simple-permissions: one request).
+    const decided = await personal(engine, principal, owner, organizationId, request.site ? request.site.site : itemLabel(ownItem, principal));
     if (decided.allow) return decided;
     if (verb === 'deny' && await parentOf(engine, principal, request.taskId))
       return allowed(step('request.parent', true, `{task:${principal.taskId}} is the asking task's parent, which may decline it`));
@@ -178,11 +175,8 @@ async function spend(engine: AuthorizationEngine, principal: Principal, action: 
   const { request, card, organizationId, verb } = action;
   const owner = card?.scope === 'user' ? card.scopeId : undefined;
   if (owner) {
-    // Their Authorizer only where decide() routes it now (someone else's task: Lending; never their own task's Money).
-    const { personalCardTerms } = await import('../../../autonomy/payments.js');
-    // (A card it cannot name has no row to judge: no Authorizer decides it.)
-    const terms = principal.id.startsWith('avatar:') && engine.store && card?.id ? await personalCardTerms(engine.store as never, { ...request, organizationId: request.organizationId ?? organizationId }, card as never) : undefined;
-    const decided = await personal(engine, principal, owner, organizationId, card!.label, terms?.ask?.verdict.decider.kind === 'authorizer', 'payments on');
+    // Their Authorizer decides first, as for every request; it never approves one automatically (Approve all I hold).
+    const decided = await personal(engine, principal, owner, organizationId, card!.label, 'payments on');
     if (decided.allow) return decided;
     if (verb === 'deny' && await parentOf(engine, principal, request.taskId))
       return allowed(step('request.parent', true, `{task:${principal.taskId}} is the asking task's parent, which may decline it`));
@@ -210,13 +204,11 @@ async function connection(engine: AuthorizationEngine, principal: Principal, act
     const decided = await personal(engine, principal, account.ownerId, organizationId, `${account.label} account`);
     if (!decided.allow) return { ...decided, whoCanGrant: [`user:${account.ownerId}`] };
     if (decided.reasons.some((reason) => reason.rule === 'owner.avatar')) {
-      // Their Authorizer decides only what the request asks of them, as their sharing lets it, and only while they show it to the asking task's person.
+      // Their Authorizer decides only what the request asks of them, and only while they show it to the asking task's person.
       const asker = request.taskId ? await engine.store?.taskPersonUserId(request.taskId) : undefined;
-      const { judgeAccount } = await import('../../autonomy/apps.js');
-      const fits = !!request.offers?.includes(account.id) && !!request.taskId && !!engine.store
-        && sharingShows(normalizeSharing(sharing), account.ownerId, asker ?? undefined)
-        && authorizerMay((await judgeAccount(engine.store, request.taskId, { ...account, organizationId, ownerId: account.ownerId } as never)).verdict);
-      if (!fits) return refused([...decided.reasons, step('owner.avatar.allowed', false, `its owner's sharing doesn't let their Authorizer decide this`)],
+      const fits = !!request.offers?.includes(account.id) && !!request.taskId
+        && sharingShows(normalizeSharing(sharing), account.ownerId, asker ?? undefined);
+      if (!fits) return refused([...decided.reasons, step('owner.avatar.allowed', false, `its owner doesn't show it to the asking task's person`)],
         undefined, [`user:${account.ownerId}`]);
     }
     return decided;
@@ -388,9 +380,8 @@ async function elicitation(engine: AuthorizationEngine, principal: Principal, ac
   const audience: ElicitationAudience = { store, people: async () => 'userId' in deciders ? [deciders.userId]
     : (await engine.holders(request.organizationId ?? organizationId, [{ capabilities: [deciders.capability], ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }]))
       .map((holder) => holder.slice('user:'.length)) };
-  // A person's browser's card keeps the route it was given when asked (wiki features/browser-extension § Who answers).
-  const policy = action.policy ?? (request.source.kind === 'autonomy' ? 'ask' : request.source.kind === 'browser' ? (request.policy === 'avatar' ? 'avatar' : 'ask')
-    : request.source.accountId ? (await elicitationPolicy(store, request.source.accountId)).policy : 'ask');
+  // A card routed when asked keeps its route (a person's account's question: their Authorizer first); else its account's policy now.
+  const policy = action.policy ?? request.policy ?? (request.source.accountId ? (await elicitationPolicy(store, request.source.accountId)).policy : 'ask');
   return judgeElicitation(audience, request, policy, verb, elicitationAnswerer(engine, principal, request.organizationId ?? organizationId));
 }
 

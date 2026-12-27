@@ -49,8 +49,7 @@ button.group:focus-visible { outline: 2px solid var(--gold-ink); outline-offset:
 .resume { width: 100%; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--paper); font-weight: 600; cursor: pointer; }
 
 .here { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 4px 8px; }
-.here .hint { grid-column: 1 / -1; color: var(--ink-3); font-size: 12px; }
-.hint:empty { display: none; }
+.here-lent { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-3); font-size: 12px; }
 .label { color: var(--ink-2); }
 .site { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); }
@@ -62,7 +61,7 @@ select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 7px; ba
 .panel[open] summary::after { transform: rotate(-90deg); }
 .count { color: var(--ink-3); font-weight: 400; }
 .row { display: grid; grid-template-columns: 1fr auto auto auto auto; align-items: center; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line); }
-.row.other-row { grid-template-columns: 1fr auto; }
+.row.lent-row { grid-template-columns: 1fr auto; }
 .row:last-child { border-bottom: 0; }
 .toggle { width: 24px; height: 24px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; padding: 0; font-size: 12px; color: var(--ink-3); }
 .toggle[aria-pressed="true"] { background: var(--gold-weak); border-color: var(--gold); color: var(--ink); }

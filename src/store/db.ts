@@ -15716,20 +15716,10 @@ export class Store {
     });
   }
 
-  /** Record one change of an autonomy table (its new version), in the same order as the kv write that made it. */
-  async appendAutonomyChange(change: { scopeKind: string; scopeId: string; version: number; before?: string; after: string; by: string; via: string; at: number }): Promise<void> {
-    await this.db.prepare('INSERT INTO autonomy_changes (scope_kind, scope_id, version, before, after, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(change.scopeKind, change.scopeId, change.version, change.before ?? null, change.after, change.by, change.via, change.at);
-  }
-
-  /** An autonomy table's changes, newest first (or the one at `version`). */
-  async autonomyChanges(scopeKind: string, scopeId: string, options: { limit?: number; version?: number } = {}): Promise<Array<{ version: number; before?: string; after: string; by: string; via: string; at: number }>> {
-    const rows = (options.version !== undefined
-      ? await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? AND version=?').all(scopeKind, scopeId, options.version)
-      : await this.db.prepare('SELECT version, before, after, by, via, at FROM autonomy_changes WHERE scope_kind=? AND scope_id=? ORDER BY version DESC LIMIT ?')
-        .all(scopeKind, scopeId, Math.max(1, Math.min(options.limit ?? 50, 500)))) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({ version: Number(row.version), ...(row.before ? { before: String(row.before) } : {}), after: String(row.after),
-      by: String(row.by), via: String(row.via), at: Number(row.at) }));
+  /** The Autonomy tables' change history, gone with them (wiki features/simple-permissions § Migration; the table stays empty: the schema only grows). */
+  async deleteAutonomyChanges(): Promise<number> {
+    const result = await this.db.prepare('DELETE FROM autonomy_changes').run() as { changes?: number };
+    return Number(result?.changes ?? 0);
   }
 
   /** Append rows of "What agents did as you" (one transaction), and remember their recipients as known to the person's agents. */

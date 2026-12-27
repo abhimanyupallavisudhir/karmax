@@ -46,12 +46,10 @@ export async function personalAvatar(store: AvatarStore, userId: string, organiz
 export async function setPersonalAvatar(store: Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'getAvatar' | 'hasOrganizationMembershipAsync'>,
   userId: string, organizationId: string, avatarId: string | null): Promise<void> {
   if (!(await store.hasOrganizationMembershipAsync(organizationId, userId))) throw new NotFoundError(`you are not a member of ${organizationId}`);
-  const { forgetAuthorizer } = await import('./autonomy/index.js');
-  if (avatarId === null) { await store.kvDelete(personalAvatarKey(userId, organizationId)); forgetAuthorizer(store, userId); return; }
+  if (avatarId === null) { await store.kvDelete(personalAvatarKey(userId, organizationId)); return; }
   const why = unfit(await store.getAvatar(avatarId), userId, organizationId);
   if (why) throw new ValidationError(`${why}.`);
   await store.kvSet(personalAvatarKey(userId, organizationId), avatarId);
-  forgetAuthorizer(store, userId);
 }
 
 /** Who among the deciders `caller` is for `owner`'s item: the owner

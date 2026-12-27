@@ -19,7 +19,7 @@ tavya
 ### Summary (132)
 
 ```
-Your tavya agents work in your own browser, in their own tab group, and ask before sensitive sites, payments and account changes.
+Your tavya agents work in your own browser, in their own tab group. They ask before using a site you're signed in to.
 ```
 
 ### Category and language
@@ -44,9 +44,7 @@ tavya agents do work for you: research, sign-ups, forms, orders, admin. Some of 
 
 • Their own tab group. Each task's agent works only in tabs it opens itself, grouped as “tavya #42” in a window of their own. It never reads your other tabs, your history, bookmarks or saved passwords.
 
-• Sensitive sites ask first. Email, banking, payments, password managers, government, sign-in, tax and health sites each ask you, on the task in tavya, even under a site you allowed. Other sites are open to your agents unless you choose “Ask me first” or block them.
-
-• They ask before it matters. Paying (the one step that places an order), changing a password, email, two-step sign-in or who has access, and closing an account wait for your “Allow once”. On sensitive sites, sending, posting, deleting and uploading ask too; on other sites only if you set “Actions on ordinary sites” to “Ask first”.
+• Your sign-ins ask first. Before an agent uses a site you are signed in to in this browser, or signs in to a site with your Google, GitHub or other account, it asks you once, on the task in tavya. Say yes and the site is lent to your agents; take it back in the popup at any time. Sites you are not signed in to open without asking.
 
 • Visible, and one click stops it. Chrome shows its “started debugging this browser” bar while an agent works, the badge counts the agents' tabs, and Stop agents ends everything at once.
 
@@ -62,7 +60,7 @@ Requires a tavya account (tavya.io); the extension is in Early access there. Not
 ### Single purpose (1000)
 
 ```
-Lets the user's own tavya agents operate web pages in tabs the extension opens for them, on sites the user allows, with the user's approval before consequential actions.
+Lets the user's own tavya agents operate web pages in tabs the extension opens for them, asking the user before they use a site the user is signed in to.
 ```
 
 ### Permission justifications (1000 each)
@@ -70,19 +68,13 @@ Lets the user's own tavya agents operate web pages in tabs the extension opens f
 #### debugger (1000)
 
 ```
-The extension's single purpose is to let the user's agents operate web pages, and only the debugger API gives what that needs: it reads the page agents work on (accessibility tree, screenshot, console errors), clicks and types with trusted input events, attaches files the user approved to file inputs, and blocks navigation to sites the user has not allowed before the page loads (Fetch). It attaches only to tabs the extension itself opened for an agent's task (and pop-ups those tabs open), grouped and labelled so the user sees them; never to the user's own tabs. It detaches after two idle minutes and at once when the user presses Stop agents, so Chrome's "started debugging this browser" bar shows exactly while an agent works. It runs no code from the network: the only scripts it evaluates are fixed functions in the package.
+The extension's single purpose is to let the user's agents operate web pages, and only the debugger API gives what that needs: it reads the page agents work on (accessibility tree, screenshot, console errors), clicks and types with trusted input events, attaches files the user approved to file inputs, and, before a page loads (Fetch), checks whether the browser holds the user's sign-in for that site (the cookies Chrome would send there and the site's stored data), so that site waits for the user's yes. It attaches only to tabs the extension itself opened for an agent's task (and pop-ups those tabs open), grouped and labelled so the user sees them; never to the user's own tabs. It detaches after two idle minutes and at once when the user presses Stop agents, so Chrome's "started debugging this browser" bar shows exactly while an agent works. It runs no code from the network: the only scripts it evaluates are fixed functions in the package.
 ```
 
 #### tabGroups (1000)
 
 ```
 Puts each task's tabs in a group of their own, labelled with the task ("tavya #42"), so the user sees exactly which tabs agents use.
-```
-
-#### downloads (1000)
-
-```
-Cancels and erases a download that an agent's tab starts on a site where the user has not allowed downloads. It does not read or keep the user's download history: it remembers a download's address for ten seconds, only to recognise one that an agent's click started.
 ```
 
 #### identity (1000)
@@ -94,7 +86,7 @@ Signs the extension in to the user's tavya account through the browser's own sig
 #### storage (1000)
 
 ```
-Keeps on the user's computer the tavya sign-in token, which tabs belong to which task, the user's site settings and the extension's own activity log (the last 300 entries).
+Keeps on the user's computer the tavya sign-in token, which tabs belong to which task, the sites the user lent to agents and the extension's own activity log (the last 300 entries).
 ```
 
 #### alarms (1000)
@@ -106,7 +98,7 @@ Reconnects to tavya after the browser sleeps, and detaches the debugger from age
 #### activeTab (1000)
 
 ```
-When the user opens the popup, shows the current tab's site so the user can allow or block it for agents there, or give its sign-in to one of their tasks.
+When the user opens the popup, shows the current tab's site so the user can see whether it is lent to agents and take it back, or give its sign-in to one of their tasks.
 ```
 
 #### cookies (optional) (1000)
@@ -140,7 +132,7 @@ None are granted at install. Only the one site the user gives a sign-in for is r
 ### Test instructions
 
 ```
-Sign in at tavya.io with this account (its organization has Early access on). Open the extension, click "Sign in to tavya", sign in, click Allow. In tavya, open the project "Website" and run a new task: "Open example.com in my browser and tell me its title." Its computer takes a few minutes to start. On the card asking for example.com, click "Allow site". The agent's tab opens in a group "tavya #N" in its own window; the popup shows it, Stop agents and Activity. It answers "Example Domain".
+Sign in at tavya.io with this account (its organization has Early access on). Open the extension, click "Sign in to tavya", sign in, click Allow. In tavya, open the project "Website" and run a new task: "Open example.com in my browser and tell me its title." Its computer takes a few minutes to start. The agent's tab opens in a group "tavya #N" in its own window; the popup shows it, Stop agents and Activity. It answers "Example Domain".
 ```
 
 ## Distribution
@@ -152,5 +144,5 @@ Sign in at tavya.io with this account (its organization has Early access on). Op
 ## Edge Add-ons notes for certification
 
 ```
-Sign in with a tavya account (tavya.io). To see it work: in tavya, create a task asking an agent to open a site in "my browser"; a card on the task asks you to allow the site. The extension's popup shows the agents' tab groups and a Stop button.
+Sign in with a tavya account (tavya.io). To see it work: in tavya, create a task asking an agent to open a site in "my browser"; a site you are signed in to asks you first, on the task. The extension's popup shows the agents' tab groups and a Stop button.
 ```

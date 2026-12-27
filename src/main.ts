@@ -338,51 +338,13 @@ async function main() {
     const created = await (await import('./platform/repository-create-migration.js')).addRepositoryCreate(store);
     if (created) console.log(`  • repository:create: ${created.profiles.length} customized level(s), ${created.grants.length} stored grant(s)${created.failures.length ? `; ${created.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • repository:create migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // “Other sites” is Allow by default now: people who already used their browser with tavya stay on “Ask me first”
-  // (stored explicitly, once), and an account that asked for Allow gets it (wiki features/browser-extension § Sites).
+  // Simple permissions (wiki features/simple-permissions § Migration): Autonomy's tables become identity grants — every site
+  // a person allowed, allowed once or used lately in their own Chrome is lent; Lending Do turns "Approve all I hold" on;
+  // the tables, presets and cards' records go. Once; its marker holds the counts.
   try {
-    const browsers = await (await import('./platform/person-browser-migration.js')).pinOtherSitesForExistingPeople(store);
-    if (browsers) console.log(`  • Browser “Other sites”: ${browsers.pinned} person(s) kept on Ask me first; stored choices kept (${browsers.kept.ask} ask, ${browsers.kept.allow} allow); ${browsers.allowed} set to Allow on request`);
-  } catch (error) { console.error(`  • Browser “Other sites” migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // “Actions on ordinary sites” is Don't ask by default now: people who already used their browser stay on Ask first
-  // (stored explicitly, once), and the account that asked gets Don't ask (wiki features/browser-extension § Consequential actions).
-  try {
-    const actions = await (await import('./platform/person-browser-migration.js')).pinOrdinaryActionsForExistingPeople(store);
-    if (actions) console.log(`  • Browser “Actions on ordinary sites”: ${actions.pinned} person(s) kept on Ask first, ${actions.kept} stored choice(s) kept, ${actions.allowed} set to Don't ask on request; per organization ${JSON.stringify(actions.byOrganization)}`);
-  } catch (error) { console.error(`  • Browser “Actions on ordinary sites” migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // Autonomy (wiki features/autonomy): everyone's browser settings become their table — the nearest preset rounded
-  // stricter, cells and site rules kept where stricter, never wider; the owner gets Balanced. Once; its marker holds
-  // the counts per organization and per preset.
-  try {
-    const { createAutonomy } = await import('./platform/autonomy/index.js');
-    const autonomy = await (await import('./platform/autonomy/migration.js')).migrateAutonomyPhase1(store, createAutonomy(store).deps.tables);
-    if (autonomy) console.log(`  • Autonomy: ${autonomy.people} person(s) given a table ${JSON.stringify(autonomy.byPreset)}, ${autonomy.customized} customized, ${autonomy.exceptions} exception(s), ${autonomy.answeredByAuthorizer} answered by an Authorizer → Ask me, ${autonomy.kept} kept; per organization ${JSON.stringify(autonomy.byOrganization)}`);
-  } catch (error) { console.error(`  • Autonomy migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // Autonomy phase 2 (wiki features/autonomy § Migration): Sharing's ownTasks / decides, vault reveal policies, app answer
-  // policies and "Approve all I hold" become each person's table — exactly what they did, never wider. Once; its marker
-  // holds the counts per organization and per preset.
-  try {
-    const { createAutonomy } = await import('./platform/autonomy/index.js');
-    const phase2 = await (await import('./platform/autonomy/migration-phase2.js')).migrateAutonomyPhase2(store, createAutonomy(store).deps.tables);
-    if (phase2) console.log(`  • Autonomy phase 2: ${phase2.people} person(s) ${JSON.stringify(phase2.byPreset)}, exceptions ${JSON.stringify(phase2.exceptions)}, Lending Do ${phase2.lendingDo} (+${phase2.lendingFull} Full), ${phase2.lendingPinned} kept asking, ${phase2.autoApprovePartial} with Approve all in some organizations only, ${phase2.rowLevel} by their rows (too many exceptions), ${phase2.failed.length} retried at the next boot; per organization ${JSON.stringify(phase2.byOrganization)}`);
-  } catch (error) { console.error(`  • Autonomy phase 2 migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // Autonomy phase 4 (wiki features/autonomy § Migration): every organization gets its table (Full; Lending Ask where
-  // its old switch was off) and every autonomous project its table's Full — exactly what they did, never wider. Once
-  // per organization; the marker holds the counts per organization and per preset.
-  try {
-    const { createAutonomy } = await import('./platform/autonomy/index.js');
-    const { approvingJudges } = await import('./platform/judge.js');
-    const phase4 = await (await import('./platform/autonomy/migration-phase4.js')).migrateAutonomyPhase4(store, createAutonomy(store).deps.tables, {
-      judge: async (organizationId) => { for (const project of await store.listOrganizationProjects(organizationId)) if ((await approvingJudges(store, project.id)).length) return true; return false; } });
-    if (phase4) console.log(`  • Autonomy phase 4: ${phase4.organizations} organization(s) ${JSON.stringify(phase4.byPreset)}, ${phase4.lendingAsk} with Lending Ask (switch off; ${phase4.switchOffWithJudge} of them with a live judge, stricter now), ${phase4.projectsFull} autonomous project(s) Full, ${phase4.failed.length} retried at the next boot`);
-  } catch (error) { console.error(`  • Autonomy phase 4 migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // Stop all lives in the table only: a Stop the browser's record still holds (before Autonomy, or written by a release
-  // draining beside this one) moves there, never widening (wiki features/autonomy § Stop all). Every boot.
-  try {
-    const { createAutonomy } = await import('./platform/autonomy/index.js');
-    const stops = await (await import('./platform/person-browser.js')).migrateLegacyStops(store, createAutonomy(store).deps.tables);
-    if (stops) console.log(`  • Stop all: ${stops} Stop(s) stored in a browser's settings moved into the person's Autonomy table`);
-  } catch (error) { console.error(`  • Stop all migration failed (retried at the next boot): ${(error as Error).message}`); }
+    const moved = await (await import('./platform/simple-permissions-migration.js')).migrateSimplePermissions(store);
+    if (moved) console.log(`  • Simple permissions: sites lent ${JSON.stringify(moved.sites)} for ${moved.people} person(s), Approve all I hold on ${moved.approveAllOn}, ${moved.organizationsSwitchedOff} organization(s) with it off, ${moved.revealAuto} item(s) revealed without asking, ${moved.deleted} old record(s) deleted`);
+  } catch (error) { console.error(`  • Simple permissions migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
   try {

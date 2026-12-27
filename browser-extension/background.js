@@ -2,9 +2,9 @@
 // service worker. It keeps one outbound WebSocket to tavya (nothing listens on
 // this computer), runs agents' commands in tabs it opened for them — each task
 // in a tab group of its own, in an agents' window — and refuses anything
-// outside them: other tabs, sites the person has not allowed, and actions that
-// ask the person first until tavya says they agreed.
-import { refusedSignIn } from './lib/policy.js';
+// outside them: other tabs, and a site the person is signed in to (or a sign-in
+// with Google/GitHub… into one) until they lend it to their agents.
+import { refusedSignIn, signInCookies, NOT_SIGN_IN_COOKIES } from './lib/policy.js';
 import { agentCommands, openedNote, refuse } from './lib/commands.js';
 import * as cdp from './driver.js';
 import { MAX_SESSION_BYTES, fitSession, fromChromeCookies, sessionInPage, storageOf } from './lib/session.js';
@@ -42,7 +42,8 @@ const BUSY_RETRY_MS = 8_000;
 const GIVE_RECONNECT_MS = 90_000;
 
 let sitesList;
-const sensitiveSites = () => sitesList ??= fetch(chrome.runtime.getURL('lib/sites.json')).then((r) => r.json());
+/** lib/sites.json: the sign-ins never given to an agent (refusedSignIn). */
+const sitesJson = () => sitesList ??= fetch(chrome.runtime.getURL('lib/sites.json')).then((r) => r.json());
 
 // ── stored state ──────────────────────────────────────────────────────────
 const local = (keys) => chrome.storage.local.get(keys);
@@ -219,12 +220,10 @@ async function connect(now = false) {
     socket = ws;
     ws.onopen = async () => {
       lastHeard = Date.now();
-      const { stopped = false, resumed } = await local(['stopped', 'resumed']);
       const map = await agents();
-      // `policy.decide`: it asks tavya (decide()) before every action its rules flag, and acknowledges each policy it is sent.
-      // `resumed`: the person let agents back in while tavya was out of reach; `of` names the stop they lifted (tavya's own time for it).
-      ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, stopped,
-        ...(!stopped && resumed ? { resumed } : {}), policy: { decide: 1 },
+      // `policy.identity`: agents act freely; it asks (needs_site) before a site it holds sign-in data for, or a single
+      // sign-on into one, unless the person lent it.
+      ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, policy: { identity: 1 },
         // `credentials`: it types vault values tavya sends (fill_credential), checking the field's own frame first.
         // `receipts`: it keeps what each command did, and says so when asked (`result-of`) after a drop.
         // `reveal`: it brings a task's tab to the front when its person asks from tavya (Show tab), and says when one closes (`page-closed`).
@@ -288,12 +287,6 @@ async function onMessage(ws, data) {
   }
   if (message.type === 'welcome' || message.type === 'policy') {
     await setLocal({ user: message.user ?? (await local('user')).user, policy: message.policy, consoleHosts: message.consoleHosts ?? [] });
-    // tavya has spoken on stopping: a Resume made while away is settled (taken, or a newer stop made elsewhere wins).
-    if (message.policy) await chrome.storage.local.remove('resumed');
-    if (message.policy?.stopped && !(await local('stopped')).stopped) await stopAll('stopped from tavya', false);
-    if (message.policy && !message.policy.stopped && (await local('stopped')).stopped) await setLocal({ stopped: false });
-    // Held from now on: until tavya hears this, it treats every action from this browser as one to ask about.
-    if (message.policy?.policyVersion !== undefined) reply(ws, { type: 'policy-ack', version: message.policy.policyVersion });
     return badge();
   }
   if (message.type === 'reveal') {
@@ -364,11 +357,43 @@ async function receiptOf(id) {
   return { receipt: receipt ? 'interrupted' : 'unknown' };
 }
 
+// ── sign-in data (whether agents would borrow the person's identity on a site) ──
+/** How long a site's answer is kept. */
+const SIGNED_IN_MS = 60_000;
+const signInSeen = new Map();
+
+/**
+ * Does Chrome hold sign-in data for the site of `url`: cookies it would send there that are not analytics or consent
+ * (Network.getCookies, through the debugger on the agents' tab `tabId`: no cookies permission needed), or data the
+ * origin stored (its quota usage: IndexedDB, caches…; and localStorage). Kept a minute per origin. An error looking
+ * counts as signed in.
+ */
+async function signedIn(url, tabId) {
+  let origin;
+  try { origin = new URL(url).origin; } catch { return true; }
+  const known = signInSeen.get(origin);
+  if (known && Date.now() - known.at < SIGNED_IN_MS) return known.yes;
+  let yes;
+  try { yes = await storedSignIn(url, origin, tabId); } catch { return true; }
+  signInSeen.set(origin, { at: Date.now(), yes });
+  return yes;
+}
+
+async function storedSignIn(url, origin, tabId) {
+  const { cookies = [] } = await cdp.send(tabId, 'Network.getCookies', { urls: [url] });
+  if (signInCookies(cookies).length) return true;
+  const { usage = 0 } = await cdp.send(tabId, 'Storage.getUsageAndQuota', { origin });
+  if (usage > 0) return true;
+  // localStorage is not in the quota's usage. Best effort: a page never opened has none to read.
+  const { entries = [] } = await cdp.send(tabId, 'DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: origin, isLocalStorage: true } }).catch(() => ({}));
+  return entries.some(([key]) => !NOT_SIGN_IN_COOKIES.test(String(key)));
+}
+
 // ── policy and commands (lib/commands.js: the same for tavya's browser on a person's computer) ──
 const commands = agentCommands({
   cdp,
   settings: () => local(['policy', 'consoleHosts', 'server']),
-  sensitiveSites,
+  signedIn,
   stopped: async () => !!(await local('stopped')).stopped,
   record,
   pages: {
@@ -393,7 +418,6 @@ const commands = agentCommands({
     // Activated in the agents' window (the person's own window keeps its focus).
     show: (tabId) => chrome.tabs.update(tabId, { active: true }).then(() => undefined, () => undefined),
   },
-  blockDownload,
   taskOf: async (tabId) => (await agents()).tabs[tabId]?.taskId,
 });
 const { access, run } = commands;
@@ -502,7 +526,6 @@ async function releaseAll(reason) {
 
 async function stopAll(reason, tell = true) {
   await setLocal({ stopped: true });
-  await chrome.storage.local.remove('resumed');
   await releaseAll('stopped');
   await record({ action: 'stop', outcome: reason });
   if (tell && socket?.readyState === 1) socket.send(JSON.stringify({ type: 'stop' }));
@@ -510,9 +533,7 @@ async function stopAll(reason, tell = true) {
 }
 
 async function resume() {
-  // Away from tavya, the Resume is kept and said in the next hello, naming the stop it lifts.
-  const { policy } = await local('policy');
-  await setLocal({ stopped: false, ...(live() ? {} : { resumed: { of: policy?.stoppedAt ?? null, at: Date.now() } }) });
+  await setLocal({ stopped: false });
   const map = await agents();
   for (const task of Object.values(map.tasks)) if (task.groupId !== undefined)
     await chrome.tabGroups.update(task.groupId, { title: groupTitle(task) }).catch(() => {});
@@ -536,23 +557,8 @@ async function badge() {
 }
 
 // ── what happens in the agents' tabs ──────────────────────────────────────
-const recentDownloads = new Map();
 // `source.sessionId`: one of the tab's other sites' frames (driver.js § Other sites' frames; Chrome 125+).
 chrome.debugger.onEvent.addListener((source, method, params) => commands.onEvent(source.tabId, method, params, source.sessionId));
-
-/** Cancel a download an agent's page started (matched by address, either order of the two events). */
-function blockDownload(url) {
-  const known = recentDownloads.get(url);
-  if (known) { void chrome.downloads.cancel(known.id).then(() => chrome.downloads.erase({ id: known.id })).catch(() => {}); recentDownloads.delete(url); return; }
-  recentDownloads.set(url, { block: true, at: Date.now() });
-  setTimeout(() => { if (recentDownloads.get(url)?.block) recentDownloads.delete(url); }, 10_000);
-}
-chrome.downloads.onCreated.addListener((item) => {
-  const known = recentDownloads.get(item.url);
-  if (known?.block) { recentDownloads.delete(item.url); void chrome.downloads.cancel(item.id).then(() => chrome.downloads.erase({ id: item.id })).catch(() => {}); return; }
-  recentDownloads.set(item.url, { id: item.id, at: Date.now() });
-  setTimeout(() => { if (recentDownloads.get(item.url)?.id === item.id) recentDownloads.delete(item.url); }, 10_000);
-});
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
@@ -661,7 +667,7 @@ async function giveOnce() {
   };
   try {
     // Never copied (Google): the copy would be signed out, and maybe the person here too.
-    const refused = refusedSignIn(await sensitiveSites(), site);
+    const refused = refusedSignIn(await sitesJson(), site);
     if (refused) return await finish({ error: refused });
     const origins = siteOrigins(site);
     if (!(await chrome.permissions.contains({ permissions: ['cookies', 'scripting'], origins })))
@@ -712,13 +718,16 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case 'state': {
         const { auth, user, server, stopped, policy, log = [] } = await local(['auth', 'user', 'server', 'stopped', 'policy', 'log']);
         const map = await agents();
-        const here = message.url ? await access(message.url) : undefined;
+        // This tab's site: whether it is lent (a key of the policy's sites), and never tavya itself.
+        const verdict = message.url ? await access(message.url, undefined, undefined, { quick: true }) : undefined;
+        const here = verdict?.site ? { site: verdict.site, lent: verdict.access === 'allowed' && policy?.sites?.[verdict.site]?.access === 'allowed',
+          tavya: verdict.category === 'tavya' } : undefined;
         return { signedIn: !!auth?.refresh, user, server: server ?? DEFAULT_SERVER, online: live(), link: (await chrome.storage.session.get('link')).link ?? null, stopped: !!stopped,
           tabs: Object.keys(map.tabs).length,
           // Each task with a tab here: its chip shows it (Show tab), named by its group's title (its project too when two share a number).
           tasks: Object.entries(map.tasks).filter(([id]) => Object.values(map.tabs).some((tab) => tab.taskId === id))
             .map(([id, t]) => ({ id, num: t.num, title: t.title, project: t.project, group: groupTitle(t) })),
-          policy: policy ?? { sites: {}, otherSites: 'allow' }, here, log: log.slice(0, 30) };
+          lent: Object.entries(policy?.sites ?? {}).filter(([, rule]) => rule?.access === 'allowed').map(([site]) => site).sort(), here, log: log.slice(0, 30) };
       }
       case 'sign-in': await signIn(message.server); return { ok: true };
       case 'sign-out': await signOut(); return { ok: true };
@@ -744,9 +753,15 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         await record({ site: message.site ?? '', action: 'take_back_sign_in', outcome: 'done' });
         return answer;
       }
-      case 'set-site': case 'set-other-sites': {
-        if (!live()) throw new Error('Not connected to tavya');
-        socket.send(JSON.stringify(message.type === 'set-site' ? { type: 'set-site', site: message.site, rule: message.rule } : { type: 'set-other-sites', value: message.value }));
+      case 'revoke-site': {
+        // The person takes a lent site back: tavya forgets it for all their tasks (and sends the new policy).
+        const site = String(message.site ?? '');
+        if (!site) throw new Error('No site');
+        await request('revoke-site', { site });
+        // Gone here at once (tavya's next policy says the same).
+        const { policy } = await local('policy');
+        if (policy?.sites?.[site]) { delete policy.sites[site]; await setLocal({ policy }); }
+        await record({ site, action: 'revoke_site', outcome: 'done' });
         return { ok: true };
       }
       default: throw new Error('unknown');

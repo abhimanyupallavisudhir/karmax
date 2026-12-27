@@ -3,12 +3,12 @@
 // to and close — and connects it to tavya as one more of that person's browsers (`/ws/browser`, the
 // socket the tavya extension uses). Agents drive it with `person_browser {browser: "computer"}`.
 //
-// What crosses the network is the extension's own protocol (high-level commands, each judged by tavya's
-// decide() against the person's Autonomy table before and after it runs), never the DevTools protocol:
+// What crosses the network is the extension's own protocol (high-level commands), never the DevTools protocol:
 // CDP stays on this computer, on the pipe this process holds to its Chrome (`--remote-debugging-pipe`),
 // so no port is open, not even on loopback, and no other program here can drive it. The commands are
-// the extension's (browser-extension/lib/commands.js and driver.js), so classification, site checks,
-// vault fills and receipts are the same code. Unlike the extension it can work on pages Chrome forbids
+// the extension's (browser-extension/lib/commands.js and driver.js), so site checks, vault fills and
+// receipts are the same code. It never asks the person anything: its own profile holds no identity of
+// theirs to borrow (no `signedIn` check, and no single sign-on check). Unlike the extension it can work on pages Chrome forbids
 // every extension to script (the Chrome Web Store and its developer console).
 //
 // Plain JavaScript, Node built-ins only: bundled into the tavya CLI (scripts/build-cli.mjs) and, the same
@@ -21,7 +21,6 @@ import os from 'node:os';
 import path from 'node:path';
 import * as cdp from '../../browser-extension/driver.js';
 import { agentCommands, openedNote, refuse } from '../../browser-extension/lib/commands.js';
-import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
 
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
 /** tavya pings every 20 s: nothing heard for this long and the socket is dead (as the extension). */
@@ -95,7 +94,7 @@ export function profileDir(configDir, server, accountId) {
  * person in that window. So no `--enable-automation`, and `--disable-blink-features=AutomationControlled`, because
  * `--remote-debugging-pipe` on its own turns AutomationControlled on (`--remote-debugging-port` does not), and it
  * did: tavya-error 4bfde3fb1a535f1c. Chrome shows no warning bar for it. The person still sees which window is
- * tavya's (its title, its own profile) and approves what agents do there through their Autonomy settings.
+ * tavya's (its title, its own profile).
  */
 export function chromeArgs(profile, title) {
   return [`--user-data-dir=${profile}`, '--remote-debugging-pipe', '--disable-blink-features=AutomationControlled',
@@ -278,7 +277,7 @@ export class LocalBrowser {
     this.receipts = new Map();
     this.running = new Map();
     this.log = [];
-    this.settings = { policy: undefined, consoleHosts: [], server: this.server };
+    this.settings = { policy: { otherSites: 'allow' }, consoleHosts: [], server: this.server };
     this.stopped = false;
     this.ended = false;
     this.retryMs = 1000;
@@ -286,7 +285,6 @@ export class LocalBrowser {
     this.commands = agentCommands({
       cdp,
       settings: async () => this.settings,
-      sensitiveSites: async () => sites,
       stopped: async () => this.stopped,
       record: async (entry) => this.record(entry),
       pages: {
@@ -303,7 +301,6 @@ export class LocalBrowser {
         },
         show: async (tabId) => { await cdp.send(tabId, 'Page.bringToFront').catch(() => {}); },
       },
-      blockDownload: (url, guid) => { if (guid) void this.cdp?.send('Browser.cancelDownload', { guid }).catch(() => {}); },
       taskOf: async (tabId) => routes.get(tabId)?.taskId,
     });
   }
@@ -590,7 +587,7 @@ export class LocalBrowser {
       ws.onopen = () => {
         this.lastHeard = Date.now();
         this.send(ws, { type: 'hello', device: { id: this.deviceId, browser: this.label, version: this.options.version ?? '' }, stopped: false,
-          policy: { decide: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1, ordinary: 1 },
+          policy: { free: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1 },
           pages: [...routes.values()].filter((tab) => tab.browser === this).map(({ taskId, pageId }) => ({ taskId, pageId })) });
       };
       ws.onmessage = (event) => {
@@ -655,7 +652,9 @@ export class LocalBrowser {
         this.user = message.user ?? this.user;
         this.status('online');
       }
-      this.settings = { policy: message.policy, consoleHosts: message.consoleHosts ?? this.settings.consoleHosts, server: this.server };
+      // Agents act freely here and nothing asks: only blocked sites (tavya itself, one the person blocked) stay out.
+      const policy = { ...message.policy, identity: undefined, otherSites: 'allow' };
+      this.settings = { policy, consoleHosts: message.consoleHosts ?? this.settings.consoleHosts, server: this.server };
       this.stopped = !!message.policy?.stopped;
       if (message.policy?.policyVersion !== undefined) this.send(ws, { type: 'policy-ack', version: message.policy.policyVersion });
       return;

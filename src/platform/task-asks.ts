@@ -132,10 +132,8 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     // Unanswered for a week, it has expired (mcp-elicitations OPEN_FOR_MS), whether or not a sweep has marked it yet.
     const open = r.status === 'open' && r.createdAt > Date.now() - ELICITATION_OPEN_FOR_MS;
     const question = r.request.message.replace(/\s+/g, ' ').trim();
-    // A person's browser asks in its own words ("Click “Send” on … in your browser?", wiki features/browser-extension);
-    // what follows the question (what the action does, a sensitive site's warning) is its why.
-    // So does decide()'s card for a call through a person's account ("Let task #1 send email to … in Gmail?"); an app's own question is its words.
-    const browser = r.source.kind === 'browser' || r.source.kind === 'autonomy' || (r.autonomy && r.autonomy.kind !== 'answer') ? question.replace(/\*\*/g, '') : undefined;
+    // A person's browser asks in its own words (wiki features/browser-extension): what follows the question is its why.
+    const browser = r.source.kind === 'browser' ? question.replace(/\*\*/g, '') : undefined;
     const then = browser ? /^[^?]*\?\s+(\S[\s\S]*)$/.exec(browser)?.[1] : undefined;
     await push({ kind: 'elicitation', id: r.id, title: browser ?? `${r.source.label}: ${question}`,
       ...(r.request.mode === 'url' ? { why: `Opens ${hostOf(r.request.url)}` } : then ? { why: then } : {}),

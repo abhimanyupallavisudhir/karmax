@@ -15,8 +15,8 @@ export const CONNECTION_CARD: ServiceConnection['status'][] = [...OPEN_CONNECTIO
 /** An account connected before personal sharing (wiki features/personal-items
  * § App connections) keeps how it worked: only tasks of projects it was shared
  * with, and requests its owner answered with it, use it; nobody else's task
- * sees it; its owner's own tasks ask. */
-export const LEGACY_ACCOUNT_SHARING: PersonalSharing = Object.freeze({ visibility: 'private', ownTasks: 'ask', decides: 'me' }) as PersonalSharing;
+ * sees it. */
+export const LEGACY_ACCOUNT_SHARING: PersonalSharing = Object.freeze({ visibility: 'private' }) as PersonalSharing;
 /** A person's account's sharing, completed. */
 export function accountSharing(c: Pick<ServiceConnection, 'sharing'>): PersonalSharing {
   return normalizeSharing(c.sharing ?? LEGACY_ACCOUNT_SHARING);

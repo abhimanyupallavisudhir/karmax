@@ -91,13 +91,14 @@ export interface AuthorizerRoute {
 }
 
 /** The kinds of request "Approve all I hold" may approve. A person's own
- *  items, app connections and installing the GitHub App never are; spend only
- *  within an approval budget; a repository-access request only when the
- *  person administers that repository on GitHub at that moment
- *  (src/integrations/repository-access.ts). */
-export type AutoApprovableKind = 'permission' | 'authorization' | 'credential' | 'spend' | 'repository-access';
+ *  items, app connections, spends and installing the GitHub App never are; a
+ *  repository-access request only when the person administers that repository
+ *  on GitHub at that moment (src/integrations/repository-access.ts). */
+export type AutoApprovableKind = 'permission' | 'authorization' | 'credential' | 'repository-access'
+  /** Only records from before 2026-12-28, when it also approved spends within an approval budget. */
+  | 'spend';
 
-/** A person's opt-in, per organization (Profile → Autonomy). Only they set it, from their own session. */
+/** A person's opt-in, per organization (Profile → Access). Only they set it, from their own session. */
 export const autoApproveKey = (userId: string, organizationId: string) => `auto-approve:${userId}:${organizationId}`;
 export const autoApprovePrefix = (userId: string) => `auto-approve:${userId}:`;
 /** An organization's switch (Settings → Security): `disabled` stops every automatic approval there. Absent: allowed. */
