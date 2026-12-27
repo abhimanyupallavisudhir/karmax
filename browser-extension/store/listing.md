@@ -2,7 +2,7 @@
 
 What to paste into the Chrome Web Store Developer Dashboard and Microsoft Partner Center (Edge Add-ons). Each field is the fenced block under its heading; the number in the heading is the store's limit in characters, checked by `tests/person-browser.test.ts`. How to publish and update it: wiki `ops/chrome-web-store`. Nothing is submitted in the organization's name without the CEO's yes.
 
-Rules for these words: say only what the extension does today; no other companies' trademarks beyond saying which browsers it runs in.
+Rules for these words: say only what the extension does today; no other companies' trademarks beyond saying which browsers it runs in. Sell what agents get done, not safety: no security or privacy selling points, and no asking-first, in the summary, description or images (owner, 2026-12-27). The privacy section below is what the stores require, not marketing.
 
 ## Package
 
@@ -19,7 +19,7 @@ tavya
 ### Summary (132)
 
 ```
-Your tavya agents work in your own browser, in their own tab group, and ask before sensitive sites, payments and account changes.
+Let your tavya agents work in your own browser, on the sites you're already signed in to, each task in a tab group of its own.
 ```
 
 ### Category and language
@@ -29,7 +29,7 @@ Chrome Web Store: **Productivity → Workflow & Planning**, English. Edge: **Pro
 ### Graphics
 
 - Icon: `browser-extension/icons/128.png` (128×128).
-- Screenshots (1280×800, in this order): `store/screenshots/1-agent-tab-group.png` (the agent's tab group and the popup), `2-allow-site.png` (a new site asks first), `3-ask-before-buying.png` (a purchase waits for "Allow once"), `4-sites-and-activity.png` (sites, activity, Stop). Small promo tile: `store/screenshots/promo-tile-440x280.png`. Re-shoot: `tests/extension-store-screens.browser.test.ts` (its header has the command).
+- Screenshots (1280×800): `store/screenshots/1-agent-tab-group.png` only (an agent at work in its tab group, with the popup). Small promo tile: `store/screenshots/promo-tile-440x280.png`. Re-shoot: `tests/extension-store-screens.browser.test.ts` (its header has the command); its other screenshots are not uploaded (see the rules above).
 
 ### URLs
 
@@ -40,21 +40,17 @@ Chrome Web Store: **Productivity → Workflow & Planning**, English. Edge: **Pro
 ### Description (16000)
 
 ```
-tavya agents do work for you: research, sign-ups, forms, orders, admin. Some of it needs your own browser, the one already signed in to your accounts. This extension lets them use it, safely.
+tavya agents do work for you: research, sign-ups, forms, orders, admin. Some of it needs your own browser, the one already signed in to your accounts. This extension lets them use it.
 
-• Their own tab group. Each task's agent works only in tabs it opens itself, grouped as “tavya #42” in a window of their own. It never reads your other tabs, your history, bookmarks or saved passwords.
+• Your accounts, no new logins. Agents work on the sites you are already signed in to, in the browser you use every day.
 
-• Sensitive sites ask first. Email, banking, payments, password managers, government, sign-in, tax and health sites each ask you, on the task in tavya, even under a site you allowed. Other sites are open to your agents unless you choose “Ask me first” or block them.
+• Out of your way. Each task opens its tabs in a group of its own, labelled “tavya #42”, in a window of its own, so you keep working in yours while they work in theirs.
 
-• They ask before it matters. Paying (the one step that places an order), changing a password, email, two-step sign-in or who has access, and closing an account wait for your “Allow once”. On sensitive sites, sending, posting, deleting and uploading ask too; on other sites only if you set “Actions on ordinary sites” to “Ask first”.
+• Several tasks at once. Every task gets its own group, and the toolbar badge shows how many tabs your agents have open.
 
-• Visible, and one click stops it. Chrome shows its “started debugging this browser” bar while an agent works, the badge counts the agents' tabs, and Stop agents ends everything at once.
+• Hand a site to a task. On any site, choose “Give this sign-in to an agent”, and one of your tasks carries on there from its own computer.
 
-• A log of what happened: which task used which site and what it did there, never what the pages said.
-
-• Give one site's sign-in to a task. On a site, choose “Give this sign-in to an agent”: the browser asks you to let the extension read that one site, it copies only that site's cookies and the page's storage, and gives the permission back at once. The copy is locked so only that task's computer can open it, and is deleted when the task ends.
-
-Requires a tavya account (tavya.io); the extension is in Early access there. Nothing listens on your computer: the extension keeps one connection to tavya, only while you are signed in.
+Requires a tavya account (tavya.io); the extension is in Early access there.
 ```
 
 ## Privacy practices (Chrome)
@@ -145,7 +141,7 @@ Sign in at tavya.io with this account (its organization has Early access on). Op
 
 ## Distribution
 
-- Visibility: **Unlisted** while the extension is in Early access (installable from tavya.io/download and the store link; not in search), then **Public**.
+- Visibility: **Public** (owner, 2026-12-25).
 - Regions: all. Price: free.
 - Trader declaration (EU Digital Services Act): **trader** — tavya is a commercial service. The store shows the trader's name, address, email and phone to EU users; which ones: wiki `ops/chrome-web-store`.
 
