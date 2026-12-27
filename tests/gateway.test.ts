@@ -2711,6 +2711,15 @@ esac
       { headers: auth() })).json();
     expect(providers.providers.find((provider: any) => provider.name === 'stripe'))
       .toMatchObject({ available: true, connected: false });
+    // Whether the reader may add a card here, so the console offers Add card only where it works.
+    expect(providers.mayAddCard).toBe(true);
+    const reader = (await h.tokens.mint({
+      taskId: 'task_payment_reader', profileId: 'operator', principal: 'user:organization-payment-reader',
+      organizationId: orgId, ceiling: ['payment:read'], grantorCaps: ['payment:read'],
+    }));
+    const readOnly: any = await (await fetch(`${base}/api/organizations/${orgId}/payments/providers`,
+      { headers: { authorization: `Bearer ${reader.token}` } })).json();
+    expect(readOnly.mayAddCard).toBe(false);
   });
 
   it('cards are organization-scoped: one org never sees or spends another\'s card', async () => {
