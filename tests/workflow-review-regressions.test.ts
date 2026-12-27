@@ -389,6 +389,36 @@ describe('a device step does not hold a task whose agent finished with open_pr',
     expect(reviewed).toBe(true);
     expect(left).toBe(true);
   });
+
+  // admin-docs #13 itself: parked on the step under the release before (its history has no marker), then the release
+  // with the fix runs its next workflow task, which the boot nudge (PersonDevices.nudgeListed) brings: it goes to Review.
+  it('a wait parked before the fix moves on to Review when the release with it tells it to look again', async () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.absentPatches = new Set(['open-pr-ends-device-wait-v1']);
+    let left = false;
+    wf.activities.pendingRelayAsk = vi.fn(async (_taskId: string, opts?: { leave?: boolean }) => {
+      if (opts?.leave) left = true;
+      return left ? null : { detail: step };
+    });
+    wf.activities.runAgentTurn.mockResolvedValue({ openPrRequested: true, completed: true });
+    let reviewed = false;
+    wf.activities.checkProposal = vi.fn(async () => { reviewed = true; wf.handlers.get('cancel')!(); return { ready: false, note: 'stop' }; });
+    let parked = 0;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.stage === 'do' && view.waitingFor?.detail === step && parked++ === 0) {
+        // Replay has caught up: what runs from here is the new release's code, and the patch is recorded.
+        wf.absentPatches = new Set();
+        wf.handlers.get('connectionsChanged')!();
+        return;
+      }
+      wf.handlers.get('cancel')!();
+    };
+    await softwareDevV1_30(task);
+    expect(parked).toBe(1);
+    expect(left).toBe(true);
+    expect(reviewed).toBe(true);
+  });
 });
 
 it('WF-4: recovered conversations are not copied into every agent task input', async () => {

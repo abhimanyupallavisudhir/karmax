@@ -339,3 +339,109 @@ describe.each(storeBackends)('Status card: agents keep each other\'s items curre
     expect((await f.api.listTodos(ceoAgent, f.ceo.id)).items.some((i) => i.id === 'profile-cleanup')).toBe(false);
   });
 });
+
+// admin-docs #13 (tavya-error 30025cdc780b9978, rep_eba82f51de294ea2): its agent
+// asked the owner's browser for a saved login, which needed the tavya extension
+// 1.3.0 ("Update the tavya extension", a step shared with another task). The work
+// was then done another way and open_pr called three times, yet the task stayed
+// in Do on that step: the owner had put the wait aside (Not now, recorded by the
+// release before as a dismissal that hid the wait without leaving the step), the
+// agent's get_task mid-turn showed no wait, and withdraw_ask found nothing.
+describe.each(storeBackends)('a device step nobody can see never holds a task (admin-docs #13) ($name)', ({ open: openStore }) => {
+  const step = (f: Fixture) => async () => {
+    const { makeCoreActivities } = await import('../src/activities/core.js');
+    const { ProfileResolver } = await import('../src/agent/profiles.js');
+    return makeCoreActivities({ store: f.store, worlds: {} as any, adapters: new Map(), profiles: new ProfileResolver(f.store, 'mock') });
+  };
+  const asked = async (f: Fixture) => {
+    const devices = new PersonDevices({ store: f.store, wake: async () => {}, nudge: async (taskId) => { await f.api.connectionsChanged(taskId); } });
+    f.api.setPersonDevices(devices);
+    // Another task (#1566 then) is on the owner's step first; this one joins it.
+    await devices.ask({ user: 'owner', kind: 'browser', minVersion: '1.3.0', feature: 'fill_credential' }, f.stranger.id, { explicit: true, cause: 'too-old' });
+    await devices.ask({ user: 'owner', kind: 'browser', minVersion: '1.3.0', feature: 'fill_credential' }, f.asking.id, { explicit: true, cause: 'too-old' });
+    return devices;
+  };
+
+  it('the exact sequence: asked, put aside before this fix, open_pr — the step no longer holds it, and every face of it agrees', async () => {
+    const f = await fixture(openStore);
+    const devices = await asked(f);
+    const core = await (step(f))();
+    // A turn that ended needing the browser: the step holds the task, and says so.
+    const held = await core.pendingRelayAsk(f.asking.id, { autoAsk: true });
+    expect(held?.detail).toBe('Waiting for Ann: Update the tavya extension. This task resumes by itself once their browser is back.');
+    await f.save({ status: 'waiting', waitingFor: { kind: 'human', reason: 'request', detail: held!.detail } });
+
+    // The agent mid-turn (it works another way): its get_task names the step that will hold it, and its id.
+    await f.save({ status: 'active' });
+    const agent = await f.agent(f.asking.id, 'do');
+    const working = await f.api.getTaskView(agent, f.asking.id);
+    expect(working?.waitingFor).toBeUndefined();
+    expect(working?.deviceSteps).toEqual([{ id: 'device:browser', title: 'Update the tavya extension', person: 'Ann' }]);
+    // A wrong id names it among the open ones.
+    await expect(f.api.withdrawAsk(agent, 'device:computer')).resolves.toMatchObject({ open: false });
+    await expect(f.api.withdrawAsk(agent, 'question:old')).rejects.toThrow(/its open ones: .*device:browser/);
+
+    // The owner's Not now on the task's wait, as the release before recorded it: the wait hidden, the step kept.
+    await f.store.kvSet(`todo-asks-dismissed:${f.asking.id}`, JSON.stringify({
+      items: { 'question:wait': { by: 'user:owner', at: Date.now() } }, waits: [`${held!.detail}|`] }));
+    await f.save({ status: 'waiting', waitingFor: { kind: 'human', reason: 'request', detail: held!.detail } });
+    const owner = await f.person('owner');
+    const hidden = (await f.api.listTodos(owner, f.asking.id)).items.find((item) => item.id === 'question:wait');
+    expect(hidden?.open ?? false).toBe(false);
+    expect(await devices.asksFor(f.asking.id)).toHaveLength(1);
+
+    // Do looks again (after the turn, or at the boot nudge): a wait its person put aside holds no more.
+    expect(await core.pendingRelayAsk(f.asking.id)).toBeNull();
+    expect(await devices.asksFor(f.asking.id)).toEqual([]);
+    expect(await devices.waitingFor(f.asking.id)).toEqual([]);
+    const left = (await f.store.eventsOfType(f.asking.id, 'person-device.left')).map((event) => event.payload);
+    expect(left).toEqual([expect.objectContaining({ reason: 'put-aside', ended: 1, steps: ['Update the tavya extension'] })]);
+    // Only this task's part: the other task still waits on the owner's step.
+    expect((await devices.openAsk('owner', 'browser'))?.tasks.map((t) => t.taskId)).toEqual([f.stranger.id]);
+    expect(await devices.asksFor(f.stranger.id)).toHaveLength(1);
+    await f.save({ status: 'active' });
+    expect((await f.api.getTaskView(agent, f.asking.id))?.deviceSteps).toBeUndefined();
+  });
+
+  it('open_pr from a task whose only hold is a device step: Do leaves the step and nothing holds it', async () => {
+    const f = await fixture(openStore);
+    const devices = await asked(f);
+    const core = await (step(f))();
+    expect(await core.pendingRelayAsk(f.asking.id)).not.toBeNull();
+    expect(await core.pendingRelayAsk(f.asking.id, { leave: true })).toBeNull();
+    expect(await core.pendingRelayAsk(f.asking.id)).toBeNull();
+    expect((await f.store.eventsOfType(f.asking.id, 'person-device.left')).map((event) => event.payload))
+      .toEqual([expect.objectContaining({ reason: 'finished', steps: ['Update the tavya extension'] })]);
+    expect(await devices.asksFor(f.stranger.id)).toHaveLength(1);
+  });
+
+  it('withdraw_ask under the id the Needs-you list shows (question:wait) leaves the step, and the parked wait looks again', async () => {
+    const f = await fixture(openStore);
+    const devices = await asked(f);
+    const core = await (step(f))();
+    const held = await core.pendingRelayAsk(f.asking.id);
+    await f.save({ status: 'waiting', waitingFor: { kind: 'human', reason: 'request', detail: held!.detail } });
+    // Another task's agent (the CEO's, which created it) withdraws what the card shows.
+    const ceo = await f.agent(f.ceo.id, 'do');
+    const owner = await f.person('owner');
+    expect((await f.api.listTodos(owner, f.asking.id)).items.find((item) => item.wait)).toMatchObject({ id: 'question:wait' });
+    f.signals.length = 0;
+    await expect(f.api.withdrawAsk(ceo, 'question:wait', { task: f.asking.id, reason: 'Done in tavya\'s browser' })).resolves.toMatchObject({ open: false });
+    expect(await devices.asksFor(f.asking.id)).toEqual([]);
+    expect(await core.pendingRelayAsk(f.asking.id)).toBeNull();
+    expect(f.signals.map(([name]) => name)).toContain('connectionsChanged');
+    expect(await devices.asksFor(f.stranger.id)).toHaveLength(1);
+  });
+
+  it('after a deploy, every live task on a step is told to look again once (a Do wait parked under the release before moves on)', async () => {
+    const f = await fixture(openStore);
+    const nudged: string[] = [];
+    const devices = new PersonDevices({ store: f.store, wake: async () => {}, nudge: async (taskId) => { nudged.push(taskId); } });
+    await devices.ask({ user: 'owner', kind: 'browser', minVersion: '1.3.0' }, f.stranger.id, { explicit: true });
+    await devices.ask({ user: 'owner', kind: 'browser', minVersion: '1.3.0' }, f.asking.id, { explicit: true });
+    await f.store.saveView(f.stranger.id, { taskId: f.stranger.id, title: 'Another task', workflow: 'software-dev', stage: 'do', status: 'cancelled',
+      messages: [], actions: [], state: {}, updatedAt: Date.now() } as any);
+    expect(await devices.nudgeListed()).toBe(1);
+    expect(nudged).toEqual([f.asking.id]);
+  });
+});
