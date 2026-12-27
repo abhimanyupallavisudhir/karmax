@@ -30,6 +30,7 @@ import {
   QRY_ACCOUNT_QUEUE,
   SIG_REPLAN_ACCOUNTS,
   CREDENTIAL_POLICY_UNAVAILABLE,
+  LIVE_QUOTA_DETAIL,
 } from './names.js';
 import type { PlanHold, PlanInput, PlanOutput } from '../scheduling/planner.js';
 import type { AccountWaitReason } from '../workflows/contract.js';
@@ -555,7 +556,9 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
     // The scheduler reads every allowed login's windows as used up (its readings
     // and what was spent since), although none has been refused yet: that is a
     // wait for quota, not for a credential.
-    if (hold?.status === 'quota') return { waiting: true, reason: 'quota', detail: 'Out of quota until a login resets',
+    // A turn that continues a live flow (a person just answered, a code is out, their browser is in use)
+    // is never held for better work, so this is the real reason it waits: the person must hear it now.
+    if (hold?.status === 'quota') return { waiting: true, reason: 'quota', detail: hold.live ? LIVE_QUOTA_DETAIL : 'Out of quota until a login resets',
       ...(hold.until ? { earliestResetAt: hold.until } : {}) };
     if (compatible.some((a) => a.status === 'available'))
       return { waiting: true, reason: 'slot', detail: 'Every allowed login is running all it may' };

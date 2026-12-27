@@ -11467,7 +11467,7 @@ function statusTone(view) {
   const w = v.waitingFor;
   if (w?.kind === 'human') return w.reason === 'error' ? 'failed' : 'human';
   if (w?.kind === 'confirm') return 'human';
-  if (w?.kind === 'account') return accountWaitReason(w) === 'login' ? 'human' : 'waiting';
+  if (w?.kind === 'account') return accountWaitReason(w) === 'login' || accountWaitLive(w) ? 'human' : 'waiting';
   // A clock only when the label says what it waits for (stageLabel); a passing
   // wait inside a stage (an agent slot, CI) still reads as that stage, working.
   if (w?.kind === 'retry' || (v.stage === 'do' && PARKED_WAITS.has(w?.kind))) return 'waiting';
@@ -11590,7 +11590,11 @@ function taskLabel(view, needs = view?.needs) {
   const held = heldOnly(v, needs);
   if (held) Object.assign(first, { label: 'Authorizer deciding', tone: 'waiting', title: AUTHORIZER_DECIDING_TIP });
   // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
-  else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = 'Add or sign in to a login in Settings → Agents';
+  else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = accountWaitLive(w)
+    ? 'You’re in the middle of this, and every login it may use is out of quota. Add one in Settings → Agents, or it goes on when one resets'
+    : 'Add or sign in to a login in Settings → Agents';
+  // Its turn would have been held for higher-priority work, but continues what you are doing now.
+  else if (v.letThrough && v.agentTurn && v.status !== 'waiting' && !first.title) first.title = LET_THROUGH_TIPS[v.letThrough] || '';
   const parts = [first];
   const ask = held ? '' : needsLabel(needs);
   // A generic hold on a person that is really this ask says so; otherwise the
@@ -22599,6 +22603,13 @@ function waitingLabel(w) {
   }
 }
 
+/** A turn continuing a live flow that no login can run: every one it may use is out of quota (src/domain/account-wait.ts accountWaitLive). */
+const LIVE_QUOTA_DETAIL = 'Out of quota while you wait';
+function accountWaitLive(w) {
+  return (w?.kind == null || w.kind === 'account') && String(w?.detail || '').startsWith(LIVE_QUOTA_DETAIL);
+}
+/** Why a turn runs now although its quota was kept for higher-priority work (TaskView.letThrough, src/scheduling/live-flow.ts). */
+const LET_THROUGH_TIPS = { code: 'Running now: your code expires soon', device: 'Running now: it is using your browser or computer', answered: 'Running now: you just answered' };
 // Why a turn waits for a model login: the coordinator's reason, or, for a view
 // published before it gave one, what its detail says.
 // The same reading as src/domain/account-wait.ts (whose `login` puts the task in For me).
@@ -22660,7 +22671,10 @@ function waitingText(w) {
         if (w.untilReset || String(w.detail || '').startsWith('Held until a login resets'))
           return `Waiting for ${who ? `${/^[aeiou]/i.test(who) ? 'an' : 'a'} ${who}` : 'a model'} login${Number.isFinite(w.until) ? ` · ~${waitDeadline(w.until)}` : ''}`;
         return Number.isFinite(w.until) ? `Held for higher-priority work until ${waitDeadline(w.until)}` : 'Held for higher-priority work';
-      case 'quota': return `Waiting for ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
+      case 'quota':
+        // You are in the middle of it, and no login it may use has quota left.
+        if (accountWaitLive(w)) return `Out of ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
+        return `Waiting for ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
       case 'slot': return `Waiting for a free ${who ? `${who} ` : ''}login`;
       case 'planning': return who ? `Queued for ${who}` : 'Queued';
       case 'login': return (w.detail || '').startsWith("Couldn't read") ? 'Credential policy unreadable'

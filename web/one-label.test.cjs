@@ -34,8 +34,8 @@ const ctx = vm.createContext({
   taskRecord: () => undefined, safeHref: (href) => href,
   taskErrorHtml: (text) => `<div class="task-error">${text}<button data-fix>Retry</button></div>`, todoMarkdownHtml: (body) => `<div class="todo-md">${body}</div>`,
 });
-vm.runInContext([constant('PARKED_WAITS'), constant('URGENCY_LEVELS'),
-  ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou',
+vm.runInContext([constant('PARKED_WAITS'), constant('URGENCY_LEVELS'), constant('LIVE_QUOTA_DETAIL'), constant('LET_THROUGH_TIPS'),
+  ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'accountWaitLive', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou',
     'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'needsOnlyHtml', 'stageIndicator', 'stagePickerHtml', 'retireMove',
     'urgencyRank', 'urgencyChip', 'taskRow', 'askActionHtml', 'statusItemBodyHtml', 'conversationApprovalRequests', 'authorizerDecidedRows', 'askDecidable'].map(fn)].join('\n'), ctx);
 const labels = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
@@ -61,6 +61,8 @@ const WAITS = {
   'a sub-task': { status: 'waiting', waitingFor: { kind: 'subtask' } },
   'a login': { status: 'waiting', waitingFor: { kind: 'account', provider: 'claude', detail: 'Every allowed credential needs attention — sign in again or add one' } },
   'a quota': { status: 'waiting', waitingFor: { kind: 'account', provider: 'claude', reason: 'quota', earliestResetAt: UNTIL } },
+  'a live flow out of quota': { status: 'waiting', waitingFor: { kind: 'account', provider: 'claude', reason: 'quota', detail: 'Out of quota while you wait', earliestResetAt: UNTIL } },
+  'a let-through turn': { status: 'active', agentTurn: { turnId: 't', role: 'do', state: 'running' }, letThrough: 'device' },
   'a machine': { status: 'waiting', waitingFor: { kind: 'retry', summary: 'Waiting for a machine', detail: 'All 4 computers this organization may run at once are in use.', until: UNTIL } },
   'working': { status: 'active' },
   'landing': { stage: 'merge', status: 'active' },
@@ -87,6 +89,23 @@ test('a task\'s list row and its page\'s header say the same, for every wait and
       assert.equal(urgency(header), urgency(state), `${where}: the same urgency`);
     }
   }
+});
+
+test('a turn continuing what the person is doing says so: run at once, or out of quota and theirs to act on', () => {
+  const part = (v) => ctx.taskLabel({ stage: 'do', ...v }, {}).parts[0];
+  const now = Date.now();
+  const ordinary = part({ status: 'waiting', waitingFor: { kind: 'account', provider: 'claude', reason: 'quota', earliestResetAt: now + 3_600_000 } });
+  assert.equal(ordinary.tone, 'waiting');
+  assert.match(ordinary.label, /^Waiting for Claude quota until /);
+  const live = part({ status: 'waiting', waitingFor: { kind: 'account', provider: 'claude', reason: 'quota', detail: 'Out of quota while you wait', earliestResetAt: now + 3_600_000 } });
+  assert.equal(live.tone, 'human');
+  assert.match(live.label, /^Out of Claude quota until /);
+  assert.match(live.title, /middle of this.*Settings → Agents/);
+  const running = { status: 'active', agentTurn: { turnId: 't', role: 'do', state: 'running' } };
+  assert.equal(part({ ...running, letThrough: 'device' }).title, 'Running now: it is using your browser or computer');
+  assert.equal(part({ ...running, letThrough: 'code' }).title, 'Running now: your code expires soon');
+  assert.equal(part({ ...running, letThrough: 'answered' }).title, 'Running now: you just answered');
+  assert.ok(!part(running).title);
 });
 
 test('the label comes from open request records, never from an event count or an inbox row', () => {

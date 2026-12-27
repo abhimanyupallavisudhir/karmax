@@ -2505,6 +2505,9 @@ export interface TaskView {
   reviewerTask?: string;
   /** Live model-turn admission/execution state, separate from account leasing. */
   agentTurn?: { turnId: string; role: AgentRole; provider?: Provider; state: 'waiting-slot' | 'running' };
+  /** Its turn was let through the quota scheduler for the live flow it continues, which would otherwise have been
+   * held for higher-priority work (src/scheduling/live-flow.ts; read when the view is served, KarmaxApi.withLiveWait). */
+  letThrough?: 'code' | 'device' | 'answered';
   pointOfNoReturnPassed?: boolean;
   /** Authoritative lifecycle moves currently accepted by the platform. This is
    * enriched at the API edge because attempt commitment and terminal execution

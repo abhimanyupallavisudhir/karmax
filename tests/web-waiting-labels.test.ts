@@ -42,6 +42,9 @@ vm.runInContext(
     extractFunction('pendingCancellationView'),
     extractFunction('waitingLabel'),
     extractFunction('accountWaitReason'),
+    extractConst('LIVE_QUOTA_DETAIL'),
+    extractConst('LET_THROUGH_TIPS'),
+    extractFunction('accountWaitLive'),
     extractFunction('machineWhy'),
     extractFunction('waitingText'),
     extractFunction('waitDeadline'),
@@ -316,6 +319,8 @@ describe('waiting labels in task summaries', () => {
     const reset = Date.now() + 3_600_000;
     const label = (waitingFor: Record<string, unknown>) => waitingText({ kind: 'account', provider: 'claude', ...waitingFor });
     expect(label({ reason: 'quota', earliestResetAt: reset })).toBe(`Waiting for Claude quota until ${waitDeadline(reset)}`);
+    // A turn continuing a person's live flow that no login can run says so (wiki features/live-flows).
+    expect(label({ reason: 'quota', detail: 'Out of quota while you wait', earliestResetAt: reset })).toMatch(/^Out of Claude quota until /);
     expect(label({ reason: 'quota' })).toBe('Waiting for Claude quota');
     expect(waitingText({ kind: 'account', provider: 'codex', reason: 'quota' })).toBe('Waiting for Codex quota');
     expect(label({ reason: 'held', until: reset })).toBe(`Held for higher-priority work until ${waitDeadline(reset)}`);

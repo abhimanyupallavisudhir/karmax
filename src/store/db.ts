@@ -34,7 +34,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
 import { alerts, askFirstLine, askReachNoticeKey, askRingKey, missedAlertKey, missedAlertPrefix, readMissedAlert, ringTime, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
-import { accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
+import { accountWaitLive, accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
 import { activeHold, AUTHORIZER_HOLD_MS, heldForAuthorizer, holdRelease, readRequestHold, requestHoldKey, requestHoldPrefix, type HoldRelease } from '../domain/authorizer-hold.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
 import { credentialIds, taskSelectionTimes, decayVaultUsage, type VaultSelectionUsage, type VaultUsage } from '../util/vault-usage.js';
@@ -8276,6 +8276,12 @@ export class Store {
 
   /** A live task's open asks, as its Status card derives them (memoized while their inputs are unchanged). */
   private async openAsks(taskId: string): Promise<{ asks: TodoAsk[]; wait?: TaskView['waitingFor']; parentTaskId?: string } | undefined> {
+    const derived = await this.derivedAsks(taskId);
+    return derived && { ...derived, asks: derived.asks.filter(askOpen) };
+  }
+
+  /** A live task's asks, open or not, as its Status card derives them (memoized while their inputs are unchanged). */
+  async derivedAsks(taskId: string): Promise<{ asks: TodoAsk[]; wait?: TaskView['waitingFor']; parentTaskId?: string } | undefined> {
     // Every input but the conversation is read first, and the conversation only when one changed: an
     // answer, a withdrawal or a "Not now" changes no lifecycle state, so the key holds all of them, and
     // reading it costs a few small reads where the derivation parses the whole
@@ -8307,14 +8313,14 @@ export class Store {
     const openFrom = readAsksOpenFrom(record);
     const asks = withDismissals(conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
       { closed: readAskClosures(record), answeringTasks, ...(openFrom !== undefined ? { openFrom } : {}) }),
-      readAskDismissals(parse(dismissals)).items).filter(askOpen);
+      readAskDismissals(parse(dismissals)).items);
     // A few hundred tasks with an ask open at once at most; the oldest entry goes first.
     this.personAsksMemo.delete(taskId);
     this.personAsksMemo.set(taskId, { key, asks });
     if (this.personAsksMemo.size > 512) this.personAsksMemo.delete(this.personAsksMemo.keys().next().value!);
     return { asks, wait: status.waitingFor, ...(parentTaskId ? { parentTaskId } : {}) };
   }
-  /** openAsks' last derivation per task, and the inputs it was derived from. */
+  /** derivedAsks' last derivation per task, and the inputs it was derived from. */
   private readonly personAsksMemo = new Map<string, { key: string; asks: TodoAsk[] }>();
 
   /**
@@ -8611,7 +8617,10 @@ export class Store {
       // Parked on a request only its Authorizer was asked, while it decides (#1563): held as the request is.
       if (kind === 'escalated') heldUntil = (await this.taskHoldUntil(task.id, ev.ts));
     } else if (loginWait) {
-      kind = 'escalated'; actionable = true; alertDelayMs = LOGIN_WAIT_ALERT_DELAY_MS;
+      // A live flow held up by spent quota (accountWaitLive) rings at once: the person is in the middle of it.
+      kind = 'escalated'; actionable = true;
+      alertDelayMs = accountWaitLive({ detail: typeof ev.payload.waitingDetail === 'string' ? ev.payload.waitingDetail : undefined })
+        ? 0 : LOGIN_WAIT_ALERT_DELAY_MS;
       users = (await this.humanAudience(task.id, [...LOGIN_WAIT_AUDIENCE]));
     } else if (finished) {
       kind = 'update';

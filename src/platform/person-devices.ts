@@ -20,6 +20,7 @@
  * browser waiters too, so none written before this is lost.
  */
 import type { Store } from '../store/db.js';
+import { markPersonDeviceUse } from '../scheduling/live-flow.js';
 import { randomUUID } from 'node:crypto';
 import {
   DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_WAIT_KEPT_MS, accountSelector, cliVersionOfRelay, parseRelayVersion, deviceAskedText, deviceAsideText, deviceBackText, deviceCause,
@@ -580,6 +581,8 @@ export class PersonDevices {
   private async wakeClaimed(row: WaiterRow, text: string): Promise<boolean> {
     try {
       await this.deps.wake(row.taskId, text);
+      // The device it waited for is back: the turn this wakes continues the flow on it (src/scheduling/live-flow.ts).
+      await markPersonDeviceUse(this.deps.store, row.taskId, row.kind, this.now()).catch(() => undefined);
       return true;
     } catch (error) {
       console.warn(`[devices] could not wake ${row.taskId}; kept for the next sweep:`, (error as Error)?.message ?? error);
