@@ -110,5 +110,7 @@ const resourceFetch = guardedFetch(true, 65_000, RESOURCE_WIRE_MAX_BYTES);
 export const publicSlowFetch = guardedFetch(false, 60_000);
 /** The same guard for a single model completion, which can take a minute. */
 export const publicModelFetch = guardedFetch(false, 90_000);
+/** A form's picture or clip at an https address, fetched once when the form is asked (FORM_MEDIA_BYTES). */
+export const publicMediaFetch = guardedFetch(false, 30_000, 25 * 1024 * 1024);
 /** A public conversation share: as large as an uploaded conversation (MAX_CONVERSATION_IMPORT_BYTES). */
 export const publicShareFetch = guardedFetch(false, 30_000, 20 * 1024 * 1024);

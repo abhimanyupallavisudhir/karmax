@@ -36,7 +36,7 @@ export const PERSONAL_HELP = `  personal [list]                        Your own 
   personal cards share <id> [--visible org|private] [--unshare <user id>]
   personal cards limit <id> <amount>     Change your budget for it
   personal cards rm <id>                 Remove it; tasks using it lose it at once
-  personal cards approve|deny <payment request id> [--always]   Decide a payment someone's task asks of your card
+  personal cards approve|deny <payment request id> [--always]   Decide a payment someone's task asks of your card (in your browser)
 `;
 
 interface PersonalApp { id: string; label: string; toolkit: string; mcp?: { url: string }; status: string; organizationId: string; organizationName: string;

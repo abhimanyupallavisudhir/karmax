@@ -42,7 +42,9 @@ export function vaultVapidKeys(broker: CredentialBroker): () => Promise<VapidKey
  */
 export interface PushMessage { title: string; body: string; url: string; tag: string; urgency: InboxItem['urgency']; renotify?: boolean; id?: string;
   /** The ask (its inbox row's id): the service worker's receipts name it (src/domain/alert-receipts.ts). */
-  ask?: string }
+  ask?: string;
+  /** The question's first picture (a signed URL on the user-content origin): Web Push's and Android's big picture. */
+  image?: string }
 export interface PushClose { close: string; id?: string }
 
 /** Where a ring opens: the task's Status tab, on the ask (`?item=` a request id) when it is one. */
@@ -71,6 +73,7 @@ export function pushMessage(envelope: DeliveryEnvelope, context: {
     tag: pushTag(inbox.taskId),
     urgency: inbox.urgency,
     ask: inbox.id,
+    ...(envelope.image ? { image: envelope.image.url } : {}),
     ...(context.renotify ? { renotify: true } : {}),
   };
 }
@@ -81,7 +84,8 @@ export function pushMessage(envelope: DeliveryEnvelope, context: {
  * page signed in to another account answers with "open it in that account's window".
  */
 export function linkedPushMessage(message: PushMessage, owner: { id: string; name?: string }): PushMessage {
-  return { ...message, body: `For ${owner.name || 'your other account'}`, url: withAccount(message.url, owner.id) };
+  const { image: _image, ...words } = message;
+  return { ...words, body: `For ${owner.name || 'your other account'}`, url: withAccount(message.url, owner.id) };
 }
 
 

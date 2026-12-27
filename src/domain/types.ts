@@ -1761,6 +1761,12 @@ export interface FileRef {
    * into a world by themselves; the agent fetches it with `tavya-data get <path>`.
    */
   data?: import('./message-attachments.js').DataFileLocation;
+  /**
+   * A form's answer this file is (wiki features/form-media § Answers): the
+   * asking message and form, `<message>-<n>`. It is put in the task's world at
+   * `.karmax-injection/answers/<answer>/<name>` instead of with other attachments.
+   */
+  answer?: string;
 }
 
 export interface Message {

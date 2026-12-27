@@ -98,7 +98,9 @@ describe('a card’s note and “Only these merchants” (wiki features/payments
 });
 
 describe('tavya personal cards (the CLI signed in as the person)', () => {
-  it('adds, lists, shares, limits and removes their own cards, and decides a payment asked of one', async () => {
+  // #1816: a token decides nothing — the CLI lists, narrows and removes; adding, widening, raising and
+  // approving are the person's, in their browser, and the CLI says where.
+  it('lists, narrows and removes their own cards; adding, widening, raising and approving send them to the browser', async () => {
     const { access_token: token } = await f.deviceLogin();
     const tavya = (args: string[], input?: string) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
       const child = spawn(process.execPath, [path.resolve('bin/tavya.js'), ...args], {
@@ -109,24 +111,34 @@ describe('tavya personal cards (the CLI signed in as the person)', () => {
       child.on('close', (code) => resolve({ code: code ?? 1, stdout, stderr }));
       child.stdin.end(input ?? '');
     });
-    const added = await tavya(['personal', 'cards', 'add', 'Travel', '--limit', '50', '--private', '--json'], '4242 4242 4242 4242'.replace(/ /g, '') + ' 123 12/2035\n');
-    expect(added.code, added.stderr).toBe(0);
-    const card = JSON.parse(added.stdout);
-    expect(card).toMatchObject({ label: 'Travel', cap: 5_000, last4: '4242', sharing: { visibility: 'private' } });
+    const inBrowser = (run: { code: number; stderr: string }, where: string) => {
+      expect(run.code).toBe(1);
+      expect(run.stderr).toMatch(/from tavya in your browser/);
+      expect(run.stderr).toContain(`Decide it at ${f.g.url}${where}`);
+    };
+    inBrowser(await tavya(['personal', 'cards', 'add', 'Travel', '--limit', '50', '--private', '--json'], '4242424242424242 123 12/2035\n'), '/profile');
+    const created = await f.call('POST', '/api/user/cards', { cookie: f.cookie }, { label: 'Travel', cap: 5_000, details: TEST_CARD, sharing: { visibility: 'private' } });
+    expect(created.status, JSON.stringify(created.body)).toBe(200);
+    const card = created.body;
     expect((await tavya(['personal', 'cards'])).stdout).toMatch(/Travel\s+•••• 4242\s+50\.00 USD\s+50\.00 USD\s+only mine/);
-    expect((await tavya(['personal', 'cards', 'share', card.id, '--visible', 'org'])).stdout).toMatch(/visible to your organizations/);
-    expect((await tavya(['personal', 'cards', 'limit', card.id, '80'])).stdout).toMatch(/limit 80\.00 USD, 80\.00 USD left/);
+    inBrowser(await tavya(['personal', 'cards', 'share', card.id, '--visible', 'org']), '/profile');
+    inBrowser(await tavya(['personal', 'cards', 'limit', card.id, '80']), '/profile');
+    expect((await tavya(['personal', 'cards', 'limit', card.id, '40'])).stdout).toMatch(/limit 40\.00 USD, 40\.00 USD left/);
+    expect((await f.call('PATCH', `/api/user/cards/${card.id}`, { cookie: f.cookie }, { cap: 8_000, sharing: { visibility: 'organization' } })).status).toBe(200);
 
-    // One of Ada's own tasks asks (her tasks ask, as she chose); she approves from the CLI.
+    // One of Ada's own tasks asks (her tasks ask, as she chose); the CLI sends her to the task to approve it.
     const work = await f.g.store.createTask({ projectId: f.site.id, title: 'Buy', workflow: 'just-do', workflowVersion: '1',
       createdBy: { kind: 'user', userId: f.user.id }, params: { prompt: '', paymentPolicy: { cardIds: [], budget: 100_000, currency: 'usd' },
         _authorization: { capabilities: ['use-card:*'] } } });
     const asked = await new BudgetService(f.g.store, registry).request({ projectId: f.site.id, taskId: work.id, organizationId: f.organization.id,
       capabilities: ['use-card:*'] }, { amount: 1_000, why: 'tickets', cardName: 'Travel' });
     expect(asked).toMatchObject({ status: 'needs_approval', ownerUserId: f.user.id });
-    const approved = await tavya(['personal', 'cards', 'approve', asked.requestId!]);
-    expect(approved.code, approved.stderr).toBe(0);
-    expect(approved.stdout).toMatch(/Approved/);
+    const refused = await tavya(['personal', 'cards', 'approve', asked.requestId!]);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain(`Decide it at ${f.g.url}/`);
+    expect((await f.g.store.getPaymentSpendRequest(asked.requestId!)).status).toBe('pending_approval');
+    const approved = await f.call('POST', `/api/payments/requests/${asked.requestId}/approve`, { cookie: f.cookie }, {});
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
     expect((await f.g.store.getPaymentSpendRequest(asked.requestId!)).status).toBe('settled');
 
     expect((await tavya(['personal', 'cards', 'rm', card.id])).code).toBe(0);

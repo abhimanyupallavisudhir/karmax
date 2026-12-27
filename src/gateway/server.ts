@@ -1,3 +1,4 @@
+import { acceptsSniffed, sniffMedia } from '../domain/media-sniff.js';
 import { loopbackPorts } from '../domain/loopback.js';
 import { sharedSiteRefusal } from '../domain/site-domains.js';
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
@@ -12,7 +13,8 @@ import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitC
 import { setZeroDataRetention, zeroDataRetention } from '../agent/openrouter-routing.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { coordinatorRoleKind, ensureCeo, projectCeo, recordedCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
-import { taskPath } from '../domain/console-links.js';
+import { consoleOrigin, taskPath } from '../domain/console-links.js';
+import { ASK_IMAGE_URL_TTL_MS } from '../store/form-media.js';
 import { parseAlertReceipts } from '../domain/alert-receipts.js';
 import { inboxItemPath } from '../collaboration/delivery.js';
 import { FRESH_SIGN_IN_MS, withAccount } from '../domain/account-links.js';
@@ -283,8 +285,9 @@ import { AutomationTips, type TipPlace } from '../platform/automation-tips.js';
 import { isTipEvent, isTipKind, isTipLink, TIP_EVENTS, TIP_KINDS, type TipLink } from '../domain/automation-tips.js';
 import { agentOnlyRoute, organizationJudgeReaching, projectJudge } from '../platform/judge.js';
 import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
-import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
-  resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
+import { actorPrincipal, identityAuditDetail, onlyYouText, personDecides, requireHumanSubject, requireInteractiveHuman,
+  requirePersonDecides, resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
+import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, decideAsAgentText, decisionRouteOf, undecidingPerson } from '../platform/authz/presence.js';
 import { DEFAULT_EXPLANATION_SETTINGS, explanationProvider, knownProviderEndpoint, normalizeExplanationSettings,
   requestExplanation, type ExplanationSettings } from '../agent/explanation.js';
 import { avatarAllows, avatarCallableBy } from '../platform/avatars.js';
@@ -1245,6 +1248,8 @@ export class Gateway {
   private sessions = new Map<string, Session>();
   /** Each request's response, so a session renewed while authenticating it can send its cookie (identitySession). */
   private readonly responses = new WeakMap<http.IncomingMessage, http.ServerResponse>();
+  /** An agent behind a request (#1816): a token an agent made for its person, an MCP client, or its own; told how to decide instead. */
+  private readonly agentCallers = new WeakMap<http.ServerResponse, { mintedBy?: string; mcp?: boolean; own?: boolean }>();
   /** The time zone each person's pages last reported (quiet hours): written only when it changes. */
   private knownTimeZones = new Map<string, string>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
@@ -1950,8 +1955,23 @@ export class Gateway {
    * copy when it has one, and the type it will be served as, which decides
    * how the viewer presents it.
    */
-  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined) {
-    if (/^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
+  /**
+   * A notification's picture of the question it asks (wiki features/form-media § Notifications): the saved
+   * copy's URL, signed for ASK_IMAGE_URL_TTL_MS so a mail client that loads it a day later still can; absolute.
+   */
+  async askImageUrl(taskId: string, artifactId: string): Promise<{ url: string; mediaType: string } | undefined> {
+    const saved = await this.deps.store.getPromotedArtifact(artifactId);
+    if (!saved || saved.taskId !== taskId || !saved.mediaType.startsWith('image/')) return undefined;
+    // A console with no public address is reached where it listens, as its own links are (start()).
+    const origin = consoleOrigin() || this.loopbackUrl;
+    if (!origin) return undefined;
+    const answer = await this.openActionAnswer(taskId, saved.name, saved, ASK_IMAGE_URL_TTL_MS);
+    return { url: new URL(answer.url, origin).toString(), mediaType: saved.mediaType };
+  }
+
+  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined, ttlMs = ArtifactUrls.TTL_MS) {
+    // A web address is a link, unless tavya saved its copy (a form's picture: wiki features/form-media § Media).
+    if (!saved && /^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
     const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
     const mediaType = untrustedContentHeaders(saved?.mediaType
       ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
@@ -1963,9 +1983,9 @@ export class Gateway {
     const signed = edge && saved && headers
       ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
         type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
-        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
+        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ttlMs }, edge.key)}/${encodeURIComponent(name)}`
       : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
-        ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
+        ...(saved ? { artifact: saved.id } : {}) }, Date.now(), ttlMs)}/${encodeURIComponent(name)}`;
     return { kind: 'open' as const, url: signed, external: false, name, mediaType,
       ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) };
   }
@@ -3816,6 +3836,20 @@ export class Gateway {
     let authRecord = (await this.deps.tokens.verify(token));
     if (!authRecord) return this.json(res, 401, { error: 'unauthorized' });
     let callerIdentity = resolveCallerIdentity(authRecord, session.userId);
+    const grant = session.appGrant;
+    if (grant?.createdBy?.kind === 'agent' || grant?.kind === 'mcp')
+      this.agentCallers.set(res, grant.createdBy?.kind === 'agent' ? { mintedBy: grant.createdBy.principal } : { mcp: true });
+    else if (callerIdentity.actor.kind === 'task-agent') this.agentCallers.set(res, { own: true });
+    // What only a person decides, a token standing for them (the CLI, an MCP client, a personal token an agent
+    // made) never does: refused before any handler, with the page where they decide it (presence.ts, #1816).
+    if (callerIdentity.actor.kind === 'interactive-human' && !personDecides(callerIdentity)) {
+      const decisionRoute = decisionRouteOf(method, p);
+      if (decisionRoute) {
+        (await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'http.denied.decide-in-browser', auditScope,
+          { path: p, method, decision: decisionRoute.family, ...identityAuditDetail(callerIdentity), ...this.requestOrigin(req, session) }));
+        return this.json(res, 403, { error: DECIDE_IN_BROWSER_TEXT, code: DECIDE_IN_BROWSER, url: await this.decidePlace(req, p, requestedScope) });
+      }
+    }
     const organizationResource = p.match(/^\/api\/organizations\/([^/]+)\/(accounts|git-profiles|credentials|workflows)(\/.*)?$/);
     // The legacy un-namespaced aliases (`/api/accounts`, `/api/git-profiles`,
     // `/api/credentials`) carry no organization, and `requestScope` derives none
@@ -4173,8 +4207,8 @@ export class Gateway {
         return this.json(res, 200, await api.pendingChatLink(token, url.searchParams.get('t') ?? ''));
       }
       if (p === '/api/chat-links' && method === 'POST') {
-        // A live session: a browser API token alone is not the person.
-        requireInteractiveHuman(callerIdentity);
+        // The person in their browser: a token alone is not the person, and a linked chat account acts as them (#1816).
+        requirePersonDecides(callerIdentity, 'link a chat account to yours');
         const b = await this.body(req);
         return this.json(res, 201, await api.linkChatAccount(token, String(b.t ?? '')));
       }
@@ -6535,7 +6569,19 @@ export class Gateway {
           const data = await this.rawBody(req, MAX_FILE_BYTES);
           let name = 'attachment';
           try { name = decodeURIComponent(String(req.headers['x-file-name'] || name)); } catch { /* use default */ }
-          const ref = this.attachments.putFile(data, name, String(req.headers['content-type'] ?? ''));
+          // A form's answer (a photo, a file, a recording: wiki features/form-media § Answers) is typed by
+          // its bytes, never by its name or the browser's word, and refused if it is not what the field takes.
+          const accept = typeof req.headers['x-file-accept'] === 'string' ? req.headers['x-file-accept'] : undefined;
+          let declared = String(req.headers['content-type'] ?? '');
+          if (accept !== undefined) {
+            if (!['image', 'video', 'audio', 'pdf', 'any'].includes(accept)) return this.json(res, 400, { error: 'x-file-accept: image, video, audio, pdf or any' });
+            const sniffed = sniffMedia(data.subarray(0, 4096));
+            if (!acceptsSniffed(accept, sniffed))
+              return this.json(res, 415, { error: `This is not ${accept === 'image' ? 'a photo' : accept === 'pdf' ? 'a PDF' : `${accept === 'audio' ? 'an' : 'a'} ${accept} file`}` });
+            declared = sniffed.mediaType;
+            if (sniffed.ext) name = `${name.replace(/\.[A-Za-z0-9]{1,8}$/, '')}.${sniffed.ext}`;
+          }
+          const ref = this.attachments.putFile(data, name, declared);
           (await store.grantAttachment(ref.id, requestedScope.projectId));
           return this.json(res, 200, ref);
         } catch (error) {
@@ -8789,8 +8835,8 @@ export class Gateway {
           const content = b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined;
           const verb = elicitationMatch[3] ? 'dismiss' as const : !b.action || b.action === 'accept' ? 'approve' as const : 'deny' as const;
           try {
-            // A person decides only from a live session of one of the people it asks (an identity requirement, not authority).
-            const subject = agentReader ? undefined : requireInteractiveHuman(callerIdentity);
+            // A person decides only from their browser, as one of the people it asks (an identity requirement, not authority; #1816).
+            const subject = agentReader ? undefined : requirePersonDecides(callerIdentity, 'answer this');
             const record = await service.get(task.id, elicitationId);
             if (!record) return this.json(res, 404, { error: 'Request not found' });
             if (!agentReader && record.status !== 'open')
@@ -11357,7 +11403,7 @@ export class Gateway {
               // Loosening it is a person's choice: an agent may make an account more careful, never less.
               if (loosens(current.policy, policy) && (callerTaskId || authRecord.kind !== 'human'))
                 return this.json(res, 403, { error: `Only a person can make ${c.label} ask less (from "${ELICITATION_POLICY_LABELS[current.policy]}" to "${ELICITATION_POLICY_LABELS[policy]}"); an agent may only make it ask more.` });
-              if (loosens(current.policy, policy)) requireInteractiveHuman(callerIdentity);
+              if (loosens(current.policy, policy)) requirePersonDecides(callerIdentity, `make ${c.label} ask less`);
               const by = callerTaskId ? decidingPrincipal(authRecord) : `user:${ownerId}`;
               return this.json(res, 200, view(await setElicitationPolicy(store, { connectionId: c.id, organizationId: org, policy: policy, by, from: current.policy })));
             }
@@ -12665,8 +12711,9 @@ export class Gateway {
           const merchantLock = normalizeMerchantLock(b.merchantLock);
           const note = normalizeCardNote(b.note);
           // A note is read as its writer's own words: only a person writes one (wiki features/payments § Card notes).
-          const writer = callerIdentity.actor.kind === 'interactive-human' ? callerIdentity.actor.userId : undefined;
-          if (note && !writer) return this.json(res, 403, { error: 'Only a person can write a card’s note, from their own session or the CLI; an agent acting for them cannot.' });
+          // An Authorizer reads it as the person's own instructions (#1816): only their browser writes one.
+          const writer = personDecides(callerIdentity) && callerIdentity.actor.kind === 'interactive-human' ? callerIdentity.actor.userId : undefined;
+          if (note && !writer) return this.json(res, 403, { error: 'Only a person can write a card’s note, from tavya in their browser; a token or an agent acting for them can’t.', code: DECIDE_IN_BROWSER });
           const card = await provider.provisionCard({
             scope: b.scope === 'project' ? 'project' : 'organization',
             scopeId: b.scope === 'project' ? b.projectId : cardOrg,
@@ -13565,6 +13612,8 @@ export class Gateway {
       if (e instanceof CapabilityError) void this.requestAuditors.get(req)?.(e).catch(() => { /* the answer matters more than its record */ });
       if (declared && !(e instanceof URIError)) return this.json(res, declared, { error: (e as Error).message,
         ...(code ? { code: String(code) } : {}), ...(e instanceof AuthorizationGrantError ? e.gap : {}),
+        // A decision a token may not take: where the person takes it, in their browser (the CLI opens it).
+        ...(code === DECIDE_IN_BROWSER ? { url: await this.decidePlace(req, p, await this.requestScope(p, url).catch(() => ({}))) } : {}),
         // The capability refused, as an agent asks for it (request_permission); the words are for people.
         ...(e instanceof CapabilityError && e.missing ? { missing: e.missing } : {}),
         // A start refused because the computer now costs more: the new quote, to show.
@@ -15029,7 +15078,7 @@ export class Gateway {
   /**
    * Approve or deny a waiting spend as `caller`. An organization's or a
    * project's card is decided with `payment:write` there; a person's only by
-   * its owner — their own session or app grant — or the Authorizer they chose
+   * its owner — in their own browser, never a token (#1816) — or the Authorizer they chose
    * for it, never organization authority (wiki features/personal-items §
    * Cards); the asking task's parent may still decline it. `always` (a
    * person's card) lets the asking task's person pay with it from now on.
@@ -15157,8 +15206,8 @@ export class Gateway {
    * "Approve all I hold" (wiki features/task-authorizer):
    * - `GET /api/user/auto-approve`: per organization of yours, whether you
    *   turned it on and whether the organization allows it;
-   * - `PUT /api/user/auto-approve {organizationId, enabled}`: only you, from
-   *   your own session or the CLI — never an agent acting for you, never an
+   * - `PUT /api/user/auto-approve {organizationId, enabled}`: only you; on only from
+   *   your browser (a token may turn it off) — never an agent acting for you, never an
    *   administrator; refused while the organization disallows it;
    * - `GET /api/user/auto-approvals?organizationId=`: what it approved for you,
    *   newest first, each with Revoke;
@@ -15177,9 +15226,9 @@ export class Gateway {
       if (method === 'PUT') {
         const body = await this.body(req);
         if (typeof body.allowed !== 'boolean') return this.json(res, 400, { error: 'allowed must be true or false' });
-        // An agent may only turn it off (a tightening).
-        if (body.allowed && identity.actor.kind !== 'interactive-human')
-          return this.json(res, 403, { error: 'Only a person can allow automatic approvals, from their own session; an agent may only turn them off.' });
+        // Only a person in their browser turns it on (#1816); a token or an agent may only turn it off (a tightening).
+        if (body.allowed && !personDecides(identity))
+          return this.json(res, 403, { error: onlyYouText('allow automatic approvals'), code: DECIDE_IN_BROWSER });
         await setOrganizationAutoApprove(store, organizationId, body.allowed, actorPrincipal(identity.actor));
       } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
       return this.json(res, 200, { allowed: await organizationAllowsAutoApprove(store, organizationId),
@@ -15215,10 +15264,12 @@ export class Gateway {
       return this.json(res, 200, { organizations });
     }
     if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/user/auto-approve' });
-    // Only the person, signed in themselves: never an agent acting for them, never someone for them.
+    // Only the person, signed in themselves: never an agent acting for them, never someone for them; turning it on, only
+    // in their browser (a token, which an agent can hold, may turn it off: a tightening; #1816).
     if (identity.actor.kind !== 'interactive-human')
-      return this.json(res, 403, { error: 'Only you can turn this on or off, from your own session or the CLI; an agent acting for you cannot.' });
+      return this.json(res, 403, { error: 'Only you can turn this on or off; an agent acting for you can’t.' });
     const body = await this.body(req);
+    if (body.enabled === true && !personDecides(identity)) return this.json(res, 403, { error: onlyYouText('turn this on'), code: DECIDE_IN_BROWSER });
     if (typeof body.organizationId !== 'string' || typeof body.enabled !== 'boolean')
       return this.json(res, 400, { error: 'organizationId and enabled (true or false) required' });
     if (!(await store.hasOrganizationMembershipAsync(body.organizationId, userId))) return this.json(res, 404, { error: 'not a member of that organization' });
@@ -15276,7 +15327,10 @@ export class Gateway {
     if (!byRequester) {
       // A person's card: its owner themself (never an agent acting for them: only they read their statement).
       const decider = card?.scope === 'user' ? await this.authz.principalOf(caller, token) : undefined;
-      const may = card?.scope === 'user' ? decider?.kind === 'person' && decider.id === `user:${card.scopeId}`
+      // Their browser, never a token standing for them (#1816); a person's token may not use payment:write here either.
+      const asPerson = await this.authz.principalOf(caller, token);
+      if (undecidingPerson(asPerson)) return { status: 403, body: { error: DECIDE_IN_BROWSER_TEXT, code: DECIDE_IN_BROWSER } };
+      const may = card?.scope === 'user' ? decider?.kind === 'person' && decider.decides === true && decider.id === `user:${card.scopeId}`
         : (await this.authz.check(token, 'payment:write', { projectId: request.projectId, organizationId: request.organizationId })).ok;
       if (!may) return { status: 403, body: { error: card?.scope === 'user' ? 'Only the card’s owner may say whether it was charged.'
         : 'Releasing a payment needs payment:write over its project.' } };
@@ -15411,7 +15465,7 @@ export class Gateway {
     const store = this.deps.store;
     const relays = await import('../platform/relays.js');
     const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : error instanceof CapabilityError ? 403 : 400,
-      { error: error instanceof Error ? error.message : String(error) });
+      { error: error instanceof Error ? error.message : String(error), ...(error instanceof CapabilityError && error.code === DECIDE_IN_BROWSER ? { code: error.code } : {}) });
     const orgSettings = p.match(/^\/api\/organizations\/([^/]+)\/relay-settings$/);
     if (orgSettings) {
       const organizationId = orgSettings[1]!;
@@ -15468,7 +15522,7 @@ export class Gateway {
     catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
     if (method === 'PATCH') {
       const body = await this.body(req);
-      try { await relays.saveRelaySharing(store, userId, body.sharing, { person: identity.actor.kind === 'interactive-human', by: actorPrincipal(identity.actor) }); }
+      try { await relays.saveRelaySharing(store, userId, body.sharing, { person: personDecides(identity), by: actorPrincipal(identity.actor) }); }
       catch (error) { return failed(error); }
       await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: 'relay.sharing-updated', detail: { owner: userId } });
       void this.relayHub?.recheckAll();
@@ -15549,11 +15603,12 @@ export class Gateway {
       if ((note ?? '') !== (card.note ?? '').trim()) patch.note = note;
     }
     if (body.merchantLock !== undefined) patch.merchantLock = normalizeMerchantLock(body.merchantLock);
-    const person = identity.actor.kind === 'interactive-human' ? identity.actor.userId : undefined;
+    // The person in their browser (#1816): a token or an agent acting for them may only tighten a card's rules.
+    const person = personDecides(identity) && identity.actor.kind === 'interactive-human' ? identity.actor.userId : undefined;
     if (!person) {
       const refused = agentCardRulesRefusal(card, patch);
-      if (refused) return { refused: yours ? `Only you can ${refused}, from your own session or the CLI; an agent acting for you cannot.`
-        : `Only a person can ${refused}, from their own session or the CLI; an agent acting for them cannot.` };
+      if (refused) return { refused: yours ? onlyYouText(refused)
+        : `Only a person can ${refused}, from tavya in their browser; a token or an agent acting for them can’t.` };
     }
     if (patch.note !== undefined && person) patch.noteBy = `user:${person}`;
     return { patch, changed: Object.keys(patch).filter((key) => key !== 'noteBy') };
@@ -15573,8 +15628,9 @@ export class Gateway {
     catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
     if (!this.deps.paymentRegistry) return this.json(res, 400, { error: 'no payment provider configured' });
     const { normalizeCardNote, normalizeMerchantLock } = await import('../domain/card-rules.js');
-    const interactive = identity.actor.kind === 'interactive-human';
-    const onlyYou = (what: string) => this.json(res, 403, { error: `Only you can ${what}, from your own session or the CLI; an agent acting for you cannot.` });
+    // The person in their browser (#1816); a token (the CLI) or an agent acting for them may only narrow.
+    const interactive = personDecides(identity);
+    const onlyYou = (what: string) => this.json(res, 403, { error: onlyYouText(what), code: DECIDE_IN_BROWSER });
     const { PersonalCards } = await import('../autonomy/personal-cards.js');
     const cards = new PersonalCards(store, this.deps.paymentRegistry);
     const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: actorPrincipal(identity.actor), action, detail: { ...detail, owner: userId } });
@@ -15634,8 +15690,9 @@ export class Gateway {
     let userId: string;
     try { userId = requireHumanSubject(identity).userId; }
     catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
-    const interactive = identity.actor.kind === 'interactive-human';
-    const onlyYou = (what: string) => this.json(res, 403, { error: `Only you can ${what}, from your own session or the CLI; an agent acting for you cannot.` });
+    // The person in their browser (#1816); a token (the CLI) or an agent acting for them may only narrow.
+    const interactive = personDecides(identity);
+    const onlyYou = (what: string) => this.json(res, 403, { error: onlyYouText(what), code: DECIDE_IN_BROWSER });
     if (!match) {
       if (method === 'GET') {
         const organizations = [];
@@ -15751,10 +15808,10 @@ export class Gateway {
     let sharing;
     try { sharing = normalizeSharing(b.sharing, was); }
     catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-    const interactive = identity.actor.kind === 'interactive-human';
+    const interactive = personDecides(identity);
     const widens = widensSharing(was, sharing);
     if (widens && !interactive)
-      return this.json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` });
+      return this.json(res, 403, { error: onlyYouText(widens), code: DECIDE_IN_BROWSER });
     await service.setSharing(prior.organizationId, id, userId, sharing);
     return this.json(res, 200, await shown((await service.personalAccounts(userId)).find((c) => c.id === id)!));
   }
@@ -15791,7 +15848,7 @@ export class Gateway {
   /**
    * `/api/user/password-managers[/:id[/items]]`: the password managers a
    * person linked (password-managers.ts). Linking hands tavya a token to their
-   * vault, so only they do it (their session or the CLI); an agent acting for
+   * vault, so only they do it (in their browser, #1816); a token or an agent acting for
    * them may list, browse (metadata only) and unlink.
    */
   private async personalManagersRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL,
@@ -15806,8 +15863,8 @@ export class Gateway {
     if (!managerId) {
       if (method === 'GET') return this.json(res, 200, (await listManagers(store, { userId })).map(managerView));
       if (method !== 'POST') return this.json(res, 405, { error: 'GET or POST /api/user/password-managers' });
-      if (identity.actor.kind !== 'interactive-human')
-        return this.json(res, 403, { error: 'Only you can link a password manager, from your own session or the CLI; an agent acting for you cannot.' });
+      if (!personDecides(identity))
+        return this.json(res, 403, { error: onlyYouText('link a password manager'), code: DECIDE_IN_BROWSER });
       const b = await this.body(req);
       const link = await linkManager(store, this.deps.broker, { kind: b.kind, label: b.label, token: b.token, bitwarden: b.bitwarden, principal, owner: { userId } });
       return this.json(res, 200, managerView(link));
@@ -18156,6 +18213,21 @@ export class Gateway {
    * The routes that read an organization's requests say which (`?organizationId=`);
    * a spend and a relay request are found by id.
    */
+  /**
+   * Where a person decides what a token was refused (presence.ts, #1816): the page of the task that asks
+   * (its Status card shows the request), their Profile for their own items and settings, else their Inbox.
+   */
+  private async decidePlace(req: http.IncomingMessage, pathname: string, scope: { taskId?: string; projectId?: string; organizationId?: string }): Promise<string> {
+    const origin = this.publicUrl(req);
+    if (pathname.startsWith('/api/user/')) return `${origin}/profile`;
+    const taskId = scope.taskId ?? pathname.match(/^\/api\/tasks\/([^/]+)\//)?.[1];
+    const task = taskId ? await this.deps.store.getTask(decodeURIComponent(taskId)).catch(() => undefined) : undefined;
+    const project = task ? await this.deps.store.getProject(task.projectId).catch(() => undefined) : undefined;
+    const organization = project?.organizationId ? await this.deps.store.getOrganization(project.organizationId).catch(() => undefined) : undefined;
+    if (task && project) return `${origin}${taskPath(task, project, organization ?? undefined, 'status')}`;
+    return `${origin}/inbox`;
+  }
+
   private async decisionRecordScope(pathname: string, organizationId: string | undefined)
     : Promise<{ taskId?: string; projectId?: string; organizationId?: string } | undefined> {
     const store = this.deps.store;
@@ -18658,6 +18730,14 @@ export class Gateway {
   }
 
   private json(res: http.ServerResponse, status: number, obj: unknown) {
+    // A decision a token was refused (#1816) says where the person takes it: a handler's own refusal of a loosening
+    // names their settings (the gate and a thrown refusal name the task that asks, `decidePlace`).
+    if (status === 403 && (obj as { code?: unknown } | null)?.code === DECIDE_IN_BROWSER && !(obj as { url?: unknown }).url && res.req) {
+      const path = new URL(res.req.url ?? '/', 'http://gateway.invalid').pathname;
+      obj = { ...(obj as object), url: `${this.publicUrl(res.req)}${/^\/api\/(?:user|autonomy|chat-links)(?:\/|$)/.test(path) ? '/profile' : '/inbox'}` };
+    }
+    const agent = status === 403 && (obj as { code?: unknown } | null)?.code === DECIDE_IN_BROWSER ? this.agentCallers.get(res) : undefined;
+    if (agent) obj = { ...(obj as object), error: decideAsAgentText((obj as { url?: string }).url, agent, (obj as { error?: string }).error), agent: true };
     const body = JSON.stringify(toPublicPayload(status >= 400 ? this.publicError(obj) : obj ?? null));
     // A measured request (a Files save) says where its time went (task #1579).
     const phases = currentPhases();

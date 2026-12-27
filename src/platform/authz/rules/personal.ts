@@ -1,8 +1,9 @@
 /**
  * Owner-only decisions (wiki features/personal-items § Who decides): use of a
  * person's own vault item, card, app account or password-manager item by
- * someone else's task is decided by its owner — their own session or app
- * grant, never an agent acting for them — or by the Authorizer they chose for
+ * someone else's task is decided by its owner — their own browser sign-in,
+ * never a token (an app grant, which an agent can hold) nor an agent acting
+ * for them (presence.ts) — or by the Authorizer they chose for
  * their personal items in that organization, when the item lets it. Never an
  * Administrator, a Super-administrator, `payment:write`, a project's
  * maintainers or the organization's or project's Authorizer.
@@ -16,6 +17,7 @@ import type { Store } from '../../../store/db.js';
 import { allowed, refused, step, type Decision } from '../decision.js';
 import type { Rule } from '../engine.js';
 import type { Principal } from '../principal.js';
+import { DECIDE_IN_BROWSER_TEXT } from '../presence.js';
 
 export interface DecidePersonal {
   kind: 'decide-personal';
@@ -31,7 +33,7 @@ export interface DecidePersonal {
 export type PersonalDeciderStore = Pick<Store, 'hasOrganizationMembershipAsync' | 'getTask'>;
 
 /** Whose decision `principal` would be for `owner`'s item: theirs, their Authorizer's, or nobody's. */
-export async function judgePersonal(store: PersonalDeciderStore, principal: Pick<Principal, 'id' | 'taskId'>,
+export async function judgePersonal(store: PersonalDeciderStore, principal: Pick<Principal, 'id' | 'taskId' | 'decides'>,
   action: Omit<DecidePersonal, 'kind'>, personalAvatar: () => Promise<Pick<Avatar, 'id'> | undefined>): Promise<Decision & { decider?: 'owner' | 'avatar' }> {
   const { owner, organizationId } = action;
   const item = action.label ? `their “${action.label}”` : 'their own item';
@@ -39,6 +41,9 @@ export async function judgePersonal(store: PersonalDeciderStore, principal: Pick
   const headline = `only ${who} (or the Authorizer they chose) can decide ${action.what ?? 'use of'} ${item}`;
   const missing = { text: headline };
   if (principal.id === `user:${owner}`) {
+    // Their browser, never a token standing for them (presence.ts, #1816).
+    if (!principal.decides) return { ...refused([step('person.decides', false, `${who} decides ${item} from tavya in their browser, not through a token`)],
+      { text: 'your browser sign-in' }, [`user:${owner}`]), summary: DECIDE_IN_BROWSER_TEXT };
     if (await store.hasOrganizationMembershipAsync(organizationId, owner))
       return { ...allowed(step('owner', true, `${who} decides ${item} as its owner`)), decider: 'owner' };
     return { ...refused([step('owner.member', false, `${who} is no longer a member of {organization:${organizationId}}`)], missing, [`user:${owner}`]), summary: headline };

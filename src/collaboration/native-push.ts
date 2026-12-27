@@ -44,7 +44,9 @@ export function fcmRequestBody(token: string, message: PushMessage, ttlSeconds: 
     data: { url: message.url, tag: message.tag, urgency: message.urgency, ...(to.user ? { user: to.user } : {}) },
     android: { priority: loud ? 'HIGH' : 'NORMAL', ttl: `${ttlSeconds}s`, collapse_key: collapseId(message.tag),
       // The tag (one per task) replaces its earlier notification instead of stacking.
-      notification: { tag: message.tag, ...(loud ? { sound: 'default' } : {}), ...(account ? { body: `${account} · ${message.body}` } : {}) } },
+      notification: { tag: message.tag, ...(loud ? { sound: 'default' } : {}), ...(account ? { body: `${account} · ${message.body}` } : {}),
+        // The question's picture, shown expanded (iOS would need a notification service extension the app does not have).
+        ...(message.image ? { image: message.image } : {}) } },
     apns: {
       headers: { 'apns-priority': loud ? '10' : '5', 'apns-push-type': 'alert',
         'apns-expiration': String(Math.floor(now / 1000) + ttlSeconds), 'apns-collapse-id': collapseId(message.tag) },

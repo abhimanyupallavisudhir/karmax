@@ -488,14 +488,19 @@ async function confirmation(engine: AuthorizationEngine, principal: Principal, a
     ? { ...(principal.taskId ? { taskId: principal.taskId } : {}), reviewer: await may(engine, principal, 'review:approve', scope) }
     : undefined;
   const signals = await may(engine, principal, 'task:signal', scope);
-  // A person's own session or app grant, never an agent acting for them: its review:approve, however held.
-  const maintains = !agent && principal.kind === 'person' && await may(engine, principal, 'review:approve', scope);
+  // A person's own browser, never an agent acting for them: its review:approve, however held. A token reaches here only
+  // for a Review of a task it created (presence.ts confirmsOwnTask): it confirms where its person is asked, never by rank.
+  const maintains = !agent && principal.kind === 'person' && !!principal.decides && await may(engine, principal, 'review:approve', scope);
   const shown = action.request.waitingFor ? { ...task, lastView: { ...task.lastView!, waitingFor: action.request.waitingFor } } : task;
   const organizationId = action.organizationId;
-  return judgeConfirmation(store, shown, { signals, ...(token.humanSubject?.userId ? { person: token.humanSubject.userId } : {}),
+  const decision = await judgeConfirmation(store, shown, { signals, ...(token.humanSubject?.userId ? { person: token.humanSubject.userId } : {}),
     ...(maintains ? { maintains } : {}), ...(agent ? { agent } : {}) },
   action.signal ?? 'confirm', (principals) => engine.names(principals),
   () => engine.holders(organizationId, [{ capabilities: ['review:approve'], projectId: task.projectId }]));
+  // The credential that created it, confirming its own Review (presence.ts confirmsOwnTask): say so in the why.
+  if (decision.allow && principal.kind === 'person' && !principal.decides && task.createdVia && 'grantId' in task.createdVia)
+    return { ...decision, reasons: [step('confirmation.creator', true, `{task:${task.id}} was created through ${task.createdVia.name || 'this sign-in'}, which confirms its own Review`), ...decision.reasons] };
+  return decision;
 }
 
 export const decideRequestRule: Rule<DecideRequest | { type: string; kind: 'decide-request' }> = async (engine, principal, action) => {

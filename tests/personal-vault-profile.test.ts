@@ -71,7 +71,8 @@ describe('a person’s own vault', () => {
 });
 
 describe('tavya personal (the CLI signed in as the person)', () => {
-  it('adds, lists, shares, shows and removes their own items, and chooses their Authorizer', async () => {
+  // #1816: widening, revealing and choosing an Authorizer are the person's, in their browser; the CLI says where.
+  it('adds private items, lists and removes them; widening and showing send the person to their browser', async () => {
     const { access_token: token } = await f.deviceLogin();
     const tavya = (args: string[], input?: string) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
       const child = spawn(process.execPath, [path.resolve('bin/tavya.js'), ...args], {
@@ -87,8 +88,12 @@ describe('tavya personal (the CLI signed in as the person)', () => {
     const item = JSON.parse(added.stdout);
     expect(item).toMatchObject({ label: 'Stripe', type: 'api-key', sharing: { visibility: 'private' } });
     expect((await tavya(['personal'])).stdout).toMatch(/Stripe\s+api-key\s+stripe\.com\s+only mine/);
-    expect((await tavya(['personal', 'share', item.id, '--visible', 'org'])).stdout).toMatch(/visible to your organizations/);
-    expect((await tavya(['personal', 'show', item.id])).stdout.trim()).toBe('sk_test_cli');
+    for (const run of [await tavya(['personal', 'share', item.id, '--visible', 'org']), await tavya(['personal', 'show', item.id])]) {
+      expect(run.code).toBe(1);
+      expect(run.stdout).not.toContain('sk_test_cli');
+      expect(run.stderr).toContain(`Decide it at ${f.g.url}/profile`);
+    }
+    expect((await tavya(['personal', 'share', item.id, '--visible', 'private'])).code).toBe(0);
     expect((await tavya(['personal', 'avatar'])).stdout).toMatch(/Acme/);
     expect((await tavya(['personal', 'rm', item.id])).code).toBe(0);
     expect((await tavya(['personal'])).stdout).toMatch(/No personal items yet/);

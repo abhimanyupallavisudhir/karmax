@@ -11,6 +11,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
+import { formMediaOf } from '../store/form-media.js';
 import { holdAskArtifacts, isWebTarget, readArtifactChanges, releaseReviewArtifacts, snapshotReviewArtifact, withReviewArtifacts } from '../store/review-artifacts.js';
 import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
 import { worldHandleForView } from '../world/resolve.js';
@@ -35,7 +36,7 @@ import { notifyChildSettlement } from './child-settlement.js';
 import { WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, type Client, type WorkflowExecutionDescription } from '@temporalio/client';
 import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
-import { connectPersonSessions, personSessionUser, TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
+import { connectPersonSessions, personSessionUser, tokenDecides, TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, PUBLIC_PRINCIPAL, PUBLIC_READ, type Decision } from './authz/index.js';
 import { confirmedAsMaintainer, elicitationDecidersText, type ConfirmationSignal } from './authz/rules/requests.js';
@@ -73,7 +74,7 @@ import {
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
-import { askMinutes, askTimeLimit, assertMessageForms } from '../domain/message-forms.js';
+import { ANSWER_REF, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { chooseTaskData } from './task-data.js';
@@ -187,6 +188,8 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
+import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, confirmsOwnTask, refusedForPresence } from './authz/presence.js';
+import { onlyYouText } from './identity.js';
 import { slug } from '../cli/ref-syntax.js';
 import { isTaskReference, namesNoAttempt, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
@@ -781,6 +784,17 @@ const waitsForMachinePrice = (lastView: TaskRecord['lastView']) => {
   return retryAvailable && forMachine;
 };
 
+/**
+ * A task's budget raised is spend approved ahead of asking (wiki features/simple-permissions § Budgets): so, like
+ * approving, never from a token standing for a person — the CLI, an app, one an agent made (#1816).
+ * Lowering it, or a raise by an agent with its own authority, is unchanged.
+ */
+function refuseUndecidedRaise(caller: ScopedToken | undefined, before: number | null, after: number | null): void {
+  const raises = before !== null && (after === null || after > before);
+  if (raises && caller?.kind === 'human' && !caller.delegationId && !tokenDecides(caller))
+    throw new CapabilityError(onlyYouText('raise a task’s budget'), { code: DECIDE_IN_BROWSER });
+}
+
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
   /** What the wiki's remote last said of a branch, per project and branch (wikiRemoteHas). */
@@ -889,7 +903,8 @@ export class KarmaxApi {
     const decision = await this.authz.authorize(reader, { kind: 'decide-request', ...action } as never);
     if (!decision.allow) {
       const missing = decision.missing?.capability;
-      throw new CapabilityError(await this.authz.refusal(reader, decision), { ...(decision.detail ? { detail: decision.detail } : {}), ...(missing ? { missing } : {}) });
+      throw new CapabilityError(await this.authz.refusal(reader, decision), { ...(decision.detail ? { detail: decision.detail } : {}), ...(missing ? { missing } : {}),
+        ...(refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {}) });
     }
   }
 
@@ -2188,7 +2203,8 @@ export class KarmaxApi {
       if (!file || !/^[a-f0-9]{64}$/.test(String(file.id)) || typeof file.name !== 'string'
         || sanitizeAttachmentName(file.name) !== file.name || typeof file.mediaType !== 'string'
         || !/^[a-z0-9][a-z0-9!#$&^_.+\-]*\/[a-z0-9][a-z0-9!#$&^_.+\-]*$/.test(file.mediaType)
-        || !Number.isInteger(file.bytes) || file.bytes <= 0 || file.bytes > MAX_FILE_BYTES)
+        || !Number.isInteger(file.bytes) || file.bytes <= 0 || file.bytes > MAX_FILE_BYTES
+        || (file.answer !== undefined && (typeof file.answer !== 'string' || !ANSWER_REF.test(file.answer))))
         throw new Error('invalid file attachment reference');
       if (!(await this.deps.store.attachmentAllowed(file.id, projectId)))
         throw new Error(`file attachment is not available in this project: ${file.name}`);
@@ -2956,8 +2972,10 @@ export class KarmaxApi {
       taskOverrides.paymentPolicy = withPolicyCurrency(taskOverrides.paymentPolicy, paymentDefaults.currency);
       (await validatePaymentPolicy(this.deps.store, project.id, project.organizationId ?? 'org_personal', taskOverrides.paymentPolicy));
       // Within an Authorizer's pool any policy only narrows it.
-      if (!mainAvatar && !samePaymentPolicy(taskOverrides.paymentPolicy, paymentDefaults))
+      if (!mainAvatar && !samePaymentPolicy(taskOverrides.paymentPolicy, paymentDefaults)) {
         (await this.require(token, 'manage_payments', { projectId: project.id }));
+        refuseUndecidedRaise(caller, paymentDefaults.budget, (taskOverrides.paymentPolicy as PaymentPolicy).budget ?? null);
+      }
     }
     taskOverrides.paymentPolicy ??= paymentDefaults;
     this.assertBranchParams(taskOverrides);
@@ -6002,6 +6020,11 @@ export class KarmaxApi {
   private async legacyMayConfirm(token: string, caller: ScopedToken, task: TaskRecord, signal: ConfirmationSignal): Promise<boolean> {
     if (signal === 'confirm' && caller.kind === 'agent' && !allows(caller.caps, 'review:approve')) return false;
     const userId = caller.humanSubject?.userId;
+    // A token standing for the person (#1816): only the Review of a task it created, where its person is asked, never by rank.
+    if (caller.kind === 'human' && !tokenDecides(caller))
+      return !!userId && await confirmsOwnTask(this.deps.store, await this.authz.principalOf(caller, token),
+        { kind: 'decide-request', type: 'confirmation', signal, request: { taskId: task.id } })
+        && (await this.deps.store.humanAudience(task.id)).includes(userId);
     const delegatedReviewer = !userId && caller.kind === 'agent' && allows(caller.caps, 'review:approve');
     if (!userId && !delegatedReviewer) return false;
     const actingUserId = userId ?? (caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined);
@@ -6796,11 +6819,22 @@ export class KarmaxApi {
   async statusAttachment(token: string, taskId: string, itemId: string, pick: { index?: unknown; target?: unknown }): Promise<{ task: TaskRecord; attachment: StatusAttachment }> {
     const { task, caller } = await this.todoTask(token, taskId, false);
     const ask = /^(?:form|question):/.test(itemId);
-    const attachments = ask ? (await this.askMessage(taskId, itemId))?.attachments ?? []
+    const message = ask ? await this.askMessage(taskId, itemId) : undefined;
+    const attachments = ask ? message?.attachments ?? []
       : (await this.todos.item(taskId, itemId, caller)).attachments ?? [];
-    const attachment = typeof pick.target === 'string'
+    let attachment = typeof pick.target === 'string'
       ? attachments.find((candidate) => candidate.kind === 'open' && candidate.target === pick.target)
       : attachments[Number(pick.index)];
+    // A picture or clip its form shows, saved when it was asked (wiki features/form-media § Media).
+    if (!attachment && message && typeof pick.target === 'string') {
+      const copy = (await formMediaOf(this.deps.store, taskId, message.text)).find((saved) => saved.ref === pick.target);
+      if (copy) attachment = { kind: 'open', label: copy.ref.split(/[\\/]/).pop() || copy.ref, target: copy.ref, artifact: copy.artifact };
+      // Without an object store (a bare self-host) nothing was saved: it opens from the world, as a Review's file does.
+      else if (!this.deps.objects && formFences(message.text).some((fence) => {
+        const parsed = parseForm(fence.source);
+        return parsed.error === undefined && formMediaRefs(parsed.form).includes(pick.target as string);
+      })) attachment = { kind: 'open', label: pick.target.split(/[\\/]/).pop() || pick.target, target: pick.target };
+    }
     if (!attachment) throw new NotFoundError('This attachment is no longer on the item');
     return { task, attachment };
   }
@@ -7049,8 +7083,9 @@ export class KarmaxApi {
     if (!caller) throw new CapabilityError('sign in to link chat accounts');
     if (linking) {
       const grant = caller.identitySessionId ? (await new AppGrants(this.deps.store).get(caller.identitySessionId)) : undefined;
-      if (caller.kind !== 'human' || caller.actor?.kind !== 'interactive-human' || grant?.ceiling)
-        throw new CapabilityError('only the person themself can link a chat account to their account, signed in without a limited app');
+      // In their browser (#1816): a linked chat account acts as them, so no token links one.
+      if (caller.kind !== 'human' || caller.actor?.kind !== 'interactive-human' || grant?.ceiling || !tokenDecides(caller))
+        throw new CapabilityError('only the person themself can link a chat account to their account, from tavya in their browser', { code: DECIDE_IN_BROWSER });
     }
     const userId = caller.humanSubject?.userId;
     if (!userId) throw new CapabilityError('chat accounts are linked to people; this caller acts for nobody');
@@ -10204,7 +10239,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
   }
 
   /** A short-lived token of a person, holding what they hold in the task's project now: how
-   *  their "Approve all I hold" decides, through the same checks as their click. */
+   *  their "Approve all I hold" decides, through the same checks as their click. It decides
+   *  (`ScopedToken.decides`): tavya carries out a choice they made in their browser, and it never leaves the server. */
   async autoApproverToken(userId: string, task: TaskRecord, organizationId: string): Promise<string | undefined> {
     if (!this.deps.authorization) return undefined;
     const caps = await this.deps.authorization.capabilities(`user:${userId}`, task.projectId, organizationId);
@@ -13667,7 +13703,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (verified && scopedTask) {
         const organizationId = (await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined))?.organizationId ?? 'org_personal';
         const decision = await this.confirmationDecision(token, verified, scopedTask, organizationId, signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
-        if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(verified, token), decision));
+        if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(verified, token), decision),
+          refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {});
       }
       // Anything else in the requireCapability words: plain for a person, precise for an agent.
       const capability = (TOOL_CAPABILITY[tool] ?? tool) as Capability;
@@ -13815,7 +13852,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const project = await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined);
       const decision = await this.confirmationDecision(token, caller, scopedTask, project?.organizationId ?? 'org_personal',
         signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
-      if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(caller, token), decision));
+      if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(caller, token), decision),
+          refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {});
       // Opening a proposal defers its confirmation until Review is ready.
       // Only a direct Confirm decision is journalled at this point.
       if (signal === SIG.confirm) {
@@ -13828,6 +13866,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     } else if (signal === SIG.confirm && scopedTask?.confirmationPolicy) {
       const userId = caller.humanSubject?.userId;
       if (!userId) throw new CapabilityError('only an explicitly targeted human can satisfy this confirmation policy');
+      // A reviewer's vote is theirs, from their browser: never a token standing for them nor an agent acting for
+      // them, whose token names them as its subject too (#1816).
+      if (!tokenDecides(caller)) throw new CapabilityError(caller.kind === 'human' ? DECIDE_IN_BROWSER_TEXT
+        : 'only its reviewers vote, from tavya in their browser: an agent can’t vote for them, so ask them (escalate_to_human)', { code: DECIDE_IN_BROWSER });
       // Named reviewers are who is asked; a maintainer of the project (a person,
       // never an agent: review:approve from their own session) may confirm in
       // their place, recorded as an override of the policy (#1704).
@@ -14263,7 +14305,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const organizationId = entry.authority.organizationId ?? (await this.deps.store.getProject(task.projectId))?.organizationId;
     const now = await this.deps.authorization.capabilitiesAsync(entry.by, task.projectId, organizationId);
     const caps = entry.authority.caps.filter((cap) => allows(now, cap));
-    const { token } = await this.deps.tokens.mintPrincipal(entry.by, caps, task.projectId, 10 * 60_000, organizationId);
+    // It continues a conversation, never decides for them: what they decide they decide in their browser.
+    const { token } = await this.deps.tokens.mintPrincipal(entry.by, caps, task.projectId, 10 * 60_000, organizationId, undefined, { decides: false });
     try {
       const { message } = entry;
       return await this.continueTask(token, task.id, { text: message.text,
@@ -14506,6 +14549,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const caller = await this.deps.tokens.verify(token).catch(() => undefined);
     const before = await resolvePaymentPolicy(this.deps.store, task.projectId, task.id);
     const after = next as PaymentPolicy;
+    refuseUndecidedRaise(caller, before.budget, after.budget ?? null);
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
     await this.budgets().budgetEdited(organizationId, task, before.budget, after.budget ?? null, after.currency ?? before.currency,
       caller ? decidingPrincipal(caller) : 'system:unknown', apply, opts);
@@ -16310,7 +16354,7 @@ function taskLink(task: TaskRecord): TaskLink {
 function uniqueFileRefs(files: FileRef[]): FileRef[] {
   const seen = new Set<string>();
   return files.filter((file) => {
-    const key = `${file?.id ?? ''}\0${file?.name ?? ''}`;
+    const key = `${file?.id ?? ''}\0${file?.name ?? ''}\0${file?.answer ?? ''}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

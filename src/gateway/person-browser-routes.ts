@@ -19,7 +19,8 @@ import type { Store } from '../store/db.js';
 import { onceGiven } from '../platform/browser-connections.js';
 import type { AppGrants } from '../auth/app-grants.js';
 import { BROWSER_CLIENT_ID, CLI_CLIENT_ID, DESKTOP_CLIENT_ID } from '../auth/oauth-server.js';
-import { requireHumanSubject, actorPrincipal, type CallerIdentity } from '../platform/identity.js';
+import { requireHumanSubject, actorPrincipal, onlyYouText, personDecides, type CallerIdentity } from '../platform/identity.js';
+import { DECIDE_IN_BROWSER } from '../platform/authz/presence.js';
 import type { ScopedToken } from '../platform/tokens.js';
 import { defaultParticipant } from '../platform/agent-authority.js';
 import type { AgentRole } from '../domain/types.js';
@@ -247,8 +248,10 @@ export class PersonBrowserRoutes {
       let userId: string;
       try { userId = requireHumanSubject(ctx.identity).userId; }
       catch { return json(res, 403, { error: 'a person (or an agent acting for one) is required' }), true; }
-      // The person themself: their session or their CLI. An agent acting for them may only narrow.
+      // The person themself: their session or their CLI. Only their browser widens what agents may do in it;
+      // a token or an agent acting for them may only narrow (#1816).
       const themself = ctx.identity.actor.kind === 'interactive-human';
+      const decides = personDecides(ctx.identity);
       const by = actorPrincipal(ctx.identity.actor);
       const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: by, action: `person-browser.${action}`, detail: { owner: userId, ...detail } });
 
@@ -259,8 +262,8 @@ export class PersonBrowserRoutes {
           if (b.sharing !== undefined) {
             const next = normalizeSharing(b.sharing, prior.sharing);
             const widens = widensSharing(prior.sharing, next);
-            if (widens && !themself) return json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` }), true;
-            await service.setSharing(userId, next, { by, mayLoosen: themself });
+            if (widens && !decides) return json(res, 403, { error: onlyYouText(widens), code: DECIDE_IN_BROWSER }), true;
+            await service.setSharing(userId, next, { by, mayLoosen: decides });
             await audit('sharing', { sharing: next });
           }
         } else if (method !== 'GET') return json(res, 405, { error: 'GET or PATCH /api/user/browser' }), true;

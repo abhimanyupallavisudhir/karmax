@@ -1,6 +1,6 @@
 /**
  * Who decides for a person's own item (wiki features/personal-items § Who
- * decides): its owner — their own session or app grant, never an agent acting
+ * decides): its owner — in their own browser, never a token standing for them (#1816) nor an agent acting
  * for them — or the Authorizer they chose for their personal items in that
  * organization. Organization authority (`credential:*`, `payment:write`), a
  * project's maintainers and the organization's or project's Authorizer (the judge)
@@ -14,7 +14,7 @@ import type { Store } from '../store/db.js';
 import { avatarAllows, avatarEnabled } from './avatars.js';
 import { decidingPrincipal } from './decision-maker.js';
 import { NotFoundError, ValidationError } from './errors.js';
-import type { ScopedToken } from './tokens.js';
+import { tokenDecides, type ScopedToken } from './tokens.js';
 import { judgePersonal } from './authz/rules/personal.js';
 
 type AvatarStore = Pick<Store, 'kvGet' | 'getAvatar' | 'avatarAvailability' | 'hasOrganizationMembershipAsync'>;
@@ -63,7 +63,7 @@ export async function setPersonalAvatar(store: Pick<Store, 'kvGet' | 'kvSet' | '
  * set, and `calledFor` names the person it was called for). */
 export async function personalDecider(store: DeciderStore, caller: ScopedToken, owner: string,
   organizationId: string): Promise<'owner' | 'avatar' | undefined> {
-  return (await judgePersonal(store, { id: decidingPrincipal(caller), taskId: caller.taskId }, { owner, organizationId },
+  return (await judgePersonal(store, { id: decidingPrincipal(caller), taskId: caller.taskId, decides: tokenDecides(caller) }, { owner, organizationId },
     () => personalAvatar(store, owner, organizationId))).decider;
 }
 
