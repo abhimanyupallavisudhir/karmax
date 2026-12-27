@@ -2452,7 +2452,8 @@ export interface TaskView {
     /** `agentSlot`, summary "Restoring its computer": when the restore of its
      * world from its checkpoint started (src/world/restoring.ts). */
     since?: number;
-    /** `human`: how loudly the ask was raised; omitted means the inbox kind's default. */
+    /** `human` (and `parent`: a sub-task's ask of its parent agent, which an escalate passes on as loud): how
+     * loudly the ask was raised; omitted means the inbox kind's default. */
     urgency?: Urgency;
     /** `human`: what a ringing notification says (the agent's `headline`, scrubbed when shown). */
     headline?: string;
@@ -2891,6 +2892,9 @@ export interface AgentWait {
    * and `minutes`, when given, becomes the deadline after which the agent
    * carries on without it. `message` defaults to the turn's final response. */
   needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency; /** What a ringing notification says (scrubbed; src/domain/alert-text.ts). */ headline?: string;
+    /** A time-limited ask (wiki features/time-limited-asks): it lapses this many minutes after it is asked. The
+     * pause tool then names this task's person and asks at critical: it never goes through an agent. */
+    expiresInMinutes?: number;
     /** The evidence the person decides on, already saved (Message.attachments). */
     attachments?: AskAttachment[] };
 }

@@ -15,7 +15,7 @@ import type { ToolHandlers } from './tool-output.js';
 export type StringToolHandlers = Record<string, (args: any) => Promise<string>>;
 import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
-import { assertMessageForms } from '../domain/message-forms.js';
+import { askMinutes, askTimeLimit, assertMessageForms } from '../domain/message-forms.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { writeWorldStream } from '../world/stream-to-world.js';
 import { GENERATION_REFERENCE_MAX_BYTES, GENERATION_REQUEST_MAX_BYTES } from '../domain/generation-limits.js';
@@ -162,6 +162,14 @@ const URGENCY_PARAMETER = {
   description: 'How loudly to ask: low | normal | high | critical. It orders the human\'s inbox and decides '
     + 'whether their device alerts them. Approval requests default to high; reserve critical for something that '
     + 'goes wrong if it waits.',
+} as const;
+
+/** A time-limited ask (wiki features/time-limited-asks): it goes to the person at once, ringing critical. */
+const EXPIRES_PARAMETER = {
+  type: 'number',
+  description: 'For what only a person can give and lapses within minutes (a one-time code, a prompt on their phone, a card\'s 3-D Secure check): '
+    + 'how many minutes it lasts (1–60). It goes straight to the person this task acts for (or the people you name), ringing critical, never through an agent. '
+    + 'A form with a field of type "code" (a one-time code: the person\'s phone offers the code it received) is time-limited by itself (10 min).',
 } as const;
 
 /** What a ringing notification may say instead of a fixed template (src/domain/alert-text.ts scrubs it). */
@@ -328,6 +336,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
         urgency: URGENCY_PARAMETER,
         headline: HEADLINE_PARAMETER,
+        expires_in_minutes: { ...EXPIRES_PARAMETER, description: `With needs_input: ${EXPIRES_PARAMETER.description}` },
         replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
         attachments: { type: 'array', description: `With needs_input: ${ASK_ATTACHMENTS}`, items: ASK_ATTACHMENT_SCHEMA },
       },
@@ -1213,6 +1222,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
         urgency: URGENCY_PARAMETER,
         headline: HEADLINE_PARAMETER,
+        expires_in_minutes: EXPIRES_PARAMETER,
         attachments: { type: 'array', description: ASK_ATTACHMENTS, items: ASK_ATTACHMENT_SCHEMA },
       },
       required: ['message'],
@@ -1640,9 +1650,9 @@ export function platformToolHandlers(
    * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
   const pauseInput = async (args: any): Promise<AgentWait['needsInput']> => {
     const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined || args?.headline !== undefined
-      || args?.attachments !== undefined;
+      || args?.attachments !== undefined || args?.expires_in_minutes !== undefined;
     if (args?.needs_input !== true) {
-      if (asked) throw new Error('message, audience, urgency, headline and attachments apply only with needs_input: true');
+      if (asked) throw new Error('message, audience, urgency, headline, expires_in_minutes and attachments apply only with needs_input: true');
       return undefined;
     }
     const message = args?.message === undefined ? undefined : String(args.message).trim();
@@ -1667,9 +1677,25 @@ export function platformToolHandlers(
         if (unknown.length) throw new Error(`no such route: ${unknown.join(', ')}. Valid routes: ${[...known].join(', ') || 'none'}`);
       }
     }
-    const urgency = URGENCY_LEVELS.includes(args?.urgency) ? args.urgency as Urgency : undefined;
+    let urgency = URGENCY_LEVELS.includes(args?.urgency) ? args.urgency as Urgency : undefined;
     const headline = typeof args?.headline === 'string' && args.headline.trim() ? args.headline.trim().slice(0, 120) : undefined;
-    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}) };
+    // A time-limited ask (a one-time code, a phone prompt; wiki features/time-limited-asks) only a person can
+    // answer, within minutes: it goes to this task's person now, ringing critical, never through an agent
+    // (#1519: a sub-task's code went to its parent agent, which passed it on at normal and it lapsed).
+    if (args?.expires_in_minutes !== undefined && !askMinutes(args.expires_in_minutes)) throw new Error('expires_in_minutes must be a number of minutes, 1 to 60');
+    const minutes = askTimeLimit(message, args?.expires_in_minutes);
+    if (minutes) {
+      urgency = 'critical';
+      // Its person ("@creator", following the chain of tasks that created it), when it has one.
+      if (!audience) {
+        const targets = ctx.platformRequest
+          ? await platformRequest('GET', '/api/agent/escalation-targets').catch(() => undefined) as { special?: Array<{ selector: string }> } | undefined
+          : undefined;
+        if (!ctx.platformRequest || targets?.special?.some((target) => target.selector === '@creator')) audience = ['@creator'];
+      }
+    }
+    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}),
+      ...(minutes ? { expiresInMinutes: minutes } : {}) };
   };
   const handlers: StringToolHandlers = {
     async bash(args) {
@@ -1881,7 +1907,9 @@ export function platformToolHandlers(
       }
       catch (e: any) { return `error: ${e?.message ?? e}`; }
       if (needsInput) {
-        const who = needsInput.audience?.join(', ')
+        const who = needsInput.expiresInMinutes && needsInput.audience?.length === 1 && needsInput.audience[0] === '@creator'
+          ? `this task's person now, ringing critical (time-limited: ${needsInput.expiresInMinutes} min)`
+          : needsInput.audience?.join(', ')
           ?? 'whoever answers this task\'s questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience)';
         const question = needsInput.message ? '' : ': your reply is the question';
         return withdrawn + (minutes === undefined
@@ -2464,6 +2492,7 @@ export function platformToolHandlers(
         ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(args?.replaces ? { replaces: String(args.replaces) } : {}),
         ...(args?.attachments !== undefined ? { attachments: args.attachments } : {}),
+        ...(args?.expires_in_minutes !== undefined ? { expiresInMinutes: args.expires_in_minutes } : {}),
       }));
     },
     async withdraw_ask(args) {
