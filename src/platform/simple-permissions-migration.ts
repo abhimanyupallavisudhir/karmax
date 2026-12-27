@@ -7,6 +7,9 @@
  * - "Approve all I hold": a person's Lending row Do → on in each of their organizations, else off; an organization's
  *   Lending Ask → its switch off, else on.
  * - A person's items their table let their own tasks reveal (Security Do at the item, or on the row) → reveal: auto.
+ * - Budgets (one per task): an agent's own `budget`/`currency` inside a task (`_agentAuthorization`, an agent field's
+ *   `authority`) dropped, its cards kept; people's approval budgets and their trail (`approval_budgets`,
+ *   `approval_budget_ledger` rows) deleted.
  * - Then every table, card model, brake, pause, intent and site marker goes (`autonomy-table:*`, `autonomy:*`,
  *   `autonomy-card:*`, `person-browser:site-ok|lent|intent|spend-used:*`), with the tables' change history
  *   (`autonomy_changes` rows; the table itself stays: the schema only grows within a data epoch).
@@ -34,6 +37,10 @@ export interface SimplePermissionsReport {
   approveAllOn: number;
   organizationsSwitchedOff: number;
   revealAuto: number;
+  /** Agents' own budgets dropped (task id, agent, the budget it had). */
+  agentBudgets: Array<{ taskId: string; agent: string; budget: number | null }>;
+  /** Approval-budget rows deleted (agents' rows held only a colour's reference; people's a budget). */
+  approvalBudgets: { budgets: number; ledger: number };
   deleted: number;
 }
 
@@ -50,7 +57,7 @@ const covers = (exception: Exception, row: string) => exception.rows === '*' || 
 export async function migrateSimplePermissions(store: Store, now = Date.now()): Promise<SimplePermissionsReport | undefined> {
   if (await store.kvGet(SIMPLE_PERMISSIONS_MIGRATION_KEY)) return undefined;
   const report: SimplePermissionsReport = { at: now, sites: { allowed: 0, allowOnce: 0, usedLately: 0 }, people: 0, approveAllOn: 0,
-    organizationsSwitchedOff: 0, revealAuto: 0, deleted: 0 };
+    organizationsSwitchedOff: 0, revealAuto: 0, agentBudgets: [], approvalBudgets: { budgets: 0, ledger: 0 }, deleted: 0 };
   const lend = async (owner: string, key: string | undefined, by: string, kind: keyof SimplePermissionsReport['sites']) => {
     if (!key || key === '*' || !key.includes('.')) return;
     if (await lendSite(store, owner, siteOf(key), by, 'migration')) report.sites[kind]++;
@@ -106,6 +113,18 @@ export async function migrateSimplePermissions(store: Store, now = Date.now()): 
     if (!owner || !entry?.site || entry.personUserId || (entry.ts ?? 0) < now - USED_LATELY_MS) continue;
     if (entry.outcome === 'done' || entry.outcome === 'approved') await lend(owner, entry.site, `user:${owner}`, 'usedLately');
   }
+  // One budget per task.
+  const seen = new Set<string>();
+  for (const task of [...await store.tasksWhoseParamsMention('"_agentAuthorization"'), ...await store.tasksWhoseParamsMention('"authority"')]) {
+    if (seen.has(task.id)) continue;
+    seen.add(task.id);
+    const params = structuredClone(task.params) as Record<string, unknown>;
+    const dropped = dropAgentBudgets(params);
+    if (!dropped.length) continue;
+    await store.updateTaskParams(task.id, params as never);
+    report.agentBudgets.push(...dropped.map((entry) => ({ taskId: task.id, ...entry })));
+  }
+  report.approvalBudgets = await store.clearApprovalBudgets();
   for (const prefix of OLD_PREFIXES) for (const { key } of await store.kvEntries(prefix)) {
     if (key === SIMPLE_PERMISSIONS_MIGRATION_KEY || key === ACTION_CARDS_MIGRATION_KEY) continue;
     await store.kvDelete(key); report.deleted++;
@@ -113,6 +132,34 @@ export async function migrateSimplePermissions(store: Store, now = Date.now()): 
   await store.deleteAutonomyChanges();
   await store.kvSet(SIMPLE_PERMISSIONS_MIGRATION_KEY, JSON.stringify(report));
   return report;
+}
+
+/** Drop an agent's own budget wherever a task's params keep one: its granted authority (and what was asked for), and an
+ *  agent field's `authority`. Its cards stay; an emptied policy goes. What it dropped, per agent. */
+export function dropAgentBudgets(params: Record<string, unknown>): Array<{ agent: string; budget: number | null }> {
+  const dropped: Array<{ agent: string; budget: number | null }> = [];
+  // Reported once per agent: where it was granted, else where an agent field asked for it.
+  const strip = (holder: unknown, agent: string) => {
+    const box = holder as { paymentPolicy?: { cardIds?: string[]; budget?: number | null; currency?: string } } | undefined;
+    const policy = box?.paymentPolicy;
+    if (!policy || typeof policy !== 'object' || (!('budget' in policy) && !('currency' in policy))) return;
+    if ('budget' in policy && !dropped.some((entry) => entry.agent === agent)) dropped.push({ agent, budget: policy.budget ?? null });
+    if (policy.cardIds) box!.paymentPolicy = { cardIds: policy.cardIds }; else delete box!.paymentPolicy;
+  };
+  const granted = params._agentAuthorization;
+  if (granted && typeof granted === 'object') for (const [agent, entry] of Object.entries(granted as Record<string, any>)) {
+    strip(entry, agent);
+    strip(entry?.requested, agent);
+  }
+  const walk = (value: unknown, name: string) => {
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value)) { value.forEach((item, index) => walk(item, `${name}[${index}]`)); return; }
+    const record = value as Record<string, unknown>;
+    if (record.authority && typeof record.authority === 'object') strip(record.authority, name);
+    for (const [key, child] of Object.entries(record)) if (key !== '_agentAuthorization' && key !== 'authority') walk(child, key);
+  };
+  walk(params, 'task');
+  return dropped;
 }
 
 /** Let a person's own tasks reveal the items `which` names (never one set to `never`). */

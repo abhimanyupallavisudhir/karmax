@@ -126,8 +126,6 @@ export type TodoAskKind = DecisionKind;
 export interface TodoRoute { method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; body?: Record<string, unknown> }
 /** An answer offered on a derived item: its label and the call it makes. */
 /** `disabled`: shown, not usable yet; `tip` says why. */
-/** One “Always ▾” entry of a card (src/domain/autonomy.ts ShortcutKind), with its route. */
-export interface AskShortcut { kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true; route: TodoRoute }
 /** An answer on an item: a call through its request's own route, or (`href`) a page elsewhere it opens, as Stripe's to fund a card. */
 export interface TodoAction { label: string; route?: TodoRoute; href?: string; primary?: boolean; tip?: string; disabled?: boolean;
   /** Ask the person why first (this is the box's label): their words go as the body's `reason`. */
@@ -172,10 +170,6 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
   /** A request an Authorizer was called in to decide: deciding, what it decided,
    *  or that it stopped (src/platform/avatar-decisions.ts, task #1205). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
-  /** A card decide() asked (wiki features/autonomy § Cards): the reader's own “Always ▾”, each a
-   *  POST /api/autonomy/shortcut, and that no Authorizer was there to decide it. */
-  shortcuts?: AskShortcut[];
-  noAuthorizer?: boolean;
   /** A credential request for an item the vault lacks, which the reader may approve:
    *  the fields its card asks for, saved through `fillRoute` (src/domain/credential-fill.ts). */
   fill?: import('./credential-fill.js').CredentialFill;

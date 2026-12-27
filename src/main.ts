@@ -321,11 +321,6 @@ async function main() {
     const moved = await (await import('./platform/task-authorizer-migration.js')).migrateJudgesToAuthorizerField(store);
     if (moved) console.log(`  • Task Authorizer: ${moved.settings.length} Task default(s) name their Authorizer, ${moved.kept.length} kept${moved.failures.length ? `; ${moved.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • Task Authorizer migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // Approval budgets (wiki features/approval-budgets): Authorizers with no budget start at $10; people stay unlimited (once).
-  try {
-    const budgets = await (await import('./platform/approval-budget-migration.js')).migrateApprovalBudgets(store);
-    if (budgets) console.log(`  • Approval budgets: ${budgets.raised.length} Authorizer(s) start at $10, ${budgets.kept.length} kept their budget${budgets.failures.length ? `; ${budgets.failures.length} failed (retried at the next boot)` : ''}`);
-  } catch (error) { console.error(`  • Approval budget migration failed (retried at the next boot): ${(error as Error).message}`); }
   // The github tool added GitHub capabilities to the built-in levels: grants stored before (Authorizers, running
   // tasks) get what their level gained, or they can no longer grant that level (once; wiki features/github-tool).
   try {
@@ -340,10 +335,11 @@ async function main() {
   } catch (error) { console.error(`  • repository:create migration failed (retried at the next boot): ${(error as Error).message}`); }
   // Simple permissions (wiki features/simple-permissions § Migration): Autonomy's tables become identity grants — every site
   // a person allowed, allowed once or used lately in their own Chrome is lent; Lending Do turns "Approve all I hold" on;
-  // the tables, presets and cards' records go. Once; its marker holds the counts.
+  // the tables, presets and cards' records go; agents' own budgets and people's approval budgets go (one budget per task).
+  // Once; its marker holds the counts.
   try {
     const moved = await (await import('./platform/simple-permissions-migration.js')).migrateSimplePermissions(store);
-    if (moved) console.log(`  • Simple permissions: sites lent ${JSON.stringify(moved.sites)} for ${moved.people} person(s), Approve all I hold on ${moved.approveAllOn}, ${moved.organizationsSwitchedOff} organization(s) with it off, ${moved.revealAuto} item(s) revealed without asking, ${moved.deleted} old record(s) deleted`);
+    if (moved) console.log(`  • Simple permissions: sites lent ${JSON.stringify(moved.sites)} for ${moved.people} person(s), Approve all I hold on ${moved.approveAllOn}, ${moved.organizationsSwitchedOff} organization(s) with it off, ${moved.revealAuto} item(s) revealed without asking, ${moved.agentBudgets.length} agent budget(s) and ${moved.approvalBudgets.budgets} approval-budget row(s) dropped, ${moved.deleted} old record(s) deleted`);
   } catch (error) { console.error(`  • Simple permissions migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).

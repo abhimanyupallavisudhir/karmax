@@ -1,7 +1,7 @@
 // Profile → Vault & payments (wiki features/personal-items): a person's own logins
 // and keys, each a row that folds open to who sees it (whether tasks ask and who
-// decides are Profile → Autonomy's, wiki features/autonomy) and the people answered
-// "Always for …"; and, in Autonomy, the Authorizer deciding for them per organization.
+// decides are not a choice: a person's own tasks use their items) and the people answered
+// "Always for …"; and, in Agents, the Authorizer deciding for them per organization.
 // Run: node web/profile-personal.browser.test.cjs   (PERSONAL_SCREENSHOTS=<dir> also saves a screenshot)
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -59,7 +59,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     assert.match(await github.locator('summary').innerText(), /Visible to my organizations/, 'who sees it shows without opening it');
     await github.locator('summary').click();
     assert.equal(await github.locator('.personal-people .chip').innerText().then((t) => t.replace('×', '').trim()), 'Jane');
-    // Each item's sharing is only who sees it (whether tasks ask, and who decides, is Profile → Autonomy's).
+    // Each item's sharing is only who sees it (a person's own tasks use it without asking).
     const openai = card.locator('.personal-row[data-pi="vi2"]');
     assert.equal(await openai.locator('select[data-sharing="visibility"]').inputValue(), 'private');
     assert.equal(await card.locator('select[data-sharing="ownTasks"], select[data-sharing="decides"]').count(), 0);
@@ -74,14 +74,14 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     assert.deepEqual(posts.at(-1), { id: 'vi1', sharing: { visibility: 'private' } });
     assert.ok(await github.locator('select[data-sharing="visibility"]').isVisible(), 'still open');
 
-    // Autonomy: the Authorizer per organization; none of one's own yet says so.
-    await page.locator('.settings-nav a[href="#autonomy"]').click();
+    // Agents: the Authorizer per organization; none of one's own yet says so.
+    await page.locator('.settings-nav a[href="#agents"]').click();
     const avatars = card.locator('.personal-authorizers');
     await avatars.locator('select[data-avatar-org="o"]').waitFor();
     assert.equal(await avatars.locator('select[data-avatar-org="o"]').inputValue(), 'tA');
     assert.match(await avatars.textContent(), /Side project[\s\S]*None yet/);
 
-    if (shots) await page.screenshot({ path: path.join(shots, 'profile-autonomy.png') });
+    if (shots) await page.screenshot({ path: path.join(shots, 'profile-agents.png') });
     // Choosing "None: ask me" clears the Authorizer.
     await avatars.locator('select[data-avatar-org="o"]').selectOption('');
     await page.waitForFunction(() => true);

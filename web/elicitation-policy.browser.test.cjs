@@ -8,7 +8,7 @@ const control = slice('// Beside a project\'s or organization\'s app account in 
 const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
 // Settings → Connected apps: beside a project's app account, who answers its app's confirmations
 // (wiki features/mcp-elicitation § Answer policy) — a compact choice, explained on hover; its
-// maintainers choose. A person's own account follows their Autonomy table (wiki features/autonomy).
+// maintainers choose. A person's own account has none (agents answer; real questions go to its owner).
 (async () => {
   const browser = await chromium.launch({ headless: true });
   try {
@@ -35,7 +35,7 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
       ].map(row).join('');
       wireElicitationPolicyControls(document.getElementById('app'), '?organizationId=org_1');
     ` });
-    // A person's own account (theirs or anyone's): its questions follow its owner's Autonomy table, so no select here.
+    // A person's own account (theirs or anyone's): no policy, so no select here.
     assert.equal(await page.locator('[data-connection="conn_mine"] .elicitation-policy, [data-connection="conn_mine"] .chip').count(), 0);
     assert.equal(await page.locator('[data-connection="conn_bob"] .elicitation-policy, [data-connection="conn_bob"] .chip').count(), 0);
     // A project's account: its maintainers choose. No confirmations from a Composio app: nothing shown.

@@ -75,8 +75,8 @@ export interface RunTurnDeps {
     }>;
   };
   spendCtx?: { projectId: string; taskId: string; organizationId?: string; capabilities?: string[]; participant?: string };
-  /** Told of every spend; may answer with the outcome after routing (approved automatically: wiki features/approval-budgets). */
-  onSpend?: (req: any, outcome: any) => void | Promise<void> | Promise<any>;
+  /** Told of every spend: records it and routes one that waits for approval. */
+  onSpend?: (req: any, outcome: any) => void | Promise<void>;
   /** Cancellation propagated from the workflow (SPEC §5.6 mid-turn cancel). */
   signal?: AbortSignal;
   heartbeat?: () => void;
@@ -466,11 +466,11 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     async requestSpend(args) {
       if (!deps.budget || !deps.spendCtx) return { status: 'denied', reason: 'payments not configured' };
       const asked = await deps.budget.request(deps.spendCtx, args);
-      const outcome = (await deps.onSpend?.(args, asked)) ?? asked;
+      await deps.onSpend?.(args, asked);
       // A spend waiting on a person is its Status card's Needs-you item, with
       // its Approve/Deny (src/platform/task-asks.ts): nothing goes into the
       // review info, which only the agent writes (#1592).
-      return outcome;
+      return asked;
     },
     async platformRequest(method, path, body) {
       if (!deps.platformRequest) throw new Error(`${BRAND} gateway is unavailable to this turn`);

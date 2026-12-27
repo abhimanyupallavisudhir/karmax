@@ -3212,7 +3212,7 @@ function agentAuthorityHtml(prefix, spec, authority) {
     ${head(own ? agentAuthoritySummary(own) : `Same as ${label}`)}<div class="aa-body"></div></details>`;
 }
 
-/** One line for a collapsed Authorization row: level · scope · credentials · cards · budget. */
+/** One line for a collapsed Authorization row: level · scope · credentials · cards. */
 function agentAuthoritySummary(authority, projects = S.projects) {
   if (!authority) return '';
   // A defaults' project list left empty means each task's own project.
@@ -3225,8 +3225,6 @@ function agentAuthoritySummary(authority, projects = S.projects) {
   const payments = authority.paymentPolicy;
   // Only what it holds: no cards is the default, not news.
   if (payments?.cardIds?.length) parts.push(`${payments.cardIds.length} card${payments.cardIds.length === 1 ? '' : 's'}`);
-  if (payments?.cardIds?.length && payments.budget !== undefined) parts.push(payments.budget === null ? 'no budget limit'
-    : `${fromMinorUnits(payments.budget, payments.currency || 'usd')} ${(payments.currency || 'usd').toUpperCase()}`);
   return parts.join(' · ');
 }
 
@@ -3319,7 +3317,7 @@ function wireAgentAuthority(details, ctx) {
     body.innerHTML = `${authorizationEditorHtml(`${prefix}-authorization`, value.authorization, projects, projectId)}
       <div class="aa-resources">
         <button type="button" class="btn tf-vault-button aa-vault" disabled title="Vault items this agent may use"><span>Vault</span><span class="tf-vault-count">…</span></button>
-        ${taskPaymentsHtml(`${prefix}-payments`)}
+        ${taskPaymentsHtml(`${prefix}-payments`, undefined, { cardsOnly: true })}
       </div>
       <button type="button" class="btn sm aa-reset" hidden>↺ Same as ${esc(label)}</button>`;
     wireAuthorizationEditor(body.querySelector('.authz-editor'), projects, changed);
@@ -3782,8 +3780,7 @@ function normAuthority(a) {
       projectIds: a.authorization.scope === 'projects' ? [...(a.authorization.projectIds || [])].sort() : [] } : null,
     credentialGrants: a.credentialGrants ? [...a.credentialGrants].sort() : null,
     credentialPolicies: a.credentialPolicies ? sortObject(a.credentialPolicies) : null,
-    paymentPolicy: a.paymentPolicy ? { cardIds: a.paymentPolicy.cardIds ? [...a.paymentPolicy.cardIds].sort() : null,
-      budget: a.paymentPolicy.budget ?? null, currency: a.paymentPolicy.currency || null } : null,
+    paymentPolicy: a.paymentPolicy ? { cardIds: a.paymentPolicy.cardIds ? [...a.paymentPolicy.cardIds].sort() : null } : null,
   };
 }
 // Canonical shape of a confirm layer for changed-vs-inherited comparison.
@@ -3850,7 +3847,7 @@ function readResponder(box) {
 // task's agent, an Authorizer) and a small + picker. Stored as selectors
 // (`@creator`, `user:<id>`, `@team:<slug>`, `task:<id>`, `authorizer:<id>`).
 const AUTHORIZER_LEVELS = { '@creator': 'Creator', '@maintainers': 'Maintainers', '@admins': 'Administrators', '@superadmins': 'Super-administrators', '@owners': 'Owners' };
-const AUTHORIZER_AUTO_TIP = 'Your Autonomy’s Lending is Do: what your own tasks ask for that you hold is approved at once (Profile → Autonomy).';
+const AUTHORIZER_AUTO_TIP = 'Approve all I hold is on: what your own tasks ask for that you hold is approved at once (Profile → Agents).';
 function authorizerLabel(selector) {
   if (AUTHORIZER_LEVELS[selector]) return AUTHORIZER_LEVELS[selector];
   const [kind, ...rest] = String(selector).split(':');
@@ -3871,7 +3868,7 @@ function authorizerOptions() {
     ...S.organizationMembers.map((m) => ({ value: `user:${m.userId}`, label: principalLabel({ kind: 'user', userId: m.userId }) })),
     ...S.teams.map((t) => ({ value: `@team:${t.slug}`, label: `Team · ${t.name}` })),
     ...(S.avatars || []).filter((a) => a.callable).map((a) => ({ value: `authorizer:${a.id}`, label: `✦ ${a.name}` })),
-  ].map((option) => ({ ...option, badge: approvalPillSlot(option.value) }));
+  ];
 }
 // Whether you approve automatically in the current organization (loaded once per page).
 function myAutoApprove() {
@@ -3887,7 +3884,7 @@ function authorizerChipsHtml(value, { frozen = false } = {}) {
   const me = S.user?.id;
   return authorizerValueOf(value).map((selector) => {
     const auto = me && (selector === `user:${me}` || selector === '@creator') && myAutoApprove();
-    return `<span class="az-chip" data-az="${esc(selector)}" title="${esc(selector)}">${esc(authorizerLabel(selector))}${auto ? `<span class="az-auto" title="${esc(AUTHORIZER_AUTO_TIP)}">⚡</span>` : ''}${approvalPillSlot(selector)}${frozen ? '' : `<button type="button" class="az-x" aria-label="Remove ${esc(authorizerLabel(selector))}">×</button>`}</span>`;
+    return `<span class="az-chip" data-az="${esc(selector)}" title="${esc(selector)}">${esc(authorizerLabel(selector))}${auto ? `<span class="az-auto" title="${esc(AUTHORIZER_AUTO_TIP)}">⚡</span>` : ''}${frozen ? '' : `<button type="button" class="az-x" aria-label="Remove ${esc(authorizerLabel(selector))}">×</button>`}</span>`;
   }).join('');
 }
 function authorizerFieldHtml(f, own, inherited, { frozen = false, live = '' } = {}) {
@@ -3956,138 +3953,6 @@ globalThis.document?.addEventListener('focusin', (event) => {
   });
   input.dispatchEvent(new Event('focus'));
 });
-
-// ── Approval budgets (wiki features/approval-budgets) ─────────────────────────
-// Beside an Authorizer, a compact pill with what it has left to approve
-// spending ($12.40), coloured by what is left of what it had at its last
-// top-up (≥ 50% green, 20–50% amber, < 20% red; nothing left is always red).
-// Unlimited shows none. A slot (`.ab-slot[data-ab]`) is filled wherever it is
-// rendered; a click opens its history and, for who may, Top up.
-const APPROVAL_PRINCIPAL = /^(user|avatar|task):[^\s,:]+$/;
-const APPROVAL_CACHE_MS = 30_000;
-function approvalPillTone(left, original) {
-  if (left <= 0 || original <= 0) return 'out';
-  const share = left / original;
-  return share >= 0.5 ? 'ok' : share >= 0.2 ? 'low' : 'out';
-}
-function approvalPrincipal(selector) {
-  const value = String(selector || '').replace(/^authorizer:/, 'avatar:').replace(/^task-agent:([^:]+):.*$/, 'task:$1');
-  return APPROVAL_PRINCIPAL.test(value) ? value : '';
-}
-// `add`: an unlimited one shows a quiet "+" for whoever may set it a budget (Settings → People, Profile).
-// `words`: an unlimited one says so (Profile, where the line is about it).
-function approvalPillSlot(selector, { organizationId = '', add = false, words = false } = {}) {
-  const principal = approvalPrincipal(selector);
-  return principal ? `<span class="ab-slot" data-ab="${esc(principal)}"${organizationId ? ` data-ab-org="${esc(organizationId)}"` : ''}${add ? ' data-ab-add' : ''}${words ? ' data-ab-words' : ''}></span>` : '';
-}
-function approvalDay(ts) { return new Date(ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }); }
-function approvalPillTip(view) {
-  return `${money(view.left, view.currency)} of ${money(view.original, view.currency)} left to approve ${view.automaticOnly ? 'automatically' : 'spending'}${view.toppedUpAt ? ` · topped up ${approvalDay(view.toppedUpAt)}` : ''}`;
-}
-function approvalPillHtml(view, { add = false, organizationId = '' } = {}) {
-  const org = organizationId ? ` data-ab-org="${esc(organizationId)}"` : '';
-  if (!view) return '';
-  if (view.unlimited) return add && view.canTopUp
-    ? `<button type="button" class="ab-pill ab-add" data-ab-open="${esc(view.principal)}"${org} title="Set an approval budget" aria-label="Set an approval budget">+$</button>` : '';
-  const tip = approvalPillTip(view);
-  return `<button type="button" class="ab-pill" data-tone="${esc(approvalPillTone(view.left, view.original))}" data-ab-open="${esc(view.principal)}"${org} title="${esc(tip)}" aria-label="${esc(tip)}">${esc(money(view.left, view.currency))}</button>`;
-}
-function approvalOrg(el) { return el?.dataset?.abOrg || S.organizationId || currentOrg()?.id || ''; }
-const approvalCache = new Map(); // `${org}|${principal}` → { view, at }
-let approvalFill = null;
-function scheduleApprovalPills() {
-  if (approvalFill) return;
-  approvalFill = setTimeout(() => { approvalFill = null; fillApprovalPills().catch(() => {}); }, 30);
-}
-async function fillApprovalPills(root = document) {
-  const slots = [...root.querySelectorAll('.ab-slot[data-ab]:not([data-ab-filled])')];
-  if (!slots.length) return;
-  const wanted = new Map(); // org → Set(principal)
-  for (const slot of slots) {
-    const org = approvalOrg(slot);
-    if (!org) continue;
-    const hit = approvalCache.get(`${org}|${slot.dataset.ab}`);
-    if (hit && Date.now() - hit.at < APPROVAL_CACHE_MS) continue;
-    if (!wanted.has(org)) wanted.set(org, new Set());
-    wanted.get(org).add(slot.dataset.ab);
-  }
-  await Promise.all([...wanted].map(async ([org, principals]) => {
-    const views = await api(`/api/organizations/${encodeURIComponent(org)}/approval-budgets?principals=${encodeURIComponent([...principals].join(','))}`).catch(() => ({}));
-    for (const principal of principals) approvalCache.set(`${org}|${principal}`, { view: views?.[principal] || null, at: Date.now() });
-  }));
-  for (const slot of slots) {
-    if (!slot.isConnected) continue;
-    const org = approvalOrg(slot);
-    slot.dataset.abFilled = '1';
-    const view = approvalCache.get(`${org}|${slot.dataset.ab}`)?.view;
-    slot.innerHTML = (view?.unlimited && slot.hasAttribute('data-ab-words') ? '<span class="setting-muted">Any amount</span>' : '') + approvalPillHtml(view, { add: slot.hasAttribute('data-ab-add'), organizationId: slot.dataset.abOrg || '' });
-  }
-}
-/** Forget what is shown (after a top-up, a decision): every slot reads it again. */
-function refreshApprovalPills(org) {
-  for (const key of approvalCache.keys()) if (!org || key.startsWith(`${org}|`)) approvalCache.delete(key);
-  document.querySelectorAll('.ab-slot[data-ab-filled]').forEach((slot) => { if (!org || approvalOrg(slot) === org) delete slot.dataset.abFilled; });
-  scheduleApprovalPills();
-}
-function approvalTrailRow(entry) {
-  const sign = entry.amount > 0 ? '+' : entry.amount < 0 ? '−' : '';
-  const task = entry.task ? `<a data-spa href="${esc(taskUrl(entry.task.id, entry.task))}">${esc(entry.task.num != null ? `#${entry.task.num}` : entry.task.title)}</a>` : '';
-  const what = ({
-    'top-up': `${esc(entry.byLabel || '')}${entry.counterpartLabel && entry.counterpartLabel !== entry.byLabel ? ` · from ${esc(entry.counterpartLabel)}` : ''}`,
-    set: esc(entry.byLabel || ''),
-    give: `→ ${esc(entry.counterpartLabel || '')}`,
-    budget: `${esc(entry.byLabel || '')}${entry.note === 'unlimited' ? ' · unlimited' : ''}`,
-    unlimited: `${esc(entry.byLabel || '')} · unlimited`,
-    migration: '',
-    draw: `${task}${entry.byLabel ? ` · ${esc(entry.byLabel)}` : ''}`,
-    refund: `${task} ↩`,
-  })[entry.kind] ?? '';
-  return `<div class="ab-row" data-kind="${esc(entry.kind)}"><span class="ab-row-day">${esc(approvalDay(entry.at))}</span><span class="ab-row-amount">${entry.amount ? `${sign}${esc(money(Math.abs(entry.amount), entry.currency))}` : ''}</span><span class="ab-row-what">${what}</span></div>`;
-}
-function closeApprovalPopover() { document.querySelector('.ab-pop')?.remove(); }
-async function openApprovalPopover(pill) {
-  closeApprovalPopover();
-  const principal = pill.dataset.abOpen;
-  const org = approvalOrg(pill);
-  const pop = document.createElement('div');
-  pop.className = 'ab-pop';
-  pop.setAttribute('role', 'dialog');
-  pop.innerHTML = '<div class="ab-pop-body">…</div>';
-  document.body.appendChild(pop);
-  const place = () => {
-    const r = pill.getBoundingClientRect();
-    pop.style.top = `${Math.round(r.bottom + 6 + window.scrollY)}px`;
-    pop.style.left = `${Math.round(Math.max(8, Math.min(r.left + window.scrollX, window.scrollX + document.documentElement.clientWidth - pop.offsetWidth - 8)))}px`;
-  };
-  place();
-  const path = `/api/organizations/${encodeURIComponent(org)}/approval-budgets/${encodeURIComponent(principal)}`;
-  let view = approvalCache.get(`${org}|${principal}`)?.view;
-  let trail = [];
-  try { const read = await api(path); view = read; trail = read.trail || []; } catch { /* its history is theirs and payment readers' */ }
-  if (!pop.isConnected) return;
-  const head = view && !view.unlimited ? `<div class="ab-pop-head">${approvalPillHtml(view)}<span class="task-sub">${esc(approvalPillTip(view))}</span></div>` : '';
-  const topUp = view?.canTopUp ? `<form class="ab-topup"><input type="number" min="0.01" step="0.01" inputmode="decimal" class="ab-topup-amount" aria-label="Amount" placeholder="${esc(money(1000, view.currency || 'usd').replace(/[\d.,]+/, '…'))}" required><button class="btn sm primary" type="submit">${view.unlimited ? 'Set' : 'Top up'}</button>${view.pool?.startsWith('user:') && !view.unlimited ? '<button class="btn sm ab-unlimited" type="button" title="No approval budget: unlimited">∞</button>' : ''}</form>` : '';
-  pop.querySelector('.ab-pop-body').innerHTML = `${head}${trail.length ? `<div class="ab-trail">${trail.slice(0, 30).map(approvalTrailRow).join('')}</div>` : ''}${topUp}`;
-  place();
-  pop.querySelector('.ab-topup-amount')?.focus();
-  const done = (next) => { approvalCache.set(`${org}|${principal}`, { view: next, at: Date.now() }); refreshApprovalPills(org); closeApprovalPopover(); };
-  pop.querySelector('.ab-topup')?.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const amount = toMinorUnits(pop.querySelector('.ab-topup-amount').value, view.currency || 'usd');
-    try { done(await api(`${path}/top-up`, { method: 'POST', body: JSON.stringify({ amount }) })); toast('Topped up'); }
-    catch (error) { toast(plainError(error.message), true); }
-  });
-  pop.querySelector('.ab-unlimited')?.addEventListener('click', async () => {
-    try { done(await api(path, { method: 'DELETE' })); } catch (error) { toast(plainError(error.message), true); }
-  });
-}
-globalThis.document?.addEventListener('click', (event) => {
-  const pill = event.target?.closest?.('[data-ab-open]');
-  if (pill) { event.preventDefault(); event.stopPropagation(); openApprovalPopover(pill); return; }
-  if (!event.target?.closest?.('.ab-pop')) closeApprovalPopover();
-}, true);
-globalThis.document?.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeApprovalPopover(); });
-if (globalThis.MutationObserver && globalThis.document?.body) new MutationObserver(scheduleApprovalPills).observe(document.body, { childList: true, subtree: true });
 
 // Read a form's values back out; only return fields CHANGED from inherited.
 function collectForm(root, fields) {
@@ -7239,8 +7104,6 @@ async function boot() {
   // Account email (confirmation, password reset) only when the installation can send it.
   S.emailDelivery = session.emailDelivery === true;
   S.missedAlert = session.missedAlert || null;
-  // Stop all (wiki features/autonomy § Stop all): one banner on every page while it is on.
-  S.autonomyStopped = session.autonomyStopped || null;
   // Accounts linked to this one (Profile → Notifications): their urgent asks alert here too.
   S.linkedAccounts = session.linkedAccounts || 0;
   // Preferences that follow the person to every device (GET|PATCH /api/user/preferences).
@@ -9072,7 +8935,6 @@ function renderShell() {
       <button class="btn primary mobile-ask" id="mobile-ask" type="button" aria-haspopup="dialog" title="Ask ${esc(siteName())} — no computer, starts in seconds">${ICON.chat}<span>Ask</span></button>
     </div>
     ${verificationBanner()}
-    ${stoppedBanner()}
     <div class="body">
       <div class="rail" id="rail">
         <div class="rail-head">
@@ -10935,7 +10797,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     // "Needs approval" says whose move it is; "Waiting for approval" would repeat it.
     const needs = needsOnlyHtml(S.searchResult?.needs?.[t.id]);
     const state = awaiting ? needs || awaitingApprovalStatus()
-      : avatar ? `${avatarChip()}${approvalPillSlot(`avatar:${t.id}`)}${needs}` : statusHtml('Draft', 'draft') + needs;
+      : avatar ? `${avatarChip()}${needs}` : statusHtml('Draft', 'draft') + needs;
     return `
     <div class="task-row${archived ? ' archived' : ''}${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
       ${statusHtml('', awaiting || why || needs ? 'human' : 'draft', { className: 'task-lead' })}
@@ -11099,24 +10961,21 @@ function rowRequestsHtml(t) {
   const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
   const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || (loaded.credential || []).find((request) => request.itemId === id)?.label || 'a saved credential';
-  // A request with its person's Always ▾: the row is its ask card (its once button is what Always then answers).
-  const askAttrs = (request) => loaded.always?.[request.id] ? ` data-ask-card="${esc(request.id)}" data-ask-task="${esc(t.id)}"` : '';
-  const always = (request) => askAlwaysHtml(loaded.always?.[request.id]);
   const decisions = [
     ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
       const item = loaded.items.find((candidate) => candidate.id === request.itemId);
-      const question = request.kind === 'reset' ? `“${itemLabel(request.itemId)}” didn’t work`
-        : request.mode === 'reveal' ? `Show “${itemLabel(request.itemId)}” to the agent?` : `Use “${itemLabel(request.itemId)}” without seeing it?`;
+      const question = request.kind === 'reset' ? `“${itemLabel(request.itemId)}” didn’t work` : request.ask
+        || (request.mode === 'reveal' ? `Show “${itemLabel(request.itemId)}” to the agent?` : `Use “${itemLabel(request.itemId)}” without seeing it?`);
       // Choosing a credential, or fixing one, happens on the task page.
-      const answers = request.itemId && request.kind !== 'reset'
-        ? credentialChoices(request, item).filter(([act]) => act !== 'always')
+      const answers = (request.itemId || request.site) && request.kind !== 'reset'
+        ? credentialChoices(request, item).filter(([act]) => act !== 'always' || request.owner || request.site)
           .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}"${act === 'once' ? ' data-ask-once' : ''} title="${esc(tip)}">${label}</button>`).join('')
         : '';
       // Not in the vault: filled in on the row itself.
       const fill = !request.itemId && request.fill ? credentialFillHtml(request.fill, request.id, credentialFillPath(request)) : '';
-      const asked = request.itemId ? esc(question) : request.fill?.type ? `Use “${esc(request.fill.label)}” without seeing it?` : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`;
-      return `<div class="row-decision${fill ? ' has-fill' : ''}" data-vreq="${esc(request.id)}"${answers ? askAttrs(request) : ''}><span class="row-ask-q"${request.why ? ` title="${esc(request.why)}"` : ''}>${asked}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
-        <span class="row-ask-actions">${answers ? answers + always(request) : fill ? '' : '<span class="task-sub">Open to choose</span>'}</span>${fill}</div>`;
+      const asked = request.itemId || request.site ? esc(question) : request.fill?.type ? `Use “${esc(request.fill.label)}” without seeing it?` : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`;
+      return `<div class="row-decision${fill ? ' has-fill' : ''}" data-vreq="${esc(request.id)}"><span class="row-ask-q"${request.why ? ` title="${esc(request.why)}"` : ''}>${asked}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
+        <span class="row-ask-actions">${answers ? answers : fill ? '' : '<span class="task-sub">Open to choose</span>'}</span>${fill}</div>`;
     }),
     ...(loaded.connections || []).filter((c) => !c.dismissed && ['requested', 'connecting'].includes(c.status) && rowCanConnect(c, signedIn)).map((c) => {
       // Signing in happens in a new tab, as on the task page; Allow reuses an account already connected.
@@ -11127,15 +10986,15 @@ function rowRequestsHtml(t) {
       <span data-connection-result hidden></span></div>`;
     }),
     // Anyone who may decide answers here, routed or not (task #1093).
-    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}"${askAttrs(request)}>
+    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
       ${permissionAskHtml(request, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button>${always(request)}</span></div>`),
-    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}"${askAttrs(request)}>
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
+    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
       ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button>${always(request)}</span></div>`),
-    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}"${askAttrs(request)}>
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
+    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button>${always(request)}</span></div>`),
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
     // Answered with its Status item's own answers; an app's form or page is answered on the task page.
     // A question or Review with evidence shows it, under the quick question that asks it if the row has one.
     ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
@@ -11146,12 +11005,6 @@ function rowRequestsHtml(t) {
       if (evidence && item.form && rowQuickQuestion(t) && KarmaxMarkdown.parseForm(item.form).form?.quick)
         return `<div class="row-decision row-evidence-only" data-ask="${esc(item.id)}">${evidence}</div>`;
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
-      // A browser card: the one ask card (Allow once · Deny · Always ▾), compact.
-      if (item.shortcuts || item.noAuthorizer) return askCard({ compact: true,
-        attrs: `data-ask="${esc(item.id)}" data-ask-card="${esc(item.shortcuts?.[0]?.route?.body?.card || '')}" data-ask-task="${esc(t.id)}"`,
-        title: `${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}`, noAuthorizer: item.noAuthorizer, note: item.noAuthorizer ? 'No Authorizer here · Choose one' : '',
-        buttons: (item.actions || []).map((action, index) => ({ label: action.label, primary: action.primary, tip: action.tip, attr: `data-ask-act="${index}"${action.disabled ? ' disabled' : ''}` })),
-        shortcuts: item.shortcuts });
       const answers = (item.actions || []).map((action, index) => askActionHtml(action, `data-ask-act="${index}"`)).join('');
       return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}${askLineHtml(item)}</span>
         <span class="row-ask-actions">${answers || (evidence ? '' : '<span class="task-sub">Open to answer</span>')}</span>${evidence}</div>`;
@@ -11189,9 +11042,7 @@ async function loadRowDecisions(t) {
     // Questions with evidence, and a Review with the task's artifacts (what it is reviewed on).
     const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || (item.attachments?.length && todoIsDerived(item))
       || todoIsReview(item) || isArtifact(item));
-    // A request's Always ▾ (its person's shortcuts), from its Status item: the same one ask card here (wiki features/autonomy § Cards).
-    const always = Object.fromEntries((status?.items || []).filter((item) => item.requestId && item.open && item.shortcuts?.length).map((item) => [item.requestId, item.shortcuts]));
-    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items, always });
+    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
   load.promise = promise;
   rowDecisionLoads.set(t.id, load);
@@ -11274,7 +11125,6 @@ function wireRowAsks(root = $('#main')) {
     wireRepositoryAccessRequestActions(box, organizationId, done, failed);
     // A connection settles when its sign-in does: its own events reload the row.
     wireConnectionActions(box, organizationId, resolved);
-    wireAskShortcuts(box, (card) => done(undefined, card));
     // A Status ask's answer: exactly the call its item makes (answerTodo).
     box.querySelectorAll('[data-ask] [data-ask-act]').forEach((button) => button.addEventListener('click', async () => {
       const row = button.closest('[data-ask]');
@@ -11976,7 +11826,7 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
     const open = expanded.has(t.id);
     return `<div class="pick-row" data-nav data-task="${t.id}">
       <div class="task-main">
-        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${t.params?.archived ? ' <span class="chip">Archived</span>' : ''}${t.params?.repeatable ? ' <span class="chip">Repeatable</span>' : ''}${t.params?.avatar ? ` ${avatarChip()}${approvalPillSlot(`avatar:${t.id}`)}` : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
+        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${t.params?.archived ? ' <span class="chip">Archived</span>' : ''}${t.params?.repeatable ? ' <span class="chip">Repeatable</span>' : ''}${t.params?.avatar ? ` ${avatarChip()}` : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
         <div class="task-sub">${organizationWide && t.projectId !== S.projectId ? projectLabel(t) : ''}${statusHtml(chipLabel, tone)}${priorityFlag(t)}${tagChips(t, false)}</div>
       </div>
       ${mode === 'agent' ? `<span class="pk-caret">${open ? '▾' : '▸'}</span>` : ''}
@@ -13906,7 +13756,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The main column reads like the task it describes: the prompt, the agent
   // that does it, who answers its questions, who reviews it, the computer it
   // runs on, then its branches and when it starts.
-  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'authorizer' ? 1.5 : f.name === 'autonomy' ? 1.6 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
+  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
   const agentFields = restFields.filter((f) => agentRank(f) < 3).sort((a, b) => agentRank(a) - agentRank(b));
   // "Allow several branches" does nothing for a task without repositories.
   const otherFields = restFields.filter((f) => agentRank(f) === 3 && (f.name !== 'multiPr' || worksInRepositories(projectId, inherited)));
@@ -13965,7 +13815,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             ${draft?.id && !templateEdit ? taskCreatorHtml({ taskId: draft.id, creator: recordCreator(draft) }) : ''}
             ${promptField ? renderField(promptField, values[promptField.name], inherited[promptField.name], true) : ''}
             ${judgeForm ? avatarSectionTag : ''}
-            ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.name === 'autonomy' ? 'autonomy' : f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
+            ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
               ? '<p class="tf-basic-model" id="tf-basic-model" hidden></p>' : ''}</section>`).join('')}
             ${judgeForm ? '' : '<section class="tf-section tf-data" id="tf-data" hidden></section>'}
             ${otherFields.length && !judgeForm ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
@@ -17695,9 +17545,7 @@ function reviewActionBtn(a, i, v) {
     return `<a class="btn sm" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener" title="${title}">${label}</a>`;
   // A spend asked of people can be ignored like any request (its to-do item's ✕).
   const ignore = isPayment && a.operation === 'approve' ? waitDismissHtml(v, (item) => item.kind === 'spend' && item.requestId === a.requestId) : '';
-  // Beside Approve, what you have left to approve spending (nothing when unlimited).
-  const mine = isPayment && a.operation === 'approve' && S.user?.id ? approvalPillSlot(`user:${S.user.id}`) : '';
-  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${mine}${ignore}${isPayment && a.operation === 'approve' ? avatarDecisionHtml(a.avatarDecision) : ''}`;
+  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}${isPayment && a.operation === 'approve' ? avatarDecisionHtml(a.avatarDecision) : ''}`;
 }
 
 /** Ask for one line of text. With `options.toggle` ({label, tip}) it also offers
@@ -23707,27 +23555,9 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
 // question or a failure opens in the Status tab instead.
 function statusCardActionsHtml(item) {
   if (S.publicView || !askDecidable(item) || item.form || item.fill || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
-  return `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${statusAskWhy(item)}${item.actions.map((action, index) =>
-    askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}${statusAskAlways(item)}</span>`;
+  return `<span class="todo-ask-actions">${item.actions.map((action, index) =>
+    askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}</span>`;
 }
-// A browser ask decide() raised is the one ask card wherever it is answered: its
-// Always ▾ (the person's shortcuts) beside Allow once · Deny, and the link to
-// choose an Authorizer when there was none (wiki features/autonomy § Cards).
-function statusAskCardAttrs(item) {
-  if (!item.shortcuts?.length && !item.noAuthorizer) return '';
-  const body = item.shortcuts?.[0]?.route?.body || {};
-  return ` data-ask-card="${esc(body.card || item.requestId || '')}" data-ask-task="${esc(body.task || S.view?.taskId || '')}"`;
-}
-// An ask card says why, in the agent's own words (its item's body), as askCard does.
-function statusAskWhy(item) {
-  if ((!item.shortcuts?.length && !item.noAuthorizer) || !item.body || item.done) return '';
-  const why = String(item.body).replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
-  return why ? `<div class="ask-why" title="The agent’s own words">“${esc(why)}”</div>` : '';
-}
-function statusAskAlways(item) {
-  return askAlwaysHtml(item.shortcuts) + (item.noAuthorizer ? `<span class="ask-note">${askNoAuthorizerHtml()}</span>` : '');
-}
-
 // A section's fold key, per task: which "N seen" lists and the Archive are open.
 function statusFoldOpen(v, key) { return !!S.statusFolds?.[v.taskId]?.has(key); }
 function toggleStatusFold(v, key) {
@@ -24526,7 +24356,6 @@ function wireTodos() {
   wireStatusReplyBoxes(card);
   wireStatusKeys(card);
   // Always ▾ on a browser ask: its own listeners (the menu's buttons are wired once each).
-  wireAskShortcuts(card, () => refreshTask('todos'));
   if (!card || card.todoWired) return;
   card.todoWired = true;
   card.addEventListener('change', (event) => {
@@ -24771,7 +24600,7 @@ function statusTabItemHtml(v, item, state) {
         ? `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" disabled title="${esc(action.tip || '')}">${esc(action.label)}</button>${action.tip ? policyTip(action.tip) : ''}`
         : askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
-    const askAct = act && item.actions?.length && statusAskCardAttrs(item) ? `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${act}${statusAskAlways(item)}</span>` : act;
+    const askAct = act;
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}`
       : derived && item.asMaintainer ? maintainerConfirmNote(item) : '';
     // The question (or failure) the task waits on now can be passed to someone who can answer it (it was the Input requested card's).
@@ -24947,7 +24776,6 @@ function paintStatusTab() {
   while (list.children.length > next.length) list.lastElementChild.remove();
   carryReply();
   wireStatusReplyBoxes(list);
-  wireAskShortcuts(list, () => refreshTask('todos'));
   // The foot is drawn again only when what it shows changed (its resource rows load on their own).
   const foot = host.querySelector('#status-foot');
   const footHtml = statusFootHtml(v);
@@ -25804,7 +25632,7 @@ function paramsSection(v) {
   };
   // The task form's order: the prompt, its agents, then where it runs.
   const rank = (f) => (f.bind === 'prompt' ? -1 : f.type === 'agent' && !f.calledAgent ? 0 : f.type === 'responder' ? 1
-    : f.type === 'authorizer' ? 1.5 : f.name === 'autonomy' ? 1.6 : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
+    : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
   const agentFields = fields.filter((f) => rank(f) < 4 && f.type !== 'coordinator').sort((a, b) => rank(a) - rank(b));
   // A run started without repositories ignores "Allow several branches" (worksInRepositories).
   const startedRepos = paramEffective(v, 'repos');
@@ -35979,7 +35807,6 @@ function settingsView(proj) {
     ${paymentsCard('project')}
     <div class="settings-section-title" id="project-people"><div>People &amp; authorization</div></div>
     <div class="card"><div id="project-access">Loading…</div></div>
-    <div class="card" id="project-autonomy"><div class="setting-row setting-muted">Loading…</div></div>
     <div class="card"><div id="project-conversation-sharing">Loading…</div></div>
     ${proj.coordinator ? '' : '<div class="card"><div id="project-public-access">Loading…</div></div>'}
     <div class="settings-section-title" id="project-workflows"><div>Workflows ${policyTip(`The recipes this project's tasks run on, and their versions. New tasks start on the version chosen here; running tasks keep the version they started on. Latest follows platform releases.`)}</div></div>
@@ -36382,103 +36209,23 @@ async function hydrateOrganizationRelays(organizationId) {
   } catch (error) { paneError(box, error, () => hydrateOrganizationRelays(organizationId)); }
 }
 
-// ── An organization's or project's Autonomy (wiki features/autonomy § Organizations and projects) ──
-// What agents may do with the organization's things (its cards, vault items, access, a project's apps) without a
-// check: the same rows and presets as Profile → Autonomy, its Approver for Authorizer, people with the authority
-// for Ask. A project's is never looser than its organization's ("Same as organization" adds nothing).
-const SCOPE_AUTONOMY_ROWS = [
-  ['read', 'Read and browse', 'Reading through the organization’s and its projects’ app accounts.'],
-  ['act', 'Act', 'Sending, posting and changing things through those accounts.'],
-  ['sensitive', 'Sensitive places', 'Those accounts in email, banking, payment, password, government and health apps.'],
-  ['security', 'Security', 'Seeing the secret of an organization’s or project’s vault item; account and sharing settings.'],
-  ['money', 'Money', 'Paying with the organization’s or a project’s cards. Never beyond a task’s budget; never the Approver’s to decide.'],
-  ['lending', 'Lending access', 'Giving tasks permissions and repository access no member lends them. Members whose Lending is Do still lend what they hold, unless this says Ask.'],
-];
-const SCOPE_AUTONOMY_CELLS = [['do', 'Do', 'Agents go ahead without a check.'],
-  ['authorizer', 'Approver', 'The project’s Approver decides (else the organization’s); without one, people do.'],
-  ['ask', 'Ask', 'People with the authority decide; the Approver doesn’t.']];
-const SCOPE_AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read with the organization’s things and ask before anything else.'],
-  ['balanced', 'Balanced', 'Agents read and act through its apps; sensitive places, security, money and lending ask.'],
-  ['delegated', 'Delegated', 'Like Balanced, but the Approver decides sensitive places, security and lending. Money still asks.'],
-  ['full', 'Full', 'Agents do everything, money within each task’s budget; the Approver decides security and lending.']];
-const SCOPE_STRICTNESS = { do: 0, authorizer: 1, ask: 2, block: 3 };
-const NEW_MEMBER_TIP = 'The Autonomy new members start with: Balanced or stricter. It is theirs to change, and never changes anyone already here.';
-async function hydrateScopeAutonomy(kind, id) {
-  const box = $(kind === 'organization' ? '#organization-autonomy' : '#project-autonomy');
+// Whether members may turn on "Approve all I hold" here (wiki features/task-authorizer): admins turn it off for everyone.
+async function hydrateOrganizationAutoApprove(organizationId) {
+  const box = $('#organization-auto-approve');
   if (!box) return;
-  const base = `/api/${kind === 'organization' ? 'organizations' : 'projects'}/${encodeURIComponent(id)}/autonomy`;
-  let view, history;
+  const base = `/api/organizations/${encodeURIComponent(organizationId)}/auto-approve`;
   try {
-    [view, { changes: history = [] } = {}] = await Promise.all([
-      api(base).then((r) => kind === 'project' ? r.table : r), api(`${base}/history?limit=10`).catch(() => ({}))]);
-  } catch (error) { paneError(box, error, () => hydrateScopeAutonomy(kind, id)); return; }
-  if (!box.isConnected || !view?.table) return;
-  // A redraw keeps what was open (Customize, History).
-  const opened = { customize: box.querySelector('.autonomy-customize')?.open, history: box.querySelector('.autonomy-history')?.open };
-  const refresh = () => hydrateScopeAutonomy(kind, id);
-  const undo = async (version) => {
-    try { await api(`${base}/undo`, { method: 'POST', body: JSON.stringify({ version }) }); toast('Undone'); }
-    catch (error) { toast(plainError(error), true); }
-    await refresh();
-  };
-  const save = async (body, done = 'Saved', method = 'PATCH') => {
-    try {
-      const before = view.version || 0;
-      const after = await api(base, { method, body: JSON.stringify(method === 'PATCH' ? { ...body, version: before } : body) });
-      const version = (after.table && kind === 'project' && method === 'POST' ? after.table : after).version || 0;
-      toast(done, false, version > before ? { label: 'Undo', fn: () => undo(version) } : undefined);
-    } catch (error) { toast(plainError(error), true); }
-    await refresh();
-  };
-  const project = kind === 'project';
-  const org = view.organization?.table;
-  const shown = project ? view.effective : view.table;
-  const off = view.canEdit ? '' : ' disabled';
-  // Do on Security or Lending is an owner's alone; a project's cell never looser than its organization's.
-  const cellSelect = (row, label) => `<select class="personal-select" data-scope-cell="${row}" aria-label="${esc(label)}"${off}>${
-    SCOPE_AUTONOMY_CELLS.filter(([cell]) => !(row === 'money' && cell === 'authorizer')).map(([cell, word, tip]) => {
-      const ownerOnly = cell === 'do' && (row === 'security' || row === 'lending') && !view.owner && shown[row] !== 'do';
-      const looser = project && org && SCOPE_STRICTNESS[cell] < SCOPE_STRICTNESS[org[row]];
-      const why = looser ? `The organization’s table says ${SCOPE_AUTONOMY_CELLS.find(([c]) => c === org[row])?.[1] || org[row]}` : ownerOnly ? 'Only an owner can set this' : tip;
-      return `<option value="${cell}" title="${esc(why)}"${cell === shown[row] ? ' selected' : ''}${looser || ownerOnly ? ' disabled' : ''}>${word}</option>`;
-    }).join('')}</select>`;
-  const inherit = project && view.inherit;
-  const presetButtons = [...(project ? [['inherit', 'Same as organization', `Follows the organization’s table (${SCOPE_AUTONOMY_PRESETS.find(([p]) => p === view.organization?.preset)?.[1] || 'Full'}) and adds nothing.`]] : []), ...SCOPE_AUTONOMY_PRESETS];
-  const pressed = (value) => value === 'inherit' ? !!inherit : !inherit && view.preset === value;
-  const presets = `<span class="segmented" role="group" aria-label="${esc(project ? 'Project autonomy preset' : 'Organization autonomy preset')}">${presetButtons.map(([value, label, tip]) =>
-    `<button type="button" data-scope-preset="${value}" aria-pressed="${pressed(value)}" title="${esc(value === 'full' && project ? `${tip} The project runs itself: a CEO plans the work and its Approver decides requests.` : tip)}"${off}>${label}</button>`).join('')}</span>${
-    view.customized ? '<span class="autonomy-customized">· customized</span>' : ''}`;
-  const table = `<div class="autonomy-table">${SCOPE_AUTONOMY_ROWS.map(([row, label, tip]) => `<span>${esc(label)} ${policyTip(tip)}</span>${cellSelect(row, label)}`).join('')}</div>`;
-  const warning = view.warning ? `<div class="scope-autonomy-warning" role="note">${esc(view.warning)}${view.backer ? ` <span class="setting-muted">· ${esc(view.backer)}</span>` : ''}</div>` : '';
-  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task(?:-agent)?:/.test(by) ? 'An agent' : by.startsWith('user:') ? 'A member' : by.startsWith('organization:') ? 'New member' : by;
-  const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
-      <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' && view.canEdit ? `<button type="button" class="btn sm" data-scope-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
-  const newMembers = project ? '' : `<div class="setting-row"><label class="setting-label" for="scope-new-members">Preset for new members ${policyTip(NEW_MEMBER_TIP)}</label>
-      <span class="setting-value"><select class="personal-select" id="scope-new-members" data-scope-new-members${off}>${AUTONOMY_PRESETS.filter(([value]) => value === 'careful' || value === 'balanced').map(([value, label]) =>
-        `<option value="${value}"${value === view.newMembers ? ' selected' : ''}>${label}</option>`).join('')}</select></span><span class="setting-actions"></span></div>`;
-  box.innerHTML = `<div class="setting-rows autonomy-pane scope-autonomy" data-scope-autonomy="${kind}">
-    <div class="setting-row"><span class="setting-label">Autonomy ${policyTip(project
-      ? 'What agents do with this project’s things and the organization’s without a check. Never looser than the organization’s; a task can be stricter.'
-      : 'What agents do with the organization’s things (its cards, vault items, access and apps) without a check, in every task. Members’ own Autonomy never loosens it; a task can be stricter.')}</span>
-      <span class="setting-value">${presets}</span><span class="setting-actions"></span></div>
-    ${warning}${newMembers}
-    <div class="autonomy-more">
-      <details class="autonomy-customize"${opened.customize ?? (view.customized || view.warning) ? ' open' : ''}><summary>Customize table</summary>${table}</details>
-      ${changes ? `<details class="browser-log autonomy-history"${opened.history ? ' open' : ''}><summary>History</summary>${changes}</details>` : ''}
-    </div></div>`;
-  box.querySelectorAll('[data-scope-preset]').forEach((button) => button.addEventListener('click', () => {
-    const preset = button.dataset.scopePreset;
-    if (button.getAttribute('aria-pressed') === 'true' && !view.customized) return;
-    const label = button.textContent;
-    if (!project) return void save({ preset }, `Autonomy: ${label}`);
-    if (preset === 'full' && !confirm('Make this project run itself? A CEO plans its work and its Approver decides requests. Spending starts at a $50 budget.')) return;
-    void save({ preset }, `Autonomy: ${label}`, 'POST');
-  }));
-  box.querySelectorAll('[data-scope-cell]').forEach((select) => select.addEventListener('change', () =>
-    save({ cells: { ...Object.fromEntries(SCOPE_AUTONOMY_ROWS.map(([row]) => [row, (inherit ? org : view.table)?.[row] ?? shown[row]])), [select.dataset.scopeCell]: select.value } },
-      `${SCOPE_AUTONOMY_ROWS.find(([row]) => row === select.dataset.scopeCell)?.[1]}: ${SCOPE_AUTONOMY_CELLS.find(([cell]) => cell === select.value)?.[1]}`)));
-  box.querySelector('[data-scope-new-members]')?.addEventListener('change', (event) => save({ newMembers: event.target.value }, 'New members’ preset saved'));
-  box.querySelectorAll('[data-scope-undo]').forEach((button) => button.addEventListener('click', () => undo(Number(button.dataset.scopeUndo))));
+    const view = await api(base);
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Automatic approvals ${policyTip('Members may let what their own tasks ask for, and they hold, be approved at once (Profile → Agents). Never a payment.')}</span>
+      <span class="setting-value"><label class="switch"><input type="checkbox" id="org-auto-approve" aria-label="Automatic approvals"${view.allowed ? ' checked' : ''}${view.canManage ? '' : ' disabled'}></label></span></div>`;
+    $('#org-auto-approve')?.addEventListener('change', async (event) => {
+      const input = event.currentTarget;
+      input.disabled = true;
+      try { await api(base, { method: 'PUT', body: JSON.stringify({ allowed: input.checked }) }); toast('Saved'); }
+      catch (error) { toast(plainError(error), true); }
+      await hydrateOrganizationAutoApprove(organizationId);
+    });
+  } catch (error) { paneError(box, error, () => hydrateOrganizationAutoApprove(organizationId)); }
 }
 
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
@@ -37650,7 +37397,6 @@ function wireSettingsView(proj) {
   wireVaultCards(proj.organizationId, { projectId: proj.id });
   hydrateProjectConnections(proj);
   hydrateConversationSharing('project', proj.id);
-  hydrateScopeAutonomy('project', proj.id);
   hydratePublicAccess('project', proj.id);
   hydrateAvatarAvailability('project', proj.id);
   hydrateProjectSecrets(proj);
@@ -39288,7 +39034,7 @@ function decidedByHtml(request) {
   // Linked only when the console knows its project (it may be another project's).
   const task = maker.taskId && taskRecord(maker.taskId);
   const who = task ? `<a data-spa href="${esc(taskUrl(task.id, task))}">${esc(maker.label)}</a>` : esc(maker.label);
-  return `<span class="task-sub">by ${who}${approvalPillSlot(maker.by)}</span>`;
+  return `<span class="task-sub">by ${who}</span>`;
 }
 
 // An Authorizer called in to decide a request (the GET routes' `avatarDecision`,
@@ -39322,7 +39068,7 @@ function avatarDecisionHtml(decision, options) {
   const text = `<span class="avatar-decision-mark" aria-hidden="true">✦</span>${esc(label)}${decision.scope ? `<span class="avatar-decision-scope"> · ${esc(decision.scope)}</span>` : ''}`;
   const body = linked ? `<a class="avatar-decision-link" data-spa href="${esc(href)}" title="${esc(tip)}">${text}</a>`
     : `<span class="avatar-decision-link" title="${esc(tip)}">${text}</span>`;
-  return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.taskId ? approvalPillSlot(`avatar:${decision.taskId}`) : ''}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
+  return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
 }
 // Who decided a settled request: the Authorizer's chip when it was the Authorizer, else "by <who>".
 function decisionHtml(request) {
@@ -39469,14 +39215,16 @@ function credentialChoices(request, item) {
   })[item?.type] || (request.mode !== 'reveal' && turnDelivered(item)
     // Written into the agent's environment only as a turn starts (#1316).
     ? 'for one turn of the agent: the next one it starts.' : 'for this one use only.');
-  // A person's own item: "always" is for the asking person's tasks, never everyone's.
-  const person = request.owner ? (request.requester?.name || 'this person') : '';
+  // A person's identity (their own item, a site of their Chrome): one yes lends it to the asking person's tasks until revoked.
+  const person = request.requester?.name || 'this person';
+  if (request.owner || request.site) return [
+    ['always', 'Allow', `${person}’s tasks ${request.mode === 'reveal' ? 'see' : 'use'} ${request.site ? 'it' : what} from now on, until you revoke it.`, 'primary'],
+    ['deny', 'Deny', 'Refuse; the agent is told.'],
+  ];
   return [
     ['once', 'Allow once', once.charAt(0).toUpperCase() + once.slice(1)],
     ['task', 'Allow for this task', `Until this task ends. Other tasks still ask.`, 'primary'],
-    request.owner
-      ? ['always', `Always for ${person}`, `From now on ${person}’s tasks ${request.mode === 'reveal' ? 'see' : 'use'} ${what} without asking; nobody else’s.`]
-      : ['always', 'Always allow', `For this task, and from now on a task given ${what} ${request.mode === 'reveal' ? 'sees' : 'uses'} it without asking.`],
+    ['always', 'Always allow', `For this task, and from now on a task given ${what} ${request.mode === 'reveal' ? 'sees' : 'uses'} it without asking.`],
     ['deny', 'Deny', 'Refuse; the agent is told.'],
   ];
 }
@@ -39488,7 +39236,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
   const pendingHtml = pending.length
     ? pending.map((request) => {
       const bound = request.itemId ? undefined : credentialRequestBindings.get(request.id);
-      const unbound = !request.itemId && !bound;
+      const unbound = !request.itemId && !request.site && !bound;
       const item = items.find((candidate) => candidate.id === request.itemId);
       const choices = credentialChoices(request, item);
       // Not in the vault: filled in right here (its fields), unless the person picked one of the vault's.
@@ -39503,7 +39251,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       return `<div class="approval-request${request.dismissed ? ' approval-request-dismissed' : ''}" data-vreq="${esc(request.id)}"${bound ? ` data-vreq-item="${esc(bound.id)}"` : ''}>
         <div class="approval-request-main">
           <div class="approval-request-title">${title}
-            ${request.itemId ? '' : '<span class="chip approval-needed">Not in vault</span>'}
+            ${request.itemId || request.site ? '' : '<span class="chip approval-needed">Not in vault</span>'}
             ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
           </div>
           ${requestReasonLine(request, request.why, inTask)}
@@ -39517,7 +39265,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
           ${fill && !bound ? credentialFillHtml(fill, request.id, credentialFillPath(request)) : ''}
         </div>
         <div class="approval-request-actions">
-          ${request.itemId || !mayApproveRequest(request) ? '' : `${fill ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Vault &amp; payments">Add to vault</a>`}
+          ${request.itemId || request.site || !mayApproveRequest(request) ? '' : `${fill ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Vault &amp; payments">Add to vault</a>`}
           <button type="button" class="btn sm vreq-pick" aria-haspopup="dialog" title="Use one already in the vault"><span>Vault</span><span class="tf-vault-count">${bound ? esc(bound.label) : 'Choose…'}</span></button>`}
           ${choices.filter(([act]) => act === 'deny' ? mayDenyRequest(request) : mayApproveRequest(request))
             // Filled in instead: its allow buttons wait until a vault item is chosen.
@@ -39532,8 +39280,9 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
   const history = recent.length
     ? `<div class="approval-history"><div class="section-h">Recent decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
-        <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.domain || request.name || '?')}</span>
-        <span class="task-sub">${esc(({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
+        <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.label || request.site?.site || request.domain || request.name || '?')}</span>
+        <span class="task-sub">${esc(request.owner || request.site ? (request.status === 'denied' ? 'Denied' : request.resolution?.action === 'dismiss' ? 'Ignored' : 'Lent')
+          : ({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
         ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
@@ -39623,10 +39372,7 @@ function deciderLineHtml(request, why = '') {
     || (request?.mayApprove === true || request?.mayDecide === true ? { who: 'you', why }
       : request?.waitingOn ? { who: request.waitingOn, why } : null);
   if (!decider?.who) return '';
-  // One approver named: their approval budget beside them, as wherever an approver shows.
-  const approvers = (request?.audience || []).filter((selector) => approvalPrincipal(selector));
-  const pill = approvers.length === 1 ? approvalPillSlot(approvers[0]) : '';
-  return `<div class="request-decider">Decided by: ${esc(decider.who)}${pill}${decider.why ? ` ${policyTip(decider.why)}` : ''}</div>`;
+  return `<div class="request-decider">Decided by: ${esc(decider.who)}${decider.why ? ` ${policyTip(decider.why)}` : ''}</div>`;
 }
 // Whom a card waits on, beside where its buttons would be, when its foot doesn't already say so.
 function waitingUnlessDecider(request, why) {
@@ -39642,7 +39388,7 @@ function authorizerRouteHtml(request) {
   const name = (principal) => principal.startsWith('user:') ? principalLabel({ kind: 'user', userId: principal.slice(5) }) : authorizerLabel(principal);
   if (route.auto) {
     const revoked = request.status === 'revoked' || !!route.auto.revoked;
-    return `<span class="az-route" title="${esc(`Approved at once: ${name(`user:${route.auto.userId}`)}’s Autonomy says Lending: Do`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}" data-aa-task="${esc(request.taskId || request.target?.taskId || '')}">Revoke</button>`}`;
+    return `<span class="az-route" title="${esc(`Approved at once: ${name(`user:${route.auto.userId}`)} turned on Approve all I hold`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}" data-aa-task="${esc(request.taskId || request.target?.taskId || '')}">Revoke</button>`}`;
   }
   if (route.fallback) {
     const unable = (route.unable || []).map(name).join(', ');
@@ -40016,7 +39762,6 @@ function elicitationRows(cards, { history = false } = {}) {
   S.elicitDrafts ||= {};
   const row = (card) => {
     if (card.source?.kind === 'browser') return browserAskRow(card);
-    if (card.source?.kind === 'autonomy') return brakeAskRow(card);
     const may = card.mayDecide === true && !requestHeld(card);
     const app = card.source?.label || 'this app';
     // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
@@ -40174,38 +39919,17 @@ globalThis.document?.addEventListener('mouseover', (event) => {
   if (link && linked) link.title = page ? showTabTip(page) : 'Show this tab on your computer';
 });
 
-// ── Ask card (wiki features/autonomy § Cards) ──────────────────────────────
-// One component for every browser ask, on the task page and in a For you row
-// (`compact`): what · where · how much, the agent's reason as theirs, and
-// Allow once · Deny · Always ▾. Always ▾ is the card's own person's, never on
-// a card their Authorizer decides: each choice changes their Autonomy, answers
-// the card, and offers Undo.
-const ASK_ALLOW = { site: 'Allow once', share: 'Allow once', action: 'Allow once', stale: 'Allow once', resume: 'Resume', signin: 'Allow' };
-const ASK_ALLOW_TIP = { site: 'This task may use this site until it ends.', share: 'This task may use your browser until it ends.',
-  action: 'Only this action, this once.', resume: 'This task’s agents work in your browser again.',
-  signin: 'Opens Claude’s sign-in in your browser. tavya keeps it only if it is this same account; nothing else changes.' };
-const ASK_SHORTCUT_TIP = { here: 'From now on agents do this here without asking. Undo right after, or change it in Profile → Autonomy.',
-  kind: 'Changes this row of your Autonomy for every task.', preset: 'Switches your Autonomy preset for every task.' };
-/** Always ▾ and its menu: a person's shortcuts on an ask card (empty without any). */
-function askAlwaysHtml(shortcuts) {
-  // A preset switch is confirmed in place (its first click shows what changes); Delegated without an Authorizer leads to choosing one.
-  const item = (s) => s.needsAuthorizer
-    ? `<a role="menuitem" class="ask-always-item" href="${esc(profileRoute())}#autonomy" data-spa title="${esc(conceptText('avatar'))}">${esc(s.label)}</a>`
-    : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.route?.body?.request ? ` data-ask-body="${esc(JSON.stringify(s.route.body))}"${s.route.path ? ` data-ask-path="${esc(s.route.path)}"` : ''}` : ''}${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
-      s.preview && s.kind !== 'preset' ? `<span class="ask-always-preview">${esc(s.preview)}</span>` : ''}</button>`;
-  return shortcuts?.length ? `<details class="ask-always"><summary class="btn sm" title="Allow this from now on">Always ▾</summary><div class="ask-always-menu" role="menu">${
-    shortcuts.map(item).join('')}</div></details>` : '';
-}
-/** A card no Authorizer decides because the person has none: the link to choose one. */
-function askNoAuthorizerHtml() { return `No Authorizer here · <a href="${esc(profileRoute())}#autonomy" data-spa>Choose one</a>`; }
-/** model: { attrs, compact, title (html), why, note, noAuthorizer, buttons: [{label, primary, tip, attr}], shortcuts, waitingOn, chips,
+// ── Ask card ───────────────────────────────────────────────────────────────
+// One component for a browser's ask (signing a model login in there), on the task page and in a For you row
+// (`compact`): the question, the agent's reason as theirs, and Allow · Deny.
+const ASK_ALLOW = { signin: 'Allow' };
+const ASK_ALLOW_TIP = { signin: 'Opens Claude’s sign-in in your browser. tavya keeps it only if it is this same account; nothing else changes.' };
+/** model: { attrs, compact, title (html), why, note, buttons: [{label, primary, tip, attr}], waitingOn, chips,
  *  held: the request while its Authorizer decides (its answers behind "Decide yourself") } */
 function askCard(m) {
-  const always = askAlwaysHtml(m.shortcuts);
   const buttons = (m.buttons || []).map((b) => `<button type="button" class="btn sm${b.primary ? ' primary' : ''}" ${b.attr}${b.tip ? ` title="${esc(b.tip)}"` : ''}>${esc(b.label)}</button>`).join('');
-  const actions = buttons ? `${buttons}${always}` : m.held ? decideYourselfHtml(m.held)
-    : `<span class="task-sub">Waiting on ${esc(m.waitingOn || 'its owner')}</span>`;
-  const note = m.note ? `<div class="ask-note">${m.noAuthorizer ? askNoAuthorizerHtml() : esc(m.note)}</div>` : '';
+  const actions = buttons || (m.held ? decideYourselfHtml(m.held) : `<span class="task-sub">Waiting on ${esc(m.waitingOn || 'its owner')}</span>`);
+  const note = m.note ? `<div class="ask-note">${esc(m.note)}</div>` : '';
   const why = m.why ? `<div class="ask-why" title="The agent’s own words">“${esc(m.why)}”</div>` : '';
   if (m.compact) return `<div class="row-decision ask-card" ${m.attrs}><span class="row-ask-q">${m.title}${m.chips || ''}${why}${note}</span><span class="row-ask-actions">${actions}</span></div>`;
   return `<div class="approval-request elicitation browser-ask ask-card" ${m.attrs}>
@@ -40224,27 +39948,14 @@ function browserAskRow(card) {
   const may = card.mayDecide === true && !requestHeld(card);
   return askCard({
     attrs: `data-elicitation="${esc(card.id)}" data-ask-card="${esc(card.id)}" data-ask-task="${esc(card.taskId || '')}"`,
-    head: `${mine ? 'Your browser' : esc(card.source?.label || 'Browser')} ${policyTip('An agent working in your own browser asks before this. What asks is your Autonomy (Profile → Autonomy).')}`,
+    head: `${mine ? 'Your browser' : esc(card.source?.label || 'Browser')}`,
     chips: `${elicitationRouteChip(card)}${card.dismissed ? ignoredChip() : ''}`,
-    title: KarmaxMarkdown.renderMarkdown(card.message), why: card.autonomy?.why, note: card.autonomy?.note, noAuthorizer: card.autonomy?.noAuthorizer,
-    buttons: may ? [{ label: ASK_ALLOW[kind] || 'Allow once', primary: true, tip: ASK_ALLOW_TIP[kind], attr: 'data-elicit-act="accept"' }, { label: 'Deny', attr: 'data-elicit-act="decline"' }] : [],
-    shortcuts: may ? card.autonomy?.shortcuts : [], waitingOn: card.waitingOn, held: requestHeld(card) ? card : undefined,
-  });
-}
-/** The burst brake's card: one per spike, the person's alone (wiki features/autonomy § Burst brake). */
-function brakeAskRow(card) {
-  const may = card.mayDecide === true && card.status === 'open';
-  return askCard({
-    attrs: `data-elicitation="${esc(card.id)}" data-ask-card="${esc(card.id)}" data-ask-task="${esc(card.taskId || '')}"`,
-    head: `${ICON_STOP} Burst brake ${policyTip('This task did an unusual amount as you in a short time, so it is paused until you look. Switch the brake off in Profile → Autonomy.')}`,
-    chips: card.status !== 'open' ? ` <span class="chip">${card.status === 'accepted' ? 'Let go on' : 'Kept paused'}</span>` : '',
     title: KarmaxMarkdown.renderMarkdown(card.message),
-    buttons: may ? [{ label: 'Let it go on', primary: true, tip: 'It may act as you again; the brake watches for the next spike.', attr: 'data-elicit-act="accept"' },
-      { label: 'Keep paused', tip: 'Its outward actions stay refused until you let it go on (Profile → Autonomy).', attr: 'data-elicit-act="decline"' }] : [],
-    waitingOn: card.waitingOn,
+    buttons: may ? [{ label: ASK_ALLOW[kind] || 'Allow', primary: true, tip: ASK_ALLOW_TIP[kind], attr: 'data-elicit-act="accept"' }, { label: 'Deny', attr: 'data-elicit-act="decline"' }] : [],
+    waitingOn: card.waitingOn, held: requestHeld(card) ? card : undefined,
   });
 }
-/** Always ▾'s menu, under its button and inside the window (fixed: the lists it sits in clip what overflows them). */
+/** A Show tab ▾ menu, under its button and inside the window (fixed: the lists it sits in clip what overflows them). */
 function placeAskMenu(details) {
   const menu = details.querySelector('.ask-always-menu');
   if (!menu || !details.open) return;
@@ -40269,57 +39980,6 @@ function followAskMenus() {
 globalThis.document?.addEventListener('scroll', followAskMenus, true);
 globalThis.addEventListener?.('resize', followAskMenus);
 globalThis.document?.addEventListener('click', (event) => document.querySelectorAll('details.ask-always[open]').forEach((d) => { if (!d.contains(event.target)) d.open = false; }));
-/** How long after arming “Switch to <preset>” its confirming click is ignored. */
-const ASK_CONFIRM_MS = 400;
-/** Always ▾ on any ask card under `root`: changes the person's table, answers the card, then Done · Undo. */
-function wireAskShortcuts(root, onDone) {
-  // Wired once each, marked by a property, not an attribute: a redraw compares and patches attributes.
-  root?.querySelectorAll('[data-ask-card] details.ask-always').forEach((details) => {
-    if (details.askWired) return;
-    details.askWired = true;
-    details.addEventListener('toggle', () => placeAskMenu(details));
-  });
-  root?.querySelectorAll('[data-ask-card] [data-ask-shortcut]').forEach((button) => {
-    if (button.askWired) return;
-    button.askWired = true;
-    button.addEventListener('click', async (event) => {
-      const card = button.closest('[data-ask-card]');
-      // Switch to <preset>: the first click asks to confirm, saying what changes; a second one applies it,
-      // but not within ASK_CONFIRM_MS of the first (a double-click only arms it: the preview must be readable first).
-      if (button.dataset.askConfirm !== undefined && (!button.dataset.armed || Date.now() - Number(button.dataset.armed) < ASK_CONFIRM_MS)) {
-        event.preventDefault();
-        if (button.dataset.armed) return;
-        button.dataset.armed = String(Date.now());
-        button.classList.add('armed');
-        // “Switch to Delegated? · Confirm”, with what changes on the line below.
-        button.innerHTML = `<span>${esc(button.textContent.trim())}? · Confirm</span>${button.dataset.askConfirm ? `<span class="ask-always-preview">${esc(button.dataset.askConfirm)}</span>` : ''}`;
-        placeAskMenu(button.closest('details'));
-        return;
-      }
-      card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
-      try {
-        // A request's card ({request, id, …}) changes the table; its own Allow once then answers it, through its surface's route.
-        const body = button.dataset.askBody ? JSON.parse(button.dataset.askBody) : { card: card.dataset.askCard, task: card.dataset.askTask, kind: button.dataset.askShortcut };
-        const done = await api(button.dataset.askPath || '/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify(body) });
-        if (done.allowOnce) {
-          card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
-          (card.querySelector('[data-ask-once]') || card.querySelector('.btn.primary:not([data-ask-shortcut])'))?.click();
-        }
-        toast('Done', false, { label: 'Undo', fn: async () => {
-          // An organization's or project's card changed that table: Undo there.
-          const table = done.scope ? `/api/${done.scope.kind === 'organization' ? 'organizations' : 'projects'}/${encodeURIComponent(done.scope.id)}/autonomy` : '/api/user/autonomy';
-          try { await api(`${table}/undo`, { method: 'POST', body: JSON.stringify({ version: done.undo }) }); toast('Undone'); }
-          catch (error) { toast(plainError(error), true); }
-        } });
-        await onDone?.(card);
-      } catch (error) {
-        card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
-        toast(plainError(error), true);
-      }
-    });
-  });
-}
-
 // Who answers an app account's questions: its answer policy (wiki features/mcp-elicitation § Answer policy).
 const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Approver decides'], ['auto', 'Approve automatically']];
 function elicitationPolicyTip(app) {
@@ -40339,7 +39999,6 @@ function elicitationRouteChip(card) {
 
 function wireElicitationActions(root, taskId, onDone) {
   if (!root) return;
-  wireAskShortcuts(root, onDone);
   root.querySelectorAll('[data-elicitation]').forEach((row) => {
     if (row.dataset.wired) return;
     row.dataset.wired = '1';
@@ -40354,7 +40013,7 @@ function wireElicitationActions(root, taskId, onDone) {
           { method: 'POST', body: JSON.stringify(body) });
         delete S.elicitDrafts?.[id];
         KarmaxMarkdown.forgetTextBoxes(`form:elicit-${id}`);
-        toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.source?.kind === 'autonomy' ? 'Going on' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : card?.source?.kind === 'autonomy' ? 'Kept paused' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
         await onDone?.();
       } catch (error) {
         row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
@@ -40461,7 +40120,7 @@ function appUsesHtml(id, uses = []) {
 
 // Beside a project's or organization's app account in Connected apps: who answers its app's confirmations. A project's maintainers choose; others see it.
 function elicitationPolicyControl(connector) {
-  // A person's own account: its questions follow their Autonomy table (each tool's row; only they answer what only they can).
+  // A person's own account has no policy: agents answer its confirmations; real questions go to its owner (Authorizer first).
   if (!connector?.elicitationPolicy || (connector.ownerId && !connector.ownerProjectId)) return '';
   const may = !!connector.ownerProjectId && connector.canManage === true;
   const label = ELICITATION_POLICY_CHOICES.find(([value]) => value === connector.elicitationPolicy)?.[1] || connector.elicitationPolicy;
@@ -40692,7 +40351,6 @@ async function hydratePersonalBrowser(card) {
     try { await api(path, init); if (done) toast(done); } catch (error) { toast(plainError(error.message), true); }
     await refresh();
   };
-  // Which sites agents use and what asks is Autonomy's (Profile → Autonomy); this is the browser itself.
   view = { browsers: [], log: [], sharing: {}, ...view };
   // tavya's browser on a computer (`tavya relay`) is named so, its Chrome beside; its window stops it, so it has no sign-out here.
   const browsers = view.browsers.map((b) => `<div class="setting-row personal-row browser-row">
@@ -40732,17 +40390,8 @@ async function hydratePersonalBrowser(card) {
       value: String(view.signIns.length), body: signIns }) : '')
     + foldRow({ key: 'activity', cls: 'browser-log', name: `Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}`, body: log || '<div class="queue-empty">Nothing yet.</div>' })
     + (view.history?.length ? foldRow({ key: 'history', cls: 'relay-history browser-history', name: 'Connection', body: `<table class="relay-history-table"><thead><tr><th>When</th><th>Browser</th><th>What</th></tr></thead><tbody>${browserHistoryRows(view.history)}</tbody></table>` }) : ''));
-  // Stop all is the heading's: it stops every agent acting as them, here and everywhere (as Autonomy's does).
-  const stopSlot = card.querySelector('.browser-stop-slot');
-  if (stopSlot) stopSlot.innerHTML = view.stopped ? `<span class="chip failed">All agents stopped</span> <a class="btn sm" data-spa href="${profileRoute()}#autonomy" title="Stop all is on: only you can let agents act again">Resume…</a>`
-    : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="${esc('Stop all: stops every agent acting as you, in your browsers and everywhere else. Only you can resume.')}">Stop all</button>`;
   box.querySelectorAll('[data-browser-signout]').forEach((button) => button.addEventListener('click', () =>
     send(`/api/user/browser/devices/${encodeURIComponent(button.dataset.browserSignout)}`, { method: 'DELETE' }, 'Signed out')));
-  card.querySelector('[data-browser-stop]')?.addEventListener('click', (event) => {
-    const stop = event.currentTarget.dataset.browserStop === 'stop';
-    void send('/api/user/browser/stop', { method: 'POST', body: JSON.stringify({ stopped: stop }) }, stop ? 'All agents stopped' : 'Agents may act again')
-      .then(() => api('/api/user/autonomy').then((v) => setAutonomyStopped(v.stopped)).catch(() => {}));
-  });
   box.querySelectorAll(`select[${attr}][data-sharing]`).forEach((select) => select.addEventListener('change', () =>
     send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ sharing: { [select.dataset.sharing]: select.value } }) }, 'Saved')));
   box.querySelectorAll(`[${attr}][data-unshare]`).forEach((button) => button.addEventListener('click', () => {
@@ -44253,15 +43902,14 @@ const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Ot
 const PERSONAL_TIPS = {
   apps: 'Your own app accounts, in each organization where you connected them.',
   logins: 'Passwords, API keys, SSH keys and .env files of your own. Stored encrypted under your own key; agents use them without seeing them unless you allow it.',
-  cards: 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Authorizer) for every payment, within the card’s limit.',
-  browser: 'Agents can work in your own browser, with your sign-ins, through the tavya extension, or in tavya’s browser, which tavya relay opens on your computer: in tabs of their own, only on sites you allow, asking before they send, buy, delete, post or change an account.',
+  cards: 'Payment cards of your own. Each payment asks you (or your Authorizer), within the card’s limit; people you lend it to pay within their task’s budget.',
+  browser: 'Agents can work in your own browser, with your sign-ins, through the tavya extension, or in tavya’s browser, which tavya relay opens on your computer: in tabs of their own. Using a site you’re signed in to asks you (or your Authorizer) once per site.',
   relay: 'Agents’ browsing can go through your computer when you turn it on in the tavya app (or run tavya relay): sites that block cloud servers then see your home IP. It never reaches your home network. The log shows which task reached which site.',
 };
 // Where an organization of theirs has it (Early access: person-browser).
 const personBrowserOn = () => (S.organizations || []).some((o) => (o.features || []).includes('person-browser'));
 
-// Who sees it (Sharing keeps only that and "Always for …"); whether your own tasks ask, and who decides, is your
-// Autonomy table's — "Always allow" on a card adds it there, and Profile → Autonomy lists it (wiki features/autonomy).
+// Who sees it, and whose tasks use it ("Always for …"): your own tasks use it without asking (wiki features/simple-permissions).
 function personalSharingSelects(sharing, attr) {
   return `<select class="personal-select" ${attr} data-sharing="visibility" aria-label="Who sees it" title="${esc(PERSONAL_VISIBILITY.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}">${
     PERSONAL_VISIBILITY.map(([v, label]) => `<option value="${v}"${v === (sharing?.visibility || 'organization') ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
@@ -44275,217 +43923,76 @@ function personalPeopleHtml(sharing, attr, names = {}) {
   }).join('')}</span>` : '';
 }
 
-// ── Profile → Autonomy (wiki features/autonomy § UI) ───────────────────────
-// How much agents do as you without asking: a preset, your Authorizer, the
-// burst brake, the table (Customize) and its Exceptions, what your Authorizer
-// decided, and the history with Undo. One self-contained pair: the pane's cards
-// (anchor /profile#autonomy) and their hydration.
-const AUTONOMY_ROWS = [
-  ['read', 'Read and browse', 'Opening sites and reading pages, apps and files.'],
-  ['act', 'Act', 'Sending, posting, deleting and uploading on ordinary sites and apps.'],
-  ['sensitive', 'Sensitive places', 'Email, banking, payment, password, government and health sites: anything there.'],
-  ['security', 'Security', 'Changing passwords, account or sharing settings.'],
-  ['money', 'Money', 'Buying and paying. Never beyond a task’s budget; never an Authorizer’s to decide.'],
-  ['lending', 'Lending access', 'Giving tasks access you hold (permissions, repositories), and letting someone else’s task use your things. Someone else’s task always asks.'],
-];
-const AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read freely and ask before anything else.'],
-  ['balanced', 'Balanced', 'Agents read and act on ordinary sites; sensitive places, security, money and lending ask you.'],
-  ['delegated', 'Delegated', 'Like Balanced, but your Authorizer decides sensitive places, security and lending. Money still asks you.'],
-  ['full', 'Full', 'Agents do everything without asking, money within each task’s budget.']];
-const AUTONOMY_CELLS = [['do', 'Do'], ['authorizer', 'Authorizer'], ['ask', 'Ask me']];
-const AUTONOMY_KIND_WORDS = { open: 'open', download: 'downloads', upload: 'uploads', send: 'send', post: 'post', delete: 'delete', purchase: 'pay', account: 'account changes', share: 'lend',
-  use: 'use', reveal: 'see', answer: 'its questions', lend: 'lend', connect: 'connect' };
+// ── Profile → Agents (wiki features/simple-permissions) ─────────────────────
+// Agents act freely; only borrowing your identity asks (one request, your Authorizer first). Here: who decides for
+// you, what you lent agents (sites of your Chrome, apps on your computer) with Revoke, and what agents did as you.
 // "What agents did as you": the surfaces and their words (filters and rows).
-const AUTONOMY_SURFACES = [['browser', 'Browser'], ['app', 'Apps'], ['vault', 'Vault'], ['spend', 'Payments'], ['permission', 'Permissions'],
-  ['authorization', 'Authorizations'], ['repository', 'Repositories'], ['connection', 'Connections'], ['relay', 'My computer'], ['elicitation', 'App questions'], ['settings', 'Your settings']];
-const AUTONOMY_SINCE = [['', 'Last 90 days'], ['1', 'Today'], ['7', 'Last 7 days'], ['30', 'Last 30 days']];
-const AUTONOMY_NO_UNDO = 'Can’t be undone here: the site or app offers no way back. Open the task, or the site, to set it right.';
-function profileAutonomyPane() {
-  return `<div class="card autonomy-pane" id="profile-autonomy" data-personal="autonomy"><div class="setting-rows autonomy-body">Loading…</div></div>
-    <div class="card" data-personal="authorizers"><div class="section-h">Authorizer</div><div class="personal-authorizers">Loading…</div></div>
-    <div class="card autonomy-log" data-personal="agent-actions"><div class="section-h">What agents did as you ${policyTip('What agents did for you without asking: sends, posts, payments, access lent, and changes to your settings. Reading is not listed. Kept 90 days.')}</div>
-      <div class="autonomy-log-body">Loading…</div></div>`;
+const AGENT_SURFACES = [['site', 'Your Chrome'], ['browser', 'Browser'], ['app', 'Apps'], ['vault', 'Vault'], ['spend', 'Payments'], ['permission', 'Permissions'],
+  ['authorization', 'Authorizations'], ['repository', 'Repositories'], ['connection', 'Connections'], ['relay', 'My computer'], ['elicitation', 'App questions']];
+const AGENT_SINCE = [['', 'Last 90 days'], ['1', 'Today'], ['7', 'Last 7 days'], ['30', 'Last 30 days']];
+function profileAgentsPane() {
+  return `<div class="card" data-personal="authorizers"><div class="section-h">Authorizer ${conceptTip('avatar')}</div><div class="personal-authorizers">Loading…</div></div>
+    <div class="card" data-personal="lent"><div class="section-h">Lent to agents ${policyTip('Sites of your Chrome and apps of your computer that agents use as you, in every task acting for you. Agents ask once for each; Revoke takes it back.')}</div>
+      <div class="setting-rows ruled personal-lent">Loading…</div></div>
+    <div class="card agents-log" data-personal="agent-actions"><div class="section-h">What agents did as you ${policyTip('What agents did with your sites, apps, vault items and cards. Kept 90 days.')}</div>
+      <div class="agents-log-body">Loading…</div></div>`;
 }
-async function hydrateProfileAutonomy() {
-  const pane = $('#profile-autonomy');
-  const box = pane?.querySelector('.autonomy-body');
-  if (!box) return;
-  const organizationId = S.organizationId || S.defaultOrganizationId || '';
-  let view, history, browser;
-  try {
-    [view, { changes: history = [] } = {}, browser] = await Promise.all([
-      api(`/api/user/autonomy?organizationId=${encodeURIComponent(organizationId)}`),
-      api('/api/user/autonomy/history?limit=20').catch(() => ({})),
-      api('/api/user/browser').catch(() => ({}))]);
-  } catch (error) { view = { error }; }
-  // Who decides for them (an Authorizer) and what they approve as one: shown whatever the table's read said.
+function hydrateProfileAgents() {
   void hydrateAuthorizers();
-  if (!view?.table) { box.innerHTML = view?.error ? `<div class="setting-muted">${esc(plainError(view.error.message))}</div>` : ''; return; }
-  const save = async (body, done = 'Saved') => {
-    try {
-      const before = view.version;
-      const after = await api('/api/user/autonomy', { method: 'PATCH', body: JSON.stringify({ ...body, version: before }) });
-      toast(done, false, after.version > before ? { label: 'Undo', fn: async () => {
-        try { await api('/api/user/autonomy/undo', { method: 'POST', body: JSON.stringify({ version: after.version }) }); toast('Undone'); }
-        catch (error) { toast(plainError(error), true); }
-        await hydrateProfileAutonomy();
-      } } : undefined);
-    } catch (error) { toast(plainError(error), true); }
-    await hydrateProfileAutonomy();
-  };
-  const cellSelect = (row, value, attr) => `<select class="personal-select" ${attr} aria-label="${esc(AUTONOMY_ROWS.find(([r]) => r === row)?.[1] || row)}">${
-    AUTONOMY_CELLS.filter(([cell]) => !(row === 'money' && cell === 'authorizer')).map(([cell, label]) => `<option value="${cell}"${cell === value ? ' selected' : ''}>${label}</option>`).join('')}</select>`;
-  const presets = `<span class="segmented" role="group" aria-label="Autonomy preset">${AUTONOMY_PRESETS.map(([value, label, tip]) =>
-    `<button type="button" data-autonomy-preset="${value}" aria-pressed="${view.preset === value}" title="${esc(tip)}">${label}</button>`).join('')}</span>${view.customized ? '<span class="autonomy-customized">· customized</span>' : ''}`;
-  const table = `<div class="autonomy-table">${AUTONOMY_ROWS.map(([row, label, tip]) =>
-    `<span>${esc(label)} ${policyTip(tip)}</span>${cellSelect(row, view.table[row], `data-autonomy-cell="${row}"`)}`).join('')}</div>`;
-  const rowsText = (e) => e.rows === '*' ? 'Everything' : e.rows.map((row) => AUTONOMY_ROWS.find(([r]) => r === row)?.[1] || row).join(', ');
-  const exceptions = (view.exceptions || []).map((e) => `<div class="setting-row personal-row" data-autonomy-exception="${esc(e.id)}">
-      <span class="setting-label"><span class="personal-what"><span class="personal-name${e.place.kind === 'site' ? ' mono' : ''}" title="${esc(e.place.key)}">${esc(e.place.kind === 'site' ? e.place.key : e.label || e.place.key)}</span>
-        <span class="personal-sites setting-muted">${esc(rowsText(e))}${e.kinds?.length ? ` · ${esc(e.kinds.map((k) => AUTONOMY_KIND_WORDS[k] || k).join(', '))}` : ''}</span></span></span>
-      <span class="setting-value"><select class="personal-select" data-exception-cell="${esc(e.id)}" aria-label="${esc(`${e.place.key}: who decides`)}">${
-        [...AUTONOMY_CELLS, ['block', 'Blocked']].filter(([cell]) => !(cell === 'authorizer' && (e.rows === '*' || e.rows.includes('money'))))
-          .map(([cell, label]) => `<option value="${cell}"${cell === e.cell ? ' selected' : ''}>${label}</option>`).join('')}</select></span>
-      <span class="setting-actions"><button type="button" class="icon-btn" data-exception-remove="${esc(e.id)}" aria-label="${esc(`Remove ${e.place.key}`)}" title="Remove: the table decides here again">×</button></span>
-    </div>`).join('');
-  const addException = `<div class="setting-row autonomy-add"><span class="setting-label"><input class="autonomy-add-site" placeholder="Site" title="A site, e.g. shop.example" aria-label="Site" /></span>
-      <span class="setting-value"><select class="personal-select autonomy-add-row" aria-label="What"><option value="*">Everything</option>${AUTONOMY_ROWS.map(([row, label]) => `<option value="${row}">${esc(label)}</option>`).join('')}</select>
-        <select class="personal-select autonomy-add-cell" aria-label="Who decides">${[...AUTONOMY_CELLS, ['block', 'Blocked']].map(([cell, label]) => `<option value="${cell}"${cell === 'block' ? ' selected' : ''}>${label}</option>`).join('')}</select></span>
-      <span class="setting-actions"><button type="button" class="btn sm" data-exception-add>Add</button></span></div>`;
-  const decisions = (browser?.authorizerDecisions || []).map((d) => {
-    const project = projectById(d.projectId);
-    const task = d.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: d.taskId, num: d.taskNum }))}" data-spa>#${esc(d.taskNum)}</a>` : `#${esc(d.taskNum ?? '?')}`;
-    const by = `${d.avatarName || 'Your Authorizer'}${d.decisionTaskNum != null ? ` in #${d.decisionTaskNum}` : ''}${d.reason ? `: ${d.reason}` : ''}`;
-    return `<div class="browser-log-row" data-authorizer-decision="${esc(d.cardId)}"><time class="setting-muted" title="${esc(new Date(d.ts).toLocaleString())}">${esc(fmtAgo(d.ts))}</time>${task}
-      <span>${esc(d.question)}</span><span class="chip ${d.answer === 'allowed' ? 'done' : 'failed'}" title="${esc(by)}">${d.answer === 'allowed' ? 'Allowed' : 'Declined'}</span></div>`;
-  }).join('');
-  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task(?:-agent)?:([^:]+)/.test(by) ? 'An agent for you'
-    : by.startsWith('user:') ? 'Someone' : by.startsWith('organization:') ? ((S.organizations || []).find((o) => o.id === by.slice(13))?.name || 'An organization') : by;
-  const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
-      <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' ? `<button type="button" class="btn sm" data-autonomy-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
-  // Stop all: one button at the top; stopped, one line saying so with Resume (yours alone).
-  const stopSlot = $('.profile-page .autonomy-stop-slot');
-  if (stopSlot) stopSlot.innerHTML = view.stopped ? '' : `<button type="button" class="btn sm danger autonomy-stop" data-autonomy-stop="stop" title="${esc('Stops every agent acting as you, everywhere: your browser, apps, logins, payments and access. Tasks are told. Only you can resume.')}">${ICON_STOP}Stop all</button>`;
-  const stoppedBy = view.stopped ? who(view.stopped.by) : '';
-  const stoppedLine = view.stopped ? `<div class="autonomy-stopped" role="status">${ICON_STOP}<span><b>All agents stopped</b> <span class="setting-muted">· ${esc(fmtAgo(view.stopped.at))}${stoppedBy !== 'You' ? ` · by ${esc(stoppedBy.toLowerCase())}` : ''}</span></span>
-      <button type="button" class="btn sm primary" data-autonomy-stop="resume" title="Agents acting as you may act again, as your table says.">Resume</button></div>` : '';
-  const paused = (view.paused || []).map((p) => {
-    const project = p.projectId ? projectById(p.projectId) : undefined;
-    const task = p.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: p.taskId, num: p.taskNum }))}" data-spa>#${esc(p.taskNum)}</a>` : `#${esc(p.taskNum ?? '?')}`;
-    return `<div class="setting-row personal-row autonomy-paused" data-autonomy-paused="${esc(p.taskId)}"><span class="setting-label"><span class="personal-what"><span class="personal-name">${task} ${esc(p.taskTitle || '')}</span>
-        <span class="personal-sites setting-muted">${esc(p.summary)}</span></span></span>
-      <span class="setting-value"><span class="chip ${p.state === 'held' ? 'failed' : 'waiting'}" title="${esc(p.state === 'held' ? 'You kept it paused: what it does outward for you is refused.' : 'Its outward actions wait for your answer on its card.')}">${p.state === 'held' ? 'Kept paused' : 'Paused'}</span></span>
-      <span class="setting-actions"><button type="button" class="btn sm" data-autonomy-release="${esc(p.taskId)}">Let it go on</button></span></div>`;
-  }).join('');
-  const brake = `<div class="setting-row"><span class="setting-label">Burst brake ${policyTip('Pauses a task and asks you once when it suddenly does a lot as you: more than 20 things in 10 minutes, or messages to more than 10 new people. Only you can turn it off.')}</span>
-      <span class="setting-value"><label class="switch"><input type="checkbox" data-autonomy-brake aria-label="Burst brake"${view.burstBrake ? ' checked' : ''}></label></span><span class="setting-actions"></span></div>${paused}`;
-  paintFolds(box, `${stoppedLine}<div class="setting-row"><span class="setting-label">Preset ${policyTip('How much agents do as you without asking, in every task. A task can be set stricter, never looser.')}</span>
-      <span class="setting-value">${presets}</span><span class="setting-actions"></span></div>
-    ${brake}
-    ${view.breaches ? `<div class="setting-row"><span class="setting-label">Paused in your browser ${policyTip('An older tavya extension did something your settings ask about without asking. That task was paused in your browser until you let it go on. Update the extension.')}</span><span class="setting-value"><span class="chip failed">${esc(view.breaches)}</span></span><span class="setting-actions"></span></div>` : ''}
-    ${foldRow({ key: 'customize', cls: 'autonomy-customize', name: 'Customize table', body: table })}
-    ${foldRow({ key: 'exceptions', cls: 'autonomy-exceptions', name: `Exceptions ${policyTip('Where your table says something else: a site, an app or one of your things (a login, a card, an account) always allowed, asked about or blocked.')}`,
-      value: String((view.exceptions || []).length || ''), body: `${exceptions}${addException}` })}
-    ${decisions ? foldRow({ key: 'decisions', cls: 'browser-authorizer-decisions', name: 'Decided by your Authorizer', value: String(browser.authorizerDecisions.length), body: decisions }) : ''}
-    ${changes ? foldRow({ key: 'history', cls: 'autonomy-history', name: 'History', body: changes }) : ''}`);
-  box.querySelectorAll('[data-autonomy-preset]').forEach((button) => button.addEventListener('click', () => {
-    if (button.getAttribute('aria-pressed') === 'true' && !view.customized) return;
-    void save({ preset: button.dataset.autonomyPreset }, `Autonomy: ${button.textContent}`);
-  }));
-  box.querySelectorAll('[data-autonomy-cell]').forEach((select) => select.addEventListener('change', () =>
-    save({ cells: { ...Object.fromEntries(AUTONOMY_ROWS.map(([row]) => [row, view.table[row]])), [select.dataset.autonomyCell]: select.value } })));
-  box.querySelectorAll('[data-exception-remove]').forEach((button) => button.addEventListener('click', () => save({ removeExceptions: [button.dataset.exceptionRemove] }, 'Removed')));
-  box.querySelectorAll('[data-exception-cell]').forEach((select) => select.addEventListener('change', () =>
-    save({ exceptions: view.exceptions.map((e) => e.id === select.dataset.exceptionCell ? { ...e, cell: select.value } : e) })));
-  box.querySelector('[data-exception-add]')?.addEventListener('click', () => {
-    const key = box.querySelector('.autonomy-add-site').value.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-    if (!key) { box.querySelector('.autonomy-add-site').focus(); return; }
-    const row = box.querySelector('.autonomy-add-row').value;
-    void save({ addExceptions: [{ rows: row === '*' ? '*' : [row], place: { kind: 'site', key }, cell: box.querySelector('.autonomy-add-cell').value }] }, 'Added');
-  });
-  box.querySelectorAll('[data-autonomy-undo]').forEach((button) => button.addEventListener('click', async () => {
-    try { await api('/api/user/autonomy/undo', { method: 'POST', body: JSON.stringify({ version: Number(button.dataset.autonomyUndo) }) }); toast('Undone'); }
-    catch (error) { toast(plainError(error), true); }
-    await hydrateProfileAutonomy();
-  }));
-  document.querySelectorAll('.profile-page [data-autonomy-stop]').forEach((button) => button.addEventListener('click', async () => {
-    const stop = button.dataset.autonomyStop === 'stop';
-    button.disabled = true;
-    try {
-      const after = await api('/api/user/autonomy/stop', { method: 'POST', body: JSON.stringify({ stopped: stop }) });
-      setAutonomyStopped(after.stopped);
-      toast(stop ? 'All agents stopped' : 'Agents may act again');
-    } catch (error) { toast(plainError(error), true); }
-    await hydrateProfileAutonomy();
-  }));
-  box.querySelector('[data-autonomy-brake]')?.addEventListener('change', (event) =>
-    save({ burstBrake: event.currentTarget.checked }, event.currentTarget.checked ? 'Burst brake on' : 'Burst brake off'));
-  box.querySelectorAll('[data-autonomy-release]').forEach((button) => button.addEventListener('click', async () => {
-    button.disabled = true;
-    try { await api('/api/user/autonomy/release', { method: 'POST', body: JSON.stringify({ task: button.dataset.autonomyRelease }) }); toast('It goes on'); }
-    catch (error) { toast(plainError(error), true); }
-    await hydrateProfileAutonomy();
-  }));
-  void hydrateAutonomyLog($('.profile-page .autonomy-log-body'), who);
+  void hydrateLent();
+  void hydrateAgentsLog($('.profile-page .agents-log-body'));
 }
-
-// "What agents did as you" (GET /api/user/autonomy/actions): filters, rows newest first, More, and Undo where it can be.
-async function hydrateAutonomyLog(body, who, filter = {}, append) {
+async function hydrateLent() {
+  const box = $('.profile-page .personal-lent');
+  if (!box) return;
+  let sites;
+  try { ({ sites = [] } = (await api('/api/user/lent')) || {}); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error))}</div>`; return; }
+  box.innerHTML = sites.length ? sites.map((l) => `<div class="setting-row personal-row">
+      <span class="setting-label">${l.name ? esc(l.name) : `<span class="mono">${esc(l.site)}</span>`}</span>
+      <span class="setting-value setting-muted" title="${esc(new Date(l.at).toLocaleString())}">${esc(fmtAgo(l.at))}</span>
+      <span class="setting-actions"><button type="button" class="btn sm" data-lent-revoke="${esc(l.site)}">Revoke</button></span></div>`).join('')
+    : '<div class="queue-empty">Nothing yet.</div>';
+  box.querySelectorAll('[data-lent-revoke]').forEach((button) => button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await api(`/api/user/lent/sites/${encodeURIComponent(button.dataset.lentRevoke)}`, { method: 'DELETE' }); toast('Revoked'); }
+    catch (error) { toast(plainError(error), true); }
+    await hydrateLent();
+  }));
+}
+// "What agents did as you" (GET /api/user/actions): filters, rows newest first, More.
+async function hydrateAgentsLog(body, filter = {}, append) {
   if (!body) return;
   const query = new URLSearchParams(Object.entries({ ...filter, limit: '30' }).filter(([, v]) => v));
   if (filter.days) { query.delete('days'); query.set('since', String(Date.now() - Number(filter.days) * 86_400_000)); }
   let page;
-  try { page = await api(`/api/user/autonomy/actions?${query}`); }
+  try { page = { actions: [], ...(await api(`/api/user/actions?${query}`)) }; }
   catch (error) { body.innerHTML = `<div class="setting-muted">${esc(plainError(error))}</div>`; return; }
   const tasks = new Map((body._tasks || []).map((t) => [t.id, t]));
   for (const a of page.actions) if (a.taskId && !tasks.has(a.taskId)) tasks.set(a.taskId, { id: a.taskId, num: a.taskNum, title: a.taskTitle });
   body._tasks = [...tasks.values()];
   const option = (value, label, current) => `<option value="${esc(value)}"${value === (current || '') ? ' selected' : ''}>${esc(label)}</option>`;
-  const filters = `<div class="autonomy-log-filters">
+  const filters = `<div class="agents-log-filters">
       <select class="personal-select" data-log-filter="task" aria-label="Task">${option('', 'All tasks', filter.task)}${body._tasks.map((t) => option(t.id, t.num != null ? `#${t.num} ${t.title || ''}`.trim() : (t.title || t.id), filter.task)).join('')}</select>
-      <select class="personal-select" data-log-filter="surface" aria-label="Where">${option('', 'Everywhere', filter.surface)}${AUTONOMY_SURFACES.map(([v, l]) => option(v, l, filter.surface)).join('')}</select>
-      <select class="personal-select" data-log-filter="row" aria-label="Kind">${option('', 'Every kind', filter.row)}${AUTONOMY_ROWS.filter(([r]) => r !== 'read').map(([v, l]) => option(v, l, filter.row)).join('')}</select>
-      <select class="personal-select" data-log-filter="days" aria-label="Since">${AUTONOMY_SINCE.map(([v, l]) => option(v, l, filter.days)).join('')}</select></div>`;
-  const surfaceWord = (s) => AUTONOMY_SURFACES.find(([v]) => v === s)?.[1] || s;
+      <select class="personal-select" data-log-filter="surface" aria-label="Where">${option('', 'Everywhere', filter.surface)}${AGENT_SURFACES.map(([v, l]) => option(v, l, filter.surface)).join('')}</select>
+      <select class="personal-select" data-log-filter="days" aria-label="Since">${AGENT_SINCE.map(([v, l]) => option(v, l, filter.days)).join('')}</select></div>`;
+  const surfaceWord = (s) => AGENT_SURFACES.find(([v]) => v === s)?.[1] || s;
   const rows = page.actions.map((a) => {
     const project = a.projectId ? projectById(a.projectId) : undefined;
     const task = a.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: a.taskId, num: a.taskNum }))}" data-spa title="${esc(a.taskTitle || '')}">#${esc(a.taskNum)}</a>`
-      : a.taskId ? `<span class="setting-muted" title="${esc(a.taskTitle || a.taskId)}">#${esc(a.taskNum ?? '?')}</span>` : `<span class="setting-muted">${esc(who(a.by || ''))}</span>`;
+      : `<span class="setting-muted" title="${esc(a.taskTitle || a.taskId || '')}">#${esc(a.taskNum ?? '?')}</span>`;
     const amount = a.amount ? ` · ${esc((a.amount.minor / 100).toFixed(2))} ${esc(String(a.amount.currency).toUpperCase())}` : '';
     const to = a.recipients?.length ? ` · to ${esc(a.recipients.slice(0, 2).join(', '))}${a.recipients.length > 2 ? ` +${a.recipients.length - 2}` : ''}` : '';
     const where = a.place ? ` <span class="setting-muted">on <span class="mono">${esc(a.place)}</span></span>` : '';
-    const undo = a.undone ? `<span class="chip" title="${esc(`Undone ${fmtAgo(a.undone.at)}`)}">Undone</span>`
-      : a.undoable ? `<button type="button" class="btn sm" data-action-undo="${esc(a.id)}"${a.undo?.label ? ` title="${esc(a.undo.label)}"` : ''}>Undo</button>`
-      : `<span class="autonomy-no-undo" tabindex="0" title="${esc(AUTONOMY_NO_UNDO)}" aria-label="${esc(AUTONOMY_NO_UNDO)}">–</span>`;
-    return `<div class="autonomy-log-row" data-agent-action="${esc(a.id)}"><time class="setting-muted" title="${esc(new Date(a.at).toLocaleString())}">${esc(fmtAgo(a.at))}</time>${task}
-      <span class="autonomy-log-what"><span class="autonomy-log-surface" title="${esc(surfaceWord(a.surface))}">${esc(surfaceWord(a.surface))}</span> ${esc(a.what)}${where}<span class="setting-muted">${amount}${to}</span></span>${undo}</div>`;
+    return `<div class="agents-log-row" data-agent-action="${esc(a.id)}"><time class="setting-muted" title="${esc(new Date(a.at).toLocaleString())}">${esc(fmtAgo(a.at))}</time>${task}
+      <span class="agents-log-what"><span class="agents-log-surface">${esc(surfaceWord(a.surface))}</span> ${esc(a.what)}${where}<span class="setting-muted">${amount}${to}</span></span></div>`;
   }).join('');
-  const more = page.next ? `<button type="button" class="btn sm ghost autonomy-log-more" data-log-more="${esc(page.next)}">More</button>` : '';
-  if (append) { body.querySelector('.autonomy-log-more')?.remove(); body.querySelector('.autonomy-log-rows').insertAdjacentHTML('beforeend', rows); body.insertAdjacentHTML('beforeend', more); }
-  else body.innerHTML = `${filters}<div class="autonomy-log-rows">${rows || '<div class="queue-empty">Nothing yet.</div>'}</div>${more}`;
+  const more = page.next ? `<button type="button" class="btn sm ghost agents-log-more" data-log-more="${esc(page.next)}">More</button>` : '';
+  if (append) { body.querySelector('.agents-log-more')?.remove(); body.querySelector('.agents-log-rows').insertAdjacentHTML('beforeend', rows); body.insertAdjacentHTML('beforeend', more); }
+  else body.innerHTML = `${filters}<div class="agents-log-rows">${rows || '<div class="queue-empty">Nothing yet.</div>'}</div>${more}`;
   body.querySelectorAll('[data-log-filter]').forEach((select) => select.onchange = () =>
-    hydrateAutonomyLog(body, who, { ...filter, [select.dataset.logFilter]: select.value, cursor: '' }));
-  body.querySelector('[data-log-more]')?.addEventListener('click', (event) => hydrateAutonomyLog(body, who, { ...filter, cursor: event.currentTarget.dataset.logMore }, true));
-  body.querySelectorAll('[data-action-undo]').forEach((button) => button.onclick = async () => {
-    button.disabled = true;
-    try { await api(`/api/user/autonomy/actions/${encodeURIComponent(button.dataset.actionUndo)}/undo`, { method: 'POST', body: '{}' }); toast('Undone'); }
-    catch (error) { toast(plainError(error), true); button.disabled = false; return; }
-    await hydrateProfileAutonomy();
-  });
-}
-
-// Stop all, everywhere in the console: one banner while agents acting as you are stopped (its Resume is in Profile → Autonomy).
-const ICON_STOP = '<svg class="icon-stop" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.5" fill="currentColor"/></svg>';
-function stoppedBanner() {
-  if (!S.autonomyStopped) return '';
-  return `<div class="verify-banner stopped-banner" id="stopped-banner" role="status">${ICON_STOP}<span><b>All agents acting as you are stopped.</b></span>
-    <a class="btn sm" data-spa href="${profileRoute()}#autonomy" title="Only you can let them act again">Resume…</a></div>`;
-}
-function setAutonomyStopped(stopped) {
-  S.autonomyStopped = stopped || null;
-  $('#stopped-banner')?.remove();
-  const body = $('#app .body');
-  if (body && S.autonomyStopped) body.insertAdjacentHTML('beforebegin', stoppedBanner());
+    hydrateAgentsLog(body, { ...filter, [select.dataset.logFilter]: select.value, cursor: '' }));
+  body.querySelector('[data-log-more]')?.addEventListener('click', (event) => hydrateAgentsLog(body, { ...filter, cursor: event.currentTarget.dataset.logMore }, true));
 }
 
 function personalVaultCards() {
@@ -44507,7 +44014,7 @@ function personalVaultCards() {
     <div class="card has-add" data-personal="cards"><div class="section-h">Saved cards ${policyTip(PERSONAL_TIPS.cards)}</div><div class="setting-rows ruled personal-cards">Loading…</div></div>`;
 }
 function personalBrowserCards() {
-  return `${personBrowserOn() ? `<div class="card" data-personal="browser"><div class="section-h section-h-action"><span>Browser ${policyTip(PERSONAL_TIPS.browser)}</span><span class="browser-stop-slot"></span></div>
+  return `${personBrowserOn() ? `<div class="card" data-personal="browser"><div class="section-h section-h-action"><span>Browser ${policyTip(PERSONAL_TIPS.browser)}</span></div>
       <div class="setting-rows ruled personal-browser">Loading…</div></div>` : ''}
     <div class="card" data-personal="relay"><div class="section-h">My computer ${policyTip(PERSONAL_TIPS.relay)}</div><div class="setting-rows ruled personal-relay">Loading…</div></div>`;
 }
@@ -44563,9 +44070,9 @@ async function hydratePersonalItems() {
   }));
 }
 
-// Per organization, one line: the Authorizer that decides for you there (Delegated's “Authorizer” cells go to it), and
-// what you approve when you are a task's own Authorizer (wiki features/task-authorizer): your budget, and whether
-// automatic approvals (your Lending row's Do) are allowed there. What was approved automatically is listed below, each with Revoke.
+// Per organization, one line: the Authorizer that decides for you there (Authorizer first, wiki features/task-authorizer),
+// and "Approve all I hold": what your own tasks ask for that you hold is approved at once (never a payment). What was
+// approved automatically is listed below, each with Revoke.
 async function hydrateAuthorizers() {
   const box = $('.profile-page .personal-authorizers');
   if (!box) return;
@@ -44576,16 +44083,17 @@ async function hydrateAuthorizers() {
   const orgs = [...new Map([...deciding, ...approving].map((org) => [org.organizationId, org.name]))];
   const rows = orgs.map(([organizationId, name]) => {
     const own = deciding.find((org) => org.organizationId === organizationId), mine = approving.find((org) => org.organizationId === organizationId);
+    const off = mine?.allowed === false;
     return `<div class="authorizer-row"><b>${esc(name)}</b>
       <span data-column="Decides for you">${own?.candidates?.length ? `<select class="personal-select" data-avatar-org="${esc(organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${name}`)}">
         <option value="">None: ask me</option>${own.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === own.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
-      </select>${own.avatarId ? approvalPillSlot(`avatar:${own.avatarId}`, { organizationId }) : ''}` : '<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">None yet</span>'}</span>
-      <span data-column="You approve">${approvalPillSlot(`user:${S.user?.id}`, { organizationId, add: true, words: true })}${mine?.allowed === false ? `<span class="chip" title="${esc(`${name}’s admins turned automatic approvals off: Lending asks you here`)}">Automatic approvals off</span>` : ''}</span></div>`;
+      </select>` : '<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">None yet</span>'}</span>
+      <span data-column="Approve all I hold">${mine ? `<label class="switch"${off ? ` title="${esc(`${name}’s admins turned automatic approvals off`)}"` : ''}><input type="checkbox" data-auto-org="${esc(organizationId)}" aria-label="${esc(`Approve all I hold in ${name}`)}"${mine.enabled && !off ? ' checked' : ''}${off && !mine.enabled ? ' disabled' : ''}></label>` : ''}</span></div>`;
   }).join('');
   const approvals = approving.flatMap((org, index) => (Array.isArray(lists[index]) ? lists[index] : []).map((a) => ({ ...a, org: org.name }))).sort((a, b) => b.at - a.at);
   paintFolds(box, orgs.length ? `<div class="authorizer-row authorizer-head"><span>Organization</span>
-      <span>Decides for you ${policyTip('An agent that decides for you where your Autonomy says “Authorizer”. Without one, those come to you. Only your own Authorizers that can review can be chosen.')}</span>
-      <span>You approve ${conceptTip('task-authorizer')}</span></div>${rows}${approvals.length ? foldRow({ key: 'approved', cls: 'auto-approvals', name: 'Approved automatically', value: String(approvals.length),
+      <span>Decides for you ${policyTip('An agent that decides what agents ask you for: your sites, apps, vault items and cards. What it can’t decide comes to you.')}</span>
+      <span>Approve all I hold ${policyTip('What your own tasks ask for that you could grant is approved at once. Never a payment.')}</span></div>${rows}${approvals.length ? foldRow({ key: 'approved', cls: 'auto-approvals', name: 'Approved automatically', value: String(approvals.length),
     body: approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
         <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
         <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(orgs.length > 1 ? `${a.org} · ` : '')}${esc(new Date(a.at).toLocaleDateString())}</span>
@@ -44598,6 +44106,12 @@ async function hydrateAuthorizers() {
       toast('Saved');
     } catch (error) { toast(plainError(error.message), true); await hydrateAuthorizers(); }
     finally { select.disabled = false; }
+  }));
+  box.querySelectorAll('input[data-auto-org]').forEach((input) => input.addEventListener('change', async () => {
+    input.disabled = true;
+    try { await api('/api/user/auto-approve', { method: 'PUT', body: JSON.stringify({ organizationId: input.dataset.autoOrg, enabled: input.checked }) }); toast('Saved'); }
+    catch (error) { toast(plainError(error.message), true); }
+    await hydrateAuthorizers();
   }));
   box.querySelectorAll('[data-aa-revoke]').forEach((button) => button.addEventListener('click', async () => {
     button.disabled = true;
@@ -44629,7 +44143,7 @@ function wirePersonalCards() {
     finally { add.disabled = false; }
   });
   void hydratePersonalItems();
-  void hydrateProfileAutonomy();
+  hydrateProfileAgents();
   for (const hydrate of [hydratePersonalApps, hydratePersonalCards, hydratePersonalManagers, hydratePersonalBrowser, hydratePersonalRelay]) void hydrate(card);
 }
 
@@ -44766,7 +44280,7 @@ function profileView() {
     ['account', 'Account', [u ? account : '', dataAccount]],
     ['preferences', 'Preferences', [preferences, desktopShell() ? thisAppCard() : nativePlugin('TavyaPhone') ? phoneAppCard() : '']],
     ['notifications', 'Notifications', [notificationsCard()], conceptTip('urgency', 'Approvals arrive as high. Choose what each level does.'), 'alerts push sound'],
-    ['autonomy', 'Autonomy', [u ? profileAutonomyPane() : ''], `${conceptTip('autonomy')}<span class="autonomy-stop-slot"></span>`, 'permissions ask approve'],
+    ['agents', 'Agents', [u ? profileAgentsPane() : ''], '', 'authorizer approve lent revoke sites permissions autonomy'],
     ['vault', 'Vault & payments', [u ? personalVaultCards() : ''], conceptTip('personal', 'Not even an organization’s admins decide for them.'), 'personal passwords credentials logins keys apps cards'],
     ['browser', 'Browser & computer', [u ? personalBrowserCards() : ''], '', 'extension relay'],
     ['plans', 'Plans & billing', [S.meta?.hosted ? '<div class="card" id="profile-plans-card"><div id="profile-plans" aria-live="polite"><span class="task-sub">Loading…</span></div></div>' : '']],
@@ -47621,8 +47135,8 @@ function organizationView() {
       </select></span></div>
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
       <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div>
+      <div id="organization-auto-approve"><div class="setting-row setting-muted">Loading…</div></div>
 </div></div>
-    <div class="card" id="organization-autonomy"><div class="setting-row setting-muted">Loading…</div></div>
     <div class="card"><div class="setting-rows" id="organization-public-access"><div class="setting-row setting-muted">Loading…</div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code" data-search="resources"><div>Infrastructure</div></div>
@@ -47752,7 +47266,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
     hydratePublicAccess('organization', organizationId);
     hydrateEarlyAccess(organizationId);
     hydrateOrganizationRelays(organizationId);
-    hydrateScopeAutonomy('organization', organizationId);
+    hydrateOrganizationAutoApprove(organizationId);
     hydrateAskTarget(organizationId);
     void hydrateZeroDataRetention(organizationId);
     hydrateAvatarAvailability('organization', organizationId);
@@ -47830,7 +47344,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
       renderOrganizationRoles();
       $('#org-members').innerHTML = S.organizationMembers.length ? S.organizationMembers.map((m) => {
         const current = m.authorization || { level: m.profileId || 'viewer', scope: 'organization' };
-        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${approvalPillSlot(`user:${m.userId}`, { add: true })}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Stop every task acting for them here and revoke their tokens for this organization">Stop tasks</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
+        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Stop every task acting for them here and revoke their tokens for this organization">Stop tasks</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
       }).join('') : '<span class="task-sub">No members.</span>';
       const [teamMembers, invitationList] = await Promise.all([
         Promise.all(S.teams.map((team) => read(`teams/${team.id}/members`).catch(() => []).then((members) => ({ team, members })))),
@@ -50739,7 +50253,8 @@ async function finishMcpCallback() {
 
 
 // `liveKey` marks a running task's own payments (spent + save, see paymentsLiveKey).
-function taskPaymentsHtml(id, liveKey) {
+/** A task's cards and budget; `cardsOnly`: an agent's own cards (its task's budget is the only budget). */
+function taskPaymentsHtml(id, liveKey, { cardsOnly = false } = {}) {
   const live = liveKey != null;
   return `<div class="task-payments" id="${id}"${live ? ` data-live-key="${esc(liveKey)}"` : ''}>
     <label class="payment-cards-label" for="${id}-search">Cards</label>
@@ -50748,10 +50263,10 @@ function taskPaymentsHtml(id, liveKey) {
       <button class="payment-caret" type="button" aria-label="Choose cards" disabled>▾</button></div>
       <div class="mcp-menu" hidden><div class="mcp-options" id="${id}-options" role="listbox" aria-multiselectable="true" aria-label="Cards"></div></div>
     </div>
-    <div class="payment-budget-row"><label for="${id}-budget" title="Payments above this task’s total budget ask for approval. Leave blank for no budget limit.">Budget <span class="payment-currency-code">(USD)</span></label>
+    ${cardsOnly ? '' : `<div class="payment-budget-row"><label for="${id}-budget" title="Payments above this task’s total budget ask for approval. Leave blank for no budget limit.">Budget <span class="payment-currency-code">(USD)</span></label>
       <select class="payment-currency" aria-label="Budget currency" title="Only payments in this currency count toward the budget; others ask for approval." hidden disabled><option value="usd">USD</option></select>
       <input id="${id}-budget" class="payment-budget" type="number" min="0" step="0.01" placeholder="Unlimited" disabled>
-      ${live ? '<span class="payment-spent" role="status" title="Includes payments reserved for checkout">Loading spent…</span>' : ''}</div>
+      ${live ? '<span class="payment-spent" role="status" title="Includes payments reserved for checkout">Loading spent…</span>' : ''}</div>`}
     ${live ? '<div class="payment-excluded" role="status" hidden></div><button class="btn sm payment-save" type="button" disabled>Save payments</button>' : ''}
     <span class="payment-error" role="status"></span>
   </div>`;
@@ -50759,6 +50274,7 @@ function taskPaymentsHtml(id, liveKey) {
 function readTaskPayments(box) {
   if (!box?.dataset.policy) return undefined;
   const budget = box.querySelector('.payment-budget');
+  if (!budget) return { cardIds: JSON.parse(box.dataset.policy).cardIds };
   if (!budget.checkValidity()) throw new Error('Enter a non-negative budget');
   const currency = box.querySelector('.payment-currency').value;
   const minor = budget.value === '' ? null : toMinorUnits(budget.value, currency);
@@ -50791,16 +50307,19 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
     const policy = (taskId && S.paymentEdits?.[taskId]) || live || initial || inherited;
     let selected = new Set(policy.cardIds ?? cards.map(c => c.id)), active = -1;
     const codes = [...new Set([policy.currency || inherited.currency, ...cards.map(c => c.currency || 'usd')].map(c => c.toLowerCase()))];
-    budget.value = policy.budget == null ? '' : fromMinorUnits(policy.budget, codes[0]);
-    currency.innerHTML = codes.map(c => `<option value="${esc(c)}">${esc(c.toUpperCase())}</option>`).join('');
-    currency.value = codes[0];
     // Whole yen, cents, or thousandths of a dinar.
     const step = () => { const digits = currencyDigits(currency.value); budget.step = digits ? (1 / 10 ** digits).toFixed(digits) : '1'; };
-    step();
-    currency.addEventListener('change', step);
-    currency.hidden = codes.length < 2;
-    box.querySelector('.payment-currency-code').textContent = codes.length < 2 ? `(${codes[0].toUpperCase()})` : '';
-    input.disabled = budget.disabled = currency.disabled = box.querySelector('.payment-caret').disabled = false;
+    if (budget) {
+      budget.value = policy.budget == null ? '' : fromMinorUnits(policy.budget, codes[0]);
+      currency.innerHTML = codes.map(c => `<option value="${esc(c)}">${esc(c.toUpperCase())}</option>`).join('');
+      currency.value = codes[0];
+      step();
+      currency.addEventListener('change', step);
+      currency.hidden = codes.length < 2;
+      box.querySelector('.payment-currency-code').textContent = codes.length < 2 ? `(${codes[0].toUpperCase()})` : '';
+      budget.disabled = currency.disabled = false;
+    }
+    input.disabled = box.querySelector('.payment-caret').disabled = false;
     input.placeholder = 'Choose cards…';
     if (live) {
       box.querySelector('.payment-spent').textContent = `${money(live.spent, live.currency)} spent`;
@@ -50851,9 +50370,11 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
     // A host filling the whole policy in (forking an Authorizer starts from its cards and budget).
     box._setPolicy = (next) => {
       selected = new Set(next.cardIds ?? cards.map(c => c.id));
-      if (next.currency && [...currency.options].some((option) => option.value === next.currency)) currency.value = next.currency;
-      step();
-      budget.value = next.budget == null ? '' : fromMinorUnits(next.budget, currency.value);
+      if (budget) {
+        if (next.currency && [...currency.options].some((option) => option.value === next.currency)) currency.value = next.currency;
+        step();
+        budget.value = next.budget == null ? '' : fromMinorUnits(next.budget, currency.value);
+      }
       change();
     };
     input.onfocus = () => expand(true);
@@ -50871,8 +50392,8 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
       }
       if (event.key === 'Enter' && !menu.hidden) { event.preventDefault(); rows[active]?.click(); }
     };
-    budget.addEventListener('input', () => { if (taskId && budget.checkValidity()) { (S.paymentEdits ||= {})[taskId] = readTaskPayments(box); save.disabled = false; } });
-    currency.addEventListener('change', () => { if (taskId && budget.checkValidity()) { (S.paymentEdits ||= {})[taskId] = readTaskPayments(box); save.disabled = false; } });
+    budget?.addEventListener('input', () => { if (taskId && budget.checkValidity()) { (S.paymentEdits ||= {})[taskId] = readTaskPayments(box); save.disabled = false; } });
+    currency?.addEventListener('change', () => { if (taskId && budget.checkValidity()) { (S.paymentEdits ||= {})[taskId] = readTaskPayments(box); save.disabled = false; } });
     paint();
     if (live && !live.canEdit) {
       box.querySelectorAll('input, button').forEach(control => { control.disabled = true; });

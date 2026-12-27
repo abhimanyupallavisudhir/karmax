@@ -8,14 +8,14 @@
  */
 import { formFences, parseForm, type MessageForm } from './message-forms.js';
 import type { Message, TaskView } from './types.js';
-import type { AskShortcut, TodoAction, TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
+import type { TodoAction, TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
 import { TODO_TITLE_SPLIT } from './todos.js';
 import { DECISION_KINDS, type RequestKind } from './decision-kinds.js';
 import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'line' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
+  | 'messageId' | 'requestId' | 'line' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision'
   | 'attachments' | 'fill' | 'fillRoute'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
@@ -488,9 +488,6 @@ export interface RequestRecord {
   actions?: TodoAction[];
   /** What the reader may still do once it is decided (a settled payment's Not charged, wiki features/payments § Payments that didn't go through). */
   afterActions?: TodoAction[];
-  /** A card decide() asked: its person's “Always ▾” and that no Authorizer was there (wiki features/autonomy § Cards). */
-  shortcuts?: AskShortcut[];
-  noAuthorizer?: boolean;
   /** A credential request for an item the vault lacks: its card's fields, and where they save, when the reader may approve it. */
   fill?: import('./credential-fill.js').CredentialFill;
   fillRoute?: TodoRoute;
@@ -533,9 +530,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       ...(open && request.dismissRoute ? { dismiss: 'ignore' as const, dismissRoute: request.dismissRoute } : {}),
       ...(open && request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
       ...(!open && request.afterActions?.length ? { actions: request.afterActions } : {}),
-      ...(open && request.mayDecide && request.shortcuts?.length ? { shortcuts: request.shortcuts } : {}),
       ...(open && request.mayDecide && request.fill && request.fillRoute ? { fill: request.fill, fillRoute: request.fillRoute } : {}),
-      ...(open && request.noAuthorizer ? { noAuthorizer: true } : {}),
       ...(request.avatarDecision ? { avatarDecision: request.avatarDecision } : {}),
     };
   });

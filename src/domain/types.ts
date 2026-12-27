@@ -2011,9 +2011,9 @@ export interface AgentAuthority {
   credentialGrants?: string[];
   /** Per-item blind-use/plaintext policy overrides for those grants. */
   credentialPolicies?: Record<string, { use?: 'auto' | 'ask'; reveal?: 'auto' | 'ask' | 'never' }>;
-  /** Cards this agent may use and its own cumulative budget (smallest unit of
-   * `currency`; null ⇒ no own limit). Always within the task's policy. */
-  paymentPolicy?: { cardIds?: string[]; budget?: number | null; currency?: string };
+  /** Cards this agent may use, within the task's. Its spending counts against
+   * the task's one budget (wiki features/payments § Budgets). */
+  paymentPolicy?: { cardIds?: string[] };
 }
 
 /** One agent taking part in a task's conversation (software-dev ≥1.27). */

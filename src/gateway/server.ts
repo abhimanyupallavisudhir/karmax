@@ -488,8 +488,6 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // task's field are checked by the API (the person approved for, or who may edit the task).
   if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)) return 'none';
   if (/^\/api\/organizations\/[^/]+\/auto-approve$/.test(p)) return read ? 'organization:read' : 'organization:edit';
-  // Approval budgets (wiki features/approval-budgets): every member reads the pills; the handler asks payment authority to top one up, and payment:read (or being it) for its history.
-  if (/^\/api\/organizations\/[^/]+\/approval-budgets(?:\/[^/]+(?:\/top-up)?)?$/.test(p)) return read ? 'organization:read' : 'none';
   if (/^\/api\/tasks\/[^/]+\/authorizer$/.test(p)) return 'task:read';
   // A spend is decided by who decides its card: payment:write for an
   // organization's or project's, only its owner for a person's (the handler checks);
@@ -12969,8 +12967,6 @@ export class Gateway {
       if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)
         || /^\/api\/organizations\/[^/]+\/auto-approve$/.test(p))
         return this.autoApproveRoute(req, res, method, p, url, callerIdentity, token);
-      const approvalBudget = p.match(/^\/api\/organizations\/([^/]+)\/approval-budgets(?:\/([^/]+)(\/top-up)?)?$/);
-      if (approvalBudget) return this.approvalBudgetRoute(req, res, method, url, token, approvalBudget);
       const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
       if (userConnection) return this.personalConnectionsRoute(req, res, method, callerIdentity, userConnection[1]);
       const userManager = p.match(/^\/api\/user\/password-managers(?:\/([^/]+)(\/items)?)?$/);
@@ -15077,7 +15073,7 @@ export class Gateway {
     let result;
     try {
       // Either answers a request already decided with its outcome, changing nothing.
-      // An approval draws on the approver's approval budget (wiki features/approval-budgets):
+      // An agent's approval draws on its own task's budget (wiki features/payments § Budgets):
       // an Authorizer's fork draws on the Authorizer's.
       result = decision === 'deny' ? await budget.deny(request.id, principal)
         : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true, approver: decidingPrincipal(caller),
@@ -15086,11 +15082,11 @@ export class Gateway {
       if (error instanceof CapabilityError) return { status: 403, body: { error: error.message } };
       throw error;
     }
-    // Past what is left of it: refused for this approver, still waiting, and asked of whoever can top them up.
+    // Past what is left of it: refused for this agent, still waiting, and asked of everyone who may approve it.
     if (result.approvalShort && card) {
       const routed = await this.deps.api!.routeApprovalShortfall(request, card, result.approvalShort);
       await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
-      return { status: 409, body: { error: `${routed.text}. It still waits${routed.audience.length ? ' and was passed on to whoever can top that budget up' : ''}.`,
+      return { status: 409, body: { error: `${routed.text}. It still waits${routed.audience.length ? ' and was passed on to whoever may approve it' : ''}.`,
         status: result.status, requestId: request.id, approvalShort: result.approvalShort } };
     }
     if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
@@ -15333,38 +15329,6 @@ export class Gateway {
     if (gone) return { status: 200, body: { routed: false, status: gone.status, reason: gone.reason } };
     const routed = await this.routeToOwner(request, card);
     return { status: 200, body: routed ? { routed: true, ...routed } : { routed: true, again: true } };
-  }
-
-  /**
-   * Approval budgets (wiki features/approval-budgets):
-   * - `GET /api/organizations/:id/approval-budgets?principals=user:a,avatar:b`: each one's pill (left,
-   *   original, tone, topped up when and by whom; `unlimited` shows none);
-   * - `GET …/approval-budgets/:principal`: its pill and audit trail (it, or payment:read);
-   * - `POST …/approval-budgets/:principal/top-up {amount}`: payment authority over it; from the giver's own pool when limited;
-   * - `DELETE …/approval-budgets/:principal`: a person's budget removed (unlimited again).
-   */
-  private async approvalBudgetRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL, token: string, match: RegExpMatchArray) {
-    const api = this.deps.api!;
-    const organizationId = decodeURIComponent(match[1]!);
-    const principal = match[2] ? decodeURIComponent(match[2]) : undefined;
-    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : error instanceof CapabilityError ? 403 : 400,
-      { error: error instanceof Error ? error.message : String(error) });
-    try {
-      if (!principal) {
-        if (method !== 'GET') return this.json(res, 405, { error: 'GET' });
-        const principals = (url.searchParams.get('principals') ?? '').split(',').map((value) => value.trim()).filter(Boolean);
-        return this.json(res, 200, await api.approvalBudgets(token, organizationId, principals));
-      }
-      if (match[3]) {
-        if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
-        const body = await this.body(req);
-        const view = await api.topUpApprovalBudget(token, organizationId, principal, body.amount);
-        return this.json(res, 200, view);
-      }
-      if (method === 'GET') return this.json(res, 200, await api.approvalBudgetTrail(token, organizationId, principal));
-      if (method === 'DELETE') return this.json(res, 200, await api.removeApprovalBudget(token, organizationId, principal));
-      return this.json(res, 405, { error: 'GET or DELETE' });
-    } catch (error) { return failed(error); }
   }
 
   /** Ask a person's card's owner (their inbox; their Authorizer when the card says so), once per request. */

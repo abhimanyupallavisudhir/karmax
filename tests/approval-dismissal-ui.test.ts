@@ -13,8 +13,6 @@ const slice = (from: string, to: string) => {
   const start = app.indexOf(from);
   vm.runInContext(app.slice(start, app.indexOf(to, start)), context);
 };
-// The approver's budget pill beside "Decided by" (approvalPrincipal, approvalPillSlot), as on the page.
-slice('const APPROVAL_PRINCIPAL =', 'function approvalOrg(');
 slice('function decidedByHtml(', 'function wireAuthorizationRequestActions(');
 slice('const CONNECTION_DECIDER_WHY', '/** Distinct names for a person');
 slice('function approvalHistoryLink(', '// The shell, last in the rail');

@@ -58,8 +58,8 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       if (p === '/api/user/auto-approve') return { organizations: [{ organizationId: 'o', name: 'Acme', allowed: true }, { organizationId: 'o2', name: 'Side project', allowed: false }] };
       if (p === '/api/user/auto-approvals') return new URL(request.url()).searchParams.get('organizationId') === 'o'
         ? [{ requestId: 'r1', taskId: 't1', what: 'Repository read', at: now, task: { id: 't1', num: 101, projectId: 'p' } }] : [];
-      if (p === '/api/user/autonomy') return { version: 1, preset: 'balanced', table: { read: 'do', act: 'do', sensitive: 'ask', security: 'ask', money: 'ask', lending: 'ask' }, exceptions: [], burstBrake: true };
-      if (p === '/api/user/autonomy/actions') return { actions: [] };
+      if (p === '/api/user/lent') return { sites: [{ site: 'github.com', by: 'user:u', at: now, via: 'approval' }] };
+      if (p === '/api/user/actions') return { actions: [] };
     };
     const open = async (url, viewport = { width: 1280, height: 900 }) => {
       const context = await browser.newContext({ serviceWorkers: 'block', viewport, timezoneId: 'UTC' });
@@ -147,12 +147,12 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     const rail = page.locator('.settings-nav');
     await rail.locator('a.active').waitFor();
     assert.deepEqual(await rail.locator('a:visible').allTextContents(),
-      ['Account', 'Preferences', 'Notifications', 'Autonomy', 'Vault & payments', 'Browser & computer', 'Apps and tokens']);
+      ['Account', 'Preferences', 'Notifications', 'Agents', 'Vault & payments', 'Browser & computer', 'Apps and tokens']);
     const shown = () => page.locator('.settings-pane.active').evaluateAll((panes) => panes.map((pane) => pane.dataset.pane));
     assert.deepEqual(await shown(), ['account']);
     assert.ok(await page.locator('#data-account').isVisible());
     assert.ok(await page.locator('#profile-theme').isHidden());
-    for (const [label, pane, inside] of [['Preferences', 'preferences', '#profile-theme'], ['Notifications', 'notifications', '.notify-grid'], ['Autonomy', 'autonomy', '[data-autonomy-preset]'],
+    for (const [label, pane, inside] of [['Preferences', 'preferences', '#profile-theme'], ['Notifications', 'notifications', '.notify-grid'], ['Agents', 'agents', '.personal-lent [data-lent-revoke]'],
       ['Vault & payments', 'vault', '.personal-apps .app-row'], ['Browser & computer', 'browser', '.personal-relay'], ['Apps and tokens', 'access', '#app-token-open']]) {
       await rail.getByText(label, { exact: true }).click();
       assert.deepEqual(await shown(), [pane]);
@@ -171,28 +171,29 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     await page.waitForFunction(() => document.querySelectorAll('.personal-apps > .app-row').length === 2);
     assert.deepEqual([posts.at(-1).path, posts.at(-1).search], ['/api/connections/cal/disconnect', '?organizationId=o']);
 
-    // Autonomy: one line per organization: who decides for you there, and what you approve.
-    await rail.getByText('Autonomy', { exact: true }).click();
+    // Agents: one line per organization: who decides for you there, and Approve all I hold.
+    await rail.getByText('Agents', { exact: true }).click();
     const orgs = page.locator('.personal-authorizers .authorizer-row:not(.authorizer-head)');
     assert.equal(await orgs.count(), 2);
-    assert.match(await orgs.nth(1).innerText(), /Side project[\s\S]*None yet[\s\S]*Automatic approvals off/);
+    assert.match(await orgs.nth(1).innerText(), /Side project[\s\S]*None yet/);
+    assert.equal(await orgs.nth(1).locator('input[data-auto-org]').isDisabled(), true);
     assert.match(await page.locator('.auto-approvals > summary').innerText(), /Approved automatically\s+1/);
 
     // A link to a pane, or to a card in one, opens it — also when the page is already there.
     await page.goto('http://console.test/profile#data-account');
     await page.waitForFunction(() => document.querySelector('.settings-pane.active')?.dataset.pane === 'account');
-    await page.evaluate(() => { const a = document.createElement('a'); a.href = '/profile#autonomy'; a.dataset.spa = ''; a.id = 'to-autonomy'; a.textContent = 'x'; document.querySelector('.settings-content').prepend(a); });
-    await page.locator('#to-autonomy').click();
-    await page.waitForFunction(() => document.querySelector('.settings-pane.active')?.dataset.pane === 'autonomy');
+    await page.evaluate(() => { const a = document.createElement('a'); a.href = '/profile#agents'; a.dataset.spa = ''; a.id = 'to-agents'; a.textContent = 'x'; document.querySelector('.settings-content').prepend(a); });
+    await page.locator('#to-agents').click();
+    await page.waitForFunction(() => document.querySelector('.settings-pane.active')?.dataset.pane === 'agents');
     // Search finds a setting in any pane and opens what it is folded in.
-    await page.locator('#settings-search').fill('customize');
+    await page.locator('#settings-search').fill('lent');
     await page.keyboard.press('Enter');
-    assert.equal(await page.locator('.autonomy-customize').evaluate((row) => row.open), true);
+    await page.waitForFunction(() => document.querySelector('.settings-pane.active')?.dataset.pane === 'agents');
     assert.deepEqual(page.errors, []);
     await page.context().close();
 
     // A phone: the rail is one row across, and nothing is wider than the screen.
-    for (const url of ['/profile#vault', '/profile#autonomy', '/profile#account', '/personal/website/settings#project-payments']) {
+    for (const url of ['/profile#vault', '/profile#agents', '/profile#account', '/personal/website/settings#project-payments']) {
       const phone = await open(url, { width: 390, height: 844 });
       await phone.locator('.settings-pane.active').waitFor();
       await phone.waitForTimeout(400);
