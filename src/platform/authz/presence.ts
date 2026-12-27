@@ -78,6 +78,11 @@ export const DECISION_ROUTES: readonly DecisionRoute[] = [
   { method: 'POST', path: /^\/api\/autonomy\/shortcut$/, family: 'Always' },
   { method: 'POST', path: /^\/api\/user\/autonomy\/release$/, family: 'brake release' },
   { method: 'POST', path: /^\/api\/chat-links$/, family: 'chat link' },
+  // Money given ahead of asking: a raise lets later spends skip an approval, so it is one (wiki features/approval-budgets).
+  { method: 'POST', path: /^\/api\/organizations\/[^/]+\/approval-budgets\/[^/]+\/top-up$/, family: 'approval budget' },
+  { method: 'DELETE', path: /^\/api\/organizations\/[^/]+\/approval-budgets\/[^/]+$/, family: 'approval budget' },
+  { method: 'POST', path: /^\/api\/cards$/, family: 'card' },
+  { method: 'POST', path: /^\/api\/cards\/[^/]+\/fund$/, family: 'card limit' },
 ];
 
 /** The decision route `method path` is, if any. */

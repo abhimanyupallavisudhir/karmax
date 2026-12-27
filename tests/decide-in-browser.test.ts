@@ -64,7 +64,7 @@ describe('every decision route refuses a token standing for the person', () => {
   it('covers each family of the inventory with at least one route', () => {
     expect(new Set(DECISION_ROUTES.map((route) => route.family))).toEqual(new Set(['spend', 'payment release', 'credential', 'connection',
       'permission', 'authorization', 'repository access', 'app question', 'computer', 'own secret', 'personal Authorizer', 'password manager',
-      'Always', 'brake release', 'chat link']));
+      'Always', 'brake release', 'chat link', 'approval budget', 'card', 'card limit']));
   });
 
   it('answers each token 403 decide_in_browser with where to decide it, on every route and verb', async () => {
@@ -161,6 +161,29 @@ describe('what agents may do without asking: a token tightens, only the browser 
       expect((await f.call('PUT', '/api/user/personal-avatars', { bearer }, { organizationId: f.organization.id, avatarId: null })).body.code).toBe(DECIDE_IN_BROWSER);
     }
     expect((await f.call('PUT', '/api/user/personal-avatars', { cookie: f.cookie }, { organizationId: f.organization.id, avatarId: null })).status).toBe(200);
+  });
+
+  it('a task’s budget: a token lowers it, only the browser raises it (a raise is spend approved ahead)', async () => {
+    const work = await f.g.store.createTask({ projectId: f.site.id, title: 'Buy', workflow: 'just-do', workflowVersion: '1',
+      createdBy: { kind: 'user', userId: f.user.id }, params: { prompt: '', paymentPolicy: { cardIds: [], budget: 5_000, currency: 'usd' } } as any });
+    const budget = async () => (await f.g.store.getTask(work.id))!.params.paymentPolicy.budget;
+    for (const bearer of Object.values(tokens)) {
+      for (const raise of [9_000, null]) {
+        const refused = await f.call('PUT', `/api/tasks/${work.id}/payments`, { bearer }, { cardIds: [], budget: raise, currency: 'usd' });
+        expect({ status: refused.status, code: refused.body.code, error: refused.body.error }).toMatchObject({ status: 403, code: DECIDE_IN_BROWSER });
+        expect(refused.body.url).toBe(`${f.g.url}/acme/site/tasks/${work.num}/status`);
+        expect(await budget()).toBe(5_000);
+      }
+      // Creating a task with a budget above the project's is the same raise.
+      const created = await f.call('POST', `/api/projects/${f.site.id}/tasks`, { bearer }, { title: 'More', prompt: 'x', draft: true,
+        params: { paymentPolicy: { cardIds: [], budget: 1_000_000, currency: 'usd' } } });
+      expect({ status: created.status, code: created.body.code }, JSON.stringify(created.body)).toEqual({ status: 403, code: DECIDE_IN_BROWSER });
+    }
+    const lowered = await f.call('PUT', `/api/tasks/${work.id}/payments`, { bearer: tokens.cli }, { cardIds: [], budget: 4_000, currency: 'usd' });
+    expect(lowered.status, JSON.stringify(lowered.body)).toBe(200);
+    expect(await budget()).toBe(4_000);
+    expect((await f.call('PUT', `/api/tasks/${work.id}/payments`, { cookie: f.cookie }, { cardIds: [], budget: 9_000, currency: 'usd' })).status).toBe(200);
+    expect(await budget()).toBe(9_000);
   });
 
   it('tokens keep everything else they did', async () => {

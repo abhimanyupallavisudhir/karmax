@@ -191,6 +191,7 @@ import { principalName, TaskHistoryService, type HistoryScope, type HistoryScope
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, refusedForPresence } from './authz/presence.js';
+import { onlyYouText } from './identity.js';
 import { slug } from '../cli/ref-syntax.js';
 import { isTaskReference, namesNoAttempt, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
@@ -786,6 +787,17 @@ const waitsForMachinePrice = (lastView: TaskRecord['lastView']) => {
   const { retryAvailable, forMachine } = machineRetry(lastView);
   return retryAvailable && forMachine;
 };
+
+/**
+ * A task's budget raised is spend approved ahead of asking (wiki features/approval-budgets): so, like
+ * approving, never from a token standing for a person — the CLI, an app, one an agent made (#1816).
+ * Lowering it, or a raise by an agent with its own authority, is unchanged.
+ */
+function refuseUndecidedRaise(caller: ScopedToken | undefined, before: number | null, after: number | null): void {
+  const raises = before !== null && (after === null || after > before);
+  if (raises && caller?.kind === 'human' && !caller.delegationId && !tokenDecides(caller))
+    throw new CapabilityError(onlyYouText('raise a task’s budget'), { code: DECIDE_IN_BROWSER });
+}
 
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
@@ -2973,8 +2985,10 @@ export class KarmaxApi {
       taskOverrides.paymentPolicy = withPolicyCurrency(taskOverrides.paymentPolicy, paymentDefaults.currency);
       (await validatePaymentPolicy(this.deps.store, project.id, project.organizationId ?? 'org_personal', taskOverrides.paymentPolicy));
       // Within an Authorizer's pool any policy only narrows it.
-      if (!mainAvatar && !samePaymentPolicy(taskOverrides.paymentPolicy, paymentDefaults))
+      if (!mainAvatar && !samePaymentPolicy(taskOverrides.paymentPolicy, paymentDefaults)) {
         (await this.require(token, 'manage_payments', { projectId: project.id }));
+        refuseUndecidedRaise(caller, paymentDefaults.budget, (taskOverrides.paymentPolicy as PaymentPolicy).budget ?? null);
+      }
     }
     taskOverrides.paymentPolicy ??= paymentDefaults;
     this.assertBranchParams(taskOverrides);
@@ -14684,6 +14698,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const caller = await this.deps.tokens.verify(token).catch(() => undefined);
     const before = await resolvePaymentPolicy(this.deps.store, task.projectId, task.id);
     const after = next as PaymentPolicy;
+    refuseUndecidedRaise(caller, before.budget, after.budget ?? null);
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
     await this.budgets().budgetEdited(organizationId, task, before.budget, after.budget ?? null, after.currency ?? before.currency,
       caller ? decidingPrincipal(caller) : 'system:unknown', apply, opts);
