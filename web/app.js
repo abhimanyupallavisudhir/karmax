@@ -21515,6 +21515,8 @@ function askHeadHtml(decision) {
 // Hold to talk (Space, or the button; a tap toggles): what is said is the answer, its words read live through tavya's dictation.
 function askTalkHtml(decision) {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof window.MediaRecorder !== 'function') return '';
+  // A form asking for a photo, a recording or a mark has its own; words alone cannot answer it.
+  if (decision.form.fields.some((field) => field.type === 'file' || field.type === 'voice' || field.type === 'spot')) return '';
   const bars = '<i></i>'.repeat(18);
   return `<div class="ask-talk" data-talk-form="${esc(decision.key)}" data-ask-id="${esc(decision.askId)}" data-state="idle" data-dictation-box>
     <textarea class="ask-talk-text" hidden aria-hidden="true" tabindex="-1"></textarea><button type="button" data-mic="${esc(`talk:${decision.key}`)}" hidden tabindex="-1" aria-hidden="true"></button>

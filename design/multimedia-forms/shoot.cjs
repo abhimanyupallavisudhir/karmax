@@ -112,7 +112,8 @@ const asks = {
 };
 
 (async () => {
-  const browser = await launch();
+  // A microphone, as a person's browser has one: the console offers Hold to talk only where it can record.
+  const browser = await launch({ args: ['--unsafely-treat-insecure-origin-as-secure=http://console.test', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] });
   const files = {};
   {
     const p = await browser.newPage();
@@ -130,14 +131,13 @@ const asks = {
   const ids = Object.keys(asks);
   const tasks = ids.map((key, i) => ({ id: `t${i + 1}`, key, projectId: 'p', num: asks[key].num, title: asks[key].title, workflow: 'software-dev', params: { prompt: 'x' }, tags: [],
     createdAt: now - (i + 1) * MIN, lastView: { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', detail: asks[key].text } } }));
-  const attachmentsOf = (key) => Object.entries(asks[key].media || {}).map(([target, file]) => ({ kind: 'open', label: target.split('/').pop(), target, artifact: `review-${file}`, form: true }));
-  const messageOf = (key) => ({ id: `ask-${key}`, role: 'agent', text: asks[key].text, ts: now - 4 * MIN, asks: true, attachments: attachmentsOf(key) });
+  const messageOf = (key) => ({ id: `ask-${key}`, role: 'agent', text: asks[key].text, ts: now - 4 * MIN, asks: true });
   const cardOf = (key) => {
     const source = /```form\n([\s\S]*?)\n```/.exec(asks[key].text)[1];
     const title = JSON.parse(source).title || JSON.parse(source).label || asks[key].title;
     return { now: { text: 'Waiting on your answer', at: now - 4 * MIN, state: 'do/waiting/human' }, reviewsForYou: [], unseen: 1, items: [
       { id: `form:ask-${key}:0`, kind: 'question', section: 'you', owner: 'you', title, createdBy: 'system:asks', createdByLabel: 'Agent', messageId: `ask-${key}`, mayDecide: true, open: true, wait: true,
-        form: source, body: asks[key].text.replace(/```form[\s\S]*```/, '').trim(), attachments: attachmentsOf(key), done: false, unseen: true, createdAt: now - 4 * MIN, updatedAt: now - 4 * MIN, changedAt: now - 4 * MIN }] };
+        form: source, body: asks[key].text.replace(/```form[\s\S]*```/, '').trim(), done: false, unseen: true, createdAt: now - 4 * MIN, updatedAt: now - 4 * MIN, changedAt: now - 4 * MIN }] };
   };
   const followUp = { name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true, args: [{ name: 'text' }] };
   const view = (t) => taskView(t, { num: t.num, branch: `tavya/${t.id}`, targetBranch: 'master', editableParams: [], agents: {}, worldAvailable: true,
@@ -154,11 +154,10 @@ const asks = {
     if (t && p === `/api/tasks/${t.id}`) return view(t);
     if (t && (p === `/api/tasks/${t.id}/status` || p === `/api/tasks/${t.id}/todos`)) return cardOf(t.key);
     if (t && /\/status\/[^/]+\/attachment$/.test(p)) {
-      const body = req.postDataJSON() || {};
-      const list = attachmentsOf(t.key);
-      const a = body.target ? list.find((x) => x.target === body.target) : list[Number(body.index)];
-      const file = asks[t.key].media[a.target];
-      return { kind: 'open', url: `http://console.test/media/${file}`, external: false, name: file, mediaType: files[file].type, artifact: a.artifact };
+      // As the server answers: a form's media by the ref it names (its saved copy), nothing else.
+      const file = (asks[t.key].media || {})[(req.postDataJSON() || {}).target];
+      if (!file) return undefined;
+      return { kind: 'open', url: `http://console.test/media/${file}`, external: false, name: file, mediaType: files[file].type, artifact: `review-${file}` };
     }
     if (p === '/api/organizations/o/search' || p === '/api/search' && url.searchParams.get('countBy') !== 'project') return search(url.searchParams.get('q') || '');
     if (p === '/api/search') return { total: tasks.length, counts: { p: tasks.length }, organizations: { o: tasks.length } };

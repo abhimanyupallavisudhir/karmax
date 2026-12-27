@@ -169,6 +169,8 @@ const SPOT = { title: 'Checkout', fields: [{ name: 'tax', label: 'Click where th
   await step('a photo and a voice note: uploaded, typed by the server, sent with paths and the transcript', async () => {
     const { context, page, errors, uploads, answers } = await open(CLAIM, { prose: 'The courier needs proof for the claim on order #4417.', urgency: 'normal' });
     const form = page.locator('#ck-thread form.ask-form.live');
+    // Its own fields take the photo and the recording: no Hold to talk beside them.
+    assert.equal(await page.locator('#ck-thread .ask-talk').count(), 0);
     // Sending without them says what is missing.
     await form.locator('.ask-submit').click();
     await form.locator('.ask-error').waitFor();
