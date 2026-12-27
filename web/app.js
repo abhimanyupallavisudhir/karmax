@@ -39144,9 +39144,9 @@ const VAULT_SECRET_LABELS = {
   note: [['note', 'Note']],
 };
 const VAULT_ITEM_TYPE_LABELS = { login: 'Login', 'api-key': 'API key', 'ssh-key': 'SSH key', env: 'Env file', note: 'Note' };
-const VAULT_RISK_TIP = 'Agent sees: the password travels to the model provider’s servers (and who knows where else) and may end up in training data. We allow it because some of you paste secrets into agent chat anyway. Blind use: the agent types it into sign-in forms without seeing it, but an agent gone bad (misalignment, prompt injection or a mistake) can still leak it, e.g. by entering it on a malicious site.';
+const VAULT_RISK_TIP = 'Agent sees: the password travels to the model provider’s servers (and who knows where else) and may end up in training data. We allow it because some of you paste secrets into agent chat anyway. Blind use: a login is typed only on its own sites and a key is set in the agent’s computer, neither shown to the agent; but an agent gone bad (misalignment, prompt injection or a mistake) could still copy it from there and send it anywhere.';
 // Short label + click-to-expand explanation for the two per-item policies.
-const POL_USE_TIP = 'Use through a browser or environment without returning secret text to the model. Agents also get current 2FA codes, never the 2FA secret itself. The agent can still inspect its browser and environment, so a misbehaving agent can still leak it, e.g. by entering it on a malicious site. “ask” requires approval before each use.';
+const POL_USE_TIP = 'Used without showing it to the agent: a login is typed only on its own sites, a key or .env is set in the agent’s computer, and 2FA gives current codes, never the 2FA secret. An agent gone wrong could still copy it from the page or the computer and send it anywhere. “Ask” asks you before each use.';
 const SESSION_EXCLUSIVE_TIP = 'For sites that sign other copies out when one is used. Other tasks wait until the task using it is done.';
 const POL_REVEAL_TIP = 'Agent sees = the plaintext secret is handed to the agent (needed e.g. to paste an API key into a dashboard). It then travels to the model provider and may end up in training data. “never” forbids that to everyone but Super-administrators, who can read the whole vault; “ask” requires your approval each time.';
 // `title` covers hover on desktop; the click handler is for touch, where there is
@@ -39404,6 +39404,22 @@ function turnDelivered(item) {
   return false;
 }
 
+// What blind use of an item protects, said as it is true of how the item is used
+// (task #1764; wiki features/browser-secret-redaction § Limits). A login is typed
+// only on its own sites, but into a page the agent drives, so it could be copied
+// from there; a key or .env reaches the agent's computer, where its commands read it.
+function blindUseNote(request, item) {
+  if (item?.type === 'passkey') return '';
+  if (turnDelivered(item)) return 'Set in the agent’s computer: its commands can read it and send it anywhere.';
+  const sites = item ? item.domains || [] : [request.domain].filter(Boolean);
+  const where = sites.length > 2 ? `${sites.slice(0, 2).join(', ')}…` : sites.join(', ');
+  const fields = item?.fields || [];
+  if (item?.type === 'session') return `Signs the agent’s browser in to ${where || 'its site'}: the agent acts as you there and could copy the sign-in.`;
+  if (item?.type === 'login' && fields.includes('totp') && !fields.includes('password')) return 'The agent gets current 2FA codes, never the 2FA secret.';
+  if (where) return `Typed only on ${where}, never shown to the agent. An agent gone wrong could still copy it from the page.`;
+  return 'Not shown to the agent, but an agent gone wrong could still copy it where it is used.';
+}
+
 // A credential request's answers, each named by what it allows: [action, label,
 // what it does (its tooltip), class]. Least to most, then Deny; the usual one
 // (for the task that asked) is the primary button.
@@ -39458,7 +39474,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
           ${request.authorizerRoute?.fallback && !request.decider ? `<div class="approval-request-help">${authorizerRouteHtml(request)}</div>` : ''}
           ${request.kind === 'reset' ? `<div class="approval-request-help">Update it in the vault or send the task a reset code, then allow it; ${siteNameMarkup()} resumes the agent.</div>`
             : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
-            : item?.type === 'passkey' ? '' : `<div class="approval-request-warn caution">The agent never sees it, but a misbehaving agent could still misuse it, e.g. on a malicious site.</div>`}
+            : blindUseNote(request, item) ? `<div class="approval-request-warn caution">${esc(blindUseNote(request, item))}</div>` : ''}
           ${deciderLineHtml(request)}
           ${fill && !bound ? credentialFillHtml(fill, request.id, credentialFillPath(request)) : ''}
         </div>
