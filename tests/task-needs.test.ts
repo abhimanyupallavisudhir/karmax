@@ -158,6 +158,55 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     expect(await f.needs(done.id)).toBeUndefined();
   });
 
+  // The owner, 2026-12-27: #1693, #1601, #1573, #1496 and #1566 each had his forms open, yet read
+  // "Waiting until …": their agents asked, then paused on a timer. A question open for people is a need.
+  it('a question its agent asked stays a need while the task waits on a timer, until answered; a timer alone needs nobody', async () => {
+    const f = await fixture(open);
+    f.store.onAsksMayChange((taskId) => void f.watch.refresh(taskId).catch(() => undefined));
+    const design = await f.make('Design');
+    const settle = async () => { await f.watch.settled([design.id], 5_000); await f.watch.settled([design.id], 5_000); };
+    await settle();
+    expect(await f.needs(design.id)).toBeUndefined();
+    const FORM = '```form\n' + JSON.stringify({ label: 'Which layout?', options: ['A', 'B'] }) + '\n```';
+    const prompt = { id: 'm0', role: 'user', text: 'Design it.', ts: Date.now() - 60_000 };
+    const asked = { id: 'a1', role: 'agent', text: `Two layouts; pick one.\n\n${FORM}`, ts: Date.now() - 30_000 };
+    const save = (status: string, messages: object[], waitingFor?: object) => f.store.saveView(design.id, { taskId: design.id, title: 'Design',
+      workflow: 'software-dev', stage: 'do', status, messages, actions: [], state: {}, updatedAt: Date.now(), ...(waitingFor ? { waitingFor } : {}) } as any);
+    const timer = { kind: 'timer', detail: 'Waiting 10080 min', until: Date.now() + 7 * 86_400_000 };
+    // A turn asks, then pauses on a timer (no needs_input): its question is people's.
+    await save('active', [prompt]);
+    await save('waiting', [prompt, asked], timer);
+    await settle();
+    expect(await f.needs(design.id)).toEqual({ kinds: ['question'], open: 0, urgency: 1 });
+    // The view keeps the timer it waits on; the need is beside it.
+    expect((await f.store.getTask(design.id))?.lastView?.waitingFor?.kind).toBe('timer');
+    // A reader who may not act on it still learns a person is needed.
+    expect(coarseNeeds({ kinds: ['question'], open: 0, urgency: 1 })).toEqual({ kinds: ['question'], open: 0, urgency: 1 });
+    // Answered while it still waits (no lifecycle change): no longer a need.
+    await save('waiting', [prompt, asked, { id: 'u1', role: 'user', author: 'user:owner', text: 'B', ts: Date.now() }], timer);
+    await settle();
+    expect(await f.needs(design.id)).toBeUndefined();
+    // A timer alone, after a turn that asked nothing: nothing.
+    await save('active', [prompt, asked, { id: 'u1', role: 'user', author: 'user:owner', text: 'B', ts: Date.now() }]);
+    await save('waiting', [prompt, asked, { id: 'u1', role: 'user', author: 'user:owner', text: 'B', ts: Date.now() }, { id: 'a2', role: 'agent', text: 'Building B.', ts: Date.now() }], timer);
+    await settle();
+    expect(await f.needs(design.id)).toBeUndefined();
+  });
+
+  it('boot reads again every task with a question open for people', async () => {
+    const f = await fixture(open);
+    const design = await f.make('Design');
+    await f.store.saveView(design.id, { taskId: design.id, title: 'Design', workflow: 'software-dev', stage: 'do', status: 'waiting', actions: [], state: {},
+      messages: [{ id: 'a1', role: 'agent', text: 'Pick one.\n\n```form\n{"label":"Which?","options":["A","B"]}\n```', ts: Date.now() }],
+      waitingFor: { kind: 'timer', until: Date.now() + 60_000 }, updatedAt: Date.now() } as any);
+    // Listed for its person (an escalation row), but never read into task_needs (an older build).
+    expect((await f.store.listInbox('owner', f.organization.id)).some((row) => row.taskId === design.id && row.kind === 'escalated')).toBe(true);
+    expect(await f.needs(design.id)).toBeUndefined();
+    expect(await f.store.taskNeedsCandidates(Date.now())).toContain(design.id);
+    await f.watch.repair();
+    expect(await f.needs(design.id)).toEqual({ kinds: ['question'], open: 0, urgency: 1 });
+  });
+
   it('boot reads every task with a request row or a recent request again, and drops the rows nothing asks any more', async () => {
     const f = await fixture(open);
     const other = await f.make('Pay');
