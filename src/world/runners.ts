@@ -8,6 +8,7 @@ import { pullRequestOf } from '../domain/pull-requests.js';
 import type { SweptParkStarter } from '../temporal/swept-park.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { newId } from '../util/id.js';
 import type { Store } from '../store/db.js';
 import type { Project, RunnerPool, TaskView, WorldHandleRef } from '../domain/types.js';
 import type { ProviderSandboxRef, WorldHandle } from './types.js';
@@ -1407,11 +1408,19 @@ export class WorldLifecycleManager {
       // names: a view's own updatedAt counts workflow history, not time) or
       // the world last changed, whichever is later: the task's own park has
       // had its chance by then.
-      const fence = await this.store.kvGet(`view-lifecycle:${handle.id}`);
-      if (typeof fence !== 'string') continue;
-      const publication = await this.store.eventBySeq(handle.id, Number(fence.split(':')[0]));
-      if (publication?.type !== 'view.updated') continue;
-      const idleMs = now - Math.max(Number(publication.ts), Number(candidate.updatedAt));
+      let fence = await this.store.kvGet(`view-lifecycle:${handle.id}`);
+      let published = 0;
+      if (typeof fence === 'string') {
+        const publication = await this.store.eventBySeq(handle.id, Number(fence.split(':')[0]));
+        if (publication?.type !== 'view.updated') continue;
+        published = Number(publication.ts);
+      }
+      // No fence: the wait was published before fences existed, and nothing
+      // has published since, so its own park will never come. Its world's
+      // last change is the idle clock (takehomev2, 2026-11-05: a world
+      // restored under a task waiting since August stayed ready for weeks and
+      // held its own E2B account's Disconnect open: worldsOnOwnConnection).
+      const idleMs = now - Math.max(published, Number(candidate.updatedAt));
       if (idleMs < MISSED_PARK.idleMs) continue;
       const current = (await this.store.currentWorld(handle.id)) as WorldHandle | undefined;
       if (!current || (current.generation ?? 1) !== (handle.generation ?? 1)) continue;
@@ -1426,8 +1435,17 @@ export class WorldLifecycleManager {
         if (pr && !['done', 'cancelled', 'failed'].includes(pr.status) && !idleInWorld(pr)) { shared = true; break; }
       }
       if (shared) continue;
+      if (typeof fence !== 'string') {
+        // A fence of the sweep's own, claimed only while none exists: any
+        // publication replaces it, which voids this park (parkWaitingWorld's
+        // valid()), and its cursor defers the park for anything said after now.
+        const claimed = `${await this.store.latestTaskEventSeq(handle.id)}:${newId('swept')}`;
+        if (!(await this.store.kvClaim(`view-lifecycle:${handle.id}`, claimed))) continue;
+        fence = claimed;
+      }
+      const sweptFence = fence;
       await this.step(`missed park ${handle.id}`, async () => {
-        await this.parkWaiting!(handle.id, lifecyclePublication(view), fence, { idleMs });
+        await this.parkWaiting!(handle.id, lifecyclePublication(view), sweptFence, { idleMs });
         started++;
       });
     }
