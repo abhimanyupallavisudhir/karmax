@@ -101,7 +101,7 @@ self.addEventListener('push', (event) => {
       data: { url: sameOrigin(message.url), id: typeof message.id === 'string' ? message.id : undefined, ask, surface: 'push', shownAt: Date.now() },
       icon: '/brand/icon-192.png',
       // The question's picture (a signed URL on the user-content origin), where the platform shows one.
-      ...(typeof message.image === 'string' && /^https:\/\//.test(message.image) ? { image: message.image } : {}),
+      ...(typeof message.image === 'string' && message.image.startsWith('https://') ? { image: message.image } : {}),
       requireInteraction: message.urgency === 'critical',
       renotify: !!message.tag && message.renotify === true,
     });

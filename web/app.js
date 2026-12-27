@@ -21675,7 +21675,6 @@ function uploadFormFile(v, entry, blob, name, accept) {
     xhr.send(blob);
   });
 }
-const FORM_FILE_WORD = { image: 'photo', video: 'video', audio: 'recording', pdf: 'PDF', any: 'file' };
 function addFormFiles(v, key, field, files, drop) {
   const state = formMediaState(key);
   const list = state.files[field.name] ||= [];
@@ -21959,7 +21958,7 @@ function wireAskTalk(root, v) {
       if (Date.now() - pressedAt < 400 && !S.talk.tapped) { S.talk.tapped = true; return; }
       finishTalk('send');
     });
-    hold.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); S.talk?.bar === bar ? finishTalk('send') : startTalk(bar, v); } });
+    hold.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); if (S.talk?.bar === bar) finishTalk('send'); else startTalk(bar, v); } });
     bar.querySelector('[data-talk="cancel"]').addEventListener('click', () => finishTalk('cancel'));
     bar.querySelector('[data-talk="edit"]').addEventListener('click', () => finishTalk('edit'));
     bar.querySelector('.ask-talk-text')?.addEventListener('input', (event) => { bar.querySelector('.ask-talk-caption').textContent = event.target.value; });

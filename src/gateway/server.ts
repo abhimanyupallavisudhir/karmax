@@ -1988,7 +1988,7 @@ export class Gateway {
    */
   async askImageUrl(taskId: string, artifactId: string): Promise<{ url: string; mediaType: string } | undefined> {
     const saved = await this.deps.store.getPromotedArtifact(artifactId);
-    if (!saved || saved.taskId !== taskId || !/^image\//.test(saved.mediaType)) return undefined;
+    if (!saved || saved.taskId !== taskId || !saved.mediaType.startsWith('image/')) return undefined;
     const answer = await this.openActionAnswer(taskId, saved.name, saved, ASK_IMAGE_URL_TTL_MS);
     return { url: new URL(answer.url, consoleOrigin()).toString(), mediaType: saved.mediaType };
   }
