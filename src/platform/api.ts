@@ -38,7 +38,7 @@ import { notifyChildSettlement } from './child-settlement.js';
 import { WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, type Client, type WorkflowExecutionDescription } from '@temporalio/client';
 import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
-import { connectPersonSessions, personSessionUser, TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
+import { connectPersonSessions, personSessionUser, tokenDecides, TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, PUBLIC_PRINCIPAL, PUBLIC_READ, type Decision } from './authz/index.js';
 import { confirmedAsMaintainer, elicitationDecidersText, type ConfirmationSignal } from './authz/rules/requests.js';
@@ -194,6 +194,8 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
+import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, confirmsOwnTask, refusedForPresence } from './authz/presence.js';
+import { onlyYouText } from './identity.js';
 import { slug } from '../cli/ref-syntax.js';
 import { isTaskReference, namesNoAttempt, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
@@ -790,6 +792,17 @@ const waitsForMachinePrice = (lastView: TaskRecord['lastView']) => {
   return retryAvailable && forMachine;
 };
 
+/**
+ * A task's budget raised is spend approved ahead of asking (wiki features/approval-budgets): so, like
+ * approving, never from a token standing for a person — the CLI, an app, one an agent made (#1816).
+ * Lowering it, or a raise by an agent with its own authority, is unchanged.
+ */
+function refuseUndecidedRaise(caller: ScopedToken | undefined, before: number | null, after: number | null): void {
+  const raises = before !== null && (after === null || after > before);
+  if (raises && caller?.kind === 'human' && !caller.delegationId && !tokenDecides(caller))
+    throw new CapabilityError(onlyYouText('raise a task’s budget'), { code: DECIDE_IN_BROWSER });
+}
+
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
   /** What the wiki's remote last said of a branch, per project and branch (wikiRemoteHas). */
@@ -898,7 +911,8 @@ export class KarmaxApi {
     const decision = await this.authz.authorize(reader, { kind: 'decide-request', ...action } as never);
     if (!decision.allow) {
       const missing = decision.missing?.capability;
-      throw new CapabilityError(await this.authz.refusal(reader, decision), { ...(decision.detail ? { detail: decision.detail } : {}), ...(missing ? { missing } : {}) });
+      throw new CapabilityError(await this.authz.refusal(reader, decision), { ...(decision.detail ? { detail: decision.detail } : {}), ...(missing ? { missing } : {}),
+        ...(refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {}) });
     }
   }
 
@@ -2975,8 +2989,10 @@ export class KarmaxApi {
       taskOverrides.paymentPolicy = withPolicyCurrency(taskOverrides.paymentPolicy, paymentDefaults.currency);
       (await validatePaymentPolicy(this.deps.store, project.id, project.organizationId ?? 'org_personal', taskOverrides.paymentPolicy));
       // Within an Authorizer's pool any policy only narrows it.
-      if (!mainAvatar && !samePaymentPolicy(taskOverrides.paymentPolicy, paymentDefaults))
+      if (!mainAvatar && !samePaymentPolicy(taskOverrides.paymentPolicy, paymentDefaults)) {
         (await this.require(token, 'manage_payments', { projectId: project.id }));
+        refuseUndecidedRaise(caller, paymentDefaults.budget, (taskOverrides.paymentPolicy as PaymentPolicy).budget ?? null);
+      }
     }
     taskOverrides.paymentPolicy ??= paymentDefaults;
     this.assertBranchParams(taskOverrides);
@@ -6081,6 +6097,11 @@ export class KarmaxApi {
   private async legacyMayConfirm(token: string, caller: ScopedToken, task: TaskRecord, signal: ConfirmationSignal): Promise<boolean> {
     if (signal === 'confirm' && caller.kind === 'agent' && !allows(caller.caps, 'review:approve')) return false;
     const userId = caller.humanSubject?.userId;
+    // A token standing for the person (#1816): only the Review of a task it created, where its person is asked, never by rank.
+    if (caller.kind === 'human' && !tokenDecides(caller))
+      return !!userId && await confirmsOwnTask(this.deps.store, await this.authz.principalOf(caller, token),
+        { kind: 'decide-request', type: 'confirmation', signal, request: { taskId: task.id } })
+        && (await this.deps.store.humanAudience(task.id)).includes(userId);
     const delegatedReviewer = !userId && caller.kind === 'agent' && allows(caller.caps, 'review:approve');
     if (!userId && !delegatedReviewer) return false;
     const actingUserId = userId ?? (caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined);
@@ -7324,8 +7345,9 @@ export class KarmaxApi {
     if (!caller) throw new CapabilityError('sign in to link chat accounts');
     if (linking) {
       const grant = caller.identitySessionId ? (await new AppGrants(this.deps.store).get(caller.identitySessionId)) : undefined;
-      if (caller.kind !== 'human' || caller.actor?.kind !== 'interactive-human' || grant?.ceiling)
-        throw new CapabilityError('only the person themself can link a chat account to their account, signed in without a limited app');
+      // In their browser (#1816): a linked chat account acts as them, so no token links one.
+      if (caller.kind !== 'human' || caller.actor?.kind !== 'interactive-human' || grant?.ceiling || !tokenDecides(caller))
+        throw new CapabilityError('only the person themself can link a chat account to their account, from tavya in their browser', { code: DECIDE_IN_BROWSER });
     }
     const userId = caller.humanSubject?.userId;
     if (!userId) throw new CapabilityError('chat accounts are linked to people; this caller acts for nobody');
@@ -10243,7 +10265,8 @@ Read the task (get_task, get_conversation) and judge whether this payment is wor
     if (!task || (project?.organizationId ?? 'org_personal') !== organizationId) throw new NotFoundError(`no ${principal} in that organization`);
     if ((await this.checkTool(token, 'manage_payments', { projectId: task.projectId, taskId: task.id })).ok) return { pool };
     const avatar = await store.getAvatar(task.id);
-    if (avatar?.ownerUserId && !avatar.duties && caller.kind === 'human' && caller.humanSubject?.userId === avatar.ownerUserId) return { pool };
+    // Its owner, in their browser: a token standing for them never widens what their Authorizer may approve (#1816).
+    if (avatar?.ownerUserId && !avatar.duties && caller.kind === 'human' && caller.humanSubject?.userId === avatar.ownerUserId && tokenDecides(caller)) return { pool };
     throw new CapabilityError('Topping up an approval budget needs the right to manage its payments.', { missing: 'payment:write' });
   }
 
@@ -10631,7 +10654,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
   }
 
   /** A short-lived token of a person, holding what they hold in the task's project now: how
-   *  their "Approve all I hold" decides, through the same checks as their click. */
+   *  their "Approve all I hold" decides, through the same checks as their click. It decides
+   *  (`ScopedToken.decides`): tavya carries out a choice they made in their browser, and it never leaves the server. */
   async autoApproverToken(userId: string, task: TaskRecord, organizationId: string): Promise<string | undefined> {
     if (!this.deps.authorization) return undefined;
     const caps = await this.deps.authorization.capabilities(`user:${userId}`, task.projectId, organizationId);
@@ -14080,7 +14104,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (verified && scopedTask) {
         const organizationId = (await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined))?.organizationId ?? 'org_personal';
         const decision = await this.confirmationDecision(token, verified, scopedTask, organizationId, signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
-        if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(verified, token), decision));
+        if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(verified, token), decision),
+          refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {});
       }
       // Anything else in the requireCapability words: plain for a person, precise for an agent.
       const capability = (TOOL_CAPABILITY[tool] ?? tool) as Capability;
@@ -14228,7 +14253,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const project = await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined);
       const decision = await this.confirmationDecision(token, caller, scopedTask, project?.organizationId ?? 'org_personal',
         signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
-      if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(caller, token), decision));
+      if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(caller, token), decision),
+          refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {});
       // Opening a proposal defers its confirmation until Review is ready.
       // Only a direct Confirm decision is journalled at this point.
       if (signal === SIG.confirm) {
@@ -14241,6 +14267,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     } else if (signal === SIG.confirm && scopedTask?.confirmationPolicy) {
       const userId = caller.humanSubject?.userId;
       if (!userId) throw new CapabilityError('only an explicitly targeted human can satisfy this confirmation policy');
+      // A reviewer's vote is theirs, from their browser: never a token standing for them nor an agent acting for
+      // them, whose token names them as its subject too (#1816).
+      if (!tokenDecides(caller)) throw new CapabilityError(caller.kind === 'human' ? DECIDE_IN_BROWSER_TEXT
+        : 'only its reviewers vote, from tavya in their browser: an agent can’t vote for them, so ask them (escalate_to_human)', { code: DECIDE_IN_BROWSER });
       // Named reviewers are who is asked; a maintainer of the project (a person,
       // never an agent: review:approve from their own session) may confirm in
       // their place, recorded as an override of the policy (#1704).
@@ -14676,7 +14706,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const organizationId = entry.authority.organizationId ?? (await this.deps.store.getProject(task.projectId))?.organizationId;
     const now = await this.deps.authorization.capabilitiesAsync(entry.by, task.projectId, organizationId);
     const caps = entry.authority.caps.filter((cap) => allows(now, cap));
-    const { token } = await this.deps.tokens.mintPrincipal(entry.by, caps, task.projectId, 10 * 60_000, organizationId);
+    // It continues a conversation, never decides for them: what they decide they decide in their browser.
+    const { token } = await this.deps.tokens.mintPrincipal(entry.by, caps, task.projectId, 10 * 60_000, organizationId, undefined, { decides: false });
     try {
       const { message } = entry;
       return await this.continueTask(token, task.id, { text: message.text,
@@ -14919,6 +14950,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const caller = await this.deps.tokens.verify(token).catch(() => undefined);
     const before = await resolvePaymentPolicy(this.deps.store, task.projectId, task.id);
     const after = next as PaymentPolicy;
+    refuseUndecidedRaise(caller, before.budget, after.budget ?? null);
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
     await this.budgets().budgetEdited(organizationId, task, before.budget, after.budget ?? null, after.currency ?? before.currency,
       caller ? decidingPrincipal(caller) : 'system:unknown', apply, opts);

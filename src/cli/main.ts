@@ -409,6 +409,20 @@ async function apiCommand(api: Api, args: string[], flags: Record<string, any>, 
   return 0;
 }
 
+/**
+ * A decision only the person takes in their browser (the server's `decide_in_browser`, #1816): the CLI's sign-in is a
+ * token any program of theirs can read, so it never decides for them. Their browser opens where they decide it, unless
+ * this runs where nobody watches (not a terminal, inside a task's world, CI); the link is printed either way.
+ */
+export function decideInBrowser(failure: CliError, open: (url: string) => void = openUrl): boolean {
+  if (!(failure instanceof HttpError) || failure.body.code !== 'decide_in_browser' || typeof failure.body.url !== 'string') return false;
+  const url = failure.body.url;
+  const watched = interactive() && !process.env.KARMAX_TOKEN && !process.env.TAVYA_TOKEN;
+  process.stderr.write(`${watched ? 'Opening' : 'Decide it at'} ${url}\n`);
+  if (watched) open(url);
+  return true;
+}
+
 export async function cli(argv = process.argv.slice(2)): Promise<never> {
   // Tab: answered from this computer alone, before anything else runs (no update check, no sign-in moves).
   if (argv[0] === '__complete') { process.stdout.write(completeCommand(argv.slice(1))); process.exit(0); }
@@ -433,6 +447,7 @@ export async function cli(argv = process.argv.slice(2)): Promise<never> {
   catch (error) {
     const failure = error instanceof CliError ? error : new CliError((error as Error)?.stack ?? String(error));
     process.stderr.write(`tavya: ${failure.message}\n`);
+    decideInBrowser(failure);
     code = failure.code;
   }
   const notice = await update?.notice().catch(() => undefined);
