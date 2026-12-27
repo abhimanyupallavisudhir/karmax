@@ -569,6 +569,7 @@ export class Store {
   private organizationEntitlementListeners = new Set<(organizationId: string) => unknown>();
   private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
+  private asksListeners = new Set<(taskId: string) => unknown>();
   private accessListeners = new Set<(scopeKey: string) => unknown>();
   private memberJoinedListeners = new Set<(organizationId: string, userId: string) => unknown>();
 
@@ -1732,7 +1733,7 @@ export class Store {
         PRIMARY KEY (taskId, userId, itemId)
       );
       -- What a task waits on from people, from the requests' own records (src/platform/task-needs.ts):
-      -- one row per task with an open request or Needs-you step, rewritten when one opens or closes.
+      -- one row per task with an open request, a question open for people or a Needs-you step, rewritten when one opens or closes.
       -- Every list row and the task header read it, so they say the same thing.
       CREATE TABLE IF NOT EXISTS task_needs (
         taskId TEXT PRIMARY KEY, projectId TEXT NOT NULL, organizationId TEXT NOT NULL,
@@ -3222,6 +3223,18 @@ export class Store {
   onEventRecorded(listener: (event: KarmaxEvent & { seq: number }) => unknown): () => void {
     this.recordedEventListeners.add(listener);
     return () => this.recordedEventListeners.delete(listener);
+  }
+
+  /**
+   * Observe a saved view after which a task's open questions to people may have
+   * opened or closed (src/platform/task-needs.ts reads them into task_needs):
+   * its lifecycle changed (asks are made as a turn ends; a timed ask's wait
+   * ended), or it had a question open for people (an escalation row), which a
+   * reply in its conversation may answer with no lifecycle change. Once committed.
+   */
+  onAsksMayChange(listener: (taskId: string) => unknown): () => void {
+    this.asksListeners.add(listener);
+    return () => this.asksListeners.delete(listener);
   }
 
   /**
@@ -6486,7 +6499,7 @@ export class Store {
       (await this.db.prepare('INSERT OR IGNORE INTO kv(k,v) VALUES (?,?)').run(`retention:settled:${taskId}`, String(Date.now())));
     else (await this.db.prepare('DELETE FROM kv WHERE k=?').run(`retention:settled:${taskId}`));
     // An answer to a question asked of people, given while the task works on, changes no lifecycle state.
-    (await this.dischargeAnsweredEscalations(taskId));
+    const askedPeople = (await this.dischargeAnsweredEscalations(taskId));
     const lifecycle = lifecycleEventPayload(view);
     const lifecycleChanged = !prev?.lastView || JSON.stringify(lifecycleEventPayload(prev.lastView)) !== JSON.stringify(lifecycle);
     if (options?.lifecycleEvent !== false && lifecycleChanged) {
@@ -6496,6 +6509,8 @@ export class Store {
     // its wait no longer holds (a timed ask's minutes passed), asked in a reply, or put to an agent that
     // cannot answer it is listed for its people now. Asks are made as a turn ends, which changes the lifecycle.
     if (lifecycleChanged) (await this.raiseUnreachedAsk(taskId));
+    // What the task needs from people (task_needs) counts its open questions too.
+    if (lifecycleChanged || askedPeople) for (const listener of this.asksListeners) this.db.afterCommit(() => listener(taskId));
     // This task's agent stopped working (finished, in Review, cancelled): what tasks below it put to it
     // reaches their people instead. After this write, each in its own.
     if (prev?.lastView && agentWorks(prev.lastView) && !agentWorks(view))
@@ -8258,13 +8273,17 @@ export class Store {
    * with the people it waits on (selectors: `@creator`, `user:…`, `@admins`…),
    * or undefined. Its derivation is kept per task while the task's state and
    * asks are unchanged; whether a task it was put to still works is read anew
-   * each time (it changes without this task changing).
+   * each time (it changes without this task changing). With `questionsOnly`,
+   * a wait on a request (permission, authorization…) is no question: the
+   * request is its own need (task-needs), open or decided.
    */
-  async unreachedAsk(taskId: string): Promise<{ ask: TodoAsk; audience: string[] } | undefined> {
+  async unreachedAsk(taskId: string, options: { questionsOnly?: boolean } = {}): Promise<{ ask: TodoAsk; audience: string[] } | undefined> {
     const derived = await this.openAsks(taskId);
     if (!derived) return undefined;
+    const requestWait = derived.wait?.reason === 'request' || derived.wait?.reason === 'authorization';
     const working = new Map<string, boolean>();
     for (const ask of derived.asks) {
+      if (options.questionsOnly && ask.wait && requestWait) continue;
       const above = new Set([...(ask.to ?? []).filter((selector) => selector.startsWith('task:')).map((selector) => selector.slice(5)),
         ...(ask.wait && derived.wait?.kind === 'parent' ? [derived.wait.reviewerTask ?? derived.parentTaskId ?? ''] : [])].filter(Boolean));
       for (const id of above) if (!working.has(id)) working.set(id, agentWorks((await this.taskMetadataAsync(id))?.lastView));
@@ -8434,16 +8453,18 @@ export class Store {
    * replaced or put aside). Called whenever its conversation or its asks
    * change — an answer to a question asked while the task kept working
    * changes no lifecycle state, so no `view.updated` comes with it.
+   * Returns whether it had one (whatever it did with it).
    */
-  private async dischargeAnsweredEscalations(taskId: string): Promise<void> {
-    if (!(await this.hasEscalationRow(taskId))) return;
-    if ((await this.heldOnPerson(taskId)) || (await this.personAsksOpen(taskId))) return;
+  private async dischargeAnsweredEscalations(taskId: string): Promise<boolean> {
+    if (!(await this.hasEscalationRow(taskId))) return false;
+    if ((await this.heldOnPerson(taskId)) || (await this.personAsksOpen(taskId))) return true;
     // A login only a person can restore is an ask of its own (raiseHold).
     const wait = (await this.db.prepare(`SELECT json_extract(lastView, '$.waitingFor.kind') waiting, json_extract(lastView, '$.waitingFor.detail') detail,
       json_extract(lastView, '$.waitingFor.earliestResetAt') resetAt FROM tasks WHERE id=?`).get(taskId)) as
       { waiting?: string | null; detail?: string | null; resetAt?: number | null } | undefined;
-    if (wait && accountWaitNeedsPerson({ kind: wait.waiting, detail: wait.detail, earliestResetAt: wait.resetAt })) return;
+    if (wait && accountWaitNeedsPerson({ kind: wait.waiting, detail: wait.detail, earliestResetAt: wait.resetAt })) return true;
     (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [taskId]));
+    return true;
   }
 
   /**
@@ -9434,10 +9455,10 @@ export class Store {
     return out;
   }
 
-  /** The tasks to read again at boot: each with needs, an approval row, an open Needs-you step, or an approval ask in its events since `since`. */
+  /** The tasks to read again at boot: each with needs, an approval or escalation row (a question open for people), an open Needs-you step, or an approval ask in its events since `since`. */
   async taskNeedsCandidates(since: number): Promise<string[]> {
     const rows = (await this.db.prepare(`SELECT taskId FROM task_needs
-      UNION SELECT taskId FROM inbox WHERE kind='approval-requested' AND subject IS NULL
+      UNION SELECT taskId FROM inbox WHERE kind IN ('approval-requested', 'escalated') AND subject IS NULL
       UNION SELECT taskId FROM task_todos WHERE section = 'you' AND done = 0 AND deletedAt IS NULL AND (status IS NULL OR status <> 'dropped')
       UNION SELECT DISTINCT taskId FROM events WHERE ts >= ? AND type IN (${APPROVAL_ASKS}, 'spend.requested')`).all(since)) as Array<{ taskId: string }>;
     return rows.map((row) => String(row.taskId));

@@ -96,6 +96,7 @@ vm.runInContext(
     extractFunction('runSubRow'),
     extractFunction('runPageRow'),
     extractFunction('conversationPresence'),
+    extractFunction('presenceWaitText'),
     // Its computer being set up: the phase under way (web/app.js liveSetup).
     ...['setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText'].map(extractFunction),
   ].join('\n'),
@@ -236,9 +237,9 @@ describe('waiting labels in task summaries', () => {
     expect(waitingText({ kind: 'timer', until: soon }))
       .toBe(`Waiting until ${clock(soon)}`);
     expect(waitingText({ kind: 'timer' })).toBe('Waiting');
-    // An agent that paused for an answer needs input, and says when it carries on without one.
+    // An agent that paused for an answer needs input; when it carries on without one is its tooltip (taskStatus).
     expect(waitingText({ kind: 'human', detail: 'Which region?', until: soon }))
-      .toBe(`Needs you: an answer until ${clock(soon)}`);
+      .toBe('Needs you: an answer');
     // A pause may end on another day; a bare clock time would read as today.
     const later = soon + 3 * 86_400_000;
     const day = new Date(later).toLocaleDateString([], { weekday: 'short' });
@@ -258,7 +259,7 @@ describe('waiting labels in task summaries', () => {
     expect(stageLabel({ stage: 'do', status: 'active', state: {}, waitingFor: timer })).toBe('Working');
     const ask = { kind: 'human', detail: 'Which region?', audience: ['@creator'], until };
     expect(stageLabel({ stage: 'do', status: 'waiting', state: {}, waitingFor: ask }))
-      .toBe(`Needs you: an answer until ${waitDeadline(until)}`);
+      .toBe('Needs you: an answer');
   });
 
   // legibench3#18 read "working" through 23 minutes of identical infrastructure
@@ -505,7 +506,7 @@ describe('waiting labels in task summaries', () => {
     expect(pause({ waitingFor: 'job', waitingSummary: 'render', waitingUntil: until.getTime() })).toBe(true);
     expect(stageLabel(context.S.tasks[0].lastView)).toMatch(/^Waiting for render until /);
     expect(pause({ waitingFor: 'human', waitingDetail: 'Which region?', waitingUntil: until.getTime() })).toBe(true);
-    expect(stageLabel(context.S.tasks[0].lastView)).toBe(`Needs you: an answer until ${waitDeadline(until.getTime())}`);
+    expect(stageLabel(context.S.tasks[0].lastView)).toBe('Needs you: an answer');
   });
 });
 
